@@ -1,0 +1,171 @@
+#include "run_plan.h"
+
+#include <algorithm>
+#include <cmath>
+#include <filesystem>
+#include <sstream>
+
+#include "../env_knobs.h"
+#include "../memory_budget.h"
+#include "bricks.h"
+#include "fieldset.h"
+#include "jobs_detail.h"
+#include "util.h"
+
+namespace lamina::jobs {
+
+namespace {
+int64_t file_bytes(const std::string& path) {
+    std::error_code ec;
+    const auto n = std::filesystem::file_size(path, ec);
+    return ec ? 0 : int64_t(n);
+}
+double value(const json::object& o, const char* key) {
+    const json::value* v = o.if_contains(key);
+    return v && v->is_number() ? v->to_number<double>() : 0.0;
+}
+}  // namespace
+
+std::vector<Step> plan_steps(const JobSpec& s, Step check) {
+    if (!s.is_custom()) {
+        check.env.set("AUTO_TUNE_REPORT", "plan");
+        return {check};
+    }
+    // an own file's command is the program's: its files are listed by a second call
+    std::vector<std::string> run;
+    for (const auto& a : check.argv)
+        if (a != "--auto-tune-report") run.push_back(a);
+    Step files{"", {places().repo + "/lamina", "diskplan"}, check.env, "", ""};
+    if (const auto& own = static_cast<const CustomSpec&>(s); !own.after_driver().empty()) {
+        // (every step planned, switched on or not: write_need)
+        const auto derived = own.after_fields();
+        std::string names;
+        for (const auto& f : derived) names += (names.empty() ? "" : " ") + f;
+        if (!names.empty()) files.argv.insert(files.argv.end(), {"--meanfield", names});
+        if (own.whole_box() && !own.mean_field_extra.empty()) files.argv.insert(files.argv.end(), {"--extra", own.mean_field_extra});
+        if (own.grid >= 512 && (own.window.empty() || own.estimator() != "ps"))
+            files.argv.insert(files.argv.end(), {"--coarse", own.estimator() == "ps" ? "1" : "0", "--bricks", "1"});
+        files.argv.insert(files.argv.end(), {"--tessellation", "1"});
+        if (!own.tess_folder.empty()) files.argv.insert(files.argv.end(), {"--tessellation-dir", detail::expanded(own.tess_folder)});
+    }
+    files.argv.push_back("--");
+    files.argv.insert(files.argv.end(), run.begin(), run.end());
+    check.argv.push_back("--auto-tune-plan");
+    return {check, files};
+}
+
+json::object plan_answer(const std::string& output, int64_t snap) {
+    json::object out;
+    for (auto& [n, r] : parse_reports(output))
+        if (n == snap) out = r;
+    std::istringstream in(strip_ansi(output));
+    std::string line;
+    while (std::getline(in, line)) {
+        if (line.rfind("DISK-PLAN\t", 0) != 0) continue;
+        std::istringstream f(line.substr(10));
+        std::string bytes, step;
+        if (!std::getline(f, bytes, '\t') || !std::getline(f, step, '\t')) continue;
+        std::replace(step.begin(), step.end(), '-', '_');
+        out[step + "_b"] = value(out, (step + "_b").c_str()) + std::strtod(bytes.c_str(), nullptr);
+    }
+    return out;
+}
+
+double memory_room_gb(const JobSpec& s, bool alone) {
+    double budget = job_memory_budget(s);
+    if (!(budget > 0)) budget = ::Env::real("LAMINA_MEM_BUDGET_GB", 0.0);
+    const double installed = physical_memory_bytes() / gb::kMemory;
+    // (a simulated computer has no other programs: auto_tune.h)
+    const double free = alone || ::Env::real("LAMINA_RAM_GB", 0.0) > 0 ? -1.0 : memory_now::available() / gb::kMemory;
+    if (!(budget > 0)) return memory_budget::automatic(installed * gb::kMemory, free > 0 ? free * gb::kMemory : -1.0) / gb::kMemory;
+    const double left = free - memory_budget::kHeadroom / gb::kMemory;
+    return free > 0 && left < budget - 0.5 ? std::max(left, std::min(budget, 1.0)) : budget;
+}
+
+std::optional<double> earlier_peak_gb(const std::vector<runlog::RunRecord>& runs, const JobSpec& s, const std::string& sim,
+                                      int64_t grid, const std::string& points) {
+    const double count = points.empty() ? 0 : double(plane_points(points));
+    runlog::EstimateQuery q;
+    if (s.is_custom()) {
+        const auto& own = static_cast<const CustomSpec&>(s);
+        q = runlog::query_of(own.command(), s.run_mode, s.mode().gpu);
+        q.sim = detail::expanded(own.input_file);
+        q.points = count;
+    } else {
+        q = earlier_runs_query(s, sim, grid, count);
+    }
+    q.sliced = !points.empty();
+    std::vector<runlog::RunRecord> same;
+    for (const auto& r : runs)
+        // (the resident memory of a run with its grids on a scratch folder holds their file pages)
+        if (r.partition() == job_partition(s) && (points.empty() || r.command.find(points) != std::string::npos) &&
+            (r.footprint_gb || !r.has("--scratch-dir")))
+            same.push_back(r);
+    return runlog::peak_estimate_gb(same, q);
+}
+
+WriteNeed write_need(const JobSpec& s, const json::object& plan) {
+    WriteNeed w;
+    w.sure = value(plan, "run_b");
+    if (s.is_custom() && static_cast<const CustomSpec&>(s).after_driver().empty()) return w;
+    const bool ps = s.estimator() == "ps";
+    w.sure += value(plan, "meanfield_extra_b") + (ps ? value(plan, "coarse_b") : 0) +
+              (ps && s.mean_field_grids ? value(plan, "meanfield_b") : 0);
+    const std::string root = s.kind() == "pipeline" ? static_cast<const PipelineSpec&>(s).data_root
+                             : s.is_custom() ? static_cast<const CustomSpec&>(s).output_root() : static_cast<const RunSpec&>(s).data_root;
+    const bool here = s.tess_folder.empty() || same_disk(detail::expanded(s.tess_folder), detail::expanded(root));
+    w.extra = (s.brick_grids ? value(plan, "bricks_b") : 0) + (s.keep_tess && here ? value(plan, "tessellation_b") : 0);
+    return w;
+}
+
+double bytes_to_write(const WriteNeed& w, int64_t n, double free) {
+    double total = 0;
+    for (int64_t k = 0; k < n; k++) {
+        total += w.sure;
+        if (free - total - w.extra >= kKeepFreeBytes) total += w.extra;
+    }
+    return total;
+}
+
+NewFiles copies_to_make(const runlog::RunRecord& r, bool coarse, bool bricks) {
+    NewFiles out;
+    const int64_t n = r.grid().value_or(0);
+    if (n <= 0) return out;
+    const std::string root = runlog::output_root(r);
+    const double cells = double(n) * double(n) * double(n);
+    for (const auto& sfx : bricks ? brick_default_suffixes() : std::vector<std::string>())
+        if (const auto cell = int64_t(double(file_bytes(root + "." + sfx)) / cells); cell > 0 && !bricked_grid(root, sfx)) {
+            out.files++;
+            out.bytes += double(bricks_bytes(n, cell));
+        }
+    for (const int level : kCoarseLevels) {
+        if (!coarse || level >= n || n % level) continue;
+        const auto have = coarse_files(root, level);
+        const double share = std::pow(double(level) / double(n), 3);
+        for (const auto& sfx : coarse_grid_suffixes())
+            if (const int64_t size = file_bytes(root + "." + sfx); size > 0 && !have.count(sfx)) {
+                out.files++;
+                out.bytes += share * double(size);
+            }
+    }
+    return out;
+}
+
+NewFiles mean_field_to_make(const runlog::RunRecord& r, bool defaults, const std::string& extra) {
+    NewFiles out;
+    const std::string root = runlog::output_root(r);
+    std::string velocity = root + ".a_vel";
+    if (file_bytes(velocity) <= 0) velocity = root + ".vel";
+    const double cube = double(file_bytes(velocity)) / 3;
+    if (!(cube > 0)) return out;
+    std::vector<std::string> run_wrote;
+    if (r.face_gradient())
+        for (const auto& [name, n] : mean_field_defaults())
+            if (const FieldInfo* f = field_info(name); f && file_bytes(root + ".a_" + f->suffix) > 0) run_wrote.push_back(name);
+    const auto w = mean_field_work(defaults ? mean_field_wanted() : std::vector<std::string>{}, run_wrote, extra_fields_of(extra), mean_field_files(velocity, 0));
+    out.files = int(w.names().size());
+    out.bytes = cube * w.comps;
+    return out;
+}
+
+}  // namespace lamina::jobs

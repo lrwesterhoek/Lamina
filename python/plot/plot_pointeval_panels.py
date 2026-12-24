@@ -5,7 +5,6 @@ each pixel's KxK sub-samples: the density averaged, the stream count's largest) 
 """
 
 import _bootstrap  # noqa: F401  (puts python/ on sys.path)
-import argparse
 import tempfile
 from pathlib import Path
 
@@ -36,7 +35,7 @@ def load_maps(prefix: Path, plane: Path, project: str = "plane") -> dict:
             lamina.run("pointmaps", "plane", prefix, "--plane", plane, "--project", project, "--panels",
                        "--fields", "density", "streams", "--derivative-smooth", "0", "-o", out, say=None)
         except RuntimeError as e:
-            raise SystemExit(f"{e}; wrong --plane or --root?")
+            raise SystemExit(str(e))
         return lamina.read_table(out)
 
 
@@ -51,56 +50,46 @@ def stream_cmap_norm(smax: int):
 
 
 def main() -> None:
-    p = new_parser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    p = new_parser(description="Hi-res slice maps for a paper.")
     p.add_argument("--root", dest="prefix", required=True, type=Path,
-                   help="output root passed to the binary (reads <root>.pts_den/.pts_streams)")
-    p.add_argument("--plane", required=True, type=Path, help="sidecar JSON from 'lamina plane'")
-    add_out_arg(p, help="image path; each panel is a file of its own, <image>_<panel>.png (default <root>_pointeval_panels.png)", metavar="PNG")
+                   help="the grids' path with their output prefix")
+    p.add_argument("--plane", required=True, type=Path, help="the slice's .json file")
+    add_out_arg(p, help="the image; each panel is a file <image>_<panel>.png (default: beside the grids)", metavar="PNG")
     add_list_arg(p, "--panels", default=None, metavar="PANEL",
-                 help=f"space-separated, from {' '.join(PANELS)}; 'sheet', the density dark on white, only with --image "
-                      "(default: all there are)")
+                 help=f"from {' '.join(PANELS)} (default: all); sheet, the density dark on white, needs --image")
     p.add_argument("--project", choices=("plane", "slab"), default="plane",
-                   help="density panels: 'plane' (default) = the central plane, a crisp "
-                        "cross-section of the continuous field; 'slab' = average over all "
-                        "sampled planes -- a smooth projection ONLY with many planes "
-                        "(>= 16): a handful of planes GHOSTS, stamping every inclined "
-                        "structure once per plane with the inter-plane offset")
+                   help="the density of the central plane (default), or the mean over the slab")
     p.add_argument("--vmin", type=float, default=None,
-                   help="density scale min, rho/rho_bar (default: 0.1th percentile -- adapts "
-                        "to the snapshot's contrast, so z=20 and z=0 both render well)")
+                   help="lowest density / mean (default: the 0.1th percentile)")
     p.add_argument("--vmax", type=float, default=None,
-                   help="density scale max, rho/rho_bar (default: 99.99th percentile)")
+                   help="highest density / mean (default: the 99.99th percentile)")
     p.add_argument("--dpi", type=int, default=None,
-                   help="output dpi (default: native, one image pixel per sample pixel)")
+                   help="resolution (default: one pixel per sample)")
     p.add_argument("--image", action="store_true",
-                   help="write pixel-exact PNGs instead of the annotated figure: one file "
-                        "per panel, exactly nu x nv pixels (8192 -> true 8K), no axes or "
-                        "colorbars -- for zooming, posters and compositing")
+                   help="one PNG per panel, one pixel per sample, without axes")
     args = p.parse_args()
 
     known = PANELS if args.image else tuple(n for n in PANELS if n != "sheet")
     panels = list(args.panels or known)
     bad = set(panels) - set(known)
     if bad:
-        raise SystemExit(f"unknown panels {sorted(bad)}; choose from {known}")
+        raise SystemExit(f"unknown panels: {', '.join(sorted(bad))}; there are {', '.join(known)}")
 
     t = load_maps(args.prefix, args.plane, args.project)
     proj = np.asarray(t["density"])
     s_mid = np.rint(np.asarray(t["streams"])).astype(np.int64)        # pointwise count on the central plane
     side = {k: t[f"@{k}"] for k in ("nu", "nv", "planes", "axis", "u_axis", "v_axis", "center", "thickness")}
     if args.project == "slab" and 1 < side["planes"] < 16:
-        print(f"WARNING: --project slab over only {side['planes']} planes ghosts inclined "
-              f"structures (one copy per plane); regenerate with --planes 16+ or use --project plane")
+        print(f"only {side['planes']} planes across the slab: use 16 or more, or the central plane")
     extent = [float(x) for x in t["extent"]]
     # percentile auto-stretch: the dynamic range grows by ~4 decades from z=20 (quasi-linear,
     # everything within [0.5, 5]) to z=0; fixed limits cannot serve both. Explicit flags win.
     vmin = args.vmin if args.vmin is not None else max(float(np.percentile(proj, 0.1)), 1e-4)
     vmax = args.vmax if args.vmax is not None else float(np.percentile(proj, 99.99))
 
-    print(f"density ({args.project}): min {t['@density_min']:.3e}  max {t['@density_max']:.3e}  mean {t['@density_mean']:.4f} (rho/rho_bar)")
-    print(f"stretch: [{vmin:.3g}, {vmax:.3g}] rho/rho_bar"
-          + (" (auto percentiles)" if args.vmin is None and args.vmax is None else ""))
-    print(f"streams (central plane): max {t['@streams_max']:g}  multi-stream fraction {t['@multi_stream_fraction']:.4f}")
+    print(f"density / mean: min {t['@density_min']:.3e}, max {t['@density_max']:.3e}, mean {t['@density_mean']:.4f}; "
+          f"drawn from {vmin:.3g} to {vmax:.3g}")
+    print(f"streams: max {t['@streams_max']:g}, multi-stream fraction {t['@multi_stream_fraction']:.4f}")
 
     base = args.out or args.prefix.with_name(args.prefix.name + "_pointeval_panels.png")
     where = f"{side['axis']} = {side['center']:g} Mpc" + (f", {side['thickness']:g} Mpc thick" if args.project == "slab" else "")
@@ -119,7 +108,7 @@ def main() -> None:
             # flip: same origin='lower' as the figure. A COPY: matplotlib < 3.9 hands the reversed view to PIL,
             # which refuses a non-C-contiguous array (CI's numpy 1.26 set)
             plt.imsave(out, np.ascontiguousarray(rgba[::-1]))
-            print(f"wrote {out}  ({side['nu']} x {side['nv']} px, pixel-exact, no decorations)")
+            print(f"{out}  ({side['nu']} x {side['nv']} pixels)")
         return
 
     for name in panels:
@@ -136,8 +125,7 @@ def main() -> None:
         out = base.with_name(f"{base.stem}_{name}{base.suffix}")
         dpi = args.dpi or native_dpi(ax, side["nu"])
         style.save_figure(fig, out, dpi)
-        print(f"wrote {out}  ({dpi} dpi, {side['nu']} x {side['nv']} pixels, slab {side['axis']} = {side['center']:g} "
-              f"+/- {side['thickness'] / 2:g}, {side['planes']} planes)")
+        print(f"{out}  ({dpi} dpi, {side['nu']} x {side['nv']} pixels)")
 
 
 if __name__ == "__main__":

@@ -163,7 +163,7 @@ def t_size_function_figure():
                                       out / "population_size_function.png")
     assert {f.name for f in out.glob("*.p*")} >= {f"population_size_function_{k}.{e}" for k in ("cumulative", "differential", "against_theory")
                                                   for e in ("png", "pdf")}, list(out.iterdir())
-    assert "'delta08' is not in these catalogues" in buf.getvalue(), buf.getvalue()[:300]
+    assert "no delta08 radius in these catalogues" in buf.getvalue(), buf.getvalue()[:300]
     assert sf["size_function_rv"] == "crossing" and sf["size_function_model"] == "vdn"
     for s in (50, 99):
         assert sf[f"size_function_{s}_theory_dn_dlnr"].shape == sf["size_function_theory_r_mpc"].shape
@@ -269,8 +269,8 @@ def t_crossbox_shapes():
     out = Path(_FIGS_TMP) / "xb"
     out.mkdir(parents=True, exist_ok=True)
     results = [_crossbox_result("TNG100-3-Dark", 110.7, 1), _crossbox_result("TNG300-3-Dark", 302.6, 2)]
-    args = Namespace(smooth_mpc=2.1625, method="ps")
-    figures = {f"crossbox_ps_{xb.sigma_tag(args.smooth_mpc)}_z0.00_{k}" for k in ("sizes", "ellipticity")}     # (no stacks here)
+    args = Namespace(smooth_mpc=2.1625, method="ps", prefix=None)
+    figures = {f"crossbox_TNG100-3-Dark+TNG300-3-Dark_ps_{xb.sigma_tag(args.smooth_mpc)}_z0.00_{k}" for k in ("sizes", "ellipticity")}     # (no stacks here)
     drawn = xb.draw(results, 0.0, args, out)
     assert {Path(f).stem for f in drawn} == figures and all(Path(f).is_file() for f in drawn), drawn
     lines = xb.summary_lines(results)
@@ -285,7 +285,7 @@ def t_crossbox_shapes():
         xb.load(stale)
         raise AssertionError("an old .npz was loaded")
     except ValueError as e:
-        assert "older version" in str(e) and "without --replot" in str(e), e
+        assert "older version" in str(e) and "measure" in str(e), e
 
 
 # ---------------------------------------------------------------- analyze.py

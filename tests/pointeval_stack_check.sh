@@ -15,6 +15,8 @@
 #       the counts and classes exactly; stopped after 7 slices and resumed, on one thread, or with other planes and
 #       partitions held it gives the same stack; counts above the cap go to the overflow file; a field it does not make,
 #       '--window-runs' and too little memory take the window runs
+#   E8  the time of each finished stack is kept, by the way it was made, for the app's expected times; not of one that
+#       found its tessellations built
 # Usage: tests/pointeval_stack_check.sh [--no-build]
 
 set -euo pipefail
@@ -29,9 +31,10 @@ rm -rf "${TMP}"
 mkdir -p "${TMP}"
 CACHE="$(mktemp -d "${TMPDIR:-/tmp}/dtfe-stack-tess.XXXXXX")"   # a local, non-synced volume, as the cache needs
 trap 'rm -rf "${CACHE}"' EXIT
+export LAMINA_CACHE_DIR="${TMP}/lamina"
 SNAP="${TMP}/snap.hdf5"
-TOOL=(./lamina stack --combined "${SNAP}" --mpc-unit 1 --padding 15 --cache "${CACHE}"
-      --binary "${PS_BIN}" --no-caffeinate)
+BARE=(./lamina stack --combined "${SNAP}" --mpc-unit 1 --padding 15 --binary "${PS_BIN}" --no-caffeinate)
+TOOL=("${BARE[@]}" --cache "${CACHE}")
 
 echo "============================================================"
 echo " stack tool: point and exact methods"
@@ -56,8 +59,11 @@ ref() {  # $1 = output root, $2 = grid "nx ny nz", rest = fields and switches
     die_on_failed_run "$rc" "${out}.log"
 }
 echo ">> full exact grids (64x64x32 every field, 32x64x64 density): the references, and the cached partitions"
+# (E1 asks for the bytes: the window runs cut every tetrahedron by itself, so this one must too)
+export LAMINA_MESH_DEPOSIT=0
 ref "${TMP}/ref" "64 64 32" --field density_a velocity_a dispersion_a gradient_a --ps-caustics --face-gradient \
     --ps-no-mass-flux --ps-no-stream-average
+unset LAMINA_MESH_DEPOSIT
 ref "${TMP}/ref2" "32 64 64" --field density_a --ps-caustics
 
 ALL=(density streams caustic velocity dispTrace velDiv)
@@ -138,6 +144,10 @@ sweep Vy --axis y --nu 32 --slices 32 --window 50 100 25 75 --range 25 75
 sweep Vc LAMINA_STACK_STREAMS_CAP=1 --nu 64 --slices 32 --fields density streams
 agrep "E7 the log says how many counts went to the overflow file" "above 1 .exact in the .over file" "${TMP}/Vc.log"
 sweep Vw --nu 64 --slices 32 --window-runs --max-slices 2
+for f in speed accuracy; do sweep "Vf_${f}" --nu 64 --slices 32 --favor "${f}"; done
+check_ok "E7 '--favor' of an older script is accepted and changes nothing" \
+    "$(for f in speed accuracy; do has "${TMP}/Vf_${f}.log" "Device: the CPU" && has "${TMP}/Vf_${f}.log" "${SW} 32 slices" \
+         && cmp -s "${TMP}/V/density.f32" "${TMP}/Vf_${f}/density.f32" || exit 0; done; echo 1)"
 sweep Vm LAMINA_MEM_BUDGET_GB=0.01 --nu 64 --slices 32
 sweep Vq LAMINA_MEM_BUDGET_GB=0.001 --nu 64 --slices 32 --max-slices 1
 why="it would take"   # (the sweep is of the single-precision programs: the double ones always leave the stack to the window runs)
@@ -146,6 +156,18 @@ agrep "E7 with too little memory the window runs make the stack" "the sweep cann
 agrep "E7 ... and where it does not even hold the particles they are not read" "the sweep cannot make this stack: it keeps all the particles" "${TMP}/Vq.log"
 check_ok "E7 --window-runs makes no sweep, nor do other fields" \
     "$(! has "${TMP}/Vw.log" "${SW}" && ! has "${TMP}/E1a.log" "${SW}" && echo 1 || echo 0)"
+echo ">> E8: a stack of points and one of window runs, each with a cache of its own, then again with the tessellations there"
+mv "${LAMINA_CACHE_DIR}/run-times.jsonl" "${LAMINA_CACHE_DIR}/run-times.jsonl.E7"
+for n in 1 2; do
+    set +e
+    { "${BARE[@]}" --cache "${CACHE}/points" --nu 64 --slices 32 --partition 2 --max-slices 1 -o "${TMP}/T${n}" \
+      && "${BARE[@]}" --cache "${CACHE}/runs" --method exact --window-runs --nu 64 --slices 32 --max-slices 2 -o "${TMP}/U${n}"; } \
+        > "${TMP}/E8${n}.log" 2>&1
+    rc=$?
+    set -e
+    die_on_failed_run "$rc" "${TMP}/E8${n}.log" "lamina stack"
+done
+mv "${LAMINA_CACHE_DIR}/run-times.jsonl" "${LAMINA_CACHE_DIR}/run-times.jsonl.E8"
 ref "${TMP}/refx" "32 64 64" --field density_a --ps-caustics
 ref "${TMP}/refy" "64 64 64" --field density_a --ps-caustics
 
@@ -155,6 +177,7 @@ check_ok "E5 a sidecar without 'method' goes on as a point stack" "$([ "$rcp2" -
 
 set +e
 "${PY}" - "${TMP}" <<'PY'
+import json
 import sys
 from pathlib import Path
 import numpy as np
@@ -259,6 +282,16 @@ Vm = PointStack(tmp / "Vm")
 ok("E7 the stack made with too little memory is the window runs'", Vm.complete
    and np.allclose(np.asarray(Vm.array("density"), float), np.asarray(E.array("density"), float), rtol=5e-7, atol=0)   # (other runs)
    and np.array_equal(np.asarray(Vm.array("streams")), np.asarray(E.array("streams"))))
+def stacks(name):
+    kept = [t for t in map(json.loads, (tmp / "lamina" / f"run-times.jsonl.{name}").read_text().splitlines()) if t["kind"] == "stack"]
+    return kept, [t["like"].split(",")[0] for t in kept]
+kept, ways = stacks("E7")
+whole = [t for t in kept if t["like"].startswith("one sweep") and t["cells"] == 32 * 64 * 64]
+sweeps = real is np.float32              # (the double programs leave every stack to the window runs)
+ok(f"E8 {len(whole)} times of whole sweeps kept", bool(whole) == sweeps and all(t["peak_gb"] > 0 for t in whole)
+   and all(t["seconds"] > 0 and t["particles"] > 0 and t["machine"] and "density" in t["fields"] for t in kept))
+ways = stacks("E8")[1]
+ok(f"E8 a stack that found its tessellations built is not kept: {', '.join(ways)}", ways == ["points", "runs of slices"])
 sys.exit(1 if fails else 0)
 PY
 rc=$?

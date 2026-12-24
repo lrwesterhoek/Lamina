@@ -5,6 +5,7 @@ shows one thing and is saved on its own, as a PNG and a PDF. Also the colour nor
 
 from __future__ import annotations
 
+import os
 from pathlib import Path
 
 import matplotlib as mpl
@@ -36,7 +37,7 @@ MAP_LABELS = {
     'dispersion_tensor': 'dispersion tensor |σ²| [(km/s)²]',
     'sigma': 'velocity dispersion σ [km/s]',
     'streams': 'stream count',
-    'caustic': 'caustic (fold) cells',
+    'caustic': 'fold cells',
     'potential': 'potential φ (grid units)',
 }
 MAP_CMAPS = {'density': 'magma', 'dispersion': 'magma', 'dispersion_tensor': 'magma', 'sigma': 'magma', 'probability': 'magma',
@@ -81,13 +82,19 @@ def at_redshift(z: float | None) -> str:
 def save_figure(fig, path: str | Path, dpi: float | None = None, alone: bool | None = None) -> None:
     """Save a figure to 'path' (its folder made first) at 'dpi' (None: config.DPI, read at call time) and close it: a PNG
     with every other format of config.FIGURE_FORMATS beside it, but 'alone' (default) where a finer 'dpi' than config.DPI
-    shows every cell of a map (a PDF of those would only be a huge image). Every figure script saves through here."""
+    shows every cell of a map (a PDF of those would only be a huge image). Each file is written beside its name and then
+    renamed: a drawing that is stopped leaves the older figure whole. Every figure script saves through here."""
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
     dpi = config.DPI if dpi is None else dpi
     alone = dpi > config.DPI if alone is None else alone
     for ext in config.FIGURE_FORMATS if path.suffix == ".png" and not alone else (path.suffix[1:],):
-        fig.savefig(path.with_suffix(f".{ext}"), dpi=dpi, bbox_inches="tight")
+        part = path.with_name(f".{path.stem}.{ext}.{os.getpid()}")
+        try:
+            fig.savefig(part, format=ext, dpi=dpi, bbox_inches="tight")
+            part.replace(path.with_suffix(f".{ext}"))
+        finally:
+            part.unlink(missing_ok=True)
     plt.close(fig)
 
 

@@ -3,29 +3,38 @@ launcher's Python (tests/reference/gui/app_run.py RunMixin, runspec.parse_progre
   * progress: thousands of random output lines built from the pieces the run scripts, wget, lamina merge and lamina
     stack print (partition progress, snapshots, downloads, merge chunks, problem words, the pipeline's plan, a
     simulation's header, a stack's slices) and from near misses of each: what 'lamina job progress' reads in each line,
-    the line as the log keeps it (progress fragments taken out) and whether it is blank; the clock texts;
+    the line as the log keeps it (progress fragments taken out) and whether it is blank;
   * the app: the same jobs run by the Qt app (lamina-app --run-steps) and by the PySide6 launcher (MainWindow._begin):
     steps that print progress, fail, are skipped after a failed step, cannot start, write a run log (the run-log
-    contract: '.partial', then the log or '.failed'), and a step stopped mid-run; the log text, the status, the
-    snapshot label, the progress bar (range, value, format), the ETA label, the failure banner and the run-log files.
+    contract: '.partial', then the log or '.failed'), and a step stopped mid-run; the commands run, the progress bar's
+    numbers and the run-log files; saved queues: which jobs run, their commands and states;
+  * the app alone: the running job in the status bar, closing during a job, the log's problem lines, a refused demo;
+  * words: the log, the status, the labels, the banners and the Queue tab of all these, as in
+    tests/golden/app/py_lamina_jobrun_test.json (_app_golden.py).
 Usage:  python3 tests/py_lamina_jobrun_test.py      (exit 0 = pass; needs ./lamina, the app part needs ./lamina-app)"""
 import json
 import os
 import random
 import re
+import shlex
 import shutil
 import subprocess
 import sys
+import threading
+import time
 from pathlib import Path
 
+from _app_golden import AppGolden, plain_env, plain_home
 from _harness import REPO, Skip, check, hide_dtfe_runs, setup, summary
 
 TMP = Path(setup("lamina_jobrun_", paths=("python", "tests/reference/gui", "tests"), mpl_agg=True))
 hide_dtfe_runs(TMP)                      # a run of the machine's own is not part of these checks
+plain_home(TMP)                          # (nor what its owner's home folder holds)
 LAMINA = Path(os.environ.get("LAMINA_BIN") or REPO / "lamina")
 APP = Path(os.environ.get("LAMINA_APP_BIN") or REPO / "lamina-app")
 os.environ.pop("LAMINA_DATA_ROOT", None)
 
+import _job_reports  # noqa: E402
 import runspec as rs  # noqa: E402
 import _reference_patches  # noqa: E402
 
@@ -74,15 +83,16 @@ def as_json(x):
     return json.loads(json.dumps(x))
 
 
+def lamina_progress(what):
+    out = subprocess.run([str(LAMINA), "job", "progress"], input=json.dumps(what), capture_output=True, text=True)
+    assert out.returncode == 0, out.stderr[-400:]
+    return json.loads(out.stdout)
+
+
 def t_progress():
     rng = random.Random(7)
     texts = [random_text(rng) for _ in range(4000)] + PIECES
-    numbers = [0, 0.4, 0.5, 1.5, 2.5, 59.4, 59.5, 60, 599.5, 3599.4, 3599.5, 3600, 7325.7, 86399.9, 360000, -3]
-    numbers += [rng.uniform(0, 200000) for _ in range(200)]
-    out = subprocess.run([str(LAMINA), "job", "progress"], input=json.dumps(texts + numbers), capture_output=True,
-                         text=True)
-    assert out.returncode == 0, out.stderr[-400:]
-    got = json.loads(out.stdout)
+    got = lamina_progress(texts)
     bad = []
     for t, g in zip(texts, got):
         want = {"info": as_json(rs.parse_progress(t)), "strip": rs.PROGRESS.sub("", t),
@@ -94,10 +104,12 @@ def t_progress():
             ("snapshot", "total", "snapshot_finished", "downloaded", "chunk", "problem", "planned", "sim", "slices")}
     assert min(hits.values()) > 20, hits
     print(f"        lines with each: {hits}")
-    import app as A
-    want = [[A.clock_text(s), A.took_text(s)] for s in numbers]
-    diff = [(n, g, w) for n, g, w in zip(numbers, got[len(texts):], want) if g != w]
-    assert not diff, diff[:4]
+
+
+def t_clock():
+    numbers = [0, 0.4, 0.5, 1.5, 2.5, 59.4, 59.5, 60, 599.5, 3599.4, 3599.5, 3600, 7325.7, 86399.9, 360000, -3]
+    words.say("times of a running and of a finished job",
+              [f"{n} s: {going}, {took}" for n, (going, took) in zip(numbers, lamina_progress(numbers))])
 
 
 # ---------------------------------------------------------------------------------------------------- the app
@@ -119,6 +131,10 @@ echo 'Processing snapshot 1'
 echo '[partitions 2/2 | 100%] elapsed 1s, done'
 echo 'Processing snapshot 2'
 """
+BATCHES = r"""
+echo 'PS-DTFE processing complete: 2 processed, 0 skipped, 1 failed.'
+echo 'PS-DTFE processing complete: 1 processed, 1 skipped, 0 failed, 3 up to date.'
+"""
 
 
 def jobs(tmp):
@@ -135,6 +151,7 @@ def jobs(tmp):
         ("progress as a Grids job", "grids", [S("grids", PRINTS)], "", []),
         ("pipeline plan", "plots", [S("pipeline", PLAN, env={"A": "1", "B C": "x y"})], "", []),
         ("two steps", "plots", [S("first", "echo one"), S("second", PLAN)], "", []),
+        ("two batches of snapshots", "plots", [S("first", BATCHES), S("second", BATCHES)], "", []),
         ("fail, skip, cannot start", "plots",
          [S("download", "echo Error downloading x; exit 4"), S("merge", "echo never", after="download"),
           {"label": "ghost", "argv": [str(tmp / "no such program")], "env": {}}, S("last", "echo fine")], "", []),
@@ -159,13 +176,18 @@ def files_of(paths):
     return out
 
 
-def app_texts(tmp, name, tab, steps, stop_when):
+def commands(log):
+    """The first line of each command that a log says was run."""
+    return [ln for ln in log.splitlines() if ln.startswith("$ ")]
+
+
+def app_texts(tmp, name, tab, steps, stop_when, env=None):
     spec = {"steps": steps, "stop_when": stop_when}
     if tab == "grids":
         spec.update(grids_sim="TNG-A", total_snaps=2, total_known=True)
     f = tmp / "spec.json"
     f.write_text(json.dumps(spec))
-    env = dict(os.environ, QT_QPA_PLATFORM="offscreen", LAMINA_GUI_NO_NOTIFY="1", LAMINA_REPO=str(REPO))
+    env = env or dict(os.environ, QT_QPA_PLATFORM="offscreen", LAMINA_GUI_NO_NOTIFY="1", LAMINA_REPO=str(REPO))
     out = subprocess.run([str(APP), "--run-steps", str(f)], capture_output=True, text=True, env=env, timeout=120)
     assert out.returncode == 0, (name, out.stderr[-500:])
     return json.loads(out.stdout.strip().splitlines()[-1])
@@ -196,10 +218,7 @@ def python_texts(qa, w, tmp, name, tab, steps, stop_when):
             stopped = True
         spin(50)
     b = w.bar
-    return {"log": w.log.toPlainText(), "status": w.status.text(), "snap_label": w.snap_label.text(),
-            "eta": w.eta.text(), "bar": [b.minimum(), b.maximum(), b.value(), b.format(), b.text()],
-            "banner": "" if w.banner.isHidden() else w.banner_text.text(), "last_log_path": w._last_log_path,
-            "clock": w.clock.text()}
+    return {"log": w.log.toPlainText(), "bar": [b.minimum(), b.maximum(), b.value()], "last_log_path": w._last_log_path}
 
 
 def t_app(qa, w, tmp):
@@ -219,16 +238,127 @@ def t_app(qa, w, tmp):
             files[0].write_text("OLD")
         want = python_texts(qa, w, tmp, name, tab, steps, stop_when)
         want_files = files_of(files)
-        for d in (got, want):
-            assert d["clock"].startswith("took "), (name, d["clock"])
-            d.pop("clock")
-            # QProcess's words for a program that cannot start differ between Qt versions (6.4: 'execve: ...',
-            # 6.12: 'Child process set up failed: execve: ...')
-            d["log"] = d["log"].replace("Child process set up failed: ", "")
+        got, want = ({"commands": commands(d["log"]), "bar": d["bar"][:3], "last_log_path": d["last_log_path"]} for d in (got, want))
         if got != want or got_files != want_files:
             bad.append((name, {k: (got[k], want[k]) for k in got if got[k] != want[k]},
                         (got_files, want_files) if got_files != want_files else ""))
     assert not bad, "\n".join(repr(b) for b in bad)
+
+
+def panel_lines(d):
+    """The run panel after a job, as lines of the golden file (the program's own traceback and the clock left out)."""
+    log = re.sub(r"Traceback \(most recent[\s\S]*?(?=\n\n|\Z)", "(the program's traceback)", d["log"])
+    assert d["clock"].startswith("took ") or not d["bar"][2], d["clock"]
+    return ([f"log | {ln}" for ln in log.splitlines()]
+            + [f"{name}: {d[k]}" for k, name in (("status", "status"), ("snap_label", "count"), ("banner", "banner")) if d[k]]
+            + [f"bar: {d['bar'][4]}"])
+
+
+def t_panel_words(tmp):
+    env = plain_env(tmp, LAMINA_GUI_NO_NOTIFY=1)
+    for name, tab, steps, stop_when, _files in jobs(tmp):
+        words.say(f"run panel: {name}", panel_lines(app_texts(tmp, name, tab, steps, stop_when, env)))
+
+
+# a step that starts a program of its own (its pid in a file) and waits for it, as the run scripts do
+LONG = """echo 'Processing snapshot 4'; echo '[partitions 3/8 | 37%] elapsed 3s, ETA ~5s'
+sleep 60 & echo $! > "{pid}"; echo READY; wait $!"""       # (the step ends as its program does, whichever of the two Stop reaches first)
+
+
+def app_run(tmp, script, repo=None, **spec):
+    f = tmp / "spec.json"
+    bash = (shutil.which("bash") or "bash") if sys.platform == "win32" else "bash"
+    steps = [{"label": "long", "argv": [bash, "-c", script], "tee": str(tmp / "own.runlog")}]
+    f.write_text(json.dumps({"steps": steps, **spec}))
+    env = plain_env(tmp, LAMINA_GUI_NO_NOTIFY=1, **({"LAMINA_REPO": repo} if repo else {}))
+    out = subprocess.run([str(APP), "--run-steps", str(f)], capture_output=True, text=True, env=env, timeout=120)
+    assert out.returncode == 0, (spec, out.returncode, out.stderr[-500:])
+    return json.loads(out.stdout.strip().splitlines()[-1])
+
+
+def alive(pid):
+    r = subprocess.run(["ps", "-o", "stat=", "-p", str(pid)], capture_output=True, text=True).stdout.strip()
+    return bool(r) and not r.startswith("Z")
+
+
+def t_stop_anywhere(tmp):
+    """A job while Explore is shown: the status bar has its name, bar, time left and Stop, there and in the Run menu; the
+    window closed: a question first ('no' lets the job go on), then the job is stopped as Stop does, with every program it
+    started, and only then the window goes. Its log is a stopped run's, also where the script ends with status 0."""
+    pid = tmp / "pid"
+    said = []
+    for by, tab, trap in (("strip", 4, ""), ("menu", 4, "trap 'exit 0' TERM; "), ("close", 1, "")):
+        pid.unlink(missing_ok=True)
+        got = app_run(tmp, trap + LONG.format(pid=pid), title="Grids of A", tab=tab, stop_when="\nREADY", stop_by=by)
+        left = got["strip"].pop("time")
+        assert left and got["strip"] == {"shown": True, "name": "Grids of A", "bar": [0, 8, 3], "stop": True}, (by, got["strip"])
+        assert got["tab"] == tab and not got["after"]["shown"], (by, got)
+        words.say(f"status bar during a job, stopped by {by}", [f"time left: {left}", f"status after it: {got['status']}"])
+        assert not alive(int(pid.read_text())), f"{by}: the program the step started is still there"
+        assert got["last_log_path"].endswith(".runlog.failed") and not (tmp / "own.runlog").exists(), (by, got["last_log_path"])
+        if by == "close":                               # [window gone, job going] after no, after yes
+            assert got["closed"] == [[False, True], [True, False]], got["closed"]
+        said.append(by)
+    return ", ".join(said)
+
+
+def t_time_left(tmp):
+    """The time left beside a job's name: the running snapshot's own while it says one, a snapshot that was up to date not
+    in the mean of the others, and the time that passed once the last one takes longer than they did."""
+    first = "echo 'Processing snapshot 4...'; {}; echo 'Processing snapshot 5...'; "
+    eta = "echo '[partitions 1/100 | 1%] elapsed 12s, ETA ~20m 5s'; "
+    said = []
+    for what, total, script, want in (
+            ("its own", 2, first.format("sleep 1") + eta + "sleep 2.5; ", r"~20 min left$"),
+            ("skipped", 3, first.format("echo '  Snapshot 4 up to date'") + "sleep 4; echo 'Processing snapshot 6...'; ", r"~[34] s left$"),
+            ("too long", 2, first.format("sleep 1") + "sleep 2.5; ", r"0:0[3-9]\b")):
+        got = app_run(tmp, script + "echo READY; sleep 60", title="Grids of A", tab=4, stop_when="\nREADY", stop_by="strip",
+                      total_snaps=total, total_known=True, grids_sim="A")["strip"]["time"]
+        assert re.match(want, got), (what, got)
+        said.append(got)
+    return ", ".join(said)
+
+
+def t_stack(tmp):
+    """A slice stack's own output, as the app reads it: the slices written, of the whole stack also where it goes on with one,
+    and the time left; those lines move the bar and stay out of the log."""
+    if not (REPO / "PS-DTFE").is_file():
+        raise Skip("PS-DTFE is not built")
+    snap, out = tmp / "stack.hdf5", tmp / "a stack"
+    subprocess.run([str(LAMINA), "demo-snapshot", "--n", "16", "--out", str(snap)], check=True, capture_output=True)
+    argv = [str(LAMINA), "stack", "--combined", str(snap), "--method", "exact", "--nu", "16", "--slices", "16", "--fields", "density",
+            "--slices-per-run", "4", "--no-voids", "--cache", str(tmp / "stack cache"), "-o", str(out)]
+    env = plain_env(tmp, LAMINA_VERBOSE=1, LAMINA_GUI_NO_NOTIFY=1)
+    first = subprocess.run([*argv, "--max-slices", "4"], check=True, capture_output=True, text=True, env=env).stdout.splitlines()
+    got = [g["info"] for g in lamina_progress(first)]
+    seen = [(*g["slices"], bool(g["slices_eta"])) for g in got if "slices" in g]
+    assert seen == [(k, 16, k < 4) for k in range(1, 5)], (seen, first)
+    more = "LAMINA_VERBOSE=1 " + shlex.join([*argv, "--max-slices", "4"]) + "; echo READY; sleep 60"
+    d = app_run(tmp, more, title="Stack", tab=4, stop_when="\nREADY", stop_by="strip")
+    assert d["strip"]["bar"] == [0, 16, 8] and "8/16 slices written" in d["log"], (d["strip"], d["log"])
+    assert not re.search(r"^slices \d", d["log"], re.M), d["log"]
+    verbose = subprocess.run([*argv[:-1], str(tmp / "another stack")], check=True, capture_output=True, text=True,
+                             env={**env, "LAMINA_VERBOSE": "2"}).stdout.splitlines()
+    assert [g["info"]["slices"] for g in lamina_progress(verbose) if "slices" in g["info"]][-1] == [16, 16], verbose
+
+
+def t_problems(tmp):
+    """The log's '!' and the status text's link stop at the lines the status counts, and at no other."""
+    lines = ["warning: thin", "MISMATCH in chunk 3", "it failed once", "Problem: Can't find x", "x: NOT deleting the parts"]
+    (tmp / "problems.txt").write_text("\n".join(lines) + "\n")
+    got = app_run(tmp, f'cat "{tmp / "problems.txt"}"', problems=4)
+    assert got["link"], got["status"]
+    words.say("status after a job with three problem lines", got["status"])
+    assert got["problems"] == [lines[1], lines[3], lines[4], lines[1]], got["problems"]
+
+
+def t_demo_refused(tmp):
+    """The demo without the programs: why it did not start, and the next job does not open it."""
+    empty = tmp / "no programs"
+    empty.mkdir(exist_ok=True)
+    got = app_run(tmp, "true", repo=empty, demo=True)
+    assert not got["demo"]["running"] and got["demo"]["banner"] and got["tab"] != 4, (got["demo"], got["tab"])
+    words.say("the demo without the programs", [f"banner: {got['demo']['banner']}", f"status after the next job: {got['status']}"])
 
 
 # ---------------------------------------------------------------------------------------------------- the queue
@@ -242,6 +372,13 @@ def queue_root(tmp):
         (d / f"combined_{n:03d}.hdf5").write_bytes(b"")
     for ext in ("a_den", "a_vel"):
         (root / "TNG50" / "TNG50-3-Dark" / "snapdir_004" / f"ps_output.{ext}").write_bytes(b"")
+    bare = root / "TNG50" / "TNG50-4-Dark" / "snapdir_004" / "combined_004.hdf5"          # (without initial positions)
+    if not bare.exists():
+        import h5py
+        bare.parent.mkdir(parents=True)
+        subprocess.run([str(LAMINA), "demo-snapshot", "--n", "8", "--out", str(bare)], check=True, capture_output=True)
+        with h5py.File(bare, "r+") as h:
+            del h["PartType1/InitialCoordinates"]
     return root
 
 
@@ -273,42 +410,72 @@ def random_entries(rng, root):
     return out
 
 
-def t_queue_entries(w, tmp):
-    import app  # noqa: F401  (the launcher's app module loaded, as the queue tab runs in it)
-    rng = random.Random(11)
-    root = queue_root(tmp)
-    entries = random_entries(rng, root)
+def lamina_queue(entries, env):
     pr = subprocess.run([str(LAMINA), "job", "queue", "--python", rs.PYTHON], input=json.dumps(entries),
-                        capture_output=True, text=True, timeout=300, env={**os.environ, "LAMINA_REPO": str(REPO)})
+                        capture_output=True, text=True, timeout=300, env=env)
     assert pr.returncode == 0, pr.stderr[-500:]
-    got = json.loads(pr.stdout)
-    want_jobs = []
+    return json.loads(pr.stdout)
+
+
+def t_queue_entries(tmp):
+    import app  # noqa: F401  (the launcher's app module loaded, as the queue tab runs in it)
+    entries = random_entries(random.Random(11), queue_root(tmp))
+    got = lamina_queue(entries, {**os.environ, "LAMINA_REPO": str(REPO)})
+    want = []
     for e in entries:
         try:
-            want_jobs.append(rs.QueuedJob.from_dict(e))
+            want.append(rs.QueuedJob.from_dict(e))
         except (TypeError, ValueError):
-            want_jobs.append(None)
-    oks = [g["ok"] for g in got["entries"]]
-    assert oks == [j is not None for j in want_jobs], "which entries read"
-    jobs_ = [j for j in want_jobs if j is not None]
-    w.queue = jobs_
-    w._refresh_queue()
-    bad = []
-    got_ok = [g for g in got["entries"] if g["ok"]]
-    for r, (g, j) in enumerate(zip(got_ok, jobs_)):
-        w.q_list.setCurrentRow(r)
-        want = {"dict": as_json(j.to_dict()), "line": w.q_list.item(r).text(), "tip": w.q_list.item(r).toolTip(),
-                "detail": w.q_detail.toPlainText()}
-        g = {k: g[k] for k in want}
-        if g != want:
-            bad.append((r, {k: (g[k], want[k]) for k in want if g[k] != want[k]}))
-    w.queue = []
-    w._refresh_queue()
-    from collections import Counter
-    counts = ", ".join(f"{v} {k}" for k, v in Counter(j.state for j in jobs_).items())
-    assert got["counts"] == counts and got["next_waiting"] == rs.next_waiting(jobs_), (got["counts"], counts)
-    assert not bad, f"{len(bad)} of {len(jobs_)} differ: {bad[:2]!r}"
-    print(f"        {len(jobs_)} of {len(entries)} entries read; states {counts}")
+            want.append(None)
+    assert [g["ok"] for g in got["entries"]] == [j is not None for j in want], "which entries read"
+    read = [j for j in want if j is not None]
+    for g, j in zip([g for g in got["entries"] if g["ok"]], read):
+        a, b = g["dict"], as_json(j.to_dict())
+        assert (a["kind"], a["title"], a["state"]) == (b["kind"], b["title"], b["state"]), (a, b)
+        diff = _job_reports.settings_differ({a["kind"]: a["spec"]}, {b["kind"]: b["spec"]})
+        assert not diff, (a["title"], diff[:3])
+    assert got["next_waiting"] == rs.next_waiting(read), got["next_waiting"]
+    print(f"        {len(read)} of {len(entries)} entries read")
+
+
+def t_queue_kept(tmp):
+    """A job of the Grids tab in the queue keeps every setting of its own; one that an older version queued runs as it did then: its
+    tessellations kept, an own file's run alone and with every stream average."""
+    base = {"grid": 256, "fields": ["density_a"], "quality": "fast", "run_mode": "gentle", "caustic_cusps": True, "start_over": True,
+            "scratch_dir": "/s", "tess_folder": "/t", "keep_tess": True, "brick_grids": False, "mean_field_extra": "potential",
+            "stream_twins": "shear", "density_weighted": "velocity", "output_prefix": "p", "advanced": {"partition": 2, "nsub": 3}}
+    full = {"grids": {**base, "sim": "A", "snapshots": [4], "slice_plane": "/x/p.bin"},
+            "pipeline": {**base, "sims": ["A", "B"], "snapshots": [4, 50], "slice": True, "nu": 1024, "axis": "x", "center": "3", "planes": 3,
+                         "thickness": 1.5, "window": "1 2 3 4", "maps": {"smooth_px": 2.0}},
+            "custom": {**{k: v for k, v in base.items() if k != "output_prefix"}, "input_file": "/x/y.hdf5", "output_dir": "/o", "output_name": "n",
+                       "elements": "quadratic", "lattice_sites": "ids", "cell_streams": 8, "flat_tets": True, "window": [1, 2, 1, 2, 1, 2], "after_steps": True}}
+    jobs = {}
+    for kind, spec in full.items():
+        pr = subprocess.run([str(LAMINA), "job", kind], input=json.dumps([spec]), capture_output=True, text=True, env=plain_env(tmp))
+        assert pr.returncode == 0, pr.stderr
+        jobs[kind] = json.loads(pr.stdout)[0]["dict"]
+        lost = {k: v for k, v in spec.items() if jobs[kind].get(k, True) != v and k != "maps"}
+        assert not lost, (kind, lost)
+    entries = [{"kind": k, "spec": d, "title": k, "state": "waiting", "note": ""} for k, d in jobs.items()]
+    for got in lamina_queue(entries, plain_env(tmp))["entries"]:
+        kind = got["dict"]["kind"]
+        assert got["dict"]["spec"] == jobs[kind], {k: (v, got["dict"]["spec"].get(k)) for k, v in jobs[kind].items() if got["dict"]["spec"].get(k) != v}
+    old = [{**e, "spec": {k: v for k, v in e["spec"].items() if k not in ("keep_tess", "after_steps", "stream_twins")}} for e in entries]
+    for got in lamina_queue(old, plain_env(tmp))["entries"]:
+        spec = got["dict"]["spec"]
+        if got["dict"]["kind"] == "custom":
+            assert spec["after_steps"] is False and spec["stream_twins"] == "all", spec
+        else:
+            assert spec["keep_tess"] is True, spec
+
+
+def t_queue_words(tmp):
+    got = lamina_queue(random_entries(random.Random(11), queue_root(tmp)), plain_env(tmp))
+    read = [g for g in got["entries"] if g["ok"]]
+    words.say("queue: how many", got["counts"])
+    words.messages("queue: rows", (g["line"] for g in read))
+    words.messages("queue: tips", (ln for g in read for ln in g["tip"].splitlines()))
+    words.messages("queue: details", (ln for g in read for ln in g["detail"].splitlines() if "=" not in ln.split(" ")[0]))
 
 
 def queue_jobs(root):
@@ -326,8 +493,10 @@ def queue_jobs(root):
     return [("stop on fail", mixed, {"stop_on_fail": True}),
             ("keep going", mixed, {"stop_on_fail": False}),
             ("unreadable and running", [E("grids", {"data_root": str(root / "missing"), "sim": sim, "snapshots": [4]},
-                                          "missing data root"),
+                                          "missing data folder, Fast"),
                                         E("plots", plot_none, "was running", "running")], {"stop_on_fail": False}),
+            ("no initial positions when its turn comes", [E("grids", {"data_root": str(root), "sim": "TNG50-4-Dark", "snapshots": [4], "grid": 16},
+                                                            "grids of 004")], {"stop_on_fail": False}),
             ("not started", mixed, {"start": False})]
 
 
@@ -354,16 +523,7 @@ def python_queue(qa, w, entries, opts):
     w._refresh_queue()
 
     def texts():
-        rows = []
-        keep = w.q_list.currentRow()
-        for r in range(w.q_list.count()):
-            w.q_list.setCurrentRow(r)
-            it = w.q_list.item(r)
-            rows.append({"text": it.text(), "tip": it.toolTip(), "color": it.foreground().color().name(),
-                         "detail": w.q_detail.toPlainText()})
-        w.q_list.setCurrentRow(keep)
-        return {"rows": rows, "tab": w.results.tabText(w.results.indexOf(w.queue_tab)), "start": w.q_start.text(),
-                "start_enabled": w.q_start.isEnabled()}
+        return {"states": [j.state for j in w.queue]}
     out = {"before": texts()}
     if opts.get("start", True):
         w.start_queue()
@@ -372,65 +532,149 @@ def python_queue(qa, w, entries, opts):
             idle = idle + 1 if (not w._queue_running and w.proc is None and w._job_t0 is None) else 0
             spin(50)
     out["after"] = texts()
-    out["panel"] = {"log": w.log.toPlainText(), "status": w.status.text()}
+    out["commands"] = commands(w.log.toPlainText())
     w.queue = []
     w._refresh_queue()
     return out
 
 
+def app_queue(tmp, entries, opts, env):
+    f = tmp / "queue.json"
+    f.write_text(json.dumps({"queue": entries, "wait": False, **opts}))
+    pr = subprocess.run([str(APP), "--run-queue", str(f)], capture_output=True, text=True, env=env, timeout=600)
+    assert pr.returncode == 0, pr.stderr[-800:]
+    return json.loads(pr.stdout.strip().splitlines()[-1])
+
+
+def native_env():
+    return dict(os.environ, QT_QPA_PLATFORM="offscreen", LAMINA_GUI_NO_NOTIFY="1", LAMINA_REPO=str(REPO), PYTHON=rs.PYTHON)
+
+
 def t_queue_runs(qa, w, tmp):
-    root = queue_root(tmp)
     bad = []
-    for name, entries, opts in queue_jobs(root):
-        f = tmp / "queue.json"
-        f.write_text(json.dumps({"queue": entries, "wait": False, **opts}))
-        env = dict(os.environ, QT_QPA_PLATFORM="offscreen", LAMINA_GUI_NO_NOTIFY="1", LAMINA_REPO=str(REPO),
-                   PYTHON=rs.PYTHON)
-        pr = subprocess.run([str(APP), "--run-queue", str(f)], capture_output=True, text=True, env=env, timeout=600)
-        assert pr.returncode == 0, (name, pr.stderr[-500:])
-        got = json.loads(pr.stdout.strip().splitlines()[-1])
-        got["panel"] = {k: got["panel"][k] for k in ("log", "status")}
+    for name, entries, opts in queue_jobs(queue_root(tmp)):
+        d = app_queue(tmp, entries, opts, native_env())
+        got = {k: {"states": [r["state"] for r in d[k]["rows"]]} for k in ("before", "after")}
+        got["commands"] = commands(d["panel"]["log"])
         want = python_queue(qa, w, entries, opts)
-        for d in (got, want):           # a finished job's note ends with how long it took
-            for part in ("before", "after"):
-                for row in d[part]["rows"]:
-                    for k in ("text", "tip", "detail"):
-                        row[k] = re.sub(r", took \d+(?:m \d+s|h \d+m| s)", ", took T", row[k])
         if got != want:
-            diff = {p: (got[p], want[p]) for p in got if got[p] != want[p]}
-            bad.append((name, diff))
+            bad.append((name, {p: (got[p], want[p]) for p in got if got[p] != want[p]}))
     assert not bad, "\n".join(repr(b)[:3000] for b in bad)
+
+
+def t_queue_run_words(tmp):
+    def lines(part):
+        out = [f"tab: {part['tab']}", f"button {part['button']}"]
+        for r in part["rows"]:                           # (a finished job's note ends with how long it took)
+            said = [f"- {r['text']}", f"    tip: {r['tip']}".replace("\n", " / "), *(f"    | {ln}" for ln in r["detail"].splitlines())]
+            out += [re.sub(r", took \d+(?:m \d+s|h \d+m| s)", ", took T", ln) for ln in said]
+        return out
+    first = None
+    for name, entries, opts in queue_jobs(queue_root(tmp)):
+        d = app_queue(tmp, entries, opts, plain_env(tmp, LAMINA_GUI_NO_NOTIFY=1))
+        words.say(f"queue, {name}: before", lines(d["before"]), beside=first)
+        first = first or f"queue, {name}: before"
+        words.say(f"queue, {name}: after", lines(d["after"]), beside=f"queue, {name}: before")
+        words.say(f"queue, {name}: run panel", panel_lines(d["panel"]) if opts.get("start", True) else d["panel"]["status"])
+
+
+def t_queue_by_itself(tmp):
+    """The queue without a press: an added job starts at once, the next after it; paused, it waits; a stopped or a failed
+    job pauses it while others wait, and can be run again; a single job ends with its own words; a simulation that runs
+    elsewhere is waited for."""
+    import numpy as np
+    root = queue_root(tmp)
+    ok = []
+    for k in range(3):
+        d = tmp / f"by itself {k}"
+        d.mkdir(exist_ok=True)
+        np.arange(32 ** 3, dtype=np.float32).tofile(d / "ps_output.a_den")
+        ok.append({"kind": "copies", "spec": {"root": str(d / "ps_output"), "title": f"run {k}"}, "title": "", "state": "waiting"})
+    bad = {"kind": "plots", "spec": {"data_root": str(root), "sim": "TNG50-3-Dark", "snapshots": [4], "sets": ["fields"]},
+           "title": "", "state": "waiting"}
+    idle, pause, resume = {"idle": True}, {"press": "Pause queue"}, {"press": "Resume queue"}
+
+    def go(name, do, queue=(), bin_=None, said=False, **opts):
+        env = plain_env(tmp, LAMINA_GUI_NO_NOTIFY="" if said else 1)
+        if bin_:
+            env["PATH"] = f"{bin_}{os.pathsep}{env['PATH']}"
+        d = app_queue(tmp, list(queue), {"start": False, "do": do, **opts}, env)["done"]
+        words.say(name, [f"{'/'.join(x['states']) or 'empty'}; {x['tab']}" + ("" if x["running"] else f"; {x['status']}") for x in d])
+        return [x["states"] for x in d]
+    W, R, D, F, S = "waiting", "running", "done", "failed", "stopped"
+    assert go("two jobs added, then one", [{"add": ok[0]}, {"add": ok[1]}, idle, {"add": ok[2]}, idle]) == [[R], [R, W], [D, D], [D, D, R], [D, D, D]]
+    assert go("paused first, then resumed", [pause, {"add": ok[0]}, {"add": ok[1]}, idle, resume, idle]) == [[], [W], [W, W], [W, W], [R, W], [D, D]]
+    assert go("paused while a job runs", [{"add": ok[0]}, pause, {"add": ok[1]}, idle, resume, idle]) == [[R], [R], [R, W], [D, W], [D, R], [D, D]]
+    assert go("a job that fails, another waiting", [{"add": bad}, {"add": ok[0]}, idle]) == [[R], [R, W], [F, W]]
+    assert go("a job started with Run, another added", [{"run": ok[0]}, {"add": ok[1]}, idle]) == [[], [W], [D]]
+    assert go("Stop, another waiting", [{"add": bad}, {"add": ok[0]}, {"stop": True}, idle]) == [[R], [R, W], [R, W], [S, W]]
+    assert go("Stop, nothing waiting", [{"add": bad}, {"stop": True}, idle, {"add": ok[0]}, idle]) == [[R], [R], [S], [S, R], [S, D]]
+    assert go("the last session's queue", [idle, resume, idle], ok[:2]) == [[W, W], [R, W], [D, D]]
+    first, again = {"row": 0}, {"press": "Run again"}
+    assert go("a failed job run again", [{"add": bad}, {"add": ok[0]}, idle, first, again, resume, idle]) == \
+        [[R], [R, W], [F, W], [F, W], [W, W], [R, W], [F, W]]
+    assert go("a stopped job run again, a finished one not", [{"add": bad}, {"stop": True}, idle, first, again, idle, {"add": ok[0]},
+                                                              idle, {"row": 1}, again]) == \
+        [[R], [R], [S], [S], [R], [F], [F, R], [F, D], [F, D], [F, D]]
+    # a pause that a job caused ends once no job waits, one the user chose stays; each says how many wait
+    noted = tmp / "noted bin" / ("osascript" if sys.platform == "darwin" else "notify-send")
+    noted.parent.mkdir(exist_ok=True)
+    noted.write_text(f"#!/bin/sh\necho \"$*\" >> '{tmp / 'noted.txt'}'\n")
+    noted.chmod(0o755)
+    gone = {"kind": "copies", "spec": {"root": str(tmp / "gone" / "ps_output"), "title": "gone"}, "title": "", "state": "waiting"}
+    remove = {"press": "Remove"}
+    assert go("a job that cannot start, another waiting, both removed", [{"add": ok[0]}, {"add": gone}, {"add": ok[1]}, idle, {"row": 2}, remove,
+                                                                        {"row": 1}, remove, {"add": ok[2]}, idle], bin_=noted.parent, said=True) == \
+        [[R], [R, W], [R, W, W], [D, "skipped", W], [D, "skipped", W], [D, "skipped"], [D, "skipped"], [D], [D, R], [D, D]]
+    until = time.monotonic() + 20                        # (the notification is a process of its own)
+    while not (tmp / "noted.txt").is_file() and time.monotonic() < until:
+        time.sleep(0.1)
+    assert "Queue paused" in (tmp / "noted.txt").read_text() and "could not start" in (tmp / "noted.txt").read_text()
+    assert go("paused, two jobs added and removed", [pause, {"add": ok[0]}, {"add": ok[1]}, remove, remove, {"add": ok[2]}]) == \
+        [[], [W], [W, W], [W], [], [W]]
+    elsewhere = tmp / "beside" / "lamina"                # a copy of bash as 'lamina twin <folder>'
+    elsewhere.parent.mkdir(exist_ok=True)
+    shutil.copy(shutil.which("bash"), elsewhere)
+    if sys.platform == "darwin":
+        subprocess.run(["codesign", "-f", "-s", "-", str(elsewhere)], check=True, capture_output=True)
+    pgrep = tmp / "beside bin" / "pgrep"                 # (which finds this one alone)
+    pgrep.parent.mkdir(exist_ok=True)
+    grids = {"kind": "grids", "spec": {"data_root": str(root), "sim": "TNG50-4-Dark", "snapshots": [4], "grid": 16}, "title": "", "state": W}
+    for name, what, *more in (("a twin made in a terminal", "twin", str(tmp / "a twin")),
+                              ("a batch of grids in a terminal", "run", "ps", "-s", "TNG50-4-Dark", "50", "67")):
+        (elsewhere.parent / what).write_text("sleep 6\n")
+        other = subprocess.Popen([str(elsewhere), what, *more], cwd=elsewhere.parent)
+        pgrep.write_text(f"#!/bin/sh\nkill -0 {other.pid} && echo {other.pid} lamina\n")
+        pgrep.chmod(0o755)
+        threading.Thread(target=other.wait, daemon=True).start()
+        assert go(name, [{"add": grids}, idle], bin_=pgrep.parent, wait=True) == [[W], ["skipped"]]
 
 
 def t_custom_sidecar(qa, w, tmp):
     """The first-run demo queued as a Custom job: generated, run, and its settings kept beside the outputs
     ('demo.gui.json', written at the start and again at the end): the Qt app's file == the launcher's."""
-    import shutil
     out = tmp / "demo out"
-    demo = rs.demo_spec(out).to_dict()
+    # (queued by this version, with the steps after the run; the averages of the streams' own gradients, which the launcher's wrote)
+    demo = {**rs.demo_spec(out).to_dict(), "after_steps": True, "stream_twins": "all"}
     entries = [{"kind": "custom", "spec": demo, "title": "demo", "state": "waiting", "note": ""}]
     side = out / "demo.gui.json"
     got = {}
     for who in ("app", "python"):
         shutil.rmtree(out, ignore_errors=True)
         if who == "app":
-            f = tmp / "queue.json"
-            f.write_text(json.dumps({"queue": entries, "wait": False, "stop_on_fail": True}))
-            env = dict(os.environ, QT_QPA_PLATFORM="offscreen", LAMINA_GUI_NO_NOTIFY="1", LAMINA_REPO=str(REPO),
-                       PYTHON=rs.PYTHON)
-            pr = subprocess.run([str(APP), "--run-queue", str(f)], capture_output=True, text=True, env=env, timeout=600)
-            assert pr.returncode == 0, pr.stderr[-500:]
-            status = json.loads(pr.stdout.strip().splitlines()[-1])["panel"]["status"]
+            app_queue(tmp, entries, {"stop_on_fail": True}, native_env())
         else:
-            status = python_queue(qa, w, entries, {"stop_on_fail": True})["panel"]["status"]
-        assert side.is_file(), (who, status)
-        got[who] = (side.read_text(), sorted(p.name for p in out.iterdir()), status.split(" in ")[0])
-    assert got["app"] == got["python"], got
-    return f"{got['app'][2]}; {len(got['app'][1])} files"
+            python_queue(qa, w, entries, {"stop_on_fail": True})
+        assert side.is_file(), who
+        got[who] = (json.loads(side.read_text()), sorted(p.name for p in out.iterdir()))
+    assert got["app"][1] == got["python"][1], got
+    diff = _job_reports.settings_differ({"custom": got["app"][0]}, {"custom": got["python"][0]})
+    assert not diff, diff
+    return f"{len(got['app'][1])} files"
 
 
 def t_copies_job(tmp):
-    """The Runs tab's 'Make fast-read copies' as a queued job (lamina-only, no launcher twin): lamina coarse, then lamina
+    """The Runs tab's 'Make missing files…', its copies, as a queued job (lamina-only, no launcher twin): lamina coarse, then lamina
     bricks with the drivers' 100 GB floor (here --keep-free-gb is met by asking for a tiny grid on the test disk, so
     the copy is written whatever the disk holds: a refusal is a note, not a failure)."""
     import numpy as np
@@ -440,16 +684,11 @@ def t_copies_job(tmp):
     np.arange(32 ** 3, dtype=np.float32).tofile(f"{root}.a_den")
     entries = [{"kind": "copies", "spec": {"root": str(root), "title": "copies test"}, "title": "copies test",
                 "state": "waiting", "note": ""}]
-    f = tmp / "queue_copies.json"
-    f.write_text(json.dumps({"queue": entries, "wait": False, "stop_on_fail": True}))
-    env = dict(os.environ, QT_QPA_PLATFORM="offscreen", LAMINA_GUI_NO_NOTIFY="1", LAMINA_REPO=str(REPO))
-    pr = subprocess.run([str(APP), "--run-queue", str(f)], capture_output=True, text=True, env=env, timeout=300)
-    assert pr.returncode == 0, pr.stderr[-800:]
-    got = json.loads(pr.stdout.strip().splitlines()[-1])
+    got = app_queue(tmp, entries, {"stop_on_fail": True}, native_env())
     log = got["panel"]["log"]
     assert f"lamina coarse {root}" in log and f"lamina bricks {root} --keep-free-gb 100" in log, log[-1500:]
     row = got["after"]["rows"][0]
-    assert "2/2 steps OK" in row["text"] and "lamina coarse" in row["detail"], row
+    assert row["state"] == "done" and "lamina coarse" in row["detail"], row
     made = (d / "bricks" / "ps_output.a_den").is_file()
     assert made or "no fast-read copies" in log, log[-1500:]
     return f"{row['text']}; fast-read copy {'written' if made else 'refused by the disk floor (a note)'}"
@@ -471,26 +710,44 @@ def app_part():
     qa.processEvents()
     tmp = TMP / "app"
     tmp.mkdir(exist_ok=True)
-    check("160 saved queue entries: the same ones read, kept settings, Queue rows, tooltips and details as the launcher's "
-          "(lamina job queue)", lambda: t_queue_entries(w, tmp), required=True)
+    check("160 saved queue entries: the same ones read, with the launcher's settings and state (lamina job queue)",
+          lambda: t_queue_entries(tmp), required=True)
+    check("a queued job of the Grids tab keeps every setting; an older version's runs as it did", lambda: t_queue_kept(tmp), required=True)
+    words.check("what the Queue tab says of them", lambda: t_queue_words(tmp), required=True)
     check("4 saved queues run by the Qt app and by the launcher: skipped and empty jobs, a failing job with and without "
-          "'stop on fail', a missing data root, a job left running; the Queue rows, details, tab title, Start button, "
-          "log and status before and after", lambda: t_queue_runs(qa, w, tmp), required=True)
-    check("11 jobs through the Qt app's run panel and the PySide6 launcher's: the same log, status, snapshot label, "
-          "progress bar (range, value, format, text), ETA, failure banner, newest run log and run-log files (kept, "
-          "failed, cannot be written, stopped mid-run)", lambda: t_app(qa, w, tmp), required=True)
+          "'stop on fail', a missing data folder, a job left running; the states and the commands run",
+          lambda: t_queue_runs(qa, w, tmp), required=True)
+    words.check("what the Queue tab, the log and the status say of them before and after", lambda: t_queue_run_words(tmp), required=True)
+    words.check("jobs added to an idle, a busy and a paused queue: which run, and what the tab and the status say",
+                lambda: t_queue_by_itself(tmp), required=True)
+    check("11 jobs through the Qt app's run panel and the PySide6 launcher's: the same commands, progress bar, newest "
+          "run log and run-log files (kept, failed, cannot be written, stopped mid-run)", lambda: t_app(qa, w, tmp),
+          required=True)
+    words.check("what the run panel says of them: log, status, counts, banner", lambda: t_panel_words(tmp), required=True)
+    words.check("a job while Explore is shown: name, bar, time left and Stop in the status bar, Stop in the Run menu; the window "
+          "closed: a question, then every program of the job ended first", lambda: t_stop_anywhere(tmp), required=True, windows=None)
+    check("the time left in the status bar: the running snapshot's own, no mean over skipped ones, elapsed past the others' "
+          "pace", lambda: t_time_left(tmp), required=True)
+    check("a slice stack's progress, as the tool prints it", lambda: t_stack(tmp), required=True)
+    words.check("the log's next problem and the status text's link: the lines the status counts", lambda: t_problems(tmp),
+                required=True, windows=None)
+    words.check("the demo refused: why, and it does not open after the next job", lambda: t_demo_refused(tmp), required=True, windows=None)
     check("the demo as a queued Custom job: generated and run, its settings sidecar beside the outputs and the files "
           "it wrote (the Qt app == the launcher)", lambda: t_custom_sidecar(qa, w, tmp), required=True)
-    check("the Runs tab's 'Make fast-read copies' as a queued job: lamina coarse, then lamina bricks with the 100 GB "
+    check("the Runs tab's 'Make missing files…', its copies, as a queued job: lamina coarse, then lamina bricks with the 100 GB "
           "floor", lambda: t_copies_job(tmp), required=True)
     w.close()
+
+
+words = AppGolden("py_lamina_jobrun_test", TMP, mask=[(r"\(pid \d+\)", "(pid <n>)"), (r"(could not start [^:]*): .*", r"\1: (the system's words)")],
+                  alike=["TNG50-3-Dark"])
 
 
 def main():
     if not LAMINA.is_file():
         raise Skip("./lamina is not built (make lamina)")
-    check("4000 random output texts: the same progress, log line and blankness as runspec; the clock texts as app.py's "
-          "(rounding .5 to even)", t_progress)
+    check("4000 random output texts: the same progress, log line and blankness as runspec", t_progress)
+    words.check("the times of a running and of a finished job", t_clock)
     try:
         app_part()
     except Skip as e:

@@ -1,5 +1,5 @@
 // A launcher job while it runs, without Qt: its steps one after the other, the progress lines of their output turned
-// into the run panel's texts (status, snapshot count, progress bar, ETA, clock), the log (progress fragments taken
+// into the run panel's texts (status, snapshot count, progress bar, clock), the log (progress fragments taken
 // out), the run log beside the outputs ('<log>.partial', put in place when the step ends: the run-log contract) and
 // the finish (what failed, the failure banner's diagnoses). The Qt app starts the processes and shows the texts;
 // tests/reference/gui/app_run.py (RunMixin) does the same until the app replaces it, and tests/py_lamina_jobrun_test.py holds
@@ -9,6 +9,7 @@
 #include <cstdio>
 #include <functional>
 #include <optional>
+#include <set>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -32,9 +33,10 @@ struct Progress {
     int64_t problem = 0;                                       // lines that report a problem (runspec.PROBLEM)
     std::optional<int64_t> planned;                            // snapshots the pipeline announces
     std::optional<std::string> sim;                            // '== <sim>: snapshots'
-    std::optional<std::pair<int64_t, int64_t>> slices;         // a stack's '| k/N written'
+    std::optional<std::pair<int64_t, int64_t>> slices;         // a stack's 'slices k/N', '| k/N written'
     std::string slices_eta;                                    // ... ', ETA <t> (about HH:MM)' as '<t> (HH:MM)'
     bool has_slices_eta = false;
+    bool only_slices = false;                                  // the line says nothing else: not for the log
 };
 Progress parse_progress(std::string_view text);
 json::object progress_json(const Progress& p);                 // the Python dict's keys, for the tests
@@ -44,7 +46,7 @@ std::string py_strip(std::string_view s);                      // str.strip()
 
 // ---- clocks (app.py)
 std::string clock_text(double sec);                            // '0:07', '12:40', '2:05:09'
-std::string took_text(double sec);                             // '7 s', '12m 40s', '2h 05m'
+std::string took_text(double sec);                             // '7 s', '12 min 40 s', '2 h 05 min'
 std::string hhmm_in(double seconds_from_now);                  // the local time then, 'HH:MM'
 
 // ---- keeping the Mac awake while a step runs (macOS: caffeinate -w <pid>; none for the self-caffeinated scripts)
@@ -53,7 +55,7 @@ std::vector<std::string> keep_awake_argv(const std::vector<std::string>& argv, i
 
 // ---- the run panel's texts
 struct Panel {
-    std::string status = "Idle", snap_label, eta, clock;
+    std::string status = "Idle", snap_label, clock;
     int64_t bar_min = 0, bar_max = 1, bar_value = 0;
     std::string bar_format;
 };
@@ -69,7 +71,7 @@ struct Finish {
     bool stopped = false;
     std::vector<int64_t> failed_codes;
     std::vector<runlog::Diagnosis> diagnoses;   // the failure banner (none after Stop or success)
-    std::string notify_title, notify_text;      // the desktop notification ('' after Stop)
+    std::string notify_title, notify_text;      // the desktop notification ('' after Stop); the text goes after the job's title
     std::string took;
 };
 
@@ -85,7 +87,7 @@ public:
     Run& operator=(const Run&) = delete;
 
     std::function<void(const std::string&)> append_log;    // QPlainTextEdit.appendPlainText
-    std::function<void()> log_path_changed;                // the newest run-log file moved (Open Run Log)
+    std::function<void()> log_path_changed;                // the newest run-log file moved (Open run log)
     std::function<double()> now;                           // a monotonic clock in seconds (tests pin it)
     // the progress bar's calls in the order the Python makes them (QProgressBar's own rules for a value outside its
     // range then give the same bar); by default they only set panel()'s bar fields
@@ -111,12 +113,16 @@ public:
     int64_t problems() const { return problems_; }
     const std::string& job_text() const { return job_text_; }
     const std::vector<std::pair<std::string, int64_t>>& results() const { return results_; }
+    std::string time_left() const;                          // '~13 min left', 'this snapshot ~2 min left', else '1:20 elapsed'
 
 private:
     void consume(const std::vector<std::string>& lines);
     void simulation_progress(const std::string& line);
+    void sum_counts();
     void close_tee(std::optional<int64_t> code);
     std::optional<double> job_left(double t) const;
+    std::string left_text(double t) const;       // '~13 min left (done ~15:20)', 'this snapshot ~2 min left', '' while unknown
+    void set_step_left(std::optional<double> seconds = std::nullopt);
 
     std::vector<jobs::Step> steps_;
     std::string grids_sim_;
@@ -127,13 +133,16 @@ private:
     std::vector<std::pair<std::string, int64_t>> results_;
     Panel panel_;
     std::string buffer_, job_text_, summary_;
+    std::vector<std::pair<std::string, int64_t>> counts_;      // sum_counts: (" processed", their sum)
     bool stopping_ = false;
     int64_t box_ = 0, boxes_ = 0;                // of a set of boxes
     int64_t snaps_started_ = 0, snaps_ok_ = 0, dl_files_ = 0, dl_bytes_ = 0, problems_ = 0;
     std::FILE* tee_ = nullptr;
     std::string tee_path_, last_log_path_;
-    std::optional<double> job_t0_, step_t0_;
+    std::optional<double> job_t0_;
+    std::optional<std::pair<double, double>> step_eta_;      // the step's own time left, and when it said so
     std::vector<double> snap_t0s_;
+    std::set<size_t> snaps_skipped_;             // of those, the ones that computed nothing
 };
 
 }  // namespace lamina::jobrun

@@ -201,6 +201,28 @@ OMP_NUM_THREADS=4 "$BIN" "$SNAP" "$TMP/x" "${X_NEW[@]}" --resume > "$TMP/x2.log"
 check "C15 killed under the short letters after $nx partitions, resumed under the long names (exit $rc1, $rc2)" $?
 same "$TMP/xref" "$TMP/x"; check "C15 every output byte-identical to the uninterrupted run with the long names" $?
 
+echo ">> C16: a killed run that keeps its partitions' flat meshes (--flat-mesh)"
+# 'lamina run' gives the option by the room on the disk, so the resume may come without it: no reason to refuse. A partition is
+# merged after its mesh is written, so the resume with it leaves all 64, those of the killed run untouched
+F=(--grid 48 --periodic --input-format 105 --mpc-unit 1 --field density_a velocity_a --exact --partition 4 4 4
+   --verbose 2 --max-concurrent 4 --ps-merge index-order)
+mkdir -p "$TMP/fm0" "$TMP/fm_f1" "$TMP/fm_f2"
+OMP_NUM_THREADS=4 "$BIN" "$SNAP" "$TMP/fref" "${F[@]}" --tessellation-cache "$TMP/fm0" --flat-mesh > "$TMP/fref.log" 2>&1 \
+    || { echo "FAIL: fref (see $TMP/fref.log)"; exit 1; }
+for t in f1 f2; do
+    OMP_NUM_THREADS=4 LAMINA_TEST_EXIT_AFTER_PARTITIONS=20 "$BIN" "$SNAP" "$TMP/$t" "${F[@]}" --tessellation-cache "$TMP/fm_$t" --flat-mesh \
+        > "$TMP/$t.log" 2>&1
+done
+kept="$(ls "$TMP/fm_f1" | grep -c '\.flat$')"
+ls -l "$TMP/fm_f1" | grep '\.flat$' | sort > "$TMP/f1.before"
+OMP_NUM_THREADS=4 "$BIN" "$SNAP" "$TMP/f1" "${F[@]}" --tessellation-cache "$TMP/fm_f1" --flat-mesh --resume > "$TMP/f1r.log" 2>&1; rc1=$?
+ls -l "$TMP/fm_f1" | grep '\.flat$' | sort > "$TMP/f1.after"
+OMP_NUM_THREADS=4 "$BIN" "$SNAP" "$TMP/f2" "${F[@]}" --resume > "$TMP/f2r.log" 2>&1; rc2=$?
+[ "$rc1" = 0 ] && [ "$rc2" = 0 ] && [ "$kept" -ge 20 ] && [ "$kept" -lt 64 ] && [ "$(ls "$TMP/fm_f1" | grep -c '\.flat$')" = 64 ] \
+    && [ "$(comm -23 "$TMP/f1.before" "$TMP/f1.after" | wc -l)" -eq 0 ] && ! ls "$TMP/fm_f1" | grep -q '\.part'
+check "C16 resumed with the option (exit $rc1): 64 meshes, the $kept of the killed run untouched; without it (exit $rc2)" $?
+same "$TMP/fref" "$TMP/f1"; check "C16 every output byte-identical to the uninterrupted --flat-mesh run" $?
+
 echo ">> C8: a killed --gpu run, resumed"
 OBJ="$PS_OBJ"
 if [ ! -d "$OBJ" ] || [ -f "$OBJ/.gpu_mode_off" ] || [ ! -f "$OBJ/.gpu_mode_metal" ]; then

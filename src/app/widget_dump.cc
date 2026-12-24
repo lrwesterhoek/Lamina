@@ -18,10 +18,14 @@
 #include <QLayout>
 #include <QLineEdit>
 #include <QListWidget>
+#include <QMenu>
 #include <QPlainTextEdit>
+#include <QPushButton>
 #include <QRadioButton>
 #include <QScrollArea>
+#include <QSlider>
 #include <QSpinBox>
+#include <QSplitter>
 #include <QStackedLayout>
 #include <QStackedWidget>
 #include <QTabBar>
@@ -105,6 +109,7 @@ json::object dump_widget(const QWidget* w) {
     json::object o{{"hidden", w->isHidden()}, {"enabled", w->isEnabled()}, {"tip", str(w->toolTip())},
                    {"whats", str(w->whatsThis())}};
     if (!w->styleSheet().isEmpty()) o["style"] = str(w->styleSheet());
+    if (const QString id = w->objectName(); !id.isEmpty() && !id.startsWith("qt_")) o["id"] = str(id);
     if (auto* s = qobject_cast<const QScrollArea*>(w)) {
         o["kind"] = "scroll";
         if (s->widget()) o["inner"] = dump_widget(s->widget());
@@ -123,11 +128,20 @@ json::object dump_widget(const QWidget* w) {
         if (b->isCheckable()) o["checked"] = b->isChecked();
         if (auto* t = qobject_cast<const QToolButton*>(w); t && t->arrowType() != Qt::NoArrow)
             o["arrow"] = int(t->arrowType());
+        const auto* pb = qobject_cast<const QPushButton*>(w);
+        const auto* tb = qobject_cast<const QToolButton*>(w);
+        if (const QMenu* m = pb ? pb->menu() : tb ? tb->menu() : nullptr) {
+            json::array items;
+            for (const QAction* a : m->actions()) items.push_back(a->isSeparator() ? json::value("-") : str(a->text()));
+            o["menu"] = items;
+        }
         return o;
     } else if (auto* lab = qobject_cast<const QLabel*>(w)) {
         o["kind"] = "label";
-        // (a label that cuts its text to its width, an ElidedLabel: the whole text is its tooltip)
-        if (lab->sizePolicy().horizontalPolicy() != QSizePolicy::Ignored) o["text"] = str(lab->text());
+        // (a label that cuts its text to its width: the whole text, which is its tooltip only where it is cut)
+        const auto* cut = dynamic_cast<const ElidedLabel*>(lab);
+        o["text"] = str(cut ? cut->full_text() : lab->text());
+        if (cut && cut->toolTip() == cut->full_text()) o["tip"] = "";
         o["wrap"] = lab->wordWrap();
         return o;
     } else if (auto* e = qobject_cast<const QLineEdit*>(w)) {
@@ -168,6 +182,7 @@ json::object dump_widget(const QWidget* w) {
             json::object io{{"text", str(it->text())}, {"data", variant(it->data(Qt::UserRole))},
                             {"color", color_of(it->data(Qt::ForegroundRole))}};
             if (it->flags() & Qt::ItemIsUserCheckable) io["check"] = int(it->checkState());
+            if (!(it->flags() & Qt::ItemIsEnabled)) io["enabled"] = false;
             if (!it->toolTip().isEmpty()) io["tip"] = str(it->toolTip());
             items.push_back(io);
         }
@@ -190,6 +205,7 @@ json::object dump_widget(const QWidget* w) {
                 json::object io{{"text", str(it->text())}, {"color", color_of(it->data(Qt::ForegroundRole))}};
                 if (it->flags() & Qt::ItemIsUserCheckable) io["check"] = int(it->checkState());
                 if (it->data(Qt::UserRole).isValid()) io["data"] = variant(it->data(Qt::UserRole));
+                if (!it->toolTip().isEmpty()) io["tip"] = str(it->toolTip());
                 row.push_back(io);
             }
             rows.push_back(row);
@@ -230,6 +246,16 @@ json::object dump_widget(const QWidget* w) {
                                          {"page", dump_widget(tabs->widget(i))}});
         o["pages"] = pages;
         o["current"] = tabs->currentIndex();
+        if (const QWidget* c = tabs->cornerWidget()) o["corner"] = dump_widget(c);
+        return o;
+    } else if (qobject_cast<const QSlider*>(w)) {
+        o["kind"] = "slider";
+        return o;
+    } else if (auto* sp = qobject_cast<const QSplitter*>(w)) {     // (its parts, as a layout's)
+        o["kind"] = "widget";
+        json::array parts;
+        for (int i = 0; i < sp->count(); i++) parts.push_back(dump_widget(sp->widget(i)));
+        o["layout"] = parts;
         return o;
     } else {
         o["kind"] = "widget";

@@ -189,15 +189,15 @@ def draw(t, out) -> list:
 
 
 def main(argv=None):
-    p = new_parser(description="A lattice twin against its mirror universe: anti-halos (lamina anti-halos), one figure per question.")
-    p.add_argument("--data-root", type=Path, default=None, help="the folder that holds the simulations, for --sim and a --mirror by name")
-    p.add_argument("--sim", default=None, help="the twin, by its folder's name under the data root (instead of --twin)")
+    p = new_parser(description="The voids of a twin beside the halos of its inverted universe.")
+    p.add_argument("--data-root", type=Path, default=None, help="the folder that holds the simulations (default: LAMINA_DATA_ROOT)")
+    p.add_argument("--sim", default=None, help="the twin, by its simulation's name")
     p.add_argument("--twin", type=Path, help="the twin's folder, or one of its snapshots")
-    p.add_argument("--mirror", help="its mirror's ('lamina twin --invert'), or the snapshot of the same redshift")
-    p.add_argument("--voids", type=Path, help="the twin's void catalogue (lamina voids), to match with the anti-halos")
-    p.add_argument("--min-particles", type=int, default=100)
-    p.add_argument("--shape-particles", type=int, default=300)
-    add_list_arg(p, "--mass-edges", kind=float, default=None, metavar="MSUN")
+    p.add_argument("--mirror", help="the inverted twin's folder, or its snapshot of the same redshift")
+    p.add_argument("--voids", type=Path, help="the twin's void catalogue, to match with the halos")
+    p.add_argument("--min-particles", type=int, default=100, help="least particles per halo (default 100)")
+    p.add_argument("--shape-particles", type=int, default=300, help="least particles for a shape (default 300)")
+    add_list_arg(p, "--mass-edges", kind=float, default=None, metavar="MSUN", help="lower edges of the mass bins")
     p.add_argument("--table", type=Path, help="draw this table instead of measuring")
     p.add_argument("--out", type=Path, default=None, help="folder for the figures and the table")
     args = p.parse_args(argv)
@@ -217,12 +217,12 @@ def main(argv=None):
         try:
             lamina.run("anti-halos", twin, mirror if mirror.exists() or not args.sim else sim_dir(args.mirror), "-o", table, *opts)
         except RuntimeError as e:
-            raise SystemExit(f"plot_anti_halos: {e}")
+            raise SystemExit(str(e))
     t = lamina.read_table(table)
     done = draw(t, out)
     if "voids" in t:
         print(f"    {float(t['@home_fraction']):.0%} of {len(t['voids']['delta'])} voids have their centre in an anti-halo")
-    print(f"    {', '.join(done)} (.png and .pdf) under {out}")
+    print(f"    {len(done)} figure(s) under {out}")
 
 
 if __name__ == "__main__":

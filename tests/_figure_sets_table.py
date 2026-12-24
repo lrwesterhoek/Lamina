@@ -1,10 +1,6 @@
 """The launcher's figure sets (runspec.FIGURE_SETS, VOID_HALO_OPTS and the void scripts' defaults the Plots job
-compares with) as the JSON table lamina's C++ reads (src/analysis/figure_sets.json). While the Python launcher
-lives, runspec.py is the source: tests/py_lamina_plot_job_test.py checks the two are equal, and
-    python3 tests/_figure_sets_table.py --write
-writes the JSON again after a change to the Python table."""
-import json
-import sys
+compares with) in the form of the JSON table that lamina's C++ reads (src/analysis/figure_sets.json), which is edited by
+hand: what of it reaches a run is the reference's (tests/py_lamina_plot_job_test.py), its texts are its own."""
 from pathlib import Path
 
 REPO = Path(__file__).resolve().parents[1]
@@ -28,17 +24,8 @@ def table(rs) -> dict:
             "void_halo_opts": [_opt(o) for o in rs.VOID_HALO_OPTS]}
 
 
-def text(rs) -> str:
-    return json.dumps(table(rs), indent=1, ensure_ascii=False) + "\n"
-
-
-if __name__ == "__main__":
-    if sys.argv[1:] != ["--write"]:
-        raise SystemExit(__doc__)
-    from _harness import setup
-    tmp = setup("figure_sets_", paths=("python", "tests/reference/gui", "tests"))
-    import runspec
-    import _reference_patches              # the table as the app has it: with what it does otherwise on purpose
-    _reference_patches.apply(tmp)
-    TABLE.write_text(text(runspec), encoding="utf-8")
-    print(f"wrote {TABLE}")
+def structure(t) -> dict:
+    """The table without its texts and its order on the screen."""
+    opts = lambda xs: dict(sorted((o["key"], {k: o[k] for k in ("kind", "default", "choices", "limits")}) for o in xs))      # noqa: E731
+    sets = {s["key"]: {**{k: s[k] for k in ("script", "per", "output", "common")}, "opts": opts(s["opts"])} for s in t["sets"]}
+    return {"constants": t["constants"], "sets": dict(sorted(sets.items())), "void_halo_opts": opts(t["void_halo_opts"])}

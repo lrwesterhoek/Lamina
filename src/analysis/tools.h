@@ -24,11 +24,13 @@ int run_shapes(int argc, char** argv);      // the void shapes' statistics, KDEs
 int run_convergence(int argc, char** argv); // the voids against block-averaged grids / another estimator
 int run_fate(int argc, char** argv);        // void fates between snapshots by member particles
 int run_basins(int argc, char** argv);      // the voids of one snapshot followed by their cores into watershed basins
+int run_void_tree(int argc, char** argv);   // which void lies inside which, the walls between them, which stand out
 int run_fields(int argc, char** argv);
 int run_fieldstats(int argc, char** argv);
 int run_pointmaps(int argc, char** argv);
 int run_redshifts(int argc, char** argv);
 int run_skeleton(int argc, char** argv);
+int run_skeleton_mesh(int argc, char** argv);   // the caustic skeleton as surfaces and lines (caustic_skeleton.h)
 int run_critical(int argc, char** argv);    // one field's minima, saddles and maxima (critical.h)
 int run_correlation(int argc, char** argv); // the voids' marked shape and orientation correlations with separation
 int run_phi_voids(int argc, char** argv);   // the potential's maxima among the voids (match, separations, profile)
@@ -51,6 +53,8 @@ int run_runs_grids(int argc, char** argv);  // ... the grids of a twin's, zoom's
 int run_runs_place(int argc, char** argv);  // ... that place, for one snapshot
 int run_job(int argc, char** argv);
 int run_streams(int argc, char** argv);     // the per-stream maps of a --ps-cell-streams output (src/cell_stream_maps.h)
+int run_stream_velocities(int argc, char** argv);   // every stream at chosen points: density, velocity, start
+int run_fold_class(int argc, char** argv);     // void, wall, filament or halo from the axes along which matter has crossed
 int run_anti_halos(int argc, char** argv);  // a twin against its mirror universe (lamina twin --invert): halos and their voids
 int run_quijote(int argc, char** argv);     // downloaded Quijote boxes into Lamina's layout (quijote.h)
 int run_twin(int argc, char** argv);        // a lattice-start twin of a TNG box (monofonIC + Gadget-4 settings, runs, seed check)

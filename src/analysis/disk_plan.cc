@@ -10,7 +10,11 @@
 #include <iostream>
 #include <sstream>
 
+#include "../field_table.h"
+#include "bricks.h"
+#include "explore_zoom.h"
 #include "proc.h"
+#include "tess_cache.h"
 #include "tools.h"
 #include "util.h"
 
@@ -42,7 +46,7 @@ bool read_binary_plan(const std::string& text, std::vector<BinaryFile>& files, b
             std::string how;
             if (!(w >> f.bytes >> f.suffix >> f.values >> f.cells >> how) || (how != "sure" && how != "maybe") ||
                 f.suffix.empty() || f.suffix[0] != '.') {
-                error = "the binary's plan line '" + line + "' does not read";
+                error = "the program's plan line '" + line + "' does not read";
                 return false;
             }
             f.sure = how == "sure";
@@ -58,11 +62,11 @@ bool read_binary_plan(const std::string& text, std::vector<BinaryFile>& files, b
         }
     }
     if (!total) {
-        error = "the binary listed no outputs ('--list-outputs')";
+        error = "the program listed no outputs ('--list-outputs')";
         return false;
     }
     if (total_bytes != sum || total_files != int64_t(files.size())) {
-        error = "the binary's plan does not add up";
+        error = "the program's plan does not add up";
         return false;
     }
     return true;
@@ -80,12 +84,6 @@ std::pair<dev_t, std::string> filesystem_of(const std::string& dir) {
     return {0, p.generic_string()};
 }
 
-std::string gb(double bytes) {
-    char b[64];
-    std::snprintf(b, sizeof b, "%.1f", bytes / 1073741824.0);
-    return b;
-}
-
 int ncomp_of(const std::string& name) {
     for (const auto& [f, k] : mean_field_defaults())
         if (f == name) return k;
@@ -99,6 +97,7 @@ std::vector<DiskPlan::Need> DiskPlan::needs() const {
     std::vector<Need> out;
     std::vector<dev_t> devs;
     for (const auto& f : files) {
+        if (starts_with(f.step, "bricks") || f.step == "tessellation") continue;
         const auto [dev, dir] = filesystem_of(fs::path(f.path).parent_path().generic_string());
         size_t k = 0;
         while (k < devs.size() && devs[k] != dev) ++k;
@@ -111,7 +110,7 @@ std::vector<DiskPlan::Need> DiskPlan::needs() const {
         Need& nd = out[k];
         nd.bytes += f.bytes;
         if (f.step == "run") nd.run += f.bytes;
-        else if (f.step == "meanfield") nd.meanfield += f.bytes;
+        else if (f.step == "meanfield" || f.step == "meanfield-extra") nd.meanfield += f.bytes;
         else if (f.step == "meanfield-stage") nd.stage += f.bytes;
         else nd.coarse += f.bytes;
     }
@@ -142,20 +141,19 @@ DiskPlan disk_plan(const std::vector<std::string>& run_cmd, const AfterSteps& af
         return nullptr;
     };
 
-    // 'lamina meanfield' (tool_meanfield_write.cc write_output) on what the run leaves: the default four of a PS-DTFE
-    // output less those a face-gradient run wrote itself, the extras; from the '_a' velocity, in its precision
+    // 'lamina meanfield' (tool_meanfield_write.cc write_output) on what the run leaves: those of the default four that
+    // are asked for less those a face-gradient run wrote itself, the extras; from the '_a' velocity, in its precision
     std::vector<std::string> extras;
     try {
         extras = extra_fields_of(after.meanfield_extra);
     } catch (const std::exception&) {   // (the drivers refuse an unknown name before any run)
     }
     const bool ps = find(".a_streams") || find(".streams");
-    bool defaults = after.meanfield_defaults && ps;
+    const std::vector<std::string> wanted = ps ? after.meanfield : std::vector<std::string>{};
     std::vector<std::string> run_wrote;
-    if (defaults && face)
-        for (const auto& [nm, _] : mean_field_defaults())
+    if (face)
+        for (const auto& nm : wanted)
             if (const FieldInfo* fi = field_info(nm); fi && find(".a_" + fi->suffix)) run_wrote.push_back(nm);
-    if (run_wrote.size() == mean_field_defaults().size()) defaults = false;   // the run stored the mean field itself
     const BinaryFile* vel = find(".a_vel");
     const BinaryFile* den = find(".a_den");
     // the extras the run deposits itself ('momentum_a', 'densityGradient_a': lamina run adds them for MEAN_FIELD_EXTRA,
@@ -175,11 +173,14 @@ DiskPlan disk_plan(const std::vector<std::string>& run_cmd, const AfterSteps& af
     bool need_den = false;
     for (const auto& x : extras)
         if (const ExtraField* f = extra_field(x); f && f->density) need_den = true;
-    if ((defaults || !extras.empty()) && vel && vel->cells > 0 && vel->values > 0 && !(need_den && !den)) {
+    if ((run_wrote.size() < wanted.size() || !extras.empty()) && vel && vel->cells > 0 && vel->values > 0 && !(need_den && !den)) {
         const int64_t cube = vel->bytes / vel->values;   // one component's n^3 values
-        const MeanFieldWork w = mean_field_work(defaults, run_wrote, extras, {});
+        const MeanFieldWork w = mean_field_work(wanted, run_wrote, extras, {});
         const auto paths = mean_field_paths(root + ".a_vel");
-        for (const auto& nm : w.names()) plan.files.push_back({paths.at(nm), ncomp_of(nm) * cube, vel->sure, "meanfield", ""});
+        for (const auto& nm : w.names()) {
+            const bool extra = std::find(extras.begin(), extras.end(), nm) != extras.end();
+            plan.files.push_back({paths.at(nm), ncomp_of(nm) * cube, vel->sure, extra ? "meanfield-extra" : "meanfield", ""});
+        }
         if (w.staged_cubes > 0) {
             const std::string stage = after.stage_dir.empty() ? fs::temp_directory_path().generic_string() : after.stage_dir;
             plan.files.push_back({(fs::path(stage) / "meanfield_stage").generic_string(), w.staged_cubes * cube, vel->sure,
@@ -200,7 +201,7 @@ DiskPlan disk_plan(const std::vector<std::string>& run_cmd, const AfterSteps& af
             const std::string base = fs::path(root).filename().generic_string();
             std::vector<PlannedFile> copies;
             for (const auto& f : plan.files) {
-                if (f.step != "run" && f.step != "meanfield") continue;
+                if (f.step != "run" && !starts_with(f.step, "meanfield")) continue;
                 if (!starts_with(f.path, root + ".")) continue;
                 const std::string sfx = f.path.substr(root.size() + 1);
                 if (std::find(sfxs.begin(), sfxs.end(), sfx) == sfxs.end()) continue;
@@ -214,58 +215,72 @@ DiskPlan disk_plan(const std::vector<std::string>& run_cmd, const AfterSteps& af
             plan.files.insert(plan.files.end(), copies.begin(), copies.end());
         }
     }
+
+    // 'lamina bricks' (bricks.cc write_bricks): the grids of n^3 cells that are rows of the field table
+    if ((after.bricks || after.bricks_all) && den && den->cells > 0) {
+        const int64_t n = std::llround(std::cbrt(double(den->cells))), cells = n * n * n;
+        const std::string base = fs::path(root).filename().generic_string();
+        const auto first = brick_default_suffixes();
+        std::vector<PlannedFile> copies;
+        for (const auto& f : plan.files) {
+            if ((f.step != "run" && !starts_with(f.step, "meanfield")) || !starts_with(f.path, root + ".")) continue;
+            const std::string sfx = f.path.substr(root.size() + 1);
+            const bool usual = std::find(first.begin(), first.end(), sfx) != first.end();
+            if (!(usual ? after.bricks : after.bricks_all) || f.bytes < cells || f.bytes % cells != 0) continue;
+            const std::string bare = starts_with(sfx, "a_") ? sfx.substr(2) : sfx;
+            bool row = false;
+            for (const auto& r : fieldtable::kRows) row = row || bare == r.suffix;
+            if (row)
+                copies.push_back({(fs::path(bricks_dir(root)) / (base + "." + sfx)).generic_string(), bricks_bytes(n, f.bytes / cells),
+                                  false, usual ? "bricks" : "bricks-extra", "left out when short of disk"});
+        }
+        plan.files.insert(plan.files.end(), copies.begin(), copies.end());
+    }
+    // the run's own compact copies or 'lamina explore keep-tessellation', in the folder Explore looks in
+    if (after.tessellation)
+        if (const auto cost = server_cost(run_cmd[1], ps))
+            plan.files.push_back({(after.tessellation_dir.empty() ? explore::default_cache_dir(fs::path(root).parent_path().generic_string())
+                                                                  : after.tessellation_dir) + "/tessellation",
+                                  int64_t(cost->disk_bytes(true, compact_alone(ps, true, 3))), false, "tessellation", "left out when short of disk"});
     return plan;
 }
 
 std::string disk_plan_problem(const DiskPlan& plan) {
     std::string out;
-    bool first = true;
     for (const auto& nd : plan.needs()) {
-        const bool output_folder = first;
-        first = false;
         if (nd.bytes <= 0) continue;
         const double avail = disk_free_bytes(nd.dir);
         if (avail <= 0 && !fs::exists(nd.dir)) continue;   // no answer: do not guess
         if (avail >= double(nd.bytes)) continue;
-        // the steps' shares where more than one step writes there
-        std::string parts;
-        int n_parts = 0;
-        auto part = [&](int64_t b, const char* what) {
-            if (b <= 0) return;
-            parts += (parts.empty() ? "" : ", ") + std::string(what) + " " + gb(double(b));
-            ++n_parts;
-        };
-        part(nd.run, "the run");
-        part(nd.meanfield, "the mean-field grids");
-        part(nd.stage, "the mean-field step's stage");
-        part(nd.coarse, "the coarse copies");
-        out += "  Error: '" + nd.dir + "' has " + gb(avail) + " GB free; this run's grids need about " +
-               gb(double(nd.bytes)) + " GB" + (output_folder ? "" : " there") + " (" +
-               (n_parts > 1 || !output_folder ? parts + "; " : std::string()) + "SPACE_CHECK=0 skips this check)\n";
+        out += "  Error: " + nd.dir + " has " + gb::disk(avail) + " free; this run needs about " + gb::disk(double(nd.bytes)) + "\n";
     }
     return out;
 }
 
-// lamina diskplan [--meanfield 0|1] [--extra WORDS] [--coarse 0|1] [--stage-dir DIR] [--check] -- <run command>
+// lamina diskplan [--meanfield 0|1|WORDS] [--extra WORDS] [--coarse 0|1] [--stage-dir DIR] [--check] -- <run command>
 int run_diskplan(int argc, char** argv) {
     AfterSteps after;
     bool check = false;
     std::vector<std::string> cmd;
     const char* usage =
-        "lamina diskplan [options] -- <binary> <input> <output root> <options...>\n\n"
-        "The files one pipeline step writes, before it runs: the binary's own ('--list-outputs'), then what the drivers'\n"
+        "lamina diskplan [options] -- <program> <input> <output root> <options...>\n\n"
+        "The files one pipeline step writes, before it runs: the program's own ('--list-outputs'), then what the drivers'\n"
         "after-steps make of them: the mean-field grids and their stage folder (lamina meanfield), the coarse copies\n"
         "(lamina coarse). Tab-separated: one 'DISK-PLAN  <bytes>  <step>  sure|maybe  <path>  <why>' line a file\n"
-        "(step: run, meanfield, meanfield-stage, coarse), then one 'DISK-PLAN-NEED  <bytes>  <run>  <meanfield>  <stage>\n"
-        "<coarse>  <folder>' line a file system, the output folder's first.\n\n"
+        "(step: run, meanfield, meanfield-extra, meanfield-stage, coarse, bricks, bricks-extra, tessellation),\n"
+        "then one 'DISK-PLAN-NEED  <bytes>  <run>  <meanfield>  <stage>  <coarse>  <folder>' line a file system, the\n"
+        "output folder's first (without the bricks and the tessellation: their steps skip them when the disk is short).\n\n"
         "Options\n"
-        "  --meanfield 0|1   the default four mean-field grids of a PS-DTFE output (MEAN_FIELD_GRIDS; default 0)\n"
+        "  --meanfield 0|1|WORDS  the default four mean-field grids of a PS-DTFE output, or those named (default 0)\n"
         "  --extra WORDS     the optional mean-field fields (MEAN_FIELD_EXTRA)\n"
         "  --coarse 0|1      the coarse copies (COARSE_GRIDS for a grid of 512 and up; default 0)\n"
         "  --coarse-levels L the coarse copies' cells a side, space- or comma-separated (default: 512 256, as lamina coarse)\n"
+        "  --bricks 0|1|all  the fast-read copies (BRICK_GRIDS for a grid of 512 and up; default 0)\n"
+        "  --tessellation 0|1 the tessellation kept for Explore (KEEP_TESSELLATION; default 0)\n"
+        "  --tessellation-dir DIR  its folder (TESSELLATION_FOLDER; default: beside the data)\n"
         "  --stage-dir DIR   the mean-field step's stage folder (default: the temporary folder)\n"
         "  --check           print 'DISK-PLAN-OK' and exit 0 when every file system has room, else the drivers'\n"
-        "                    '  Error: ...' lines and exit 1; exit 3 when the binary gives no plan\n";
+        "                    '  Error: ...' lines and exit 1; exit 3 when the program gives no plan\n";
     int i = 1;
     for (; i < argc; ++i) {
         const std::string a = argv[i];
@@ -281,7 +296,12 @@ int run_diskplan(int argc, char** argv) {
                 std::cout << usage;
                 return 0;
             } else if (a == "--meanfield") {
-                after.meanfield_defaults = value() == "1";
+                std::string v = value();
+                std::replace(v.begin(), v.end(), ',', ' ');
+                std::istringstream w(v);
+                std::vector<std::string> names;
+                for (std::string n; w >> n;) names.push_back(n);
+                after.meanfield = v == "1" ? mean_field_wanted() : mean_field_wanted(names);
             } else if (a == "--extra") {
                 after.meanfield_extra = value();
             } else if (a == "--coarse") {
@@ -292,6 +312,14 @@ int run_diskplan(int argc, char** argv) {
                 std::istringstream w(v);
                 after.coarse_levels.clear();
                 for (int lv; w >> lv;) after.coarse_levels.push_back(lv);
+            } else if (a == "--bricks") {
+                const std::string v = value();
+                after.bricks_all = v == "all";
+                after.bricks = v == "1" || v == "all";
+            } else if (a == "--tessellation") {
+                after.tessellation = value() == "1";
+            } else if (a == "--tessellation-dir") {
+                after.tessellation_dir = value();
             } else if (a == "--stage-dir") {
                 after.stage_dir = value();
             } else if (a == "--check") {

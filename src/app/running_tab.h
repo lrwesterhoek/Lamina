@@ -1,6 +1,6 @@
-// The 'Running now' tab: every DTFE / PS-DTFE run on this machine, wherever it was started (a terminal, nohup, the
-// app), with its progress, ETA and memory, and the runs that died leaving a progress file; the memory strip's text
-// comes from the same reading (lamina::machine). The Qt port of tests/reference/gui/runs_view.py's RunningNow and the
+// The 'Running now' tab: every DTFE / PS-DTFE run, simulation, stack and void search on this machine, wherever it was
+// started (a terminal, nohup, the app), with its progress, time left and memory; the memory strip's text comes from the same
+// reading (lamina::machine). The Qt port of tests/reference/gui/runs_view.py's RunningNow and the
 // launcher's machine poll (app.py _poll_machine).
 #pragma once
 #include <functional>
@@ -18,19 +18,18 @@ class QTimer;
 
 namespace lamina::app {
 
-// One reading of the machine: memory, the DTFE binaries, the runs going and died.
+// One reading of the machine: memory, the programs, the runs going.
 struct MachineReading {
     machine::Memory mem;
     machine::Processes procs;
     std::vector<machine::RunningEntry> running;
     std::string memory_text() const { return machine::memory_text(mem, &procs); }
 };
-MachineReading read_machine(const std::string& data_root, const std::vector<std::string>& extra_dirs);
+MachineReading read_machine();
 
 class RunningTab : public QWidget {
 public:
-    using Folders = std::function<std::vector<std::string>()>;
-    RunningTab(std::function<std::string()> data_root, Folders extra_dirs, QWidget* parent = nullptr);
+    explicit RunningTab(QWidget* parent = nullptr);
 
     void poll();                                    // read the machine in the background (every 5 s on its own)
     void poll_now();                                // read it on this thread (tests, the first fill)
@@ -39,7 +38,7 @@ public:
     QTableWidget* table() const { return table_; }
     QLabel* note() const { return note_; }
     std::function<void(const std::string&)> on_message;       // a line for the status bar
-    std::function<void(const std::string&)> on_memory;        // the memory strip's text, after each reading
+    std::function<void(const MachineReading&)> on_memory;     // the memory strip, after each reading
 
 private:
     void known(MachineReading res);
@@ -47,8 +46,6 @@ private:
     void sync();
     void stop();
 
-    std::function<std::string()> data_root_;
-    Folders extra_dirs_;
     std::vector<machine::RunningEntry> entries_;
     bool busy_ = false;
     QTableWidget* table_;

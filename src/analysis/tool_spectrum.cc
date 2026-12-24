@@ -197,17 +197,16 @@ int run_spectrum(int argc, char** argv) {
     bool raw = false, no_window = false, no_mode_theory = false;
     po::options_description opts(
         "lamina spectrum <snapshot dir> -o <table.h5> [options]\n\n"
-        "The density power spectrum P(k) of one output (plot_pk_compare): |k| bins of the contrast's transform with the "
-        "cell window divided out (P_raw: as measured), each bin's 68% interval and the 95% band of a Gaussian field, "
-        "and theory in the snapshot's cosmology: linear (EH98, sigma_8, the exact growth) and Halofit (Takahashi et al. "
-        "2012), at the bins, averaged over each bin's modes, and on the figure's curve.\n\nOptions");
+        "The density power spectrum of one output with its scatter, beside linear theory and Halofit (Takahashi et al. 2012) "
+        "in the snapshot's cosmology.\n\n"
+        "Options");
     opts.add_options()
         ("help,h", "this help")
         ("out,o", po::value(&out), "the table to write (HDF5)")
         ("estimator", po::value(&method), "auto (default), ps or dtfe")
         ("prefix", po::value(&prefix), "the grids' prefix (default: the estimator's)")
         ("raw", po::bool_switch(&raw), "the unaveraged grids (point values: no cell window)")
-        ("n-bins", po::value(&nbins), "logarithmic k bins from k_f/2 to k_Ny (default 40; 0: k_f-wide linear bins)")
+        ("n-bins", po::value(&nbins), "logarithmic k bins (default 40; 0: linear bins of width k_f)")
         ("no-window", po::bool_switch(&no_window), "P as measured: the cell window not divided out (P = P_raw)")
         ("no-mode-theory", po::bool_switch(&no_mode_theory),
          "skip the theory averaged over each bin's modes (P_linear_modes, P_halofit_modes: NaN)")

@@ -66,32 +66,29 @@ def edges_tag(edges, default_edges) -> str:
 
 
 def main():
-    parser = make_parser("Void-centred stacked profiles in r / R_v (r / R_eff with --radius r_eff): density, v_r, single-stream fraction.")
+    parser = make_parser("Density, outflow and single-stream share around the voids.")
     add_snaps_arg(parser)
     parser.add_argument("--sample", choices=("resolved", "deep"), default="resolved",
-                        help="well-resolved voids, or those also deeper than the deep-void threshold")
+                        help="the resolved voids (default), or the deep ones among them")
     parser.add_argument("--radius", choices=("r_v", "r_eff"), default="r_v",
-                        help="the void radius the shells and bins are in: r_v, the measured one (default), or r_eff, "
-                             "the ellipsoid's")
+                        help="the void radius: where the density is back at the mean (r_v, default), or of the ellipsoid (r_eff)")
     parser.add_argument("--keep-overlaps", action="store_true",
-                        help="stack every resolved void, not only the distinct ones (none whose centre lies inside a "
-                             "deeper void's min(R_v, R_eff))")
+                        help="also voids whose centre lies inside a deeper void")
     add_list_arg(parser, "--edges", kind=float, default=None, metavar="MPC",
-                 help="radius bin edges in Mpc, space-separated (default in smoothing lengths: R_v 0, 2.5, 3.5, 5; "
-                      "R_eff 0, 5, 6, 7; and the wrap cap L/6); other edges tag the files '_edges<e0>-<e1>-...'")
-    parser.add_argument("--points", type=int, default=DEFAULT_POINTS, help="points per shell")
-    parser.add_argument("--n-boot", type=int, default=DEFAULT_N_BOOT, help="bootstrap resamples for the bands")
-    parser.add_argument("--no-linear", action="store_true", help="no linear-theory v_r overlay")
+                 help="edges of the radius bins in Mpc (default: automatic)")
+    parser.add_argument("--points", type=int, default=DEFAULT_POINTS, help="points per profile shell")
+    parser.add_argument("--n-boot", type=int, default=DEFAULT_N_BOOT, help=f"bootstrap resamples (default {DEFAULT_N_BOOT})")
+    parser.add_argument("--no-linear", action="store_true", help="without linear theory")
     add_out_arg(parser, f"{OUTPUT_DIR}/<sim>")
     settings.add_smoothing_mpc_arg(parser)
     args = parser.parse_args()
     style.apply()
-    settings.apply_smoothing_args(args, "void-profiles")
+    settings.apply_smoothing_args(args)
     use_data_root(args.data_root)
     if args.raw:
-        raise SystemExit("--raw: lamina profiles reads the volume-averaged grids only")
+        raise SystemExit("this figure needs the volume-averaged fields")
     if args.edges is not None and (len(args.edges) < 2 or any(b <= a for a, b in zip(args.edges, args.edges[1:]))):
-        raise SystemExit(f"--edges must be at least two increasing numbers, got {' '.join(f'{e:g}' for e in args.edges)}")
+        raise SystemExit(f"radius bins: two or more rising numbers, not {' '.join(f'{e:g}' for e in args.edges)}")
     snaps = args.snaps if args.snaps else [args.snap]
     out_dir = Path(args.out).expanduser() if args.out else OUTPUT_DIR / args.sim
     out_dir.mkdir(parents=True, exist_ok=True)

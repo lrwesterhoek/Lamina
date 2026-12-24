@@ -67,9 +67,25 @@ static void psNormalizeMoments(DTFE_State &state, Quantities *uQuantities, Quant
         }
 }
 
+// The line on the coverage and the streams of a whole grid of 'ncell' cells (in the short log where cells are uncovered);
+// 'over': what they are summed over
+static void psStreamLine(int const verboseLevel, std::string const &over, Real const maxStreams, size_t const multi, size_t const covered, size_t const ncell)
+{
+    MESSAGE::Message message( covered < ncell ? MESSAGE::brief( verboseLevel ) : verboseLevel );
+    message << "\n" << MESSAGE::cCyan() << "PS-DTFE: aggregate over " << over
+            << " -- max streams " << maxStreams
+            << ", multi-stream grid points " << multi
+            << " (" << (100.*multi/ncell) << "\%), grid coverage "
+            << covered << "/" << ncell
+            << " (" << (100.*covered/ncell) << "\%)" << MESSAGE::cReset()
+            << ( covered < ncell ?
+                 "  -- uncovered cells may indicate insufficient padding, a grid finer than the tessellation, or legitimate empty/expanding regions" : "" )
+            << "\n" << MESSAGE::Flush;
+}
+
 // Reports the coverage and multi-stream statistics of the summed grid over all partitions.
 static void psAggregateReport(Quantities *uQuantities, Quantities *aQuantities, int &totalPartitions,
-                              MESSAGE::Message &message)
+                              int const verboseLevel)
 {
     // aggregate coverage / stream statistics over all partitions from the summed grid
     // (per-partition figures were suppressed as misleading); prefer the unaveraged
@@ -92,15 +108,7 @@ static void psAggregateReport(Quantities *uQuantities, Quantities *aQuantities, 
             if (v > Real(1.) + PS_STREAM_TOL) ++multi;
             if (v > maxStreams) maxStreams = v;
         }
-        message << "\n" << MESSAGE::cCyan() << "PS-DTFE: aggregate over " << totalPartitions << " partitions"
-                << " -- max streams " << maxStreams
-                << ", multi-stream grid points " << multi
-                << " (" << (100.*multi/ncell) << "\%), grid coverage "
-                << covered << "/" << ncell
-                << " (" << (100.*covered/ncell) << "\%)" << MESSAGE::cReset()
-                << ( covered < ncell ?
-                     "  -- uncovered cells may indicate insufficient padding, a grid finer than the tessellation, or legitimate empty/expanding regions" : "" )
-                << "\n" << MESSAGE::Flush;
+        psStreamLine( verboseLevel, std::to_string( totalPartitions ) + " partitions", maxStreams, multi, covered, ncell );
     }
 }
 
@@ -233,7 +241,7 @@ static void psPartitionedRun(DTFE_State &state, vector<Sample_point> &samples, U
         if ( Env::flag( "LAMINA_AUTO_TUNE_DEBUG" ) )   // the start check's terms (tests/run_mode_check.sh reads them)
             std::fprintf( stderr, "AUTO-TUNE-DEBUG PS dynamic start: partition %.0f B, once %.0f B, reserve %.0f B, "
                           "free %.3f GB, own %.3f GB, budget %.3f GB\n", state.options.psPartitionBytes, once, reserve,
-                          dynStartFree/1.e9, dynStartOwn/1.e9, state.options.psBudgetBytes/1.e9 );
+                          dynStartFree/gb::kMemory, dynStartOwn/gb::kMemory, state.options.psBudgetBytes/gb::kMemory );
         if ( not orderFree ) dynamicWhyNot = "the double build's sums or LAMINA_MASS_AUDIT's per-thread tallies would follow the count";
         else if ( most <= psFloor )
             dynamicWhyNot = ( capShare > 0 and capShare < std::min( totalPartitions, dtfeOmpMax() ) )
@@ -274,12 +282,12 @@ static void psPartitionedRun(DTFE_State &state, vector<Sample_point> &samples, U
     // and so ran one at a time, while three in flight took 30 GB of footprint in all (lamina stack sets it for its
     // exact stacks). A run that builds or reads anything keeps the tuner's booking, and so does one it books lower.
     if ( state.options.psParticlesDeferred and not state.options.psParticleStore and state.options.psPartitionBytes > 0. )
-        if ( double const gb = Env::real( "LAMINA_CACHED_PARTITION_GB", 0. ); gb > 0. and gb * 1.e9 < state.options.psPartitionBytes )
+        if ( double const cap = Env::real( "LAMINA_CACHED_PARTITION_GB", 0. ) * gb::kMemory; cap > 0. and cap < state.options.psPartitionBytes )
         {
-            message << MESSAGE::cBold() << "PS-DTFE:" << MESSAGE::cReset() << " memory gate: " << gb
+            message << MESSAGE::cBold() << "PS-DTFE:" << MESSAGE::cReset() << " memory gate: " << cap / gb::kMemory
                     << " GB per cached partition in flight (LAMINA_CACHED_PARTITION_GB), not the tuner's "
-                    << std::round( state.options.psPartitionBytes/1.e7 )/100. << " GB, which is a build's.\n" << MESSAGE::Flush;
-            state.options.psPartitionBytes = gb * 1.e9;
+                    << std::round( 100. * state.options.psPartitionBytes / gb::kMemory ) / 100. << " GB, which is a build's.\n" << MESSAGE::Flush;
+            state.options.psPartitionBytes = cap;
         }
 
     // The checkpoint of the merged grids and '--resume' (partition_checkpoint.h beginLoop / afterMerge / reportWrites,
@@ -292,16 +300,32 @@ static void psPartitionedRun(DTFE_State &state, vector<Sample_point> &samples, U
     if ( checkpoint.resumed )
         for (int pi=0; pi<totalPartitions; ++pi)
             if ( checkpoint.merged[size_t(pi)] and not skipPartition[size_t(pi)] ) { skipPartition[size_t(pi)] = 1; ++nSkipped; }
+    // '--flat-mesh': the meshes leave the room of the run's own files on their disk, its outputs and a checkpoint (the second pass
+    // of '--interlace' has no cache folder and keeps none)
+    bool const keepsMeshes = state.options.psServeFlat and not state.options.tessellationCacheDir.empty();
+    if ( keepsMeshes )
+    {
+        double own = 0.;
+        for (OutputPlanFile const &f : outputPlan( userOptions )) own += double( f.bytes );
+        if ( checkpoint.on ) own += 2. * ( PSMergeStaging::subgridBytes( *uQuantities ) + PSMergeStaging::subgridBytes( *aQuantities ) );
+        psFlatMeshReserve( outputStageDirOf( userOptions.outputFilename ), own );
+    }
     // the particle store: the partitions to compute whose tessellation is not cached, written in the order of the loop
     if ( PSParticleStore *const store = state.options.psParticleStore.get() )
     {
         std::vector<int> load;
+#if NO_DIM==3
+        bool const ownDelaunay = psFlatWanted( state.options );     // (it asks no cached tessellation)
+#else
+        bool const ownDelaunay = false;
+#endif
         for (int pi=0; pi<totalPartitions; ++pi)
         {
             if ( skipPartition[size_t(pi)] ) continue;
             Box lagRegion, lagPadded;
             plan.regions( pi, lagRegion, lagPadded );
-            if ( state.options.tessellationCacheDir.empty() or not psTessellationCached( partitionOptions( lagRegion ) ) ) load.push_back( pi );
+            if ( state.options.tessellationCacheDir.empty() or ownDelaunay
+                 or not psTessellationCached( partitionOptions( lagRegion ) ) ) load.push_back( pi );
         }
         // what else goes to disk: under '--scratch-dir' the full grids not there yet (some are made by the first merge) or not
         // written, and those of the partitions in flight; a checkpoint, with the sample points' records, and the outputs after
@@ -317,6 +341,8 @@ static void psPartitionedRun(DTFE_State &state, vector<Sample_point> &samples, U
             double const grids = std::max( state.options.psLoopGrids, PSMergeStaging::subgridBytes( *uQuantities ) + PSMergeStaging::subgridBytes( *aQuantities ) );
             claims.push_back( { outputStageDirOf( checkpoint.dir ), 2. * ( grids + state.options.psReserveRecords ) + 2.e9, false } );
         }
+        if ( keepsMeshes )                          // (the flat meshes, about 300 bytes a particle)
+            claims.push_back( { state.options.tessellationCacheDir, 300. * double( store->N ), false } );
         if ( not store->begin( load, claims, userOptions.verboseLevel ) )
         {
             MESSAGE::Warning warning( userOptions.verboseLevel );
@@ -482,9 +508,13 @@ static void psPartitionedRun(DTFE_State &state, vector<Sample_point> &samples, U
             message << "PS-DTFE: the particles binned by Lagrangian position in "
                     << std::chrono::duration<double>( std::chrono::steady_clock::now() - t0 ).count() << " s.\n" << MESSAGE::Flush;
     }
-    // a prepared flat partition's tessellation; where that path does not take it, its particles as for CGAL's
+    // a prepared flat partition's tessellation; where that path does not take it, its particles as for CGAL's. With '--flat-mesh'
+    // its flat mesh too, unless the cache has it: written here, before the deposit has any grids, so that the lane holds no
+    // more than the build did
     auto flatBuild = [&](int const pi, PSPrepared &P)
     {
+        bool const keep = psKeepsFlatMesh( P.opt ) and not psFlatMeshPresent( P.opt ), points = psPointEvalActive();
+        double keepSec = 0.;
         PSParticleStore *const store = state.options.psParticleStore.get();
         std::string why;
         int tries = 0;
@@ -492,10 +522,17 @@ static void psPartitionedRun(DTFE_State &state, vector<Sample_point> &samples, U
         {
             PSLagrangianBins bins;
             bins.build( P.mine, plan, 1, store->N );
-            if ( bins.on ) P.opt.psFlat = psFlatPartition( P.mine, bins, plan, pi, flatSpacing, P.opt, why, tries );
+            if ( bins.on ) P.opt.psFlat = psFlatPartition( P.mine, bins, plan, pi, flatSpacing, P.opt, why, tries, keep or points );
             else why = "no particles";
         }
-        else P.opt.psFlat = psFlatPartition( state.particles, flatBins, plan, pi, flatSpacing, P.opt, why, tries );
+        else P.opt.psFlat = psFlatPartition( state.particles, flatBins, plan, pi, flatSpacing, P.opt, why, tries, keep or points );
+        if ( points and P.opt.psFlat )             // '--sample-points': from its tetrahedra, before the deposit has any grids
+        {
+            psPointEvalSetPartition( pi );         // (the checkpoint keeps the records by partition)
+            if ( not psPointEvalFlat( *P.opt.psFlat, P.opt, why ) ) P.opt.psFlat.reset();
+            else if ( not keep ) P.opt.psFlat->forgetKept();
+            psPointEvalSetPartition( -1 );
+        }
         if ( not P.opt.psFlat )
         {
             Box lagRegion, lagPadded;
@@ -505,12 +542,20 @@ static void psPartitionedRun(DTFE_State &state, vector<Sample_point> &samples, U
             P.emptyPartition = P.part.empty();
         }
         vector<Particle_data>().swap( P.mine );
+        if ( keep and P.opt.psFlat )
+        {
+            auto const t0 = std::chrono::steady_clock::now();
+            std::string unwritten;
+            psWriteFlatPartition( *P.opt.psFlat, P.opt, unwritten );   // (what was not written is told after the loop)
+            P.opt.psFlat->forgetKept();
+            keepSec = std::chrono::duration<double>( std::chrono::steady_clock::now() - t0 ).count();
+        }
         if ( Env::integer( "LAMINA_CPU_PROFILE", 0 ) != 0 and P.opt.psFlat )
         {
             PSFlatPartition const &F = *P.opt.psFlat;
             std::fprintf( stderr, "PS-DTFE flat partition %d: %zu points (%d tries), %zu cells, %zu tets kept, %zu asked of the filter, %zu + %zu left; "
-                          "select %.2f s, tessellate %.2f s, cells %.2f s (%.2f + %.2f)\n", pi, F.n, tries, F.cells, F.mesh.tets(), F.nExact, F.nLeftFlat,
-                          F.nLeftWrapped, F.selectSec, F.delaunaySec, F.cellSec, F.ownSec, F.filterSec );
+                          "select %.2f s, tessellate %.2f s, cells %.2f s (%.2f + %.2f), flat mesh %.2f s\n", pi, F.n, tries, F.cells, F.mesh.tets(), F.nExact, F.nLeftFlat,
+                          F.nLeftWrapped, F.selectSec, F.delaunaySec, F.cellSec, F.ownSec, F.filterSec, keepSec );
         }
         std::lock_guard<std::mutex> lock( flatMutex );
         nFlatTries += tries;
@@ -544,6 +589,9 @@ static void psPartitionedRun(DTFE_State &state, vector<Sample_point> &samples, U
         if ( P.opt.psUseMetal and not gpuLive and depositsOnCpu( pi ) ) P.opt.psUseMetal = false;   // (--gpu-share, above; live: the deposit)
         P.cacheOnly = not P.skipped and not state.options.tessellationCacheDir.empty()
                       and psTessellationCached( P.opt );
+#if NO_DIM==3
+        if ( flatRun ) P.cacheOnly = false;            // (its plan books no CGAL tessellation, a cached one's neither)
+#endif
         PSParticleStore *const store = state.options.psParticleStore.get();
         if ( not P.skipped and not P.cacheOnly and state.options.psParticlesDeferred and store == nullptr )
             throwError( "internal: a partition needs its particles, but they were not read (the globals record path)." );
@@ -725,6 +773,21 @@ static void psPartitionedRun(DTFE_State &state, vector<Sample_point> &samples, U
                                      * ( state.options.psPartitionBytes - memoryGate.once ) );   // (once: in the plan's)
     }
     psReportLoopEnd( loop );
+    if ( keepsMeshes )
+    {   // what '--flat-mesh' left in the tessellation cache
+        int written = 0, refused = 0;
+        std::string why;
+        psFlatMeshesWritten( written, refused, why, true );
+        message << MESSAGE::cBold() << "PS-DTFE:" << MESSAGE::cReset() << " partitions kept as compact copies: " << written << " written, "
+                << totalPartitions - nSkipped - written - refused << " there already, in '" << state.options.tessellationCacheDir << "'.\n"
+                << MESSAGE::Flush;
+        if ( refused > 0 )
+        {
+            MESSAGE::Warning warning( userOptions.verboseLevel );
+            warning << refused << " of the " << totalPartitions << " partitions were not kept: " << why
+                    << ". The grids are complete; Explore builds these partitions when it needs them." << MESSAGE::EndWarning;
+        }
+    }
 #if NO_DIM==3
     if ( nFlat + nFlatRefused > 0 )
     {
@@ -749,5 +812,5 @@ static void psPartitionedRun(DTFE_State &state, vector<Sample_point> &samples, U
 
     psNormalizeMoments( state, uQuantities, aQuantities, auditInputMass );
 
-    psAggregateReport( uQuantities, aQuantities, totalPartitions, message );
+    psAggregateReport( uQuantities, aQuantities, totalPartitions, userOptions.verboseLevel );
 }

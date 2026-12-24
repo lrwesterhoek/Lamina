@@ -28,6 +28,7 @@ import subprocess
 import sys
 from pathlib import Path
 
+from _app_golden import AppGolden, plain_env
 from _harness import REPO, Skip, check, setup, summary
 
 TMP = Path(setup("lamina_quijote_", paths=("tests",)))
@@ -52,6 +53,7 @@ except ImportError:
 import _quijote_sim as Q  # noqa: E402
 
 H, L = 0.6711, 1.0e6
+words = AppGolden("py_lamina_quijote_test", TMP)
 
 
 def run(*argv, env=None, ok=0, timeout=120):
@@ -282,7 +284,7 @@ def t_parameters():
     folder, _ = Q.make(root, "DC_p", "3", blosc=False, ics=False, snaps=(4,), omega_m=0.3289, h=0.6594)
     out = quijote(folder, "-o", root / "data")
     h = converted(sim(root / "data", "DC_p-3") / "snapdir_099/combined_099.hdf5")[1]
-    assert "separate universe" in out and h["Omega0"] == 0.3289, out
+    assert "Omega_b scaled with Omega_m" in out and h["Omega0"] == 0.3289, out
     assert abs(h["OmegaBaryon"] * h["HubbleParam"] ** 2 / (0.049 * 0.6711 ** 2) - 1) < 1e-3, h["OmegaBaryon"]      # as much baryonic matter
 
 
@@ -553,6 +555,15 @@ def t_end_to_end():
 
 
 # ---------------------------------------------------------------- the app
+def widget(node, name):
+    """The widget with this id, of a window that was dumped."""
+    if isinstance(node, dict):
+        if node.get("id") == name:
+            return node
+        node = list(node.values())
+    return next((w for v in node if isinstance(v, (dict, list)) for w in [widget(v, name)] if w), None)
+
+
 def t_app():
     if not APP.is_file():
         raise Skip(f"{APP} is not built")
@@ -564,36 +575,48 @@ def t_app():
         f = root / "q.json"
         f.write_text(json.dumps({"data_root": str(data), **req}))
         p = subprocess.run([str(APP), "--dump-quijote", str(f)], capture_output=True, text=True, timeout=120,
-                           env={**os.environ, "QT_QPA_PLATFORM": "offscreen", "LAMINA_REPO": str(REPO), "LAMINA_DATA_ROOT": str(data)})
+                           env=plain_env(TMP, LAMINA_REPO=REPO, LAMINA_DATA_ROOT=data))
         assert p.returncode == 0, p.stderr[-800:]
         return json.loads(p.stdout)
+    said = []
+
+    def note(case, d, of="needs"):
+        """What the window says, kept for the golden file."""
+        said.append(f"{case}: {d['window'][of]}")
+        return d["window"][of]
     d = window()
+    words.say("Quijote window, its rows", d["dialog"])
+    # each set with what it changes, from the table's numbers, and how many boxes it has
+    sets = {it[1]: it[0] for it in widget(d["dialog"], "set")["items"]}
+    assert sets["Om_p"] == "Om_p  (512³, Ωm = 0.3275)" and sets["w_m"] == "w_m  (512³, w = -0.95)" and all("," in t for t in sets.values()), sets
+    said += [f"boxes of {s}: " + widget(window(set=s)["dialog"], "runs")["text"] for s in ("fiducial_HR", "Om_p", "Ob_p", "BSQ", "latin_hypercube")]
     into = data / "Quijote" / "download"
     def on(d, name):
         b = d["window"]["buttons"][name]
         return b["enabled"] and not b["hidden"]
-    assert d["download"]["into"] == str(into / "fiducial" / "0") and "snapdir_004: about 1.5 GB" in d["window"]["needs"], d["window"]
-    assert not on(d, "run") and not on(d, "queue") and not on(d, "use") and "No snapshot of this box has been downloaded" in d["window"]["line"], d["window"]
+    assert d["download"]["into"] == str(into / "fiducial" / "0") and "snapdir_004" in note("at first, the download", d), d["window"]
+    assert not on(d, "run") and not on(d, "queue") and not on(d, "use") and note("at first", d, "line"), d["window"]
     d = window(run_no="")                                              # no half paths without a number
-    assert d["window"]["needs"] == "Give the box's number first." and not on(d, "copy") and not on(d, "run"), d["window"]
-    d = window(set="Om_p", run_no="4", snapdir_002=True, ics=True)
-    assert all(w in d["window"]["needs"] for w in ("/Om_p/4/snapdir_002", "/Om_p/4/snapdir_004", "/Om_p/4/ICs")), d["window"]
+    assert note("no number", d) and not on(d, "copy") and not on(d, "run"), d["window"]
+    d = window(set="Om_p", run_no="4", snapdir_002=True)
+    assert all(w in d["window"]["needs"] for w in ("/Om_p/4/snapdir_002", "/Om_p/4/snapdir_004")) and "ICs" not in d["window"]["needs"], d["window"]
     d = window(set="BSQ", run_no="1")
-    assert "numbers its snapshots differently" in d["window"]["needs"] and not on(d, "copy"), d["window"]
+    assert note("a set with other numbers", d) and not on(d, "copy"), d["window"]
     there = (into / "BSQ" / "1").as_posix()            # as Globus names it: '/D/x' for Windows' 'D:/x'
     assert d["window"]["needs"].endswith("into " + (f"/{there[0]}{there[2:]}" if os.name == "nt" else there)), d["window"]
     d = window(data_root="")
-    assert "Choose the folder to download into first" in d["window"]["needs"] and not on(d, "copy"), d["window"]
-    d = window(set="fiducial_HR", ics=True, **{f"snapdir_00{i}": True for i in range(5)}, grab=str(root / "window.png"))
-    assert "64 GB" in d["window"]["needs"] and not d["cut"], d          # the window grows with its text
+    assert note("no data folder", d) and not on(d, "copy"), d["window"]
+    d = window(set="fiducial_HR", **{f"snapdir_00{i}": True for i in range(5)}, grab=str(root / "window.png"))
+    assert 50 < d["download"]["gb"] < 70 and note("everything of a finer box", d) and not d["cut"], d          # the window grows with its text
     Q.make(into, "Om_p", "4", n=8, blosc=False, snaps=(2, 4), omega_m=0.3275)
     d = window(set="Om_p", run_no="4", run=True)
-    assert "snapdir_004 (8 files" in d["found"] and d["job"]["kind"] == "quijote", d["window"]
-    assert d["job"]["summary"] == "Set up Quijote-Om_p-4" and not d["job"]["problems"], d["job"]
+    assert "snapdir_004" in d["found"] and d["job"]["kind"] == "quijote", d["window"]
+    said += ["found: " + d["found"], "the job: " + d["job"]["summary"]]
+    assert not d["job"]["problems"], d["job"]
     for st in d["job"]["steps"]:                                    # the run panel's steps, run here
         run(*st["argv"])
     d = window(set="Om_p", run_no="4", use=True)
-    assert "is set up in" in d["window"]["line"] and d["use"]["spec"]["sim"] == "Quijote-Om_p-4", d["window"]
+    assert note("set up", d, "line") and d["use"]["spec"]["sim"] == "Quijote-Om_p-4", d["window"]
     assert d["use"]["spec"]["snapshots"] == [99] and d["use"]["spec"]["data_root"] == str(data), d["use"]
     # what has arrived is set up, whatever is ticked (the ticks go back to z = 0 with each window); a folder that is a link
     Q.make(root / "disk", "h_p", "2", n=8, blosc=False, ics=False, snaps=(2,), h=0.6911)
@@ -609,12 +632,14 @@ def t_app():
     # one that stopped half way is not set up
     (box / "quijote.json").unlink()
     d = window(set="h_p", run_no="2")
-    assert "has not finished" in d["window"]["line"] and not on(d, "use"), d["window"]
+    assert note("one that stopped half way", d, "line") and not on(d, "use"), d["window"]
+    words.say("Quijote window", said)
     # the Data tab does not ask TNG's API for it
-    p = subprocess.run([str(LAMINA), "job", "data"], capture_output=True, text=True, timeout=60, env={**os.environ, "LAMINA_REPO": str(REPO)},
+    p = subprocess.run([str(LAMINA), "job", "data"], capture_output=True, text=True, timeout=60, env=plain_env(TMP),
                        input=json.dumps([{"data_root": str(data), "sim": "Quijote-Om_p-4", "snapshots": [67], "download_snapshots": True}]))
-    said = [t for level, t in json.loads(p.stdout)[0]["problems"] if level == "error"]
-    assert any("through Globus" in t for t in said), said
+    errors = [t for level, t in json.loads(p.stdout)[0]["problems"] if level == "error"]
+    assert errors
+    words.say("Data tab: a Quijote box's snapshot", errors)
 
 
 check("Blosc-compressed HDF5, as Quijote's snapshots are: every particle, the header, the numbers, neutrinos left out", t_blosc)
@@ -633,5 +658,5 @@ check("the snapshots' numbers are TNG's at the same redshifts (dtfelib.config)",
 check("PS-DTFE (Delaunay and curved cells) and DTFE on the downloaded files: compressed, plain, binary in either byte order, bit for bit", t_programs)
 check("Gadget binary files with other blocks, names, no velocities or no particles: read for what they have", t_binary_files)
 check("run_ps_dtfe.sh, lamina voids and population on a converted box; downloaded and grid initial positions agree", t_end_to_end)
-check("the app's Quijote window: the download, the job, the Grids tab after it", t_app)
+words.check("the app's Quijote window: the download, the job, the Grids tab after it", t_app, windows=None)
 sys.exit(summary())

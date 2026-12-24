@@ -33,7 +33,6 @@
 #include <QToolButton>
 #include <QVBoxLayout>
 
-#include "../analysis/launcher_text.h"
 #include "wrap_row.h"
 
 namespace lamina::app {
@@ -59,24 +58,7 @@ QGroupBox* group(const QString& title) {
 
 QFormLayout* form_of(QWidget* w) { return w ? qobject_cast<QFormLayout*>(w->layout()) : nullptr; }
 
-void set_tip(QWidget* w, const std::string& short_text, const std::string& more) {
-    w->setToolTip(qs(short_text));
-    if (!more.empty()) w->setWhatsThis(qs(short_text + "\n\n" + more));
-}
-
-void option_tip(QWidget* w, const std::string& key, const std::string& binary, const std::string& more) {
-    w->setToolTip(qs(texts::short_tooltip(key, binary)));
-    w->setWhatsThis(qs(texts::tooltip(key, binary) + more));
-}
-
-void tip_auto(QWidget* w, const std::string& text) {
-    if (texts::tip_lines(text) <= 2) {
-        w->setToolTip(qs(text));
-    } else {
-        w->setToolTip(qs(texts::shorten(text, texts::kTipWidth)));
-        w->setWhatsThis(qs(text));
-    }
-}
+void set_tip(QWidget* w, const std::string& text) { w->setToolTip(qs(text)); }
 
 FieldGrid field_grid(const std::vector<std::pair<std::string, std::string>>& names_labels, int columns,
                      const std::function<void()>& changed) {
@@ -91,17 +73,11 @@ FieldGrid field_grid(const std::vector<std::pair<std::string, std::string>>& nam
     return fg;
 }
 
-QComboBox* grid_combo(QWidget* parent) {
-    auto* c = new QComboBox;
-    c->setEditable(true);
-    c->addItems({"128", "256", "512", "1024", "2048", "4096"});
-    c->setValidator(new QIntValidator(8, 4096, parent));
-    return c;
-}
-
 GridRow grid_row(QWidget* parent, const std::function<void()>& changed, const QString& cells) {
-    GridRow r{new WrapRow, grid_combo(parent), nullptr, {}};
-    QComboBox* combo = r.combo;
+    GridRow r{new WrapRow, new QLineEdit, nullptr, {}};
+    QLineEdit* size = r.size;
+    size->setValidator(new QIntValidator(8, 4096, parent));
+    size->setMaximumWidth(size->fontMetrics().horizontalAdvance("00000000"));
     auto buttons = std::make_shared<std::vector<QToolButton*>>();
     auto b_sync = [buttons](const QString& text) {
         for (size_t i = 0; i < buttons->size(); i++)
@@ -111,21 +87,19 @@ GridRow grid_row(QWidget* parent, const std::function<void()>& changed, const QS
         auto* b = new QToolButton;
         b->setText(QString::number(n));
         b->setCheckable(true);
-        b->setToolTip(QString("A %1-cell grid per axis").arg(n));
-        QObject::connect(b, &QToolButton::clicked, b, [combo, n, b_sync](bool) {
-            combo->setCurrentText(QString::number(n));
-            b_sync(combo->currentText());
+        QObject::connect(b, &QToolButton::clicked, b, [size, n, b_sync](bool) {
+            size->setText(QString::number(n));
+            b_sync(size->text());
         });
         r.row->addWidget(b);
         buttons->push_back(b);
     }
-    QObject::connect(combo, &QComboBox::currentTextChanged, combo, b_sync);
-    if (changed) QObject::connect(combo, &QComboBox::currentTextChanged, combo, [changed](const QString&) { changed(); });
+    QObject::connect(size, &QLineEdit::textChanged, size, b_sync);
+    if (changed) QObject::connect(size, &QLineEdit::textChanged, size, [changed](const QString&) { changed(); });
     r.presets = *buttons;
-    b_sync(combo->currentText());
     r.label = new QLabel(cells);
     r.row->addSpacing(8);
-    r.row->addWidget(combo);
+    r.row->addWidget(size);
     r.row->join();
     r.row->addWidget(r.label);
     return r;
@@ -273,9 +247,11 @@ void checkable_view(QWidget* view) {
     if (auto* v = qobject_cast<QAbstractItemView*>(view)) v->setItemDelegate(new CheckDelegate(v));
 }
 
-std::string state_text(int64_t chunks, bool merged) {
-    if (merged) return "merged" + (chunks ? " (+" + std::to_string(chunks) + " chunks)" : std::string());
-    return chunks ? std::to_string(chunks) + " chunks" : "—";
+std::string state_text(int64_t chunks, bool merged, int64_t of) {
+    const bool part = !merged && of > chunks;
+    const std::string n = std::to_string(chunks) + (part ? " of " + std::to_string(of) : "") + ((part ? of : chunks) == 1 ? " chunk" : " chunks");
+    if (merged) return "merged" + (chunks ? " (+" + n + ")" : "");
+    return chunks ? n : "—";
 }
 
 int64_t to_int(const QString& text) {
@@ -343,7 +319,7 @@ QRadioButton* ChoiceRadios::button(const std::string& key) const {
 }
 
 // ---------------------------------------------------------------- ElidedLabel
-ElidedLabel::ElidedLabel(const QString& text) {
+ElidedLabel::ElidedLabel(const QString& text, Qt::TextElideMode where) : where_(where) {
     setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Preferred);
     setStyleSheet("color: gray");
     set_full_text(text);
@@ -351,7 +327,7 @@ ElidedLabel::ElidedLabel(const QString& text) {
 
 void ElidedLabel::set_full_text(const QString& text) {
     full_ = text;
-    setToolTip(text);
+    setToolTip("");
     elide();
 }
 
@@ -365,7 +341,12 @@ void ElidedLabel::mousePressEvent(QMouseEvent* e) {
     emit_all(on_clicked);
 }
 
-void ElidedLabel::elide() { setText(fontMetrics().elidedText(full_, Qt::ElideRight, std::max(width(), 1))); }
+// the whole text is the tooltip where it is cut, unless a tooltip was set since
+void ElidedLabel::elide() {
+    const bool ours = toolTip().isEmpty() || toolTip() == full_;
+    setText(fontMetrics().elidedText(full_, where_, std::max(width(), 1)));
+    if (ours) setToolTip(text() == full_ ? QString() : full_);
+}
 
 // ---------------------------------------------------------------- Collapsible
 Collapsible::Collapsible(const QString& title, const std::string& key, QSettings* settings,
@@ -374,7 +355,6 @@ Collapsible::Collapsible(const QString& title, const std::string& key, QSettings
     arrow_ = new QToolButton;
     arrow_->setAutoRaise(true);
     arrow_->setCheckable(true);
-    arrow_->setToolTip("Show or hide these options");
     summary_label_ = new ElidedLabel;
     summary_label_->on_clicked.push_back([this] { arrow_->toggle(); });
     auto* head = new QHBoxLayout;
@@ -480,89 +460,28 @@ void CheckDelegate::paint(QPainter* painter, const QStyleOptionViewItem& option,
     painter->restore();
 }
 
-}  // namespace lamina::app
-
 // ================================================================ AutoRow
-namespace lamina::app {
 
-namespace {
-// Python's 'v == value and type(v) is type(value)': a number of the other kind (int against float) or a bool against
-// a number is another value
-bool same_value(const boost::json::value& a, const boost::json::value& b) {
-    const bool ai = a.is_int64() || a.is_uint64(), bi = b.is_int64() || b.is_uint64();
-    if (ai || bi) return ai && bi && a == b;
-    return a.kind() == b.kind() && a == b;
-}
-}  // namespace
-
-AutoRow::AutoRow(std::optional<std::pair<int, int>> number) {
+AutoRow::AutoRow(int least, int most) : spin_(new QSpinBox), note_(new FormNote) {
     auto* row = new QHBoxLayout(this);
     flush(row);
-    if (number) {
-        spin_ = new QSpinBox;
-        spin_->setMinimum(number->first - 1);
-        spin_->setMaximum(number->second);
-        spin_->setSpecialValueText("Automatic");
-        spin_->setMinimumWidth(spin_->sizeHint().width() + 8);    // (macOS draws the word against the left edge)
-        QObject::connect(spin_, qOverload<int>(&QSpinBox::valueChanged), this, [this](int) { emit_all(on_changed); });
-        row->addWidget(spin_);
-    } else {
-        combo_ = new QComboBox;
-        combo_->setSizeAdjustPolicy(QComboBox::AdjustToContents);   // (its choices change with the job: never cut)
-        combo_->addItem("Automatic");
-        QObject::connect(combo_, qOverload<int>(&QComboBox::currentIndexChanged), this,
-                         [this](int) { emit_all(on_changed); });
-        row->addWidget(combo_);
-    }
-    note_ = new FormNote;
+    spin_->setRange(least - 1, most);
+    spin_->setSpecialValueText("Automatic");
+    spin_->setMinimumWidth(spin_->sizeHint().width() + 8);    // (macOS draws the word against the left edge)
+    QObject::connect(spin_, qOverload<int>(&QSpinBox::valueChanged), this, [this](int) { emit_all(on_changed); });
+    row->addWidget(spin_);
     row->addWidget(note_, 1);
 }
 
-QWidget* AutoRow::control() const { return spin_ ? static_cast<QWidget*>(spin_) : combo_; }
-
 boost::json::value AutoRow::value() const {
-    if (spin_) return spin_->value() == spin_->minimum() ? boost::json::value(nullptr) : boost::json::value(int64_t(spin_->value()));
-    const int i = combo_->currentIndex();
-    return 0 <= i && i < int(values_.size()) ? values_[size_t(i)] : boost::json::value(nullptr);
+    return spin_->value() == spin_->minimum() ? boost::json::value(nullptr) : boost::json::value(int64_t(spin_->value()));
 }
 
 void AutoRow::set_value(const boost::json::value& v) {
-    if (spin_) {
-        int target = spin_->minimum();
-        if (!v.is_null()) target = v.is_double() ? int(v.as_double()) : int(v.to_number<int64_t>());
-        if (spin_->value() == target) return;
-        QSignalBlocker block(spin_);
-        spin_->setValue(target);
-        return;
-    }
-    int i = 0;
-    for (size_t k = 0; k < values_.size(); k++)
-        if (same_value(values_[k], v)) {
-            i = int(k);
-            break;
-        }
-    if (combo_->currentIndex() == i) return;
-    QSignalBlocker block(combo_);
-    combo_->setCurrentIndex(i);
-}
-
-void AutoRow::set_choices(const std::vector<std::pair<boost::json::value, std::string>>& choices) {
-    if (spin_) return;
-    bool same = choices.size() == values_.size();
-    for (size_t i = 0; same && i < choices.size(); i++)
-        same = same_value(values_[i], choices[i].first) && ss(combo_->itemText(int(i))) == choices[i].second;
-    if (same) return;
-    const boost::json::value keep = value();
-    {
-        QSignalBlocker block(combo_);
-        combo_->clear();
-        values_.clear();
-        for (const auto& [v, text] : choices) {
-            values_.push_back(v);
-            combo_->addItem(qs(text));
-        }
-    }
-    set_value(keep);
+    const int target = v.is_null() ? spin_->minimum() : v.is_double() ? int(v.as_double()) : int(v.to_number<int64_t>());
+    if (spin_->value() == target) return;
+    QSignalBlocker block(spin_);
+    spin_->setValue(target);
 }
 
 void AutoRow::set_note(const QString& text) { note_->setText(text); }

@@ -12,6 +12,13 @@ static void runUnitsSetup(User_options &u, vector<Particle_data> &particles)
 {
     u.runUnits = RunUnits();
     if ( u.gridSize.size() != size_t(NO_DIM) ) return;
+    if ( u.tunePlanOnly )   // (no particles to measure; the planner asks only which grids have a unit)
+    {
+        u.runUnits.filled = true;
+        std::fill( u.runUnits.ok, u.runUnits.ok + RU_N, true );
+        u.runUnits.ok[RU_SCALAR] = u.runUnits.ok[RU_SCALAR_GRADIENT] = not u.approxPSD;
+        return;
+    }
     MESSAGE::Message message( u.verboseLevel );
     double side[NO_DIM];
     for (int d = 0; d < NO_DIM; ++d)
@@ -101,7 +108,7 @@ bool psInMemoryPlan(User_options const &userOptions, size_t const N, PSMemoryPla
 
 
 #if defined(PHASE_SPACE) && NO_DIM==3
-static size_t psStackPartitions(size_t const N);   // (dtfe/ps_stack_run.cc)
+static size_t psSweepPartitions(size_t const N);   // (dtfe/ps_plane_sweep.cc)
 #endif
 
 // Common DTFE setup: optional random/subsampled particles, consistency checks, velocity-derivative
@@ -127,7 +134,7 @@ DTFE_State DTFE_setup(vector<Particle_data> *allParticles,
 
     // run consistency checks and finalize derived options; default the density normalization to the box average
     // (a run that started without its particles takes their count and mean density from the globals record)
-    size_t const nParticles = userOptions.psParticlesDeferred ? userOptions.psPresetN : particlePointer->size();
+    size_t const nParticles = userOptions.psParticlesDeferred or userOptions.tunePlanOnly ? userOptions.psPresetN : particlePointer->size();
     userOptions.updateEntries( nParticles, not samples.empty() );
     if ( userOptions.averageDensity<0. )
     {
@@ -223,6 +230,7 @@ DTFE_State DTFE_setup(vector<Particle_data> *allParticles,
         Box const &r = tuneOptions.region;
         nTune = size_t( std::count_if( particlesRegion.begin(), particlesRegion.end(),
                                        [&r](Particle_data &p) { return r.isParticleInBox( p ); } ) );
+        if ( userOptions.tunePlanOnly ) nTune = size_t( double( nParticles ) * double( r.volume() ) / double( userOptions.boxCoordinates.volume() ) );
         tuneOptions.updateFullBox( tuneOptions.region );   // the box the model takes its padding fraction from
         tuneOptions.periodic = false;                       // the cropped run is a standalone non-periodic box
     }
@@ -246,10 +254,10 @@ DTFE_State DTFE_setup(vector<Particle_data> *allParticles,
     bool const latticeRun = false;
 #endif
 #if defined(PHASE_SPACE) && NO_DIM==3
-    bool const stackRun = not userOptions.psStackFile.empty();
-    if ( stackRun )   // (it plans its own memory: dtfe/ps_stack_run.cc)
+    bool const stackRun = not userOptions.psStackFile.empty() or userOptions.psGridSweep or userOptions.psAnnihilation;
+    if ( stackRun and not latticeRun )   // (it plans its own memory: dtfe/ps_plane_sweep.cc, dtfe/ps_annihilation_run.cc)
     {
-        userOptions.partition.assign( size_t(NO_DIM), psStackPartitions( nParticles ) );
+        userOptions.partition.assign( size_t(NO_DIM), psSweepPartitions( nParticles ) );
         userOptions.partitionOn = userOptions.partitionGiven = true;
         userOptions.partNo = -1;
     }
@@ -282,6 +290,7 @@ DTFE_State DTFE_setup(vector<Particle_data> *allParticles,
 #ifdef PHASE_SPACE
         if ( userOptions.psParticleStore ) tuneParticles = &userOptions.psParticleStore->sample;   // (no list: a sample of it)
 #endif
+        if ( userOptions.tunePlanOnly ) tuneParticles = nullptr;
         AutoTuneReport report = autoTunePartitioning( regionCropped ? tuneOptions : userOptions, nTune,
                                                       not samples.empty(), gpuActive, tuneParticles );
 #ifdef PHASE_SPACE
@@ -289,7 +298,7 @@ DTFE_State DTFE_setup(vector<Particle_data> *allParticles,
         {
             MESSAGE::Message message( userOptions.verboseLevel );
             message << MESSAGE::cBold() << "AUTO-TUNE:" << MESSAGE::cReset() << " the predicted peak is that of the pass over the snapshot for the particle store, ~"
-                    << userOptions.psParticleStore->openPeak/1.e9 << " GB; the partitions take ~" << report.predicted/1.e9 << " GB.\n" << MESSAGE::Flush;
+                    << userOptions.psParticleStore->openPeak/gb::kMemory << " GB; the partitions take ~" << report.predicted/gb::kMemory << " GB.\n" << MESSAGE::Flush;
             report.predicted = userOptions.psParticleStore->openPeak;
         }
 #endif
@@ -349,7 +358,7 @@ DTFE_State DTFE_setup(vector<Particle_data> *allParticles,
                 userOptions.maxConcurrent = int( Env::integer( "LAMINA_TEST_PLAN_MC", 0 ) );
         }
         if ( Env::isSet( "LAMINA_TEST_PARK_ROOM_GB" ) )
-            userOptions.psParkRoom = std::max( 0., Env::real( "LAMINA_TEST_PARK_ROOM_GB", 0. ) ) * 1.e9;
+            userOptions.psParkRoom = std::max( 0., Env::real( "LAMINA_TEST_PARK_ROOM_GB", 0. ) ) * gb::kMemory;
         // one domain has no partition loop, and so no GPU share: known only now, from the plan (psResolveGpuShare).
         // Its report is the all-GPU one already (the tuner's mixed lanes are for a split), so the plan stands
         if ( not userOptions.partitionOn )
@@ -362,6 +371,18 @@ DTFE_State DTFE_setup(vector<Particle_data> *allParticles,
             userOptions.psGpuListSet = false;
         }
 #endif
+        if ( not userOptions.autoTuneReport and not userOptions.psServe )
+        {
+            std::string split = "1";
+            if ( userOptions.partitionOn )
+            {
+                split = MESSAGE::printElements( userOptions.partition, " x " );
+                if ( userOptions.partNo >= 0 ) split += ", number " + std::to_string( userOptions.partNo ) + " only";
+                else if ( userOptions.maxConcurrent > 0 ) split += ", " + std::to_string( userOptions.maxConcurrent ) + " at a time";
+            }
+            bool const byHand = userOptions.partitionGiven and userOptions.maxConcurrentOn;
+            shortSplitLines( userOptions, split, report.valid ? report.predicted : 0., report.valid and not byHand ? report.budget : 0. );
+        }
         if ( userOptions.autoTuneReport )   // the memory check: the decision and prediction, nothing else
         {
             std::printf( "%s\n", report.line().c_str() );
@@ -374,7 +395,7 @@ DTFE_State DTFE_setup(vector<Particle_data> *allParticles,
     // one triangulation after all: it needs every particle at once, and no store
     if ( userOptions.psParticleStore and not ( userOptions.partitionOn and userOptions.partNo < 0 ) )
     {
-        MESSAGE::Message message( userOptions.verboseLevel );
+        MESSAGE::Message message( userOptions.psParticleStoreMode == "auto" ? userOptions.verboseLevel : MESSAGE::brief( userOptions.verboseLevel ) );
         message << MESSAGE::cBold() << "PS-DTFE:" << MESSAGE::cReset() << " particle store: not used, the run is one "
                 << "triangulation of every particle, which are read into memory now.\n" << MESSAGE::Flush;
         userOptions.psParticleStore.reset();

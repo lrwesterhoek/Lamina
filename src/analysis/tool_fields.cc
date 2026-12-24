@@ -220,6 +220,7 @@ std::string fields_table(const FieldsRequest& r) {
             co.no_raw = co.no_extrema = false;
             co.out.clear();
             co.force = false;
+            co.coarsen = 1;      // in the cells of the fields, also where memory would ask for a block average
             cr = catalogue_for(in, co, "lamina fields, catalogue", say);
         }
         // reuse
@@ -444,12 +445,10 @@ int run_fields(int argc, char** argv) {
     int threads = 0;
     po::options_description opts(
         "lamina fields <output> [options]\n\n"
-        "What the field figure scripts measure on the output's smoothed density contrast: its critical points (minima, "
-        "maxima and the two kinds of saddle, with the Hessian's eigenvalues there), the Hessian's eigenvalues, the "
-        "contrast and the potential on the three middle slices, the potential's maxima and, with --tidal, the tidal "
-        "tensor's eigen-frame at every void of the output's catalogue. The derivatives are taken in double precision "
-        "(--python: float32, as Python). One HDF5 table next to the grids (else in the cache folder), reused while the "
-        "grid and the settings are the same.\n\nOptions");
+        "The critical points of the smoothed density contrast, its Hessian's eigenvalues, the contrast and the potential on "
+        "the three middle slices, the potential's maxima and, with --tidal, the tidal axes at every void. The table is kept "
+        "and reused while the grid and the settings are the same.\n\n"
+        "Options");
     opts.add_options()
         ("help,h", "this help")
         ("out,o", po::value(&r.out), "the table to write (default: '<output>.fields.h5' next to the grids)")

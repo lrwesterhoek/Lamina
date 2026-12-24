@@ -5,6 +5,7 @@
 #pragma once
 #include <cstdint>
 #include <functional>
+#include <map>
 #include <memory>
 #include <optional>
 #include <set>
@@ -30,9 +31,6 @@ void set_places(Places p);     // once, at start (the app, 'lamina job')
 // ---- tables (runspec.py's constants)
 inline const char* const kQualities[] = {"exact", "fast"};
 inline constexpr const char* kQualityDefault = "exact";
-inline const char* const kFavors[] = {"speed", "accuracy"};
-inline constexpr const char* kFavorDefault = "accuracy";
-inline constexpr const char* kFavorGpuShare = "0.4";
 inline const char* const kOutputs[] = {"grids", "stack"};
 inline const char* const kRunModes[] = {"gentle", "balanced", "performance"};
 inline const char* const kAdvancedKeys[] = {"gpu", "nsub", "face_gradient", "partition", "max_concurrent",
@@ -48,15 +46,13 @@ struct StackField {
     int bytes;
 };
 extern const std::vector<StackField> kStackFields;
-std::string quality_name(const std::string& q);    // 'Exact' / 'Fast'
-std::string favor_name(const std::string& f);      // 'Speed' / 'Accuracy'
+std::string quality_name(const std::string& q);    // 'Exact' / 'Sampled'
 std::string advanced_row(const std::string& key);  // the Advanced group's row titles
 std::string advanced_name(const std::string& key); // ... and their names in a one-line list
 
 // ---- builds and machine facts
 std::string binary_name(const std::string& estimator, const std::string& precision = "single", int dim = 3);
 bool binary_built(const std::string& estimator, const std::string& precision = "single", int dim = 3);
-std::string build_hint(const std::string& precision = "single", int dim = 3);
 bool gpu_built(const std::string& estimator, const std::string& precision = "single", int dim = 3);
 std::string gpu_backend(const std::string& estimator, const std::string& precision = "single", int dim = 3);
 bool tbb_built(const std::string& precision = "single", int dim = 3);
@@ -71,11 +67,14 @@ struct QualityMode {
     std::optional<bool> gpu;          // nullopt: Automatic
     bool face_gradient = true, vertex_mass = true, parallel_triangulation = false, ordered_merge = true;
     std::string gpu_share = "auto";
-    std::string favor;
 };
 QualityMode quality_mode(const std::string& quality);
 
-using Problem = std::pair<std::string, std::string>;     // (level, message)
+// (level, message); level: error, later (an error that a job queued before this one can solve), hint (a choice still to be
+// made), warning, info or ok
+using Problem = std::pair<std::string, std::string>;
+inline bool stops(const Problem& p) { return p.first == "error" || p.first == "later" || p.first == "hint"; }  // the job cannot run yet
+inline bool stops_queue(const Problem& p) { return stops(p) && p.first != "later"; }                           // ... nor be queued
 using Problems = std::vector<Problem>;
 
 // An environment as the launcher builds one: keys in the order they were first set (a dict's update keeps a key's
@@ -122,22 +121,24 @@ public:
     virtual QualityMode mode() const;
     virtual json::object to_dict() const = 0;
     virtual std::string memory_key() const = 0;
+    std::vector<std::string> run_fields() const;     // the '--field' words of its runs, with those the scripts add
 
-    std::string quality = kQualityDefault, favor = kFavorDefault, run_mode = "balanced";
+    std::string quality = kQualityDefault, run_mode = "balanced";
     std::vector<std::string> fields;
     bool caustics = true, caustic_cusps = false, start_over = false;
-    std::string tess_cache;
-    bool keep_tess = true;   // each snapshot's tessellation kept for Explore's zoom (KEEP_TESSELLATION; not Custom)
-    bool brick_grids = true; // fast-read copies of the density and velocity for Explore (BRICK_GRIDS; not Custom)
-    bool mean_field_grids = true;   // a PS-DTFE run's divergence, shear, vorticity, gradient (MEAN_FIELD_GRIDS; not Custom)
+    std::string tess_cache;  // the runs' own '--tessellation-cache' folder; '' none
+    std::string tess_folder; // where a kept tessellation goes and a slice stack's partitions; '' beside the data
+    bool keep_tess = false;  // each snapshot's tessellation kept for Explore's zooms (KEEP_TESSELLATION)
+    bool brick_grids = true; // fast-read copies of the density and velocity for Explore (BRICK_GRIDS)
+    bool mean_field_grids = true;   // the mean-field derivatives of 'fields' the run leaves out (MEAN_FIELD_GRIDS)
     // the optional mean-field fields written after each snapshot, space-separated lamina meanfield --extra options
-    // (MEAN_FIELD_EXTRA; not Custom; none by default)
+    // (MEAN_FIELD_EXTRA; none by default)
     std::string mean_field_extra;
     // the face gradient's stream-average twins, space-separated PS_STREAM_TWINS words (divergence gradient shear
-    // vorticity; not Custom; none by default, Luuk's choice of 16 Dec)
+    // vorticity; none by default)
     std::string stream_twins;
     // PS-DTFE's density-weighted velocity and its derivatives (Hahn, Angulo & Abel 2015), space-separated
-    // PS_DENSITY_WEIGHTED words (velocity divergence shear vorticity; not Custom; none by default, Luuk's choice of 17 Dec)
+    // PS_DENSITY_WEIGHTED words (velocity divergence shear vorticity; none by default)
     std::string density_weighted;
     json::value advanced = json::object();   // as saved; cleaned where read (job_advanced)
 };
@@ -150,9 +151,8 @@ Advanced job_advanced(const JobSpec& s);
 json::object advanced_object(const Advanced& a);
 
 std::string refusal(const JobSpec& s, const std::string& key, const json::value& value, const std::string& deposit);
+bool one_run_stack(const JobSpec& s);   // a slice stack one run makes
 QualityMode apply_advanced(QualityMode mode, const JobSpec& s);
-bool favor_applies(const JobSpec& s, std::optional<std::string> deposit = std::nullopt);
-std::string job_favor(const JobSpec& s);
 bool job_mixes(const JobSpec& s, const QualityMode* m = nullptr, const std::string& reported = "");
 std::string job_precision(const JobSpec& s);
 bool job_gpu_built(const JobSpec& s);
@@ -164,37 +164,46 @@ std::string advanced_value_text(const std::string& key, const json::value& v);
 std::vector<std::pair<json::value, std::string>> advanced_choices(const JobSpec& s, const std::string& key);
 std::vector<std::string> advanced_rows(const JobSpec& s);
 std::string advanced_text(const JobSpec& s);
-std::string advanced_count_text(int64_t n);
 std::string automatic_text(const JobSpec& s, const std::string& key, const json::object* checks = nullptr);
 Problems advanced_problems(const JobSpec& s);
-std::string reported_device(const JobSpec& s, const json::object* checks = nullptr);
-std::string runs_on_text(const JobSpec& s, const json::object* checks = nullptr);
-std::string runs_on_tip(const JobSpec& s, const json::object* checks = nullptr);
 void keep_run_count(JobSpec& s, const runlog::RunRecord& rec);
 
 bool face_gradient_applies(const JobSpec& s);
 std::string face_gradient_env(const JobSpec& s);
-bool face_route_on(const JobSpec& s);
 Problems quality_problems(const JobSpec& s, bool derivatives = true);
 Problems ps_option_problems(const JobSpec& s);
 Problems run_option_problems(const JobSpec& s);
+Env after_run_env(const JobSpec& s);              // the knobs of the steps after a run
 Env run_option_env(const JobSpec& s);
 Env gpu_pin_env(std::optional<bool> gpu);
 Env ps_run_env(const JobSpec& s);
 Env ps_exact_env(bool exact);
 Problems root_problems(const std::string& data_root);
-Problems busy_problems();
+Problem no_sim_problem(const std::string& sim);                    // a simulation that is not in the data folder
+Problems sim_problems(const std::string& data_root, const std::string& sim);     // the first that keeps a job from its data, if any
+// The programs running beside a run that needs 'need_gb' GB and does not fit in 'room_gb' with them (0: only that they
+// run, and what is free). A warning names one that is in its way; Explore's tessellation is only told of where the run would
+// not fit without it either.
+Problems busy_problems(double need_gb = 0, double room_gb = 0);
 Problems scratch_problems(const std::string& scratch_dir);
 Problems precision_problems(const std::string& estimator, const std::string& precision, int dim = 3);
 std::vector<std::string> dtfe_fields(const std::vector<std::string>& fields);
-// 'twins': the face gradient's stream-average twins as PS_STREAM_TWINS words ('all': the binary's default, a Custom
-// run's; 'none' or empty: none and no stream average deposited)
-// 'density_weighted': PS_DENSITY_WEIGHTED words (empty or 'none': none)
-double grids_gb(int64_t grid, const std::vector<std::string>& fields, const std::string& precision = "single",
-                int dim = 3, bool face = false, const std::string& twins = "all",
-                const std::string& density_weighted = "");
+// A stack of exact cell averages by window runs ('lamina stack' and its line in the app): the slices of nu x nv pixels one
+// PS-DTFE run takes, as many as fit in kStackMemoryShare of the memory, in kStackAvailableShare of what the other programs
+// leave free, and in the memory budget (GB; 0: none set), at most kStackMaxSlicesPerRun
+inline constexpr double kStackMemoryShare = 0.45, kStackAvailableShare = 0.75;
+inline constexpr int64_t kStackMaxSlicesPerRun = 128;
+int64_t stack_cell_bytes(const std::vector<std::string>& fields);       // the program's peak memory per window cell
+int64_t stack_slices_per_run(const std::vector<std::string>& fields, int64_t nu, int64_t nv, double budget_gb);
+// The memory the sweep that makes a whole stack in one run may take: the budget (GB; 0: none set), else this share of the
+// memory (the program is also given at most kSweepAvailableShare of what is free when it starts); and whether the least it
+// needs fits there: its particles, and 32 planes of the slices' pixels (src/dtfe/ps_stack_run.cc)
+inline constexpr double kSweepMemoryShare = 0.7, kSweepAvailableShare = 0.85;
+inline constexpr double kSweepParticleBytes = 76;    // PS-DTFE's particle and its place in the bins
+double stack_window_room(double budget_gb);    // ... and the memory a run of a few slices may take
+double stack_sweep_room(double budget_gb);
+bool stack_sweep_fits(double particles, double pixels, double budget_gb);
 std::string num(double v);                        // runspec._num
-std::string size_gb(double bytes);                // '1,234 GB' / '3.4 GB' / '< 0.1 GB'
 std::string snaps_text(const std::vector<int64_t>& snaps);
 std::string g_text(double v);                     // f'{v:g}'
 
@@ -208,12 +217,12 @@ std::string export_script(const std::vector<Step>& steps, const std::string& tit
 
 // ---- memory checks
 std::vector<std::pair<int64_t, json::object>> parse_reports(const std::string& text);
-std::string report_split_text(const json::object& rec, const std::string& estimator, int dim = 3);
+std::string slower_text(const json::object& rec);     // what of the job's settings keeps the run off the fast engine; '' nothing
 std::string strip_ansi(const std::string& s);
 
 // ---- slice stacks
 struct StackState {
-    std::optional<std::string> error;
+    bool readable = true;
     std::string method;
     std::vector<std::string> fields;
     int64_t slices = 0, nu = 0, nv = 0, written = 0;
@@ -223,6 +232,22 @@ std::vector<std::pair<int64_t, std::string>> stack_writers(double max_age = 2.0)
 bool writes_stack(const std::string& args, const std::string& sim, int64_t snap, int64_t grid, const std::string& folder,
                   const std::string& method = "exact");
 bool stack_process(const std::string& args);       // _STACK_PROCESS
+
+// The snapshots of a job that a run would compute (the others are up to date), out of how many. 'unsure': those of 'todo'
+// that may be up to date, as the driver has not said so (yet: 'asking')
+struct ToCompute {
+    std::vector<int64_t> todo;
+    int64_t total = 0;
+    std::set<int64_t> unsure;
+    bool asking = false;
+};
+// The driver is asked in a dry run, seconds on a slow disk: with 'told' in a thread of its own, which calls 'told' after
+// each answer; without, at once
+void count_in_background(std::function<void()> told);
+// The snapshots of 'c' whose grids the run would write over, by their numbers and the grids' cells a side
+// ('named': the simulation too)
+Problems overwrite_problems(const std::string& sim, const std::string& data_root, const std::string& root_name, const ToCompute& c,
+                            bool named = false);
 
 // ---- the Grids job
 class RunSpec : public JobSpec {
@@ -240,15 +265,16 @@ public:
     bool is_stack() const { return output_ == "stack"; }
     std::string sim_path() const { return sim_dir(sim, data_root); }
     Problems problems() const;
-    double grid_gb() const;
     std::pair<std::vector<std::string>, Env> command() const;
     std::string shell_line() const;
     Step check_step() const;
     std::vector<Step> steps() const;
+    ToCompute to_compute() const;                    // of its snapshots (grids, not a stack)
     std::string stack_dir(int64_t snap) const;
     int64_t stack_bytes() const;
     bool stack_sweeps() const;                       // one PS-DTFE run makes the whole stack ('lamina stack' run_sweep)
     int64_t stack_slices_per_run() const;
+    double stack_room() const;                    // the memory (bytes) its runs may take with no budget set
     int64_t stack_run_bytes() const;
     struct StackRow {
         int64_t snap;
@@ -262,6 +288,7 @@ public:
     std::vector<Step> stack_steps() const;
     Problems stack_problems() const;
     std::string stack_estimate() const;
+    std::optional<times::Expected> stack_time(const std::vector<StackRow>& plan) const;   // all it has left to write
     std::string summary() const;                    // job_summary('grids', ...)
 
     std::string data_root, sim;
@@ -275,6 +302,7 @@ public:
     std::vector<std::string> stack_fields;
     bool stack_columns = false;
     std::string stack_method = "exact";
+    bool plan_only = false;                          // the driver's dry run: what it would do, and nothing done
 };
 
 // The settings that change a run's memory, as a string (a job's memory checks are kept per key): its to_dict without
@@ -296,7 +324,6 @@ std::string figures_root();                        // dtfelib.cli.FIGURES_ROOT: 
 std::string analysis_python();                     // the Python the commands name (places().python, else python3)
 std::vector<std::string> words(const std::string& text);   // a typed list: commas and spaces alike
 Env plot_env(const std::string& data_root, const std::string& sim);
-std::string py_repr(const std::string& s);         // repr(str)
 // [u0, u1, v0, v1] from a 'u0 u1 v0 v1' window (Mpc); nullopt when blank; std::invalid_argument (Python's message)
 // when malformed
 std::optional<std::vector<double>> window_values(const std::string& text);
@@ -304,6 +331,11 @@ std::optional<std::vector<double>> window_values(const std::string& text);
 bool plane_geometry_matches(const json::value& side, std::optional<double> center, int64_t planes, double thickness,
                             int64_t supersample, const std::optional<std::vector<double>>& window);
 int64_t plane_points(const std::string& path);    // points in a raw float64 x3 --sample-points file (0: unreadable)
+// the outputs of a simulation whose point values were made at the slice 'bin', by their run logs: snapshot, output root
+std::vector<std::pair<int64_t, std::string>> values_of_slice(const std::string& sim_path, const std::string& bin);
+// such a file's shape from the .json beside it: "1024² pixels", "1024 × 512 pixels, 16 planes, 2 × 2 sub-samples"; one
+// without it: "262,144 pixels"
+std::string plane_shape(const std::string& path);
 
 // ---- the Pipeline job: scripts/run_ps_pipeline.sh, the grids and an image plane for every stale snapshot of the
 // chosen simulations, then plot_pointeval.py per simulation
@@ -320,11 +352,16 @@ public:
     std::string plane_json(const std::string& sim, int64_t nu = 0) const;
     std::vector<int64_t> adaptive_sizes() const;
     std::optional<int64_t> planned_nu(const std::string& sim, int64_t snap) const;
+    bool planned() const;                 // adaptive, with a plan made for these settings
     std::optional<std::vector<double>> window() const { return window_values(window_); }
     int64_t plane_points(int64_t nu = 0) const;
     std::optional<bool> plane_matches(const std::string& sim, int64_t nu = 0) const;   // nullopt: malformed
     Step check_step(const std::string& sim, const std::vector<int64_t>& snaps, int64_t nu) const;
-    std::pair<std::vector<int64_t>, int64_t> stale(const std::string& sim, int64_t nu = 0) const;
+    // of all the merged snapshots, for planes of nu pixels; 0: of each snapshot's own size
+    ToCompute to_compute(const std::string& sim, int64_t nu = 0) const;
+    RunSpec grids_of(const std::string& sim) const;  // the job's grids of one simulation, as a Grids job without a slice
+    std::pair<std::vector<int64_t>, int64_t> stale(const std::string& sim, int64_t nu = 0) const;    // (todo, total)
+    bool counting() const;                // an answer is awaited (count_in_background)
     Problems problems() const;
     std::pair<std::vector<std::string>, Env> command() const;
     std::vector<std::pair<int64_t, std::vector<int64_t>>> adaptive_groups(const std::string& sim) const;
@@ -333,6 +370,8 @@ public:
 
     std::string data_root;
     std::vector<std::string> sims;
+    std::vector<int64_t> snapshots;       // of each simulation, those of them that it has; empty: all it has
+    bool slice = true;                    // false: the grids alone
     int64_t nu = 8192;
     std::string axis = "z", center;
     int64_t planes = 1;
@@ -346,12 +385,17 @@ public:
     std::string render_fields, render_project = "plane";
     double render_smooth = 0.0, render_smooth_derivatives = kPointevalDerivativeSmooth;
     bool render_fixed_range = false, render_force = false;
+    json::value maps;                     // the options of the Plots tab's hi-res slice maps, in place of the render_ ones; null: those
     std::string figures_root_;
     bool adaptive = false;
     json::value plan = json::object();    // {sim: {"NNN": nu}} from the memory check
     std::string plan_key;
+    int64_t plan_nu = 0;                  // the size the plan was made for (0: a plan saved without it)
 
 private:
+    Problems slice_problems() const;
+    json::object map_options() const;
+    std::vector<int64_t> snaps_of(const std::string& sim) const;       // 'snapshots', those that the simulation has
     Step render_step(const std::string& sim, int64_t nu, const std::vector<int64_t>* snaps) const;
 };
 
@@ -359,12 +403,34 @@ private:
 // assumption the TNG scripts make (layout, units, the initial-conditions file) spelled out as options
 inline constexpr double kStandardPadding = 15.0;       // dtfelib.estimator.STANDARD_PADDING
 inline const int64_t kInputTypes[] = {105, 101, 111, 112};
-std::string custom_out_default();                      // ~/DTFE-output
+// the results of one's own files: '<data folder>/Own files', without a data folder 'Own files' in runs::home_folder(); a
+// folder of the older names ('Custom' and '~/DTFE-output') stays in use where only that one is there
+std::vector<std::string> own_files_places(const std::string& data_root);   // the new and the old name, then those in the home folder
+std::string own_files_folder(const std::string& data_root);
+std::string custom_out_default();                      // own_files_folder without a data folder
 std::optional<int> snapshot_dim(const std::string& path, int64_t input_type = 105);   // 2 or 3; nullopt: cannot tell
 std::optional<double> hdf5_boxsize(const std::string& path);
 std::optional<double> hdf5_redshift(const std::string& path);
+double particles_in(const std::string& snapshot);      // Gadget HDF5 or binary; 0: cannot tell
+// What the earlier runs of the job's settings on a simulation are looked for as ('points': of the slice)
+runlog::EstimateQuery earlier_runs_query(const JobSpec& s, const std::string& sim, int64_t grid, double points);
+// How long the job's runs of these snapshots of a simulation take in all: the grid runs ('points': of the slice), the
+// steps after them and the tessellations kept for Explore; rough where one of those has no time yet
+std::optional<times::Expected> snapshots_time(const JobSpec& s, const std::vector<runlog::RunRecord>& runs,
+                                              const std::string& sim, const std::string& data_root,
+                                              const std::vector<int64_t>& snapshots, int64_t grid, double points);
 std::optional<bool> hdf5_has(const std::string& path, const std::string& dataset);    // nullopt: cannot tell
 std::vector<std::string> extra_options(const std::string& text);   // shlex.split, [] when the quotes do not close
+// What a snapshot file says of itself; an empty value: it does not say
+struct FileTells {
+    std::optional<int64_t> input_type;             // of kInputTypes
+    std::optional<int> dim;
+    std::optional<double> box;                     // in the file's length unit
+    std::optional<bool> initial_positions;
+};
+FileTells file_tells(const std::string& path);
+inline constexpr double kSmallBoxMpc = 1, kLargeBoxMpc = 8000;     // a box outside these is most likely in another unit
+std::string mpc_text(double v);                    // "51.7 Mpc"
 
 class CustomSpec : public JobSpec {
 public:
@@ -386,6 +452,11 @@ public:
 
     std::string name() const;
     std::string output_root() const;
+    double box_mpc() const;                            // the box's side with the length unit set; 0: not known
+    std::string after_driver() const;                  // 'ps' or 'dtfe': 'lamina run after' it; '' no step after the run
+    std::vector<std::string> after_fields() const;     // of the mean-field derivatives, those the step after the run makes
+    bool whole_box() const;                            // a periodic 3D box, no grid window: mean-field grids can be made
+    std::vector<std::string> ticked_fields() const;    // 'fields', for standard DTFE those that it has
     std::string binary() const;
     std::vector<std::string> own_command() const;
     std::vector<std::string> command() const;          // own_command + the extra options
@@ -403,7 +474,7 @@ public:
     bool periodic = true;
     std::vector<double> box;
     std::string estimator_ = "ps", lagrangian = "file", lagrangian_file;
-    int64_t grid = 128;
+    int64_t grid = 512;
     bool vertex_mass = false;
     std::string precision = "single";
     double alpha_shape = 3.0;
@@ -424,15 +495,15 @@ public:
     bool flat_tets = false;
     bool lattice() const { return estimator_ == "ps" && elements != "delaunay"; }
     std::string extra_args;
+    bool after_steps = true;               // the steps after a run that a simulation's grids get too
     int64_t demo_n = 0;
     std::string demo_file;
 };
-double window_share(const CustomSpec& s);              // the part of the box a PS-DTFE grid window covers (1: no window)
 inline constexpr const char* kElements[] = {"delaunay", "quadratic", "lattice-linear"};
 inline constexpr const char* kLatticeSites[] = {"positions", "ids", "ids_auto"};
 inline constexpr int64_t kCellStreamsDefault = 16;      // the run panel's cap when per-stream values are ticked
 // the first-run demo: a synthetic 32^3 crossed-wave snapshot (streams 1/3/9/27) and a quick PS-DTFE run on it at the
-// default quality, Exact, with no download (output_dir '' = ~/DTFE-output/demo)
+// default quality, Exact, with no download (output_dir '' = custom_out_default()/demo)
 CustomSpec demo_spec(const std::string& output_dir = "");
 
 // ---- the Data job: download_snapshots.sh (snapshots, group catalogues, merger trees, initial conditions), then
@@ -444,6 +515,7 @@ std::string api_key_file();                       // ~/.tng_api_key
 struct Status {
     bool ok = false;
     std::string text;      // one line
+    bool old = false;      // built, but from older files than the source here
 };
 Status binary_status(const std::string& name);    // ./DTFE, ./PS-DTFE, their -double pair or the -2d programs
 Status lamina_status();
@@ -466,11 +538,14 @@ std::optional<int64_t> dm_particles(const std::string& sim);
 const std::vector<std::pair<int64_t, double>>& snapshot_ladder();   // config.py's SNAPSHOT_TO_REDSHIFT
 struct SnapshotState {
     int64_t chunks = 0, gc_chunks = 0;
+    int64_t of = 0, gc_of = 0;                     // how many the first one says there are (0: it does not say)
     bool merged = false, gc_merged = false;
+    bool whole = false, gc_whole = false;          // every chunk is there
 };
 struct SimState {
-    int64_t tree_chunks = 0;
+    int64_t tree_chunks = 0;                       // (these do not say how many there are)
     bool tree_merged = false, ics_raw = false, ics_converted = false;
+    bool ics_whole = false;
 };
 SnapshotState snapshot_state(const std::string& sim_path, int64_t n);
 SimState sim_state(const std::string& sim_path);
@@ -482,10 +557,12 @@ public:
     static DataSpec from_dict(const json::object& d);
     json::object to_dict() const;
     std::string sim_path() const { return sim_dir(sim, data_root); }
-    bool downloads() const;
     struct Todo {
-        std::vector<int64_t> snaps, gcs;
+        std::vector<int64_t> snaps, gcs;           // not merged yet
         bool trees = false, ics = false;
+        std::vector<int64_t> fetch_snaps, fetch_gcs;       // to be downloaded first: chunks are missing
+        bool fetch_trees = false, fetch_ics = false;
+        bool fetches() const { return !fetch_snaps.empty() || !fetch_gcs.empty() || fetch_trees || fetch_ics; }
         std::vector<std::pair<int64_t, SnapshotState>> states;
         SimState whole;
     };
@@ -505,18 +582,34 @@ public:
 
 // ---- the Plots job: the figure scripts in python/plot (and analyze.py), one step per script call. The figure sets
 // (their options, labels and defaults, the void scripts' own defaults) are data: src/analysis/figure_sets.json
+// something that holds while options of the same set have certain values (key: one of the values, or "+": anything but 0,
+// off and blank, or "-": one of those; "a|b": either key)
+using FigureWhen = std::vector<std::pair<std::string, json::value>>;
 struct FigureOpt {
-    std::string key, label, kind;     // kind: bool | int | float | choice | text | plane | multi
+    // kind: bool | int | float | choice | text | plane | multi | snapshot | snapshots (of the simulation "other") |
+    //       simulation (its name) | sims (names) |
+    //       run, box_set (its folder) | file
+    std::string key, label, kind;
     json::value dflt;
-    std::vector<std::string> choices;
+    std::vector<std::string> choices;             // the script's values
+    std::map<std::string, std::string> names;     // a choice's name in the app, where it is not the value itself
     std::string help;
-    std::vector<double> limits;       // a float's (min, max, decimals)
+    std::vector<double> limits;       // a float's (min, max, decimals), an int's (min, max)
     std::string row;
+    bool more = false;                // under More
+    bool old = false;                 // no row: a value of an older job still counts
+    FigureWhen when;                  // has an effect only then
+};
+struct FigureUse {
+    std::string what;
+    FigureWhen when;
 };
 struct FigureSet {
-    std::string key, title, script, per, about, output;   // per: snapshot | series | sim
-    bool common = true;
+    std::string key, group, title, script, per, about, output;   // per: snapshot | series | sim
+    bool common = true, old = false;  // old: not in the list, an older job still runs it
     std::vector<FigureOpt> opts;
+    std::vector<FigureUse> needs;     // on disk: grids | ps | hires | caustics | halos | groups | particles | trees | ics
+    std::vector<FigureUse> uses;      // of the tab's own rows: snapshots | estimator | prefix | smoothing | bootstrap | least | seed | redraw
     bool has_opt(const std::string& k) const;
 };
 // a figure set's program: python/<script>, or ./lamina for a script 'lamina <command>' (the void catalogue build)
@@ -532,6 +625,8 @@ struct FigureTable {
 };
 std::string figure_table_path();
 const FigureTable& figure_table();
+// the arguments plot_pointeval.py gets of the options of its figure set ('pointeval'), the slice itself left out
+std::vector<std::string> slice_map_args(const json::object& options);
 bool has_outputs(const std::string& snapdir, const std::string& prefix, const std::string& estimator);
 bool has_grids(const std::string& snapdir, const std::string& method, const std::string& prefix);
 std::vector<std::string> plane_sidecars(const std::string& sim_path);
@@ -567,7 +662,22 @@ public:
     static PlotSpec from_dict(const json::object& d);
     json::object to_dict() const;
     std::string sim_path() const { return sim_dir(sim, data_root); }
+    // an option's value: the set's own, else the tab's (smoothing, statistics), else the table's
     json::value opt(const std::string& set_key, const std::string& key) const;
+    bool holds(const std::string& set_key, const FigureWhen& when) const;
+    bool uses(const std::string& what) const;                            // a ticked set does (none ticked: yes)
+    // what a figure set needs that no snapshot of the simulation has, in at most eight words ('' nothing)
+    std::string cannot(const FigureSet& fs, const std::set<std::string>& there) const;
+    std::set<std::string> on_disk() const;                               // (FigureSet::needs' words)
+    std::set<std::string> map_fields() const;                            // the fields the ticked snapshots' grids hold, as 'Field maps' names them
+    // an older job in the terms of the Plots tab: its cells of smoothing as Mpc (cell: of the grids on disk, cell_512: of
+    // the 512 cells its void figures meant; 0: not known), a set's own smoothing and statistics as the tab's, its
+    // sets and options that are now others
+    void renew(double cell, double cell_512);
+    // the maps of the hi-res slice of these snapshots, as the sets 'pointeval' and 'panels' are set here
+    std::vector<Step> hires_map_steps(const std::string& set_key, const std::string& of_sim, const std::vector<int64_t>& snaps,
+                                      const std::string& plane) const;
+    std::string figures_folder() const;                                  // where every step's figures go
     std::vector<Step> steps() const;
     Problems problems() const;
     std::string summary() const;
@@ -576,14 +686,22 @@ public:
     std::vector<int64_t> snapshots;
     std::vector<std::string> sets = {"fields"};
     std::string method = "auto", prefix;
-    double smooth = 0.0;
+    double smooth = 0.0;              // an older job's, in cells
+    double smooth_mpc = 0.0;          // 0: automatic (maps none, voids 10 cells of a 512^3 grid)
+    int64_t n_boot = 200, min_count = 0, seed = 0;      // min_count 0: each set's own
+    bool redraw = false;              // maps that are up to date too
     json::value options = json::object();
     std::string figures_root_;
 
 private:
-    std::vector<std::string> common_args() const;
+    bool own(const std::string& set_key, const std::string& key) const;   // the job has a value of its own for the option
+    bool met(const std::string& need, std::optional<int64_t> snap) const;
+    Env figure_env(const std::string& of_sim) const;
+    void needs_problems(Problems& out) const;
+    void choice_problems(Problems& out) const;
+    std::vector<std::string> common_args(const std::string& key) const;
     std::string snap_estimator(int64_t n) const;
-    std::string pts_prefix(int64_t n) const;
+    std::string pts_prefix(int64_t n, const std::string& of_sim = "") const;
     std::vector<std::string> void_args(const std::string& key) const;
     std::vector<std::string> halo_args(const std::string& key) const;
     std::vector<std::string> set_args(const std::string& key) const;     // a halo analysis set's own options

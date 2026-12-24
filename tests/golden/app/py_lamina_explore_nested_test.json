@@ -1,0 +1,28 @@
+{
+ "a step's label": [
+  "point, 0.125 of the width, numbered:",
+  "  | ×8 · points",
+  "point, 0.125 of the width:",
+  "  | ×8 · points",
+  "exact, 0.125 of the width, numbered:",
+  "  | ×8 · exact",
+  "exact, 0.125 of the width:",
+  "  | ×8 · exact",
+  "magnified, 0.125 of the width, numbered:",
+  "  | ×8 · magnified",
+  "magnified, 0.125 of the width:",
+  "  | ×8 · magnified",
+  "pending, 0.125 of the width, numbered:",
+  "  | ×8 · magnified, evaluating…",
+  "pending, 0.125 of the width:",
+  "  | ×8 · magnified",
+  "no plane yet, 0.125 of the width, numbered:",
+  "  | ×8",
+  "no plane yet, 0.125 of the width:",
+  "  | ×8",
+  "exact, 0.0004572 of the width, numbered:",
+  "  | ×2.19e+03 · exact",
+  "no plane yet, 0.6 of the width, numbered:",
+  "  | ×1.67"
+ ]
+}

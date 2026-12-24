@@ -10,6 +10,7 @@
 
 #include "jobs.h"
 #include "jobs_detail.h"
+#include "run_layout.h"
 #include "util.h"
 #include "../env_knobs.h"
 
@@ -39,7 +40,7 @@ bool glob_any(const std::string& d, const std::string& prefix, const std::string
             return true;
     return false;
 }
-std::string joined(const std::vector<std::string>& v, const std::string& sep) {
+std::string joined(const std::vector<std::string>& v, const std::string& sep) {      // ("; " between titles, which have commas)
     std::string out;
     for (size_t k = 0; k < v.size(); k++) out += (k ? sep : "") + v[k];
     return out;
@@ -55,6 +56,18 @@ double as_float(const json::value& v) { return runlog::py_float(v).value_or(0.0)
 int64_t as_int(const json::value& v) { return runlog::py_int(v).value_or(0); }
 bool is_str(const json::value& v, const char* s) { return v.is_string() && v.as_string() == s; }
 
+// "when": {key: value or [values]}
+FigureWhen read_when(const json::object& o) {
+    FigureWhen out;
+    if (const json::value* w = o.if_contains("when"))
+        for (const auto& [key, v] : w->as_object()) {
+            if (!v.is_array()) out.emplace_back(std::string(key), v);
+            else
+                for (const auto& x : v.as_array()) out.emplace_back(std::string(key), x);
+        }
+    return out;
+}
+
 FigureOpt read_opt(const json::object& o) {
     FigureOpt f;
     f.key = std::string(o.at("key").as_string());
@@ -62,11 +75,39 @@ FigureOpt read_opt(const json::object& o) {
     f.kind = std::string(o.at("kind").as_string());
     f.dflt = o.at("default");
     for (const auto& c : o.at("choices").as_array()) f.choices.push_back(machine::py_str(c));
+    if (const json::value* n = o.if_contains("names"))
+        for (const auto& [value, name] : n->as_object()) f.names[std::string(value)] = std::string(name.as_string());
     f.help = std::string(o.at("help").as_string());
     for (const auto& x : o.at("limits").as_array()) f.limits.push_back(runlog::py_float(x).value_or(0.0));
     f.row = std::string(o.at("row").as_string());
+    f.more = o.contains("more") && o.at("more").as_bool();
+    f.old = o.contains("old") && o.at("old").as_bool();
+    f.when = read_when(o);
     return f;
 }
+
+// "needs" and "uses": words, or {"what": word, "when": {...}}
+std::vector<FigureUse> read_uses(const json::object& o, const char* key) {
+    std::vector<FigureUse> out;
+    if (const json::value* v = o.if_contains(key))
+        for (const auto& u : v->as_array()) {
+            if (u.is_string()) out.push_back({std::string(u.as_string()), {}});
+            else out.push_back({std::string(u.as_object().at("what").as_string()), read_when(u.as_object())});
+        }
+    return out;
+}
+
+// the snapshot folders of a simulation, by number
+std::vector<int64_t> snapdirs(const std::string& sim_path) {
+    std::vector<int64_t> out;
+    for (const auto& e : list_dir(sim_path))
+        if (e.rfind("snapdir_", 0) == 0)
+            if (const auto n = runlog::py_int_text(e.substr(8))) out.push_back(*n);
+    std::sort(out.begin(), out.end());
+    return out;
+}
+
+const char* const kNeeds[] = {"grids", "ps", "hires", "caustics", "halos", "groups", "particles", "trees", "ics"};
 
 // [kind(w) for w in str(text).replace(',', ' ').split()], nullopt when a word is no number of that kind
 std::optional<std::vector<double>> numbers(const json::value& text, bool integer) {
@@ -109,7 +150,7 @@ const FigureTable& figure_table() {
         FigureTable t;
         std::ifstream f(figure_table_path(), std::ios::binary);
         if (!f) {
-            t.error = "cannot read " + figure_table_path();
+            t.error = "Cannot read " + figure_table_path();
             return t;
         }
         std::stringstream ss;
@@ -121,12 +162,16 @@ const FigureTable& figure_table() {
                 const auto& o = sv.as_object();
                 FigureSet s;
                 s.key = std::string(o.at("key").as_string());
+                s.group = std::string(o.at("group").as_string());
                 s.title = std::string(o.at("title").as_string());
                 s.script = std::string(o.at("script").as_string());
                 s.per = std::string(o.at("per").as_string());
                 s.about = std::string(o.at("about").as_string());
                 s.output = std::string(o.at("output").as_string());
                 s.common = o.at("common").as_bool();
+                s.old = o.contains("old") && o.at("old").as_bool();
+                s.needs = read_uses(o, "needs");
+                s.uses = read_uses(o, "uses");
                 for (const auto& ov : o.at("opts").as_array()) s.opts.push_back(read_opt(ov.as_object()));
                 t.sets.push_back(std::move(s));
             }
@@ -200,6 +245,11 @@ PlotSpec PlotSpec::from_dict(const json::object& d) {
     string("prefix", s.prefix);
     if (const json::value* v = d.if_contains("smooth"))
         if (const auto f = runlog::py_float(*v)) s.smooth = *f;
+    if (const json::value* v = d.if_contains("smooth_mpc")) s.smooth_mpc = std::max(as_float(*v), 0.0);
+    if (const json::value* v = d.if_contains("n_boot")) s.n_boot = as_int(*v);
+    if (const json::value* v = d.if_contains("min_count")) s.min_count = as_int(*v);
+    if (const json::value* v = d.if_contains("seed")) s.seed = as_int(*v);
+    if (const json::value* v = d.if_contains("redraw")) s.redraw = truthy(*v);
     if (const json::value* v = d.if_contains("options")) s.options = *v;
     string("figures_root", s.figures_root_);
     if (!s.figures_root_.empty() && py_path(s.figures_root_) == py_path(places().repo + "/python/figures"))
@@ -212,25 +262,89 @@ json::object PlotSpec::to_dict() const {
     for (const auto n : snapshots) sn.emplace_back(n);
     for (const auto& k : sets) st.emplace_back(k);
     return {{"data_root", data_root}, {"sim", sim},         {"snapshots", sn},         {"sets", st},
-            {"method", method},       {"prefix", prefix},   {"smooth", smooth},       {"options", options},
-            {"figures_root", figures_root_}};
+            {"method", method},       {"prefix", prefix},   {"smooth", smooth},       {"smooth_mpc", smooth_mpc},
+            {"n_boot", n_boot},       {"min_count", min_count}, {"seed", seed},           {"redraw", redraw},
+            {"options", options},     {"figures_root", figures_root_}};
+}
+
+bool PlotSpec::own(const std::string& set_key, const std::string& key) const {
+    if (!options.is_object()) return false;
+    const json::value* g = options.as_object().if_contains(set_key);
+    return g && g->is_object() && g->as_object().contains(key);
 }
 
 json::value PlotSpec::opt(const std::string& set_key, const std::string& key) const {
-    if (options.is_object())
-        if (const json::value* g = options.as_object().if_contains(set_key); g && g->is_object())
-            if (const json::value* v = g->as_object().if_contains(key)) return *v;
+    if (own(set_key, key)) return options.as_object().at(set_key).as_object().at(key);
+    if (key == "smooth_mpc" && smooth_mpc > 0) return smooth_mpc;
+    if (key == "n_boot" && n_boot != 200) return n_boot;
+    if (key == "min_count" && min_count > 0) return min_count;
+    if (key == "seed") return seed;
     if (const FigureSet* fs = figure_table().find(set_key))
         for (const auto& o : fs->opts)
             if (o.key == key) return o.dflt;
     return nullptr;
 }
 
-std::vector<std::string> PlotSpec::common_args() const {
+bool PlotSpec::holds(const std::string& set_key, const FigureWhen& when) const {
+    const FigureSet* fs = figure_table().find(set_key);
+    auto one = [&](const std::string& key, const json::value& want) {
+        const json::value v = opt(set_key, key);
+        if (fs && !str(want).empty() && std::any_of(fs->opts.begin(), fs->opts.end(), [&](const FigureOpt& o) { return o.key == key && o.kind == "multi"; }))
+            return contains(words(str(v)), str(want));
+        if (is_str(want, "+")) return truthy(v) && !py_strip(str(v)).empty();
+        if (is_str(want, "-")) return !truthy(v) || py_strip(str(v)).empty();
+        return want.is_bool() ? truthy(v) == want.as_bool() : str(v) == str(want);
+    };
+    for (const auto& term : when) {
+        bool any = false;
+        for (const auto& w : when)
+            if (w.first == term.first)
+                for (size_t i = 0; i <= w.first.size();) {
+                    const size_t j = std::min(w.first.find('|', i), w.first.size());
+                    any = any || one(w.first.substr(i, j - i), w.second);
+                    i = j + 1;
+                }
+        if (!any) return false;
+    }
+    return true;
+}
+
+bool PlotSpec::uses(const std::string& what) const {
+    if (sets.empty()) return true;
+    for (const auto& k : sets)
+        if (const FigureSet* fs = figure_table().find(k))
+            for (const auto& u : fs->uses)
+                if (u.what == what && holds(k, u.when)) return true;
+    return false;
+}
+
+std::vector<std::string> slice_map_args(const json::object& options) {
+    PlotSpec p;
+    p.options = json::object{{"pointeval", options}};
+    const auto opt = [&](const char* k) { return p.opt("pointeval", k); };
+    std::vector<std::string> a;
+    if (const auto maps = words(str(opt("fields"))); !maps.empty()) {
+        a.push_back("--maps");
+        a.insert(a.end(), maps.begin(), maps.end());
+    }
+    if (!is_str(opt("project"), "plane")) a.insert(a.end(), {"--project", str(opt("project"))});
+    if (as_float(opt("smooth_px")) > 0) a.insert(a.end(), {"--smooth-px", g_text(as_float(opt("smooth_px")))});
+    if (as_float(opt("smooth_deriv")) != as_float(figure_table().constant("POINTEVAL_DERIV_SMOOTH")))
+        a.insert(a.end(), {"--smooth-derivatives-px", g_text(as_float(opt("smooth_deriv")))});
+    if (truthy(opt("fixed_range"))) a.push_back("--fixed-range");
+    if (truthy(opt("force"))) a.push_back("--force");
+    return a;
+}
+
+std::vector<std::string> PlotSpec::common_args(const std::string& key) const {
     std::vector<std::string> a;
     if (method != "auto") a.insert(a.end(), {"--estimator", method});
     if (!prefix.empty()) a.insert(a.end(), {"--prefix", prefix});
     if (smooth > 0) a.insert(a.end(), {"--smooth", g_text(smooth)});
+    const FigureSet* fs = figure_table().find(key);
+    if (smooth_mpc > 0 && fs && !fs->has_opt("smooth_mpc") &&
+        std::any_of(fs->uses.begin(), fs->uses.end(), [&](const FigureUse& u) { return u.what == "smoothing" && holds(key, u.when); }))
+        a.insert(a.end(), {"--smooth-mpc", g_text(smooth_mpc)});
     return a;
 }
 
@@ -241,10 +355,10 @@ std::string PlotSpec::snap_estimator(int64_t n) const {
     return has_outputs(sd, "", "dtfe") ? "dtfe" : "ps";
 }
 
-std::string PlotSpec::pts_prefix(int64_t n) const {
+std::string PlotSpec::pts_prefix(int64_t n, const std::string& of_sim) const {
     if (!prefix.empty()) return prefix;
     if (method == "ps" || method == "dtfe") return method == "ps" ? "ps_output" : "output";
-    const std::string sd = join(sim_path(), "snapdir_" + snap3(n));
+    const std::string sd = join(of_sim.empty() ? sim_path() : sim_dir(of_sim, data_root), "snapdir_" + snap3(n));
     for (const char* pre : {"ps_output", "output"})
         if (is_file(join(sd, std::string(pre) + ".pts_den"))) return pre;
     return "ps_output";
@@ -289,8 +403,9 @@ std::vector<std::string> PlotSpec::set_args(const std::string& key) const {
     std::vector<std::string> a;
     const FigureSet* fs = figure_table().find(key);
     if (!fs) return a;
+    const bool voids = fs->has_opt("keep_overlaps");      // its radius is the voids' then: void_args
     for (const auto& o : fs->opts) {
-        if (o.key == "radius" || o.key == "keep_overlaps" || o.key == "smooth_mpc") continue;   // void_args
+        if ((voids && o.key == "radius") || o.key == "keep_overlaps" || o.key == "smooth_mpc") continue;
         const json::value v = opt(key, o.key);
         std::string flag = "--" + o.key;
         std::replace(flag.begin() + 2, flag.end(), '_', '-');
@@ -332,7 +447,7 @@ std::vector<std::string> PlotSpec::script_args(const std::string& key) const {
         if (key == "voidtrack" && !is_str(opt(key, "link"), "trees")) a.insert(a.end(), {"--link", str(opt(key, "link"))});
         if (key == "voidfate" && as_int(opt(key, "ref_snap")) != as_int(c("FATE_REF_SNAP")))
             a.insert(a.end(), {"--ref-snap", std::to_string(as_int(opt(key, "ref_snap")))});
-        if (truthy(opt(key, "exclusive"))) a.push_back("--exclusive");
+        if (truthy(opt(key, "exclusive")) && (key == "voidfate" || is_str(opt(key, "link"), "particles"))) a.push_back("--exclusive");
     } else if (key == "voidconv") {
         const auto f = numbers(opt(key, "factors"), true);
         if (f && !f->empty() && *f != *numbers(c("CONV_FACTORS"), true)) {
@@ -388,7 +503,7 @@ Step PlotSpec::fixed_r_step(const std::vector<std::string>& base, const Env& env
     }
     Env e = env;
     e.set("LAMINA_VOID_GATE", "none");
-    return Step{name_of(base[1]) + " size function at fixed R", a, e, "", ""};
+    return Step{figure_table().find("voidpop")->title + ", fixed R", a, e, "", ""};
 }
 
 std::string PlotSpec::text(const std::string& set_key, const std::string& key) const { return py_strip(str(opt(set_key, key))); }
@@ -405,12 +520,8 @@ std::vector<std::string> PlotSpec::clean_args(const std::string& key, const std:
     if (key == "boxset") {            // (a set's own folder, not a simulation of the data root)
         a.clear();
         given("folder", "--set");
-        if (py_path(figures_root_) != figures_root())
-            a.insert(a.end(), {"--out", join(join(figures_root_, "box_set"), name_of(py_path(text(key, "folder"))))});
         return a;
     }
-    const std::string folder = key == "voidbasins" ? "void_basins" : key == "voidpairs" ? "void_pairs" : "anti_halos";
-    if (py_path(figures_root_) != figures_root()) a.insert(a.end(), {"--out", join(join(figures_root_, folder), sim)});
     if (redraws(key)) {
         given("table", "--table");
         return a;
@@ -439,14 +550,72 @@ std::vector<std::string> PlotSpec::clean_args(const std::string& key, const std:
         a.push_back("--other-snaps");
         a.insert(a.end(), there.begin(), there.end());
     }
-    if (const std::string u = text(key, "label_a"), v = text(key, "label_b"); !u.empty() && !v.empty()) a.insert(a.end(), {"--labels", u, v});
+    if (const std::string u = text(key, "label_a"), v = text(key, "label_b"); !u.empty() || !v.empty()) a.insert(a.end(), {"--labels", u, v});
     return a;
+}
+
+std::string PlotSpec::figures_folder() const {
+    return figures_root_.empty() ? figures_root() : py_path(expanded(figures_root_));
+}
+
+Env PlotSpec::figure_env(const std::string& of_sim) const {
+    Env env = plot_env(data_root, of_sim);
+    if (const std::string to = figures_folder(); to != figures_root()) env.set("LAMINA_FIGURES_ROOT", to);
+    return env;
+}
+
+std::vector<Step> PlotSpec::hires_map_steps(const std::string& key, const std::string& of_sim, const std::vector<int64_t>& snaps,
+                                            const std::string& plane) const {
+    const FigureTable& t = figure_table();
+    const FigureSet* fs = t.find(key);
+    std::vector<Step> out;
+    if (!fs) return out;
+    const Env env = figure_env(of_sim);
+    const std::vector<std::string> base = {analysis_python(), script_file(*fs)};
+    if (key == "pointeval") {
+        auto a = base;
+        a.insert(a.end(), {"--sims", of_sim, "--snaps"});
+        for (const auto n : snaps) a.push_back(std::to_string(n));
+        if (!plane.empty()) a.insert(a.end(), {"--plane", plane});
+        if (method != "auto") a.insert(a.end(), {"--estimator", method});
+        if (!prefix.empty()) a.insert(a.end(), {"--prefix", prefix});
+        const json::value* chosen = options.is_object() ? options.as_object().if_contains(key) : nullptr;
+        json::object of_maps = chosen && chosen->is_object() ? chosen->as_object() : json::object();
+        if (redraw) of_maps["force"] = true;
+        const auto w = slice_map_args(of_maps);
+        a.insert(a.end(), w.begin(), w.end());
+        out.push_back(Step{fs->title + ", " + std::to_string(snaps.size()) + (snaps.size() == 1 ? " snapshot" : " snapshots"), a, env, "", ""});
+        return out;
+    }
+    const bool image = truthy(opt(key, "image"));
+    auto panels = words(str(opt(key, "panels")));
+    if (!image) std::erase(panels, "sheet");             // drawn as a PNG of its own only
+    const auto every = image ? std::vector<std::string>{"density", "sheet", "streams"} : std::vector<std::string>{"density", "streams"};
+    for (const auto n : snaps) {
+        const std::string sd = join(sim_dir(of_sim, data_root), "snapdir_" + snap3(n));
+        const std::string st = stem_of(plane);
+        const std::string png = join(join(join(figures_folder(), "pointeval_panels"), of_sim),
+                                     "snap" + snap3(n) + "_" + (st.empty() ? "plane" : st) + ".png");
+        auto a = base;
+        a.insert(a.end(), {"--root", join(sd, pts_prefix(n, of_sim)), "--plane", plane, "-o", png});
+        if (!panels.empty() && panels != every) {
+            a.push_back("--panels");
+            a.insert(a.end(), panels.begin(), panels.end());
+        }
+        if (!is_str(opt(key, "project"), "plane")) a.insert(a.end(), {"--project", str(opt(key, "project"))});
+        for (const char* end : {"vmin", "vmax"})
+            if (as_float(opt(key, end)) > 0) a.insert(a.end(), {std::string("--") + end, g_text(as_float(opt(key, end)))});
+        if (as_int(opt(key, "dpi")) > 0) a.insert(a.end(), {"--dpi", std::to_string(as_int(opt(key, "dpi")))});
+        if (image) a.push_back("--image");
+        out.push_back(Step{fs->title + ", snapshot " + snap3(n), a, env, "", ""});
+    }
+    return out;
 }
 
 std::vector<Step> PlotSpec::steps() const {
     const FigureTable& t = figure_table();
     std::vector<Step> out;
-    const Env env = plot_env(data_root, sim);
+    const Env env = figure_env(sim);
     std::vector<int64_t> snaps = snapshots;
     std::sort(snaps.begin(), snaps.end());
     std::vector<std::string> snap_words;
@@ -456,59 +625,34 @@ std::vector<Step> PlotSpec::steps() const {
         a.insert(a.end(), b.begin(), b.end());
         return a;
     };
-    const std::string nsn = std::to_string(snaps.size()) + " snapshots";
+    const std::string nsn = ", " + std::to_string(snaps.size()) + (snaps.size() == 1 ? " snapshot" : " snapshots");
     for (const auto& fs : t.sets) {
         const std::string& key = fs.key;
         if (std::find(sets.begin(), sets.end(), key) == sets.end()) continue;
         const std::string script = script_file(fs);
         const std::vector<std::string> base = {py, script};
-        const std::string name = is_lamina(fs) ? fs.script : name_of(fs.script);
+        const std::string& name = fs.title;
         if (key == "fields") {
             std::vector<std::string> extra;
-            if (key == "fields" && truthy(opt(key, "pointeval_only"))) extra.push_back("--pointeval-only");
-            if (truthy(opt(key, "raw"))) extra.push_back("--raw");
+            if (own(key, "maps")) {
+                const auto maps = words(str(opt(key, "maps")));
+                extra = cat({"--maps"}, maps.empty() ? fs.opts.at(0).choices : maps);
+                if (redraw) extra.push_back("--force");
+            } else {                                     // an older job: with the hi-res slice maps
+                if (truthy(opt(key, "pointeval_only"))) extra.push_back("--pointeval-only");
+                if (truthy(opt(key, "raw"))) extra.push_back("--raw");
+            }
             for (const auto n : snaps)
-                out.push_back(Step{name + " snap " + snap3(n),
-                                   cat(cat(cat(base, {"--sim", sim, "--snap", std::to_string(n)}), common_args()), extra),
+                out.push_back(Step{name + ", snapshot " + snap3(n),
+                                   cat(cat(cat(base, {"--sim", sim, "--snap", std::to_string(n)}), common_args(key)), extra),
                                    env, "", ""});
         } else if (key == "series") {
-            out.push_back(Step{name + " " + nsn,
-                               cat(cat(cat(base, {"--sim", sim, "--snaps"}), snap_words), common_args()), env, "", ""});
-        } else if (key == "pointeval") {
-            auto a = cat(cat(base, {"--sims", sim, "--snaps"}), snap_words);
-            if (truthy(opt(key, "plane"))) a.insert(a.end(), {"--plane", str(opt(key, "plane"))});
-            if (method != "auto") a.insert(a.end(), {"--estimator", method});
-            if (!prefix.empty()) a.insert(a.end(), {"--prefix", prefix});
-            const auto maps = words(str(opt(key, "fields")));
-            if (!maps.empty()) a = cat(cat(a, {"--maps"}), maps);
-            if (!is_str(opt(key, "project"), "plane")) a.insert(a.end(), {"--project", str(opt(key, "project"))});
-            if (as_float(opt(key, "smooth_px")) > 0) a.insert(a.end(), {"--smooth-px", g_text(as_float(opt(key, "smooth_px")))});
-            if (as_float(opt(key, "smooth_deriv")) != as_float(t.constant("POINTEVAL_DERIV_SMOOTH")))
-                a.insert(a.end(), {"--smooth-derivatives-px", g_text(as_float(opt(key, "smooth_deriv")))});
-            if (truthy(opt(key, "fixed_range"))) a.push_back("--fixed-range");
-            if (truthy(opt(key, "force"))) a.push_back("--force");
-            if (py_path(figures_root_) != figures_root()) a.insert(a.end(), {"--figures-root", figures_root_});
-            out.push_back(Step{name + " " + nsn, a, env, "", ""});
-        } else if (key == "panels") {
-            const std::string plane = str(opt(key, "plane"));
-            for (const auto n : snaps) {
-                const std::string sd = join(sim_path(), "snapdir_" + snap3(n));
-                const std::string st = stem_of(plane);
-                const std::string png = join(join(join(figures_root_, "pointeval_panels"), sim),
-                                             "snap" + snap3(n) + "_" + (st.empty() ? "plane" : st) + ".png");
-                auto a = cat(base, {"--root", join(sd, pts_prefix(n)), "--plane", plane, "-o", png});
-                const auto panels = words(str(opt(key, "panels")));
-                if (!panels.empty() && panels != std::vector<std::string>{"density", "sheet", "streams"})
-                    a = cat(cat(a, {"--panels"}), panels);
-                if (!is_str(opt(key, "project"), "plane")) a.insert(a.end(), {"--project", str(opt(key, "project"))});
-                for (const auto& [ok, flag] : {std::pair<const char*, const char*>{"vmin", "--vmin"}, {"vmax", "--vmax"}})
-                    if (as_float(opt(key, ok)) > 0) a.insert(a.end(), {flag, g_text(as_float(opt(key, ok)))});
-                if (as_int(opt(key, "dpi")) > 0) a.insert(a.end(), {"--dpi", std::to_string(as_int(opt(key, "dpi")))});
-                if (truthy(opt(key, "image"))) a.push_back("--image");
-                out.push_back(Step{name + " snap " + snap3(n), a, env, "", ""});
-            }
+            out.push_back(Step{name + nsn,
+                               cat(cat(cat(base, {"--sim", sim, "--snaps"}), snap_words), common_args(key)), env, "", ""});
+        } else if (key == "pointeval" || key == "panels") {
+            for (auto& st : hires_map_steps(key, sim, snaps, str(opt(key, "plane")))) out.push_back(std::move(st));
         } else if (key == "voidpop") {
-            auto a = cat(cat(base, {"--sim", sim}), common_args());
+            auto a = cat(cat(base, {"--sim", sim}), common_args(key));
             if (truthy(opt(key, "panel_selected")) && !snaps.empty()) a = cat(cat(a, {"--panel-snaps"}), snap_words);
             out.push_back(Step{name, cat(cat(a, void_args(key)), script_args(key)), env, "", ""});
             if (truthy(opt(key, "size_fixed_r"))) out.push_back(fixed_r_step(base, env));
@@ -516,17 +660,17 @@ std::vector<Step> PlotSpec::steps() const {
             const bool every = key == "skeleton" && truthy(opt(key, "all_caustic"));
             auto a = cat(base, {"--sim", sim});
             if (!every) a = cat(cat(a, {"--snaps"}), snap_words);
-            a = cat(a, common_args());
+            a = cat(a, common_args(key));
             if (key == "voidprof" && !is_str(opt(key, "sample"), "resolved")) a.insert(a.end(), {"--sample", str(opt(key, "sample"))});
             if (key == "pk") {
                 if (as_int(opt(key, "nbins")) != 40) a.insert(a.end(), {"--n-bins", std::to_string(as_int(opt(key, "nbins")))});
                 if (!truthy(opt(key, "ref"))) a.insert(a.end(), {"--ref-snap", "-1"});
             }
             if (key == "skeleton" && truthy(opt(key, "voids"))) a.push_back("--per-void");
-            out.push_back(Step{name + (every ? std::string(" every caustic snapshot") : " " + nsn),
+            out.push_back(Step{name + (every ? std::string(", every snapshot with caustics") : nsn),
                                cat(cat(a, void_args(key)), script_args(key)), env, "", ""});
         } else if (key == "voidtrack") {
-            auto a = cat(cat(base, {"--sim", sim, "--start-snap", str(opt(key, "ref"))}), common_args());
+            auto a = cat(cat(base, {"--sim", sim, "--start-snap", str(opt(key, "ref"))}), common_args(key));
             a.insert(a.end(), {"--n-voids", str(opt(key, "n_voids"))});
             out.push_back(Step{name, cat(cat(a, void_args(key)), script_args(key)), env, "", ""});
         } else if (key == "crossbox") {
@@ -542,15 +686,22 @@ std::vector<Step> PlotSpec::steps() const {
                 a = cat(cat(a, {"--redshifts"}), words(str(opt(key, "z"))));
             if (as_int(opt(key, "n_boot")) > 0) a.insert(a.end(), {"--n-boot", std::to_string(as_int(opt(key, "n_boot")))});
             if (truthy(opt(key, "replot"))) a.push_back("--replot");
-            if (py_path(figures_root_) != figures_root()) a.insert(a.end(), {"--out", join(figures_root_, "void_crossbox")});
             out.push_back(Step{name, a, env, "", ""});
         } else if (key == "voidevol" || key == "voidenv" || key == "voidfate" || key == "voidconv") {
-            out.push_back(Step{name, cat(cat(cat(base, {"--sim", sim}), common_args()), script_args(key)), env, "", ""});
+            out.push_back(Step{name, cat(cat(cat(base, {"--sim", sim}), common_args(key)), script_args(key)), env, "", ""});
+        } else if (key == "voidtree") {
+            for (const auto n : snaps) {
+                auto a = cat(base, {"--sim", sim, "--snap", std::to_string(n)});
+                if (method != "auto") a.insert(a.end(), {"--estimator", method});
+                if (!prefix.empty()) a.insert(a.end(), {"--prefix", prefix});
+                if (as_float(opt(key, "smooth_mpc")) > 0) a.insert(a.end(), {"--smooth-mpc", g_text(as_float(opt(key, "smooth_mpc")))});
+                out.push_back(Step{name + " snap " + snap3(n), a, env, "", ""});
+            }
         } else if (key == "voidbasins" || key == "voidpairs" || key == "antihalos" || key == "boxset") {
             const bool alone = key == "antihalos" || key == "boxset" || redraws(key);
-            out.push_back(Step{name + (alone ? "" : " " + nsn), cat(base, clean_args(key, snap_words)), env, "", ""});
+            out.push_back(Step{name + (alone ? "" : nsn), cat(base, clean_args(key, snap_words)), env, "", ""});
         } else if (key == "voidcat") {
-            // lamina voids into lamina's cache (void_cache_dir), as the Runs tab's Build void catalogue (the launcher's
+            // lamina voids into lamina's cache (void_cache_dir), as the Runs tab's Make missing files… (the launcher's
             // void_cache.py built the old Python catalogue, which no figure or Explore reads any more)
             for (const auto n : snaps) {
                 const std::string sd = join(sim_path(), "snapdir_" + snap3(n));
@@ -558,10 +709,10 @@ std::vector<Step> PlotSpec::steps() const {
                 if (!prefix.empty()) a.push_back(join(sd, prefix));
                 else a.insert(a.end(), {sd, "--estimator", snap_estimator(n)});
                 a.insert(a.end(), {"--cache-dir", void_cache_dir()});
-                out.push_back(Step{"void catalogue snap " + snap3(n), a, env, "", ""});
+                out.push_back(Step{name + ", snapshot " + snap3(n), a, env, "", ""});
             }
         } else if (key == "halotrack") {
-            auto a = cat(cat(base, {"--sim", sim, "--start-snap", str(opt(key, "ref"))}), common_args());
+            auto a = cat(cat(base, {"--sim", sim, "--start-snap", str(opt(key, "ref"))}), common_args(key));
             const auto ids = words(str(opt(key, "subhalos")));
             if (!ids.empty()) a = cat(cat(a, {"--subhalos"}), ids);
             else a.insert(a.end(), {"--n-halos", str(opt(key, "top"))});
@@ -594,21 +745,23 @@ std::vector<Step> PlotSpec::steps() const {
             }
             out.push_back(Step{name, a, env, "", ""});
         } else if (key == "voidhalos") {
-            auto a = cat(cat(cat(base, {"--sim", sim, "--snaps"}), snap_words), common_args());
-            out.push_back(Step{name + " " + nsn, cat(cat(a, void_args(key)), halo_args(key)), env, "", ""});
+            auto a = cat(cat(cat(base, {"--sim", sim, "--snaps"}), snap_words), common_args(key));
+            out.push_back(Step{name + nsn, cat(cat(a, void_args(key)), halo_args(key)), env, "", ""});
         } else if (key == "haloassembly" || key == "phasehalos") {
-            auto a = cat(cat(cat(base, {"--sim", sim, "--snaps"}), snap_words), common_args());
-            out.push_back(Step{name + " " + nsn, cat(cat(a, void_args(key)), set_args(key)), env, "", ""});
+            auto a = cat(cat(cat(base, {"--sim", sim, "--snaps"}), snap_words), common_args(key));
+            out.push_back(Step{name + nsn, cat(cat(a, void_args(key)), set_args(key)), env, "", ""});
         } else if (key == "tidaltorque" || key == "satellites") {
             auto a = cat(cat(base, {"--sim", sim, "--snaps"}), snap_words);
-            out.push_back(Step{name + " " + nsn, cat(a, set_args(key)), env, "", ""});
+            out.push_back(Step{name + nsn, cat(a, set_args(key)), env, "", ""});
         } else if (key == "core") {
             const std::string mode = str(opt(key, "mode"));
             auto a = cat(base, {mode});
-            if ((mode == "all" || mode == "compute" || mode == "export") && !snaps.empty()) {
+            if (!snaps.empty()) {
                 a.push_back("--snaps");
                 for (const auto n : snaps) a.push_back(snap3(n));
             }
+            if (method != "auto") a.insert(a.end(), {"--estimator", method});
+            if (!prefix.empty()) a.insert(a.end(), {"--prefix", prefix});
             std::vector<std::string> only;
             std::stringstream ss(str(opt(key, "only")));
             std::string part;
@@ -622,86 +775,257 @@ std::vector<Step> PlotSpec::steps() const {
                 i = j + 1;
             }
             if (!only.empty() && (mode == "all" || mode == "plot")) a = cat(cat(a, {"--only"}), only);
-            out.push_back(Step{"analyze.py " + mode, a, env, "", ""});
+            const auto& names = fs.opts.at(0).names;
+            out.push_back(Step{name + ": " + (names.count(mode) ? names.at(mode) : mode), a, env, "", ""});
         }
     }
     return out;
 }
 
-Problems PlotSpec::problems() const {
-    const FigureTable& t = figure_table();
-    Problems out = root_problems(data_root);
-    if (out.empty()) {
-        if (sim.empty()) out.emplace_back("error", "no simulation selected");
-        else if (!is_dir(sim_path())) out.emplace_back("error", sim + " not found under " + data_root);
+// ------------------------------------------------------------------------------------------------ what a set needs
+bool PlotSpec::met(const std::string& need, std::optional<int64_t> snap) const {
+    const std::string sp = sim_path();
+    auto trees = [&] {
+        for (const std::string& d : {join(sp, "Merger Trees"), join(join(join(sp, "postprocessing"), "trees"), "SubLink")})
+            if (is_file(join(d, "combined_tree_extended.hdf5")) || glob_any(d, "tree_extended.", ".hdf5")) return true;
+        return false;
+    };
+    if (need == "trees") return trees();
+    if (need == "ics") return !runs::ics_file(sp).empty();
+    if (!snap) {
+        const auto all = snapdirs(sp);
+        return std::any_of(all.begin(), all.end(), [&](int64_t n) { return met(need, n); });
     }
-    if (sets.empty()) out.emplace_back("error", "no figure sets selected");
-    if (!out.empty()) return out;
+    const std::string s3 = snap3(*snap), sd = join(sp, "snapdir_" + s3), gd = join(sp, "groups_" + s3);
+    if (need == "grids") return has_grids(sd, method, prefix);
+    if (need == "ps") return has_grids(sd, "ps", prefix);
+    if (need == "hires") return is_file(join(sd, pts_prefix(*snap) + ".pts_den"));
+    if (need == "caustics") return is_file(join(sd, (prefix.empty() ? std::string("ps_output") : prefix) + ".causticClass"));
+    if (need == "particles") return is_file(join(sd, "combined_" + s3 + ".hdf5")) || glob_any(sd, "snap_" + s3 + ".", ".hdf5");
+    const bool groups = is_file(join(gd, "combined_fof_subhalo_tab_" + s3 + ".hdf5")) || glob_any(gd, "fof_subhalo_tab_" + s3 + ".", ".hdf5");
+    return groups || (need == "halos" && trees());
+}
+
+std::set<std::string> PlotSpec::on_disk() const {
+    std::set<std::string> out;
+    if (!sim.empty() && root_ok(data_root))
+        for (const char* what : kNeeds)
+            if (met(what, std::nullopt)) out.insert(what);
+    return out;
+}
+
+std::set<std::string> PlotSpec::map_fields() const {
+    std::set<std::string> out;
+    const std::string sp = sim_path();
+    for (const auto n : snapshots.empty() ? snapdirs(sp) : snapshots) {
+        const std::string sd = join(sp, "snapdir_" + snap3(n));
+        if (!has_grids(sd, method, prefix)) continue;
+        const bool ps = snap_estimator(n) == "ps";
+        const std::string root = join(sd, !prefix.empty() ? prefix : ps ? "ps_output" : "output");
+        auto have = [&](const char* suffix) { return exists(root + ".a_" + suffix) || exists(root + "." + suffix); };
+        const bool vel = have("vel");
+        for (const char* k : {"velocity", "speed"})
+            if (vel) out.insert(k);
+        if (have("den")) out.insert("density");
+        if ((ps && vel) || have("velDiv")) out.insert("divergence");          // (of the mean velocity)
+        if ((ps && vel) || have("velShear")) out.insert("shear");
+        if (ps && have("streams")) out.insert("streams");
+        if (ps && have("velDisp")) out.insert("dispersion");
+        if (ps && have("velDispTensor")) out.insert("dispersion_tensor");
+    }
+    return out;
+}
+
+std::string PlotSpec::cannot(const FigureSet& fs, const std::set<std::string>& there) const {
+    for (const auto& u : fs.needs) {
+        if (there.count(u.what) || !holds(fs.key, u.when)) continue;
+        if (u.what == "grids") return method == "ps" ? "no PS-DTFE grids yet" : method == "dtfe" ? "no standard DTFE grids yet" : "no grids yet";
+        if (u.what == "ps") return "no PS-DTFE grids yet";
+        if (u.what == "hires") return "no hi-res slice yet";
+        if (u.what == "caustics") return "no run with caustics yet";
+        if (u.what == "trees") return "no merger trees";
+        if (u.what == "ics") return "no initial conditions";
+        return u.what == "particles" ? "no particles" : "no group catalogue";
+    }
+    return "";
+}
+
+void PlotSpec::needs_problems(Problems& out) const {
+    const FigureTable& t = figure_table();
     std::vector<int64_t> snaps = snapshots;
     std::sort(snaps.begin(), snaps.end());
-    auto has = [&](const char* k) { return std::find(sets.begin(), sets.end(), k) != sets.end(); };
-    auto snap_list = [](const std::vector<int64_t>& v) {
+    auto many = [](const std::vector<int64_t>& v) { return v.size() > 1; };
+    auto list = [](const std::vector<int64_t>& v) {
         std::vector<std::string> w;
         for (const auto n : v) w.push_back(snap3(n));
         return joined(w, " ");
     };
-    std::vector<std::string> need;
-    for (const auto& k : sets) {
-        const FigureSet* fs = t.find(k);
-        const std::string mode = str(opt(k, "mode"));
-        if ((fs->per == "snapshot" || fs->per == "series") && !(k == "core" && (mode == "plot" || mode == "check")) &&
-            !(k == "skeleton" && truthy(opt(k, "all_caustic"))) && !redraws(k))
-            need.push_back(fs->title);
-    }
-    if (!need.empty() && snaps.empty())
-        out.emplace_back("error", "no snapshots selected (needed by: " + joined(need, ", ") + ")");
-    const std::string sp = sim_path();
-    std::vector<std::string> absent;
-    for (const auto& k : sets) {
-        const FigureSet* fs = t.find(k);
-        if (!is_file(script_file(*fs))) absent.push_back(is_lamina(*fs) ? "lamina (make lamina)" : name_of(fs->script));
-    }
-    if (!absent.empty()) out.emplace_back("error", "not in this checkout: " + joined(absent, ", "));
-    bool grid_sets = false;
-    for (const char* k : {"fields", "series", "voidcat"})
-        if (has(k) && !(std::string(k) == "fields" && truthy(opt(k, "pointeval_only")))) grid_sets = true;
-    if (grid_sets) {
+    const std::string kind = method == "ps" ? "PS-DTFE " : method == "dtfe" ? "standard DTFE " : "";
+    for (const std::string what : kNeeds) {
+        std::vector<std::string> ticked, whole;                     // the sets that take the ticked snapshots, and those that take all
+        for (const auto& fs : t.sets) {
+            if (std::find(sets.begin(), sets.end(), fs.key) == sets.end()) continue;
+            const bool of = std::any_of(fs.uses.begin(), fs.uses.end(), [&](const FigureUse& u) { return u.what == "snapshots" && holds(fs.key, u.when); });
+            for (const auto& u : fs.needs)
+                if (auto& to = of ? ticked : whole; u.what == what && holds(fs.key, u.when) && (to.empty() || to.back() != fs.title)) to.push_back(fs.title);
+        }
+        if (what == "trees" || what == "ics") {
+            ticked.insert(ticked.end(), whole.begin(), whole.end());
+            if (!ticked.empty() && !met(what, std::nullopt))
+                out.emplace_back("warning", joined(ticked, "; ") + (what == "trees" ? ": merger trees" : ": initial conditions") + " missing, see the Data tab");
+            continue;
+        }
         std::vector<int64_t> missing;
-        for (const auto n : snaps)
-            if (!has_grids(join(sp, "snapdir_" + snap3(n)), method, prefix)) missing.push_back(n);
-        if (!missing.empty())
-            out.emplace_back("warning", "no " + (method == "auto" ? std::string() : method + " ") + "grids for snapshot" +
-                                            (missing.size() > 1 ? "s" : "") + " " + snap_list(missing) +
-                                            ": those figures will fail");
+        if (!ticked.empty())
+            for (const auto n : snaps)
+                if (!met(what, n)) missing.push_back(n);
+        if (!missing.empty()) {
+            const std::string these = list(missing), sets_ = joined(ticked, "; ");
+            if (what == "grids")
+                out.emplace_back("warning", (kind.empty() ? "No grids for " : "No " + kind + "grids for ") + these + ": run " + (many(missing) ? "these" : "it") +
+                                                " first or untick " + (many(missing) ? "them" : "it"));
+            else if (what == "ps") out.emplace_back("warning", sets_ + ": no PS-DTFE grids for " + these);
+            else if (what == "hires") out.emplace_back("warning", sets_ + ": make a hi-res slice of " + these + " first");
+            else if (what == "caustics") out.emplace_back("warning", sets_ + ": run " + these + " with Caustics ticked first");
+            else out.emplace_back("warning", sets_ + (what == "particles" ? ": no particles for " : ": no group catalogue for ") + these + ", see the Data tab");
+        }
+        if (!whole.empty() && !met(what, std::nullopt)) {
+            const std::string sets_ = joined(whole, "; ");
+            if (what == "grids") out.emplace_back("warning", sets_ + ": no " + kind + "grids yet");
+            else out.emplace_back("warning", sets_ + (what == "particles" ? ": particles" : ": group catalogues") + " missing, see the Data tab");
+        }
     }
-    if (has("series") && method == "auto") {
-        bool any = false;
-        for (const auto n : snaps) any = any || has_grids(join(sp, "snapdir_" + snap3(n)), "dtfe", "");
-        if (!any)
-            out.emplace_back("warning", "the DTFE series plots standard-DTFE grids by default; "
-                                        "set the estimator to PS-DTFE to plot those instead");
+    if (std::find(sets.begin(), sets.end(), "fields") != sets.end() && own("fields", "maps")) {
+        const auto there = map_fields();
+        const auto maps = words(str(opt("fields", "maps")));
+        if (!there.empty() && !maps.empty() && std::none_of(maps.begin(), maps.end(), [&](const std::string& m) { return there.count(m) > 0; }))
+            out.emplace_back("later", t.find("fields")->title + ": no grid of the ticked fields");
     }
+    if (std::find(sets.begin(), sets.end(), "crossbox") != sets.end()) {
+        std::vector<std::string> without;
+        for (const auto& name : words(str(opt("crossbox", "sims")))) {
+            PlotSpec there = *this;
+            there.sim = name;
+            if (is_dir(there.sim_path()) && !there.met("grids", std::nullopt)) without.push_back(name);
+        }
+        if (!without.empty()) out.emplace_back("warning", t.find("crossbox")->title + ": no " + kind + "grids for " + joined(without, ", "));
+    }
+}
+
+// the simulations, folders, files and snapshots chosen in the sets' options that are not there
+void PlotSpec::choice_problems(Problems& out) const {
+    for (const auto& fs : figure_table().sets) {
+        if (std::find(sets.begin(), sets.end(), fs.key) == sets.end()) continue;
+        for (const auto& o : fs.opts) {
+            if (!holds(fs.key, o.when)) continue;
+            const std::string v = text(fs.key, o.key);
+            auto sim_there = [&](const std::string& name) { return is_dir(sim_dir(name, data_root)); };
+            if (o.kind == "snapshot") {
+                const int64_t n = as_int(opt(fs.key, o.key));
+                if (n > 0 && !is_dir(join(sim_path(), "snapdir_" + snap3(n)))) out.emplace_back("warning", fs.title + ": no snapshot " + snap3(n));
+            } else if (o.kind == "sims") {
+                if (opt(fs.key, o.key) == o.dflt) continue;        // (an older job on its defaults: those that are there)
+                std::vector<std::string> gone;
+                const auto names = words(v);
+                for (const auto& name : names)
+                    if (!sim_there(name)) gone.push_back(name);
+                if (names.empty()) out.emplace_back("hint", fs.title + ": tick the simulations");
+                if (!gone.empty()) out.emplace_back("later", fs.title + ": " + joined(gone, ", ") + " not found");
+            } else if (!v.empty() && ((o.kind == "simulation" && !sim_there(v)) || (o.kind == "file" && !is_file(expanded(v))) ||
+                                      ((o.kind == "run" || o.kind == "box_set") && !exists(expanded(v)) && !sim_there(v)))) {
+                out.emplace_back("later", fs.title + ": " + (o.kind == "simulation" ? v : name_of(v)) + " not found");
+            }
+        }
+    }
+}
+
+// ------------------------------------------------------------------------------------------------ an older job
+void PlotSpec::renew(double cell, double cell_512) {
+    if (figure_table().sets.empty()) return;              // (a program folder without the table)
+    if (!options.is_object()) options = json::object();
+    auto has = [&](const char* k) { return std::find(sets.begin(), sets.end(), k) != sets.end(); };
+    auto put = [&](const char* k) {
+        if (!has(k)) sets.emplace_back(k);
+    };
+    // the two sets of field maps are one, whose hi-res maps are a set of their own
+    if (!own("fields", "maps")) {
+        std::string maps = has("fields") || !has("series") ? str(opt("fields", "maps")) : "";
+        if (has("series")) {
+            for (const char* m : {"density", "velocity", "divergence", "shear"})
+                if (const auto have = words(maps); std::find(have.begin(), have.end(), m) == have.end()) maps += (maps.empty() ? "" : ",") + std::string(m);
+            if (sets.size() == 1 && method == "auto") method = "dtfe";
+        }
+        if (has("fields") && truthy(opt("fields", "pointeval_only"))) {
+            if (!has("series")) std::erase(sets, "fields");
+            put("pointeval");
+        }
+        if (has("series")) put("fields");
+        json::value& g = options.as_object()["fields"];
+        if (!g.is_object()) g = json::object();
+        g.as_object()["maps"] = maps;
+    }
+    std::erase_if(sets, [](const std::string& k) {
+        const FigureSet* fs = figure_table().find(k);
+        return !fs || fs->old;
+    });
+    // the ticked sets' own smoothing and statistics: the first one that is not the usual
+    for (const auto& k : sets) {
+        const FigureSet* fs = figure_table().find(k);
+        for (const auto& o : fs->opts) {
+            if (!own(k, o.key) || opt(k, o.key) == o.dflt) continue;
+            const json::value v = opt(k, o.key);
+            if (o.key == "smooth_mpc" && smooth_mpc <= 0) smooth_mpc = std::max(as_float(v), 0.0);
+            if (o.key == "n_boot" && n_boot == 200) n_boot = as_int(v);
+            if (o.key == "min_count" && min_count == 0) min_count = as_int(v);
+            if (o.key == "seed" && seed == 0) seed = as_int(v);
+        }
+    }
+    json::object& all = options.as_object();
+    for (auto& [k, g] : all)
+        if (g.is_object())
+            for (const char* o : {"smooth_mpc", "n_boot", "min_count", "seed", "force", "raw", "pointeval_only"}) g.as_object().erase(o);
+    if (smooth > 0) {
+        const bool voids = std::any_of(sets.begin(), sets.end(), [](const std::string& k) {
+            const auto& u = figure_table().find(k)->uses;
+            return k != "fields" && std::any_of(u.begin(), u.end(), [](const FigureUse& x) { return x.what == "smoothing"; });
+        });
+        const double size = has("fields") || !voids ? cell : cell_512;
+        if (smooth_mpc > 0) smooth = 0;
+        else if (size > 0) smooth_mpc = std::round(smooth * size * 1e4) / 1e4, smooth = 0;
+    }
+}
+
+Problems PlotSpec::problems() const {
+    const FigureTable& t = figure_table();
+    Problems out = sim_problems(data_root, sim);
+    if (!out.empty()) return out;
+    if (sets.empty()) return {{"hint", "Tick the figure sets to draw"}};
+    std::vector<int64_t> snaps = snapshots;
+    std::sort(snaps.begin(), snaps.end());
+    auto has = [&](const char* k) { return std::find(sets.begin(), sets.end(), k) != sets.end(); };
+    auto title = [&](const char* k) { return t.find(k)->title; };
+    std::vector<std::string> need, absent;
+    for (const auto& fs : t.sets) {
+        if (!has(fs.key.c_str())) continue;
+        const auto takes = [&](const FigureUse& u) { return u.what == "snapshots" && holds(fs.key, u.when); };
+        if (const std::string mode = text("core", "mode"); fs.key == "core" && (mode == "plot" || mode == "check")) {
+            if (snaps.empty()) out.emplace_back("warning", fs.title + ": no snapshot ticked, every one is taken");
+        } else if (fs.per != "sim" && std::any_of(fs.uses.begin(), fs.uses.end(), takes)) need.push_back(fs.title);
+        if (!is_file(script_file(fs))) absent.push_back(fs.title);
+    }
+    if (!need.empty() && snaps.empty()) out.emplace_back("hint", "Tick the snapshots (for " + joined(need, "; ") + ")");
+    const std::string sp = sim_path();
+    if (!absent.empty()) out.emplace_back("error", joined(absent, "; ") + ": not installed, untick " + (absent.size() > 1 ? "them" : "it"));
+    needs_problems(out);
+    choice_problems(out);
     for (const char* k : {"pointeval", "panels"}) {
         if (!has(k)) continue;
         const FigureSet* fs = t.find(k);
-        std::vector<int64_t> missing;
-        std::set<std::string> pre;
-        for (const auto n : snaps)
-            if (!is_file(join(join(sp, "snapdir_" + snap3(n)), pts_prefix(n) + ".pts_den"))) {
-                missing.push_back(n);
-                pre.insert(pts_prefix(n));
-            }
-        if (!missing.empty()) {
-            std::vector<std::string> p;
-            for (const auto& x : pre) p.push_back(x + ".pts_den");
-            out.emplace_back("warning", fs->title + ": no point-evaluated slice (" + joined(p, " or ") + ") for " +
-                                            snap_list(missing) + "; run the pipeline or a hi-res slice first");
-        }
         const std::string plane = str(opt(k, "plane"));
         if (!plane.empty() && !is_file(plane)) {
-            out.emplace_back("error", fs->title + ": plane file not found: " + plane);
+            out.emplace_back("error", fs->title + ": slice file not found: " + plane);
         } else if (plane.empty() && std::string(k) == "panels") {
-            out.emplace_back("error", "Publication panels: choose the image plane");
+            out.emplace_back("error", fs->title + ": choose the slice");
         } else if (plane.empty()) {
             std::vector<int64_t> sizes;
             for (const auto& p : plane_sidecars(sp)) {
@@ -709,98 +1033,57 @@ Problems PlotSpec::problems() const {
                 sizes.push_back(jobs::plane_points(p.substr(0, dot) + ".bin"));
             }
             const std::set<int64_t> uniq(sizes.begin(), sizes.end());
-            if (uniq.size() != sizes.size())
-                out.emplace_back("warning", "Point-evaluated maps: several planes have the same pixel count, "
-                                            "so 'auto' may pick the wrong one: choose the plane");
+            if (uniq.size() != sizes.size()) out.emplace_back("warning", fs->title + ": several slices fit, choose one");
         }
     }
-    if (has("halotrack") || has("voidtrack")) {
-        bool trees = is_dir(join(sp, "Merger Trees"));
-        if (!trees)
-            for (const auto& e : list_dir(sp)) trees = trees || e.rfind("trees", 0) == 0;
-        if (!trees)
-            out.emplace_back("warning", "no merger trees under " + sp +
-                                            "; the tracking figures need them (Data tab: merger trees)");
-    }
-    if (has("satellites") && !is_dir(join(sp, "Merger Trees")) && !is_dir(join(join(join(sp, "postprocessing"), "trees"), "SubLink")))
-        out.emplace_back("warning", "no merger trees under " + sp +
-                                        "; the satellite figures need them (Data tab: merger trees)");
-    if (has("tidaltorque")) {
-        bool ics = false;
-        for (const char* f : {"combined_ics.hdf5", "ics/combined_ics.hdf5", "ics.hdf5", "snap_ics.hdf5", "ics/ics.hdf5"})
-            ics = ics || is_file(join(sp, f));
-        if (!ics)
-            out.emplace_back("warning", "no initial conditions under " + sp +
-                                            "; the tidal-torque figures need them (Data tab: initial conditions)");
-    }
-    if (has("core")) {
-        const std::string mode = str(opt("core", "mode"));
-        if (mode == "all" || mode == "compute" || mode == "export") {
-            std::vector<int64_t> missing;
-            for (const auto n : snaps)
-                if (!has_grids(join(sp, "snapdir_" + snap3(n)), "dtfe", "")) missing.push_back(n);
-            if (!missing.empty())
-                out.emplace_back("warning", "Core analysis set: no standard-DTFE grids for " + snap_list(missing));
-        }
-    }
-    if (smooth < 0) out.emplace_back("error", "smoothing must be >= 0");
+    if (smooth < 0) out.emplace_back("error", "Smoothing below 0: choose 0 or more");
     std::vector<std::string> mpc;
     for (const auto& k : sets) {
         const FigureSet* fs = t.find(k);
+        if (k == "crossbox") continue;            // always in Mpc, and never this tab's cells
         if (fs->has_opt("smooth_mpc") && as_float(opt(k, "smooth_mpc")) > 0) mpc.push_back(fs->title);
     }
     if (!mpc.empty() && smooth > 0)
-        out.emplace_back("error", "the smoothing is given in cells and in Mpc (" + joined(mpc, ", ") + "): use one");
-    if (has("voidtrack") && truthy(opt("voidtrack", "exclusive")) && !is_str(opt("voidtrack", "link"), "particles"))
-        out.emplace_back("error", "Void tracking: 'each particle in one void' needs the particle link");
+        out.emplace_back("error", "Smoothing set in cells and in Mpc (" + joined(mpc, "; ") + "): use one");
     if (has("voidconv")) {
         const auto f = numbers(opt("voidconv", "factors"), true);
         if (!f || f->empty() || *std::min_element(f->begin(), f->end()) < 2)
-            out.emplace_back("error", "Void convergence: the grid factors must be whole numbers of 2 or more");
+            out.emplace_back("error", title("voidconv") + ": grid factors are whole numbers from 2 up");
         const auto r = numbers(opt("voidconv", "rv_range"), false);
         if (!r || r->size() != 2 || !(0 <= (*r)[0] && (*r)[0] < (*r)[1]))
-            out.emplace_back("error", "Void convergence: the stack R_v range must be two numbers, low then high");
+            out.emplace_back("error", title("voidconv") + ": stack R_v needs two numbers, low then high");
     }
     if (has("voidbasins") && !redraws("voidbasins")) {
-        if (snaps.size() == 1) out.emplace_back("error", "What becomes of the voids: select two or more snapshots");
+        if (snaps.size() == 1) out.emplace_back("error", title("voidbasins") + ": tick two or more snapshots");
         const int64_t ref = as_int(opt("voidbasins", "ref_snap"));
         if (ref > 0 && !snaps.empty() && std::find(snaps.begin(), snaps.end(), ref) == snaps.end())
-            out.emplace_back("error", "What becomes of the voids: snapshot " + snap3(ref) + " is not selected");
+            out.emplace_back("error", title("voidbasins") + ": tick snapshot " + snap3(ref) + " too");
     }
     if (has("voidpairs")) {
         if (text("voidpairs", "other").empty() && text("voidpairs", "other_prefix").empty())
-            out.emplace_back("error", "The same voids in two runs: name the second run's simulation or its grid prefix");
+            out.emplace_back("error", title("voidpairs") + ": fill in the second run or its output prefix");
         const auto there = numbers(opt("voidpairs", "other_snaps"), true);
         if (!there || (!there->empty() && there->size() != snaps.size()))
-            out.emplace_back("error", "The same voids in two runs: the second run needs one snapshot for each selected one");
+            out.emplace_back("error", title("voidpairs") + ": give one snapshot of the second run per ticked one");
     }
     if (has("antihalos") && !redraws("antihalos") && text("antihalos", "mirror").empty())
-        out.emplace_back("error", "Voids as inverted halos: choose the inverted twin's folder");
+        out.emplace_back("error", title("antihalos") + ": choose the inverted twin's folder");
     if (has("boxset") && text("boxset", "folder").empty())
-        out.emplace_back("error", "Voids of a box set: choose the set's folder");
+        out.emplace_back("error", title("boxset") + ": choose the set's folder");
     if (has("voidpop") && truthy(opt("voidpop", "size_fixed_r"))) {
         const auto [cells, mpcs] = fixed_r_smoothings();
         bool bad = !cells || !mpcs;
         if (!bad)
             for (const auto& v : {*cells, *mpcs})
                 for (const double x : v) bad = bad || x <= 0;
-        if (bad) out.emplace_back("error", "Void population: the fixed-R smoothings must be positive numbers");
+        if (bad) out.emplace_back("error", title("voidpop") + ": the fixed-R smoothings must be above 0");
         else if (cells->empty() && mpcs->empty())
-            out.emplace_back("error", "Void population: the size function at fixed R needs a smoothing in cells or Mpc");
-    }
-    if (has("skeleton") && !truthy(opt("skeleton", "all_caustic"))) {
-        const std::string cc = (prefix.empty() ? std::string("ps_output") : prefix) + ".causticClass";
-        std::vector<int64_t> missing;
-        for (const auto n : snaps)
-            if (!is_file(join(join(sp, "snapdir_" + snap3(n)), cc))) missing.push_back(n);
-        if (!missing.empty())
-            out.emplace_back("warning", "Caustic skeleton: no " + cc + " for " + snap_list(missing) +
-                                            " (it needs a run with caustics on)");
+            out.emplace_back("error", title("voidpop") + ": fixed R needs a smoothing");
     }
     if (!prefix.empty()) {
         bool bad = false;
         for (char ch : prefix) bad = bad || ch == '/' || py_space(ch);
-        if (bad) out.emplace_back("error", "grid prefix must be a single word (no spaces or '/')");
+        if (bad) out.emplace_back("error", "The output prefix must be one word, without /");
     }
     return out;
 }
@@ -810,7 +1093,7 @@ std::string PlotSpec::summary() const {
     for (const auto& k : sets)
         if (const FigureSet* fs = figure_table().find(k)) names.push_back(fs->title);
     const std::string sep = " \xC2\xB7 ";
-    return "Plots" + sep + sim + sep + snaps_text(snapshots) + sep + joined(names, ", ");
+    return "Plots" + sep + sim + sep + snaps_text(snapshots) + sep + joined(names, "; ");
 }
 
 }  // namespace lamina::jobs

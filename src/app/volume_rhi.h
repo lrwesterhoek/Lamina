@@ -13,9 +13,14 @@
 #include <string>
 #include <vector>
 
+#include "../analysis/scene3d.h"
 #include "../analysis/volume3d.h"
 
 namespace lamina::app {
+
+struct PresetFailed : std::runtime_error {       // the GPU cannot draw the preset, but volumes as before
+    using std::runtime_error::runtime_error;
+};
 
 class VolumeGpu {
 public:
@@ -23,6 +28,7 @@ public:
     // the one renderer, made on first use (on the GUI thread); null when there is no GPU here (why_not() says why).
     // LAMINA_RHI=metal|vulkan|opengl picks a backend, =none turns the GPU off
     static VolumeGpu* get();
+    static bool built();                     // false: a build without the RHI, which has none on any machine
     static std::string why_not();
     static void give_up(const std::string& why);   // it failed mid-way: QPainter from now on
     static void shut();                      // free everything (the app closes)
@@ -46,6 +52,12 @@ public:
     // half cube when it is there (while turning). The numbers used are left in last_params()
     QImage render(const view3d::Camera& cam, const view3d::V3& lo, const view3d::V3& hi, int width, int height,
                   bool half = false, bool shade = false, bool jitter = false);
+    // the same volume between a preset's shapes (scene3d.h), faded toward 'background' by the scene's fog; 'quick': the
+    // coarser shapes and few layers, while turning
+    void set_scene(std::shared_ptr<const explore::scene::Scene> s);
+    QImage render_scene(const view3d::Camera& cam, const view3d::V3& lo, const view3d::V3& hi, int width, int height, bool half,
+                        bool shade, bool jitter, const std::array<float, 3>& background, bool quick, int layers = 0);
+    void shrink_scene(int width, int height);      // give back the room of a saved picture larger than this
     const explore::vol::MarchParams& last_params() const;
     double last_ms() const;
     // the CPU's copies the GPU's were made from (tests compare raymarch_cpu on them): levels and blocks

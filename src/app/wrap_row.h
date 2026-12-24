@@ -49,17 +49,22 @@ private:
 
 // A form whose rows keep their height when others are hidden. Before Qt 6.8 (Ubuntu 24.04 has 6.4.2) a hidden row kept its
 // old place in a form that holds anything that wraps, and gave its height, none, to the row that stands there now: that row
-// was gone from the window
+// was gone from the window. Qt also keeps the height for the width of the size hint apart from the one for any other width,
+// but the rows' heights only of the last: the hint's own width is never asked
 class FormLayout : public QFormLayout {
 public:
     using QFormLayout::QFormLayout;
-    int heightForWidth(int width) const override { return renew(), QFormLayout::heightForWidth(width); }
+    int heightForWidth(int width) const override { return renew(), QFormLayout::heightForWidth(other(width)); }
     QSize sizeHint() const override { return renew(), QFormLayout::sizeHint(); }
     QSize minimumSize() const override { return renew(), QFormLayout::minimumSize(); }
-    void setGeometry(const QRect& r) override { renew(), QFormLayout::setGeometry(r); }
+    void setGeometry(const QRect& r) override {
+        renew();
+        QFormLayout::setGeometry(QRect(r.x(), r.y(), other(r.width()), r.height()));
+    }
     void invalidate() override;
 
 private:
+    int other(int width) const { return width == QFormLayout::sizeHint().width() ? width + 1 : width; }
     void renew() const;                              // the rows hidden since the last time: put in afresh, with no place
     mutable bool changed_ = true;
     mutable std::set<const QLayoutItem*> hidden_;    // what the hidden rows hold, put in afresh already

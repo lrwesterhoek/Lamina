@@ -20,6 +20,7 @@
 #include <unordered_map>
 #include <vector>
 
+#include "../gb_units.h"
 #include "../thread_count.h"
 
 namespace stdSweep
@@ -829,7 +830,7 @@ bool run(Input const &in, Row const &row, Progress const &progress, Report &R, s
         for (size_t k = 0; k < side; ++k) bytes += 700. * double( with[k] );
         if ( bytes > in.taskBytes )
         {
-            why = "its unevenly spread particles want " + std::to_string( long( bytes / 1e9 + 0.5 ) ) + " GB of tessellations at once, more than the memory budget leaves";
+            why = "its unevenly spread particles want " + std::to_string( long( bytes / gb::kMemory + 0.5 ) ) + " GB of tessellations at once, more than the memory budget leaves";
             return false;
         }
     }
@@ -852,6 +853,7 @@ bool run(Input const &in, Row const &row, Progress const &progress, Report &R, s
         S.planes.velocityScale = std::ldexp( 1., 60 - int( std::ceil( std::log2( std::max( vMost, 1e-30 ) ) ) ) );
     }
     R.planSec = wallNow() - t0;
+    if ( progress ) progress( 0, tasks.size() );
 
     meshDeposit::LinearDeposit deposit( S.planes, threads );
     std::vector<std::unique_ptr<Maker>> makers;

@@ -12,6 +12,7 @@
 #include <memory>
 
 #include "explore_data.h"
+#include "presets3d.h"
 #include "tools.h"
 #include "util.h"
 #include "view3d.h"
@@ -299,6 +300,58 @@ json::value one(const json::object& r) {
 }
 
 
+// a preset of the 3D view (presets3d.h) as the CPU draws it: {id, output, lo, hi, detail, [smoothing, voids [[x, y, z, r]],
+// row, ics], shapes (a path: .corners, .tri, .lines, .balls written there, scene3d.h's records), volume (a path: its levels,
+// uint8), cam, width, height, back [r, g, b], fit (the margin: the camera fitted to the window), quick, layers, out}
+template <class W>
+json::value preset_picture(const json::object& r, const std::shared_ptr<const explore::OutputSet>& o, const W& write) {
+    namespace ps = explore::presets;
+    const ps::Request q = ps::request_of(r, o);
+    if (const std::string why = ps::why_not(q.id, o, q.ics, q.ic_roots); !why.empty()) return json::object{{"why", why}};
+    const auto b = ps::build(q);
+    json::object res{{"field", b->field}, {"note", b->note}, {"smoothing", out_num(b->smoothing)}, {"range", json::array{b->look.lo, b->look.hi}}};
+    json::array key;
+    for (const auto& m : b->key) key.push_back(json::object{{"rgb", json::array{m.rgb[0], m.rgb[1], m.rgb[2]}}, {"text", m.text}});
+    res["key"] = key;
+    if (b->bar) res["bar"] = json::object{{"label", b->bar->label}, {"lo", b->bar->lo}, {"hi", b->bar->hi}, {"log", b->bar->log}};
+    if (b->scene)
+        res["scene"] = json::object{{"triangles", b->scene->mesh.triangles()}, {"quick", b->scene->quick.triangles()},
+                                    {"lines", b->scene->lines.size()}, {"balls", b->scene->balls.size()}};
+    if (r.contains("shapes") && b->scene) {
+        const std::string to(r.at("shapes").as_string());
+        const auto& s = *b->scene;
+        write(to + ".corners", s.mesh.corners.data(), s.mesh.corners.size() * sizeof(s.mesh.corners[0]));
+        write(to + ".tri", s.mesh.tri.data(), s.mesh.tri.size() * 4);
+        write(to + ".lines", s.lines.data(), s.lines.size() * sizeof(s.lines[0]));
+        write(to + ".balls", s.balls.data(), s.balls.size() * sizeof(s.balls[0]));
+        res["window"] = json::array{json::array{s.lo[0], s.lo[1], s.lo[2]}, json::array{s.hi[0], s.hi[1], s.hi[2]}};
+    }
+    if (r.contains("volume")) {
+        write(std::string(r.at("volume").as_string()), b->volume->q->data(), b->volume->q->size());
+        json::array levels;
+        for (double v : b->volume->levels) levels.push_back(out_num(v));
+        res["levels"] = levels, res["shape"] = json::array{b->volume->shape[0], b->volume->shape[1], b->volume->shape[2]};
+    }
+    if (!r.contains("cam")) return res;
+    v3::Camera cam = camera(r.at("cam").as_object());
+    if (r.contains("fit")) cam.fit(q.lo, q.hi, num(r.at("fit")));
+    const int w = int(num(r.at("width"))), h = int(num(r.at("height")));
+    std::array<float, 3> back{0, 0, 0};
+    if (const auto* v = r.if_contains("back")) back = {float(num(v->as_array()[0])), float(num(v->as_array()[1])), float(num(v->as_array()[2]))};
+    const vol::Prepared& p = *b->volume;
+    const auto table = vol::march_table(p.levels, b->look.lo, b->look.hi, b->look.opacity, b->look.colours, false, b->look.gamma);
+    std::array<int64_t, 3> nb{};
+    const auto occ = vol::occupancy(p.q->data(), p.shape, nb);
+    const bool masked = std::find(p.q->begin(), p.q->end(), uint8_t(0)) != p.q->end();
+    const auto mp = vol::march_params(cam, p.lo, p.hi, p.shape, w, h, table, masked, b->look.shade);
+    const explore::scene::Volume volume{p.q->data(), &occ, &table};
+    const auto view = explore::scene::view_of(cam, *b->scene, w, h, back);
+    const auto img = explore::scene::draw_cpu(*b->scene, volume, mp, view, w, h, r.contains("quick") && r.at("quick").as_bool(),
+                                              r.contains("layers") ? int(num(r.at("layers"))) : 0);
+    write(std::string(r.at("out").as_string()), img.data(), img.size() * 4);
+    return res;
+}
+
 json::value volume_one(const std::vector<std::pair<std::string, std::shared_ptr<explore::OutputSet>>>& outs,
                        const json::object& r) {
     const std::string op(r.at("op").as_string());
@@ -417,17 +470,19 @@ json::value volume_one(const std::vector<std::pair<std::string, std::shared_ptr<
     const std::string name = text("name", "density"), comp = text("component");
     const auto lo = vec3(at("lo")), hi = vec3(at("hi"));
     const int detail = int(num(at("detail")));
+    const std::string grad = text("gradient", "stored");
     if (op == "average") {
         const auto c = vol::coarse_for_volume(o, name, lo, hi, detail);
-        const auto a = vol::average_window(o, name, comp, lo, hi, detail);
+        const auto a = vol::average_window(o, name, comp, lo, hi, detail, nullptr, grad);
         write(text("out"), a.values, size_t(a.size()) * 4);
         return json::object{{"shape", json::array{a.shape[0], a.shape[1], a.shape[2]}}, {"lo", arr(a.lo)}, {"hi", arr(a.hi)},
                             {"cells", json::array{a.cells[0], a.cells[1], a.cells[2]}}, {"keyed", !a.key.empty()},
                             {"coarse", c ? json::value(c->n) : json::value(nullptr)},
                             {"window", json::array{a.shape[0], a.shape[1], a.shape[2]}}};
     }
+    if (op == "preset") return preset_picture(r, o, write);
     const bool log = flag("log");
-    const auto avg = vol::average_window(o, name, comp, lo, hi, detail);
+    const auto avg = vol::average_window(o, name, comp, lo, hi, detail, nullptr, grad);
     const auto p = vol::prepare(avg, log);
     if (op == "prepare") {
         write(text("out"), p->q->data(), p->q->size());

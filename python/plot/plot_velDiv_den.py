@@ -9,14 +9,14 @@ from pathlib import Path
 
 import numpy as np
 from dtfelib import lamina
-from dtfelib.cli import make_parser, snapdir_path, add_ps_gradient_arg
+from dtfelib.cli import add_series_arg, grids_read, make_parser, snapdir_path, add_ps_gradient_arg, use_snaps
 from dtfelib.cli import snapshot_series, run_series, report_series
 from dtfelib import config
 from dtfelib import figures as style
 
 style.apply()
 
-OUTPUT_DIR = config.figures_path('veldiv')
+OUTPUT_DIR = config.figures_path('veldiv', config.SIMULATION)
 
 LINEAR_REGIME_RANGE = (-0.5, 1.0)
 
@@ -81,12 +81,11 @@ def process_snapshot(snapshot, redshift, args):
 
     snapdir = snapdir_path(args.sim, snapshot, args.data_root)   # flat or per-family layout
 
-    print("Loading fields, computing the regression slopes and linear theory (lamina veldiv)")
     try:
         with tempfile.TemporaryDirectory(prefix="veldiv_") as work:
             t, dtype = veldiv_table(snapdir, redshift, args, work)
     except RuntimeError as e:                 # lamina's own message: no folder, no density or divergence grid...
-        print(f"skipping snapshot {snapshot} (no {args.method} fields): {e}")
+        print(f"  snapshot {snapshot}: left out: {e}")
         return None
 
     output_path = Path(OUTPUT_DIR) / f'snapshot_{snapshot}_z{redshift:.2f}'
@@ -95,7 +94,7 @@ def process_snapshot(snapshot, redshift, args):
     try:
         box_size, method = float(t['@box_mpc']), str(t['@method'])
         if method == 'ps':
-            print(f"  PS divergence: {t['@divergence_source']}")
+            print(f"  divergence: {t['@divergence_source']}")
         a_scale = t['@a']
         H_z = t['@H_z']
         f_growth = t['@f_growth']
@@ -106,18 +105,14 @@ def process_snapshot(snapshot, redshift, args):
         pearson_r = t['@pearson_r']
         residual_rms = t['@residual_rms']
 
-        print(f"  Theoretical slope: {slope_theory:.2f} km/s/Mpc")
-        print(f"  Measured slope: {slope_reg:.2f} km/s/Mpc")
-        print(f"  Difference: {(slope_reg - slope_theory) / slope_theory * 100:.1f}%")
-        print(f"  Linear-regime Pearson r: {pearson_r:.4f}, "
-              f"residual RMS: {residual_rms:.1f} km/s/Mpc")
+        print(f"  slope {slope_reg:.2f} km/s/Mpc, linear theory {slope_theory:.2f} "
+              f"({(slope_reg - slope_theory) / slope_theory * 100:+.1f}%)")
+        print(f"  linear regime: Pearson r {pearson_r:.4f}, residual {residual_rms:.1f} km/s/Mpc")
 
         delta_sample, velDiv_sample = t['sample_delta'], t['sample_divergence']
 
-        print("Creating plots for all planes")
         for slice_dim in SLICE_PLANES_TO_PLOT:
             plane_name = SLICE_PLANES[slice_dim]['name']
-            print(f"  Creating {plane_name} visualizations...")
             plot_slices(t, slice_dim, box_size, redshift, output_path / plane_name)
 
         create_linear_fit_plot(delta_sample, velDiv_sample, slope_reg, slope_theory,
@@ -127,7 +122,7 @@ def process_snapshot(snapshot, redshift, args):
         with open(summary_file, 'w') as f:
             f.write("Velocity Divergence-Density Analysis Summary\n")
             f.write(f"Snapshot: {snapshot}, Redshift: {redshift:.2f}\n")
-            # what the numbers were made from: the folder is shared by every simulation and estimator
+            # what the numbers were made from: the grids and their run
             f.write(f"Simulation: {args.sim}, estimator: {method}, grids: {str(t['@prefix']).rstrip('.')}*"
                     f"{', raw' if args.raw else ''}\n")
             if method == 'ps':                      # (a standard-DTFE summary is unchanged: its grid is the mean field)
@@ -149,7 +144,6 @@ def process_snapshot(snapshot, redshift, args):
             f.write(f"  VelDiv range: [{t['@divergence_slice0_min']:.1f}, {t['@divergence_slice0_max']:.1f}] km/s/Mpc\n")
             f.write(f"  Residual range: [{t['@residual_slice0_min']:.1f}, {t['@residual_slice0_max']:.1f}] km/s/Mpc\n")
         
-        print(f"Completed snapshot {snapshot}")
         # this snapshot's numbers for the evolution summary, at the precision its summary file carries (the
         # same figures and table as a summary rebuilt from those files)
         return {"redshift": redshift, "theory": float(f"{slope_theory:.2f}"), "measured": float(f"{slope_reg:.2f}"),
@@ -157,16 +151,15 @@ def process_snapshot(snapshot, redshift, args):
                 "pearson_r": float(f"{pearson_r:.4f}"), "rms": float(f"{residual_rms:.2f}")}
 
     except Exception as e:
-        print(f"Error processing snapshot {snapshot}: {str(e)}")
+        print(f"  Error processing snapshot {snapshot}: {e}")
         import traceback
         traceback.print_exc()
         return None
 
 def create_evolution_summary(results):
     """The redshift evolution from THIS run's snapshots (process_snapshot's numbers), not from the
-    snapshot_*/analysis_summary_z*.txt files of a folder shared by all simulations and estimators, where a snapshot
-    this run skipped (no grids) or another simulation's older run would fill in points of another box."""
-    print("\nCreating evolution summary")
+    snapshot_*/analysis_summary_z*.txt files of the folder, which an older run wrote where this run skipped a
+    snapshot."""
 
     redshifts = [r["redshift"] for r in results]
     theoretical_slopes = [r["theory"] for r in results]
@@ -217,24 +210,23 @@ def create_evolution_summary(results):
                 f.write(f"{z:8.2f} {th:10.2f} {meas:10.2f} {diff:8.1f} "
                         f"{r:10.4f} {rms:9.2f}\n")
 
-        print("Evolution summary created")
-    else:
-        print("  Warning: No valid summary data found")
 
 def main():
-    parser = make_parser("Velocity divergence vs density contrast analysis across snapshots.")
+    parser = make_parser("Velocity divergence against density.")
     # this script iterates ALL snapshots by default; --snap restricts to one.
     # --smooth defaults to the configured raw-maps sigma (behavior-preserving).
     parser.set_defaults(snap=None, smooth=config.RAW_MAPS_SIGMA)
     add_ps_gradient_arg(parser)
+    add_series_arg(parser)
     args = parser.parse_args()
+    use_snaps(args)
+    global OUTPUT_DIR
+    OUTPUT_DIR = config.figures_path('veldiv', args.sim, grids_read(args, uses=("raw", "smooth")))
 
     snapshot_items = snapshot_series(args)
     if args.snap is not None and snapshot_items[0][0] not in config.SNAPSHOT_TO_REDSHIFT:
-        parser.error(f"snapshot {snapshot_items[0][0]} not in config.SNAPSHOT_TO_REDSHIFT")
+        parser.error(f"snapshot {snapshot_items[0][0]} is not in the series")
 
-    print("Starting velocity divergence-density analysis")
-    print(f"Processing {len(snapshot_items)} snapshots")
 
     outcomes, failed_snapshots = run_series(snapshot_items,
                                             lambda snapshot, redshift: process_snapshot(snapshot, redshift, args),
@@ -246,7 +238,7 @@ def main():
         try:
             create_evolution_summary(results)
         except Exception as e:
-            print(f"Failed to create evolution summary: {str(e)}")
+            print(f"\nno evolution over redshift: {e}")
 
     report_series(processed_count, len(snapshot_items), failed_snapshots, listed=True)
 

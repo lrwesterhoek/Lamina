@@ -14,7 +14,8 @@ The field table ('lamina fields', dtfelib.lamina.fields_of) against the Python p
     exactly, the Hessian's eigenvalues there to the float32 transform's rounding; the eigenvalue slices likewise; the
     contrast's middle slices exactly, the potential's to float32 rounding; the potential's maxima at the same cells;
   * --tidal: the tidal tensor's eigenvalues and eigen-frame at the catalogue's voids (pipeline.hessian_from_field of
-    the potential, eigh_at_coords) to rounding, the frame's axes parallel;
+    the potential, eigh_at_coords) to rounding, the frame's axes parallel; at the voids of the grid itself also where
+    memory would ask for a block average;
   * reused while grid and settings match; another gradient threshold, or a rebuilt catalogue, builds it again;
   * plot_PDF_CDF's counts and plot_tidal_correlation's alignments come out of the table.
 Usage:  python3 tests/py_lamina_fields_test.py            (exit 0 = pass; ./lamina is built with 'make lamina')"""
@@ -261,6 +262,25 @@ def t_fields_reuse():
     assert not seen[-1].rstrip().endswith("(cached)"), seen
 
 
+def t_fields_little_memory():
+    """Where memory would ask for the voids of a block average, the tidal frame is at the voids in the grid's own cells."""
+    need_lamina()
+    from dtfelib import lamina
+    tables = []
+    for free in ("", "4.003"):                 # GB. 29 bytes a cell and 4 GB of headroom: 32^3 cells fit, not 64^3
+        out = TMP / f"tidal{free}.h5"
+        os.environ["LAMINA_FREE_GB"] = free
+        try:
+            lamina.run("fields", SNAP / "ps_output", "-o", out, "--tidal", "--smooth-cells", "8", "--cache-dir", TMP / f"voids{free}", say=quiet)
+        finally:
+            del os.environ["LAMINA_FREE_GB"]
+        tables.append(lamina.read_table(out))
+    a, b = tables
+    assert len(a["tidal_coords"]) > 0 and "_avg" not in b["@catalogue"], b["@catalogue"]
+    for k in ("tidal_coords", "tidal_eigenvalues", "tidal_eigenvectors"):
+        assert np.array_equal(a[k], b[k]), k
+
+
 def t_fields_scripts():
     need_lamina()
     import io as _io
@@ -311,6 +331,7 @@ for name, fn in (("voids_of reads lamina's catalogue as the Python catalogue's d
                  ("lamina fields --tidal: the tidal frame at the catalogue's voids, to rounding", t_fields_tidal),
                  ("lamina fields reused while grid and settings match; another threshold or catalogue: built again",
                   t_fields_reuse),
+                 ("lamina fields --tidal with little memory: never the voids of a block average", t_fields_little_memory),
                  ("plot_PDF_CDF's counts and plot_tidal_correlation's alignments from the field table",
                   t_fields_scripts)):
     check(name, fn)

@@ -260,7 +260,7 @@ def t_environment_script():
         # the default criterion is TAGGED: the untagged names keep density_raw's meaning
         want = ET.figure_files("_overlaps_velocity")
         assert names == sorted(want + ["environment_stats_overlaps_velocity.npz"]), (sorted(set(names) ^ set(want)), text[-600:])
-        assert "typed by mean v_r(2-3 R_v) < 0" in text, text[-900:]
+        assert "by mean v_r(2-3 R_v) < 0" in text, text[-900:]
         assert "f_vic = 0.667" in text and "0: R" in text and "1: S" in text, text[-900:]
         assert "agree velocity/density_smoothed 0.667" in text, text[-900:]
         with np.load(out / "environment_stats_overlaps_velocity.npz") as z:
@@ -279,7 +279,7 @@ def t_environment_script():
         with np.load(out / "environment_stats_overlaps.npz") as z:
             assert str(z["criterion"]) == "density_raw" and list(z["n"]) == [4, 4]
             assert list(z["tracked_type"]) == ["S", "R"], z["tracked_type"]
-        assert "typed by raw Delta(<2 R_v) > 0" in buf.getvalue(), buf.getvalue()[-900:]
+        assert "by raw Delta(<2 R_v) > 0" in buf.getvalue(), buf.getvalue()[-900:]
         assert pev.name_tag({99: "ps"}, {99: "ps_output."}, False, 2.0, "crossing", "density_smoothed") == "_density_smoothed"
         assert pev.name_tag({99: "ps"}, {99: "ps_output."}, False, 2.0) == "_velocity"          # the default
         assert pev.name_tag({99: "ps"}, {99: "ps_output."}, False, 2.0, "crossing", "density_raw") == ""

@@ -8,8 +8,10 @@
 #include "../define.h"
 
 #include "../ps_point_eval.h"
+#include "../thread_count.h"
 
 #include "triangulation_common.h"
+#include "cell_chunks.h"
 #include "ps_caustic_class.h"
 #include "ps_exact_inside.h"
 #include "ps_flat_mesh.h"
@@ -142,6 +144,27 @@ struct OwnBox
     }
 };
 
+// One axis of points that make a grid: its coordinates, wrapped and ascending, and what each adds to a point's number
+struct PointAxis
+{
+    std::vector<double>   at;
+    std::vector<uint32_t> step;
+    double perUnit = 0.;                 // coordinates per unit length, were they evenly spaced
+    long below(double const x) const     // how many of them lie below x
+    {
+        long const n = long( at.size() );
+        double const g = ( x - at[0] ) * perUnit;
+        long i = g > 0. ? ( g < double(n) ? long( g ) + 1 : n ) : 0;
+        for (int k = 0; k < 4; ++k)      // (evenly spaced ones are one off at most)
+        {
+            if ( i > 0 and at[size_t(i-1)] >= x ) --i;
+            else if ( i < n and at[size_t(i)] < x ) ++i;
+            else return i;
+        }
+        return long( std::lower_bound( at.begin(), at.end(), x ) - at.begin() );
+    }
+};
+
 struct Context
 {
     bool   active = false;
@@ -158,6 +181,7 @@ struct Context
     bool   vertexMass = false;      // --ps-vertex-mass: the grid's tetrahedron masses in both per-stream densities
     bool   volumeWeighted = false;  // equal-volume stream means (velocity, its gradient, scalars): every PS-DTFE run
                                     // (psPointEvalInit sets it); false in the standard binary
+    bool   flatTets = false;        // --ps-flat-tets: the flattest tetrahedra are kept, thickened
     bool   periodic = false;
     double rhoBar = 1.;             // output densities are rho/rhoBar (grid convention)
     double boxLo[NO_DIM], boxLen[NO_DIM];
@@ -174,7 +198,13 @@ struct Context
     bool   ownPartitioned = false;
 
     size_t nPoints = 0;
-    std::vector<double> pos;        // 3*nPoints, wrapped into the box when periodic
+    std::vector<double> pos;        // 3*nPoints, wrapped into the box when periodic (once 'wrapped': needBuckets)
+    std::vector<uint32_t> curve;     // the points' numbers in their order along a curve through the box (flat meshes)
+    bool   wrapped = false;
+    // points that make a grid (an image plane, a box of cells), in any order that runs along its axes: point
+    // step_0[i] + step_1[j] + step_2[k] is at (at_0[i], at_1[j], at_2[k]). Looked for when the points come (installPoints)
+    bool   lattice = false;
+    PointAxis axis[NO_DIM];
 
     // a bucket grid over the query points (CSR layout): nB[d] layers of width 1 / bInvW[d] along axis d; only the
     // layers that hold a point have buckets (bMap: a layer's index among those, -1 for an empty one; nC of them;
@@ -186,6 +216,8 @@ struct Context
     std::vector<int> bOcc[NO_DIM];
     std::vector<size_t>   bucketStart;   // prod(nC) + 1 offsets
     std::vector<uint32_t> bucketPts;     // point indices grouped by bucket
+    int    bucketFloor = -1;             // ... made with this floor and so many points a bucket (-1: not made)
+    double bucketShare = 0.;
 
     // The stream records of every point, appended in BLOCKS by (possibly concurrent) workers. An entry is the uint32 point index
     // followed by the PACKED record (RecLayout); finalize() groups the entries by point with a counting sort. A worker holds one
@@ -227,9 +259,24 @@ struct PointEvalState
 };
 extern PointEvalState g_pe;
 
-// Installs a query point set (wrapped, bucketed, fresh records); buckets the installed points again (ps_point_eval.cc).
-void setQueryPoints(std::vector<double> &&pts, int const bucketFloor);
-void bucketQueryPoints(int const bucketFloor);
+// Installs a query point set as it comes, with fresh records, and sees whether they make a grid; wraps the points into
+// the box and buckets them, unless they are already so (at least 'bucketFloor' layers per axis, about 'share' points in a bucket).
+// ps_point_eval.cc
+void installPoints(std::vector<double> &&pts);
+void wrapPoints();
+void needBuckets(int const bucketFloor, double const share = 4.);
+int pointEvalThreads();
+// f(task) for the tasks 0 .. n - 1, on this thread and the free cores, whichever is free next ('work' units in all: small ones stay here)
+template <class F>
+inline void pointTasks(size_t const n, size_t const work, F const &f)
+{
+    int const want = work < 40000 ? 0 : int( std::min<size_t>( n, size_t( pointEvalThreads() ) ) ) - 1;
+    int const got = want > 0 ? CorePool::take( want ) : 0;
+    std::atomic<size_t> next{ 0 };
+    try { parallelRanges( size_t( got + 1 ), got + 1, [&](size_t, size_t) { for (size_t k; ( k = next++ ) < n; ) f( k ); } ); }
+    catch (...) { CorePool::give( got ); throw; }
+    CorePool::give( got );
+}
 
 // The flat index of every bucket of [lo, hi] per axis (inclusive; n[d] buckets on axis d, periodic indices
 // wrapped), the last axis fastest, in any NO_DIM.
@@ -268,8 +315,10 @@ namespace psPointEvalDetail {
    the point densities carry the grid's tet masses through ONE number per vertex, c_v = sum m_tet / sum rho_bar V_lag over the
    vertex's star of depositing tets: 'dtfe' rho_v -> rho_v c_v, denGeo -> rho_tet <c_v>; c_v = 1 with the default masses. Not
    m_tet/V_eul(t) itself: near-flat slivers carry a normal mass in almost no volume, which a POINT almost never hits. Velocity,
-   gradient and scalar are equal-weight stream means (the grid's moments are volume-weighted). prepareVertexMass fills volumeAccumulator(). */
-inline void prepareVertexMass(DT &dt, User_options &userOptions)
+   gradient and scalar are equal-weight stream means (the grid's moments are volume-weighted). prepareVertexMass fills volumeAccumulator().
+   'owned': also the cells the partition keeps (psFilterCell with its ownership test), each as its vertices' numbers in the order of
+   the finite vertices. */
+inline void prepareVertexMass(DT &dt, User_options &userOptions, std::vector<uint32_t> *const owned = nullptr)
 {
     Box boxCoordinates = userOptions.region;
     size_t const nV = dt.number_of_vertices();
@@ -292,8 +341,9 @@ inline void prepareVertexMass(DT &dt, User_options &userOptions)
                 Lag[v][i] = double(cell->vertex(v+1)->point()[i]) - double(cell->vertex(0)->point()[i]);
         return std::fabs( determinant(Lag) ) * invFact;
     };
-    // (1) the degrees (the grid's) and the Lagrangian star volumes
-    psForEachDepositingCell( dt, userOptions, boxCoordinates, [&](Cell_handle &cell, PSCellGeometry const &)
+    // (1) the degrees (the grid's) and the Lagrangian star volumes. The filter runs once: 'took' is its answer per finite cell
+    std::vector<uint8_t> took;
+    auto count = [&](Cell_handle cell)
     {
         double const vl = lagVolume( cell );
         for (int v = 0; v <= NO_DIM; ++v)
@@ -302,10 +352,33 @@ inline void prepareVertexMass(DT &dt, User_options &userOptions)
             deg[k] += 1;
             lagStar[k] += vl;
         }
-    } );
-    // (2) the grid's tetrahedron masses (psVertexShareMass's sum, from the table's degrees) summed per star
-    psForEachDepositingCell( dt, userOptions, boxCoordinates, [&](Cell_handle &cell, PSCellGeometry const &)
+    };
+    auto takes = [&](Cell_handle cell)
     {
+        PSCellGeometry geo;
+        return psFilterCell( cell, userOptions, boxCoordinates, true, NULL, geo, /*skipOwnership=*/true );
+    };
+#if NO_DIM == 3
+    forFiniteCellChunks( dt, [&](Cell_handle const *cells, size_t const n)
+    {
+        size_t const at = took.size();
+        took.resize( at + n );
+        chunkRanges( n, [&](size_t const lo, size_t const hi) { for (size_t i = lo; i < hi; ++i) took[at+i] = takes( cells[i] ) ? 1 : 0; } );
+        for (size_t i = 0; i < n; ++i) if ( took[at+i] ) count( cells[i] );
+    } );
+#else
+    for (PSFiniteCellIterator it = PS_PE_FINITE_BEGIN(dt); it != PS_PE_FINITE_END(dt); ++it)
+    {
+        took.push_back( takes( it ) ? 1 : 0 );
+        if ( took.back() ) count( it );
+    }
+#endif
+    // (2) the grid's tetrahedron masses (psVertexShareMass's sum, from the table's degrees) summed per star
+    size_t at = 0;
+    for (PSFiniteCellIterator it = PS_PE_FINITE_BEGIN(dt); it != PS_PE_FINITE_END(dt); ++it)
+    {
+        if ( not took[at++] ) continue;
+        Cell_handle cell = it;
         double m = 0.;
         for (int v = 0; v <= NO_DIM; ++v)
         {
@@ -314,7 +387,9 @@ inline void prepareVertexMass(DT &dt, User_options &userOptions)
         }
         for (int v = 0; v <= NO_DIM; ++v)
             massStar[ size_t( cell->vertex(v)->info().psDegree() ) ] += m;
-    } );
+        if ( owned != nullptr and psCellOwned( cell, userOptions ) )
+            for (int v = 0; v <= NO_DIM; ++v) owned->push_back( uint32_t( cell->vertex(v)->info().psDegree() ) );
+    }
     // (3) c_v into volumeAccumulator, the true degree back into psDegree
     double const rhoBar = double( userOptions.averageDensity );
     for (DT::Finite_vertices_iterator vit = dt.finite_vertices_begin(); vit != dt.finite_vertices_end(); ++vit)
@@ -387,9 +462,20 @@ inline bool standardCell(Cell_handle &cell, OwnBox const &own, double rho[NO_DIM
 // The per-triangulation workers (ps_point_eval.cc), which the servers call per request and partition.
 #ifdef PHASE_SPACE
 void interpolatePoints_phaseSpace(DT &dt, User_options &userOptions);
-// the same from a partition's flat mesh: every kept cell, or only 'list' (cells of the mesh)
-void interpolatePoints_phaseSpaceFlat(psFlat::FlatMesh const &mesh, User_options &userOptions,
-                                      std::vector<uint32_t> const *list);
+// The same from partitions' flat meshes, all at once. Points that make a grid: from every kept cell of a mesh, or only those of
+// 'list'; loose points: from the mesh's 'tree' (ps_point_flat.h), or without one from its own index. In 2D from the listed cells or
+// every one, the points in buckets (at least 'bucketFloor' layers per axis). 'done': called after a partition's last share of the
+// work, by the thread that had it. ps_point_eval.cc
+namespace psPointEvalDetail { class CellTree; }
+struct FlatWork
+{
+    psFlat::FlatMesh const *mesh;
+    User_options *options;
+    psPointEvalDetail::CellTree const *tree;
+    std::vector<uint32_t> const *list;
+    std::function<void()> done;
+};
+void interpolatePoints_phaseSpaceFlat(std::vector<FlatWork> const &work, int const bucketFloor);
 #else
 void interpolatePoints_standard(DT &dt, User_options &userOptions);
 void interpolatePoints_standardOwn(DT &dt, User_options &userOptions, psPointEvalDetail::OwnBox const &own);

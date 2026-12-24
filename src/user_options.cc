@@ -76,14 +76,14 @@ User_options::User_options()
     readParticleSpecies.assign( 10, 0 );
     readParticleData[0] = 1; readParticleData[1] = 1; readParticleData[2] = 1;
     readParticleSpecies[1] = 1;
-    
+
     regionOn = false;
     regionMpcOn = false;
     psWindowOn = false;
     for (int d = 0; d < NO_DIM; ++d) { psWindowLo[d] = 0; psWindowDims[d] = 0; }
     psWindowCropOn = false;
     for (int d = 0; d < NO_DIM; ++d) { psWindowCropLo[d] = 0; psWindowCropDims[d] = 0; }
-    
+
     partitionOn = false;
     partitionGiven = false;
     partNo = -1;
@@ -115,7 +115,7 @@ User_options::User_options()
     paddingParticles = Real(15.);     // standard DTFE: 15 mean spacings, complete in the emptiest voids at z = 0 (5 is not: the '--padding' help)
 #endif
     testPaddedBoundaries = true;
-    
+
     // density options
     method = 1;
     noPoints = 100;
@@ -184,8 +184,8 @@ User_options::User_options()
     verboseLevel = 3;
     randomSample = Real(-1.);
     poisson = 0;
-    
-    
+
+
     // internal variables
     paddedBox.assign(0.);
 #ifdef PHASE_SPACE
@@ -230,6 +230,23 @@ User_options::User_options()
 
 
 
+// The arguments with '--verbose' / '-v' alone written as '--verbose 3': the option takes a number.
+static std::vector<char *> verboseWithLevel(int argc, char *argv[])
+{
+    static char everything[] = "3";
+    std::vector<char *> out;
+    for (int i = 0; i < argc; ++i)
+    {
+        out.push_back( argv[i] );
+        std::string const t = argv[i];
+        if ( i > 0 and ( t == "--verbose" or t == "-v" )
+             and ( i+1 >= argc or argv[i+1][0] == '\0' or std::string( argv[i+1] ).find_first_not_of( "0123456789" ) != std::string::npos ) )
+            out.push_back( everything );
+    }
+    return out;
+}
+
+
 // The checkpoint key's command line (argv[1..]), the binaries' short letters in their long names, so one build gives
 // one key for both spellings: '-i 105' = '--input-format 105', '-g64' = '--grid 64'. Any other token unchanged.
 static std::vector<std::string> canonicalCommandTokens(int argc, char *argv[])
@@ -259,7 +276,7 @@ static std::vector<std::string> canonicalCommandTokens(int argc, char *argv[])
 // Register every program option. Each is declared ONCE, in one group below; every group goes into 'allOptions' (what the
 // command line and a '--config' file are parsed against: a missing one is an unknown option) and into 'visibleOptions'
 // ('--full-help', through helpInformation). Groups in printed order: Input; Grid and fields; Cell average; Device and
-// machine use; Split, memory and resume; Region; Points and server; Phase space (PS-DTFE only); Other estimators; Other;
+// run mode; Split, memory and resume; Region; Points and server; Phase space (PS-DTFE only); Other estimators; Other;
 // Developer options; Help. 'hidden' holds the two positional file names (never shown).
 void User_options::addOptions(po::options_description &allOptions,
                               po::options_description &visibleOptions,
@@ -267,543 +284,395 @@ void User_options::addOptions(po::options_description &allOptions,
 {
     po::options_description inputOptions("Input");
     inputOptions.add_options()
-            ("input-format,i", po::value< std::vector<int> >()->multitoken(), "the type of the input file, which is the first positional argument: 101 = Gadget binary snapshot (one "
-                    "file or several), 105 = Gadget HDF5, 106 = the HI gas of a Gadget HDF5 snapshot, 111 = text 'x y z "
-                    "weight', 112 = text 'x y z', 121/122 = custom binary readers. An optional 2nd value picks the data to "
-                    "read as a sum of bits (1 positions, 2 masses, 4 velocities, ...: 7 reads all three); an optional 3rd "
-                    "the particle species (1 the first, 2 the second, 4 the third, ...: 14 reads species 2 to 4).")
-            ("mpc-unit", po::value<Real>(&(this->MpcValue)), "specify the value of 1Mpc in units of the input particle position data. [DEFAULT value is the one given in the 'MPC_UNIT' variable in the Makefile.]")
-            ("periodic,p", "particle data is in a periodic box with box coordinates given by option '--box' or read from input file.")
-            ("box", po::value< std::vector<Real> >()->multitoken(), "the coordinates of the box encompassing all the particles. It needs 6 arguments for 3D (4 for 2D) which give 'x_left', 'x_right', 'y_left', 'y_right', etc... (where 'x_left' is the left box coordinates along x-direction). For example '--box 0 1 0.5 1.5 0 10'.")
+            ("input-format,i", po::value< std::vector<int> >()->multitoken(), "the snapshot's format: 105 Gadget HDF5 (the default), 101 Gadget binary, 106 the HI gas of a "
+                    "Gadget HDF5 snapshot, 111 text 'x y z weight', 112 text 'x y z', 121 and 122 custom binary. An "
+                    "optional 2nd value is what to read, as a sum (1 positions, 2 masses, 4 velocities: 7), a 3rd the "
+                    "particle types, as a sum (1 type 0, 2 type 1, 4 type 2, ...: 2 is dark matter).")
+            ("mpc-unit", po::value<Real>(&(this->MpcValue)), "1 Mpc in the units of the input's positions. Default 1000 (kpc), unless built with another "
+                    "'MPC_UNIT'.")
+            ("periodic,p", "the box is periodic.")
+            ("box", po::value< std::vector<Real> >()->multitoken(), "the box that holds all particles: x_min x_max y_min y_max z_min z_max (4 numbers in 2D). "
+                    "Default: the input's.")
 #ifdef PHASE_SPACE
-            ("ps-lagrangian-input", po::value<std::string>(&(this->lagrangianInputFilename)), "the Gadget snapshot (HDF5 or binary) that holds the Lagrangian (initial) positions, for a main input without an "
-                    "'InitialCoordinates' dataset (a main input that has one uses its own). Name a snapshot split over "
-                    "several files with '%i' for the file number. Particles are matched by 'ParticleIDs', so their order "
-                    "does not matter; both files must hold the same particles, and the main input must be Gadget HDF5 or "
-                    "binary (type 105 or 101). Without either source the run stops with an error.")
-            ("ps-flat-tets", po::bool_switch(&(this->psFlatTets)), "PS-DTFE only: keep the tetrahedra flatter than the degeneracy "
-                    "tolerance (|det| < 1e-6 edge^3: pieces of the sheet squashed flat at a fold) instead of dropping them. "
-                    "Each is thickened along its own normal to twice the tolerance, so it keeps its whole mass where it lies; "
-                    "dropped, its mass goes to its neighbours (with '--ps-vertex-mass') or out of the grid. Every deposit, "
-                    "'--sample-points' and '--serve' follow it; an exactly flat tetrahedron is still dropped.")
-            ("ps-elements", po::value<std::string>(&(this->psElements))->default_value("delaunay"), "PS-DTFE only, 3D, "
-                    "'--exact': the phase-space cells. 'delaunay' (default): the Delaunay tessellation of the initial "
-                    "positions. 'quadratic': the particles' initial LATTICE cut into elements of 2 x 2 x 2 spacings, "
-                    "each a curved tri-quadratic cell through its 27 particles (Hahn & Angulo 2016), cut into straight "
-                    "sub-tetrahedra ('--ps-subdivide') that are deposited exactly, folds inside a cell refined "
-                    "('--ps-fold-levels'). About as accurate as linear cells on 2-3x the particles. 'cubic': tri-cubic cells "
-                    "of 3 x 3 x 3 spacings through 64 particles, closer on smooth (high-redshift) fields, worse per cell "
-                    "in collapsed regions. 'lattice-linear': the lattice cut into straight tetrahedra (a check of this path). Needs a periodic box of n^3 "
-                    "particles whose initial positions lie near a cubic lattice (simulation ICs do); writes "
-                    "'density_a' (with '.a_streams'), 'velocity_a', 'gradient_a' (each sub-tetrahedron's own; with the "
-                    "divergence, shear and vorticity), 'dispersion_a' and '--ps-caustics'; '--grid-window' works as on the "
-                    "Delaunay path; no '--partition' (it works in x slabs of its own), '--sample-points' or '--serve'.")
-            ("ps-subdivide", po::value<int>(&(this->psSubdivide))->default_value(2), "with '--ps-elements quadratic', 'cubic' or "
-                    "'lattice-linear': straight sub-cubes per lattice spacing along each axis (6 tetrahedra each). "
-                    "2 (default) is within a few per cent of the curved cell's own result; time grows as m^3.")
-            ("ps-fold-levels", po::value<int>(&(this->psFoldLevels))->default_value(0), "with '--ps-elements quadratic' or 'cubic': "
-                    "how many times a sub-cube that a fold crosses (its sub-tetrahedra disagree on orientation) is halved "
-                    "again along each axis, its new points from the curved cell (default 0: a higher '--ps-subdivide' "
-                    "gains more for the same time).")
-            ("ps-lattice-ids", po::bool_switch(&(this->psLatticeIds)), "with '--ps-elements': take each particle's lattice "
-                    "site from its ParticleID, ID - min(ID) = (i n + j) n + k with i along x (the order N-GenIC gives for "
-                    "lattice starts; TNG's starts are a glass, which this cannot use), so no '--ps-lagrangian-input' is needed and the initial "
-                    "conditions' own displacement is kept in the field (the sites are the true Lagrangian coordinates). "
-                    "Initial positions in the input are checked against the sites; HDF5 Gadget input only.")
-            ("ps-lattice-tiles", po::value<std::string>(&(this->psLatticeTilesArg))->default_value("1"), "with "
-                    "'--ps-lattice-ids': the IDs run tile by tile, as N-GenIC and 2LPTic number a lattice made by tiling a "
-                    "small grid 'glass' T times per axis ('GlassTileFac'; CAMELS: 8): ID - min(ID) = ((ti T + tj) T + tk) m^3 "
-                    "+ (a m + b) m + c, with m = n/T and i = ti m + a. Default 1: the plain order. 'auto': the tiling whose "
-                    "sites lie closest to the initial positions (needs them: '--ps-lagrangian-input').")
-            ("ps-cell-streams", po::value<int>(&(this->psCellStreams))->default_value(0), "PS-DTFE, 3D, '--exact': write "
-                    "each cell's streams, at most K of them (heaviest first, the K-th holding the rest): '<root>.a_stream_n' "
-                    "(uint32 per cell, x slowest: the cell's number of streams) and '<root>.a_stream_rec' (per kept stream, "
-                    "cell by cell: float32 rho_s/rho_bar, the cell volume fraction it covers, and its mass-weighted vx vy "
-                    "vz). A stream is the sheet's pieces in the cell that join across neighbouring Lagrangian cubes (the "
-                    "lattice's sub-cubes with '--ps-elements'; cubes of about one particle spacing on the Delaunay path) "
-                    "without crossing a fold. On the Delaunay path the deposit runs on the CPU and the records stay in "
-                    "memory to the end (the log gives their count): use it with '--grid-window' or a modest grid. "
-                    "0 (default): off.")
-            ("ps-vertex-mass", po::bool_switch(&(this->psVertexMass)), "PS-DTFE only: give each tetrahedron the sum over its 4 vertices of (particle mass)/(number of "
-                    "tetrahedra at that vertex), instead of the default rho_bar * V_lag. Use it when '--ps-lagrangian-input' "
-                    "holds evolved initial conditions (e.g. TNG's z = 127 snapshot): the default then damps every density "
-                    "mode by 1 - D(z_ic)/D(z). The total mass is conserved exactly, at the cost of a little small-scale "
-                    "noise. Every deposit, '--sample-points' and '--serve' follow it; the '--ps-halo-release' classification "
-                    "does not change.")
+            ("ps-lagrangian-input", po::value<std::string>(&(this->lagrangianInputFilename)), "a Gadget snapshot (HDF5 or binary) with the initial positions, for an input without "
+                    "'InitialCoordinates'. '%i' in the name stands for the number of a split snapshot's file. The "
+                    "particles are matched by ParticleIDs, so both need the same ones.")
+            ("ps-flat-tets", po::bool_switch(&(this->psFlatTets)), "keep the tetrahedra that a fold squashed flat (|det| < 1e-6 edge^3), thickened to twice that, so "
+                    "their mass stays where it lies. Otherwise they are dropped: their mass goes to the neighbours "
+                    "with '--ps-vertex-mass' and is lost without it.")
+            ("ps-elements", po::value<std::string>(&(this->psElements))->default_value("delaunay"), "the cells of the phase-space sheet (3D, '--exact'):\n"
+                    "  delaunay = \tthe tessellation of the initial positions (the default).\n"
+                    "  quadratic = \tcurved cells of 2 x 2 x 2 lattice spacings through 27 particles (Hahn & Angulo "
+                    "2016).\n"
+                    "  cubic = \tcurved cells of 3 x 3 x 3 spacings through 64 particles: closer on smooth fields, "
+                    "worse in collapsed regions.\n"
+                    "  lattice-linear = \tthe lattice cut into straight tetrahedra.\n"
+                    "The last three need a periodic box of n^3 particles that started near a cubic lattice, and take "
+                    "no '--partition', '--sample-points' or '--serve'.")
+            ("ps-subdivide", po::value<int>(&(this->psSubdivide))->default_value(2), "with the lattice cells of '--ps-elements': straight sub-cubes per lattice spacing along each "
+                    "axis (default 2). The time grows with the cube of it.")
+            ("ps-fold-levels", po::value<int>(&(this->psFoldLevels))->default_value(0), "with '--ps-elements quadratic' or 'cubic': how many times a sub-cube that a fold crosses is "
+                    "halved again (default 0).")
+            ("ps-lattice-ids", po::bool_switch(&(this->psLatticeIds)), "with '--ps-elements': each particle's lattice site from its ParticleID, ID - min(ID) = (i n + j) "
+                    "n + k with i along x (N-GenIC's order), so no initial positions are needed. Gadget HDF5 only; "
+                    "not for a glass start such as TNG's.")
+            ("ps-lattice-tiles", po::value<std::string>(&(this->psLatticeTilesArg))->default_value("1"), "with '--ps-lattice-ids': the IDs run tile by tile, T tiles per axis (N-GenIC's GlassTileFac): ID "
+                    "- min(ID) = ((ti T + tj) T + tk) m^3 + (a m + b) m + c with m = n/T and i = ti m + a. Default 1; "
+                    "'auto' finds T from the initial positions.")
+            ("ps-cell-streams", po::value<int>(&(this->psCellStreams))->default_value(0), "write the streams of each cell, at most this many, the heaviest first and the last holding the "
+                    "rest (3D, '--exact', with 'velocity_a'; default 0: none). '.a_stream_n' has their number (uint32 "
+                    "per cell), '.a_stream_rec' each one's rho/rho_bar, the volume fraction it covers and its mean vx "
+                    "vy vz (float32). Made on the CPU and held in memory: use '--grid-window' or a modest grid.")
+            ("ps-vertex-mass", po::bool_switch(&(this->psVertexMass)), "the tetrahedra take their mass from their particles, mass / (tetrahedra at the particle) from "
+                    "each of the four, instead of the mean density times their initial volume. For initial positions "
+                    "that are perturbed already, such as TNG's at z = 127. The total mass is exact.")
 #endif
-            ("padding", po::value< std::vector<Real> >()->multitoken(), "the padding that makes the Delaunay tessellation cover the region of interest, in one of two forms:\n"
-                    "  1) \tone value, in mean particle spacings: the particles within that distance of each face are copied "
-                    "in (e.g. '--padding 5').\n"
-                    "  2) \tsix values: each face's padding as a fraction of the box length along its axis, x left, x right, "
-                    "y left, ... (e.g. '--padding 0.1 0.2 0.5 0.5 0.1 0.1').\n"
-                    "DEFAULT: 15 mean particle spacings in standard DTFE (less can give wrong point values near a face in "
-                    "the emptiest voids), 5 in PS-DTFE, which pads in Lagrangian space (at least 10% of the box) and its "
-                    "partitions by '--ps-lagrangian-padding'. Every partition and thread sub-box carries its own padding.")
-            ("padding-mpc", po::value< std::vector<Real> >()->multitoken(), "give the size of the padding need to make sure that the Delaunay triangulation fully covers the region of interest. Similar to option 'padding' choice '2)' with the difference that the padding size is given in Mpc and not box lengths.")
-            ("output-format,o", po::value< int >(&(this->outputFileType)), "the type of the output files, whose root is the second positional argument: 101 = binary (the default), 100 = binary with a self-describing header, 111 = text, 112/113/114 = text with each line prefixed by the grid index, the sampling position or the redshift-cone position.")
-            ("reader-options", po::value< std::vector<std::string> >( &(this->additionalOptions) )->multitoken(), "strings for the input readers (the binary reader's mass, value and threshold columns; the Gadget HDF5 reader's HI fraction files), supplied in a very simple way. Each additional option will be stored as a string in 'User_options.additionalOptions' (this variable is a vector of strings).")
-            ("particle-fraction", po::value<Real>(&(this->randomSample)), "keep a random subsample of this fraction (0 to 1) of the particles: '--particle-fraction 0.1' keeps 10%.")
-            ("poisson", po::value<size_t>(&(this->poisson)), "generate the particle positions randomly. The argument gives the root 3 in 3D (and root 2 in 2D) of the random number of particles. The particles have the same weight and are in a box of size unity. For example '-poisson 256' will generate 256^3 particles in 3D, while only 256^2 particles in 2D.")
-            ("scalar-dataset", po::value<std::string>(&(this->scalarDataset)), "Gadget HDF5 input (types 105/106) only: read '/PartTypeN/<NAME>' (one value per particle, e.g. "
-                    "'Potential') as the scalar field instead of the reader's default (the gas temperature). '--pts-scalar' "
-                    "interpolates it at points, the 'scalar' fields on the grid.")
+            ("padding", po::value< std::vector<Real> >()->multitoken(),
+                    "the margin tessellated around the region: one number, in mean particle spacings, or six, as fractions of "
+                    "the box's sides (x left, x right, y left, ...). "
+#ifdef PHASE_SPACE
+                    "Default 5 spacings, and at least 10% of the box; a partition's margin is '--ps-lagrangian-padding'."
+#else
+                    "Default 15 spacings: less can give wrong values near a face in the emptiest voids."
+#endif
+                    )
+            ("padding-mpc", po::value< std::vector<Real> >()->multitoken(), "as the six numbers of '--padding', in Mpc.")
+            ("output-format,o", po::value< int >(&(this->outputFileType)), "the format of the output files: 101 binary (the default), 100 binary with a header that "
+                    "describes it, 111 text; 112, 113 and 114 text with the grid index, the sampling position or the "
+                    "redshift-cone position before each value.")
+            ("reader-options", po::value< std::vector<std::string> >( &(this->additionalOptions) )->multitoken(), "strings for the input readers: the columns of the custom binary reader, or the HI fraction files "
+                    "of input format 106.")
+            ("particle-fraction", po::value<Real>(&(this->randomSample)), "use a random part of the particles: 0.1 keeps 10%.")
+            ("poisson", po::value<size_t>(&(this->poisson)), "no input but n^3 random particles (n^2 in 2D) of equal mass in a box of size 1.")
+            ("scalar-dataset", po::value<std::string>(&(this->scalarDataset)), "read '/PartTypeN/<NAME>', one value per particle such as 'Potential', as the scalar field "
+                    "instead of the gas temperature (Gadget HDF5).")
             ;
-    
-    
+
+
     po::options_description gridFieldOptions("Grid and fields");
     gridFieldOptions.add_options()
-            ("grid,g", po::value< std::vector<size_t> >(&(this->gridSize))->multitoken(), "choose grid size along each direction (e.g. '-g 256' for a 256^3 grid; '-g 256 128 512' for different gridsize along each direction).")
-            ("field,f", po::value<std::vector<std::string> >()->multitoken(), "the fields to interpolate to the grid, e.g. '-f density velocity_a'. A name ending in '_a' gives the "
-                    "volume average over each grid cell, the name alone the value at the cell centre; every field has both "
-                    "forms unless noted:\n"
-                    "  density = \tthe density ('density_a' is the DEFAULT when no field is given).\n"
+            ("grid,g", po::value< std::vector<size_t> >(&(this->gridSize))->multitoken(), "grid cells per axis: one number, or one per axis ('--grid 256 128 512').")
+            ("field,f", po::value<std::vector<std::string> >()->multitoken(),
+                    "the fields, e.g. '--field density_a velocity_a'. With '_a' the average over each cell, without it the "
+                    "value at the cell centre:\n"
+                    "  density = \tthe density (the default is 'density_a').\n"
 #ifdef VELOCITY
                     "  velocity = \tthe velocity.\n"
-                    "  gradient = \tthe velocity gradient tensor.\n"
-                    "  divergence = \tthe velocity divergence.\n"
-                    "  shear = \tthe velocity shear.\n"
-                    "  vorticity = \tthe velocity vorticity.\n"
-                    "  velocityStd_a = \tthe velocity standard deviation in each cell (standard DTFE with '--average-method "
-                    "2' only; no unaveraged form).\n"
-                    "  momentum_a = \tthe cell average of the momentum (rho/rho_bar) v, to '.a_momentum' (3D, the exact "
-                    "average on the CPU only; no unaveraged form; PS-DTFE: summed over the streams).\n"
-                    "  densityGradient_a = \tthe cell average of grad(rho/rho_bar) per Mpc, to '.a_denGrad' (3D, the exact "
-                    "average on the CPU only; PS-DTFE also needs '--face-gradient'; no unaveraged form).\n"
+                    "  gradient = \tits gradient; divergence, shear and vorticity = its parts.\n"
+                    "  velocityStd_a = \tthe standard deviation of the velocity in a cell ('--average-method 2').\n"
+                    "  momentum_a = \tthe mean of (rho/rho_bar) v, to '.a_momentum' (3D, exact, on the CPU).\n"
+                    "  densityGradient_a = \tthe mean of grad(rho/rho_bar) per Mpc, to '.a_denGrad' (3D, exact, on the "
+                    "CPU).\n"
 #ifdef PHASE_SPACE
-                    "  dispersion = \t[PS-DTFE only] the mass-weighted velocity dispersion between streams: its trace to "
-                    "'.velDisp', the whole tensor to '.velDispTensor'; ~0 where there is one stream.\n"
-                    "  velocityRho_a, divergenceRho_a, shearRho_a, vorticityRho_a = \t[PS-DTFE only] the DENSITY-WEIGHTED "
-                    "velocity sum_s rho_s v_s / sum_s rho_s (Hahn, Angulo & Abel 2015; 'velocity_a' weights the streams "
-                    "equally) and its divergence, shear and vorticity, to '.a_velRho', '.a_velDivRho', '.a_velShearRho', "
-                    "'.a_velVortRho' (3D, the exact deposit on the CPU only; the derivatives from the face sums of the "
-                    "momentum and the density, so they need '--face-gradient', the default; no unaveraged form).\n"
-                    "  (PS-DTFE: the velocity, gradient and scalar fields are volume-weighted over the streams in a cell, "
-                    "the dispersion mass-weighted. With the exact deposit the gradient fields are those of the mean "
-                    "velocity, as in standard DTFE (see '--face-gradient'); otherwise they average each stream's own "
-                    "gradient, which differs inside folds.)\n"
+                    "  dispersion = \tthe mass-weighted velocity dispersion between the streams: its trace to '.velDisp', "
+                    "the tensor to '.velDispTensor'.\n"
+                    "  velocityRho_a, divergenceRho_a, shearRho_a, vorticityRho_a = \tthe density-weighted velocity "
+                    "sum_s rho_s v_s / sum_s rho_s and its derivatives, to '.a_velRho', '.a_velDivRho', '.a_velShearRho' "
+                    "and '.a_velVortRho' (3D, exact, on the CPU).\n"
+                    "  (The velocity, gradient and scalar fields are volume-weighted over the streams in a cell.)\n"
 #endif
 #endif
 #ifdef SCALAR
-                    "  scalar = \tthe particles' scalar value (see '--scalar-dataset').\n"
-                    "  scalarGradient = \tthe gradient of the scalar value.\n"
-#endif
-#ifdef VELOCITY
+                    "  scalar = \tthe particles' scalar value ('--scalar-dataset').\n"
+                    "  scalarGradient = \tits gradient.\n"
 #endif
             )
-            ("mean-density", po::value<Real>(&averageDensity), "supply a value to be used to scale the density. If none is supplied, the average density will be used for this task.")
-            ("scalars-extensive", "specify that all the fields under 'scalar fields' are extensive quantities. If this option is missing than the code treats the variables as intensive fields. This option is important only when using the TSC or SPH interpolation methods applied to the scalar variable.")
+            ("mean-density", po::value<Real>(&averageDensity), "divide the density by this value instead of the mean density of the box.")
+            ("scalars-extensive", "the scalar fields are extensive quantities (only '--tsc' and '--sph' look at it).")
 #ifndef PHASE_SPACE
-            ("approx-phase-space-density", "standard DTFE (not the PS-DTFE estimator): the approximate phase-space density f = rho * g, with g the "
-                    "DTFE density in velocity space (a second tessellation), written to the scalar output field.")
+            ("approx-phase-space-density", "the approximate phase-space density rho * g in the scalar field, with g the DTFE density in "
+                    "velocity space.")
 #endif
             ;
-    
-    
-    po::options_description cellAverageOptions("Cell average (the two modes)");
+
+
+    po::options_description cellAverageOptions("Cell averages");
     cellAverageOptions.add_options()
 #ifdef PHASE_SPACE
-            ("exact", po::bool_switch(&(this->exactFlag)), "PS-DTFE: the exact conservative deposit (Powell & Abel 2015): every tetrahedron is clipped against each "
-                    "grid cell it overlaps and deposits mass in proportion to the overlap volume, with no sampling noise and "
-                    "exact mass conservation. The DEFAULT for a run with an '_a' field, unless '--sampled', a '--subsamples' "
-                    "count or LAMINA_EXACT_AVERAGE=0 is given; a run without '_a' fields uses it only when asked. Velocity "
-                    "moments are exact for the linear velocity profile, the dispersion to second order. Runs on the CPU in "
-                    "double precision and on the GPU in float32, agreeing to float rounding. The run log's 'grid deposit' "
-                    "line says which deposit ran and why.")
-            ("sampled", po::bool_switch(&(this->sampledFlag)), "PS-DTFE: the sub-sampled deposit instead of the exact one: nSub^3 points per cell (nSub^2 in 2D; "
-                    "'--subsamples', 1 by default: the cell centre). Quick, but noisy cell by cell: smooth the grids before "
-                    "use. A run without '_a' fields, or with a '--subsamples' count, uses it by itself. Excludes '--exact' "
-                    "and '--face-gradient'.")
+            ("exact", po::bool_switch(&(this->exactFlag)), "exact cell averages, the default for the fields with '_a': each tetrahedron is cut at the cells' "
+                    "faces and its mass shared by volume (Powell & Abel 2015). LAMINA_EXACT_AVERAGE=0 is '--sampled'.")
+            ("sampled", po::bool_switch(&(this->sampledFlag)), "cell averages from sample points instead ('--subsamples', 1 per cell when not given), noisy cell "
+                    "by cell. The velocity derivatives are then averages over the streams.")
 #else
-            ("exact", po::bool_switch(&(this->exactFlag)), "standard DTFE: compute the volume-averaged ('_a') fields by integrating the linear DTFE interpolant "
-                    "exactly over every overlap of a cell and a tetrahedron (Powell & Abel 2015), with no sampling noise: on "
-                    "a perfect lattice the averaged density is 1 to rounding. The DEFAULT; a run samples instead with "
-                    "'--sampled', '--subsamples', '--average-method' or LAMINA_EXACT_AVERAGE=0, and where the exact average "
-                    "does not apply ('velocityStd_a', '--redshift-cone', a MY_SCALAR build). Runs on the CPU and on the GPU, "
-                    "agreeing to float rounding; in the single-precision build the grids are byte-identical at any "
-                    "'--partition' split and thread count. The run log's 'volume averaging' line says which average ran and "
-                    "why.")
-            ("sampled", po::bool_switch(&(this->sampledFlag)), "standard DTFE: compute the '_a' fields by Monte-Carlo sampling ('--average-method', 1 by default; "
-                    "'--subsamples') instead of the exact integration of '--exact'. A run samples by itself where the exact "
-                    "average does not apply and when '--subsamples' or '--average-method' is given. Excludes '--exact'.")
+            ("exact", po::bool_switch(&(this->exactFlag)), "exact cell averages, the default for the fields with '_a': the linear interpolant integrated "
+                    "over every overlap of a cell and a tetrahedron (Powell & Abel 2015). 'velocityStd_a' and "
+                    "'--redshift-cone' are always sampled. LAMINA_EXACT_AVERAGE=0 is '--sampled'.")
+            ("sampled", po::bool_switch(&(this->sampledFlag)), "cell averages from sample points instead ('--average-method', '--subsamples').")
 #endif
-            ("seed", po::value<size_t>(&(this->randomSeed)), "the seed of the random generator of '--average-method 2', '--particle-fraction' and '--poisson', taken "
-                    "from the clock when not given. The exact average and method 1 are deterministic and ignore it.")
+            ("seed", po::value<size_t>(&(this->randomSeed)), "the seed of the random numbers of '--average-method 2', '--particle-fraction' and '--poisson'. "
+                    "Default: from the clock.")
 #ifndef PHASE_SPACE
-            ("average-method", po::value<int>(&(this->method))->default_value(this->method), "standard DTFE: the method of the sampled volume average ('--sampled'); giving it selects that average:\n"
-                    "  1 = \tsample each tetrahedron at a fixed quasi-random set of points, as many as its volume calls for: "
-                    "deterministic, and the same for any '--partition', thread count or padding.\n"
-                    "  2 = \tsample random points inside each grid cell.")
+            ("average-method", po::value<int>(&(this->method))->default_value(this->method), "how '--sampled' samples; giving it selects '--sampled':\n"
+                    "  1 = \tquasi-random points in each tetrahedron, the same every run (the default).\n"
+                    "  2 = \trandom points in each cell.")
 #endif
             ;
-    
-    
-    po::options_description deviceOptions("Device and machine use");
+
+
+    po::options_description deviceOptions("Device and run mode");
     deviceOptions.add_options()
 #ifdef PHASE_SPACE
-            ("gpu", po::bool_switch(&(this->gpuAlias)), "PS-DTFE: run the grid deposit on the GPU (a GPU build, 'make PS-DTFE METAL=1' on Apple Silicon; "
-                    "elsewhere ignored with a warning). Without it the exact deposit runs on the CPU (its geometry in double: "
-                    "the GPU's float32 clipping can put a few percent of a thin caustic tetrahedron's share in the wrong "
-                    "cell) unless a '--gpu-share' other than 0 asks for the GPU, and the sampled deposit on the GPU where it "
-                    "runs there. LAMINA_GPU=1 or 0 pins the device; the flag beats it. The run log's 'PS deposit' line says "
-                    "which device ran and why.")
+            ("gpu", po::bool_switch(&(this->gpuAlias)), "deposit on the GPU (Apple silicon, built with METAL=1; elsewhere a warning and the CPU). Without "
+                    "it the exact deposit runs on the CPU, and the sampled one on the GPU where it can. LAMINA_GPU=1 "
+                    "or 0 chooses too.")
 #else
-            ("gpu", po::bool_switch(&(this->gpuAlias)), "standard DTFE: run the volume-averaged ('_a') interpolation on the GPU (a GPU build, 'make DTFE "
-                    "METAL=1' on Apple Silicon; elsewhere ignored with a warning). Without it the program picks the GPU for "
-                    "the exact average where it can run there, else the CPU. LAMINA_GPU=1 or 0 pins the device; the flag beats "
-                    "it. The exact average matches the CPU's to float rounding; with '--sampled' a few cells in a thousand "
-                    "differ more (samples on a cell face). Unaveraged fields and method 2 run on the CPU. The run log's "
-                    "''_a' interpolation' line says which device ran and why.")
+            ("gpu", po::bool_switch(&(this->gpuAlias)), "average on the GPU (Apple silicon, built with METAL=1; elsewhere a warning and the CPU). Without "
+                    "it the program chooses. LAMINA_GPU=1 or 0 chooses too.")
 #endif
-            ("exact-extras-cpu-only", po::bool_switch(&(this->exactExtrasCpuOnly)), "both binaries (3D): 'momentum_a' and "
-                    "'densityGradient_a' (and PS-DTFE's density-weighted 'velocityRho_a', 'divergenceRho_a', 'shearRho_a', "
-                    "'vorticityRho_a') are deposited on the CPU only, so a run that asks for them otherwise leaves the GPU. "
-                    "With this flag the device is picked as without them, and a deposit on the GPU leaves them out with a note "
-                    "('lamina meanfield' then makes the first two from the grids). 'lamina run' gives it when MEAN_FIELD_EXTRA "
-                    "or PS_DENSITY_WEIGHTED names them.")
-            ("run-mode", po::value<std::string>(), "How hard the run may lean on the machine: performance, balanced (the default) or gentle. Performance "
-                    "uses every core and long GPU buffers; balanced the performance cores less a quarter and short GPU "
-                    "buffers, so the display stays smooth; gentle half the performance cores and, on Linux, a lower "
-                    "priority. Inside a batch job (SLURM_JOB_ID or PBS_JOBID set) the default is performance. LAMINA_RUN_MODE "
-                    "is the same choice; the flag beats it. In the single-precision build the mode changes no byte of "
-                    "PS-DTFE's grids (but through '--gpu-share') or of standard DTFE's exact '_a' grids; other CPU grids "
-                    "follow the thread count at float rounding.")
+            ("exact-extras-cpu-only", po::bool_switch(&(this->exactExtrasCpuOnly)),
+#ifdef PHASE_SPACE
+                    "choose the device as if 'momentum_a', 'densityGradient_a' and the density-weighted fields, which are made "
+                    "on the CPU only, were not asked for, and leave them out of a run on the GPU. "
+#else
+                    "choose the device as if 'momentum_a' and 'densityGradient_a', which are made on the CPU only, were not "
+                    "asked for, and leave them out of a run on the GPU. "
+#endif
+                    "'lamina meanfield' makes the first two from the grids.")
+            ("run-mode", po::value<std::string>(), "how much of the computer the run takes: performance (every core), balanced (the default: the "
+                    "performance cores less a quarter) or gentle (half of them, at a lower priority on Linux). In a "
+                    "batch job the default is performance. LAMINA_RUN_MODE sets it too.")
             ;
-    
-    
+
+
     po::options_description splitOptions("Split, memory and resume");
     splitOptions.add_options()
-            ("partition", po::value< std::vector<size_t> >(&(this->partition))->multitoken(), "split the box into this many parts along each axis, one Delaunay tessellation each, for data too large "
-                    "to tessellate at once ('--partition 3 3 3': 27 parts; '--partition 1': one tessellation). When not "
-                    "given, the program chooses the split from the particle count, grid, fields and the machine's memory and "
-                    "cores."
+            ("partition", po::value< std::vector<size_t> >(&(this->partition))->multitoken(),
+                    "tessellate the box in this many parts along each axis ('--partition 3 3 3': 27), one after the other or a "
+                    "few at a time, to need less memory; '--partition 1' is one tessellation. Default: chosen from the "
+                    "particles, the grid and the memory.")
+            ("max-concurrent", po::value<int>(&(this->maxConcurrent))->default_value(0),
 #ifdef PHASE_SPACE
-             " In PS-DTFE the partitions run in parallel and each writes the whole grid, so the peak memory grows "
-                    "with the partitions running at once (see '--max-concurrent')."
-#endif
-             )
-            ("max-concurrent", po::value<int>(&(this->maxConcurrent))->default_value(0), "the most Delaunay tessellations built at once, to bound the peak memory (each is the main memory cost). "
-                    "0 uses every thread of the run mode. When not given, the program chooses it with the split (see "
-                    "'--partition')."
-#ifdef PHASE_SPACE
-             " In PS-DTFE it caps the partitions running in parallel: a finer '--partition' with a smaller cap fits a "
-                    "large grid in less memory."
+                    "the most partitions at a time: fewer need less memory. "
 #else
-             " In standard DTFE it caps the sub-tessellations built at once inside a partition; the partitions run "
-                    "one after another."
+                    "the most tessellations at a time inside a partition: fewer need less memory. "
 #endif
-             )
-            ("scratch-dir", po::value<std::string>(&(this->scratchDir)), "back every allocation of 1 GB or more (in practice the output grids, which '--partition' cannot shrink) "
-                    "with memory-mapped files in this directory instead of RAM, so a run whose grids exceed the memory runs "
-                    "against local disk. The results are bit-identical, and the files vanish even if the run crashes. The "
-                    "directory must be on a local, non-synced volume with room for the grids (iCloud paths are refused); "
-                    "LAMINA_SCRATCH_MIN_GB changes the 1 GB threshold. PS-DTFE also spills partitions waiting for their merge "
-                    "here (see '--ps-merge').")
+                    "Default: chosen with the split; 0 is one per thread.")
+            ("scratch-dir", po::value<std::string>(&(this->scratchDir)), "keep every array of 1 GB or more, in practice the full grids, in files in this folder instead of "
+                    "in memory. It must be on a local disk; the files go when the run ends, however it ends. "
+                    "LAMINA_SCRATCH_MIN_GB changes the 1 GB.")
 #ifdef PHASE_SPACE
-            ("particle-store", po::value<std::string>(&(this->psParticleStoreMode))->default_value("auto"), "PS-DTFE, periodic partitioned runs of a Gadget HDF5 snapshot: keep the particles on disk and load each partition's "
-                    "share when its turn comes, instead of holding all of them (72 bytes each) in memory to the last partition. "
-                    "One of:\n"
-                    "  auto = \twhen the particles in memory would take the run past its memory budget (see '--partition'; the "
-                    "DEFAULT), in '--scratch-dir', else beside the output, else in the system temporary folder.\n"
+            ("particle-store", po::value<std::string>(&(this->psParticleStoreMode))->default_value("auto"), "keep the particles on disk and load each partition's when its turn comes (periodic, partitioned "
+                    "runs of Gadget HDF5 snapshots):\n"
+                    "  auto = \twhen the memory budget asks for it (the default).\n"
                     "  off = \tnever.\n"
-                    "  DIR = \talways, in this folder: local, non-synced and fast (iCloud paths are refused).\n"
-                    "It takes 80 to 95 bytes of disk a particle, or less in rounds when the disk is short, and leaves 20 GB of the "
-                    "volume free (LAMINA_PARTICLE_STORE_KEEP_GB). The files vanish even if the run crashes. The grids of a given "
-                    "split are byte-identical either way; the automatic split can differ, since the memory left for it does.")
+                    "  DIR = \talways, in this folder on a local disk.\n"
+                    "The files go when the run ends, however it ends.")
 #endif
-            ("list-outputs", po::bool_switch(&(this->listOutputs)), "both binaries: print the files this run would write, one 'OUTPUT-PLAN <bytes> <file suffix> <values per cell> <cells> sure|maybe' line each and an 'OUTPUT-PLAN-TOTAL <bytes> <files>' line, and exit before reading the input (the drivers' disk check). 'maybe': written only when the data calls for it ('.causticClass'), or of a size only the run knows (the per-stream point files).")
-            ("auto-tune-report", po::bool_switch(&(this->autoTuneReport)), "both binaries: read the input, run the memory auto-tuner as a real run with the same flags would, print "
-                    "one line 'AUTO-TUNE-REPORT partition=.. mc=.. predicted_gb=.. budget_gb=.. ... over_budget=0|1' and "
-                    "exit without computing anything. The launcher uses it to check that a configuration fits. "
-                    "LAMINA_AUTO_PTS_N and LAMINA_AUTO_PTS_VEL_GRAD=1 size a '--sample-points' plane that does not exist yet.")
+            ("list-outputs", po::bool_switch(&(this->listOutputs)), "print the files the run would write and stop: 'OUTPUT-PLAN <bytes> <suffix> <values per cell> "
+                    "<cells> sure|maybe' lines, then 'OUTPUT-PLAN-TOTAL <bytes> <files>'.")
+            ("auto-tune-report", po::bool_switch(&(this->autoTuneReport)), "read the input, print the planned split and memory as one 'AUTO-TUNE-REPORT' line, and stop.")
+            ("auto-tune-plan", po::bool_switch(&(this->planFromHeader)), "the same from the header of an HDF5 snapshot alone: at once, but blind to how clustered the particles are.")
 #ifdef PHASE_SPACE
-            ("resume", po::bool_switch(&(this->psResume)), "PS-DTFE, partitioned runs: continue a killed run from its checkpoint, '<output>.runlog.checkpoint' (in "
-                    "'--scratch-dir' when given), which a run saves as partitions merge and removes once its outputs are in "
-                    "place. It skips the partitions done and computes the rest. It refuses, naming what differs, when the "
-                    "options, the inputs, the build, the device or the partition split differ; '--max-concurrent', "
-                    "'--run-mode', '--gpu-share', '--ps-merge', '--no-overlap', '--verbose', '--scratch-dir', "
-                    "'--particle-store' and '--tessellation-cache' may change. The grids are byte-identical to an uninterrupted run that merged in "
-                    "index order. LAMINA_CHECKPOINT=0 writes no checkpoints; '--interlace' runs are not checkpointed.")
-            ("ps-merge", po::value<std::string>(), "PS-DTFE, partitioned runs: how the partitions' grids are added into the result, one of:\n"
-                    "  index-order = \tin partition index order, whatever order they finish in, so two identical runs give "
-                    "bit-identical grids (the DEFAULT). A partition that finishes early waits in memory, or in a file in "
-                    "'--scratch-dir' (else the system temporary folder) when memory is short; the run log's 'ordered merge:' "
-                    "line says how many did. LAMINA_MERGE_STAGE_GB and LAMINA_MERGE_SPILL tune this.\n"
-                    "  completion-order = \tas soon as each one finishes: less memory held, but two identical runs differ in "
-                    "the last bits. '--resume' always merges in index order.")
+            ("resume", po::bool_switch(&(this->psResume)), "continue a stopped partitioned run from its checkpoint ('<output>.runlog.checkpoint', or in "
+                    "'--scratch-dir'). Refused when the input, the build, the split or an option that changes the "
+                    "grids is another; not for '--interlace'. LAMINA_CHECKPOINT=0 writes no checkpoints.")
+            ("ps-merge", po::value<std::string>(), "the order in which the partitions are added to the grids:\n"
+                    "  index-order = \tthe same every run, so the grids repeat to the bit (the default).\n"
+                    "  completion-order = \tas they finish: less memory, but the last bits differ between runs.")
 #else
-            ("resume", po::bool_switch(&(this->psResume)), "standard DTFE, partitioned runs (the same code as PS-DTFE's '--resume'): continue a killed run from its "
-                    "checkpoint, '<output>.runlog.checkpoint' (in '--scratch-dir' when given), saved after each partition "
-                    "and removed once the outputs are in place. It skips the partitions done and computes the rest. It "
-                    "refuses, naming what differs, when the options, the inputs, the build, the device or the partition "
-                    "split differ; '--max-concurrent', '--run-mode', '--no-overlap', '--verbose', '--scratch-dir' and "
-                    "'--tessellation-cache' may change. On the CPU at the same thread count, and on the GPU, the outputs are "
-                    "byte-identical to an uninterrupted run's. scripts/run_dtfe.sh resumes by itself when a checkpoint "
-                    "exists. LAMINA_CHECKPOINT=0 writes no checkpoints; '--interlace' runs are not checkpointed.")
+            ("resume", po::bool_switch(&(this->psResume)), "continue a stopped partitioned run from its checkpoint ('<output>.runlog.checkpoint', or in "
+                    "'--scratch-dir'). Refused when the input, the build, the split or an option that changes the "
+                    "grids is another; not for '--interlace'. LAMINA_CHECKPOINT=0 writes no checkpoints.")
 #endif
-            ("partition-index", po::value<int>(&(this->partNo)), "choose to compute the density only for this partition number (from 0 to 'maximum partitions'-1). This options is usefull if you would like to compute the density for a large particle number on several different machines at the same time - need to run the program on each machine independently.")
-            ("tessellation-cache", po::value<std::string>(&(this->tessellationCacheDir)), "keep the Delaunay tessellation in this directory and reuse it: a later run whose inputs are identical "
-                    "loads it instead of building it again, so querying a snapshot again with other points, grid or fields "
-                    "is much cheaper. Every input that can change the tessellation (the input files' size and time, box, "
-                    "region, padding, partition, sub-sampling, build) is checked first, so a stale cache can only miss, "
-                    "never give a wrong result; '--verbose 3' names what differed. Partitioned runs cache each partition or "
-                    "sub-box in a file of its own. It costs disk, about 0.15 KB per vertex compressed, and a run skips "
-                    "writing, with a warning, when the volume is too full. The directory must be on a local, non-synced "
-                    "volume (iCloud paths are refused).")
+            ("partition-index", po::value<int>(&(this->partNo)), "compute only this partition, counted from 0, to spread the partitions over several computers.")
+            ("tessellation-cache", po::value<std::string>(&(this->tessellationCacheDir)), "keep the tessellation in this folder, on a local disk, and load it in a later run with the same "
+                    "particles, box, padding and split, whatever its grid, fields and points. '--verbose' names what "
+                    "differed when a kept one was not used.")
             ;
-    
-    
+
+
     po::options_description regionOptions("Region");
     regionOptions.add_options()
-            ("region", po::value< std::vector<Real> >()->multitoken(), "interpolate only in this part of the box, given in fractions of the box length: '--region 0.4 0.6 0.3 "
-                    "0.7 0.45 0.55' covers 0.4 to 0.6 of the box along x, 0.3 to 0.7 along y and 0.45 to 0.55 along z.")
-            ("region-mpc", po::value< std::vector<Real> >()->multitoken(), "as '--region', with the limits in Mpc. The '--grid' then covers the region; PS-DTFE's '--grid-window' "
-                    "instead keeps the full grid's cells inside a box.")
-            ("redshift-cone", po::value< std::vector<Real> >()->multitoken(), "interpolate on a redshift-cone grid in spherical coordinates: 6 values in 3D (4 in 2D), r_min r_max "
-                    "theta_min theta_max psi_min psi_max, with r in Mpc and the angles in degrees ('--redshift-cone 1 10 0 "
-                    "90 0 360' is half a spherical shell)." )
-            ("cone-origin", po::value< std::vector<Real> >( &(this->originPosition) )->multitoken(), "specify the origin of the spherical coordinate system used in option '--redshift-cone'. It gives the x, y and z values of the origin point.")
+            ("region", po::value< std::vector<Real> >()->multitoken(),
 #ifdef PHASE_SPACE
-            ("grid-window", po::value< std::vector<Real> >()->multitoken(), "PS-DTFE only: deposit, hold and write only the cells of the full '--grid' that lie inside this box ('x0 "
-                    "x1 y0 y1 z0 z1' in Mpc, widened to cell edges). The tessellation and every tetrahedron's normalization "
-                    "are the full run's, so the window holds the full run's values to float rounding (unlike '--box', which "
-                    "changes the grid), at a cost that grows with the window, not the grid: a fine look at one region, e.g. "
-                    "one slice of a 4096^3 grid. With '--tessellation-cache' and '--partition', cached partitions are loaded "
-                    "and those that never reach the window are skipped. Not with '--region' or '--partition-index'.")
+                    "not in PS-DTFE: use '--grid-window'."
+#else
+                    "only this part of the box, in fractions of its sides: '--region 0.4 0.6 0.3 0.7 0.45 0.55' is 0.4 to 0.6 "
+                    "along x, 0.3 to 0.7 along y and 0.45 to 0.55 along z. The '--grid' cells cover it."
+#endif
+                    )
+            ("region-mpc", po::value< std::vector<Real> >()->multitoken(), "as '--region', in Mpc.")
+            ("redshift-cone", po::value< std::vector<Real> >()->multitoken(), "a grid in spherical coordinates: r_min r_max theta_min theta_max psi_min psi_max (r_min r_max "
+                    "psi_min psi_max in 2D), r in Mpc and the angles in degrees.")
+            ("cone-origin", po::value< std::vector<Real> >( &(this->originPosition) )->multitoken(), "where the observer of '--redshift-cone' is: x y z.")
+#ifdef PHASE_SPACE
+            ("grid-window", po::value< std::vector<Real> >()->multitoken(), "only the cells of the '--grid' grid inside this box: x0 x1 y0 y1 z0 z1 in Mpc, widened to whole "
+                    "cells. They hold the full grid's values. With '--tessellation-cache' the partitions that never "
+                    "reach it are skipped.")
 #endif
             ;
-    
-    
+
+
     po::options_description pointOptions("Points and server");
     pointOptions.add_options()
-            ("sample-points", po::value<std::string>(&(this->psSamplePointsFile)), "also evaluate the fields at the points in this file, beside the grid (pass a small grid, e.g. '-g 16', "
-                    "when only the points are wanted). PS-DTFE gives every stream at each point, with exact point location, "
-                    "the same for any '--partition'; standard DTFE the plain DTFE interpolant, '.pts_streams' then being the "
-                    "0/1 coverage flag. The points are in Mpc, one 'x y z' per line or raw float64 triplets. Writes "
-                    "'<output>.pts_den' (rho/rho_bar), '.pts_vel' (the mean over the streams), '.pts_velDisp' (6 tensor "
-                    "components) and '.pts_streams' (int32), in double precision on the CPU. For repeated queries see "
-                    "'--serve'.")
-            ("pts-den-grad", po::bool_switch(&(this->psPtsDenGrad)), "with '--sample-points', also write the gradient of the point density, d(rho/rho_bar)/dx in 1/Mpc, to "
-                    "'<output>.pts_denGrad' (3 float64 per point; in PS-DTFE the sum over the streams). With "
-                    "'--ps-per-stream' each stream's own goes to '.pts_stream_dengrad'.")
-            ("pts-vel-grad", po::bool_switch(&(this->psPtsVelGrad)), "with '--sample-points', also write the velocity gradient to '<output>.pts_velGrad' (9 float64 per "
-                    "point, [d*3+j] = dv_j/dx_d per Mpc: the transpose of the '.velGrad' grid's order). PS-DTFE: the plain "
-                    "mean over the point's streams of each stream's own gradient, not the gradient of the mean velocity. "
-                    "Divergence, shear and vorticity follow from the tensor.")
-            ("pts-scalar", po::bool_switch(&(this->psPtsScalar)), "with '--sample-points' or '--serve', also interpolate the particles' scalar value (see "
-                    "'--scalar-dataset') at every point, to '<output>.pts_scalar': in PS-DTFE the mean over the point's "
-                    "streams, and with '--ps-per-stream' each stream's own in '.pts_stream_scalar'.")
-            ("serve", po::bool_switch(&(this->psServe)), "both binaries: build the tessellation once, keep it in memory and answer point requests over "
-                    "stdin/stdout until stdin closes, the mode behind Python's dtfelib.Estimator. The '--sample-points' "
-                    "output options apply to the answers; no file is written, the log goes to stderr and stdout carries only "
-                    "the binary protocol (src/CGAL_triangulation/ps_serve.cc). With '--partition' (or when one tessellation "
-                    "would not fit) the server keeps one tessellation per partition and visits only those a request needs; "
-                    "with '--tessellation-cache' at most '--serve-resident' stay in memory, so a box larger than the memory "
-                    "can be queried. The answers match '--sample-points' (bit for bit in PS-DTFE with the same "
-                    "'--partition', else to float rounding). Not with '--sample-points'.")
+            ("sample-points", po::value<std::string>(&(this->psSamplePointsFile)),
+                    "also evaluate the fields at the points in this file: 'x y z' in Mpc, one a line, or raw float64 numbers. "
+                    "Writes '.pts_den' (rho/rho_bar), '.pts_vel', '.pts_velDisp' (6 numbers) and '.pts_streams' (int32"
+#ifndef PHASE_SPACE
+                    "; 1 where a tetrahedron covers the point, else 0"
+#endif
+                    ") in double precision. Give a small '--grid' when only the points are wanted.")
+            ("pts-den-grad", po::bool_switch(&(this->psPtsDenGrad)), "with '--sample-points': also the gradient of rho/rho_bar per Mpc, to '.pts_denGrad' (3 numbers a "
+                    "point; PS-DTFE: the sum over the streams).")
+            ("pts-vel-grad", po::bool_switch(&(this->psPtsVelGrad)), "with '--sample-points': also the velocity gradient per Mpc, to '.pts_velGrad' (9 numbers a "
+                    "point, [d*3+j] = dv_j/dx_d; PS-DTFE: the mean over the streams of each one's own).")
+            ("pts-scalar", po::bool_switch(&(this->psPtsScalar)), "with '--sample-points' or '--serve': also the scalar value ('--scalar-dataset'), to "
+                    "'.pts_scalar' (PS-DTFE: the mean over the streams).")
+            ("serve", po::bool_switch(&(this->psServe)), "keep the tessellation in memory and answer requests for points on stdin and stdout until stdin "
+                    "closes (Python: dtfelib.Estimator). The log goes to stderr; no file is written. With "
+                    "'--partition' it keeps one tessellation per partition, see '--serve-resident'.")
 #ifdef PHASE_SPACE
-            ("ps-per-stream", po::bool_switch(&(this->psPerStream)), "PS-DTFE only: with '--sample-points', also write each stream's own density and velocity at each point: "
-                    "'<output>.pts_stream_records' (4 float64 per stream: density, vx, vy, vz, densest first) and "
-                    "'<output>.pts_stream_offsets' (N+1 uint64; point i owns records off[i] to off[i+1]).")
-            ("ps-per-stream-ids", po::bool_switch(&(this->psPerStreamIds)), "PS-DTFE only: with '--sample-points', also write each stream's identity, the ParticleIDs of its "
-                    "tetrahedron's 4 vertices in ascending order, to '<output>.pts_stream_ids' (4 uint64 per stream, the "
-                    "same for any '--partition'). Implies '--ps-per-stream'; needs ParticleIDs in the input (Gadget HDF5), "
-                    "else writes 0.")
-            ("ps-per-stream-lagrangian", po::bool_switch(&(this->psPtsLagrangian)), "PS-DTFE only: with '--sample-points' or '--serve', also write each stream's Lagrangian coordinate, "
-                    "where the matter of that stream started, to '<output>.pts_stream_lagpos' (3 float64 per stream, wrapped "
-                    "into a periodic box). Implies '--ps-per-stream'.")
+            ("ps-per-stream", po::bool_switch(&(this->psPerStream)), "with '--sample-points': also each stream's own density and velocity, to '.pts_stream_records' (4 "
+                    "float64 per stream, the densest first) and '.pts_stream_offsets' (uint64: point i has the "
+                    "records from offset i up to offset i+1).")
+            ("ps-per-stream-ids", po::bool_switch(&(this->psPerStreamIds)), "with '--sample-points': also the ParticleIDs of each stream's four particles, ascending, to "
+                    "'.pts_stream_ids' (uint64). Implies '--ps-per-stream'.")
+            ("ps-per-stream-lagrangian", po::bool_switch(&(this->psPtsLagrangian)), "with '--sample-points' or '--serve': also each stream's initial position, to "
+                    "'.pts_stream_lagpos' (3 float64). Implies '--ps-per-stream'.")
 #endif
             ;
-    
-    
+
+
 #ifdef PHASE_SPACE
     po::options_description phaseSpaceOptions("Phase space");
     phaseSpaceOptions.add_options()
-            ("ps-caustics", po::bool_switch(&(this->psCaustics)), "PS-DTFE only: mark the fold-caustic cells in '<output>.caustic' (float32 in the '.streams' layout: 1 "
-                    "where tetrahedra of both orientations overlap the cell, else 0). A stream's orientation, the parity of "
-                    "the Lagrangian-to-Eulerian map, flips at every fold, so such a cell is crossed by a fold. The flag is "
-                    "exact and the same for any '--partition', thread count and deposit; CPU and GPU agree but in a few "
-                    "degenerate cells. '<output>.causticClass' adds the collapse multiplicity (bits 2-5), an umbilic "
-                    "indicator (bit 6) and, with '--ps-caustic-cusps', bits 7-8; those are taken at the deposit's samples "
-                    "and depend on the sampling.")
-            ("ps-caustic-cusps", po::bool_switch(&(this->psCausticCusps)), "PS-DTFE only, CPU deposit: with '--ps-caustics', also flag cells near A3 cusps (bit 7 of "
-                    "'.causticClass') and A4 swallowtails (bit 8; not in 2D). A cusp is where the critical eigenvalue of the "
-                    "deformation tensor stops varying along its own null direction; that derivative is fitted by least "
-                    "squares over the neighbouring tetrahedra, so both bits are indicators at the tessellation's resolution: "
-                    "bit 8 ranks swallowtail candidates rather than certifying them, and is not a subset of bit 7. Off by "
-                    "default: it slows the caustic pass.")
-            ("ps-halo-release", po::value<Real>(&(this->psHaloRelease)), "PS-DTFE only: deposit each tetrahedron compressed beyond this density (rho_bar V_lag/V_eul > D, in "
-                    "rho/rho_bar) whole into the cell of its centroid instead of over the cells it overlaps. Inside "
-                    "virialized halos the sheet is mixed and the stream count explodes; releasing those tetrahedra saves "
-                    "most of the deposit's cost, conserves mass exactly and leaves single-stream regions unchanged (Stuecker "
-                    "et al. 2021, arXiv:2109.09760). CPU and GPU alike; '--sample-points' is unaffected. Suggested range 100 "
-                    "to 1000.")
-            ("ps-alpha-shape", po::value<Real>(&(this->psAlphaShape)), "PS-DTFE only, non-periodic runs: keep only the Lagrangian tetrahedra whose circumradius is at most this "
-                    "many mean particle spacings (the cloud's alpha shape instead of its convex hull). Default 3. This drops "
-                    "the flat slivers on the hull, which would smear spurious mass and streams across the region, and makes "
-                    "'--partition' runs agree with a single tessellation. 0 keeps the whole convex hull. Periodic runs "
-                    "ignore it.")
+            ("ps-caustics", po::bool_switch(&(this->psCaustics)), "mark the cells that a fold crosses, in '.caustic' (float32, 1 or 0), and write '.causticClass': "
+                    "bits 2 to 5 the collapse multiplicity, bit 6 the umbilics, bits 7 and 8 those of "
+                    "'--ps-caustic-cusps'.")
+            ("ps-caustic-cusps", po::bool_switch(&(this->psCausticCusps)), "with '--ps-caustics', on the CPU: also mark candidates for cusps (A3, bit 7) and swallowtails "
+                    "(A4, bit 8; not in 2D) in '.causticClass'.")
+            ("ps-annihilation", po::bool_switch(&(this->psAnnihilation)), "write the dark matter annihilation signal instead of the fields: each cell's mean of "
+                    "(rho/rho_bar)^2 over its streams and their pairs, in '.a_annihilation', and the part of each stream "
+                    "with itself, in '.a_annihilationSame' (3D, '--periodic', on the CPU).")
+            ("ps-annihilation-error", po::value<double>(&(this->psAnnihilationError))->default_value(0.03), "with '--ps-annihilation': the relative accuracy of a cell's value, one standard deviation. Half "
+                    "of it takes up to four times as long in halos.")
+            ("ps-annihilation-cap", po::value<double>(&(this->psAnnihilationCap))->default_value(1e5), "with '--ps-annihilation': the highest density, in mean densities, with which a stream meets "
+                    "itself: at a fold a sheet without thickness has no finite signal. The default is about a caustic's "
+                    "peak for a particle of 100 GeV (Vogelsberger et al. 2009). 0: no limit.")
+            ("ps-halo-release", po::value<Real>(&(this->psHaloRelease)), "deposit each tetrahedron that is compressed beyond this density, in rho/rho_bar (100 to 1000), "
+                    "whole in the cell of its centroid. It saves time inside halos; the mass stays exact (Stuecker "
+                    "et al. 2021). '--sample-points' is not affected.")
+            ("ps-alpha-shape", po::value<Real>(&(this->psAlphaShape)), "without '--periodic': drop the tetrahedra with a circumradius above this many mean particle "
+                    "spacings, flat slivers at the edge of the particles (default 3; 0 keeps them).")
             ;
 #endif
-    
-    
+
+
     po::options_description estimatorOptions("Other estimators");
     estimatorOptions.add_options()
-            ("ngp", "choose the NGP (nearest grid point) as the grid interpolation method instead of DTFE. This method is available only for: density and velocity fields.")
-            ("cic", "choose the CIC (Cloud In Cell) as the grid interpolation method instead of DTFE. This method is available only for: density and velocity fields.")
-            ("tsc", "choose the TSC (Triangular Shape Cloud) as the grid interpolation method instead of DTFE. This method is available only for: density and velocity fields.")
-            ("pcs", "choose the PCS (Piecewise Cubic Spline) as the grid interpolation method instead of DTFE. This method is available only for: density and velocity fields.")
-            ("sph", po::value<int>(&(this->SPH_neighbors)), "choose the SPH (Smoothed Particle Hydrodynamics) as the grid interpolation method instead of DTFE. This method is available only for: density, velocity and scalar fields.")
-            ("voronoi", "use Voronoi volume density estimation with NGP grid assignment. Builds the Delaunay triangulation, computes vertex densities (1/Voronoi volume), and assigns them to the grid using nearest grid point. Gives a piecewise-constant density field. Only outputs density.")
-            ("interlace", "reduce aliasing in the density: run the interpolation a second time on a grid moved by half a cell and "
-                    "average the two density grids in Fourier space. Needs '--periodic', or (standard DTFE only) a "
-                    "'--region' at least half a cell inside the data. Only the density is interlaced; the other fields "
-                    "come from the first pass.")
+            ("ngp", "nearest grid point instead of DTFE (density and velocity).")
+            ("cic", "cloud in cell instead of DTFE (density and velocity).")
+            ("tsc", "triangular-shaped cloud instead of DTFE (density and velocity).")
+            ("pcs", "piecewise cubic spline instead of DTFE (density and velocity).")
+            ("sph", po::value<int>(&(this->SPH_neighbors)), "SPH with this many neighbours instead of DTFE (density, velocity and scalar).")
+            ("voronoi", "the density of the Voronoi cells, at the nearest grid cell, instead of DTFE (density only).")
+            ("interlace", "average the density with that on a grid moved by half a cell, in Fourier space, against "
+                    "aliasing. Needs '--periodic', or in standard DTFE a '--region' at least half a cell inside the "
+                    "data. The other fields are not interlaced.")
             ;
-    
-    
+
+
     po::options_description otherOptions("Other");
     otherOptions.add_options()
-            ("config,c", po::value<std::string>(&(this->configFilename)), "supply all/part of the program options in a configuration file. The option syntax is the same as at the command line. Can insert comments using the '#' symbol (everything after this symbol until the end of the line will be considered a comment)." )
-            ("verbose,v", po::value<int>(&(this->verboseLevel))->default_value(verboseLevel), "the verbosity of the log, from 0 (quiet) to 3 (everything).")
+            ("config,c", po::value<std::string>(&(this->configFilename)), "read options from this file: one 'name = value' a line, '#' starts a comment. The command line "
+                    "wins.")
+            ("verbose,v", po::value<int>(&(this->verboseLevel))->default_value( Env::verboseLevel() ), "the run log: 0 errors only, 1 the short log (the default), 2 every step, 3 everything; "
+                    "'--verbose' alone is 3. LAMINA_VERBOSE=2 and 3 do the same.")
 #ifdef REDSHIFT_SPACE
-            ("redshiftSpace", po::value< std::vector<Real> >()->multitoken(), "NOT IMPLEMENTED in this version: the run is refused with an error. Apply the transform 'redshift-space = position-space + (d1,d2,d3)*velocity / H' to the positions before running instead." )
+            ("redshiftSpace", po::value< std::vector<Real> >()->multitoken(), "not available: the run stops with an error.")
 #endif
             ;
-    
-    
-    po::options_description developerOptions("Developer options (for tests and comparisons; the two modes set them)");
+
+
+    po::options_description developerOptions("Expert options");
     developerOptions.add_options()
 #ifdef PHASE_SPACE
-            ("subsamples", po::value<int>(&(this->psAvgSubsamples))->default_value(1), "PS-DTFE: the sub-sample count per axis of the sampled deposit ('--sampled'): nSub^3 points per cell "
-                    "(nSub^2 in 2D) on a regular sub-grid, each tetrahedron sharing its mass among the points inside it (one "
-                    "with none puts it in its centroid's cell), so the mass is conserved at any count. Giving it without "
-                    "'--exact' selects the sampled deposit. 1 (the default) is the cell centre: quick but noisy, so smooth "
-                    "before use. The exact deposit uses the count only for tetrahedra too thin to clip (3 when not given).")
+            ("subsamples", po::value<int>(&(this->psAvgSubsamples))->default_value(1), "sample points per axis and cell for '--sampled'; giving it selects '--sampled'. Default 1, the "
+                    "cell centre. An exact run uses it (3 when not given) only for tetrahedra too thin to cut.")
 #else
-            ("subsamples", po::value<int>(), "standard DTFE: k sample points per axis, k^3 per cell (k^2 in 2D), for the sampled volume average "
-                    "('--sampled'); giving it without '--exact' selects that average. When not given, method 1 averages 100 "
-                    "points per cell and method 2 takes 20 random points per cell.")
+            ("subsamples", po::value<int>(), "sample points per axis and cell for '--sampled'; giving it selects '--sampled'. Default: 100 "
+                    "points a cell, or 20 with '--average-method 2'.")
 #endif
-            ("face-gradient", po::bool_switch(&(this->faceGradient)), "both binaries (3D): compute the cell-averaged velocity gradient ('gradient_a' and the divergence, "
-                    "shear and vorticity built on it) from exact integrals of the velocity over each cell's faces "
-                    "(Gauss). The DEFAULT wherever it applies; '--per-tet-gradient' or LAMINA_FACE_GRADIENT=0 turn it off, and "
-                    "the header's 'velocity gradient' line says which route ran and why. Standard DTFE: the exact cell "
-                    "average of the per-tetrahedron gradient, the same for every deposit and device. PS-DTFE (exact deposit, "
-                    "no '--ps-halo-release'): the gradient of the volume-weighted mean velocity, as standard DTFE gives, "
-                    "with the stream average of each stream's own gradient written beside it ('.a_velDivStreams' and, for "
-                    "the fields asked, '.a_velGradStreams', '.a_velShearStreams', '.a_velVortStreams').")
+            ("face-gradient", po::bool_switch(&(this->faceGradient)), "the cell average of the velocity gradient, exactly, from the velocity on the cell's faces: the "
+                    "default where it applies (3D). In PS-DTFE it needs '--exact' and is the gradient of the mean "
+                    "velocity; the average of the streams' own is written beside it ('.a_velDivStreams', "
+                    "'.a_vel*Streams').")
 #ifdef PHASE_SPACE
-            ("per-tet-gradient", po::bool_switch(&(this->perTetGradient)),
-             "PS-DTFE: the velocity gradient and the fields built on it as the stream average of each stream's own "
-                    "gradient (the route of the older PS-DTFE grids), instead of the face gradient of the mean velocity. "
-                    "LAMINA_FACE_GRADIENT=0 is the same switch; excludes '--face-gradient'.")
+            ("per-tet-gradient", po::bool_switch(&(this->perTetGradient)), "the velocity gradient as the average of the streams' own, instead of '--face-gradient'. "
+                    "LAMINA_FACE_GRADIENT=0 is the same.")
 #else
-            ("per-tet-gradient", po::bool_switch(&(this->perTetGradient)), "standard DTFE (3D): the velocity gradient and the fields built on it from each tetrahedron's own "
-                    "gradient, summed by the deposit (float32 on the GPU), instead of the exact face integrals of "
-                    "'--face-gradient' (the default). The older grids hold it. LAMINA_FACE_GRADIENT=0 is the same switch; "
-                    "excludes '--face-gradient'.")
+            ("per-tet-gradient", po::bool_switch(&(this->perTetGradient)), "the velocity gradient from each tetrahedron's own, added up by the deposit, instead of "
+                    "'--face-gradient'. LAMINA_FACE_GRADIENT=0 is the same.")
 #endif
 #ifdef PHASE_SPACE
-            ("ps-no-mass-flux", po::bool_switch(&(this->psNoMassFlux)), "PS-DTFE with the face gradient: skip the momentum face sums, which only make the mass-flux divergence "
-                    "'.a_massFluxDiv', to save memory (12 B per cell, 24 B in a non-periodic box, and more per partition in "
-                    "flight). Every other output is unchanged.")
-            ("ps-no-diagnostics", po::bool_switch(&(this->psNoDiagnostics)), "PS-DTFE: leave out the diagnostic grids "
-                    "'.hidden_streams' / '.a_hidden_streams' (4 B per cell less at the run's peak, and less per partition in "
-                    "flight), the tetrahedron-touch count '.tetTouch' that a '--grid-window' run writes (4 B per cell more) "
-                    "and the fold-caustic flag file '.caustic' ('.causticClass' holds it). Every other output is unchanged. "
-                    "The slice stacks' windowed runs ('lamina stack --method exact') pass it.")
-            ("ps-map", po::bool_switch(&(this->psMap)), "PS-DTFE (3D, on the CPU, 'density_a' alone): the exact deposit made quickly for a "
-                    "fine map of a small region, such as a cluster ('--grid-window'). The numbers are those of '--exact' to "
-                    "rounding (1e-7 of a cell), but come from the tetrahedra's edges instead of cell by cell: the time goes "
-                    "with a tetrahedron's width in cells, not with the number of cells in it, 5 to 20 times less where tens "
-                    "of thousands of streams overlap. A map along z costs the least with a few cells in depth ('--grid N N "
-                    "M' with a small M). Takes 32 B per cell of the pass's grid while it deposits. Implies '--exact' and "
-                    "'--ps-no-diagnostics'.")
-            ("ps-stack", po::value<std::string>(&(this->psStackFile)), "PS-DTFE (3D, periodic, '--exact', 'density_a' alone, with or without "
-                    "'--ps-caustics'): instead of grid files, a stack of the '--grid' grid's planes written straight into the files of a "
-                    "'lamina stack' folder, in one sweep of the box with only some 64 planes in memory. The file names the planes, the "
-                    "pixels and the files; 'lamina stack --method exact' writes it. Exit status 4: this run's options or memory leave "
-                    "the sweep no way, nothing was written.")
-            ("ps-tet-touch", po::bool_switch(&(this->psTetTouch)), "PS-DTFE with the exact deposit: also write the "
-                    "tetrahedron-touch count '.tetTouch' in a whole-box run (4 B per cell at the run's peak). A '--grid-window' "
-                    "run writes it without this; every other output is the same either way. Ignored, with a "
-                    "warning, with '--ps-no-diagnostics' or the sampled deposit.")
-            ("ps-no-stream-average", po::bool_switch(&(this->psNoStreamAverage)), "PS-DTFE with the face gradient: skip the stream average of each stream's own gradient, so "
-                    "'.a_velDivStreams' and the '.a_vel*Streams' grids are not written; saves memory at the run's peak and "
-                    "deposit time. The mean-flow gradient is unchanged wherever the tessellation covers both faces of a cell "
-                    "(everywhere in a periodic box); at the edge of a non-periodic box that axis's gradient is then 0.")
-            ("ps-stream-twins", po::value<std::vector<std::string> >()->multitoken(), "PS-DTFE with the face gradient: which "
-                    "stream-average twins to write beside the mean flow's grids: any of 'divergence' ('.a_velDivStreams'), "
-                    "'gradient', 'shear', 'vorticity' ('.a_velGradStreams', '.a_velShearStreams', '.a_velVortStreams', each "
-                    "only where '--field' asks for its '_a' field), or 'all' (the default) or 'none'. A twin left out is not "
-                    "written and its grid not held (9, 5, 3 values per cell); the stream average is still deposited unless "
-                    "'--ps-no-stream-average' (which leaves out every twin and the deposit).")
-            ("no-overlap", po::bool_switch(&(this->psNoOverlap)), "PS-DTFE, partitioned GPU runs at '--max-concurrent 1': do not build the next partition's tessellation "
-                    "on the CPU while the current one deposits on the GPU. The look-ahead changes no output byte; it holds "
-                    "one more tessellation in memory (counted by the auto-tuner, and skipped when memory is short). Standard "
-                    "DTFE's '--no-overlap' does the same.")
+            ("ps-no-mass-flux", po::bool_switch(&(this->psNoMassFlux)), "leave out '.a_massFluxDiv', to save memory.")
+            ("ps-no-diagnostics", po::bool_switch(&(this->psNoDiagnostics)), "leave out '.hidden_streams', '.a_hidden_streams', '.tetTouch' and '.caustic' ('.causticClass' "
+                    "stays), to save memory.")
+            ("ps-map", po::bool_switch(&(this->psMap)), "the exact density made faster where very many streams overlap: for a fine map of a small region "
+                    "such as a cluster ('--grid-window'), quickest with few cells along z. 3D, on the CPU, "
+                    "'density_a' alone. Implies '--exact' and '--ps-no-diagnostics'.")
+            ("point-values", po::bool_switch(&(this->psPointValues)), "the plain fields at the cell centres in one sweep of the box, far faster than '--sample-points': for maps, "
+                    "not averages, so the mass is not kept. 3D, '--periodic', on the CPU.")
+            ("ps-stack", po::value<std::string>(&(this->psStackFile)), "write planes of the '--grid' grid into the files that this file names, in one sweep of the box, "
+                    "for 'lamina stack --method exact'. 3D, periodic, '--exact', 'density_a' alone, with or without "
+                    "'--ps-caustics'. Exit status 4: not possible with these options or this memory; nothing was "
+                    "written.")
+            ("ps-tet-touch", po::bool_switch(&(this->psTetTouch)), "with '--exact': also write '.tetTouch', how many tetrahedra touch each cell ('--grid-window' "
+                    "runs always do).")
+            ("ps-no-stream-average", po::bool_switch(&(this->psNoStreamAverage)), "with '--face-gradient': leave out the average of the streams' own gradients ('.a_velDivStreams', "
+                    "'.a_vel*Streams'), to save memory and time. In a non-periodic box the gradient at the edge is "
+                    "then 0.")
+            ("ps-stream-twins", po::value<std::vector<std::string> >()->multitoken(), "with '--face-gradient': which averages of the streams' own gradients to write beside the fields "
+                    "asked for: divergence, gradient, shear, vorticity, all (the default) or none.")
+            ("no-overlap", po::bool_switch(&(this->psNoOverlap)), "in a partitioned GPU run, do not build the next partition's tessellation while the GPU works on "
+                    "this one: less memory, more time.")
 #else
-            ("no-overlap", po::bool_switch(&(this->stdNoOverlap)), "standard DTFE, partitioned '--gpu' runs: do not prepare the next partition's tessellations on the CPU "
-                    "while the current one is averaged on the GPU. The look-ahead changes no output byte; it holds the next "
-                    "partition's tessellations in memory (counted by the auto-tuner, and skipped when memory is short). "
-                    "LAMINA_OVERLAP=0 does the same.")
+            ("no-overlap", po::bool_switch(&(this->stdNoOverlap)), "in a partitioned GPU run, do not build the next partition's tessellations while the GPU works on "
+                    "this one: less memory, more time. LAMINA_OVERLAP=0 does the same.")
 #endif
-            ("parallel-triangulation", po::bool_switch(&(this->parallelTriangulationForced)), "both binaries, builds with TBB: always insert the particles into the Delaunay tessellation in parallel. "
-                    "By default the parallel insert runs for tessellations of at least a million points when more than one "
-                    "core is free for it (LAMINA_TRIANGULATION_THREADS=N sets the count). It takes more memory (the auto-tuner "
-                    "books it), and its vertex order varies from run to run, so float sums in that order move at rounding; "
-                    "in the single-precision build standard DTFE's exact grids stay byte-identical. "
-                    "'--sequential-triangulation' keeps the reproducible insert.")
-            ("sequential-triangulation", po::bool_switch(&(this->sequentialTriangulation)), "both binaries: insert the particles one by one in spatial-sort order, bit-reproducible from run to run, "
-                    "instead of the default rule (see '--parallel-triangulation'). LAMINA_TRIANGULATION_THREADS=1 does the "
-                    "same.")
-            ("serve-progress", po::bool_switch(&(this->psServeProgress)), "with '--serve': write a plain progress line to stderr for every partition the server builds or loads, "
-                    "every partition a request visits and the end of every request, whatever '--verbose' says. The "
-                    "launcher's progress bar reads them; stdout is unchanged.")
-            ("flat-mesh", po::bool_switch(&(this->psServeFlat)), "PS-DTFE, with '--serve --partition --tessellation-cache': answer every partition "
-                    "from its FLAT MESH, a file beside its cached tessellation ('<cache file>.flat') holding the tetrahedra it "
-                    "owns, their vertices and a cell index as plain arrays. The server maps the files instead of loading the "
-                    "tessellations, so no partition is reloaded between requests; the answers are bit-identical. A partition "
-                    "without a valid flat mesh is loaded (or built) once and its flat mesh written. The files take about as "
-                    "much disk as the cached tessellations.")
-            ("serve-resident", po::value<int>(&(this->serveResident))->default_value(0), "with '--serve --partition --tessellation-cache': the most partition tessellations kept in memory; the "
-                    "others are loaded again from the cache when a request needs them (least recently used out first). 0 "
-                    "(the default) keeps as many as the memory budget holds, at least 1. Without '--tessellation-cache' "
-                    "every partition stays in memory.")
+            ("parallel-triangulation", po::bool_switch(&(this->parallelTriangulationForced)), "build every tessellation on several cores (needs TBB), not only those of a million particles and "
+                    "more. The order of the particles, and with it the last bits of some fields, then differs between "
+                    "runs.\n"
+                    "LAMINA_TRIANGULATION_THREADS sets how many cores.")
+            ("sequential-triangulation", po::bool_switch(&(this->sequentialTriangulation)), "build every tessellation on one core, the same to the bit each run.")
+            ("serve-progress", po::bool_switch(&(this->psServeProgress)), "with '--serve': a line on stderr for every partition built, loaded or visited and for the end of "
+                    "every request.")
+            ("flat-mesh", po::bool_switch(&(this->psServeFlat)), "with '--tessellation-cache': keep the partitions as compact copies ('.flat'), which need no loading. A grid "
+                    "run in partitions writes them as it goes; '--serve --partition' answers from them.")
+            ("serve-resident", po::value<int>(&(this->serveResident))->default_value(0), "with '--serve --partition --tessellation-cache': the most partitions held in memory; the others "
+                    "are loaded when a request needs them. Default 0: as many as the memory budget holds.")
 #ifdef TEST_PADDING
-            ("no-padding-test", "do not test for the efficiency of the padding when computing the Delaunay tessellation. The default is to use dummy particles positioned at the boundary of the extended padded box to test if the Delaunay tessellation fully covers the region of interest (i.e. the unpadded box).")
+            ("no-padding-test", "do not test with dummy particles at the edge whether the padding is wide enough.")
 #endif
 #ifdef PHASE_SPACE
-            ("gpu-share", po::value<std::string>(), "PS-DTFE, a partitioned GPU run's exact deposit: which partitions deposit on the GPU, the rest on the "
-                    "free CPU cores at the same time; given (other than 0) on a GPU build it asks for the GPU, as the exact "
-                    "deposit otherwise stays on the CPU. auto (the default with '--gpu'): the run mode's share (performance splits, balanced "
-                    "and gentle keep every partition on the GPU). mixed: a split in every run mode. A number from 0 to 1: "
-                    "that share of the partitions. live: decided as the run goes, keeping both busy; the run log prints the "
-                    "split as a 'list:' value that repeats it. list:I,J,...: these partition indices on the GPU. A split "
-                    "run's grids differ from an all-GPU run's at float rounding; the mass stays exact. Ignored on the CPU, "
-                    "for the sampled deposit and for one domain.")
-            ("ps-lagrangian-padding", po::value<Real>(&(this->psLagPadding)), "PS-DTFE only, '--partition' runs: pad each Lagrangian partition by this many mean particle spacings "
-                    "(and at least 4.2 '--ps-alpha-shape' cuts) instead of the Eulerian '--padding' fraction, which makes "
-                    "each partition tessellate several times the particles it owns. Default 8, a safe margin: the grids "
-                    "equal the Eulerian rule's to float rounding. 0 = the Eulerian rule.")
+            ("gpu-share", po::value<std::string>(), "which partitions of an exact run deposit on the GPU, the others on the free cores at the same "
+                    "time:\n"
+                    "  auto = \tby the run mode (the default with '--gpu').\n"
+                    "  mixed = \ta split in every run mode.\n"
+                    "  0 to 1 = \tthis part of them.\n"
+                    "  live = \tdecided as the run goes; the log names the split for a repeat.\n"
+                    "  list:I,J,... = \tthese partitions.\n"
+                    "Anything but 0 asks for the GPU. The grids of a split run differ in the last digits.")
+            ("ps-lagrangian-padding", po::value<Real>(&(this->psLagPadding)), "the margin of a partition in mean particle spacings, at least 4.2 times '--ps-alpha-shape' "
+                    "(default 8; 0: as '--padding').")
 #endif
             ;
-    
-    
+
+
     po::options_description helpOptions("Help");
     helpOptions.add_options()
-            ("help,h", "the common options; '--full-help' lists them all.")
-            ("full-help", "every option with its full description.")
+            ("help,h", "the common options.")
+            ("full-help", "this list: every option.")
             ;
-    
-    
+
+
     po::options_description hidden("Hidden options");
     hidden.add_options()
             ("input-file", po::value<std::string>(&(this->inputFilename)), "name of the input position file")
             ("output-file", po::value<std::string>(&(this->outputFilename)), "root name of the output file/files")
             ;
-    
-    
+
+
     // every group into 'visibleOptions' ('--full-help') and into 'allOptions' (the parser).
     visibleOptions.add(inputOptions);
     visibleOptions.add(gridFieldOptions);
@@ -819,8 +688,8 @@ void User_options::addOptions(po::options_description &allOptions,
     visibleOptions.add(otherOptions);
     visibleOptions.add(developerOptions);
     visibleOptions.add(helpOptions);
-    
-    
+
+
     allOptions.add(inputOptions);
     allOptions.add(gridFieldOptions);
     allOptions.add(cellAverageOptions);
@@ -836,7 +705,7 @@ void User_options::addOptions(po::options_description &allOptions,
     allOptions.add(developerOptions);
     allOptions.add(helpOptions);
     allOptions.add(hidden);
-    
+
     // hidden options as positional arguments
     p.add( "input-file", 1 );
     p.add( "output-file", 1 );
@@ -847,14 +716,17 @@ void User_options::addOptions(po::options_description &allOptions,
 void User_options::helpInformation( po::options_description &visibleOptions, char *progName )
 {
     MESSAGE::Message message( 3 );
-    message << "Use this program to interpolate fields on a grid using the DTFE method - there are multiple options which allow for increased flexibility of the program. The computations are done using the Delaunay Triangulation module from the CGAL library.\n";
-    message << "Usage:    " << progName << "  name_position_file  output(root)_file  'options - see below' \n";
-    message << "On top of the above, the user can add any of the following options:\n";
+#ifdef PHASE_SPACE
+    message << "PS-DTFE: density and velocity fields of a snapshot on a grid, from the phase-space sheet of its initial positions.\n";
+#else
+    message << "Standard DTFE: density and velocity fields of a snapshot on a grid, from the Delaunay tessellation of its particles.\n";
+#endif
+    message << "Usage: " << progName << " <snapshot> <output> [options]\n";
     message << visibleOptions << "\n" << MESSAGE::Flush;
     exit( EXIT_SUCCESS );
 }
 // Prints the short help ('-h') and exits: the usage line, the two modes and a short entry per option of the same-named
-// '--full-help' groups (PS-DTFE and standard lines differ under '#ifdef PHASE_SPACE'). A display-only second list: each
+// '--full-help' groups. A display-only second list, one line an option but for '--field': each
 // declaration must keep the short letter and 'arg' of its real declaration in addOptions, and a '--full-help' name
 // (tests/docs_drift_check.py rule G). The lines keep boost's format ('  -g [ --grid ] arg   text') at 80 columns:
 // tests/run_scripts_check.sh, tests/docs_drift_check.py (help_names) and tests/reference/gui/presets.py (parse_help) read it.
@@ -863,86 +735,69 @@ void User_options::shortHelp( char *progName )
     // (po::value<std::string>() without a bind target: the line shows 'arg', nothing is stored)
     po::options_description inputOptions("Input");
     inputOptions.add_options()
+            ("input-format,i", po::value<std::string>(), "105 Gadget HDF5 (the default), 101 Gadget binary")
+            ("mpc-unit", po::value<std::string>(), "1 Mpc in the input's units (default 1000: kpc)")
+            ("periodic,p", "the box is periodic")
+            ("box", po::value<std::string>(), "x0 x1 y0 y1 z0 z1 (else from the file)")
 #ifdef PHASE_SPACE
-            ("input-format,i", po::value<std::string>(), "the input's file type: 105 Gadget HDF5 (the default), 101 binary Gadget (one file or several; the initial positions then come from --ps-lagrangian-input).")
-            ("mpc-unit", po::value<std::string>(), "1 Mpc in the input's length unit (the build's default: 1000, kpc).")
-            ("periodic,p", "the particles fill a periodic box (from --box or the file's header).")
-            ("box", po::value<std::string>(), "the box that holds every particle: x_min x_max y_min y_max, and z_min z_max in 3D (else from the file).")
-            ("ps-lagrangian-input", po::value<std::string>(), "a snapshot (Gadget HDF5 or binary) of the initial positions, matched by particle ID; read only when the snapshot has no 'InitialCoordinates'.")
-            ("ps-vertex-mass", "tetrahedron masses from the particles' masses, for perturbed initial positions such as TNG's (off here; the drivers and the launcher's TNG jobs pass it).")
+            ("ps-lagrangian-input", po::value<std::string>(), "initial positions, if the snapshot has none")
+            ("ps-vertex-mass", "cell masses from the particles' masses (TNG)")
 #else
-            ("input-format,i", po::value<std::string>(), "the input's file type: 105 Gadget HDF5 (the default) or 101 binary Gadget, one file or several.")
-            ("mpc-unit", po::value<std::string>(), "1 Mpc in the input's length unit (the build's default: 1000, kpc).")
-            ("periodic,p", "the particles fill a periodic box (from --box or the file's header).")
-            ("box", po::value<std::string>(), "the box that holds every particle: x_min x_max y_min y_max z_min z_max (4 numbers in 2D; else from the file).")
-            ("padding", po::value<std::string>(), "the particles copied around the region, in mean spacings (15 by default, as the drivers and the launcher pass: 5 is too thin near a face in a void-rich box).")
+            ("padding", po::value<std::string>(), "margin in mean particle spacings (default 15)")
 #endif
             ;
     po::options_description gridFieldOptions("Grid and fields");
     gridFieldOptions.add_options()
+            ("grid,g", po::value<std::string>(), "cells per axis: one number, or one per axis")
 #ifdef PHASE_SPACE
-            ("grid,g", po::value<std::string>(), "grid cells per axis: one number for all axes, or one per axis.")
-            ("field,f", po::value<std::string>(), "the fields: density_a (the default), velocity_a, dispersion_a, gradient_a, divergence_a, shear_a, vorticity_a; without '_a': the deposit at one point per cell (exact in an exact run).")
+            ("field,f", po::value<std::string>(), "density_a (the default), velocity_a, dispersion_a, gradient_a, divergence_a, shear_a, vorticity_a; without _a: at the cell centres")
 #else
-            ("grid,g", po::value<std::string>(), "grid cells per axis: one number for every axis, or one per axis.")
-            ("field,f", po::value<std::string>(), "the fields: density_a (the default), velocity_a, gradient_a, divergence_a, shear_a, vorticity_a; without '_a': the value at the grid point.")
+            ("field,f", po::value<std::string>(), "density_a (the default), velocity_a, gradient_a, divergence_a, shear_a, vorticity_a; without _a: at the cell centres")
 #endif
             ;
-    po::options_description cellAverageOptions("Cell average (the two modes)");
+    po::options_description cellAverageOptions("Cell averages");
     cellAverageOptions.add_options()
-#ifdef PHASE_SPACE
-            ("exact", "Exact: each tetrahedron's exact share of every cell (the default for '_a' fields); in 3D also the exact face gradient of the mean flow.")
-            ("sampled", "Fast: the deposit at one point per cell axis, noisy per-cell values (smooth before use); the derivatives are the stream average.")
-#else
-            ("exact", "Exact: the exact cell average of the linear interpolant (the default).")
-            ("sampled", "Fast: a Monte-Carlo cell average; in 3D the velocity derivatives stay exact.")
-#endif
+            ("exact", "exact averages over each cell (the default)")
+            ("sampled", "averages from sample points, noisy")
             ;
-    po::options_description deviceOptions("Device and machine use");
+    po::options_description deviceOptions("Device and run mode");
     deviceOptions.add_options()
-#ifdef PHASE_SPACE
-            ("gpu", "the grid deposit on the GPU (a 3D METAL=1 build; else a warning and the CPU). Without it the program picks: the GPU where the deposit runs there, else the CPU; LAMINA_GPU=1 is --gpu, LAMINA_GPU=0 keeps the CPU.")
-#else
-            ("gpu", "the cell average on the GPU (a 3D METAL=1 build; else a warning and the CPU). Without it the program picks: the exact average on the GPU where it runs there, the sampled one on the CPU; LAMINA_GPU=1 is --gpu, LAMINA_GPU=0 keeps the CPU.")
-#endif
-            ("run-mode", po::value<std::string>(), "how hard the run leans on the machine: balanced (the default; performance inside a batch job: SLURM_JOB_ID or PBS_JOBID set), performance or gentle; LAMINA_RUN_MODE is the same.")
+            ("gpu", "use the GPU (else the program chooses)")
+            ("run-mode", po::value<std::string>(), "balanced (the default), performance or gentle")
             ;
     po::options_description splitOptions("Split, memory and resume");
     splitOptions.add_options()
+            ("partition", po::value<std::string>(), "partitions per axis (else chosen for the memory)")
+            ("max-concurrent", po::value<std::string>(), "most partitions at a time (else chosen)")
+            ("scratch-dir", po::value<std::string>(), "keep the full grids in files in this folder")
 #ifdef PHASE_SPACE
-            ("partition", po::value<std::string>(), "split into this many partitions per axis (default: the auto-tuner plans the split for 60% of the RAM or LAMINA_MEM_BUDGET_GB, capped by the free memory).")
-            ("max-concurrent", po::value<std::string>(), "at most this many partitions in flight (default: the auto-tuner's).")
-            ("scratch-dir", po::value<std::string>(), "keep the full-size grids in memory-mapped files in this local folder.")
-            ("particle-store", po::value<std::string>(), "auto (the default: when the memory budget asks for it), off, or a local folder: keep the particles on disk and load each partition's share.")
-            ("auto-tune-report", "print the auto-tuner's plan as one 'AUTO-TUNE-REPORT' line and exit.")
-            ("list-outputs", "print the files the run would write ('OUTPUT-PLAN' lines) and exit.")
-            ("resume", "continue a killed partitioned run from its checkpoint ('<output>.runlog.checkpoint'; with --scratch-dir, in that folder).")
-            ("ps-merge", po::value<std::string>(), "how a split run's partitions merge: index-order (the default; the same order every run) or completion-order.")
-#else
-            ("partition", po::value<std::string>(), "split the box into this many parts per axis (default: the auto-tuner plans the split for its memory budget, which LAMINA_MEM_BUDGET_GB can set).")
-            ("max-concurrent", po::value<std::string>(), "at most this many triangulations at once (default: the auto-tuner's).")
-            ("scratch-dir", po::value<std::string>(), "keep the full-size grids in memory-mapped files in this local folder.")
-            ("auto-tune-report", "print the auto-tuner's plan as one 'AUTO-TUNE-REPORT' line and exit.")
-            ("list-outputs", "print the files the run would write ('OUTPUT-PLAN' lines) and exit.")
-            ("resume", "continue a killed partitioned run from its checkpoint ('<output>.runlog.checkpoint'; with --scratch-dir, in that folder).")
+            ("particle-store", po::value<std::string>(), "auto, off, or a folder to keep the particles in")
+#endif
+            ("auto-tune-report", "print the planned split and memory, then stop")
+            ("auto-tune-plan", "the same from the snapshot's header alone")
+            ("list-outputs", "print the files the run would write, then stop")
+            ("resume", "continue a stopped run from its checkpoint")
+#ifdef PHASE_SPACE
+            ("ps-merge", po::value<std::string>(), "index-order (the default) or completion-order")
 #endif
             ;
     po::options_description estimatorOptions("Other estimators");
     estimatorOptions.add_options()
-            ("ngp", "choose NGP (Nearest Grid Point) for grid interpolation.")
-            ("cic", "choose CIC (Cloud In Cell) for grid interpolation.")
-            ("tsc", "choose TSC (Triangular Shape Cloud) for grid interpolation.")
-            ("pcs", "choose PCS (Piecewise Cubic Spline) for grid interpolation.")
-            ("sph", po::value<std::string>(), "choose SPH for grid interpolation (argument = number nearest neighbors).")
-            ("voronoi", "use Voronoi volume density with NGP grid assignment (density only).")
-            ("interlace", "enable interlacing to reduce aliasing (Fourier-space averaging of half-cell offset density grids).")
+            ("ngp", "nearest grid point")
+            ("cic", "cloud in cell")
+            ("tsc", "triangular-shaped cloud")
+            ("pcs", "piecewise cubic spline")
+            ("sph", po::value<std::string>(), "SPH with this many neighbours")
+            ("voronoi", "Voronoi densities at the nearest cell")
+            ("interlace", "two grids half a cell apart, against aliasing")
             ;
-    po::options_description helpOptions("Help");
+    po::options_description helpOptions("Log and help");
     helpOptions.add_options()
-            ("help,h", "this list.")
-            ("full-help", "every option in detail; the developer options in a group of their own.")
+            ("verbose,v", po::value<std::string>(), "0 errors, 1 short log (default), 3 everything")
+            ("help,h", "this list")
+            ("full-help", "every option, with its details")
             ;
-    
+
     po::options_description shortList;   // no caption, boost's default 80 columns: one description column
     shortList.add(inputOptions);
     shortList.add(gridFieldOptions);
@@ -951,15 +806,10 @@ void User_options::shortHelp( char *progName )
     shortList.add(splitOptions);
     shortList.add(estimatorOptions);
     shortList.add(helpOptions);
-    
+
     MESSAGE::Message message( 3 );
-#ifdef PHASE_SPACE
-    message << "Usage: " << progName << " <snapshot> <output root> [options]\n";
-    message << "Two modes: --exact (the default for '_a' fields) and --sampled.\n--full-help lists every option.\n";
-#else
-    message << "Usage: " << progName << " <input file> <output root> [options]\n";
-    message << "Two modes: --exact (the default) and --sampled.\n--full-help lists every option.\n";
-#endif
+    message << "Usage: " << progName << " <snapshot> <output> [options]\n"
+            << "e.g.   " << progName << " snapshot.hdf5 out/grid --grid 256 --periodic --field density_a velocity_a\n";
     message << shortList << "\n" << MESSAGE::Flush;
     exit( EXIT_SUCCESS );
 }
@@ -995,6 +845,8 @@ std::string User_options::runModeLine() const
 }
 
 
+static char const *const noGridText = "No grid size: the run stops unless the input file names one. Give '--grid'.";
+
 // Print the options the program will use.
 void User_options::printOptions()
 {
@@ -1013,7 +865,7 @@ void User_options::printOptions()
     else if ( not this->uField.selected() and this->TSC ) uField = "none since TSC interpolation";
     else if ( not this->uField.selected() and this->SPH ) uField = "none since SPH interpolation";
     else if ( not this->uField.selected() ) uField = "none";
-    
+
     std::string aField;
     if ( this->aField.density ) aField = " density,";
     if ( this->aField.velocity ) aField += " velocity,";
@@ -1025,8 +877,12 @@ void User_options::printOptions()
     if ( this->aField.scalar ) aField += " scalar,";
     if ( this->aField.scalar_gradient ) aField += " scalar gradient,";
     if ( not this->aField.selected() ) aField = "none";
-    
+
+#ifdef PHASE_SPACE
+    std::string interpolationMethod = "PS-DTFE";
+#else
     std::string interpolationMethod = "DTFE";
+#endif
     if ( this->CIC ) interpolationMethod = "CIC";
     else if ( this->NGP ) interpolationMethod = "NGP";
     else if ( this->TSC ) interpolationMethod = "TSC";
@@ -1039,22 +895,23 @@ void User_options::printOptions()
         interpolationMethod = "SPH ";
         interpolationMethod += temp;
     }
-    
+
     std::string inFileType = "unknown";
     if ( this->inputFileType==101 ) inFileType = "Gadget multiple files";
     else if ( this->inputFileType==105 ) inFileType = "Gadget HDF5 file/files";
     else if ( this->inputFileType==111 ) inFileType = "text file with positions (first 3 columns and weights in 4th column)";
-    
+
     std::string outFileType = "unknown";
     if ( this->outputFileType==101 ) outFileType = "binary file";
     else if ( this->outputFileType==100 ) outFileType = "density binary file";
     else if ( this->outputFileType==110 ) outFileType = "text file";
-    
-    
+
+
+    if ( verboseLevel==1 ) { this->printShortOptions(); return; }
     MESSAGE::Message message( verboseLevel );
     message << MESSAGE::banner("RUN CONFIGURATION");
     message << MESSAGE::cBold() << "RUNNING: " << this->programOptions << MESSAGE::cReset() << "\n\n";
-    message << MESSAGE::cCyan() << "The program will interpolate to grid the chosen field using the DTFE method with the following input parameters:" << MESSAGE::cReset() << "\n"
+    message << MESSAGE::cCyan() << "The settings of this run:" << MESSAGE::cReset() << "\n"
             << "\t unaveraged field(s)    : " << uField << "\n"
             << "\t averaged field(s)      : " << aField << "\n"
             << "\t interpolation method   : " << interpolationMethod << "\n"
@@ -1072,8 +929,8 @@ void User_options::printOptions()
         message << "\t box coordinates        : [" << MESSAGE::printElements( boxCoordinates, ", " ) << "]\n";
     if ( this->periodic )
         message << "\t computing the grid interpolation in a PERIODIC box\n";
-    
-    
+
+
     if ( this->regionOn )
     {
         char const axisName[] = "xyz";
@@ -1081,8 +938,8 @@ void User_options::printOptions()
         for (int d=0; d<NO_DIM; ++d)
             message << "\t\t " << axisName[d] << " extension : " << region[2*d] << "   " << region[2*d+1] << (regionMpcOn?"  Mpc":"  box length") << "\n";
     }
-    
-    
+
+
     if ( this->partitionOn )
     {
         message << "\t splitting the data in  : " << MESSAGE::printElements( partition, "  ") << "   separate data sets on which to apply the Delaunay triangulation.\n";
@@ -1117,8 +974,8 @@ void User_options::printOptions()
         message << "\t splitting the data in  : 1   (--partition 1: a single triangulation, no auto-selected split)\n";
     if ( not this->partitionOn and not this->partitionGiven and not this->maxConcurrentOn and this->partNo<0 and not this->redshiftConeOn )
         message << "\t partition/concurrency  : auto (chosen from the data size, grid, fields and available RAM once the input is read; pass --partition / --max-concurrent to override)\n";
-    
-    
+
+
     if ( not this->paddingLength.isNullBox() )
     {
         char const padAxisName[] = "xyz";
@@ -1153,12 +1010,12 @@ void User_options::printOptions()
             message << "\t '_a' interpolation     : " << this->deviceLine << "\n";
     }
 #endif
-    
-    
+
+
     if ( redshiftConeOn )
         message << "\t Computing the grid interpolation to a redshift cone grid of coordinates " << (NO_DIM==2? "[r_min, r_max, psi_min, psi_max]" : "[r_min, r_max, theta_min, theta_max, psi_min, psi_max]") << " = [" << MESSAGE::printElements( redshiftCone, ", " ) << "]\n"
             << "\t The origin of the light cone is (x,y,z) : (" << MESSAGE::printElements( originPosition, ", " ) << ")\n";
-    
+
 #ifdef PHASE_SPACE
     message << "\t PS-DTFE mode           : enabled (triangulation in Lagrangian space)\n";
     if ( this->aField.selected() )
@@ -1214,7 +1071,9 @@ void User_options::printOptions()
                 << " deposit monolithically at their centroid cell (--ps-halo-release; mass-conserving)\n";
     // which deposit runs, and why (resolveAverageMode): the exact one drives every grid pass, so it is named whenever
     // it runs; the sampled one where an '_a' field of the PS-DTFE method asks for it
-    if ( this->psExactDeposit )
+    if ( this->psPointValues )
+        message << "\t grid values            : at the cell centres, no averages over the cells (--point-values)\n";
+    else if ( this->psExactDeposit )
         message << "\t grid deposit           : EXACT tetrahedron-cell intersection moments (" << this->averageModeSource << "; "
                 << ( this->psMap ? "from the tetrahedra's edges, map_sweep.h"
                      : this->psUseMetal ? "z-sweep on the GPU"
@@ -1317,12 +1176,107 @@ void User_options::printOptions()
     if ( transformToRedshiftSpaceOn )
         message << "\t Transforming from position-space to redshift space using the velocity along the direction :  ( " << MESSAGE::printElements( transformToRedshiftSpace, ", " ) << " )\n";
 #endif
-    
-    
-    if ( this->gridSize.empty() )
-        message << "\n\n~~~WARNING~~~ No grid size specified. Unless the input data file specifies the grid size for the output result, the program will end with and error message!\n\n";
-    
+
+
     message << "\n" << MESSAGE::Flush;
+    if ( this->gridSize.empty() )
+    {
+        MESSAGE::Warning warning( verboseLevel );
+        warning << noGridText << MESSAGE::EndWarning;
+    }
+}
+
+
+static void shortLine(MESSAGE::Message &message, std::string const &label, std::string const &text)
+{
+    message << MESSAGE::cYellowD() << "   " << label << std::string( label.size()<18 ? 18-label.size() : 1, ' ' ) << ": " << MESSAGE::cReset() << text << "\n";
+}
+
+#ifdef PHASE_SPACE
+void User_options::sayInitialPositions(bool const inSnapshot) const
+{
+    static bool said = false;                   // (a run that gives up its particle store reads them again)
+    std::string const &file = this->lagrangianInputFilename;
+    if ( file.empty() or said ) return;
+    said = true;
+    MESSAGE::Message message( MESSAGE::brief( verboseLevel ) );
+    if ( verboseLevel == 1 ) shortLine( message, "initial positions", inSnapshot ? "the snapshot's own ('" + file + "' is not read)" : file );
+    else if ( inSnapshot )                      // (the full header names the file)
+        message << "\t Lagrangian positions: the snapshot's 'InitialCoordinates'; '" << file << "' (--ps-lagrangian-input) was not read\n";
+    message << MESSAGE::Flush;
+}
+#endif
+
+
+// The short log's header: what the run reads, makes and how. The lines that a program reads back from a saved log
+// (src/analysis/runlog.cc, python/dtfelib/io.py: command, average, gradient, moments, device, run mode) begin as the full
+// header's do.
+void User_options::printShortOptions()
+{
+    MESSAGE::Message message( MESSAGE::brief( verboseLevel ) );
+    auto line = [&](std::string const &label, std::string const &text) { shortLine( message, label, text ); };
+    message << "\n" << MESSAGE::cBold() << "RUNNING: " << this->programOptions << MESSAGE::cReset() << "\n\n";
+    line( "input", this->inputFilename );
+    if ( this->psServe )
+        line( "output", "point values on request (--serve)" );
+    else
+    {
+        line( "output", this->outputFilename );
+        std::string grid = this->gridSize.empty() ? "from the input file" : MESSAGE::printElements( this->gridSize, " x " );
+        grid += this->periodic ? ", periodic box" : ", open box";
+        if ( this->regionOn )
+            grid += ", region " + MESSAGE::printElements( this->region.coords, " " ) + ( this->regionMpcOn ? " Mpc" : " box lengths" );
+        line( "grid", grid );
+        if ( this->redshiftConeOn ) line( "redshift cone", MESSAGE::printElements( this->redshiftCone.coords, " " ) );
+        line( "fields", this->fieldNames );
+    }
+    if ( not this->psSamplePointsFile.empty() ) line( "points", this->psSamplePointsFile );
+    std::string method;
+    if ( this->CIC ) method = "CIC";
+    else if ( this->NGP ) method = "NGP";
+    else if ( this->TSC ) method = "TSC";
+    else if ( this->PCS ) method = "PCS";
+    else if ( this->Voronoi ) method = "Voronoi (NGP)";
+    else if ( this->SPH ) method = "SPH, " + std::to_string( this->SPH_neighbors ) + " neighbours";
+    if ( not method.empty() ) line( "method", method );
+    bool const aGradient = this->aField.velocity_gradient or this->aField.selectedVelocityDerivatives();
+    bool const gradient = aGradient or this->uField.velocity_gradient or this->uField.selectedVelocityDerivatives();
+    bool const average = this->aField.selected() and this->DTFE and not this->Voronoi and not this->averageModeSource.empty();
+#ifdef PHASE_SPACE
+    if ( this->psElements != "delaunay" ) line( "cells", this->psElements );
+    if ( this->psPointValues )
+        line( "grid values", "at the cell centres, no averages" );
+    else if ( this->psExactDeposit )
+        line( "grid deposit", "EXACT tetrahedron-cell intersection moments" );
+    else
+    {
+        if ( average ) line( "grid deposit", "SAMPLED" );
+        if ( this->aField.selected() ) line( "avg sub-samples (nSub)", std::to_string( this->psAvgSubsamples ) );
+    }
+    line( "velocity moments", "volume-weighted" );
+    if ( gradient )
+        line( "velocity gradient", this->faceGradient ? "from EXACT FACE sums (of the mean velocity)" : "the average of each stream's own" );
+    if ( ( this->aField.selected() or this->uField.selected() ) and not this->deviceLine.empty() )
+        line( "PS deposit", this->deviceLine );
+#else
+    if ( average )
+        line( "volume averaging", this->exactAverage ? "EXACT cell-tetrahedron integration" : "SAMPLED" );
+    if ( this->faceGradient )
+        line( "velocity gradient", "from EXACT FACE integrals" );
+    else if ( this->perTetGradient or gradient )
+        line( "velocity gradient", "each tetrahedron's own" );
+    if ( this->aField.selected() and this->DTFE and not this->deviceLine.empty() )
+        line( "'_a' interpolation", this->deviceLine );
+#endif
+    line( "run mode", std::string( runModeName( this->runMode ) ) + ", " + std::to_string(
+              this->coreBudgetNote.rfind( "kept:", 0 ) == 0 ? runModeState().ompDefault : this->coreBudget ) + " threads" +
+              ( this->coreBudgetNote.rfind( "limited:", 0 ) == 0 ? " (" + this->coreBudgetNote + ")" : std::string() ) );
+    message << "\n" << MESSAGE::Flush;
+    if ( this->gridSize.empty() )
+    {
+        MESSAGE::Warning warning( verboseLevel );
+        warning << noGridText << MESSAGE::EndWarning;
+    }
 }
 
 
@@ -1346,9 +1300,9 @@ void User_options::parseOptions(int argc, char *argv[], po::options_description 
     {
         throwError( "Unknown error when reading the command line program options!" );
     }
-    
-    
-    
+
+
+
     if ( vm.count("config") )
     {
         std::string const file = vm["config"].as<std::string>();   // (configFilename is written by the notify below)
@@ -1371,10 +1325,11 @@ void User_options::parseOptions(int argc, char *argv[], po::options_description 
             }
         }
     }
-    
+
     try
     {
         po::notify(vm);
+        this->autoTuneReport = this->autoTuneReport or this->planFromHeader;
     }
     catch (exception& e)
     {
@@ -1389,12 +1344,12 @@ void User_options::checkFileNameOptions(char *argv[], bool getFileNames, po::opt
 {
     bool const fullHelp = vm.count("full-help");
     if ( not (vm.count("help") or fullHelp) and not vm.count("input-file") and getFileNames )
-        showMessage << "~~~ERROR~~~ No input file detected.\n";
-    if ( not (vm.count("help") or fullHelp) and not vm.count("output-file") and getFileNames )
-        showMessage << "~~~ERROR~~~ No output file detected.\n";
+        showMessage << "~~~ ERROR ~~~ No input file: give the snapshot first, then the output name. '--help' shows how.\n";
+    else if ( not (vm.count("help") or fullHelp) and not vm.count("output-file") and getFileNames )
+        showMessage << "~~~ ERROR ~~~ No output name: give one after the snapshot. '--help' shows how.\n";
     if ( not (vm.count("help") or fullHelp) and (not vm.count("input-file") or not vm.count("output-file")) and getFileNames )
-        exit( EXIT_SUCCESS );
-    
+        exit( EXIT_FAILURE );
+
     if ( vm.count("help") )
         this->shortHelp( argv[0] );
     else if ( fullHelp )
@@ -1422,7 +1377,7 @@ static void checkConflictingOptions(po::variables_map &vm)
     conflicting_options(vm, "voronoi", "sph");
     conflicting_options(vm, "region", "region-mpc");
     conflicting_options(vm, "padding", "padding-mpc");
-    
+
     option_dependency(vm, "partition-index", "partition");
     option_dependency(vm, "redshift-cone", "cone-origin");
 }
@@ -1449,7 +1404,7 @@ void User_options::readMainOptions(po::variables_map &vm)
     {
         int const temp = vm["box"].as< std::vector<Real> >().size();
         if ( temp!=2*NO_DIM ) throwError( "You need to specify ", 2*NO_DIM, " arguments with the option '--box'." );
-        
+
         boxCoordinates.coords = vm["box"].as< std::vector<Real> >();
         for (int i=0; i<NO_DIM; ++i)
             if( boxCoordinates[2*i+1]<boxCoordinates[2*i]) throwError( "The right coordinate of the box encompassing the data along axis " , i+1, " (1=x, 2=y, 3=z) must be larger than the left coordinate of the box. This is not the case in the arguments supplied to '--box' option." );
@@ -1480,6 +1435,7 @@ void User_options::readMainOptions(po::variables_map &vm)
 // Reads the '--field' choices (density_a when none is given).
 void User_options::readFieldOptions(po::variables_map &vm)
 {
+    this->fieldNames = vm.count("field") ? MESSAGE::printElements( vm["field"].as< std::vector<std::string> >() ) : "density_a";
     if ( vm.count("field") )
     {
         for (size_t i=0; i<vm["field"].as< std::vector<std::string> >().size(); ++i)
@@ -1586,6 +1542,8 @@ void User_options::resolveAverageMode(po::variables_map &vm)
 #ifdef PHASE_SPACE
     if ( this->psMap and this->sampledFlag )
         throwError( "'--ps-map' is an exact deposit: drop '--sampled'." );
+    if ( this->psAnnihilation and this->sampledFlag )
+        throwError( "'--ps-annihilation' cuts the cells exactly: drop '--sampled'." );
 #endif
     int const pin = Env::tristate( "LAMINA_EXACT_AVERAGE" );   // 1 = as '--exact', 0 = as '--sampled', -1 = unset or auto
     bool const otherMethod = vm.count("ngp") or vm.count("cic") or vm.count("tsc") or vm.count("pcs") or vm.count("sph") or vm.count("voronoi");
@@ -1602,7 +1560,11 @@ void User_options::resolveAverageMode(po::variables_map &vm)
     // '--subsamples' has a default_value (1), so only .defaulted() tells a given one
     bool const countGiven = vm.count("subsamples") and not vm["subsamples"].defaulted();
     if ( this->sampledFlag ) source = "--sampled";
-    else if ( this->exactFlag or this->psMap ) { exact = true; source = this->exactFlag ? "--exact" : "--ps-map"; }
+    else if ( this->exactFlag or this->psMap or this->psAnnihilation )
+    {
+        exact = true;
+        source = this->exactFlag ? "--exact" : this->psMap ? "--ps-map" : "--ps-annihilation";
+    }
     else if ( pin == 1 ) { exact = true; source = "--exact from LAMINA_EXACT_AVERAGE=1"; }
     else if ( pin == 0 ) source = "--sampled from LAMINA_EXACT_AVERAGE=0";
     else if ( countGiven ) source = "a --subsamples count was given; --exact deposits every tetrahedron exactly";
@@ -1894,7 +1856,7 @@ void User_options::checkGpuOptions(po::variables_map &vm)
             // PS-DTFE's pick: the EXACT deposit on the CPU (its geometry in double, so a cell gets its share of a thin
             // caustic tetrahedron to the output's rounding; the GPU's float32 clipping put up to 2-3% of such a share in
             // the wrong cell of TNG100's 1024^3 grid, 17 Dec), the sampled one on the GPU where it runs. A '--gpu-share'
-            // other than 0 names how the GPU takes part, so it asks for the GPU (a stack's or the launcher's Speed).
+            // other than 0 names how the GPU takes part, so it asks for the GPU.
             bool const shareAsked = vm.count( "gpu-share" ) and this->psGpuShareSpec != 0;
             if ( canRun and this->psExactDeposit and shareAsked )
             {
@@ -1919,7 +1881,7 @@ void User_options::checkGpuOptions(po::variables_map &vm)
             std::string const words = this->aField.exactExtrasWords();
             this->aField.momentum = this->aField.density_gradient = false;
             this->aField.deselectDensityWeighted();
-            MESSAGE::Message note( this->verboseLevel );
+            MESSAGE::Message note( MESSAGE::brief( this->verboseLevel ) );
             note << "Note: the deposit runs on the GPU, so this run leaves out " << words
                  << " (made on the CPU only; '--exact-extras-cpu-only')"
                  << ( two ? ": 'lamina meanfield' makes 'momentum_a' and 'densityGradient_a' from the grids" : "" ) << ".\n"
@@ -1944,12 +1906,21 @@ void User_options::checkGpuOptions(po::variables_map &vm)
             warning << this->deviceSource << " asks for the GPU, but '--ps-cell-streams' takes the CPU deposit's pieces: "
                     << "this run deposits on the CPU.\n" << MESSAGE::EndWarning;
         }
-        if ( gpu and this->psMap )   // (its sums are the CPU deposit's)
+        if ( gpu and ( this->psMap or this->psPointValues ) )   // (its sums are the CPU deposit's)
         {
             gpu = false;
             MESSAGE::Warning warning( this->verboseLevel );
-            warning << this->deviceSource << " asks for the GPU, but '--ps-map' runs on the CPU: this run deposits on the CPU.\n"
+            warning << this->deviceSource << " asks for the GPU, but '" << ( this->psMap ? "--ps-map" : "--point-values" ) << "' runs on the CPU: this run deposits on the CPU.\n"
                     << MESSAGE::EndWarning;
+        }
+        if ( gpu and this->psAnnihilation )
+        {
+            gpu = false;
+            if ( not this->gpuPicked )
+            {
+                MESSAGE::Warning warning( this->verboseLevel );
+                warning << this->deviceSource << " asks for the GPU, but '--ps-annihilation' runs on the CPU.\n" << MESSAGE::EndWarning;
+            }
         }
         this->psUseMetal = gpu;
 #else
@@ -2063,6 +2034,13 @@ void User_options::checkGpuOptions(po::variables_map &vm)
 }
 
 
+// iCloud Drive uploads whatever is written there: a folder of large temporary files on it is refused.
+static void refuseICloud(char const *option, std::string const &dir)
+{
+    if ( dir.find("Mobile Documents") != std::string::npos or dir.find("com~apple~CloudDocs") != std::string::npos )
+        throwError( "'", option, " ", dir, "' is on iCloud Drive. Choose a folder on a local disk." );
+}
+
 // Checks the '--scratch-dir', '--particle-store' and '--tessellation-cache' directories.
 void User_options::checkDirectoryOptions()
 {
@@ -2070,11 +2048,7 @@ void User_options::checkDirectoryOptions()
     // Validate the path HERE, before any big allocation could route through it.
     if ( not this->scratchDir.empty() )
     {
-        // iCloud/cloud-synced volumes are refused outright: the scratch files can hold hundreds of GB and a sync daemon
-        // that raced the unlink would try to upload them (a subdirectory beside outputs in iCloud Drive is exactly wrong).
-        if ( this->scratchDir.find("Mobile Documents") != std::string::npos
-             or this->scratchDir.find("com~apple~CloudDocs") != std::string::npos )
-            throwError( "'--scratch-dir ", this->scratchDir, "' points into iCloud Drive. The scratch files hold up to hundreds of GB of grid data and must live on a LOCAL, non-synced volume -- use e.g. '/private/tmp/dtfe-scratch' (create it first)." );
+        refuseICloud( "--scratch-dir", this->scratchDir );
         struct stat st;
         if ( ::stat(this->scratchDir.c_str(), &st) != 0 or not S_ISDIR(st.st_mode) )
             throwError( "'--scratch-dir ", this->scratchDir, "' is not an existing directory. Create it first (it must be on a local, non-synced volume with enough free space for the full-resolution grids)." );
@@ -2084,23 +2058,19 @@ void User_options::checkDirectoryOptions()
     if ( this->psParticleStoreMode != "auto" and this->psParticleStoreMode != "off" )
     {
         std::string const &dir = this->psParticleStoreMode;
-        if ( dir.find("Mobile Documents") != std::string::npos or dir.find("com~apple~CloudDocs") != std::string::npos )
-            throwError( "'--particle-store ", dir, "' points into iCloud Drive. The particles run to a hundred GB and must stay on a LOCAL, non-synced volume." );
+        refuseICloud( "--particle-store", dir );
         struct stat st;
         if ( ::stat(dir.c_str(), &st) != 0 or not S_ISDIR(st.st_mode) )
             throwError( "'--particle-store ", dir, "' is neither 'auto' nor 'off' nor an existing directory. Create the directory first." );
     }
 
-    // --tessellation-cache (both binaries): reusable on-disk tessellation. Same volume rules as
-    // --scratch-dir -- the files run to tens of GB, so an iCloud path would sync-upload them.
+    // --tessellation-cache (both binaries): reusable on-disk tessellation, the same volume rules
     if ( not this->tessellationCacheDir.empty() )
     {
-        if ( this->tessellationCacheDir.find("Mobile Documents") != std::string::npos
-             or this->tessellationCacheDir.find("com~apple~CloudDocs") != std::string::npos )
-            throwError( "'--tessellation-cache ", this->tessellationCacheDir, "' points into iCloud Drive. The cached tessellation runs to tens of GB and must live on a LOCAL, non-synced volume -- use e.g. '/private/tmp/dtfe-tess' (create it first)." );
+        refuseICloud( "--tessellation-cache", this->tessellationCacheDir );
         struct stat st;
-        if ( ::stat(this->tessellationCacheDir.c_str(), &st) != 0 or not S_ISDIR(st.st_mode) )
-            throwError( "'--tessellation-cache ", this->tessellationCacheDir, "' is not an existing directory. Create it first (it must be on a local, non-synced volume with room for ~0.5 KB per tessellation vertex)." );
+        if ( not this->autoTuneReport and ( ::stat(this->tessellationCacheDir.c_str(), &st) != 0 or not S_ISDIR(st.st_mode) ) )   // (a report writes nothing there)
+            throwError( "'--tessellation-cache ", this->tessellationCacheDir, "' is not an existing directory. Create it first (it must be on a local, non-synced volume with room for the tessellation)." );
         if ( this->poisson != 0 )
             throwError( "'--tessellation-cache' cannot be used with '--poisson': the particle positions are generated randomly each run, so a cached tessellation would not correspond to them." );
     }
@@ -2143,12 +2113,18 @@ void User_options::checkPointEvalOptions(po::variables_map &vm)
     if ( this->psServeFlat )
     {
 #ifndef PHASE_SPACE
-        throwError( "'--flat-mesh' is for PS-DTFE's point values; the standard binary has no flat mesh." );
+        throwError( "'--flat-mesh' is for PS-DTFE: standard DTFE keeps no compact copies. Drop it." );
 #endif
-        if ( not this->psServe )
-            throwError( "'--flat-mesh' only applies to '--serve'." );
         if ( this->tessellationCacheDir.empty() )
-            throwError( "'--flat-mesh' keeps the flat meshes beside the cached tessellations: give '--tessellation-cache DIR'." );
+            throwError( "'--flat-mesh' keeps its files in the tessellation cache: give '--tessellation-cache DIR'." );
+        if ( not this->psServe and this->psWindowOn )
+            throwError( "'--grid-window' keeps no partitions: drop '--flat-mesh'. What a whole run kept is read by itself." );
+#ifdef PHASE_SPACE
+        if ( not this->psServe and this->psFlatTets )
+            throwError( "'--flat-mesh' keeps the partitions without the flat tetrahedra of '--ps-flat-tets': drop one of the two." );
+        if ( not this->psServe and this->psElements != "delaunay" )
+            throwError( "'--ps-elements ", this->psElements, "' makes no tessellation to keep: drop '--flat-mesh'." );
+#endif
     }
     if ( not vm["serve-resident"].defaulted() and not this->psServe )
         throwError( "'--serve-resident' only applies to '--serve'." );
@@ -2221,9 +2197,9 @@ void User_options::checkPsDepositOptions(po::variables_map &vm)
             throwError( "'--ps-elements ", this->psElements, "' is 3D only." );
         if ( not this->periodic )
             throwError( "'--ps-elements ", this->psElements, "' needs a periodic box ('--periodic'): the lattice wraps around it." );
-        if ( not this->psExactDeposit )
-            throwError( "'--ps-elements ", this->psElements, "' deposits exactly: it needs '--exact' and '_a' fields." );
-        if ( this->uField.selected() or this->aField.triangulation or this->aField.velocity_std or this->aField.scalar
+        if ( not this->psExactDeposit and not this->psPointValues )
+            throwError( "'--ps-elements ", this->psElements, "' deposits exactly: it needs '--exact' and '_a' fields (or '--point-values')." );
+        if ( ( this->uField.selected() and not this->psPointValues ) or this->aField.triangulation or this->aField.velocity_std or this->aField.scalar
              or this->aField.scalar_gradient or this->aField.momentum or this->aField.density_gradient
              or this->aField.velocity_rho or this->aField.divergence_rho or this->aField.shear_rho
              or this->aField.vorticity_rho )
@@ -2272,6 +2248,39 @@ void User_options::checkPsDepositOptions(po::variables_map &vm)
         }
     }
 
+    // the annihilation signal (--ps-annihilation, dtfe/ps_annihilation_run.cc): a run of its own, with files of its own
+    if ( not this->psAnnihilation )
+    {
+        if ( not vm["ps-annihilation-error"].defaulted() or not vm["ps-annihilation-cap"].defaulted() )
+            throwError( "'--ps-annihilation-error' and '--ps-annihilation-cap' go with '--ps-annihilation'." );
+    }
+    else
+    {
+        if ( NO_DIM != 3 )
+            throwError( "'--ps-annihilation' is 3D only." );
+        if ( sizeof(Real) != sizeof(float) )
+            throwError( "'--ps-annihilation' needs the single-precision build (make without DOUBLE)." );
+        if ( not this->periodic )
+            throwError( "'--ps-annihilation' needs a periodic box ('--periodic')." );
+        if ( this->outputFileType != 101 )
+            throwError( "'--ps-annihilation' writes its grids as it goes, as binary files: '--output-format 101'." );
+        if ( not ( this->psAnnihilationError >= 1e-4 and this->psAnnihilationError <= 1. ) )
+            throwError( "'--ps-annihilation-error' takes a relative error from 0.0001 to 1." );
+        if ( not ( this->psAnnihilationCap == 0. or this->psAnnihilationCap >= 1. ) )
+            throwError( "'--ps-annihilation-cap' takes a density of 1 or more mean densities, or 0 for no limit." );
+        Field others = this->aField;
+        others.density = false;
+        if ( others.selected() or others.triangulation or this->uField.selected() or this->uField.triangulation )
+            throwError( "'--ps-annihilation' makes its own two grids in place of the fields: drop '--field', and make the fields in "
+                        "another run." );
+        if ( this->psMap or this->psCellStreams != 0 or this->psCaustics or vm.count("ps-halo-release") or this->psServe
+             or not this->psSamplePointsFile.empty() or not this->psStackFile.empty() or vm.count("interlace") or this->psResume )
+            throwError( "'--ps-annihilation' cannot be combined with '--ps-map', '--ps-cell-streams', '--ps-caustics', "
+                        "'--ps-halo-release', '--serve', '--sample-points', '--ps-stack', '--interlace' or '--resume'." );
+        this->psNoDiagnostics = true;
+        if ( this->psElements == "delaunay" ) this->tessellationCacheDir.clear();   // (it keeps no tessellation)
+    }
+
     // the exact deposit from the edges (--ps-map, map_sweep.h): density and streams of the Delaunay tetrahedra, 3D
     if ( this->psMap )
     {
@@ -2289,6 +2298,37 @@ void User_options::checkPsDepositOptions(po::variables_map &vm)
             throwError( "'--ps-map' cannot be combined with '--ps-elements', '--ps-cell-streams', '--ps-caustics', "
                         "'--ps-caustic-cusps', '--ps-halo-release', '--serve' or '--sample-points'." );
         this->psNoDiagnostics = true;   // (no cell is visited one by one, so none can be flagged)
+    }
+
+    // the values at the cell centres (--point-values, dtfe/ps_grid_sweep.cc)
+    if ( this->psPointValues )
+    {
+        if ( NO_DIM != 3 )
+            throwError( "'--point-values' is 3D only." );
+        if ( sizeof(Real) != sizeof(float) )
+            throwError( "'--point-values' needs the single-precision build (make without DOUBLE)." );
+        Field others = this->uField;
+        others.density = others.velocity = others.velocity_gradient = others.velocity_divergence = others.velocity_shear = others.velocity_vorticity = false;
+        if ( not this->uField.selected() or others.selected() or others.triangulation or this->aField.selected() or this->aField.triangulation )
+            throwError( "'--point-values' makes 'density', 'velocity', 'gradient', 'divergence', 'shear' and 'vorticity' only: leave other "
+                        "fields and the averages ('density_a', ...) to another run." );
+        if ( not this->periodic )
+            throwError( "'--point-values' needs a periodic box ('--periodic'); '--sample-points' takes any." );
+        if ( vm.count("ngp") or vm.count("cic") or vm.count("tsc") or vm.count("pcs") or vm.count("sph") or vm.count("voronoi") )
+            throwError( "'--point-values' needs PS-DTFE's own method: drop '--ngp', '--cic', '--tsc', '--pcs', '--sph' or '--voronoi'." );
+        if ( this->exactFlag or this->sampledFlag or this->psMap )
+            throwError( "'--point-values' makes no cell averages: drop '--exact', '--sampled' or '--ps-map'." );
+        if ( vm.count("partition") or vm.count("partition-index") or vm.count("interlace") or vm.count("region") or vm.count("region-mpc")
+             or vm.count("redshift-cone") or this->psServe or not this->psSamplePointsFile.empty() or not this->psStackFile.empty() )
+            throwError( "'--point-values' makes one sweep of the whole box: it cannot be combined with '--partition', '--partition-index', "
+                        "'--interlace', '--region', '--region-mpc', '--redshift-cone', '--serve', '--sample-points' or '--ps-stack'. "
+                        "'--grid-window' makes a part of the grid." );
+        if ( vm.count("ps-halo-release") or this->psCausticCusps or this->psCellStreams > 0 or this->psFlatTets
+             or not vm["ps-fold-levels"].defaulted() )
+            throwError( "'--point-values' cannot be combined with '--ps-halo-release', '--ps-caustic-cusps', '--ps-cell-streams', '--ps-flat-tets' "
+                        "or '--ps-fold-levels'." );
+        this->psExactDeposit = false;
+        this->tessellationCacheDir.clear();   // (nothing is kept)
     }
 
     // exact conservative deposit (--exact) options: resolved already, the default only with the PS-DTFE method, so
@@ -2361,15 +2401,15 @@ void User_options::readPartitionOptions(po::variables_map &vm)
         // counts -> the partition loop silently runs zero times and writes all-zero grids)
         if ( temp==1 ) this->partition = std::vector<size_t>( NO_DIM, this->partition.at(0) );
         else if ( temp!=NO_DIM ) throwError( "You can only insert 1 or ", NO_DIM, " values for the '--partition' option (e.g. '--partition 3' or '--partition 2 3 3')." );
-        
+
         for (size_t i=0; i<this->partition.size(); ++i)
             lowerBoundCheck( this->partition[i], size_t(1), "the values for the option '--partition'" );
-        
+
         size_t temp2 = 1;
         for (size_t i=0; i<this->partition.size(); ++i)
             temp2 *= this->partition[i];
         if ( vm.count("partition-index") ) intervalCheck( this->partNo, 0, int(temp2-1), "'--partition-index' program option" );
-        
+
         if ( temp2==1 ) // no actual partition
             this->partitionOn = false;
     }
@@ -2466,7 +2506,7 @@ void User_options::checkExactExtras(po::variables_map &vm)
         if ( g.divergence_rho ) f.divergence_rho = false;
         if ( g.shear_rho ) f.shear_rho = false;
         if ( g.vorticity_rho ) f.vorticity_rho = false;
-        MESSAGE::Message note( this->verboseLevel );
+        MESSAGE::Message note( MESSAGE::brief( this->verboseLevel ) );
         note << "Note: this run leaves out " << words << ": " << why << " ('--exact-extras-cpu-only'"
              << ( g.momentum or g.density_gradient ? std::string( ": 'lamina meanfield' makes " ) + ( plural ? "them" : "it" )
                                                      + " from the grids" : std::string() ) << ").\n" << MESSAGE::Flush;
@@ -2569,7 +2609,7 @@ void User_options::readRedshiftConeOptions(po::variables_map &vm)
         size_t temp = vm["redshift-cone"].as< std::vector<Real> >().size();
         if ( temp!=2*NO_DIM ) throwError( "The '--redshift-cone' option must be followed by ", 2*NO_DIM, " values which give the extension ", (NO_DIM==2 ? "(r_min, r_max, psi_min, psi_max)" : "(r_min, r_max, theta_min, theta_max, psi_min, psi_max)" ), " for the spherical coordinates region used to interpolate to grid."  );
         redshiftCone.coords = vm["redshift-cone"].as< std::vector<Real> >();
-        
+
         for (int i=0; i<NO_DIM; ++i)
             if ( redshiftCone[2*i]>=redshiftCone[2*i+1] ) throwError( "When inserting the lower and upper values for option '--redshift-cone'. A lower value is higher than an upper value. If error was due to an angular interval value, increase the upper bound by 360 degrees." );
         if (NO_DIM==3)
@@ -2692,7 +2732,7 @@ void User_options::applyMethodFieldRules()
     this->uField.deselectScalar();
     this->aField.deselectScalar();
 #endif
-    
+
     // special settings for the NGP/CIC/TSC/PCS/SPH methods
     if ( this->NGP or this->CIC or this->TSC or this->PCS or this->SPH )
     {
@@ -2706,7 +2746,7 @@ void User_options::applyMethodFieldRules()
         if ( this->uField.scalar ) this->aField.scalar = true;
         if ( this->uField.scalar_gradient ) this->aField.scalar_gradient = true;
         this->uField = Field();
-        
+
         // these methods cannot compute the velocity gradient
         if ( this->aField.velocity_gradient or this->aField.selectedVelocityDerivatives() )
         {
@@ -2860,7 +2900,7 @@ void User_options::applyZoomInput(po::variables_map &vm)
     if ( types==0 ) types = zoomFileTypes( this->lagrangianInputFilename, coarsest );
 #endif
     if ( types==0 ) return;
-    MESSAGE::Message message( this->verboseLevel );
+    MESSAGE::Message message( MESSAGE::brief( this->verboseLevel ) );
     bool const named = vm.count("input-format") and vm["input-format"].as< std::vector<int> >().size()>=3;
     int left = 0;
     for (int t=0; t<6; ++t)
@@ -2901,11 +2941,15 @@ void User_options::applyZoomInput(po::variables_map &vm)
 // Read the user-supplied options and check they satisfy the restrictions.
 void User_options::readOptions(int argc, char *argv[], bool getFileNames, bool showOptions)
 {
+    std::vector<char *> arguments = verboseWithLevel( argc, argv );
+    argc = int( arguments.size() );
+    argv = arguments.data();
+
     po::options_description visibleOptions("Allowed options"), allOptions("All options");
     po::positional_options_description p;
 
     this->addOptions( allOptions, visibleOptions, p );
-    
+
     po::variables_map vm;
     MESSAGE::Message showMessage(3);
     this->parseOptions( argc, argv, allOptions, p, vm, showMessage );
@@ -2928,20 +2972,20 @@ void User_options::readOptions(int argc, char *argv[], bool getFileNames, bool s
     this->checkExactExtras( vm );
     this->readRedshiftConeOptions( vm );
     this->readAdditionalOptions( vm );
-    
+
     // set values to userOptions->programOptions
     for (int i=0; i<argc; ++i)
         this->programOptions += string( argv[i] ) + " ";
     // the checkpoint's settings key, short letters in their long names: a run with '-g 64' resumes under '--grid 64'
     this->commandTokens = canonicalCommandTokens( argc, argv );
-    
+
     this->applyZoomInput( vm );
     this->applyMethodFieldRules();
-    
+
     // check to see that there is at least one task selected
     if ( not (this->uField.selected() or this->uField.triangulation or this->aField.selected() or this->aField.triangulation) )
         throwError( "No valid field interpolation quantities were selected for the computation. The program cannot continue since it does not compute anything." );
-    
+
 #ifndef PHASE_SPACE
     // the sweep on the CPU is faster than partition by partition on the GPU: it goes before a GPU that nobody asked for
     if ( this->useMetal and this->gpuPicked )
@@ -2958,7 +3002,7 @@ void User_options::readOptions(int argc, char *argv[], bool getFileNames, bool s
 #endif
 
     this->applyRunMode();   // the run mode's levers, before any thread exists (after readPartitionOptions: maxConcurrentOn)
-    
+
     if ( showOptions and not this->listOutputs )   // ('--list-outputs' prints its plan alone)
         this->printOptions();
 }
@@ -2991,14 +3035,14 @@ void User_options::updateEntries(size_t const noTotalParticles,
         throwError( "Failed a consistency check. The box encompassing the data should have ", 2*NO_DIM, " coordinates, but it has ", this->boxCoordinates.size(), " coordinates. Check again the values supplied as the coordinates of the full data box." );
     if ( this->boxCoordinates.volume()==0. )
         throwError( "Failed a consistency check. The box encompassing the data has 0. volume. Probably you forget to initialize the coordinates of the full particle data box." );
-    
+
     if ( (this->gridSize.empty() and not userSampling) or this->gridSize.size()!=NO_DIM )
         throwError( "Failed a consistency check. The array storing the interpolation grid should have ", NO_DIM, " values, but it has ", this->gridSize.empty()?0:this->gridSize.size(), " values. Check again the values supplied as the size of the interpolation grid." );
     if ( not gridSize.empty() )
         for (size_t i=0; i<this->gridSize.size(); ++i)
             lowerBoundCheck( this->gridSize[i], size_t(1), "the values of option '--grid'" );
-    
-    
+
+
     // update paddedBox, fullBoxOffset, fullBoxLength
     paddedBox = boxCoordinates;
     this->updateFullBox( boxCoordinates );  // computes 'fullBoxOffset' and 'fullBoxLength'
@@ -3015,8 +3059,8 @@ void User_options::updateEntries(size_t const noTotalParticles,
     }
     else if ( not regionOn )
         region = boxCoordinates;
-    
-    
+
+
     // update the user sampling points
     userDefinedSampling = userSampling;
     if ( userSampling )
@@ -3033,7 +3077,7 @@ void User_options::updateEntries(size_t const noTotalParticles,
             if ( wasExact )   // the header's EXACT line was printed before the sampling points were known
             {
                 averageModeSource = "user-given sampling points have no exact form";
-                MESSAGE::Message corrected( verboseLevel );
+                MESSAGE::Message corrected( MESSAGE::brief( verboseLevel ) );
                 corrected << "\t volume averaging       : SAMPLED (" << averageModeSource
                           << "; this replaces the header's EXACT line)\n" << MESSAGE::Flush;
             }
@@ -3060,13 +3104,13 @@ void User_options::updateEntries(size_t const noTotalParticles,
         this->useMetal = false;
         this->gpuPicked = false;
         this->deviceLine = "CPU (the default: this average has no GPU path)";
-        MESSAGE::Message corrected( verboseLevel );
+        MESSAGE::Message corrected( MESSAGE::brief( verboseLevel ) );
         corrected << "\t '_a' interpolation     : CPU (the default: this average has no GPU path; this replaces "
                   << "the header's GPU line)\n" << MESSAGE::Flush;
     }
 #endif
-    
-    
+
+
     // check that the option "--partition" is disabled when dealing with redshift cone or used defined sampling coordinates
     if ( partitionOn and (userSampling or redshiftConeOn) )
     {
@@ -3077,8 +3121,8 @@ void User_options::updateEntries(size_t const noTotalParticles,
             partition[i] = 1;
         partNo = -1;
     }
-    
-    
+
+
     // additional error checking
     if ( redshiftConeOn )
     {
@@ -3106,8 +3150,8 @@ void User_options::updateEntries(size_t const noTotalParticles,
         throwError( "The number of components of the velocity vorticity must be 1 in 2D and 3 in 3D. Please check the value of the constant in file 'define.h'." );
     if ( noScalarGradComp != noScalarComp*NO_DIM )
         throwError( "The number of components of the scalar values gradient must be the number of dimensions times the number of scalar components (which is ", noScalarComp*NO_DIM, " for the given parameters). Please check the value of the constant in file 'define.h'." );
-    
-    
+
+
     // these methods cannot compute gradients or scalar fields
     if ( NGP or CIC or TSC or PCS or SPH )
     {
@@ -3118,8 +3162,8 @@ void User_options::updateEntries(size_t const noTotalParticles,
         if ( (CIC or TSC or PCS) and aField.scalar )
             throwError( "The NGP, CIC, TSC and PCS grid interpolation methods do not have implemented a method for computing the scalar fields on the grid. The scalar field cannot be computed!");
     }
-    
-    
+
+
     // check that the options are disabled in the absence of the VELOCITY and SCALAR compiler directives
 #ifndef VELOCITY
     if ( uField.selectedVelocity() or aField.selectedVelocity() )

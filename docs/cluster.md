@@ -16,8 +16,8 @@ a job. The app is not needed there: build and run from a shell, and copy the gri
 | Scratch | `/scratch-shared`, files older than 2 weeks removed | `/scratch/$USER`, 250 GB, limits on the file count |
 | Software | EESSI (`module load EESSI/...`), and SURF's own modules | EESSI by default, the older local stack with `module load 2023.01` |
 
-Snellius counts use in SBU (one core for an hour on a CPU node; a whole-node job pays for the whole node): the full
-624^3 Gadget-4 twin is a few thousand. Check the sites' own pages for current partitions and limits.
+Snellius counts use in SBU (one core for an hour on a CPU node; a whole-node job pays for the whole node). Check the
+sites' own pages for current partitions and limits.
 
 ## Setup
 
@@ -57,7 +57,7 @@ sbatch -p regular scripts/cluster/twin_pm.sbatch /scratch/$USER/twin624-pm --sim
   goes on with `lamina twin ... --continue`. `LAMINA_TWIN_MAX_JOBS` (default 10) ends the chain. Edit the `#SBATCH`
   lines for your cluster: the template asks for one node, 128 tasks, 300 GB and 5 days.
 - `twin_pm.sbatch` runs the fast particle-mesh twin (`--code pm`, [tng.md](tng.md#fast-twins---code-pm)): one task with
-  many threads, under an hour for the 624^3 TNG300 twin on a big node. A run that does not finish in the job's time stops
+  many threads. A run that does not finish in the job's time stops
   with a restart file (exit 75) and the next job goes on from it, as with Gadget-4.
 - `scripts/cluster/grids.sbatch <twin> -g 1024 ...` runs PS-DTFE on each of the twin's snapshots with the flags in
   `twin.json` (curved cells), into `<twin>/snapdir_NNN/` where Explore finds them
@@ -87,15 +87,17 @@ the job's limit (`SLURM_MEM_PER_NODE` or `SLURM_MEM_PER_CPU`, and the job's cgro
 node's memory and get killed. The log's run-mode line says when the job limits them ("limited: this job's 64 of 128
 CPUs"). `OMP_NUM_THREADS`, when set, is kept.
 
-Storage: a 1024^3 float32 field is 4 GB and a 624^3 snapshot 3 GB (`--code pm`) or 8 GB (Gadget-4); mind the scratch
-quota and its file-count limit (the tessellation caches are few, large files), and copy results off scratch that is
-cleaned.
+Storage: a grid takes 4 bytes a cell for each component, a snapshot 12.5 (`--code pm`) or 32 bytes a particle
+(Gadget-4); mind the scratch quota and its file-count limit (the tessellation caches are few, large files), and copy
+results off scratch that is cleaned.
 
 ## Jobs from the app
 
-The run tabs' *Export* writes a SLURM job of the commands shown. On the cluster it runs in `LAMINA_REPO` (else the
+File > *Export commands…* writes a SLURM job of the tab's run. On the cluster it runs in `LAMINA_REPO` (else the
 folder it was exported from), sources `scripts/cluster/env.sh` when the cluster has modules, prints
-`lamina resources`, and leaves the threads to the programs. Fix the data paths in it first (they are this machine's).
+`lamina resources`, and leaves the threads to the programs. Fix the data paths in it first (they are this computer's). It
+asks 1.25 times the memory the memory check found and twice the time earlier runs point to, or 64 GB and 24 hours where
+nothing is known; what you change is remembered per kind of job.
 
 ## When something goes wrong
 

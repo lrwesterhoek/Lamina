@@ -61,7 +61,7 @@ RunRecord record_run(const std::vector<std::string>& cmd, std::string& why, doub
     const std::string root = cmd[2];
     const DiskPlan plan = disk_plan(cmd, AfterSteps{}, timeout);
     if (!plan.error.empty()) {
-        why = "the binary gave no plan of its files (" + plan.error + ")";
+        why = "the program gave no plan of its files (" + plan.error + ")";
         return RunRecord::no_plan;
     }
     json::object files;
@@ -130,7 +130,7 @@ static bool record_holds(const std::vector<std::string>& cmd, std::string& why, 
         return false;
     }
     if (!run->contains("binary") || !stamp_holds(cmd[0], run->at("binary"))) {
-        why = "the binary was rebuilt";
+        why = "the program was rebuilt";
         return false;
     }
     if (!run->contains("inputs") || !run->at("inputs").is_object()) {
@@ -170,9 +170,9 @@ bool run_record_holds_but_extras(const std::vector<std::string>& cmd, std::strin
 int run_manifest(int argc, char** argv) {
     const std::string usage =
         "usage: lamina manifest <output root>                      the output's manifest (and the old stamps it reads)\n"
-        "       lamina manifest record-run -- <binary> <input> <output root> <options...>\n"
+        "       lamina manifest record-run -- <program> <input> <output root> <options...>\n"
         "                                  record a run that ended well (its files checked against --list-outputs)\n"
-        "       lamina manifest check-run -- <binary> <input> <output root> <options...>\n"
+        "       lamina manifest check-run -- <program> <input> <output root> <options...>\n"
         "                                  exit 0 when the run record still holds for this command (RUN-RECORD-HOLDS)\n";
     if (argc < 2 || std::string(argv[1]) == "-h" || std::string(argv[1]) == "--help") {
         std::cout << usage;

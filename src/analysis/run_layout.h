@@ -44,6 +44,8 @@ struct Run {
 std::shared_ptr<Run> read_run(const std::string& folder);
 // the folder of the run a file or folder belongs to: the nearest one up that has a marker file ('' none), not above 'top'
 std::string marked_folder(const std::string& path, const std::string& top = "");
+// the kind of the simulation 'name' that a file belongs to: its run folder's, else the one the name says
+Kind kind_of(const std::string& path, const std::string& name);
 bool run_less(const Run& a, const Run& b);      // kind, box, particles (finest first), the plain run before its variants, name
 
 // the numbers the grids of a run's own snapshots 000, 001, ... are filed under
@@ -86,10 +88,18 @@ json::object grid_settings(const Run& r, int own, const std::vector<std::string>
 std::vector<double> window_edges(const std::vector<double>& window, double box, int64_t grid);
 std::vector<double> cube_window(const std::vector<double>& window, double box, int64_t grid);
 
-// where a new run goes by default: <data root>/<box>/<name>, ~/DTFE-output/<name> without a data root
+// in the data folder: the grids of one's own snapshot files (the older name second)
+inline constexpr const char* kOwnFiles[] = {"Own files", "Custom"};
+// the app's folder in the home folder: ~/Lamina, or ~/Lamina-data where that is the program's own source folder
+std::string home_folder();
+// where a new run goes by default: <data root>/<box>/<name>, without a data root <home_folder>/<name>
+// (~/DTFE-output/<name> where that run or only that folder is there)
 std::string new_run_folder(const std::string& data_root, const std::string& family, const std::string& name);
 // the output folder for the grids of 'snapshot': its run's snapdir when it is a run's own, else '' (no such run)
 std::string grids_folder_of(const std::string& snapshot);
+// TNG's initial conditions in a simulation's folder, beside the snapshots or in ics/: combined_ics.hdf5 (lamina merge --ics),
+// else the raw file (ics.hdf5, *_ics.hdf5); '' none
+std::string ics_file(const std::string& sim_folder);
 
 // A folder with files of runs in it.
 struct Found {

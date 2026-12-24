@@ -7,7 +7,7 @@ import _bootstrap  # noqa: F401  (puts python/ on sys.path)
 from pathlib import Path
 
 import numpy as np
-from dtfelib.cli import make_parser, sim_dir
+from dtfelib.cli import add_series_arg, grids_read, make_parser, no_grids, use_snaps
 from dtfelib.cli import run_series, report_series
 from dtfelib import config
 from dtfelib import figures as style
@@ -15,7 +15,7 @@ from dtfelib import lamina
 
 style.apply()
 
-OUTPUT_DIR = config.figures_path('critical_points')
+OUTPUT_DIR = config.figures_path('critical_points', config.SIMULATION)
 
 # (table name, its name in the figures), each kind its own colour everywhere
 KINDS = [('minima', 'minima'), ('saddle1', '1-saddles'), ('saddle2', '2-saddles'), ('maxima', 'maxima')]
@@ -71,7 +71,7 @@ def write_summary(t, snapshot, redshift, sim, path):
     total = t['@n_total']
     lines = ["Critical Point Analysis Summary",
              f"Snapshot: {snapshot}, Redshift: {redshift:.2f}",
-             # what the numbers were made from: the folder is shared by every simulation and estimator
+             # what the numbers were made from: the grids and their run
              f"Simulation: {sim}, estimator: {t['@method']}, grids: {t['@grids']}*",
              "=" * 50, "",
              "Parameters:",
@@ -113,7 +113,6 @@ def process_snapshot(snapshot, redshift, args):
     try:
         t = lamina.fieldstats_of(args.sim, snapshot, args.method or 'auto', args.prefix, args.data_root, say=print)
 
-        print("  Creating visualizations")
         plot_pdfs(t, redshift=redshift, output_path=output_dir / f"critical_point_pdfs_z{redshift:.2f}.png")
         plot_cdfs(t, redshift=redshift, output_path=output_dir / f"critical_point_cdfs_z{redshift:.2f}.png")
         plot_number_density_vs_threshold(
@@ -122,15 +121,14 @@ def process_snapshot(snapshot, redshift, args):
                       output_dir / f'critical_point_analysis_summary_z{redshift:.2f}.txt')
 
         total = t['@n_total']
-        print(f"  Found {total} critical points")
+        print(f"  {total} critical points")
         # this snapshot's numbers for the evolution summary, at the precision its summary file carries (the
         # same figures as a summary rebuilt from those files)
         frac = {NAMES[k].lower(): float(f"{t[f'@percent_{k}']:.1f}") for k in ('maxima', 'minima', 'saddle1', 'saddle2')}
         return {"redshift": redshift, "total_density": float(f"{t['@density_total']:.6e}"), **frac}
 
     except FileNotFoundError:
-        method_label = 'ps/dtfe' if args.method == 'auto' else args.method
-        print(f"  skipping snapshot {snapshot} (no {method_label} fields)")
+        print(f"  snapshot {snapshot}: {no_grids(args.method)}, left out")
         return None
     except Exception as e:
         print(f"  Error: {e}")
@@ -138,9 +136,8 @@ def process_snapshot(snapshot, redshift, args):
 
 def create_evolution_summary(results):
     """The redshift evolution from THIS run's snapshots (process_snapshot's numbers), not from the
-    snapshot_*/critical_point_analysis_summary_z*.txt files of a folder shared by all simulations and estimators,
-    where another simulation's older run would fill in points of another box."""
-    print("\nCreating evolution summary")
+    snapshot_*/critical_point_analysis_summary_z*.txt files of the folder, which an older run wrote where this run
+    skipped a snapshot."""
 
     results = sorted(results, key=lambda r: r["redshift"])
     if not results:
@@ -167,14 +164,13 @@ def create_evolution_summary(results):
 
 
 def main():
-    parser = make_parser("Critical-point PDF/CDF analysis across the snapshot series "
-                         "(--snap is ignored: all snapshots in the config table are processed).")
+    parser = make_parser("Densities of the critical points, over all snapshots.", snap_help="not used")
+    add_series_arg(parser)
     args = parser.parse_args()
+    use_snaps(args)
+    global OUTPUT_DIR
+    OUTPUT_DIR = config.figures_path('critical_points', args.sim, grids_read(args, config.SNAPSHOT_TO_REDSHIFT))
 
-    print("Starting critical point PDF/CDF analysis")
-    print(f"Data directory: {sim_dir(args.sim, args.data_root)}")
-    print(f"Output directory: {OUTPUT_DIR}")
-    print(f"Processing {len(config.SNAPSHOT_TO_REDSHIFT)} snapshots")
 
     Path(OUTPUT_DIR).mkdir(parents=True, exist_ok=True)
 
@@ -187,7 +183,7 @@ def main():
         try:
             create_evolution_summary(results)
         except Exception as e:
-            print(f"\nError creating evolution summary: {e}")
+            print(f"\nno evolution over redshift: {e}")
     
     report_series(processed_snapshots, len(config.SNAPSHOT_TO_REDSHIFT), failed_snapshots)
 

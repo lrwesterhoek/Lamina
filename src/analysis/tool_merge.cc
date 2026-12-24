@@ -31,6 +31,7 @@
 #include "h5util.h"
 #include "tools.h"
 #include "util.h"
+#include "../gb_units.h"
 
 namespace lamina {
 
@@ -184,7 +185,7 @@ h5::Id open_chunk(const std::string& path) {
 
 std::string refetch(const std::string& name) {
     return "run scripts/download_snapshots.sh from a shell with " + name + " moved aside (it skips a snapshot whose "
-           "combined file is there, and the launcher's Data tab would merge the snapshot anew), then move it back";
+           "combined file is there, and Lamina's Data tab would merge the snapshot anew), then move it back";
 }
 
 // ------------------------------------------------------------------ the partial file and putting it in place
@@ -888,8 +889,8 @@ std::optional<bool> add_fields_body(const std::string& s, const std::string& dir
         }
     const double free = disk_free_bytes(dir);
     if (free < need) {
-        say("\n  Problem: the copy needs " + f2(need / 1e9, 1) + " GB beside the file, and the disk has " +
-            f2(free / 1e9, 1) + " GB free. Nothing was changed.");
+        say("\n  Problem: the copy needs " + gb::disk(need) + " beside the file, and the disk has " + gb::disk(free) +
+            " free. Nothing was changed.");
         return false;
     }
     std::map<std::string, int64_t> at;
@@ -1760,31 +1761,23 @@ int run_merge(int argc, char** argv) {
          del = false;
     po::options_description opts(
         "lamina merge -d DIR [options]\n\n"
-        "Merge per-snapshot TNG chunk files into a single h-free combined_NNN.hdf5, and merge the other downloaded "
-        "chunked products (--groupcats, --trees, --ics) so their subfiles can be deleted. Every combined_* file is "
-        "h-FREE.\n\nOptions");
+        "Merge the downloaded chunks of a simulation into one combined_NNN.hdf5 per snapshot, without h, so that the chunks "
+        "can go; also its group catalogues, trees and initial conditions (--groupcats, --trees, --ics).\n\n"
+        "Options");
     opts.add_options()("help,h", "this help")
         ("snaps", po::value(&snaps)->multitoken(), "snapshot numbers to merge, space-separated (default: 0 4 17 33 50)")
-        ("sim-dir,d", po::value(&data_dir),
-         "the simulation's directory holding snapdir_NNN/, e.g. '~/IllustrisTNG/TNG100/TNG100-3-Dark' (required: "
-         "there is no default simulation; not the data root, the folder of simulations)")
+        ("sim-dir,d", po::value(&data_dir), "the simulation's folder, which holds snapdir_NNN/ (required)")
         ("num-subfiles,n", po::value(&num_subfiles), "chunk files per snapshot (default: the header's count)")
         ("hubble", po::value(&hubble), "fallback h if the file header lacks HubbleParam (default: 0.6774)")
         ("snapshots-too", po::bool_switch(&snapshots_too), "with --groupcats/--trees/--ics: also merge the raw snapshots")
         ("groupcats", po::bool_switch(&groupcats), "merge the groups_NNN chunk files of the given snapshots")
         ("trees", po::bool_switch(&trees), "merge the SubLink tree_extended chunks (whole simulation)")
         ("ics", po::bool_switch(&ics), "convert ics.hdf5 -> combined_ics.hdf5 (whole simulation)")
-        ("add-fields", po::bool_switch(&add_fields),
-         "snapshots: instead of merging, add the per-particle datasets the chunks hold beside positions, velocities "
-         "and IDs to the combined files that are there already (those three and the file's time stamp stay as they "
-         "are; the chunks must still be there, and the disk needs room for a copy of the file)")
-        ("verify", po::bool_switch(&verify),
-         "snapshots: instead of merging, compare each combined file with its chunks, particle for particle: read "
-         "only; exit 1 when one does not hold everything its chunks do (after --add-fields when both are given). A "
-         "snapshot whose chunks are gone has nothing to compare and is named")
-        ("delete-chunks", po::bool_switch(&del),
-         "delete the source chunk files after a VERIFIED merge (with --add-fields or --verify: after the comparison, of "
-         "the snapshots that compare the same and of no other)");
+        ("add-fields", po::bool_switch(&add_fields), "snapshots: add the chunks' other datasets to combined files that exist; "
+                                                     "the chunks must still be there")
+        ("verify", po::bool_switch(&verify), "snapshots: only compare each combined file with its chunks; exit 1 when one "
+                                             "differs")
+        ("delete-chunks", po::bool_switch(&del), "delete the chunk files after a merge or comparison that found every particle");
     po::options_description all;
     all.add(opts);
     po::positional_options_description pos;
@@ -1873,8 +1866,8 @@ int run_ics(int argc, char** argv) {
     std::string input, output;
     po::options_description opts(
         "lamina ics <snap_ics.hdf5> <combined_ics.hdf5>\n\n"
-        "Convert a TNG initial-conditions snapshot from ckpc/h to h-removed ckpc: Coordinates and Header BoxSize are "
-        "divided by h, as in the merged snapshots (PS-DTFE's Lagrangian positions).\n\nOptions");
+        "Take h out of a TNG initial-conditions file: ckpc/h to ckpc.\n\n"
+        "Options");
     opts.add_options()("help,h", "this help");
     po::options_description hidden;
     hidden.add_options()("input", po::value(&input))("output", po::value(&output));

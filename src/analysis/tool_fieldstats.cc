@@ -110,10 +110,8 @@ int run_fieldstats(int argc, char** argv) {
     std::vector<double> band{2.5, 97.5};
     po::options_description opts(
         "lamina fieldstats <output> -o <table.h5> [options]\n\n"
-        "The statistics the field figures draw from 'lamina fields' (built or reused as that command does): the "
-        "critical points' heights nu per kind (counts, densities, Morse sum, mean / std / median, pdf with a Gaussian "
-        "fit, cdf, number density above a threshold), the percentiles of the Hessian's eigenvalues on the middle "
-        "slices and, with --tidal, the voids' alignment with the tidal axes and its band under random pairings.\n\n"
+        "Statistics of the 'lamina fields' table (made if needed): the critical points' heights, the Hessian's eigenvalues on "
+        "the middle slices and, with --tidal, how the voids align with the tidal axes.\n\n"
         "Options");
     opts.add_options()
         ("help,h", "this help")
@@ -121,10 +119,8 @@ int run_fieldstats(int argc, char** argv) {
         ("seed", po::value(&seed), "--tidal: the random pairings' seed (numpy default_rng; default 42)")
         ("permutations", po::value(&permutations), "--tidal: the random pairings (default 1000)")
         ("band", po::value(&band)->multitoken(), "--tidal: the null band's percentiles (default 2.5 97.5)")
-        ("sections", po::bool_switch(&sections), "also the deep voids on the three middle slices: their centres within "
-         "--tolerance cells and where Explore's ellipsoids cut each slice")
-        ("tolerance", po::value(&tolerance), "--sections: the deep voids marked lie within this many cells of the slice "
-         "(default 5)")
+        ("sections", po::bool_switch(&sections), "also the deep voids on the three middle slices")
+        ("tolerance", po::value(&tolerance), "--sections: voids within this many cells of the slice (default 5)")
         ("threads", po::value(&threads), "threads (default: all cores)");
     add_fields_options(opts, r);
     po::options_description hidden;
@@ -282,6 +278,7 @@ int run_fieldstats(int argc, char** argv) {
             co.no_raw = co.no_extrema = false;
             co.out.clear();
             co.force = false;
+            co.coarsen = 1;      // in the cells of the fields, also where memory would ask for a block average
             cr = catalogue_for(in, co, "lamina fieldstats, catalogue", say);
         }
         // the deep voids on the middle slices (plot_ellipses_contour_3D): the centres within 'tolerance' cells of each

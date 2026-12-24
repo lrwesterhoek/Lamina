@@ -84,24 +84,17 @@ int run_bricks(int argc, char** argv) {
     double keep_free_pct = 0, keep_free_gb = 0;
     po::options_description opts(
         "lamina bricks <output>... [options]\n\n"
-        "Fast-read copies of 3D outputs' grids for the launcher's Explore: '<dir>/bricks/<prefix>.<suffix>' holds the grid "
-        "as 32^3 bricks, so any x, y or z plane (or a box) reads in a fraction of a second where a z-plane of the grid "
-        "file is a pass over all of it. The output's '<prefix>.manifest.json' (section \"bricks\") vouches for each copy "
-        "while its grid is unchanged. By default the density and the velocity ('a_den', 'a_vel', 'den', 'vel' where "
-        "written; about 16 GB at 1024^3 in float32). The run drivers call this after each run of 512^3 or more "
-        "(BRICK_GRIDS=0: not; BRICK_GRIDS=all: --all). <output> is '<snapshot dir>/<prefix>'.\n\nOptions");
+        "Fast-read copies of an output's grids for Explore: bricks of 32^3 cells in '<folder>/bricks', by default of the "
+        "density and the velocity. The run drivers make them for grids of 512^3 or more. <output> is '<folder>/<prefix>'.\n\n"
+        "Options");
     opts.add_options()("help,h", "this help")
         ("all", po::bool_switch(&all), "every grid file of the output (the mean-field grids and extras too)")
         ("suffixes", po::value(&suffixes), "these grid files, space- or comma-separated suffixes ('a_den,a_velDivMean')")
         ("force", po::bool_switch(&force), "write copies that are up to date again")
-        ("keep-free", po::value(&keep_free_pct), "write nothing (a note) where the copies would leave less than this % of "
-                                                 "their disk free (default 0, no rule)")
-        ("keep-free-gb", po::value(&keep_free_gb), "write nothing (a note) where the copies would leave less than this many "
-                                                   "GB of their disk free (the drivers: 100; default 0, no rule; with "
-                                                   "--keep-free, the larger)")
-        ("read", po::value(&read_spec), "read from the copy instead of writing: SUFFIX:AXIS:FIRST[:LAST] (planes FIRST..LAST-1 "
-                                        "across axis x, y or z) or SUFFIX:x0,x1,y0,y1,z0,z1 (a box), its bytes to --out "
-                                        "(the grid's C order), the time to stdout (tests, benchmarks)")
+        ("keep-free", po::value(&keep_free_pct), "write nothing where less than this % of the disk would stay free (default 0)")
+        ("keep-free-gb", po::value(&keep_free_gb), "the same in GB (default 0; the larger of the two counts)")
+        ("read", po::value(&read_spec), "read from the copy: SUFFIX:AXIS:FIRST[:LAST] (planes) or SUFFIX:x0,x1,y0,y1,z0,z1 (a "
+                                        "box), to --out")
         ("out", po::value(&read_out), "where --read writes");
     po::options_description hidden;
     hidden.add_options()("outputs", po::value(&outputs)->multitoken());

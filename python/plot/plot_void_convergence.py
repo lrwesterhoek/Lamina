@@ -9,7 +9,7 @@ import numpy as np
 
 from dtfelib import config
 from dtfelib import settings, lamina
-from dtfelib.cli import make_parser, use_data_root, snapshot_ladder, add_out_arg
+from dtfelib.cli import make_parser, use_data_root, snapshot_ladder, no_grids, add_out_arg
 from dtfelib import figures as style
 
 FIGURE_ROOT = Path(config.figures_path("void_convergence"))
@@ -115,11 +115,10 @@ def estimator_rows(s, args, work=None, log=print):
     try:
         have = all(lamina.has_grids(args.sim, s, m, pfx[m], root) for m in ("ps", "dtfe"))
     except Exception as e:                             # no data root, no such simulation
-        log(f"  estimator: snapshot {s}: {e}: row (c) not drawn")
+        log(f"  (c) snapshot {s}: {e}, no figures")
         return None
     if not have:
-        log(f"  estimator: snapshot {s} lacks one estimator's grids (sets {sets['ps']} and {sets['dtfe']}): row (c) not "
-            f"drawn")
+        log(f"  (c) snapshot {s}: needs PS-DTFE and standard DTFE grids ({sets['ps']} and {sets['dtfe']}), no figures")
         return None
     other = lamina.output_args(args.sim, s, "dtfe", pfx["dtfe"], root)[0]
     with tempfile.TemporaryDirectory(prefix="convergence_") as tmp:
@@ -128,7 +127,7 @@ def estimator_rows(s, args, work=None, log=print):
             lamina.run("convergence", *lamina.output_args(args.sim, s, "ps", pfx["ps"], root), "--pair", other, "-o", path,
                        "--match-sigma", repr(float(args.match_sigma)), *lamina.catalogue_args(), say=log)
         except RuntimeError as e:
-            log(f"  estimator: {e}: row (c) not drawn")
+            log(f"  (c) {e}, no figures")
             return None
         t = lamina.read_table(path)
     m = _match_of(t, "")
@@ -166,11 +165,10 @@ def load_crossbox(args):
         try:
             out.append(cb.load(p))
         except (OSError, ValueError, KeyError) as e:
-            print(f"  crossbox: {p.name} unreadable ({e}), left out")
+            print(f"  (b) {p.name} left out: {e}")
     if not out:
-        print(f"  crossbox: no per-box products in {d} at sigma {args.crossbox_smooth_mpc:g} Mpc under the "
-              f"{settings.void_gate()} gate (*_{tag}.npz): row (b) not drawn (run plot_void_crossbox.py first with the "
-              f"same LAMINA_VOID_GATE, or give --crossbox-dir)")
+        print(f"  (b) no other simulations smoothed over {args.crossbox_smooth_mpc:g} Mpc in {d}: draw "
+              "'Voids of several simulations' first")
     return out
 
 
@@ -223,7 +221,7 @@ def draw(z, grid, est, cross, args, sigma, path):
 
     # ---- (a) grid resolution, the same particles
     if grid is None:
-        print(f"  (a) grid resolution: no grids at z = {z:g}, no figures")
+        print(f"  (a) no grids at z = {z:g}, no figures")
     else:
         what = ("grid resolution", args.sim, at)
         figs = {k: style.line_figure() for k in ("radius", "offset", "sizes", "profile")}
@@ -250,8 +248,7 @@ def draw(z, grid, est, cross, args, sigma, path):
     # ---- (b) mass resolution (other boxes, common sigma)
     rows = mass_summary(cross, z) if cross else []
     if not rows:
-        print("  (b) particle mass: " + ("no products of plot_void_crossbox.py at a smoothing of "
-              f"{args.crossbox_smooth_mpc:g} Mpc (--crossbox-dir)" if not cross else f"no box has a snapshot at z = {z:g}") + ", no figures")
+        print("  (b) " + ("no other simulations" if not cross else f"no simulation has a snapshot at z = {z:g}") + ", no figures")
     else:
         sig_b = float(cross[0]["sigma_mpc"])
         bc = dict(zip([str(r["sim"]) for r in cross], style.shades(len(cross)) if len(cross) > len(style.COLORS) else style.COLORS))
@@ -281,7 +278,7 @@ def draw(z, grid, est, cross, args, sigma, path):
             done(fig, ax, f"mass_{name}", "particle mass", None if name == "evolution" else at)
     # ---- (c) estimator
     if est is None:
-        print(f"  (c) estimator: no snapshot at z = {z:g} with both DTFE and PS-DTFE grids, no figures")
+        print(f"  (c) no snapshot at z = {z:g} with PS-DTFE and standard DTFE grids, no figures")
     else:
         what = ("DTFE and PS-DTFE", args.sim, at)
         m = est["match"]
@@ -312,7 +309,7 @@ def draw(z, grid, est, cross, args, sigma, path):
 def summary_lines(z, snap, grid, est, cross, sigma):
     L = [f"z = {z:g} (snapshot {snap}), sigma {sigma:.6g} Mpc"]
     if grid is None:
-        L.append("  (a) not measured: no grids, or the snapshot refused (see the log)")
+        L.append("  (a) not measured")
     else:
         if grid.get("velocity_weighting"):
             L.append(f"  (a) coarse velocity: {grid['velocity_weighting']}-weighted block means "
@@ -340,14 +337,14 @@ def summary_lines(z, snap, grid, est, cross, sigma):
                          + (f"; v_r max {vmax:.1f} km/s at {vat:.2f}" if np.isfinite(vmax) else ""))
     rows = mass_summary(cross, z) if cross else []
     if not rows:
-        L.append("  (b) not drawn: no crossbox products at this z")
+        L.append("  (b) no other simulations at this redshift")
     for r, s, rv, j in rows:
         pc = np.asarray(r["r_v_pct"][j], float)
-        L.append(f"  (b) {str(r['sim']):14s} snap {s:3d}: {rv.size:5d} distinct, "
+        L.append(f"  (b) {str(r['sim']):14s} snapshot {s:03d}: {rv.size:5d} distinct, "
                  f"{float(r['counted_per_mpc3'][j]) * PER_VOLUME:7.1f} per (100 Mpc)^3, "
                  f"R_v {pc[0]:.3f} {pc[1]:.3f} {pc[2]:.3f} Mpc")
     if est is None:
-        L.append("  (c) not drawn: no snapshot with both estimators' grids")
+        L.append("  (c) no snapshot with PS-DTFE and standard DTFE grids")
     else:
         s = est["summary"]
         pc = s["ratio_pct"]
@@ -361,29 +358,28 @@ def summary_lines(z, snap, grid, est, cross, sigma):
 
 
 def main(argv=None):
-    p = make_parser("Resolution (grid, particle mass) and estimator convergence of the void statistics.")
+    p = make_parser("Void statistics against grid resolution, particle mass and estimator.")
     p.add_argument("--redshifts", dest="z", type=float, nargs="+", default=list(DEFAULT_Z), metavar="Z",
                    help="the redshifts (default 0 1)")
     p.add_argument("--factors", type=int, nargs="+", default=list(DEFAULT_FACTORS),
-                   help="block-averaging factors of the grid (default 2 4: 512 -> 256, 128 cells)")
+                   help="the grid averaged over this many cells a side (default 2 4)")
     p.add_argument("--match-sigma", type=float, default=DEFAULT_MATCH_SIGMA,
-                   help=f"match radius in smoothing lengths (default {DEFAULT_MATCH_SIGMA:g})")
+                   help=f"farthest match, in smoothing lengths (default {DEFAULT_MATCH_SIGMA:g})")
     p.add_argument("--rv-range", type=float, nargs=2, default=list(DEFAULT_RV_RANGE), metavar=("LO", "HI"),
-                   help="the stacks' R_v range in smoothing lengths (default 2.5 5)")
+                   help="void radii to stack, in smoothing lengths (default 2.5 5)")
     p.add_argument("--points", type=int, default=DEFAULT_POINTS, help="points per profile shell")
-    p.add_argument("--n-boot", type=int, default=200, help="bootstrap resamples of the stacks")
+    p.add_argument("--n-boot", type=int, default=200, help="bootstrap resamples (default 200)")
     p.add_argument("--no-velocity", dest="velocity", action="store_false",
-                   help="skip the velocity grid (the stacks' v_r, in the txt and npz, is then left out; saves 1.6 GB "
-                        "at 512 cubed)")
+                   help="without the velocity")
     p.add_argument("--crossbox-dir", type=Path, default=CROSSBOX_ROOT,
-                   help=f"where plot_void_crossbox.py's per-box .npz files are (default {CROSSBOX_ROOT})")
+                   help=f"the results of 'Voids of several simulations' (default {CROSSBOX_ROOT})")
     p.add_argument("--crossbox-smooth-mpc", type=float, default=CROSSBOX_SIGMA_MPC,
-                   help=f"their common sigma in Mpc (default {CROSSBOX_SIGMA_MPC})")
+                   help=f"their smoothing in Mpc (default {CROSSBOX_SIGMA_MPC})")
     add_out_arg(p, f"{FIGURE_ROOT}/<sim>")
     settings.add_smoothing_mpc_arg(p)
     args = p.parse_args(argv)
     style.apply()
-    settings.apply_smoothing_args(args, "void-convergence")
+    settings.apply_smoothing_args(args)
     method = "ps" if args.method == "auto" else args.method
     args.method = method
     name = set_name(method, args.prefix)                 # 'ps' / 'dtfe' for the default grids: untagged names
@@ -404,12 +400,12 @@ def main(argv=None):
         if snap is not None:
             with tempfile.TemporaryDirectory(prefix="convergence_") as work:
                 if not lamina.has_grids(args.sim, snap, method, args.prefix, args.data_root):
-                    print(f"  (a): no {method} grids at snapshot {snap}")
+                    print(f"  (a) {no_grids(method)} at snapshot {snap}")
                 else:
                     try:
                         grid = grid_rows(snap, args, args.factors, work)
                     except RuntimeError as e:          # lamina refused (the header's frame, a grid it can't read): said
-                        print(f"  (a): snapshot {snap} REFUSED: {e}")
+                        print(f"  (a) snapshot {snap}: {e}")
                 est = estimator_rows(snap, args, work)
             if est is not None:
                 tab = out_dir / f"estimator_voids_{snap:03d}{tag}.txt"

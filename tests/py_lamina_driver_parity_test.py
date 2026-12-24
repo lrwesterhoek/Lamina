@@ -81,7 +81,7 @@ def fresh_root():
 def driver_env(env):
     e = {k: v for k, v in os.environ.items() if not k.startswith(("DTFE_", "LAMINA_"))}
     e.update({"LAMINA_DATA_ROOT": str(ROOT), "LAMINA_BIN": str(LAMINA), "THREADS": "2", "OMP_NUM_THREADS": "2",
-              "SPACE_CHECK": "0", "PYTHON": sys.executable, "LAMINA_GPU": "0", "LC_ALL": "C",
+              "LAMINA_CACHE_DIR": os.environ["LAMINA_CACHE_DIR"], "SPACE_CHECK": "0", "PYTHON": sys.executable, "LAMINA_GPU": "0", "LC_ALL": "C",
               "KEEP_TESSELLATION": "0"})   # (kept or not by the disk's free space: the same everywhere)
     e.update(env)
     return e
@@ -115,6 +115,9 @@ def driver_lines(text):
     keep, state = [], "driver"
     for ln in text.splitlines():
         if state == "driver" and "RUN CONFIGURATION" in ln and ln.startswith("="):
+            state = "binary"
+        elif state == "driver" and ln.startswith("RUNNING:"):      # (the short log has no such banner)
+            keep.append(ln)
             state = "binary"
         elif state == "binary":
             if ln.startswith("RUNNING:"):
@@ -212,6 +215,10 @@ def t_dtfe():
 def t_ps():
     runs([str(REPO / "scripts" / "run_ps_dtfe.sh"), "-s", SIM, "-g", "16", SNAP], {"PARTITION": "2 2 2"},
          "run_ps_dtfe.sh, a 2 2 2 split")
+    # the steps after the grids of the two real runs are timed, for the app's expected times
+    kept = [json.loads(x) for x in (Path(os.environ["LAMINA_CACHE_DIR"]) / "run-times.jsonl").read_text().splitlines()]
+    after = [t for t in kept if t["kind"] == "after grids" and t["like"].startswith("ps: ")]
+    assert len(after) == 2 and after[0]["cells"] == 16 ** 3 and after[0]["what"] == SIM and "voids" in after[0]["like"], kept
 
 
 def t_pipeline():
@@ -238,8 +245,8 @@ def t_up_to_date():
         return "Running DTFE on" in t and "RUNNING:" in t and "Up to date" not in t
 
     def current(t):
-        return ("Up to date: output.manifest.json records this run" in t and "RUNNING:" not in t and
-                "1 up to date (not run again)" in t)
+        return ("Up to date: output.*" in t and "RUNNING:" not in t and
+                ", 1 up to date." in t)
 
     def superseded():
         return len(list((snapdir / "output.superseded").iterdir())) if (snapdir / "output.superseded").is_dir() else 0
@@ -247,9 +254,9 @@ def t_up_to_date():
     assert ran(go()), "first run"
     assert current(go()), "nothing changed"
     t = go(DRY_RUN="1")
-    assert ("DRY RUN -- would run: nothing for this snapshot (FORCE=1 would run:)" in t and
+    assert ("DRY RUN -- would run: nothing; again with FORCE=1:" in t and
             "1 snapshot(s) planned (1 of them up to date)" in t), t[-1500:]
-    line = t.split("FORCE=1 would run:)\n", 1)[1].splitlines()[0]   # the command, for the pipeline's settings check
+    line = t.split("again with FORCE=1:\n", 1)[1].splitlines()[0]   # the command, for the pipeline's settings check
     assert "/DTFE" in line and "--grid" in line and str(snapdir) in line, line
     assert superseded() == 0
     cf = snapdir / f"combined_{SNAP}.hdf5"

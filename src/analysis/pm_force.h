@@ -29,7 +29,8 @@ public:
 
     // p += (ka + kb) F at the sites displaced by s (3 floats a particle, both), with the mesh moved by off (cells).
     // lattice_modes: only the modes inside the particle lattice's Nyquist cube (and only their transforms).
-    void kick(const float* s, float* p, const double off[3], float ka, float kb, bool lattice_modes);
+    // later: p += ka F alone, and p + kb F goes here (3 floats a particle), the values of a second kick(s, p, off, kb, 0)
+    void kick(const float* s, float* p, const double off[3], float ka, float kb, bool lattice_modes, float* later = nullptr);
 
     double t_deposit = 0., t_fft = 0., t_interpolate = 0.;   // seconds spent
     // bytes beside the particles: the mesh, the planes of F_y and F_z, the runs' planes

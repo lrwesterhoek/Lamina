@@ -26,6 +26,7 @@
 #include <vector>
 
 #include "../gadget_binary.h"
+#include "ascii.h"
 #include "cli.h"
 #include "h5util.h"
 #include "quijote.h"
@@ -195,8 +196,7 @@ std::optional<Run> run_of(const fs::path& dir) {
     std::error_code ec;
     for (const auto& e : fs::directory_iterator(dir, ec)) {
         const std::string name = e.path().filename().generic_string();
-        std::string low = name;
-        for (char& c : low) c = char(std::tolower(static_cast<unsigned char>(c)));
+        const std::string low = ascii::lower(name);
         if (!e.is_directory(ec)) continue;
         if (low.rfind("snapdir_", 0) == 0) dirs.push_back(e.path());
         if (low == "ics") {
@@ -336,7 +336,7 @@ void convert(const Snapshot& s, const std::string& path, const quijote::Params& 
     const std::string what = ics ? "the initial conditions" : "snapshot " + snap3(s.own);
     const int64_t total = s.head.total;
     const double need = double(total) * (ics ? 20 : 32) * 1.01, room = disk_free_bytes(fs::path(path).parent_path().generic_string());
-    if (room > 0 && need > room) stop(what + " needs " + gb_text(need) + " in " + fs::path(path).parent_path().generic_string() + ", which has " + gb_text(room) + " free");
+    if (room > 0 && need > room) stop(what + " needs " + gb::disk(need) + " in " + fs::path(path).parent_path().generic_string() + ", which has " + gb::disk(room) + " free");
     put(path, [&](hid_t f) {
         write_header(f, s.head, p, w, total, true);
         h5::Id g = h5::create_group(f, "PartType1");
@@ -373,8 +373,7 @@ void convert(const Snapshot& s, const std::string& path, const quijote::Params& 
                     std::to_string(at) + " particles so far");
         }
         if (at != total) stop(what + ": its files hold " + std::to_string(at) + " of the " + std::to_string(total) + " particles their headers give");
-        if (none) stop(what + ": its files hold no particle IDs, which PS-DTFE and the particle tracking match particles by. (Quijote's pages "
-                              "say that the IDs may be left out one day.) Standard DTFE reads the files as they are: " + s.files[0]);
+        if (none) stop(what + ": its files hold no particle IDs, which PS-DTFE needs. Standard DTFE reads them as they are: " + s.files[0]);
         ids.done(what);
     }, check);
 }
@@ -611,7 +610,7 @@ std::string order_text(const Lattice& l) {
 void write_lattice_ics(const std::string& path, const Lattice& l, const Head& h, const quijote::Params& p, double w) {
     const int64_t n = l.n, total = n * n * n;
     const double room = disk_free_bytes(fs::path(path).parent_path().generic_string()), need = double(total) * 20 * 1.01;
-    if (room > 0 && need > room) stop("the initial positions need " + gb_text(need) + ", " + gb_text(room) + " is free");
+    if (room > 0 && need > room) stop("the initial positions need " + gb::disk(need) + ", " + gb::disk(room) + " is free");
     put(path, [&](hid_t f) {
         Head at = h;
         at.a = 1. / 128, at.z = 127;
@@ -683,7 +682,7 @@ quijote::Params params_of(const Run& r, const Options& o, const quijote::Set* se
         const bool separate = std::string(set->name).rfind("DC_", 0) == 0;
         if (std::abs(p.omega_m - h.om) > 2e-3 || std::abs(p.h - h.h) > 2e-3)
             say("  the files' Omega_m " + num(h.om) + " and h " + num(h.h) + " are not " + set->name + "'s (" + num(p.omega_m) + ", " + num(p.h) +
-                "): the files' are taken" + (separate ? ", as a separate universe has its own; Omega_b goes with Omega_m, n_s and sigma_8 are the parent's" : ""));
+                "): the files' are taken" + (separate ? ", and Omega_b scaled with Omega_m" : ""));
         if (separate) p.omega_b *= h.om / p.omega_m;       // the same matter, baryons and all, in units of another critical density
     }
     if (source.empty() && !noted.empty()) p = had, source = noted;
@@ -778,8 +777,7 @@ int convert_run(Run r, const Options& o) {
     else say("  " + why);
     // (files in km/s give sqrt(a) here. At low redshift that is too near 1, and the velocities no longer linear theory's)
     if (lat && a < 0.6 && lat->velocity > 0 && std::abs(std::log(lat->velocity / std::sqrt(a))) < std::abs(std::log(lat->velocity)))
-        say("  WARNING: the velocities look like km/s, not Gadget's km/s over sqrt(a), which Lamina takes them for: they would come out "
-            "too small at z > 0. Please check the files");
+        say("  WARNING: the velocities look like km/s, not Gadget's km/s over sqrt(a), and come out too small at z > 0: check the files");
     const auto fits = [&](const std::string& file) { must_match(early, file); };
     const bool has_ics = fs::exists(ics), only_copy = has_ics && o.force && !o.lattice_ics && r.ics.empty() && ics_from == "downloaded";
     if (has_ics && (!o.force || only_copy)) {
@@ -807,7 +805,7 @@ int convert_run(Run r, const Options& o) {
     } else if (lat) {
         write_lattice_ics(ics, *lat, h, p, p.w);
         ics_from = "lattice";
-        say("  wrote " + ics + " (the initial grid itself: " + (o.lattice_ics ? "--lattice-ics" : "there is no ICs folder, and none is needed") + ")");
+        say("  wrote " + ics + " (the initial grid itself)");
     } else {
         stop("no initial positions: " + why + ". Download the run's ICs folder too and run this again");
     }
@@ -933,29 +931,30 @@ int run_quijote(int argc, char** argv) {
         "lamina quijote <downloaded folder> [...]     put downloaded Quijote boxes into Lamina's layout\n"
         "lamina quijote --get fiducial/0              what to download for a box, and how\n"
         "lamina quijote --list                        the sets and their cosmologies\n\n"
-        "Quijote: 1000 Mpc/h boxes of 512^3 (1024^3, 256^3) particles, thousands of them, on Globus. A folder is a box's own "
-        "(<set>/<number>, with snapdir_004/ in it) or one above several. Each snapshot becomes one h-free file, "
-        "<data root>/Quijote/Quijote-<set>-<number>/snapdir_NNN/combined_NNN.hdf5, numbered as TNG's snapshot at that redshift (z = 0: "
-        "099), beside combined_ics.hdf5, the initial positions PS-DTFE needs: from the ICs folder when it was downloaded, else "
-        "the initial grid itself, from the particles' IDs.\n\nOptions");
+        "Quijote: thousands of boxes of 1000 Mpc/h, on Globus. A folder is one box's (<set>/<number>) or one above several. "
+        "Each snapshot becomes <data folder>/Quijote/Quijote-<set>-<number>/snapdir_NNN/combined_NNN.hdf5, numbered as TNG's at "
+        "that redshift, beside combined_ics.hdf5.\n\n"
+        "Options");
     opts.add_options()
         ("help,h", "this help")
         ("out,o", po::value(&o.out), "the folder that holds your simulations (default: LAMINA_DATA_ROOT)")
-        ("snapshots", po::value(&snaps), "Quijote's snapshot numbers, e.g. 2,4 (000 .. 004: z = 3, 2, 1, 0.5, 0; default: all there are, with --get 4)")
+        ("snapshots", po::value(&snaps), "Quijote's snapshot numbers, e.g. 2,4 (0 to 4: z = 3, 2, 1, 0.5, 0; default: all, with "
+                                         "--get 4)")
         ("cosmology", po::value(&o.cosmology), "the set's name, when the folder's own place does not say it")
         ("realization", po::value(&o.realization), "the box's number or name, likewise")
-        ("keep-numbers", po::bool_switch(&o.keep_numbers), "keep Quijote's snapshot numbers (Lamina's figures then take 004 for TNG's z = 10)")
-        ("lattice-ics", po::bool_switch(&o.lattice_ics), "the initial grid as the initial positions, also when there is an ICs folder")
+        ("keep-numbers", po::bool_switch(&o.keep_numbers), "keep Quijote's snapshot numbers instead of TNG's")
+        ("lattice-ics", po::bool_switch(&o.lattice_ics), "initial positions from the initial grid, also when there is an ICs "
+                                                         "folder")
         ("no-ics", po::bool_switch(&o.no_ics), "no combined_ics.hdf5")
-        ("omega-b", po::value(&o.p.omega_b), "Omega_b, for the theory curves (default: the set's, or the box's own Cosmo_params.dat)")
+        ("omega-b", po::value(&o.p.omega_b), "Omega_b, for the theory curves (default: the set's or the box's own)")
         ("n-s", po::value(&o.p.n_s), "the spectral index, likewise")
         ("sigma8", po::value(&o.p.sigma8), "sigma_8, likewise")
         ("w0", po::value(&o.p.w), "the dark energy's w, likewise")
         ("force", po::bool_switch(&o.force), "write files that are there already again")
-        ("delete-source", po::bool_switch(&o.delete_source), "delete the downloaded files once theirs are written and checked (a neutrino run's neutrinos with them)")
+        ("delete-source", po::bool_switch(&o.delete_source), "delete the downloaded files once theirs are written and checked")
         ("dry-run", po::bool_switch(&o.dry), "say what would be written")
         ("get", po::value(&want), "print how to download this box, <set>/<number>")
-        ("into", po::value(&into), "with --get: the folder to download into (default: <data root>/Quijote/download)")
+        ("into", po::value(&into), "with --get: the folder to download into (default: <data folder>/Quijote/download)")
         ("with-ics", po::bool_switch(&with_ics), "with --get: the initial conditions too")
         ("json", po::bool_switch(&as_json), "with --get: as JSON")
         ("list", po::bool_switch(&list), "the sets");

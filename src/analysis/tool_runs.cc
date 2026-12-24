@@ -15,6 +15,7 @@
 #include "tools.h"
 #include "util.h"
 #include "../env_knobs.h"
+#include "../gb_units.h"
 
 namespace lamina {
 
@@ -30,15 +31,15 @@ const char* kUsage =
     "       lamina runs list [--root DIR] [--dir DIR]... [--json]\n"
     "       lamina runs grids RUN [--snapshots N...] [--name PREFIX] [--force] [--dry-run] [PS-DTFE options]\n"
     "       lamina runs place SNAPSHOT [--name PREFIX] [--settings] [--dry-run] [PS-DTFE options]\n\n"
-    "What earlier runs left on disk, read back from their run logs, as the launcher's Runs browser shows them.\n\n"
-    "  scan      every run under the data root (<family>/<sim>/snapdir_NNN or <sim>/snapdir_NNN; --root, else\n"
-    "            $LAMINA_DATA_ROOT) and in each --dir (custom-snapshot outputs), one per output name, newest first\n"
+    "What earlier runs left on disk, read back from their run logs.\n\n"
+    "  scan      every run under the data folder (<family>/<sim>/snapdir_NNN or <sim>/snapdir_NNN; --root, else\n"
+    "            $LAMINA_DATA_ROOT) and in each --dir (folders of own files), one per output name, newest first\n"
     "  log       one run log ('.runlog', '.runlog.failed' or '.runlog.partial')\n"
     "  diagnose  the likely causes of a failed run, from the end of its log (stdin for '-' or none) and its exit codes\n"
-    "  now       the DTFE / PS-DTFE runs going on this machine (wherever they were started) with their progress, the\n"
-    "            runs that died and left a progress file under the data root or a --dir, and the free memory\n\n"
-    "  list      every set of grids Explore shows, by kind of simulation, box, particles, redshift and grid size:\n"
-    "            every simulation under the data root, wherever in it its grids are, and the runs in each --dir\n"
+    "  now       the DTFE / PS-DTFE runs going on this computer (wherever they were started) with their progress, the\n"
+    "            runs that died and left a progress file under the data folder or a --dir, and the free memory\n\n"
+    "  list      every output Explore shows, by kind of simulation, box, particles, redshift and grid size:\n"
+    "            every simulation under the data folder, wherever in it its grids are, and the runs in each --dir\n"
     "  grids     the density grids of a twin's, zoom's or box's snapshots, with the PS-DTFE options its marker file\n"
     "            gives, into RUN/snapdir_NNN, where Explore and the tools look; snapshots that have them are skipped.\n"
     "            NNN is TNG's snapshot number at that redshift. Other options go to PS-DTFE (default: --grid 512\n"
@@ -67,18 +68,19 @@ void print_table(const std::vector<rl::RunRecord>& recs) {
         return;
     }
     std::cout << pad("finished", 17) << "  " << pad("simulation", 16) << pad("snap", 5) << pad("output", 14)
-              << pad("program", 18) << pad("wall", 9) << pad("peak", 9) << "state / settings\n";
+              << pad("program", 18) << pad("time", 13) << pad("memory", 9) << "status / settings\n";
     for (const auto& r : recs) {
-        char peak[32] = "";
-        if (r.footprint_gb) std::snprintf(peak, sizeof peak, "%.1f GB", *r.footprint_gb);
-        else if (r.peak_rss_gb) std::snprintf(peak, sizeof peak, "%.1f GB", *r.peak_rss_gb);
+        const auto gib = r.footprint_gb ? r.footprint_gb : r.peak_rss_gb;
+        const std::string peak = gib ? gb::memory(*gib * gb::kMemory) : "";
         const std::string fin = r.finished ? rl::local_time_text(*r.finished) : "";
-        std::cout << pad(fin, 17) << "  " << pad(r.sim.empty() ? "(custom)" : r.sim, 16)
+        std::cout << pad(fin, 17) << "  " << pad(r.sim.empty() ? "Own file" : r.sim, 16)
                   << pad(r.snap ? std::to_string(*r.snap) : "", 5) << pad(r.prefix, 14) << pad(r.binary, 18)
-                  << pad(r.wall_seconds ? rl::format_duration(r.wall_seconds) : "", 9) << pad(peak, 9) << state_word(r);
+                  << pad(r.wall_seconds ? rl::format_duration(r.wall_seconds) : "", 13) << pad(peak, 9) << state_word(r);
         const std::string opts = r.options_text();
         if (!opts.empty()) std::cout << "; " << opts;
         std::cout << "\n";
+        if (gib && r.planned_gb && *gib > 1.15 * *r.planned_gb)
+            std::cout << "    warning: more memory than planned (" << gb::memory(*r.planned_gb * gb::kMemory) << ")\n";
         for (const auto& [lvl, msg] : rl::stale_reasons(r)) std::cout << "    " << lvl << ": " << msg << "\n";
     }
     std::cout.flush();

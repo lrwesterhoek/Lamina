@@ -29,6 +29,7 @@
 #include "dtfe_gpu_fixed.h"
 #include "dtfe_deposit_params.h"
 #include "../fixed_units.h"
+#include "../gb_units.h"
 #include "dtfe_deposit_msl.h"
 #define ITEM_BLOCK_SHIFT 5      // == the kernel's: log2 of the items per entry of the block table
 #include "../message.h"
@@ -205,8 +206,8 @@ struct Grids
                 {
                     char buf[256];
                     std::snprintf(buf, sizeof(buf), "the %s grid takes %.2f GB in %zu-byte words, over the %.2f GB "
-                                  "of the device's largest buffer (maxBufferLength)", name, double(bytes) / 1e9, cb,
-                                  double(maxLen) / 1e9);
+                                  "of the device's largest buffer (maxBufferLength)", name, double(bytes) / gb::kMemory, cb,
+                                  double(maxLen) / gb::kMemory);
                     err = buf;
                 }
                 return nullptr;

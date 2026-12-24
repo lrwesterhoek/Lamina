@@ -14,6 +14,8 @@ N="${N:-20}"; GRID="${GRID:-40}"; BOX="${BOX:-100.0}"
 BIN="${PS_BIN}"
 precision_require "${BIN}"
 TMP="${LAMINA_TEST_TMP}"
+# the slabs cut every tetrahedron by itself, so the one-thread run must too: the shared faces agree to rounding only
+export LAMINA_MESH_DEPOSIT=0
 SNAP="${TMP}/psl_crossed.hdf5"
 SNAP_NP="${TMP}/psl_clump.hdf5"
 SNAP_2D="${TMP}/psl_2d.hdf5"

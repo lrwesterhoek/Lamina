@@ -6,11 +6,11 @@ the Qt app replaces: the same Custom job (the program on one snapshot file) work
   * random: a few hundred random Custom jobs over those files (units, box, window, Lagrangian file, scalar dataset,
     estimator, dimension, precision, quality, sample points, per-stream outputs, extra options that repeat the tab's,
     name the device, the route or the merge, or do not parse, the demo snapshot, Advanced overrides): the settings as
-    kept, the memory key, the checks, the program call and its environment, the steps, the exported script, the
-    queue line, the settings sidecar Explore reads back, the Advanced rows and device lines.
+    kept, the memory key, whether it may start, the program call and its environment, the steps, the exported script,
+    the settings sidecar Explore reads back;
+  * words: what the app says of these jobs, as in tests/golden/app/py_lamina_custom_job_test.json (_app_golden.py).
 Usage:  python3 tests/py_lamina_custom_job_test.py      (exit 0 = pass; needs ./lamina and h5py)"""
 import json
-import math
 import os
 import random
 import re
@@ -18,38 +18,26 @@ import subprocess
 import sys
 from pathlib import Path
 
-from _harness import REPO, Skip, check, plain_machine_env, setup, summary
+from _app_golden import AppGolden, plain_env
+from _harness import REPO, Skip, check, hide_dtfe_runs, plain_machine_env, setup, summary
 
 TMP = Path(setup("lamina_cjob_", paths=("python", "tests/reference/gui", "tests"), mpl_agg=True))
+hide_dtfe_runs(TMP)                      # a run of the machine's own is not part of these checks
 LAMINA = Path(os.environ.get("LAMINA_BIN") or REPO / "lamina")
 NOW = "2026-01-02 03:04"
 
+import _job_reports  # noqa: E402
 import _reference_patches  # noqa: E402
 import runspec as rs  # noqa: E402
 import runspec_custom as rc  # noqa: E402
 
 _reference_patches.apply_binary_ps()   # (PS-DTFE on a binary snapshot)
+_reference_patches.apply_quality()
+_reference_patches.apply_names()
+_reference_patches.apply_own_file()
 
 D = TMP / "snaps"
 OUT = TMP / "out dir"
-
-
-def same(a, b, path="", tol=1e-9):
-    """Equal JSON values: numbers within tol (relative), the rest exactly; the path of the first difference."""
-    if isinstance(a, bool) or isinstance(b, bool):
-        assert a is b or a == b, (path, a, b)
-    elif isinstance(a, (int, float)) and isinstance(b, (int, float)):
-        assert math.isclose(a, b, rel_tol=tol, abs_tol=tol), (path, a, b)
-    elif isinstance(a, dict) and isinstance(b, dict):
-        assert list(a) == list(b), (path, "keys", list(a), list(b))
-        for k in a:
-            same(a[k], b[k], f"{path}.{k}", tol)
-    elif isinstance(a, list) and isinstance(b, list):
-        assert len(a) == len(b), (path, "length", a, b)
-        for i, (x, y) in enumerate(zip(a, b)):
-            same(x, y, f"{path}[{i}]", tol)
-    else:
-        assert a == b, (path, a, b)
 
 
 def make_files():
@@ -95,18 +83,14 @@ FILES = ["snap3d.hdf5", "snap_noic.hdf5", "snap2d.hdf5", "snap_noheader.hdf5", "
          "garbage.hdf5", "text6.txt", "text4.txt", "text5.txt", "missing.hdf5"]
 
 
-def lamina_job(specs):
+def lamina_job(specs, env=None):
     if not LAMINA.is_file():
         raise Skip(f"{LAMINA} is not built")
     pr = subprocess.run([str(LAMINA), "job", "custom", "--python", rs.PYTHON, "--now", NOW],
                         input=json.dumps(specs), capture_output=True, text=True, timeout=180,
-                        env={**plain_machine_env(), "LAMINA_REPO": str(REPO)})
+                        env=env or {**plain_machine_env(), "LAMINA_REPO": str(REPO)})
     assert pr.returncode == 0, pr.stderr
     return json.loads(pr.stdout)
-
-
-def step_json(st):
-    return {"label": st.label, "argv": st.argv, "env": st.env, "tee": st.tee, "after": st.after, "line": st.line()}
 
 
 def py_report(d):
@@ -116,24 +100,14 @@ def py_report(d):
     script = re.sub(r"(# exported by Lamina on )\d{4}-\d\d-\d\d \d\d:\d\d", r"\g<1>" + NOW,
                     rs.export_script(steps, summ))
     return {"dict": s.to_dict(), "memory_key": s.memory_key(), "problems": [list(p) for p in s.problems()],
-            "command": s.command(), "run_env": s.run_env(), "check_step": step_json(s.check_step()),
-            "steps": [step_json(st) for st in steps], "script": script, "summary": summ,
+            "command": s.command(), "run_env": s.run_env(), "check_step": _job_reports.step_json(s.check_step()),
+            "steps": [_job_reports.step_json(st) for st in steps], "script": script, "summary": summ,
             "output_root": str(s.output_root()), "demo_pending": s.demo_pending(), "sidecar": s.settings_sidecar(),
-            "advanced_rows": list(rs.advanced_rows(s)), "advanced_text": rs.advanced_text(s),
-            "runs_on_text": rs.runs_on_text(s), "runs_on_tip": rs.runs_on_tip(s)}
+            "advanced_rows": list(rs.advanced_rows(s)), "advanced_text": rs.advanced_text(s)}
 
 
 def compare(specs):
-    got = lamina_job(specs)
-    assert len(got) == len(specs)
-    for d, g in zip(specs, got):
-        want = py_report(d)
-        try:
-            assert list(g) == list(want), ("report keys", list(g), list(want))
-            for k in want:
-                same(g[k], want[k], k)
-        except AssertionError as e:
-            raise AssertionError(f"spec {json.dumps(d)}: {e}") from None
+    _job_reports.compare("custom", specs, lamina_job(specs), py_report)
 
 
 ADV_VALUES = {"gpu": [True, False, "mixed"], "nsub": [1, 3, 7], "face_gradient": [True, False],
@@ -232,16 +206,28 @@ def t_probes():
     assert want["weird.hdf5"][0] is None and want["weird.hdf5"][4] is True, want["weird.hdf5"]
 
 
-def t_random():
+def random_jobs():
     rng = random.Random(1027)
-    compare([random_spec(rng) for _ in range(400)])
+    return [random_spec(rng) for _ in range(400)]
 
 
-def t_demo():
+def t_random():
+    compare(random_jobs())
+
+
+def t_words():
+    _job_reports.say_jobs(words, "a file of your own", lamina_job(random_jobs() + demo_jobs(), plain_env(TMP)))
+
+
+def demo_jobs():
     specs = [{"input_file": str(TMP / "demo" / "w.hdf5"), "demo_n": 32, "demo_file": str(TMP / "demo" / "w.hdf5"),
               "output_dir": str(TMP / "demo"), "output_name": "demo", "dim": dim} for dim in (2, 3)]
     specs.append(rc.demo_spec(TMP / "demo2").to_dict())
-    compare(specs)
+    return specs
+
+
+def t_demo():
+    compare(demo_jobs())
 
 
 def t_demo_snapshot():
@@ -281,13 +267,61 @@ def t_demo_snapshot():
                 assert v[...].tobytes() == w[...].tobytes(), (args, k)
 
 
+def t_after():
+    """'lamina run after' on a run of the program alone, as the scripts and a copied command make it: the settings file that the
+    analysis tools read the box from, the void catalogue, the ticked derivatives that the run did not make itself; a run that was
+    stopped goes on, but not with Start over."""
+    if not (REPO / "PS-DTFE").is_file() or not LAMINA.is_file():
+        raise Skip("lamina or PS-DTFE is not built")
+    d = TMP / "after"
+    d.mkdir(exist_ok=True)
+    snap = d / "waves.hdf5"
+    subprocess.run([str(LAMINA), "demo-snapshot", "--n", "24", "--box", "50", "--out", str(snap)], check=True, capture_output=True)
+    spec = {"input_file": str(snap), "output_dir": str(d), "grid": 32, "fields": ["density_a", "velocity_a", "shear_a"], "mpc_unit": 0.5,
+            "elements": "quadratic", "after_steps": True}
+    grids, after = [s for s in lamina_job([spec])[0]["steps"] if s["argv"][0] != "mkdir"]
+    env = plain_env(TMP)
+    p = subprocess.run(grids["argv"], capture_output=True, text=True, env={**env, **grids["env"]})
+    assert p.returncode == 0, p.stdout[-1500:] + p.stderr[-500:]
+    (d / "waves.runlog").write_text(p.stdout)
+    p = subprocess.run(after["argv"], capture_output=True, text=True, env={**env, **after["env"]})
+    assert p.returncode == 0, p.stdout[-1500:] + p.stderr[-500:]
+    kept = json.loads((d / "waves.gui.json").read_text())
+    assert kept["box_mpc"][:2] == [0, 100] and kept["input_file"] == str(snap) and kept["mpc_unit"] == 0.5, kept
+    assert "stream_twins" not in kept, kept                         # (the run made no average of the streams' own gradients)
+    made = sorted(f.name for f in d.iterdir())
+    assert {"waves.a_velShearMean", "waves.voids_gatenone.h5"} <= set(made) and "waves.a_velDivMean" not in made, made
+    # once more into the same output, fewer fields: what this run did not write moves aside before the catalogue is made of what is
+    # there; the snapshot, a file of one's own and the settings stay, and the steps once more move nothing
+    (d / "waves.notes.txt").write_text("mine")
+    grids, after = [s for s in lamina_job([{**spec, "estimator": "dtfe", "elements": "linear", "fields": ["density_a"]}])[0]["steps"] if s["argv"][0] != "mkdir"]
+    p = subprocess.run(grids["argv"], capture_output=True, text=True, env={**env, **grids["env"]})
+    assert p.returncode == 0, p.stdout[-1500:] + p.stderr[-500:]
+    (d / "waves.runlog").write_text(p.stdout)
+    for again in range(2):
+        p = subprocess.run(after["argv"], capture_output=True, text=True, env={**env, **after["env"]})
+        assert p.returncode == 0, p.stdout[-1500:] + p.stderr[-500:]
+        left = sorted(f.name for f in d.iterdir() if f.is_file())
+        assert left == ["waves.a_den", "waves.gui.json", "waves.hdf5", "waves.notes.txt", "waves.runlog", "waves.voids_gatenone.h5"], (again, left)
+        aside = [f.name for f in d.glob("waves.superseded/*/*")]
+        assert len(aside) == len(set(aside)) and {"waves.a_vel", "waves.a_velShearMean", "waves.voids_gatenone.h5"} <= set(aside), (again, aside)
+    (d / "waves.runlog.checkpoint").mkdir()
+    (d / "waves.runlog.checkpoint" / "checkpoint").write_bytes(b"")
+    for more, want in (({}, True), ({"start_over": True}, False)):
+        argv = lamina_job([{**spec, **more}])[0]["steps"][-2]["argv"]
+        assert (argv[-1] == "--resume") == want and argv.count("--resume") == want, argv
+
+
 def t_image_script():
     """From Lamina's AppImage: its folder is gone once the app closes, so the script names neither it nor its Python (not so when only
     the terminal is an AppImage, or for a Python of the user's own)."""
     repo = LAMINA.resolve().parent
     own, bundled = "/opt/venv/bin/python3", f"{REPO}/python-runtime/bin/python3"
     custom = {"input_file": str(D / "snap3d.hdf5"), "output_dir": str(OUT)}
-    pipeline = {"sims": ["TNG300-1"], "data_root": "/d", "snapshots": [99]}
+    merged = TMP / "image root" / "TNG300" / "TNG300-1" / "snapdir_099" / "combined_099.hdf5"      # (no snapshot: no figures)
+    merged.parent.mkdir(parents=True, exist_ok=True)
+    merged.touch()
+    pipeline = {"sims": ["TNG300-1"], "data_root": str(TMP / "image root"), "snapshots": [99]}
 
     def script(job, spec, at, python):
         env = {**plain_machine_env(), "LAMINA_REPO": str(REPO), "APPIMAGE": "/x/Any.AppImage", "APPDIR": str(at)}
@@ -312,11 +346,14 @@ if __name__ == "__main__":
         make_files()
     except ImportError as e:
         print(f"  SKIP  no h5py: {e}")
+    words = AppGolden("py_lamina_custom_job_test", TMP)
     check("snapshot probes (dimension, BoxSize, Redshift, datasets) through the jobs that use them", t_probes)
     check("the demo snapshot's steps (2D and 3D, the first-run demo)", t_demo)
     check("lamina demo-snapshot writes the test script's particles bit for bit (2D, 3D, seeds, amplitudes)",
           t_demo_snapshot)
     if sys.platform.startswith("linux"):
         check("a script exported from the AppImage names no folder of the image", t_image_script)
-    check("400 random Custom jobs: settings, checks, program call, env, steps, script, sidecar, Advanced rows", t_random)
+    check("the steps after a run (lamina run after), from its log alone; a stopped run", t_after)
+    check("400 random Custom jobs: settings, whether it may start, program call, env, steps, script, sidecar", t_random)
+    words.check("what the app says of the random jobs and the demo's", t_words)
     raise SystemExit(summary())

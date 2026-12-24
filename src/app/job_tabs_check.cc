@@ -1,7 +1,6 @@
-// The memory check: asking the binary's own auto-tuner what the Grids (TNG or own file) or Pipeline settings need per
-// snapshot (run_ps_dtfe.sh / run_dtfe.sh AUTO_TUNE_REPORT=1, or the binary's --auto-tune-report for a custom
-// snapshot), one process per pass; the reports kept in mem_results for the checks, the 'Runs on' line and the
-// Pipeline's plan. The Qt port of tests/reference/gui/app_check.py (CheckMixin).
+// The memory check: asking the binary's own auto-tuner what the Grids tab's settings need per snapshot
+// (run_ps_dtfe.sh / run_dtfe.sh AUTO_TUNE_REPORT=1, or the binary's --auto-tune-report for a file of one's own), one
+// process per pass; the reports kept in mem_results for the checks and for a Pipeline job's plan of slice sizes.
 #include <csignal>
 
 #include "../posix_compat.h"
@@ -44,7 +43,7 @@ struct JobTabs::MemCheck {
         std::optional<int64_t> nu;
         std::vector<int64_t> snaps;
     };
-    int tab = GRIDS;
+    int job = GRIDS;
     std::string key;
     std::deque<Pass> passes;
     int64_t done = 0, failed = 0;
@@ -75,10 +74,10 @@ void JobTabs::check_memory() {
         return;
     }
     read_widgets();
-    const int tab = tabs_->currentIndex();
+    const int job = shown_job();
     MemCheckPtr mc(new MemCheck);
-    mc->tab = tab;
-    if (tab == GRIDS) {
+    mc->job = job;
+    if (job == GRIDS) {
         // either estimator (a slice stack sizes its runs itself)
         if (spec.snapshots.empty() || spec.is_stack()) return;
         mc->key = spec.memory_key();
@@ -86,20 +85,22 @@ void JobTabs::check_memory() {
         std::sort(snaps.begin(), snaps.end());
         mc->passes.push_back({spec.sim, std::nullopt, snaps});
         mc->spec = spec.clone();
-    } else if (tab == OWN) {
+    } else if (job == OWN) {
         if (!custom_checkable()) return;
         mc->key = custom.memory_key();
         mc->passes.push_back({jobs::detail::name_of(custom.input_file), std::nullopt, {0}});   // the bare line: 0
         mc->spec = custom.clone();
-    } else if (tab == PIPELINE) {
+    } else if (job == PIPELINE) {
+        if (pipe.snapshots.empty()) return;
         mc->key = pipe.memory_key();
+        const std::optional<int64_t> nu = pipe.slice ? std::optional<int64_t>(pipe.nu) : std::nullopt;
         for (const std::string& sim : pipe.sims) {
             if (!jobs::detail::is_dir(jobs::sim_dir(sim, pipe.data_root))) continue;
             const std::vector<int64_t> todo = pipe.stale(sim, pipe.nu).first;
-            if (!todo.empty()) mc->passes.push_back({sim, pipe.nu, todo});
+            if (!todo.empty()) mc->passes.push_back({sim, nu, todo});
         }
         if (mc->passes.empty()) {
-            panel_->status()->setText("Memory check: nothing to compute (every snapshot is up to date)");
+            panel_->status()->setText("Nothing to check: every snapshot is up to date");
             return;
         }
         mc->spec = pipe.clone();
@@ -124,8 +125,8 @@ void JobTabs::next_check() {
     mc->passes.pop_front();
     const MemCheck::Pass& pass = mc->current;
     jobs::Step step;
-    if (mc->tab == GRIDS) step = static_cast<jobs::RunSpec&>(*mc->spec).check_step();
-    else if (mc->tab == OWN) step = static_cast<jobs::CustomSpec&>(*mc->spec).check_step();
+    if (mc->job == GRIDS) step = static_cast<jobs::RunSpec&>(*mc->spec).check_step();
+    else if (mc->job == OWN) step = static_cast<jobs::CustomSpec&>(*mc->spec).check_step();
     else step = static_cast<jobs::PipelineSpec&>(*mc->spec).check_step(pass.sim, pass.snaps, pass.nu.value_or(0));
     mc->buf.clear();
     const int64_t n = int64_t(pass.snaps.size());
@@ -206,7 +207,7 @@ void JobTabs::check_pass_done(QProcess* proc, int code) {
                                           (tail.empty() ? "(no output)" : tail)));
     }
     mc->done++;
-    // pipeline: what does not fit is tried again at half the plane size
+    // a new slice: what does not fit is tried again at half its size
     if (pass.nu && !over.empty() && *pass.nu / 2 >= jobs::kAdaptiveMinNu)
         mc->passes.push_back({pass.sim, *pass.nu / 2, over});
     next_check();
@@ -221,17 +222,20 @@ void JobTabs::finish_check() {
         const json::value* ob = r.is_object() ? r.as_object().if_contains("over_budget") : nullptr;
         return ob && ((ob->is_bool() && ob->as_bool()) || (ob->is_number() && ob->to_number<double>() != 0));
     };
-    if (mc->tab == PIPELINE) {
+    int64_t over = 0;                                       // the snapshots that do not fit
+    std::map<int64_t, int64_t, std::greater<>> smaller;     // ... and those that get a smaller slice than asked for, by its size
+    const auto* sliced = mc->job == PIPELINE ? static_cast<const jobs::PipelineSpec*>(mc->spec.get()) : nullptr;
+    if (sliced && sliced->slice) {
         json::object plan;
         for (const auto& [sim, snaps] : mc->first)
             for (int64_t n : snaps) {
-                // the plane sizes checked for this snapshot, largest first; the largest that fits, else the smallest
+                // the plane sizes checked for this snapshot, from the one asked for down; the largest that fits, else the smallest
                 std::set<int64_t, std::greater<>> sizes;
                 for (const auto& kv : results) {
                     const json::value k = lamina::parse_json(std::string(kv.key()));
                     const json::array& a = k.as_array();
                     if (a.size() == 3 && a[0].is_string() && a[0].as_string() == sim && a[1].to_number<int64_t>() == n &&
-                        !a[2].is_null())
+                        !a[2].is_null() && a[2].to_number<int64_t>() <= sliced->nu)
                         sizes.insert(a[2].to_number<int64_t>());
                 }
                 if (sizes.empty()) continue;
@@ -241,6 +245,8 @@ void JobTabs::finish_check() {
                         pick = nu;
                         break;
                     }
+                if (!pick || (*pick != sliced->nu && !sliced->adaptive)) over++;
+                else if (*pick != sliced->nu) smaller[*pick]++;
                 char name[32];
                 std::snprintf(name, sizeof name, "%03lld", static_cast<long long>(n));
                 json::value& s = plan[sim];
@@ -249,17 +255,18 @@ void JobTabs::finish_check() {
             }
         pipe.plan = plan;
         pipe.plan_key = mc->key;
+        pipe.plan_nu = sliced->nu;
         if (on_save) on_save();
-    }
-    const int64_t checked = int64_t(results.size());
-    int64_t over = 0;
-    for (const auto& kv : results)
-        if (over_budget(kv.value())) over++;
-    std::string text = "Memory check done: " + std::to_string(checked) + " prediction" + plural_s(checked, "", "s");
-    if (over) text += ", " + std::to_string(over) + " over budget";
-    else if (checked) text += ", all within budget";
-    if (mc->failed)
-        text += "; " + std::to_string(mc->failed) + " pass" + plural_s(mc->failed, "", "es") + " failed (see the log)";
+    } else
+        for (const auto& kv : results)
+            if (over_budget(kv.value())) over++;
+    std::vector<std::string> parts;
+    if (over) parts.push_back(std::to_string(over) + " do" + plural_s(over, "es", "") + " not fit");
+    for (const auto& [nu, n] : smaller) parts.push_back(std::to_string(n) + " fit" + plural_s(n, "s", "") + " at " + std::to_string(nu) + "²");
+    if (parts.empty() && !results.empty()) parts.push_back("all fit");
+    if (mc->failed) parts.push_back(std::to_string(mc->failed) + " failed (see the log)");
+    std::string text = "Memory check: ";
+    for (size_t i = 0; i < parts.size(); i++) text += (i ? "; " : "") + parts[i];
     panel_->status()->setText(qs(text));
     refresh();
 }
@@ -277,8 +284,7 @@ void JobTabs::cancel_check() {
 QProcess* JobTabs::check_process() const { return mcheck_ ? mcheck_->proc : nullptr; }
 
 bool JobTabs::custom_checkable() const {
-    // the Custom tab's check needs the estimator's binary and an existing snapshot file (the standard binary reports
-    // too)
+    // the check of a file of one's own needs the estimator's binary and the file (the standard binary reports too)
     return !custom.input_file.empty() && jobs::detail::is_file(jobs::detail::expanded(custom.input_file)) &&
            jobs::detail::is_file(custom.binary());
 }

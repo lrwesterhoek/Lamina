@@ -13,7 +13,7 @@
 #SBATCH --nodes=1
 #SBATCH --ntasks=1
 #SBATCH --cpus-per-task=128
-#SBATCH --mem=400G
+#SBATCH --mem=300G
 #SBATCH --time=1-00:00:00
 #SBATCH --output=%x-%j.log
 set -uo pipefail

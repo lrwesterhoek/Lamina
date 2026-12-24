@@ -81,7 +81,8 @@ std::vector<float> read_density_slab(const OutputInput& in, int64_t i0, int64_t 
 // Another field's grid averaged over k^3 blocks: 'divergence' (the velocity divergence) or 'streams' with
 // 'hidden_streams' (for the single-stream regions: a block is single-stream only where all its cells are). Empty
 // grid (n0 = 0) when the output has none.
-Grid<float> read_field(const OutputInput& in, const std::string& field, int k);
+// ('from': another grid file of the output's cells holding the field)
+Grid<float> read_field(const OutputInput& in, const std::string& field, int k, const std::string& from = "");
 
 // The velocity in peculiar km/s (FieldSet.load: a float32 grid times the float32 factor a^0.5 in float32), averaged
 // over k^3 blocks; n = 0 when the output has none. Needs the redshift.

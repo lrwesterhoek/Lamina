@@ -70,10 +70,11 @@ struct AutoTunePSPlanner : AutoTunePSInputs
     bool flatLane(int n) const { return flat and partsOf( n ) > 1.; }
     double flatPartitionBytes(int n) const
     {
-        double const perAxis = std::cbrt( N ), k = std::min( kFlatPadding, std::max( double(u.psLagPadding), 1. ) );
+        double const perAxis = std::cbrt( N ), k = std::min( u.psServeFlat ? kFlatKeepPadding : kFlatPadding, std::max( double(u.psLagPadding), 1. ) );
         double nPad = N / partsOf( n );
         for (int d=0; d<NO_DIM; ++d) nPad *= 1. + 2. * k * double( isUserSplit( n ) ? userK[d] : n ) / perAxis;
-        return std::max( nPad * kFlatBuildBytes, nPad * kFlatMeshBytes + oneDomainPeak( subGridCells( n ), 0. ) );
+        double const reach = u.aField.velocity_dispersion or u.aField.selectedExactExtras() ? kFlatReachBytes : 0., keep = u.psServeFlat ? kFlatKeepBytes : 0.;
+        return std::max( nPad * ( kFlatBuildBytes + reach + keep ), nPad * kFlatMeshBytes + oneDomainPeak( subGridCells( n ), 0. ) );
     }
 
     // per-partition bytes for an n^3 Lagrangian split
@@ -367,7 +368,7 @@ struct AutoTunePSPlanner : AutoTunePSInputs
             double const once = u.psWindowOn ? 0. : gpuCellBytes()*subGridCells( report.partition );
             double const afterLock = gpuAfterLockCellBytes( report.partition )*subGridCells( report.partition );
             std::fprintf( stderr, "AUTO-TUNE-DEBUG PS mixed lane: cpu %.3f GB, gpu pre-lock %.3f GB, once %.3f GB, "
-                          "after the lock %.3f GB\n", cpu/1.e9, gpuPre/1.e9, once/1.e9, afterLock/1.e9 );
+                          "after the lock %.3f GB\n", cpu/gb::kMemory, gpuPre/gb::kMemory, once/gb::kMemory, afterLock/gb::kMemory );
         }
         if ( metalActive and faceR > 0. and tuneDebug( u ) )   // a face pass's GPU lane
             std::fprintf( stderr, "AUTO-TUNE-DEBUG PS GPU lane grids: hold %.0f B/cell, after the hold %.0f B/cell\n",
@@ -393,12 +394,12 @@ struct AutoTunePSPlanner : AutoTunePSInputs
         if ( share and laneShareOn( report.partition ) and tuneDebug( u ) )   // memorySplit's plans
             std::fprintf( stderr, "AUTO-TUNE-DEBUG PS lane share: first lane %.3f GB, each other %.3f GB, spread %.3f, "
                           "share %.3f, scratch grids %.3f GB, used for 2 to %d in flight (%d planned)\n",
-                          partitionBytes( report.partition )/1.e9,
-                          ( partitionBytes( report.partition ) - laneShareCut( report.partition ) )/1.e9,
+                          partitionBytes( report.partition )/gb::kMemory,
+                          ( partitionBytes( report.partition ) - laneShareCut( report.partition ) )/gb::kMemory,
                           laneSpread( report.partition ),
                           ( earlyFace > 0. and not laneMixed( report.partition ) )
                               ? kPSLaneShareFace : std::max( kPSLaneShare, laneSpread( report.partition ) ),
-                          laneShareCover()/1.e9, laneShareCap( report.partition ), inFlight );
+                          laneShareCover()/gb::kMemory, laneShareCap( report.partition ), inFlight );
         // the TBB insert's copies, where the insert runs in parallel (parInsertBytes)
         report.perPartition += parInsertBytes( report.partition, inFlight );
         report.gpuSnapshot = snapshotBytes( report.partition );   // once: the GPU deposits run one at a time
@@ -425,7 +426,7 @@ struct AutoTunePSPlanner : AutoTunePSInputs
             std::fprintf( stderr, "AUTO-TUNE-DEBUG PS one partition in flight: its own sub-grids beside the device's "
                           "hold, %.0f B/cell x %.0f cells = %.3f GB\n", bCellDeposit,
                           subGridCells( report.partition ),
-                          lone/1.e9 );
+                          lone/gb::kMemory );
         double const base = fixed + report.gpuSnapshot + report.laneOnce + double(inFlight) * report.perPartition
                             + laneCover + lone;
         report.lookAhead = lookAheadBytes( report.partition, inFlight );
@@ -436,8 +437,8 @@ struct AutoTunePSPlanner : AutoTunePSInputs
         if ( report.lookAhead > 0. and base + report.lookAhead > budget )
         {
             message << MESSAGE::cBold() << "AUTO-TUNE:" << MESSAGE::cReset() << " look-ahead off for this run: one "
-                    << "partition (~" << (report.perPartition + lone)/1.e9 << " GB) plus the next one's tessellation (~"
-                    << report.lookAhead/1.e9 << " GB) does not fit the " << (budget - fixed)/1.e9 << " GB the "
+                    << "partition (~" << (report.perPartition + lone)/gb::kMemory << " GB) plus the next one's tessellation (~"
+                    << report.lookAhead/gb::kMemory << " GB) does not fit the " << (budget - fixed)/gb::kMemory << " GB the "
                     << "memory budget leaves beside the grids and particles; partitions are prepared in turn.\n"
                     << MESSAGE::Flush;
             u.psLookAheadOffBudget = true;
@@ -459,7 +460,7 @@ struct AutoTunePSPlanner : AutoTunePSInputs
         if ( normR > 0. and tuneDebug( u ) )
             std::fprintf( stderr, "AUTO-TUNE-DEBUG PS normalization: the regular part's twins and the stream "
                           "average's divergence %.0f B/cell beside the deposit phase's %.0f (bCell %.0f), %.3f GB in "
-                          "all\n", normR, bCellDeposit, bCell, normPeak/1.e9 );
+                          "all\n", normR, bCellDeposit, bCell, normPeak/gb::kMemory );
         double const loopPeak = base + report.lookAhead;
         report.predicted = std::max( { loopPeak, report.reservePeak, normPeak } );
         // ... and with every lane whole (the staged merge's park room, DTFE.cpp): 'predicted' itself without the share
@@ -468,8 +469,8 @@ struct AutoTunePSPlanner : AutoTunePSInputs
         if ( report.reservePeak > loopPeak )
             message << MESSAGE::cBold() << "AUTO-TUNE:" << MESSAGE::cReset() << " the predicted peak is the start-up "
                     << "one: the particles, the grids on the heap and the zero fill of the largest scratch-backed grid "
-                    << "(~" << report.reservePeak/1.e9 << " GB in all) exceed the partition loop's ~"
-                    << loopPeak/1.e9 << " GB; the plan is the loop's"
+                    << "(~" << report.reservePeak/gb::kMemory << " GB in all) exceed the partition loop's ~"
+                    << loopPeak/gb::kMemory << " GB; the plan is the loop's"
                     << ( report.reservePeak > budget ? " -- and no split lowers it: it is over the budget whatever the"
                                                         " plan (a smaller grid, fewer fields, a larger LAMINA_MEM_BUDGET_GB,"
                                                         " or Linux, where the zero fill goes to the file)" : "" )
@@ -592,7 +593,7 @@ struct AutoTunePSPlanner : AutoTunePSInputs
             autoTuneBytesPerCell( u.uField, perTet, 1 ) + autoTuneBytesPerCell( u.aField, perTet, 1 ) );
         double const extra = std::max( 0., bCell - perTetCell );
         char b[96];
-        snprintf( b, sizeof(b), "%.0f B/cell (%.3g GB)", extra, extra*gridTotal/1.e9 );
+        snprintf( b, sizeof(b), "%.0f B/cell (%.3g GB)", extra, extra*gridTotal/gb::kMemory );
         return "the face gradient (" + u.faceGradientSource + ") adds " + b + " to the full-resolution grids and its "
                "face sums to every partition: '--per-tet-gradient' or LAMINA_FACE_GRADIENT=0 leaves them out (the "
                "velocity gradient is then the stream average of each stream's own gradient)";
@@ -650,24 +651,24 @@ inline std::optional<AutoTuneReport> AutoTunePSPlanner::irreducibleCase(int cons
         MESSAGE::Warning warning( u.verboseLevel );
         warning << "AUTO-TUNE: this run does not fit in memory, and --partition cannot fix it.\n  ";
         if ( not scratchOn )
-            warning << "The full-resolution output grids need " << gridBytes/1.e9 << " GB ("
+            warning << "The full-resolution output grids need " << gridBytes/gb::kMemory << " GB ("
                     << MESSAGE::printElements( u.gridSize, "x" ) << " cells x " << bCell << " B/cell for the "
                     << "selected fields), plus ";
         else
             warning << "With the grids on scratch disk, ";
         if ( u.psParticlesOnDisk ) warning << "nothing of the particles, which stay on disk";
-        else warning << (partBytes*N)/1.e9 << " GB of particles";
+        else warning << (partBytes*N)/gb::kMemory << " GB of particles";
         if ( nPts > 0 )
-            warning << " and " << ptsBytes/1.e9 << " GB for the " << double(nPts) << " --sample-points ("
+            warning << " and " << ptsBytes/gb::kMemory << " GB for the " << double(nPts) << " --sample-points ("
                     << ptsStreamsWhy << ")";
-        warning << " = " << fixed/1.e9 << " GB, against a memory budget of " << budgetWhy << ".\n"
+        warning << " = " << fixed/gb::kMemory << " GB, against a memory budget of " << budgetWhy << ".\n"
                 << "  --partition splits the TRIANGULATION only: every Lagrangian partition deposits into "
                 << "the same shared full-resolution grid and point set, so that part is irreducible.\n"
                 << "  Options: ";
         if ( not scratchOn )
             warning << "(a) '--scratch-dir <local dir>' backs the grids with disk instead of RAM "
                     << "(needs ~" << gridBytes/1.e9 << " GB free on a local, non-synced volume, e.g. "
-                    << "/private/tmp/dtfe-scratch); ";
+                    << "/private/tmp/lamina-scratch); ";
         if ( maxGrid > 0 )
             warning << "(b) a smaller --grid -- in RAM, the largest that fits at these fields is about "
                     << maxGrid << "^3; ";
@@ -782,13 +783,13 @@ inline std::optional<AutoTuneReport> AutoTunePSPlanner::smallSetCase(int const u
                           "%s grid on the GPU: --partition %d %d %d --max-concurrent %d keeps each partition's "
                           "sub-grid under the 2^32 cells the GPU kernels number (~%.3g cells; predicted peak ~%.3g GB)",
                           MESSAGE::printElements( u.gridSize, "x" ).c_str(), bestN, bestN, bestN, u.maxConcurrent,
-                          gpuSubCells(bestN), (fixed + snapshotBytes(bestN) + double(bestC)*partitionBytes(bestN))/1.e9 );
+                          gpuSubCells(bestN), (fixed + snapshotBytes(bestN) + double(bestC)*partitionBytes(bestN))/gb::kMemory );
             else
                 snprintf( buf, sizeof(buf),
                           "%.3g particles: triangulation-bound, so --partition %d %d %d --max-concurrent %d "
                           "(predicted %.2g s against %.2g s for one triangulation; predicted peak ~%.3g GB)",
                           N, bestN, bestN, bestN, u.maxConcurrent, bestT, single,
-                          (fixed + snapshotBytes(bestN) + double(bestC)*partitionBytes(bestN))/1.e9 );
+                          (fixed + snapshotBytes(bestN) + double(bestC)*partitionBytes(bestN))/gb::kMemory );
             message << "\n" << MESSAGE::cBold() << "AUTO-TUNE:" << MESSAGE::cReset() << " " << buf
                     << ". Pass --partition 1 1 1 for one triangulation.\n" << MESSAGE::Flush;
             return finishReport( bestN, autoConc ? bestC : userC );
@@ -816,9 +817,9 @@ inline std::optional<AutoTuneReport> AutoTunePSPlanner::overBudgetCase(int const
         snprintf( buf, sizeof(buf),
                   "%.3g particles, %s grid, %.3g GB RAM (budget %.3g GB) -> OVER BUDGET: --partition %d %d %d "
                   "--max-concurrent %d (smallest partition, ~%.3g GB; predicted peak ~%.3g GB%s)",
-                  N, MESSAGE::printElements( u.gridSize, "x" ).c_str(), ramBytes/1.e9, budget/1.e9,
-                  bestN, bestN, bestN, u.maxConcurrent, partitionBytes(bestN)/1.e9,
-                  (fixed + snapshotBytes(bestN) + partitionBytes(bestN))/1.e9, deviceTag().c_str() );
+                  N, MESSAGE::printElements( u.gridSize, "x" ).c_str(), ramBytes/gb::kMemory, budget/gb::kMemory,
+                  bestN, bestN, bestN, u.maxConcurrent, partitionBytes(bestN)/gb::kMemory,
+                  (fixed + snapshotBytes(bestN) + partitionBytes(bestN))/gb::kMemory, deviceTag().c_str() );
         message << "\n" << MESSAGE::cBold() << "AUTO-TUNE:" << MESSAGE::cReset() << " " << buf
                 << ". Pass --partition/--max-concurrent to override.\n           memory budget: "
                 << budgetWhy << "\n" << MESSAGE::Flush;
@@ -876,9 +877,9 @@ inline AutoTuneReport AutoTunePSPlanner::memorySplit(int const userC, int const 
         }
         MESSAGE::Warning warning( u.verboseLevel );
         warning << "AUTO-TUNE: even a single " << bestN << "^3-split partition's triangulation is predicted to "
-                << "exceed the " << (budget - fixed)/1.e9 << " GB left after the full-grid accumulators ("
-                << (gridTotal*bCell)/1.e9 << " GB)";
-        if ( particleBytes > 0. ) warning << " and particles (" << particleBytes/1.e9 << " GB)";
+                << "exceed the " << (budget - fixed)/gb::kMemory << " GB left after the full-grid accumulators ("
+                << (gridTotal*bCell)/gb::kMemory << " GB)";
+        if ( particleBytes > 0. ) warning << " and particles (" << particleBytes/gb::kMemory << " GB)";
         warning << "; running with "
                 << "--max-concurrent 1 at " << ( bestN == nTried ? "the finest split" : "the split with the smallest partitions" )
                 << ". Expect swapping; a finer --partition than "
@@ -907,21 +908,21 @@ inline AutoTuneReport AutoTunePSPlanner::memorySplit(int const userC, int const 
     char scratchNote[256] = "";
     if ( scratchOn )
         snprintf( scratchNote, sizeof(scratchNote), "; grid accumulators (%.3g GB) on scratch disk",
-                  gridTotal*bCell/1.e9 );
+                  gridTotal*bCell/gb::kMemory );
     char ptsNote[320] = "";
     if ( nPts > 0 )
         snprintf( ptsNote, sizeof(ptsNote), "; %.3g sample points (%.3g GB: %s)",
-                  double(nPts), ptsBytes/1.e9, ptsStreamsWhy.c_str() );
+                  double(nPts), ptsBytes/gb::kMemory, ptsStreamsWhy.c_str() );
     char walkNote[160] = "";   // (the face walk beside the GPU deposit: only where its words are booked)
     if ( decided.faceWalk > 0. )
         snprintf( walkNote, sizeof(walkNote), "; face sums held through each device call (their walk runs beside "
-                  "it): %.3g GB per partition", decided.faceWalk/1.e9 );
+                  "it): %.3g GB per partition", decided.faceWalk/gb::kMemory );
     snprintf( buf, sizeof(buf),
               "%.3g particles, %s grid, %.3g GB RAM (budget %.3g GB) -> --partition %s --max-concurrent %d "
               "(predicted peak ~%.3g GB%s%s%s%s)",
-              N, MESSAGE::printElements( u.gridSize, "x" ).c_str(), ramBytes/1.e9, budget/1.e9,
+              N, MESSAGE::printElements( u.gridSize, "x" ).c_str(), ramBytes/gb::kMemory, budget/gb::kMemory,
               MESSAGE::printElements( u.partition, " " ).c_str(), u.maxConcurrent,     // NO_DIM numbers
-              predicted/1.e9, deviceTag().c_str(), scratchNote, ptsNote, walkNote );
+              predicted/gb::kMemory, deviceTag().c_str(), scratchNote, ptsNote, walkNote );
     message << "\n" << MESSAGE::cBold() << "AUTO-TUNE:" << MESSAGE::cReset() << " " << buf
             << autoTuneOverrideNote( autoPart, autoConc ) << "\n           memory budget: "
             << budgetWhy << "\n" << MESSAGE::Flush;

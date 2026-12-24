@@ -29,15 +29,8 @@
 #include <set>
 #include <atomic>
 
-#ifdef __APPLE__
-#include <sys/types.h>
-#include <sys/sysctl.h>
-#include <mach/mach.h>
-#else
-#include <unistd.h>
-#endif
 #ifdef _WIN32
-#include "posix_compat.h"   // (sysconf, the working set and the available memory, from src/win_compat.cc)
+#include "posix_compat.h"   // (the working set, from src/win_compat.cc)
 #endif
 #ifdef OPEN_MP
 #include <omp.h>
@@ -46,32 +39,21 @@
 #include "user_options.h"
 #include "particle_data.h"
 #include "env_knobs.h"
+#include "memory_budget.h"
 #include "machine_limits.h"
 #include "run_mode.h"
 
 
 // The free memory the tuner leaves untouched: the budget is capped at what the other programs leave free minus this,
 // and the partition memory gate waits while the free memory minus this is below one partition's need
-constexpr double kAutoTuneHeadroom = 4.e9;
+constexpr double kAutoTuneHeadroom = memory_budget::kHeadroom;
 
-// Physical RAM in bytes, or the smaller memory a batch job or container allows (machine_limits.h: a Slurm job's
-// --mem, a cgroup limit); LAMINA_RAM_GB env overrides; 8 GB fallback if the query fails.
+// Physical RAM in bytes, or the smaller memory a batch job or container allows (free_memory.h; LAMINA_RAM_GB overrides
+// it); 8 GB when the system cannot tell.
 inline double autoTunePhysicalRAM()
 {
-    if ( double const v = Env::real( "LAMINA_RAM_GB", 0. ); v > 0. )
-        return v * 1.e9;
-#ifdef __APPLE__
-    int64_t mem = 0;
-    size_t len = sizeof(mem);
-    if ( sysctlbyname("hw.memsize", &mem, &len, NULL, 0)==0 and mem>0 )
-        return machine_limits::memory_limit_bytes( double(mem) );   // (a Slurm job's limit)
-#else
-    long pages = sysconf(_SC_PHYS_PAGES);
-    long pageSize = sysconf(_SC_PAGE_SIZE);
-    if ( pages>0 and pageSize>0 )
-        return machine_limits::memory_limit_bytes( double(pages) * double(pageSize) );   // (a job's or container's limit)
-#endif
-    return 8.e9;
+    double const ram = memory_now::installed();
+    return ram > 0. ? ram : 8. * gb::kMemory;
 }
 
 // The memory the PS-DTFE CPU deposit threads' private accumulator copies may take per partition: 20% of physical RAM,
@@ -80,63 +62,6 @@ inline double autoTunePhysicalRAM()
 inline double psDepositThreadBytes()
 {
     return std::max( 2.e9, 0.2 * autoTunePhysicalRAM() );
-}
-
-// Bytes free for NEW allocations right now (what every program, this one included, leaves free);
-// < 0 when the OS cannot tell. LAMINA_FREE_GB overrides it (tests).
-//   macOS: RAM minus Activity Monitor's "Memory Used" (app memory = anonymous - purgeable,
-//          + wired + compressed); Linux: MemAvailable, at most a cgroup limit less its use; Windows: the available physical memory (standby
-//          pages count as free there too). File cache counts as free: it is dropped.
-inline double autoTuneSystemFree(double *ownBytes = nullptr)
-{
-    if ( double const v = Env::real( "LAMINA_FREE_GB", 0. ); v > 0. )
-    {
-        if ( ownBytes ) *ownBytes = 0.;
-        return v * 1.e9;
-    }
-#ifdef __APPLE__
-    int64_t mem = 0;
-    size_t len = sizeof(mem);
-    vm_size_t page = 0;
-    vm_statistics64_data_t vm;
-    mach_msg_type_number_t count = HOST_VM_INFO64_COUNT;
-    if ( sysctlbyname("hw.memsize", &mem, &len, NULL, 0)!=0 or mem<=0
-         or host_page_size(mach_host_self(), &page)!=KERN_SUCCESS
-         or host_statistics64(mach_host_self(), HOST_VM_INFO64, (host_info64_t)&vm, &count)!=KERN_SUCCESS )
-        return -1.;
-    double const used = ( double(vm.internal_page_count) - double(vm.purgeable_count)
-                          + double(vm.wire_count) + double(vm.compressor_page_count) ) * double(page);
-    double own = 0.;
-    task_vm_info_data_t ti;
-    mach_msg_type_number_t tcount = TASK_VM_INFO_COUNT;
-    if ( task_info(mach_task_self(), TASK_VM_INFO, (task_info_t)&ti, &tcount)==KERN_SUCCESS )
-        own = double(ti.phys_footprint);
-    if ( ownBytes ) *ownBytes = own;
-    return double(mem) - used;
-#elif defined(_WIN32)
-    if ( ownBytes ) *ownBytes = std::max( 0., resident_bytes_self() );
-    return available_physical_bytes();
-#else
-    double availKB = -1., ownKB = 0.;
-    char key[64];
-    double value;
-    if ( FILE *f = std::fopen("/proc/meminfo", "r") )
-    {
-        while ( std::fscanf(f, "%63s %lf kB\n", key, &value)==2 )
-            if ( std::string(key)=="MemAvailable:" ) { availKB = value; break; }
-        std::fclose(f);
-    }
-    if ( FILE *f = std::fopen("/proc/self/status", "r") )
-    {
-        char line[256];
-        while ( std::fgets(line, sizeof(line), f) )
-            if ( std::sscanf(line, "VmRSS: %lf kB", &value)==1 ) { ownKB = value; break; }
-        std::fclose(f);
-    }
-    if ( ownBytes ) *ownBytes = ownKB * 1024.;
-    // inside a job's or container's memory limit: at most the limit less what its programs use
-    return machine_limits::limited_available_bytes( availKB < 0. ? -1. : availKB * 1024. );
-#endif
 }
 
 // This process's own memory now, as the budget counts it: the physical footprint on macOS (the ledger the SUMMARY
@@ -162,6 +87,14 @@ inline double autoTuneOwnFootprint()
 #endif
 }
 
+// Bytes free for NEW allocations right now (free_memory.h; what every program, this one included, leaves free);
+// < 0 when the OS cannot tell. LAMINA_FREE_GB overrides it (tests).
+inline double autoTuneSystemFree(double *ownBytes = nullptr)
+{
+    if ( ownBytes ) *ownBytes = Env::real( "LAMINA_FREE_GB", 0. ) > 0. ? 0. : std::max( 0., autoTuneOwnFootprint() );
+    return memory_now::available();
+}
+
 // Bytes the OTHER programs leave free right now, plus what this process already holds (its
 // particles etc., which the run's model counts itself); < 0 when the OS cannot tell.
 inline double autoTuneFreeForRun()
@@ -180,7 +113,7 @@ inline std::string autoTuneFreeNote(bool simulated, double freeForRun, double he
     if ( freeForRun < 0. ) return " (the free memory is unknown: the OS did not say)";
     char buf[160];
     snprintf( buf, sizeof(buf), " (the other programs leave %.3g GB free: %.3g GB after the %.3g GB headroom)",
-              freeForRun/1.e9, (freeForRun - headroom)/1.e9, headroom/1.e9 );
+              freeForRun/gb::kMemory, (freeForRun - headroom)/gb::kMemory, headroom/gb::kMemory );
     return buf;
 }
 
@@ -200,33 +133,33 @@ inline double autoTuneBudget(double ramBytes, std::string &why)
             // ... but never more than the other programs leave free minus the headroom. Only a cut of more than 0.5 GB
             // counts (44 GB free less 4 against 40 asked is the same budget)
             double const freeForRun = simulated ? -1. : autoTuneFreeForRun();
-            if ( freeForRun > 0. and freeForRun - headroom < v * 1.e9 - 0.5e9 )
+            if ( freeForRun > 0. and freeForRun - headroom < ( v - 0.5 ) * gb::kMemory )
             {
-                double const capped = std::max( freeForRun - headroom, std::min( v * 1.e9, 1.e9 ) );
+                double const capped = std::max( freeForRun - headroom, std::min( v, 1. ) * gb::kMemory );
                 snprintf( buf, sizeof(buf), "%.3g GB: LAMINA_MEM_BUDGET_GB asks %.3g GB, but the other programs leave "
-                          "%.3g GB free, minus %.3g GB headroom", capped/1.e9, v, freeForRun/1.e9, headroom/1.e9 );
+                          "%.3g GB free, minus %.3g GB headroom", capped/gb::kMemory, v, freeForRun/gb::kMemory, headroom/gb::kMemory );
                 why = buf;
                 return capped;
             }
             why += autoTuneFreeNote( simulated, freeForRun, headroom );
-            return v * 1.e9;
+            return v * gb::kMemory;
         }
     }
-    double frac = 0.60;
+    double frac = memory_budget::kShare;
     bool fracSet = false;
     if ( double const v = Env::real( "LAMINA_MEM_FRACTION", frac ); v >= 0.1 and v <= 0.95 )
         { fracSet = v != frac; frac = v; }
     double budget = frac * ramBytes;
-    snprintf( buf, sizeof(buf), "%.3g GB = %.0f%% of %.3g GB RAM%s", budget/1.e9, 100.*frac, ramBytes/1.e9,
+    snprintf( buf, sizeof(buf), "%.3g GB = %.0f%% of %.3g GB RAM%s", budget/gb::kMemory, 100.*frac, ramBytes/gb::kMemory,
               fracSet ? " (LAMINA_MEM_FRACTION)" : "" );
     why = buf;
     double const freeForRun = simulated ? -1. : autoTuneFreeForRun();
     if ( freeForRun > 0. and freeForRun - headroom < budget )
     {
-        budget = std::max( freeForRun - headroom, 1.e9 );
+        budget = std::max( freeForRun - headroom, gb::kMemory );
         snprintf( buf, sizeof(buf), "%.3g GB: other programs leave %.3g GB free, minus %.3g GB headroom "
-                  "(%.0f%% of RAM would be %.3g GB)", budget/1.e9, freeForRun/1.e9, headroom/1.e9,
-                  100.*frac, frac*ramBytes/1.e9 );
+                  "(%.0f%% of RAM would be %.3g GB)", budget/gb::kMemory, freeForRun/gb::kMemory, headroom/gb::kMemory,
+                  100.*frac, frac*ramBytes/gb::kMemory );
         why = buf;
     }
     else
@@ -285,20 +218,24 @@ struct AutoTuneReport
     // PS-DTFE: the bytes of the full-size grids, in memory or under '--scratch-dir': all of them at their most, the ones of
     // the partition loop (a checkpoint's size), and what the partitions in flight add under '--scratch-dir'
     double fullGrids = 0., loopGrids = 0., scratchLanes = 0.;
+    double scratch = 0.;        // PS-DTFE: what '--scratch-dir' has to hold, in bytes
+    std::string slower;         // PS-DTFE: the settings that alone keep the run off the partitions without CGAL's structures
     std::string line() const
     {
         if ( not valid ) return "AUTO-TUNE-REPORT unsupported";
         // (the GPU snapshot and the look-ahead are in 'predicted' too, listed so a check can see each term, and so
-        // are the face walk's words, only where they are booked, so every other line stays as it was; the parsers
-        // read key=value pairs, and over_budget stays last)
-        char walk[64] = "";
-        if ( faceWalk > 0. ) snprintf( walk, sizeof(walk), "facewalk_gb=%.3f ", faceWalk/1.e9 );
-        char b[480];
+        // are the face walk's words and the scratch folder's bytes, only where there are any, so every other line stays
+        // as it was; the parsers read key=value pairs, and over_budget stays last)
+        char walk[64] = "", file[64] = "", slow[240] = "";
+        if ( faceWalk > 0. ) snprintf( walk, sizeof(walk), "facewalk_gb=%.3f ", faceWalk/gb::kMemory );
+        if ( scratch > 0. ) snprintf( file, sizeof(file), "scratch_b=%.0f ", scratch );
+        if ( not slower.empty() ) snprintf( slow, sizeof(slow), "slower=%s ", slower.c_str() );
+        char b[800];
         snprintf( b, sizeof(b), "AUTO-TUNE-REPORT partition=%d mc=%d predicted_gb=%.2f budget_gb=%.2f "
                   "fixed_gb=%.2f pts_gb=%.3f streams_est=%.3f streams_budget=%.3f snapshot_gb=%.3f lookahead_gb=%.3f "
-                  "%sover_budget=%d",
-                  partition, maxConcurrent, predicted/1.e9, budget/1.e9, fixed/1.e9, pts/1.e9,
-                  streamsEstimate, streamsBudgeted, gpuSnapshot/1.e9, lookAhead/1.e9, walk,
+                  "%s%s%sover_budget=%d",
+                  partition, maxConcurrent, predicted/gb::kMemory, budget/gb::kMemory, fixed/gb::kMemory, pts/gb::kMemory,
+                  streamsEstimate, streamsBudgeted, gpuSnapshot/gb::kMemory, lookAhead/gb::kMemory, walk, file, slow,
                   predicted > budget ? 1 : 0 );
         return b;
     }
@@ -415,10 +352,10 @@ struct PartitionMemoryGate
                 if ( not waited and *waiting.begin() == partition )
                 {
                     ++held;
-                    if ( verbose > 0 and not ( dynamic and inFlight >= floor ) )
+                    if ( verbose > 1 and not ( dynamic and inFlight >= floor ) )
                         std::fprintf( stderr, "PS-DTFE memory gate: partition %d waits (%.1f GB free, minus %.0f GB "
-                                      "headroom, < the %.1f GB it adds; %d in flight)\n", partition, free/1.e9,
-                                      headroom/1.e9, need/1.e9, inFlight );
+                                      "headroom, < the %.1f GB it adds; %d in flight)\n", partition, free/gb::kMemory,
+                                      headroom/gb::kMemory, need/gb::kMemory, inFlight );
                     waited = true;
                 }
                 cv.wait_for( lock, std::chrono::seconds(2) );
@@ -428,10 +365,10 @@ struct PartitionMemoryGate
             if ( free >= 0. and free - headroom < need and blockers( partition ) == 0 and not saidAlone )
             {
                 saidAlone = true;
-                if ( verbose > 0 )
+                if ( verbose > 1 )
                     std::fprintf( stderr, "PS-DTFE memory gate: %.1f GB free, minus %.0f GB headroom, is below the "
                                   "%.1f GB a partition adds -- running one partition at a time from now on\n",
-                                  free/1.e9, headroom/1.e9, need/1.e9 );
+                                  free/gb::kMemory, headroom/gb::kMemory, need/gb::kMemory );
             }
         }
         ++inFlight;

@@ -24,6 +24,12 @@ struct CatalogueOptions {
     std::string out, cache_dir;
     std::string gate;                 // "none" | "ellipsoid" ("": void_gate's default)
     std::string smoothing;            // "real" | "fourier" ('': real)
+    // the voids themselves are enough (cells, shapes, radii on the smoothed contrast): a catalogue there serves, else one is
+    // built without the raw-density radii and the fields' extrema, in a file of its own ('_light' in its name) that never
+    // serves where those are wanted
+    bool light = false;
+    // the density averaged over 'coarsen' blocks as read_density gives it, where the caller holds it
+    const Grid<float>* density = nullptr;
 };
 
 // The resolution gate a catalogue is built with: "none" (the default) keeps voids of any size, "ellipsoid" also drops
@@ -61,9 +67,14 @@ void add_catalogue_options(boost::program_options::options_description& opts, Ca
 // The smoothing in cells of the k-block grid for these options (the catalogue's sigma at that grid).
 double sigma_cells_at(const OutputInput& in, const CatalogueOptions& o, double sigma_mpc, int k);
 
+// The block size of the catalogue itself at a smoothing: the smallest that fits in memory with the smoothing still over 4
+// cells; 0 when none does.
+int catalogue_blocks(const OutputInput& in, const CatalogueOptions& o, double sigma_mpc);
+
 // The smallest block size of 1, 2, 4, 8 (dividing the grid) at which grids of 'bytes_per_cell' fit in the memory free
 // now (or o.memory_gb); 0 when none does.
 int blocks_that_fit(const OutputInput& in, const CatalogueOptions& o, double bytes_per_cell);
+std::string plan_room_text(const CatalogueOptions& o);     // the memory it had to fit in, in words
 
 // cache_root() (util.h): catalogues go in its voids folder when the grids' folder is not writable
 

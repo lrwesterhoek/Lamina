@@ -11,8 +11,10 @@
 #include <sstream>
 #include <stdexcept>
 
+#include "ascii.h"
 #include "jobs.h"
 #include "util.h"
+#include "../gb_units.h"
 
 extern char** environ;
 
@@ -120,9 +122,11 @@ ServerPlan server_plan(const OutputSet& o, const ServerInputs& in) {
     const OutputSet& run = o.parent ? *o.parent : o;
     p.kw = server_settings(run, in.snapshot, in.ics, in.ic_roots);
     const std::string typed = strip(in.cache_dir);
-    p.cache_dir = expand_user(typed.empty() ? default_cache_dir(run.dir, in.scratch) : typed);
+    p.cache_dir = !typed.empty() ? expand_user(typed)
+                  : p.kw         ? kept_cache_dir(tess_run(*p.kw), run.dir, in.folders, in.ic_roots)
+                                 : default_cache_dir(run.dir, in.folders);
     if (!p.kw) return p;
-    p.problem = ics_problem(p.kw, run.sim);
+    p.problem = ics_problem(p.kw);
     const ServerSettings& kw = *p.kw;
     const bool ps = kw.phase_space;
     QueryServerOptions& q = p.opts;
@@ -176,7 +180,7 @@ QueryServerOptions ServerPlan::options() const {
 
 TessState tess_state(const ServerPlan& p) {
     if (!p.kw) return {};
-    return tessellation_state(p.cache_dir, p.kw->snapshot, p.kw->lagrangian_input, std::nullopt, p.kw->phase_space);
+    return tessellation_state(p.cache_dir, tess_run(*p.kw));
 }
 
 bool tess_quick(const ServerPlan& p, double ram_bytes) {
@@ -186,60 +190,71 @@ bool tess_quick(const ServerPlan& p, double ram_bytes) {
     return cost && !cost->split;
 }
 
+namespace {
+// its split partitions are made as compact copies alone (tess_cache.h)
+bool compact(const ServerPlan& p) { return p.kw && compact_alone(p.kw->phase_space, p.kw->periodic, p.kw->dim); }
+}  // namespace
+
+times::Timing build_work(const ServerPlan& p) {
+    times::Timing t;
+    t.kind = "tessellation", t.engine = "query server, CPU";
+    if (!p.kw) return t;
+    t.like = p.kw->phase_space ? "ps" : "dtfe";
+    t.what = fs::path(p.kw->snapshot).parent_path().parent_path().filename().generic_string();
+    if (const auto cost = server_cost(p.kw->snapshot, p.kw->phase_space)) {
+        t.particles = double(cost->particles);
+        if (cost->split && p.opts.flat_mesh && compact(p)) t.engine = "flat Delaunay, compact copies, CPU";
+    }
+    return t;
+}
+
+void record_build(const ServerPlan& p, const TessState& before, double seconds, double peak_gb) {
+    if (before.ready || before.complete || before.built) return;
+    auto t = build_work(p);
+    t.seconds = seconds, t.peak_gb = peak_gb;
+    times::record(t);
+}
+
+double cache_need_gb(const ServerPlan& p, const ServerCost& cost) {
+    return cost.disk_bytes(p.opts.flat_mesh, compact(p)) / gb::kDisk;
+}
+
 std::string tessellation_text(const ServerPlan& p, double ram_bytes) {
     if (!p.kw) return kNoSnapshotText;
     if (!p.problem.empty()) return p.problem;
     const TessState st = tess_state(p);
-    const std::string gb = double(st.bytes) >= 1e8 ? fixed(double(st.bytes) / 1e9, 1) + " GB"
-                                                   : fixed(double(st.bytes) / 1e6, 0) + " MB";
-    if (st.ready) return "Tessellation: ready, " + gb + ". A click on the map or point values load it.";
-    if (st.complete)
-        return "Tessellation: built, " + gb +
-               ". Its first load also writes each partition's compact copy (once; later loads take seconds).";
-    if (st.built)
-        return "Tessellation: " + std::to_string(st.built) + " of " + std::to_string(st.parts) + " partitions built (" +
-               gb + "); Build tessellation finishes it.";
+    const std::string size = gb::disk(double(st.bytes));
+    if (st.ready) return "Ready, " + size;
+    if (st.complete) return "Built, " + size + "; the first load takes longer";
+    if (st.built) return std::to_string(st.built) + " of " + std::to_string(st.parts) + " partitions built (" + size + ")";
     const auto cost = server_cost(p.kw->snapshot, p.kw->phase_space, ram_bytes);
-    if (cost && cost->split)
-        return "Tessellation: not built (" + commas(cost->particles) + " particles: ~" +
-               fixed(cost->cache_gb + (p.opts.flat_mesh ? cost->flat_gb : 0.0), 0) +
-               " GB on disk, about as long as a grid run, once).";
-    if (cost) return "Tessellation: made in memory when needed (" + commas(cost->particles) + " particles).";
-    return "Tessellation: not built.";
+    if (cost && cost->split) {
+        const auto t = times::expect(build_work(p));
+        return "Not built: " + gb::disk(cache_need_gb(p, *cost) * gb::kDisk) + " on disk" + (t ? ", " + times::about(*t) : "");
+    }
+    return cost ? "Made in memory when needed" : "Not built";
 }
 
-std::string loaded_text(const QueryServer& s, bool flat_mesh) {
-    const uint32_t n = s.n_partitions, held = s.resident;
-    std::string parts;
-    if (n > 1)
-        parts = flat_mesh && held >= n ? ", " + std::to_string(n) + " partitions, mapped from disk"
-                                       : ", " + std::to_string(n) + " partitions, " + std::to_string(held) +
-                                             " held in memory";
-    return commas(int64_t(s.n_vertices)) + " vertices" + parts;
-}
+std::string loaded_text(const QueryServer& s) { return commas(int64_t(s.n_vertices)) + " vertices"; }
 
 std::string build_progress(const std::string& log_tail, double elapsed, bool ready) {
     static const std::regex part(R"(\[partitions (\d+)/(\d+)\])");
     std::string k, n;
     for (std::sregex_iterator it(log_tail.begin(), log_tail.end(), part), end; it != end; ++it)
         k = (*it)[1].str(), n = (*it)[2].str();
-    const std::string verb = ready ? "loading" : "building";
-    const std::string secs = std::to_string(int64_t(elapsed));
-    if (!k.empty()) return "Tessellation: " + verb + " partition " + k + " of " + n + " (" + secs + " s)";
-    if (log_tail.find("AUTO-TUNE (serve)") != std::string::npos)
-        return "Tessellation: too big to hold whole: building it as partitions… " + secs + " s";
-    return "Tessellation: " + verb + "… " + secs + " s";
+    return std::string(ready ? "Loading" : "Building") + (k.empty() ? "…" : " partition " + k + " of " + n) + " (" +
+           times::duration(elapsed) + ")";
 }
 
 std::string failure_reason(const std::string& raw) {
     static const std::regex ansi("\x1b\\[[0-9;]*[A-Za-z]");
     const std::string text = strip(std::regex_replace(raw, ansi, ""));
-    if (text.empty()) return "the point evaluator stopped without a message";
-    const std::string first = strip(lines_of(text)[0]);
+    if (text.empty()) return "stopped without a message";
+    std::string first = strip(lines_of(text)[0]);
     // the program's own '~~~ ERROR ~~~' text (up to its 'The program ended unsuccessfully!')
     if (const size_t e = text.find("~~~ ERROR ~~~"); e != std::string::npos) {
         size_t a = e + 13;
-        while (a < text.size() && std::isspace(static_cast<unsigned char>(text[a]))) a++;
+        while (a < text.size() && ascii::space(text[a])) a++;
         if (a < text.size()) {
             static const std::regex tail(R"(\s*The program ended uns?uc+es+fully!)");
             std::smatch m;
@@ -255,15 +270,15 @@ std::string failure_reason(const std::string& raw) {
             return head + (cut ? "…" : "");
         }
     }
-    static const std::regex code(R"(\(exit code (-?\d+)\))");
+    static const std::regex code(R"(\(exit code (-?\d+)\))"), ended(R"(^DTFE server (failed while|closed its|is not accepting))");
     std::smatch m;
     if (std::regex_search(first, m, code)) {
         const int c = std::atoi(m[1].str().c_str());
         if (c < 0) {
             const std::string name = signal_name(-c);
-            return "the point evaluator was killed (" + name + ")" +
-                   (name == "SIGKILL" ? ": most likely the machine ran out of memory" : "");
+            return name == "SIGKILL" ? kKilled : "stopped by " + name;
         }
+        if (std::regex_search(first, ended)) first = "stopped (exit code " + m[1].str() + ")";
     }
     const size_t t = text.find("last log lines:");
     std::string last;
@@ -272,12 +287,8 @@ std::string failure_reason(const std::string& raw) {
             const std::string s = strip(ln);
             if (!s.empty() && s[0] != '[') last = s;
         }
-    if (!last.empty()) {
-        std::string f = first;
-        while (!f.empty() && f.back() == '.') f.pop_back();
-        return f + ": " + first_chars(last, 300);
-    }
-    return first;
+    while (!first.empty() && first.back() == '.') first.pop_back();
+    return last.empty() ? first : first + ": " + first_chars(last, 300);
 }
 
 bool mass_velocity(const PointFields& f, size_t i, int dim, double* out) {
@@ -314,31 +325,31 @@ ClickAnswer click_answer(const std::vector<double>& x, const PointFields& f) {
     for (int i = 0; i < dim; i++) v2 += vm[size_t(i)] * vm[size_t(i)];
     a.title = "<b>" + vec_text(x.data(), dim, 2) + " Mpc</b>: " + std::to_string(n) + " stream" + (n != 1 ? "s" : "") +
               " · ρ/ρ̄ = " + fmt_g(f.density[0], 4) + " · |v̄| = " + fixed(std::sqrt(v2), 1) + " km/s" +
-              (mass ? " (mass-weighted)" : "") + " · σ = " + fixed(sigma, 1) + " km/s" + caustic;
+              (mass ? " (mass-weighted)" : "") + " · dispersion σ = " + fixed(sigma, 1) + " km/s" + caustic;
     if (!f.per_stream || f.offsets.size() < 2) return a;
     const uint64_t s0 = f.offsets[0], s1 = f.offsets[1];
     for (uint64_t i = s0; i < s1; i++) {
         const double* v = &f.stream_velocity[size_t(i * uint64_t(dim))];
         double w = 0;
         for (int c = 0; c < dim; c++) w += v[c] * v[c];
-        std::array<std::string, 6> row;
+        std::array<std::string, 5> row;
         row[0] = std::to_string(i - s0 + 1);
         row[1] = fmt_g(f.stream_density[size_t(i)], 4);
         row[2] = vec_text(v, dim, 0);
         row[3] = fixed(std::sqrt(w), 0);
         row[4] = f.has_lagrangian ? vec_text(&f.stream_lagrangian[size_t(i * uint64_t(dim))], dim, 2) : "—";
-        row[5] = f.has_scalar && f.n_scalar ? fmt_g(f.stream_scalar[size_t(i * f.n_scalar)], 4) : "—";
         a.rows.push_back(row);
     }
     return a;
 }
 
 PointZoomPlan point_zoom_plan(const OutputSet& o, const ZoomRegion& z, int sub) {
+    static const char* const kOnePointText = "one point a pixel";
     PointZoomPlan p;
     p.dim = o.dim;
     p.sub = std::max(1, sub);
     if (!o.box) {
-        p.note = "this output's box is unknown, so the region cannot be placed";
+        p.note = kNoBoxText;
         return p;
     }
     const bool flat = o.dim == 2;
@@ -350,7 +361,7 @@ PointZoomPlan point_zoom_plan(const OutputSet& o, const ZoomRegion& z, int sub) 
         hi{std::max(z.a0[0], z.a0[1]), std::max(z.a1[0], z.a1[1])};
     const double dx = std::max(hi[0] - lo[0], hi[1] - lo[1]) / double(std::max(1, z.res));
     if (!(dx > 0)) {
-        p.note = "the dragged region has no extent";
+        p.note = kNoRegionText;
         return p;
     }
     // square pixels (31) about the dragged centre; the dragged region itself where it is whole pixels already
@@ -368,18 +379,17 @@ PointZoomPlan point_zoom_plan(const OutputSet& o, const ZoomRegion& z, int sub) 
         // the cap: one point per pixel first, then the slab's middle cell only
         if (p.points() > uint64_t(kPointZoomMax) && p.sub > 1) {
             p.sub = 1;
-            p.thinned = "one point per pixel (2 × 2 would be " + commas(int64_t(4 * p.points())) + " points)";
+            p.thinned = kOnePointText;
         }
         if (p.points() > uint64_t(kPointZoomMax) && p.k > 1) {
-            p.thinned += std::string(p.thinned.empty() ? "" : "; ") + "the slice's own cell only (" +
-                         std::to_string(p.k) + " cells thick would be " + commas(int64_t(p.points())) + " points)";
+            p.thinned += (p.thinned.empty() ? "" : " · ") + ("one slice cell thick, not " + std::to_string(p.k));
             p.k = 1;
             p.i0 = std::min(std::max<int64_t>(0, z.index), o.n - 1);
         }
         for (int64_t i = p.i0; i < p.i0 + p.k; i++)
             p.along.push_back(lo3[size_t(p.axis)] + (double(i) + 0.5) * len[size_t(p.axis)] / double(o.n));
     } else if (p.points() > uint64_t(kPointZoomMax) && p.sub > 1) {
-        p.thinned = "one point per pixel (2 × 2 would be " + commas(int64_t(4 * p.points())) + " points)";
+        p.thinned = kOnePointText;
         p.sub = 1;
     }
     return p;
@@ -523,7 +533,7 @@ ZoomFields point_zoom_eval(const PointZoomPlan& p, QueryServer& s,
                     if (cls) (*cls)[at] = double(klass);
                 }
         done += uint64_t((r1 - r0) * per_row);
-        if (progress && !progress(done, total)) throw std::runtime_error("cancelled");
+        if (progress && !progress(done, total)) throw std::runtime_error(kCancelled);
     }
     return f;
 }

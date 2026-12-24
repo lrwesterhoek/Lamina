@@ -230,7 +230,7 @@ struct User_options
     std::shared_ptr<PSParticleStore> psParticleStore;
     bool   psParticlesOnDisk = false;   // the run has (or for '--auto-tune-report' would have) the store
     bool   psStoreNoRoom = false;       // '--particle-store auto' wanted the store and no folder had room: not asked again
-    bool   tunePlanOnly = false;        // a copy of the options the tuner plans on and nothing runs (psInMemoryPlan)
+    bool   tunePlanOnly = false;        // the tuner plans on these options and nothing runs (psInMemoryPlan's copy, '--auto-tune-plan')
     bool   tunePlanSample = false;      // ... with a sample of the particles, not all of them
     Box    psBoxAsGiven;                // the box as main() found it before any read: a late read starts from it
     bool   periodic;      // true if the particle data is in a periodic box
@@ -281,6 +281,7 @@ struct User_options
     bool   listOutputs;     // --list-outputs: print the files this run would write ('OUTPUT-PLAN' lines, output_plan.h) and
                             // exit before reading anything (the drivers' disk check)
     bool   autoTuneReport;  // --auto-tune-report: print the auto-tuner's decision and predicted peak memory as ONE machine-readable line after loading the input, then exit (the GUI's memory check)
+    bool   planFromHeader = false; // --auto-tune-plan: ... planned from the input's header alone, no particle read (tunePlanOnly, psPresetN)
     bool   maxConcurrentOn; // true if the user gave --max-concurrent explicitly (0 is both the default and a legal value, so presence must be tracked separately for the auto-tuner)
     // the run mode (run_mode.h; resolveRunMode, applyRunMode): how hard the run may lean on the machine, both binaries
     RunMode runMode;               // --run-mode gentle|balanced|performance, else LAMINA_RUN_MODE, else the binaries' default: performance inside a batch job (SLURM_JOB_ID or PBS_JOBID set), else balanced
@@ -337,6 +338,8 @@ struct User_options
                           // gradient' line gives
     bool   psNoMassFlux = false;      // --ps-no-mass-flux (PS-DTFE face gradient): no momentum face sums, no '.a_massFluxDiv'
     bool   psNoDiagnostics = false;   // --ps-no-diagnostics: no '.hidden_streams' / '.tetTouch' grids, no '.caustic' file
+    bool   psPointValues = false;     // --point-values: the plain fields hold each cell centre's own values (dtfe/ps_grid_sweep.cc, point_raster.h)
+    bool   psGridSweep = false;       // DTFE(): this run goes in one sweep of the box, not in partitions (dtfe/ps_grid_sweep.cc)
     bool   psMap = false;             // --ps-map: the exact density and streams from the tetrahedra's edges (map_sweep.h)
     bool   psTetTouch = false;        // --ps-tet-touch: '.tetTouch' in a whole-box run too (psTetTouchOut)
     // '.tetTouch', the exact deposit's count of the tetrahedra touching each cell (a geometric diagnostic): a --grid-window
@@ -389,6 +392,9 @@ struct User_options
     int    psLatticeTiles;             // --ps-lattice-tiles T (0 = auto): with --ps-lattice-ids, IDs run tile by tile over T^3 tiles (N-GenIC/2LPTic with GlassTileFac T); 1 = plain order
     int    psCellStreams;              // --ps-cell-streams K: with lattice elements, each cell's streams (at most K) to .a_stream_n/.a_stream_rec (0 = off)
 #endif
+    bool   psAnnihilation = false;     // PS-DTFE --ps-annihilation: the annihilation signal in place of the fields (dtfe/ps_annihilation_run.cc)
+    double psAnnihilationError = 0.03; // --ps-annihilation-error: a cell's relative accuracy
+    double psAnnihilationCap = 1e5;    // --ps-annihilation-cap: the density a stream meets itself with at most, in mean densities (0: any)
     std::string psStackFile;           // PS-DTFE --ps-stack: the stack of the grid's planes to make in one sweep (dtfe/ps_stack_run.cc)
     int    psStackStatus = 0;          // ... and what became of it: the program's exit status
     bool   outputsAsMade = false;      // main: only the output files are wanted, so a run may write them as it makes them and return no grids
@@ -490,6 +496,7 @@ struct User_options
     int    threadId;       // thread id for parallel processes
     Real   totalTime;      // total CPU time used by the program
     std::string programOptions; // all program options supplied by the user
+    std::string fieldNames;     // the names given to '--field' (the default one without it), for the short log
     std::vector<std::string> commandTokens; // argv[1..] one token each, the short letters in their long names: the settings key of a partition checkpoint (partition_checkpoint.h)
     
     
@@ -504,6 +511,10 @@ struct User_options
     void helpInformation( po::options_description &visibleOptions, char *progName ); // print the detailed help and exit
     void shortHelp( char *progName ); // print the summary help and exit
     void printOptions(); // print the resolved configuration the run will use
+    void printShortOptions(); // ... in a few lines, for the short log ('--verbose 1')
+#ifdef PHASE_SPACE
+    void sayInitialPositions(bool const inSnapshot) const; // where they come from, when a file for them is given
+#endif
     std::string runModeLine() const; // its run mode line, which a run that changes the device prints again
     void updateFullBox(Box &newBox); // set 'boxCoordinates' and recompute 'fullBoxOffset'/'fullBoxLength'
     void updateEntries(size_t const noTotalParticles,

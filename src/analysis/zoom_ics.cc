@@ -565,11 +565,11 @@ int64_t zoom_block_sites(int64_t n, const ZoomRegion& region, const ZoomLevels& 
 // three grids of the block, the half-refined planes, the parent's three components and the distances, the tiles and their values
 double zoom_ics_memory_gb(int64_t n, const ZoomRegion& region, const ZoomLevels& levels, double particles) {
     const double side = double(zoom_block_sites(n, region, levels)) * levels.refine, parent = double(n);
-    return 1e-9 * (12. * side * side * side + 4. * side * parent * parent + 13. * parent * parent * parent + 32. * particles);
+    return (12. * side * side * side + 4. * side * parent * parent + 13. * parent * parent * parent + 32. * particles) / gb::kMemory;
 }
 
 ZoomIcsInfo write_zoom_ics(const ZoomParent& p, const ZoomRegion& region, const ZoomTiles& tiles, const ZoomIcs& how,
-                           const std::function<void(const std::string&)>& say) {
+                           const RunLines& say) {
     ZoomIcsInfo info;
     const int64_t n = p.n;
     const int m = how.levels.refine;
@@ -581,7 +581,7 @@ ZoomIcsInfo write_zoom_ics(const ZoomParent& p, const ZoomRegion& region, const 
     b.sites = zoom_block_sites(n, region, how.levels);
     for (size_t c = 0; c < 3; ++c) b.lo[c] = b.sites == n ? 0 : region.lo[c] - (b.sites - region.size[c]) / 2;
     const size_t side = b.side();
-    say("  refining a block of " + std::to_string(b.sites) + "^3 parent sites (" + g4(double(b.sites) * h) + " Mpc/h) to " +
+    say.detail("  refining a block of " + std::to_string(b.sites) + "^3 parent sites (" + g4(double(b.sites) * h) + " Mpc/h) to " +
         std::to_string(side) + "^3");
 
     // ---- file

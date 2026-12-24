@@ -138,9 +138,9 @@ Fourier3D::Fourier3D(const Grid<float>& g, double keep)
         if (reach < n / 2) first_left_out_ = std::min(first_left_out_, 2.0 * M_PI * double(reach + 1) / double(n));
 }
 
-template <class Rows>
-void Fourier3D::rows_of(const RowFactor& factor, bool imaginary, bool last, const Rows& rows) {
-    const int64_t nk1 = int64_t(k1_.size());
+template <class Need, class Rows>
+void Fourier3D::rows_of(const RowFactor& factor, bool imaginary, bool last, int64_t reach, const Need& need, const Rows& rows) {
+    const int64_t nk1 = int64_t(k1_.size()), h = std::min(h_ - 1, reach) + 1, reach0 = std::min(reach0_, reach);
     if (!spec_.data()) throw std::logic_error("Fourier3D: the spectrum was used up");
     if (!last && !work_.data()) work_ = AlignedArray<double>(size_t(n0_ * nk1 * 2 * h_));
     double* const from = spec_.data();
@@ -148,6 +148,8 @@ void Fourier3D::rows_of(const RowFactor& factor, bool imaginary, bool last, cons
     const size_t len = size_t(std::max({n0_, n1_, n2_}) * P);
     const double scale = 1.0 / (double(n0_) * double(n1_) * double(n2_));
     const int64_t blocks = (h_ + kModes - 1) / kModes;
+    // (a row of the middle axis's mode that 'reach' leaves out)
+    const auto beyond = [&](int64_t q) { return std::min(k1_[size_t(q)], n1_ - k1_[size_t(q)]) > reach; };
 #pragma omp parallel
     {
         AlignedArray<double> xa(len), wa(len), layer(size_t(2 * h_ * n1_)), part(size_t(n0_ * 2 * kModes));
@@ -155,12 +157,13 @@ void Fourier3D::rows_of(const RowFactor& factor, bool imaginary, bool last, cons
         double* const im = re + h_ * n1_;
 #pragma omp for schedule(dynamic, 1)
         for (int64_t t = 0; t < nk1 * blocks; t++) {
-            const int64_t q = t / blocks, k0 = (t % blocks) * kModes, m = std::min(kModes, h_ - k0);
+            const int64_t q = t / blocks, k0 = (t % blocks) * kModes, m = std::min(kModes, h - k0);
+            if (m <= 0 || beyond(q)) continue;
             double* const p = part.data();
             for (int64_t i = 0; i < n0_; i++) {
                 double* const pr = p + i * 2 * kModes;
                 double* const pi = pr + kModes;
-                if (std::min(i, n0_ - i) > reach0_) {
+                if (std::min(i, n0_ - i) > reach0) {
                     std::fill_n(pr, 2 * kModes, 0.0);
                     continue;
                 }
@@ -194,11 +197,13 @@ void Fourier3D::rows_of(const RowFactor& factor, bool imaginary, bool last, cons
         }
 #pragma omp for schedule(dynamic, 1)
         for (int64_t i = 0; i < n0_; i++) {
-            for (int64_t k = 0; k < h_; k += W) {
-                const int w = int(std::min<int64_t>(W, h_ - k));
+            if (!need(i, int64_t(0), n1_)) continue;
+            for (int64_t k = 0; k < h; k += W) {
+                const int w = int(std::min<int64_t>(W, h - k));
                 double* const x = xa.data();
                 std::fill_n(x, P * n1_, 0.0);
                 for (int64_t q = 0; q < nk1; q++) {
+                    if (beyond(q)) continue;
                     const double* const a = row(to, i, q);
                     std::copy_n(a + k, w, x + P * k1_[size_t(q)]);
                     std::copy_n(a + h_ + k, w, x + P * k1_[size_t(q)] + W);
@@ -213,9 +218,10 @@ void Fourier3D::rows_of(const RowFactor& factor, bool imaginary, bool last, cons
             // two half spectra as one complex line's: a + i b
             for (int64_t j0 = 0; j0 < n1_; j0 += P) {
                 const int64_t have = std::min(P, n1_ - j0);
+                if (!need(i, j0, have)) continue;
                 double* const x = xa.data();
                 std::fill_n(x, P * n2_, 0.0);
-                for (int64_t k = 0; k < h_; k++) {
+                for (int64_t k = 0; k < h; k++) {
                     double r[P] = {}, s[P] = {};
                     std::copy_n(re + k * n1_ + j0, have, r);
                     std::copy_n(im + k * n1_ + j0, have, s);
@@ -238,12 +244,13 @@ void Fourier3D::rows_of(const RowFactor& factor, bool imaginary, bool last, cons
 }
 
 void Fourier3D::inverse(const RowFactor& factor, float* out, bool imaginary, bool last) {
-    rows_of(factor, imaginary, last, [&](int64_t i, int64_t j0, int64_t have, const double* r) {
+    const auto all = [](int64_t, int64_t, int64_t) { return true; };
+    rows_of(factor, imaginary, last, kEveryMode, all, [&](int64_t i, int64_t j0, int64_t have, const double* r) {
         lines_out<P>(r, n2_, have, out + (i * n1_ + j0) * n2_, n2_);
     });
 }
 
-std::vector<double> Fourier3D::at_cells(const RowFactor& factor, const std::vector<Cell>& cells) {
+std::vector<double> Fourier3D::at_cells(const RowFactor& factor, const std::vector<Cell>& cells, int64_t reach) {
     // the cells of each row (i, j)
     std::vector<int64_t> start(size_t(n0_ * n1_) + 1, 0), list(cells.size());
     for (const Cell& c : cells) start[size_t(c[0] * n1_ + c[1]) + 1]++;
@@ -251,13 +258,36 @@ std::vector<double> Fourier3D::at_cells(const RowFactor& factor, const std::vect
     std::vector<int64_t> at(start.begin(), start.end() - 1);
     for (size_t c = 0; c < cells.size(); c++) list[size_t(at[size_t(cells[c][0] * n1_ + cells[c][1])]++)] = int64_t(c);
     std::vector<double> out(cells.size());
-    rows_of(factor, false, false, [&](int64_t i, int64_t j0, int64_t have, const double* r) {
+    const auto any = [&](int64_t i, int64_t j0, int64_t have) {
+        return start[size_t(i * n1_ + j0 + have)] > start[size_t(i * n1_ + j0)];
+    };
+    rows_of(factor, false, false, reach, any, [&](int64_t i, int64_t j0, int64_t have, const double* r) {
         for (int64_t l = 0; l < have; l++)
             for (int64_t q = start[size_t(i * n1_ + j0 + l)]; q < start[size_t(i * n1_ + j0 + l) + 1]; q++) {
                 const size_t c = size_t(list[size_t(q)]);
                 out[c] = r[P * cells[c][2] + l];
             }
     });
+    return out;
+}
+
+std::vector<double> Fourier3D::square_by_reach() {
+    if (!spec_.data()) throw std::logic_error("Fourier3D: the spectrum was used up");
+    const int64_t nk1 = int64_t(k1_.size()), len = std::max({n0_, n1_, n2_}) / 2 + 1;
+    std::vector<double> layer(size_t(n0_ * len), 0.0), out(static_cast<size_t>(len), 0.0);
+#pragma omp parallel for schedule(static)
+    for (int64_t i = 0; i < n0_; i++) {
+        double* const s = &layer[size_t(i * len)];
+        for (int64_t q = 0; q < nk1; q++) {
+            const int64_t j = k1_[size_t(q)], least = std::max(std::min(i, n0_ - i), std::min(j, n1_ - j));
+            const double* const a = spec_.data() + (i * nk1 + q) * 2 * h_;
+            for (int64_t k = 0; k < h_; k++)
+                s[std::max(least, k)] += (k == 0 || 2 * k == n2_ ? 1.0 : 2.0) * (a[k] * a[k] + a[h_ + k] * a[h_ + k]);
+        }
+    }
+    const double total = double(n0_) * double(n1_) * double(n2_);
+    for (int64_t i = 0; i < n0_; i++)
+        for (int64_t m = 0; m < len; m++) out[size_t(m)] += layer[size_t(i * len + m)] / total / total;
     return out;
 }
 

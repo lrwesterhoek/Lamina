@@ -34,11 +34,13 @@
 #define PS_POINT_EVAL_HEADER
 
 #include <functional>
+#include <memory>
 #include <string>
 #include <vector>
 
 struct User_options;
 struct Particle_data;
+struct PSFlatPartition;
 
 // True once psPointEvalInit() has loaded query points (i.e. --sample-points is active).
 bool psPointEvalActive();
@@ -47,6 +49,10 @@ bool psPointEvalActive();
 // point bucket index. Call once, after the run options (region, averageDensity, periodic)
 // are final and before any interpolation.
 void psPointEvalInit(User_options &userOptions);
+
+// PS-DTFE, 3D: the points in a flat partition's tetrahedra (ps_flat_partition.h: made with 'keep'), as a run that tessellates with
+// CGAL evaluates them from its tessellation. False, with why, when that partition must go to CGAL.
+bool psPointEvalFlat(PSFlatPartition const &partition, User_options &partitionOptions, std::string &why);
 
 // Sorts each point's accumulated stream records (density descending) and reduces them to the
 // per-point outputs: total density, mean velocity over the streams, velocity dispersion tensor,
@@ -75,11 +81,13 @@ void psServeRedirectStdout();
 // --serve with --partition: a composite server of partition tessellations (ps_serve.cc). DTFE() calls Begin once,
 // AddPartition once per partition (concurrent OpenMP threads are fine: each writes its own slot), then Run.
 // selectParticles is called only when the tessellation must be built; ownLo/ownHi are the standard binary's owned
-// Eulerian box (null in PS-DTFE).
+// Eulerian box (null in PS-DTFE). flatPartition ('--flat-mesh', PS-DTFE): the partition tessellated without CGAL's structures, for
+// its flat mesh (null where that way does not take it, and why).
 void psServeCompositeBegin(User_options const &userOptions, int totalPartitions);
 void psServeCompositeAddPartition(int index, User_options &partOptions,
                                   std::function<void(std::vector<Particle_data>&)> const &selectParticles,
-                                  double const *ownLo, double const *ownHi);
+                                  double const *ownLo, double const *ownHi,
+                                  std::function<std::shared_ptr<PSFlatPartition>(User_options&, std::string&)> const &flatPartition = nullptr);
 [[noreturn]] void psServeCompositeRun(User_options &userOptions);
 
 // Standard binary, PARTITIONED point evaluation (composite '--serve' and a batch '--sample-points' run with
@@ -112,6 +120,17 @@ bool psOccupancyWindowCrop(User_options &partOpts, User_options const &mainOpts)
 bool psTessellationCached(User_options const &opts);
 // ... and is its occupancy map there, valid for these inputs (the window load needs it written already)?
 bool psOccupancyMapPresent(User_options const &opts);
+
+// '--flat-mesh' in a grid run (ps_flat_mesh.h, ps_serve.cc): whether partition 'opts' leaves its flat mesh in the tessellation
+// cache; whether the cache holds it already, whole and in the present format; and the writers, from a flat partition or (declared
+// with the workers, triangulation.cpp) from CGAL's tessellation: false, with why, when it was not written.
+bool psKeepsFlatMesh(User_options const &opts);
+bool psFlatMeshPresent(User_options const &opts);
+bool psWriteFlatPartition(PSFlatPartition const &partition, User_options &opts, std::string &why);
+// what the partitions of this run left there: files written, files not written, the first reason (reset: also zeroes them)
+void psFlatMeshesWritten(int &written, int &refused, std::string &why, bool reset = false);
+// ... leaving 'bytes' of the disk that 'dir' lies on free for the run's own files
+void psFlatMeshReserve(std::string const &dir, double bytes);
 
 // The deposit passes since the last reset that were meant for the GPU and ran on the CPU instead (ps_interpolation.cc);
 // reset = true also zeroes the count. DTFE() reports it after the loop (the partition loop's threads run at verbose 0).

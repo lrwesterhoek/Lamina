@@ -3,11 +3,12 @@ A random displacement field moves a 32^3 lattice of particles; its larger and sm
 earlier snapshots, a cloud-in-cell grid each. Checked for every snapshot: the basins (steepest descent of the smoothed
 contrast), each void's heir, who lives on in it, the shares and volumes, the core's volume change, shift and contrast, the
 classes and their counts; the same table from 1 and 4 threads and from particles in another order; the reference
-snapshot in the middle; the numbers of the figures (ages, surroundings, shares by size and surroundings, the maps' slab)
+snapshot in the middle; the numbers of the figures (ages, surroundings, walls, shares by size, surroundings and walls, the maps' slab)
 and plot_void_basins.py drawing them; particles missing from a snapshot; the refusals.
 Usage:  python3 tests/py_lamina_basins_test.py      (exit 0 = pass; needs ./lamina, h5py, numpy, scipy)"""
 import json
 import os
+import shutil
 import subprocess
 import sys
 from pathlib import Path
@@ -64,11 +65,11 @@ SNAPS = {"010": (0.5, 1.2), "020": (1.0, 2.2), "030": (2.0, 3.2), "040": (4.0, 4
 POS = {s: np.mod(lattice + amp * psi, BOX) for s, (_, amp) in SNAPS.items()}
 
 
-def write(root, order=None, drop=None):
+def write(root, order=None, drop=None, first=1):
     for s, (a, _) in SNAPS.items():
         d = root / f"snapdir_{s}"
         d.mkdir(parents=True, exist_ok=True)
-        ids = np.arange(N**3, dtype=np.uint32) + 1
+        ids = np.arange(N**3, dtype=np.uint64) + np.uint64(first)
         o = np.arange(N**3) if order is None else order(s)
         if drop and s == drop:
             o = o[:-1000]
@@ -160,7 +161,7 @@ def reference(ref, sigma=SIGMA, core_radius=CORE):
             cls = np.where(heir < 0, 4, np.where(d0.ravel()[r0] >= 0, 3, 0))
         out[s] = dict(heir=heir, lives_in=into, volume_ratio=ratio, core_volume=cv, core_delta=at, cls=cls,
                       core_share=np.where(nc > 0, pair.max(1) / np.maximum(nc, 1), np.nan),
-                      matter_share=np.where(heir >= 0, given / np.bincount(own, minlength=nv), np.nan),
+                      matter_share=np.where(heir >= 0, given / np.maximum(np.bincount(own, minlength=nv), 1), np.nan),
                       core_shift_mpc=np.linalg.norm(m, axis=1))
     return dict(n=nv, pos=cen, delta=d0.ravel()[r0], n_core=nc, volume=np.bincount(l0) * (BOX / G) ** 3), out
 
@@ -189,7 +190,15 @@ def figure_numbers(t, at, ref, sigma):
 
     def shares(c):
         return [(c == 2).mean(), (c == 3).mean(), np.isin(c, (2, 3)).mean()]
-    for by, x in (("size", radius[voids]), ("surroundings", t["surroundings"][voids])):
+    # the way out of each void, as 'lamina void-tree' has it (py_lamina_void_tree_test.py checks that by flooding)
+    p = subprocess.run([str(LAMINA), "void-tree", str(TMP / f"a/snapdir_{ref}"), "-o", str(TMP / "tree.h5"), "--smooth-mpc", str(sigma),
+                        "--max-wall", "1000"], capture_output=True, text=True)
+    tree = table(TMP / "tree.h5")[0]
+    ratio = tree["ratio"]
+    test("wall", p.returncode == 0 and all(np.array_equal(t[a], tree[b], equal_nan=a == "wall") for a, b in (
+        ("wall", "wall"), ("wall_parent", "parent"), ("wall_across", "across"), ("delta", "delta")))
+        and np.allclose(t["wall_height"], np.where(np.isinf(ratio), ratio[np.isfinite(ratio)].max(initial=1), ratio) - 1, atol=1e-6))
+    for by, x in (("size", radius[voids]), ("surroundings", t["surroundings"][voids]), ("wall", t["wall_height"][voids])):
         edges = t[f"{by}_bin_edges"]
         nb = len(edges) - 1
         test(f"{by} edges", nb == np.clip(voids.sum() // 20, 1, 6) and np.allclose(edges, np.quantile(x, np.linspace(0, 1, nb + 1))))
@@ -218,7 +227,7 @@ def figure_numbers(t, at, ref, sigma):
         test(f"snap{s}_map", np.allclose(t[f"snap{s}_map"], slab, rtol=1e-5))
     plane = basins(ref, sigma)[2].reshape(G, G, G)[min(G - 1, int(x0 / BOX * G))]
     alike = (t["map_basin"] == plane).mean()                 # (without the crumbs)
-    test(f"map_basin ({alike:.2f})", alike > 0.8 and set(np.unique(t["map_basin"])) <= {-1, *np.unique(plane)})
+    test(f"map_basin ({alike:.2f})", alike > 0.96 and set(np.unique(t["map_basin"])) <= {-1, *np.unique(plane)})
     return bad
 
 
@@ -227,7 +236,7 @@ rc, log = run(paths, TMP / "a.h5", "--threads", "4")
 check("lamina basins on four snapshots exits 0", rc == 0, log[-600:])
 if rc == 0:
     seen = np.zeros(5, int)
-    for ref, tab, sigma, core in (("010", "a.h5", SIGMA, CORE), ("020", "a2.h5", SIGMA, CORE), ("010", "a3.h5", 2.0, 1.0)):
+    for ref, tab, sigma, core in (("010", "a.h5", SIGMA, CORE), ("020", "a2.h5", SIGMA, CORE), ("010", "a3.h5", 2.0, 1.0), ("010", "a4.h5", 1.2, 1.5)):
         if tab != "a.h5":
             rc, log = run(paths, TMP / tab, "--ref-snap", ref, sigma=sigma, core=core)
         t, at = table(TMP / tab)
@@ -237,7 +246,9 @@ if rc == 0:
               and np.allclose(t["volume_mpc3"], want["volume"]) and np.array_equal(t["n_core"], want["n_core"]) and at["ref"] == list(SNAPS).index(ref),
               f"{len(t['delta'])} {want['n']}")
         bad = figure_numbers(t, at, ref, sigma)
-        check("  what the figures show: ages, surroundings, shares by size and by surroundings, the slab of the maps", not bad, str(bad))
+        bins = len(t["wall_bin_count"])
+        check("  what the figures show: ages, surroundings, walls, shares by size, surroundings and walls, the slab of the maps "
+              f"({bins} bin{'s' * (bins > 1)})", not bad and (bins == 6) == (tab == "a4.h5"), str(bad))
         for i, s in enumerate(SNAPS):
             got = {k: t[f"snap{i}_{k}"] for k in snaps[s]}
             bad = [k for k, v in snaps[s].items() if not (np.array_equal(got[k], v) if v.dtype.kind == "i" else
@@ -256,17 +267,40 @@ if rc == 0:
                         str(TMP / "a3.h5"), "--labels", "one", "the other", "--out", str(TMP / "figs")], capture_output=True, text=True,
                        env=dict(os.environ, MPLBACKEND="Agg"))
     drawn = {f.name for f in (TMP / "figs").glob("*.p*")}
-    want = {f"{n}.{e}" for n in ("voids_gone_over_time", "voids_gone_by_size", "voids_merged_or_crushed", "voids_that_will_go")
+    want = {f"{n}.{e}" for n in ("voids_gone_over_time", "voids_gone_by_size", "voids_gone_by_wall", "voids_merged_or_crushed", "voids_that_will_go")
             for e in ("png", "pdf")}
     check("plot_void_basins.py draws the tables, each figure as a PNG and a PDF", p.returncode == 0 and want <= drawn,
           p.stderr[-600:] + str(sorted(drawn)))
+    shutil.copy(TMP / "a.h5", TMP / "old.h5")
+    with h5py.File(TMP / "old.h5", "r+") as f:
+        for k in [k for k in f if "wall" in k]:
+            del f[k]
+    for tabs in (["--table", "old.h5"], ["--table", "a.h5", "--beside-table", "old.h5"]):
+        p = subprocess.run([sys.executable, str(REPO / "python/plot/plot_void_basins.py"), *(str(TMP / q) if q.endswith("h5") else q for q in tabs),
+                            "--out", str(TMP / "figs")], capture_output=True, text=True, env=dict(os.environ, MPLBACKEND="Agg"))
+        check(f"  {' '.join(tabs)}, from before the walls were in it: every figure but theirs", p.returncode == 0
+              and not (TMP / "figs/voids_gone_by_wall.png").exists() and (TMP / "figs/voids_that_will_go.png").exists(), p.stderr[-600:])
     sys.path[:0] = [str(REPO / "python"), str(REPO / "python/plot")]
     import plot_void_basins as pb
     axes, save = set(), pb.style.save_figure
     pb.style.save_figure = lambda fig, path, **kw: axes.add((fig.axes[0].get_xlabel()[0], fig.axes[0].get_ylabel()[0]))
     pb.maps(pb.Fates(pb.lamina.read_table(TMP / "a.h5")), TMP)
+    kept = []
+    pb.style.save_figure = lambda fig, path, **kw: kept.append(fig.axes[0].lines[0].get_data())
+    walls = pb.lamina.read_table(TMP / "a4.h5")
+    pb.by_wall([pb.Fates(walls)], TMP)
+    check("  voids_gone_by_wall: the walls in per cent of the centre's density, the shares of those bins",
+          np.allclose(kept[0], (100 * walls["wall_bin_median"], walls["snap3_share_by_wall"][:, 2])), str(kept))
     pb.style.save_figure = save
     check("  the maps are cuts across x: y and z on their axes", axes == {("y", "z")}, str(axes))
+
+    # hardly smoothed, the emptiest voids are far below a hundredth of the mean density
+    rc, log = run(paths, TMP / "empty.h5", "--ref-snap", "040", sigma=0.4)
+    p = subprocess.run([str(LAMINA), "void-tree", paths[3], "-o", str(TMP / "empty_tree.h5"), "--smooth-mpc", "0.4"], capture_output=True, text=True)
+    t, tree = table(TMP / "empty.h5")[0], table(TMP / "empty_tree.h5")[0]
+    ok = np.isfinite(tree["ratio"])
+    check("  empty voids: the walls against a centre of 1e-6 at least, as 'lamina void-tree' has them", rc == p.returncode == 0
+          and (tree["delta"] < -0.99).sum() > 100 and np.allclose(t["wall_height"][ok], tree["ratio"][ok] - 1, rtol=1e-6, atol=1e-6), log[-300:])
 
     def same(a, b):
         x, y = table(a)[0], table(b)[0]
@@ -280,6 +314,22 @@ if rc == 0:
     short = write(TMP / "c", drop="010")
     rc, log = run(short, TMP / "c.h5")
     check("particles absent from the reference snapshot are left out and said", rc == 0 and "1000 particles are not in snapshot 010" in log, log[-400:])
+    far = write(TMP / "d", first=2**40 + 5, order=lambda s: np.random.default_rng(int(s)).permutation(N**3))
+    rc, log = run(far, TMP / "d.h5", "--chunk", "7000")
+    check("IDs that do not run from 1 to the number of particles: the same table", rc == 0 and same(TMP / "a.h5", TMP / "d.h5"), log[-300:])
+    # a particle stored twice: one ID, followed as often as it is met, also in the reference snapshot itself
+    t, at = table(TMP / "a.h5")
+    v = int(np.argmin(np.where(t["n_core"] >= 10, t["n_core"], N**3)))
+    e = POS["010"] - t["pos_mpc"][v]
+    e -= BOX * np.round(e / BOX)
+    inside = int(np.argmin((e**2).sum(1)))
+    twice = write(TMP / "e", order=lambda s: np.r_[np.arange(N**3), inside] if s == "010" else np.arange(N**3))
+    rc, log = run(twice, TMP / "e.h5")
+    t2, _ = table(TMP / "e.h5")
+    n = t["n_core"][v]
+    check("a particle stored twice in the reference snapshot counts once in its core, twice in what the core holds",
+          rc == 0 and np.array_equal(t2["n_core"], t["n_core"]) and abs(t2["snap0_core_share"][v] - (n + 1) / n) < 1e-12
+          and np.array_equal(np.delete(t2["snap0_core_volume"], v), np.delete(t["snap0_core_volume"], v), equal_nan=True), log[-300:])
     rc, log = run(paths, TMP / "x.h5", "--ref-snap", "050")
     check("refused: a --ref-snap that is none of the outputs", rc == 1 and "none of the outputs" in log, log)
     rc, log = run(paths[:1], TMP / "x.h5")

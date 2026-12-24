@@ -117,7 +117,7 @@ def cache_inventory(root=None, keep_mpc=(), keep_cells=()):
         fp = int(m['fp'])
         why = None
         if m['sig'] in cells_ok and fp == int(fp0):
-            why = "production smoothing" if m['sig'] == f"{float(sig0):g}" else f"--smooth {m['sig']} (cells)"
+            why = "the standard smoothing" if m['sig'] == f"{float(sig0):g}" else f"--smooth {m['sig']} (cells)"
         else:
             for sim in sims:
                 box = config.SIMULATION_BOX_MPC.get(sim)
@@ -319,7 +319,7 @@ def move_cache(dest, yes=False, src=None, users=None, setting_file=None):
     setting_file = Path(config.cache_setting_file() if setting_file is None else setting_file)
     print(f"Pipeline cache {src}" + ("" if src.is_dir() else " (absent)") + f" -> {dest}")
     if os.environ.get('LAMINA_ANALYSIS_CACHE'):
-        print("  note: LAMINA_ANALYSIS_CACHE is set in this shell; it overrides the recorded setting wherever it is set")
+        print("  note: LAMINA_ANALYSIS_CACHE is set in this shell and comes before the recorded setting")
     src_r = src.resolve()
     if dest == src_r:
         print("  the cache is already there" + ("; recorded as the setting" if yes else ""))
@@ -369,7 +369,7 @@ def move_cache(dest, yes=False, src=None, users=None, setting_file=None):
     users = cache_users() if users is None else users
     if users:
         why.append("the cache may be in use by: " + "; ".join(f"pid {pid} {what}" for pid, what in users)
-                   + " (let them finish, close the launcher, then move)")
+                   + " (let them finish, close Lamina, then move)")
     print(f"  {len(items)} entr{'y' if len(items) == 1 else 'ies'}, {_human(total)}; the setting goes to {setting_file}")
     if why:
         print("  !! " + ("refused: " if yes else "it would be refused now: ") + "; ".join(why))

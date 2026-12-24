@@ -21,7 +21,7 @@
 
 #include "cli.h"
 #include "grid_input.h"
-#include "ndfilter.h"
+#include "smooth3d.h"
 #include "spectral.h"
 #include "table_io.h"
 #include "tools.h"
@@ -62,10 +62,9 @@ int run_environment(int argc, char** argv) {
     InputOverrides ov;
     po::options_description opts(
         "lamina environment <output> -o <table.h5> [options]\n\n"
-        "Void-in-void versus void-in-cloud: each distinct well-resolved void of the output's catalogue measured by "
-        "every criterion its grids allow (the mean radial velocity of the 2-3 R_v shell, the smoothed density contrast "
-        "within 3 R_v, the raw one within --factor R_v), typed by --criterion, with the void-in-cloud fraction and its "
-        "bootstrap band, the criteria's agreement and each type's sizes, depths and shapes.\n\nOptions");
+        "Void-in-void against void-in-cloud: each distinct well-resolved void typed by its surroundings (--criterion), with "
+        "the fraction of each type, their sizes, depths and shapes, and how far the criteria agree.\n\n"
+        "Options");
     opts.add_options()
         ("help,h", "this help")
         ("out,o", po::value(&out), "the table to write (HDF5)")
@@ -73,8 +72,9 @@ int run_environment(int argc, char** argv) {
         ("factor", po::value(&factor), "the raw density criterion's radius in R_v (default 2)")
         ("definition", po::value(&definition), "which R_v: crossing (default), delta08 or ridge")
         ("keep-overlaps", po::bool_switch(&keep_overlaps), "every resolved void with a radius, not only the distinct ones")
-        ("centres", po::value(&centres_file), "measure these voids instead: a text file of 'fx fy fz r_v_mpc [match_mpc]' lines (box fractions, Mpc); an R_v of nan takes the R_v of the catalogue's void nearest the centre, if within match_mpc")
-        ("match-frac", po::value(&match_frac), "with --centres: the match distance, as a fraction of the box, of a line without match_mpc (default: no match)")
+        ("centres", po::value(&centres_file), "measure these voids instead: a file of 'fx fy fz r_v_mpc [match_mpc]' lines; r_v "
+                                              "nan: the nearest catalogue void's")
+        ("match-frac", po::value(&match_frac), "with --centres: match_mpc for lines without one, as a fraction of the box")
         ("n-boot", po::value(&n_boot), "bootstrap resamples of the void-in-cloud fraction (default 1000)")
         ("seed", po::value(&seed), "the bootstrap's random seed (default 0)")
         ("threads", po::value(&threads), "threads (default: all cores)");
@@ -204,7 +204,7 @@ int run_environment(int argc, char** argv) {
         }
         const int kp = blocks_that_fit(in, o, 4.0 + (use_smoothed ? 4.0 : 0.0) + (has_vel ? 12.0 : 0.0));
         if (!kp) {
-            say("lamina environment: " + in.root + ": the grids do not fit in 60% of the RAM; give --memory-gb");
+            say("lamina environment: " + in.root + ": the grids do not fit in " + plan_room_text(o) + ": give a larger --memory-gb");
             return 1;
         }
         const double cell = in.frame.cell_mpc * kp;
@@ -213,7 +213,7 @@ int run_environment(int argc, char** argv) {
         if (use_smoothed) {
             smoothed = density;
             density_contrast_inplace(smoothed);
-            gaussian_filter(smoothed, sigma_cells_at(in, o, sigma_mpc, kp), Edge::wrap);
+            gaussian_smooth(smoothed, sigma_cells_at(in, o, sigma_mpc, kp), Edge::wrap);
             for (auto& v : smoothed.v) v = v + 1.0f;
         }
         VecGrid velocity = has_vel ? read_velocity(in, kp) : VecGrid{};
@@ -380,7 +380,7 @@ int run_environment(int argc, char** argv) {
         tw.close();
         say("lamina environment: " + std::to_string(vic.size()) + " voids, " + std::to_string(n_s) + " void-in-cloud, " +
             std::to_string(int64_t(vic.size()) - n_s) + " void-in-void: f_vic = " + fmt_g(f[0], 4) + " [" + fmt_g(f[1], 4) +
-            ", " + fmt_g(f[2], 4) + "] by " + criterion + (env.dropped ? " (" + std::to_string(env.dropped) + " beyond the wrap rule)" : "") +
+            ", " + fmt_g(f[2], 4) + "] by " + criterion + (env.dropped ? " (" + std::to_string(env.dropped) + " too large for the box)" : "") +
             " -> " + out);
         return 0;
     } catch (const std::exception& e) {

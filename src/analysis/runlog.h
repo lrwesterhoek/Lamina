@@ -15,6 +15,8 @@
 
 #include <boost/json.hpp>
 
+#include "run_times.h"
+
 namespace lamina::runlog {
 
 namespace json = boost::json;
@@ -28,9 +30,6 @@ inline const char* const kGpuRetryCauses[4] = {"innocent", "timeout", "oom", "ot
 inline constexpr const char* kProgressSuffix = ".runlog.progress";
 inline constexpr const char* kLockSuffix = ".runlog.lock";
 inline constexpr const char* kCheckpointSuffix = ".runlog.checkpoint";
-// The launcher's start-over control, as the notes name it.
-inline constexpr const char* kStartOverHint =
-    "'Start over' on the Grids or Pipeline tab (LAMINA_RESUME=0, both run scripts)";
 
 // ---- text as Python's str and json modules handle it
 bool py_space(char c);
@@ -49,21 +48,22 @@ std::string expand_user(const std::string& p);                 // os.path.expand
 // else '<prefix>.runlog.failed'
 void finish_runlog(const std::string& part, int rc);
 // a short command's (exit status, stdout), stderr dropped; nullopt when it cannot start or outlasts 'timeout' s
-// (killed then)
-std::optional<std::pair<int, std::string>> capture(const std::vector<std::string>& argv, double timeout);
+// (killed then). env: 'NAME=value' entries, else this program's environment
+std::optional<std::pair<int, std::string>> capture(const std::vector<std::string>& argv, double timeout,
+                                                   const std::vector<std::string>* env = nullptr);
 
 // ---- files of a run going, names, durations, progress
 bool is_run_file(const std::string& name);
 std::string log_prefix(const std::string& name);               // 'ps_output.runlog.failed' -> 'ps_output'
 std::optional<double> parse_duration(std::string_view text);   // '1h 2m 3s' -> seconds
-std::string format_duration(std::optional<double> seconds);    // '1h 05m' / '3m 07s' / '12s' / '—'
+std::string format_duration(std::optional<double> seconds);    // '1 h 05 min' / '3 min 07 s' / '12 s' / '—'
 // A time (s since the epoch) in local time, as datetime.fromtimestamp(t).strftime(fmt) writes it.
 std::string local_time_text(double t, const char* fmt = "%Y-%m-%d %H:%M");
 std::optional<bool> pid_alive(const json::value& pid);         // nullopt: cannot say
 std::optional<bool> dtfe_pid_alive(const json::value& pid);    // alive AND a DTFE / PS-DTFE binary
 std::optional<json::object> read_progress(const std::string& path);   // the sidecar with 'state' added
 std::string progress_text(const json::object* d);
-std::string retries_text(int64_t total, const json::value* by_cause);
+std::string retries_text(int64_t total);
 // The device a run's header names in text[pos, endpos): 'cpu', 'gpu' or ''.
 std::string read_device(std::string_view text, size_t pos = 0, size_t endpos = std::string_view::npos);
 
@@ -71,6 +71,7 @@ std::string read_device(std::string_view text, size_t pos = 0, size_t endpos = s
 struct RunRecord {
     std::string path;                      // the log read (the log of record, or the attempt's when there is none)
     std::string sim;                       // '' for a custom-snapshot run
+    std::string kind;                      // of the simulation: runs::kind_key ('' with no sim)
     std::optional<int64_t> snap;
     std::string prefix;
     std::string binary;                    // PS-DTFE | DTFE (-2d, -double; '' when unknown)
@@ -86,7 +87,10 @@ struct RunRecord {
     std::optional<double> finished;        // the log's modification time (s since the epoch): when the run ended
     int64_t gpu_retries = 0;
     std::vector<std::pair<std::string, int64_t>> gpu_retries_by_cause;
-    std::optional<double> wall_seconds, peak_rss_gb, footprint_gb;
+    std::optional<double> wall_seconds, peak_rss_gb, footprint_gb, planned_gb;   // (planned: the program's own figure)
+    std::string engine, machine;           // the summary's lines ('' in an older log); these four are not in to_json()
+    int64_t particles = 0, points = 0;     // read from the snapshot, and the slice's or point file's (0: not said)
+    bool shortened = false;                // resumed, or with tessellations from the cache: no whole run's wall time
     bool ok = false;                       // reached the summary without an ERROR block, in a '.runlog'
     std::vector<std::string> outputs;
     // A later run under this name that left no log of record: 'failed', 'running', 'killed', 'partial' (no process
@@ -117,28 +121,30 @@ struct RunRecord {
     std::vector<std::string> fields() const;
     std::string merge() const;
     std::string run_mode() const;
+    std::string method() const;            // method_text of its command
     std::string options_text() const;
     json::object settings() const;         // the Grids-tab settings the run used, as far as its command shows them
     std::string checkpoint_dir() const;
     std::vector<std::string> log_files() const;
     int64_t size_bytes() const;
-    json::object to_json() const;          // every field above, and the derived ones
+    json::object to_json() const;          // every field above but kind, and the derived ones
 };
 
-RunRecord parse_runlog(const std::string& path, const std::string& sim = "", std::optional<int64_t> snap = {});
+// (kind '': of the simulation the log lies in, else as 'sim' says)
+RunRecord parse_runlog(const std::string& path, const std::string& sim = "", std::optional<int64_t> snap = {}, const std::string& kind = "");
 bool older_log(const std::string& path, size_t nbytes = 65536);
 std::vector<std::string> run_inputs(const RunRecord& rec);
-std::optional<json::object> custom_settings(const RunRecord& rec);
+std::optional<json::object> custom_settings(const RunRecord& rec);     // the settings file beside the log of a run on a file of one's own
 // a void candidate's density grid ('' when none): the first output ending .a_den or .den
 std::string density_output(const RunRecord& rec);
 // Every run under the data root (<family>/<sim>/snapdir_NNN or <sim>/snapdir_NNN) and in the extra directories, one
 // per output prefix with any of the three log names, newest first.
 std::vector<RunRecord> scan_runs(const std::string& root, const std::vector<std::string>& extra_dirs = {});
 bool void_candidate(const RunRecord& rec);
-// a finished 3D run with a velocity grid: the Runs tab's 'Write mean-field grids' ('lamina meanfield' on it; standard
+// a finished 3D run with a velocity grid: the Runs tab's 'Make missing files…' ('lamina meanfield' on it; standard
 // DTFE for the optional fields only)
 bool meanfield_candidate(const RunRecord& rec);
-// a finished 3D run with a density grid: the Runs tab's 'Make fast-read copies' (lamina coarse and lamina bricks)
+// a finished 3D run with a density grid: the Runs tab's 'Make missing files…' (lamina coarse and lamina bricks)
 bool copies_candidate(const RunRecord& rec);
 // its output '<dir>/<prefix>'
 std::string output_root(const RunRecord& rec);
@@ -147,20 +153,31 @@ using Note = std::pair<std::string, std::string>;     // (level, message)
 std::optional<Note> attempt_note(const RunRecord& rec);
 std::vector<Note> stale_reasons(const RunRecord& rec);
 
+// How a run is made, as far as it changes its time and memory and nothing else below says it: '--partition' given ('whole'
+// box or 'split'; 0: the program chooses), a tessellation cache, and the 'others' options as they stand in the command.
+std::string method_text(int64_t partitions, bool tessellation_cache, const std::vector<std::string>& others = {});
+
 struct EstimateQuery {
-    std::string sim;
+    std::string sim;                       // '' for a file of one's own
     int64_t grid = 0;
+    double particles = 0;                  // 0: as in the last run of 'sim'
+    double points = 0;                     // of the slice
     std::string estimator;
     std::optional<bool> gpu;
     bool sliced = false;
     std::string precision = "single";
     int dim = 3;
-    std::string run_mode = "performance";
+    std::string run_mode = "performance";  // '' any
     std::optional<bool> exact;
     std::optional<int64_t> nsub;
+    std::string method;                    // method_text
+    std::vector<std::string> fields;       // in any order; empty: any
 };
-// (median seconds per snapshot, number of runs) of the successful earlier runs with the same settings.
-std::optional<std::pair<double, int>> time_estimate(const std::vector<RunRecord>& records, const EstimateQuery& q);
+// What a run of the binary with this command line is looked for as.
+EstimateQuery query_of(const std::vector<std::string>& argv, const std::string& run_mode, std::optional<bool> gpu);
+// The time and memory of the earlier runs with the same settings, whole and successful (run_times.h says which count).
+std::optional<times::Expected> time_estimate(const std::vector<RunRecord>& records, const EstimateQuery& q);
+std::optional<double> peak_estimate_gb(const std::vector<RunRecord>& records, const EstimateQuery& q);
 
 struct Diagnosis {
     std::string title, advice;

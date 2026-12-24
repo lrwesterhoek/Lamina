@@ -48,7 +48,7 @@ struct Gadget_header
         snprintf( buf, sizeof(buf), fileRoot.c_str(), fileNumber );
         std::string fileName( buf );
         if ( not bfs::exists(fileName) and checkFileExists )
-            throwError( "The program could not open the input GADGET snapshot file/files: '" + fileName + "'. It cannot find the file/files." );
+            throwError( "There is no snapshot '" + fileName + "': check its name." );
         return fileName;
     }
 

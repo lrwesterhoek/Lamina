@@ -72,7 +72,7 @@ for tag, args, kw in (("w", ("--w0", "-0.7", "--wa", "-0.4"), dict(w0=-0.7, wa=-
     check(f"--code pm {' '.join(args)}: twin.json keeps the ICs' sigma_8 and records the run's own ({c.get('sigma_8_run')}, "
           f"here {want:.6f})", c.get("sigma_8") == S8 and abs(c.get("sigma_8_run", 0) - want) < 2e-5
           and c.get("Omega_L") == kw.get("ol", OL) and c.get("w0") == kw.get("w0", -1), log[-300:])
-    m = re.search(r"z = 1: as much linear growth as the Lambda twin at z = ([\d.]+)", log)
+    m = re.search(r"z = 1: growth as in LCDM at z = ([\d.]+)", log)
     zl = float(m.group(1)) if m else np.nan
     d, dl = growth(0.5, **kw)[0], growth(1 / (1 + zl))[0] if m else np.nan
     check(f"  z = 1 matches the Lambda twin's growth at z = {zl:.4f} (D {d:.6f} and {dl:.6f})", abs(dl / d - 1) < 1e-5, log[-500:])

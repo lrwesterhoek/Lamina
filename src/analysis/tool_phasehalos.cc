@@ -217,49 +217,56 @@ int run_phase_halos(int argc, char** argv) {
     InputOverrides ov;
     po::options_description opts(
         "lamina phase-halos <output> -o <table.h5> [options]\n\n"
-        "The halos of one PS-DTFE output in its phase-space fields: the volume and mass by stream count (single-stream, "
-        "then --stream-edges bins) and by a --ps-caustics run's collapse class; the halos' centres in those per mass "
-        "bin; the stream count and multi-stream fraction in shells of r / R200 around each halo, stacked per mass bin, "
-        "and the radius where the multi-stream fraction first falls below one half; the single-stream mass against the "
-        "mass outside the FoF groups, and with the snapshot's particles the FoF and non-FoF mass per stream bin and "
-        "class. <output> is a snapshot folder (snapdir_NNN of a simulation), its grid set's root or its density file.\n\n"
+        "The halos of a PS-DTFE output in its phase-space fields: volume and mass by stream count and collapse class, the "
+        "stream count around the halos, stacked per mass bin, and the radius where the multi-stream region ends. <output> is a "
+        "grid set's root ('<folder>/<prefix>'), its density file or a snapshot folder.\n\n"
         "Options");
     opts.add_options()
         ("help,h", "this help")
         ("out,o", po::value(&out), "the table to write (HDF5)")
-        ("halo-source", po::value(&hr.source), "auto (default: the group catalogue when the snapshot has one, else the merger trees), catalogue or trees")
-        ("halos", po::value(&hr.kind), "groups (default: FoF groups), centrals (each group's central subhalo) or subhalos (all; satellites have no R200, so no profile)")
-        ("mass", po::value(&hr.mass), "the halo mass: m200c (default for groups), m200m (and its R200m), fof, or subhalo (default for centrals and subhalos)")
+        ("halo-source", po::value(&hr.source), "auto (default), catalogue (the group catalogue) or trees (the merger trees)")
+        ("halos", po::value(&hr.kind), "groups (default), centrals or subhalos (satellites have no R200, so no profile)")
+        ("mass", po::value(&hr.mass), "m200c (default for groups), m200m, fof or subhalo (default for centrals and subhalos)")
         ("min-particles", po::value(&min_particles), "halos with fewer particles are left out (default 100)")
-        ("mass-edges", po::value(&mass_edges)->multitoken(), "lower edges of the halo-mass bins in Msun, the last bin open (default: 1, 10 and 100 times the --min-particles mass)")
+        ("mass-edges", po::value(&mass_edges)->multitoken(), "lower edges of the mass bins in Msun, the last open (default: 1, "
+                                                             "10, 100 x --min-particles)")
         ("trees-dir", po::value(&hr.trees_dir), "the merger-tree folder (default: the simulation's)")
-        ("streams", po::value(&stream_field), "the stream count: streams (default: the run's volume-averaged a_streams) or cell_streams (the streams --ps-cell-streams found per cell)")
-        ("stream-edges", po::value(&stream_edges)->multitoken(), "edges of the multi-stream bins after the single-stream one, the last open (default 3 10 30 100)")
-        ("particles", po::value(&particles), "put the snapshot's particles in their cells for the FoF / non-FoF split: auto (default: when the chunks and the group catalogue are there), yes or no")
+        ("streams", po::value(&stream_field), "the stream count: streams (default, the cell average) or cell_streams "
+                                              "(--ps-cell-streams)")
+        ("stream-edges", po::value(&stream_edges)->multitoken(), "edges of the multi-stream bins, the last open (default 3 10 "
+                                                                 "30 100)")
+        ("particles", po::value(&particles), "split the particles into FoF and others: auto (default: when they are there), yes "
+                                             "or no")
         ("particle-block", po::value(&particle_block), "particles read at a time (default 8388608)")
         ("x-max", po::value(&x_max), "the outermost profile shell in units of R200 (default 3)")
         ("x-bins", po::value(&x_bins), "profile shells out to --x-max (default 15)")
-        ("profile-min-cells", po::value(&profile_min_cells), "profiles only for halos whose R200 spans at least this many grid cells (default 2)")
+        ("profile-min-cells", po::value(&profile_min_cells), "profiles only where R200 spans this many cells (default 2)")
         ("n-boot", po::value(&n_boot), "bootstrap resamples over the halos (default 200)")
         ("seed", po::value(&seed), "the bootstrap's random seed (default 0)")
         ("min-count", po::value(&min_count), "halos a mass bin needs for its stacked profile (default 5)")
-        ("boundary", po::value(&boundary_method), "the phase-space boundary: steepest (default: where the mean stream count falls most steeply, the minimum of its log slope against log r beyond --sp-min R200: the outermost caustic, found as the density's splashback radius is) or fraction (where the multi-stream fraction first falls below --boundary-level)")
+        ("boundary", po::value(&boundary_method), "the phase-space boundary: steepest (default, where the stream count falls "
+                                                  "most steeply) or fraction (--boundary-level)")
         ("boundary-level", po::value(&boundary_level), "the multi-stream fraction of --boundary fraction (default 0.5)")
-        ("log-x-min", po::value(&log_x_min), "the log-spaced profiles (stream count and density, for the slopes) from this many R200 (default 0.1)")
+        ("log-x-min", po::value(&log_x_min), "the log-spaced profiles begin at this many R200 (default 0.1)")
         ("log-x-max", po::value(&log_x_max), "and out to this many (default 6)")
-        ("log-bins", po::value(&log_bins), "log-spaced bins between them (default 60: d ln r = 0.068, about Diemer & Kravtsov 2014's 80 bins from 0.05 to 10 R_vir, whose binning the More et al. fit was made with)")
-        ("sg-window", po::value(&sg_window), "the log slopes by a Savitzky-Golay filter over this many log bins (default 15, as More et al. 2015)")
+        ("log-bins", po::value(&log_bins), "bins of the log-spaced profiles (default 60)")
+        ("sg-window", po::value(&sg_window), "log bins of the Savitzky-Golay filter of the slopes (default 15)")
         ("sg-order", po::value(&sg_order), "of this polynomial order (default 4)")
-        ("stack-coverage", po::value(&stack_coverage), "a bin of the stacked log-spaced profiles is kept where at least this fraction of the stacked halos have it (default 0.8: the median is then over about the same halos at every radius; the inner bins of halos only a few cells wide are left out)")
-        ("sp-min", po::value(&sp_min), "the steepest slope is the deepest local minimum of the log slope beyond this many R200, none when the slope at the outer end is steeper still (default 0.8: the fits put R_sp above about 0.8 R200m for Gamma up to 5; in TNG's slowly accreting halos the stacked density also steepens about 0.65 R200m, inside the halo)")
-        ("rho-satellites", po::value(&rho_satellites), "with the particles: keep (default) the satellite subhalos' particles in the density profiles, as the stacked profiles of Diemer & Kravtsov and More et al., or remove them (every group's satellites, from the group catalogue: the smooth matter, as Mansfield et al. 2017, whose substructure pulled the steepest slope inwards)")
-        ("dk14", po::value(&dk14), "fit Diemer & Kravtsov's (2014) profile to every stacked density profile and take R_sp where the fitted profile is steepest (O'Neil et al. 2021; none where the truncation term adds less than 0.25 to the slope there): fixed (default: beta, gamma 4, 8 for the mass bins and 6, 4 for the Gamma bins, alpha from the stack's median peak height, as Diemer & Kravtsov), free (all eight parameters, from the fixed fit) or none")
-        ("rho-min-particles", po::value(&rho_min_particles), "with the particles: the density profile counted from them for halos whose mass (the --mass one) is at least this many particles (default 1000)")
-        ("accretion", po::bool_switch(&accretion), "also each halo's accretion rate Gamma from the merger trees, the profiles, the boundary and the splashback radii stacked per Gamma bin, beside the splashback radius the fits of More, Diemer & Kravtsov (2015) and Diemer (2020) give")
-        ("gamma", po::value(&gamma_def), "the Gamma the bins take: dyn (default: over one crossing time 2 R200m / V200m back, Diemer 2017's Gamma_dyn, what the Diemer 2020 fit takes) or dlna (over --accretion-dlna in ln a, as More et al.); the table has both")
-        ("gamma-mass", po::value(&gamma_mass), "the mass along the branch: m200m (default: the FoF group's M200m where the branch's subhalo is its central, as Diemer; a node that is a satellite leaves Gamma NaN) or subhalo (SubhaloMass); the peak height nu200m is the group's M200m either way")
-        ("accretion-dlna", po::value(&accretion_dlna), "Gamma over this step in ln a back from the snapshot for --gamma dlna (default ln 1.5 = 0.405: z = 0.5 -> 0, as More et al.)")
-        ("gamma-edges", po::value(&gamma_edges)->multitoken(), "edges of the Gamma bins, the first and last open (default 0.5 1.5 3)")
+        ("stack-coverage", po::value(&stack_coverage), "keep a stacked bin where this fraction of the halos has it (default 0.8)")
+        ("sp-min", po::value(&sp_min), "look for the steepest slope beyond this many R200 (default 0.8)")
+        ("rho-satellites", po::value(&rho_satellites), "the satellites' particles in the density profiles: keep (default) or "
+                                                       "remove")
+        ("dk14", po::value(&dk14), "R_sp from Diemer & Kravtsov's (2014) profile: fixed (default: beta, gamma, alpha fixed), "
+                                   "free or none")
+        ("rho-min-particles", po::value(&rho_min_particles), "density profiles from particles for halos of at least this many "
+                                                             "(default 1000)")
+        ("accretion", po::bool_switch(&accretion), "also the accretion rates from the merger trees, with everything stacked per "
+                                                   "Gamma bin")
+        ("gamma", po::value(&gamma_def), "the bins' Gamma: dyn (default, over one crossing time) or dlna (over --accretion-dlna)")
+        ("gamma-mass", po::value(&gamma_mass), "the branch's mass: m200m (default, where it is a central) or subhalo")
+        ("accretion-dlna", po::value(&accretion_dlna), "--gamma dlna: the step back in ln a (default 0.405: from z = 0.5)")
+        ("gamma-edges", po::value(&gamma_edges)->multitoken(), "edges of the Gamma bins, the first and last open (default 0.5 "
+                                                               "1.5 3)")
         ("estimator", po::value(&estimator), "a snapshot folder's grids: ps (default) or dtfe (has no stream count)")
         ("box-mpc", po::value(&box_mpc), "the box side in Mpc, when the output does not say it")
         ("threads", po::value(&threads), "threads (default: all cores)");

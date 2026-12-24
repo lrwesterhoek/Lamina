@@ -11,6 +11,7 @@
 #include "proc.h"
 #include "run_layout.h"
 #include "runlog.h"
+#include "twin_ics.h"
 #include "twin_presets.h"
 #include "util.h"
 
@@ -51,6 +52,7 @@ std::vector<double> numbers_in(const json::object& o, const char* key) {
             if (x.is_number()) out.push_back(x.to_number<double>());
     return out;
 }
+constexpr double kStart = 127;                              // where lamina twin's runs start
 std::string short_number(double v) {
     return v == std::floor(v) && std::fabs(v) < 1e15 ? std::to_string(int64_t(v)) : py_float_repr(v);     // (nothing rounded)
 }
@@ -59,10 +61,10 @@ std::string join(const std::vector<double>& v, const char* with = ",") {
     for (double x : v) out += (out.empty() ? "" : with) + short_number(x);
     return out;
 }
-std::string running_words(const RunState& st) { return "A simulation is running in this folder now (" + st.by + "): wait until it is done, or choose another folder"; }
+std::string running_words(const RunState& st) { return "A simulation is running in this folder (" + st.by + "): wait, or choose another folder"; }
 // the window and the run panel start programs in folders of their own: "myrun" would be another place for each
 bool whole_path(const std::string& p) { return p.empty() || fs::path(p).is_absolute(); }
-const std::string kWholePath = "Give the whole path of the folder, not only a part of it: ";
+const std::string kWholePath = "Give the folder's full path: ";
 std::string plural(int n, const std::string& one) { return std::to_string(n) + " " + one + (n == 1 ? "" : "s"); }
 
 // a job's settings from a dict: an absent key keeps the default, a value of another type is refused
@@ -89,7 +91,7 @@ struct Reader {
 };
 
 const char* code_name(const std::string& code) {
-    return code == "tree" ? "lamina's tree code" : code == "gadget4" ? "Gadget-4" : "lamina's particle-mesh code";
+    return code == "tree" ? "the tree code" : code == "gadget4" ? "Gadget-4" : "the particle mesh";
 }
 
 // 'lamina twin <folder>' for the universe of its twin.json: the box, the seed, the particles, the dark energy; empty
@@ -234,14 +236,15 @@ std::vector<std::string> redshift_words(const std::string& text) {
 }
 }  // namespace
 
-std::vector<double> redshift_list(const std::string& text) {
+std::vector<double> redshift_list(const std::string& text, double start) {
     std::vector<double> out;
     for (const std::string& word : redshift_words(text)) {
-        if (word.empty()) throw std::invalid_argument("Give the redshifts as numbers with commas between them, for example 0, 0.5, 1");
+        if (word.empty()) throw std::invalid_argument("Separate the redshifts with commas, such as 0, 0.5, 1");
         char* end = nullptr;
         const double z = std::strtod(word.c_str(), &end);
-        if (*end || !std::isfinite(z)) throw std::invalid_argument("'" + word + "' is not a redshift: give numbers with commas between them, for example 0, 0.5, 1");
-        if (z < -0.99) throw std::invalid_argument("Redshift " + word + " is too far in the future: the lowest is -0.99");
+        if (*end || !std::isfinite(z)) throw std::invalid_argument("'" + word + "' is not a redshift");
+        if (z < -0.99) throw std::invalid_argument("Redshift " + word + " is too low: the lowest is -0.99");
+        if (start > 0 && z >= start) throw std::invalid_argument("Redshift " + word + " is too high: the run starts at z = " + short_number(start));
         out.push_back(z);
     }
     return out;
@@ -254,7 +257,7 @@ std::string redshift_arg(const std::string& text) {
     return z.empty() ? "0" : z;
 }
 
-// ---------------------------------------------------------------- twins, 1 Gpc boxes and sets of boxes
+// ---------------------------------------------------------------- twins, 1 Gpc boxes and box sets
 std::vector<std::string> TwinSettings::argv(const std::string& lamina) const {
     const std::string z = redshift_arg(redshifts);
     std::vector<std::string> a;
@@ -287,6 +290,7 @@ std::vector<std::string> TwinSettings::argv(const std::string& lamina) const {
     }
     add_redshifts(a, z);
     if (set()) {
+        if (grid > 0) a.insert(a.end(), {"--grid", std::to_string(grid)});
         if (!keep.empty()) a.insert(a.end(), {"--keep", keep});
     } else {
         if (!check.empty()) a.insert(a.end(), {"--check", runlog::expand_user(check)});
@@ -319,6 +323,19 @@ std::optional<json::object> TwinSettings::settings_waiting() const {
     return o;
 }
 
+bool TwinSettings::ics_made() const {
+    const auto own = settings_waiting();
+    if (!own) return false;
+    const json::value* v = own->if_contains("compact_snapshots");
+    const bool full = text_in(*own, "code") == code && v && v->is_bool() && !v->as_bool();       // (as argv has it)
+    return !twin_ics::made_earlier(folder_path(folder), *own, twin_ics::form_for(code, full)).empty();
+}
+
+double TwinSettings::start() const {
+    const auto own = settings_waiting();
+    return own ? number_in(*own, "zstart", kStart) : kStart;
+}
+
 int begun(const std::string& folder) {
     std::error_code ec;
     const fs::path root = folder_path(folder);
@@ -347,7 +364,7 @@ std::string own_words(const std::string& folder, const std::string& code) {
 
 json::object TwinSettings::to_dict() const {
     return {{"sim", sim}, {"particles", particles}, {"folder", folder}, {"redshifts", redshifts}, {"code", set() ? "pm" : code}, {"boxes", boxes},
-            {"keep", keep}, {"check", check}, {"ics_only", ics_only}, {"monofonic", monofonic}, {"gadget", gadget}};
+            {"keep", keep}, {"grid", grid}, {"check", check}, {"ics_only", ics_only}, {"monofonic", monofonic}, {"gadget", gadget}};
 }
 
 TwinSettings TwinSettings::from_dict(const json::object& d) {
@@ -355,7 +372,7 @@ TwinSettings TwinSettings::from_dict(const json::object& d) {
     const Reader get{d};
     get("sim", t.sim), get("folder", t.folder), get("redshifts", t.redshifts), get("code", t.code), get("keep", t.keep);
     get("check", t.check), get("monofonic", t.monofonic), get("gadget", t.gadget);
-    get("particles", t.particles), get("boxes", t.boxes);
+    get("particles", t.particles), get("boxes", t.boxes), get("grid", t.grid);
     get("ics_only", t.ics_only);
     return t;
 }
@@ -378,7 +395,7 @@ const std::string kCubed = "\xC2\xB3 particles";
 
 std::string TwinSettings::summary() const {
     const std::string n = std::to_string(particles) + kCubed;
-    if (set()) return "Set of " + std::to_string(std::max(boxes, set_state(folder).boxes)) + " " + set_boxes(*this) + ", " + n + " each";
+    if (set()) return "Box set: " + std::to_string(std::max(boxes, set_state(folder).boxes)) + " " + set_boxes(*this) + ", " + n + " each";
     return run_words(*this) + ", " + n + (ics_only ? " (initial conditions only)" : "");
 }
 
@@ -395,7 +412,7 @@ std::vector<jobs::Step> TwinSettings::steps() const {
         }
     }
     return {jobs::Step{set() ? "create the set's folder" : "create the run's folder", {"mkdir", "-p", to}, jobs::Env{}, "", ""},
-            jobs::Step{summary() + (on ? ", going on" : ""), a, jobs::Env{}, to + (set() ? "/set.runlog" : "/twin.runlog"), ""}};
+            jobs::Step{summary() + (on ? ", continued" : ""), a, jobs::Env{}, to + (set() ? "/set.runlog" : "/twin.runlog"), ""}};
 }
 
 std::optional<TwinSettings> settings_in(const std::string& folder) {
@@ -413,6 +430,7 @@ std::optional<TwinSettings> settings_in(const std::string& folder) {
     t.redshifts = join(numbers_in(*o, "redshifts"), ", ");
     if (set) {
         if (const std::string k = text_in(*o, "keep"); !k.empty()) t.keep = k;
+        t.grid = int(number_in(*o, "grid", 0));
         const json::value* v = o->if_contains("seeds");
         t.boxes = std::max(2, v && v->is_array() ? int(v->as_array().size()) : 2);
     } else if (const std::string c = text_in(*o, "code"); !c.empty()) {
@@ -443,50 +461,49 @@ std::string TwinSettings::folder_problem() const {
     const RunState st = run_state(folder);
     if (st.what == RunState::running) return running_words(st);
     if (set()) {
-        if (kind == "twin" || kind == "zoom" || kind == "quijote") return "This folder holds a run of its own: choose another folder for the set";
+        if (kind == "twin" || kind == "zoom" || kind == "quijote") return "This folder holds another simulation: choose another folder";
         if (!had || !had->set()) return "";
         std::string other;
         auto differs = [&](const std::string& what) { other += (other.empty() ? "" : ", ") + what; };
         if (had->sim != sim) differs(set_boxes(*had));
         if (had->particles && had->particles != particles) differs(std::to_string(had->particles) + kCubed);
+        if (had->grid && grid && had->grid != grid) differs("a " + std::to_string(had->grid) + "\xC2\xB3 density grid");
         try {
-            std::vector<double> a = redshift_list(had->redshifts), b = redshift_list(redshift_arg(redshifts));
+            std::vector<double> a = redshift_list(had->redshifts);
+            if (!a.empty() && *std::max_element(a.begin(), a.end()) >= kStart) return "";   // (no box of it could be made)
+            std::vector<double> b = redshift_list(redshift_arg(redshifts));
             std::sort(a.begin(), a.end()), std::sort(b.begin(), b.end());
             b.erase(std::unique(b.begin(), b.end()), b.end());
             if (a != b) differs("z = " + had->redshifts);
         } catch (const std::invalid_argument&) {          // (a mistake of its own)
         }
-        return other.empty() ? "" : "The set in this folder was started with " + other + ". The boxes of a set are all alike: use the same, or another folder";
+        return other.empty() ? "" : "This set was started with " + other + ": choose the same, or another folder";
     }
-    if (kind == "set") return "This folder holds a set of boxes: choose Set of boxes at the top, or another folder for this run";
-    if (kind == "zoom" || kind == "quijote") return "This folder holds another simulation: choose another folder for this run";
-    if (st.what == RunState::finished) return "The run in this folder is finished (" + plural(st.there, "snapshot") + "). Choose another folder to make a new one";
+    if (kind == "set") return "This folder holds a box set: choose Box set, or another folder";
+    if (kind == "zoom" || kind == "quijote") return "This folder holds another simulation: choose another folder";
+    if (st.what == RunState::finished) return "This run is finished (" + plural(st.there, "snapshot") + "): choose another folder";
     if (st.what == RunState::stopped && st.code.empty())
         return st.wanted ? "This folder has " + std::to_string(st.there) + " of " + plural(st.wanted, "snapshot") + " of a run that cannot go on: choose another folder"
-                         : "This folder has " + plural(st.there, "snapshot") + " already, of a run that is not known here: choose another folder";
+                         : "This folder has " + plural(st.there, "snapshot") + " of an unknown run: choose another folder";
     if (had && had->sim != "custom" && (had->sim == "Gpc") != (sim == "Gpc"))
-        return std::string("This folder holds ") + (had->sim == "Gpc" ? "a 1 Gpc box: choose 1 Gpc box" : "a twin of " + had->sim + ": choose Twin of a TNG box") +
-               " at the top, or another folder for this run";
+        return "This folder holds a " + (had->sim == "Gpc" ? "1 Gpc box" : "twin of " + had->sim) + ": choose that, or another folder";
     if (st.what == RunState::stopped) {
-        if (ics_only) return "A run that stopped is in this folder: choose another folder for new initial conditions";
+        if (ics_only) return "This folder holds a stopped run: choose another folder";
         if (had && had->particles && (had->sim != sim || had->particles != particles))
-            return "The run that stopped in this folder is another one: " + run_words(*had) + ", " + std::to_string(had->particles) + kCubed +
-                   ". Choose the same to go on with it, or another folder";
-        if (st.code != code)
-            return std::string("A run with ") + code_name(st.code) + " that stopped is in this folder: evolve with that to go on, or choose another folder";
+            return "The stopped run in this folder is another (" + run_words(*had) + ", " + std::to_string(had->particles) + kCubed + "): choose the same, or another folder";
+        if (st.code != code) return std::string("The stopped run in this folder uses ") + code_name(st.code) + ": choose that, or another folder";
     } else if (had && st.kind == "twin" && !had->code.empty() && had->code != "pm" && had->code != "tree" && had->code != "gadget4") {
-        return "The settings in this folder are for " + std::string(had->code == "swift" ? "SWIFT" : had->code) + ": run_twin.sh there runs them. Choose another folder for a new run";
+        return "This folder's settings are for " + std::string(had->code == "swift" ? "SWIFT" : had->code) + ": choose another folder";
     } else if (had && !settings_waiting()) {
         // (settings that this window can write again are no loss)
         const auto o = settings_file(fs::path(to) / "twin.json");
         const double z0 = o ? number_in(*o, "zstart", 127) : 127;
         const bool plain = own_argv("", "", o).size() <= kPlainArgv && z0 == 127 && (!o || (number_in(*o, "lpt_order", 2) == 2 && number_in(*o, "pm_steps", 80) == 80 &&
                                                                                              (!o->contains("transfer") || text_in(*o, "transfer") == "CLASS")));
-        if (!plain)
-{
+        if (!plain) {
             const std::string words = own_words(to);
-            return "The settings in this folder are of another run, not started yet: " + run_words(*had) + ", " + std::to_string(had->particles) + kCubed +
-                   (words.empty() ? "" : " (" + words + ")") + ". Choose the same to start it, or another folder";
+            return "This folder holds another run's settings (" + run_words(*had) + ", " + std::to_string(had->particles) + kCubed + (words.empty() ? "" : ", " + words) +
+                   "): choose the same, or another folder";
         }
     }
     return "";
@@ -495,23 +512,23 @@ std::string TwinSettings::folder_problem() const {
 jobs::Problems TwinSettings::problems() const {
     jobs::Problems out;
     auto error = [&](const std::string& s) { out.emplace_back("error", s); };
-    if (run_folder().empty()) return {{"error", "Choose the folder for the run"}};
+    if (run_folder().empty()) return {{"hint", "Choose the folder for the run"}};
     if (const std::string s = folder_problem(); !s.empty()) error(s);
     const bool on = goes_on();
-    if (!on && !program_found(monofonic))
-        error("monofonIC, the program that makes the initial conditions, was not found: install it (bitbucket.org/ohahn/monofonic) or give its place");
+    if (!on && !program_found(monofonic) && !ics_made())
+        error("monofonIC was not found: install it (bitbucket.org/ohahn/monofonic) or choose its file");
     if (!set() && !ics_only && code == "gadget4") {
-        if (!program_found(gadget)) error("Gadget-4 was not found: build it with the run's gadget4/Config.sh (Write the settings only) or give its place");
+        if (!program_found(gadget)) error("Gadget-4 was not found: build it, or choose its file");
         else if (which("mpirun").empty() && which("srun").empty()) error("mpirun was not found: Gadget-4 needs Open MPI");
     }
     if (on) return out;
     try {
-        redshift_list(redshift_arg(redshifts));
+        redshift_list(redshift_arg(redshifts), start());
     } catch (const std::invalid_argument& e) {
         error(e.what());
     }
     std::error_code ec;
-    if (!check.empty() && !set() && !fs::exists(runlog::expand_user(check), ec)) error("The initial conditions to check against are not there: " + check);
+    if (!check.empty() && !set() && !fs::exists(runlog::expand_user(check), ec)) error("No file to check against: " + check);
     return out;
 }
 
@@ -605,13 +622,13 @@ bool zoom_goes_on(const std::string& folder) {
 
 std::string ZoomSettings::summary() const {
     if (figures) return "Figures of " + name_of(folder);
-    if (zoom_goes_on(folder)) return name_of(folder) + ", going on";       // (whatever cluster the window has now)
-    return "Zoom on cluster " + std::to_string(halo) + " of " + name_of(twin) + ", " + std::to_string(refine) + "\xC3\x97 the particles per axis";
+    if (zoom_goes_on(folder)) return name_of(folder) + ", continued";       // (whatever cluster the window has now)
+    return "Zoom on cluster " + std::to_string(halo) + " of " + name_of(twin) + ", " + std::to_string(refine) + "\xC3\x97 per axis";
 }
 
 std::vector<jobs::Step> ZoomSettings::steps() const {
     const std::string to = run_folder(), lamina = lamina_program();
-    const jobs::Step draw{"the cluster's density profile and a map of it",
+    const jobs::Step draw{"profile and map",
                           {jobs::analysis_python(), jobs::places().repo + "/python/plot/plot_zoom.py", to, "--map"}, jobs::Env{}, "", figures ? "" : summary()};
     if (figures) return {draw};
     return {jobs::Step{"create the zoom's folder", {"mkdir", "-p", to}, jobs::Env{}, "", ""},
@@ -631,21 +648,22 @@ jobs::Problems ZoomSettings::problems() const {
     }
     if (!whole_path(to)) return {{"error", kWholePath + folder}};
     if (st.what == RunState::running) return {{"error", running_words(st)}};
-    if (other) error("This folder holds another simulation: choose another folder for the zoom");
-    else if (st.what == RunState::finished) error("This zoom is finished (" + plural(st.there, "snapshot") + "). Choose another cluster, finer particles or another folder to make a new one");
+    if (other) error("This folder holds another simulation: choose another folder");
+    else if (st.what == RunState::finished) error("This zoom is finished (" + plural(st.there, "snapshot") + "): choose another cluster, refinement or folder");
     else if (zoom_goes_on(folder)) return out;
-    else if (st.made_with == "gadget4") error("The zoom in this folder was made for Gadget-4: run_zoom.sh there runs it, and Gadget-4 goes on from its own restart files. Choose another folder for a new one");
+    else if (st.made_with == "gadget4") error("This folder holds a Gadget-4 zoom: choose another folder");
     else if (st.what == RunState::stopped) error("This folder has snapshots of a zoom that cannot go on: choose another folder");
     const RunState parent = run_state(twin);
-    if (twin.empty()) error("Choose the simulation to zoom in on");
+    if (twin.empty()) out.emplace_back("hint", "Choose the simulation to zoom in on");
     else if (parent.kind != "twin" || parent.what != RunState::finished)
-        error("The simulation to zoom in on is not a finished one" + (parent.kind == "twin" && parent.wanted ? " (" + std::to_string(parent.there) + " of its " + plural(parent.wanted, "snapshot") + ")" : std::string()) +
+        error("This simulation is not finished" + (parent.kind == "twin" && parent.wanted ? " (" + std::to_string(parent.there) + " of " + plural(parent.wanted, "snapshot") + ")" : std::string()) +
               ": " + twin);
-    else if (halo < 1) error("Find the clusters, then choose one in the table");
-    else if (to.empty()) error("Choose the folder for the zoom");
+    else if (halo < 1) out.emplace_back("hint", "Find the clusters, then choose one in the table");
+    else if (to.empty()) out.emplace_back("hint", "Choose the folder for the zoom");
     if (!out.empty()) return out;
     try {
-        redshift_list(redshift_arg(redshifts));
+        const auto from = settings_file(fs::path(folder_path(twin)) / "twin.json");
+        redshift_list(redshift_arg(redshifts), from ? number_in(*from, "zstart", kStart) : 0);
     } catch (const std::invalid_argument& e) {
         error(e.what());
     }
@@ -682,9 +700,9 @@ std::vector<jobs::Step> QuijoteSettings::steps() const {
 jobs::Problems QuijoteSettings::problems() const {
     jobs::Problems out;
     std::error_code ec;
-    if (!jobs::root_ok(data_root)) out.emplace_back("error", "Choose the data folder first (the Data tab's Data root): the box goes in there");
+    if (!jobs::root_ok(data_root)) out.emplace_back("hint", "No data folder: choose one in Settings");
     else if (realization.empty()) out.emplace_back("error", "Give the box's number");
-    else if (into.empty()) out.emplace_back("error", "Choose the folder to download into");
+    else if (into.empty()) out.emplace_back("hint", "Choose the folder to download into");
     else if (!whole_path(runlog::expand_user(into))) out.emplace_back("error", kWholePath + into);
     else {
         // a snapshot's folder with files in it, or the files themselves
@@ -694,7 +712,7 @@ jobs::Problems QuijoteSettings::problems() const {
             std::error_code no;
             some = some || n.rfind("snap_", 0) == 0 || (n.rfind("snapdir_", 0) == 0 && !fs::is_empty(e.path(), no) && !no);
         }
-        if (!some) out.emplace_back("error", "No snapshot of this box has been downloaded into " + download().into + " yet");
+        if (!some) out.emplace_back("hint", "No snapshot of this box in " + download().into + " yet");
     }
     return out;
 }

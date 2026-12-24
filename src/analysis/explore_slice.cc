@@ -183,6 +183,7 @@ thread_local int t_qos_before = -1;                             // its QoS class
 thread_local int t_urgent = 0;                                  // this thread's UrgentWorks holding
 thread_local MfPass* t_pass = nullptr;                          // the mean-field pass this thread makes
 thread_local bool t_boosted = false;                            // ... sped up for one waiting on it (boost_pass)
+thread_local bool t_passing = false;                            // this thread reads planes no map shows (slab_planes)
 std::mutex& g_sums_lock = *new std::mutex;                       // (never destroyed: workers may ask at exit)
 std::shared_ptr<GradientSums>& g_sums = *new std::shared_ptr<GradientSums>;
 std::shared_ptr<GradientSums> gradient_sums() {
@@ -550,7 +551,7 @@ int64_t cache_bytes() {
     if (const char* e = ::Env::value("LAMINA_GUI_CUBE_GB"); e && *e) {
         char* end = nullptr;
         const double gb = std::strtod(e, &end);
-        if (end && end != e) return int64_t(gb * 1e9);
+        if (end && end != e) return int64_t(gb * gb::kMemory);
     }
     const long page = ::sysconf(_SC_PAGESIZE), pages = ::sysconf(_SC_PHYS_PAGES);
     const double ram = page > 0 && pages > 0 ? physical_memory_bytes() : 8e9;
@@ -600,13 +601,22 @@ void make_room_locked(int64_t nbytes, int64_t budget = budget_now()) {
     }
 }
 
+// what is said of a grid file that fails
+std::string unread(const std::string& path) { return fs::path(path).filename().generic_string() + " cannot be read"; }
+std::string cut_short(const std::string& path) {
+    return fs::path(path).filename().generic_string() + " is incomplete: make this grid again";
+}
+std::string disk_gone(const std::string& path) {
+    return "the disk with " + fs::path(path).filename().generic_string() + " stopped answering: is it unplugged?";
+}
+
 std::vector<char> read_bytes(const std::string& path, int64_t offset, int64_t count) {
     std::ifstream in(path, std::ios::binary);
-    if (!in) throw std::runtime_error(path + ": cannot be read");
+    if (!in) throw std::runtime_error(unread(path));
     in.seekg(offset);
     std::vector<char> b(static_cast<size_t>(count));
     in.read(b.data(), std::streamsize(count));
-    if (in.gcount() != std::streamsize(count)) throw std::runtime_error(path + ": shorter than its grid");
+    if (in.gcount() != std::streamsize(count)) throw std::runtime_error(cut_short(path));
     return b;
 }
 
@@ -615,7 +625,7 @@ std::vector<char> read_bytes(const std::string& path, int64_t offset, int64_t co
 constexpr int64_t kReadChunk = int64_t(64) << 20;     // grids.READ_CHUNK
 void warm(const std::string& path, const CubeBytes& c, LoadProgress* progress) {
     const int fd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC);
-    if (fd < 0) throw std::runtime_error(fs::path(path).filename().generic_string() + " cannot be read");
+    if (fd < 0) throw std::runtime_error(unread(path));
 #ifdef POSIX_FADV_SEQUENTIAL
     (void)::posix_fadvise(fd, 0, off_t(c.size()), POSIX_FADV_SEQUENTIAL);
 #endif
@@ -663,9 +673,7 @@ void warm(const std::string& path, const CubeBytes& c, LoadProgress* progress) {
                 while (got < want) {
                     const ssize_t r = ::pread(fd, buf.data() + got, size_t(want - got), off_t(at + got));
                     if (r < 0 && errno == EINTR) continue;
-                    if (r <= 0)
-                        throw std::runtime_error(fs::path(path).filename().generic_string() +
-                                                 (r == 0 ? ": shorter than its grid" : ": cannot be read"));
+                    if (r <= 0) throw std::runtime_error(r == 0 ? cut_short(path) : unread(path));
                     got += r;
                 }
                 if (c.mapped())
@@ -784,8 +792,7 @@ void check_lost(const std::string& path, const Bytes& cube) {
         std::lock_guard<std::mutex> l(g_lock);
         g_cubes.remove_if([&](const auto& e) { return e.second == cube; });
     }
-    throw std::runtime_error(fs::path(path).filename().generic_string() +
-                             ": its disk stopped answering while it was read (unplugged?)");
+    throw std::runtime_error(disk_gone(path));
 }
 
 // the whole file, cached; null when the caller should read planes instead (grids.cached_cube)
@@ -827,7 +834,7 @@ struct ReadFd {
     int fd;
     std::string path;
     explicit ReadFd(const std::string& p) : fd(::open(p.c_str(), O_RDONLY | O_CLOEXEC)), path(p) {
-        if (fd < 0) throw std::runtime_error(p + ": cannot be read");
+        if (fd < 0) throw std::runtime_error(unread(p));
     }
     ~ReadFd() { ::close(fd); }
     ReadFd(const ReadFd&) = delete;
@@ -837,7 +844,7 @@ struct ReadFd {
         while (count > 0) {
             const ssize_t r = ::pread(fd, dst, size_t(std::min<int64_t>(count, int64_t(1) << 30)), off_t(offset));
             if (r < 0 && errno == EINTR) continue;
-            if (r <= 0) throw std::runtime_error(path + ": shorter than its grid");
+            if (r <= 0) throw std::runtime_error(r == 0 ? cut_short(path) : unread(path));
             dst += r, count -= r, offset += r;
         }
     }
@@ -989,7 +996,7 @@ Terms velgrad_terms(const std::string& name) {
         for (int i = 0; i < 3; i++)
             for (int j = i + 1; j < 3; j++) t.push_back({{i, j, 0.5}, {j, i, -0.5}});
     } else {
-        throw std::invalid_argument("no mean-field derivative '" + name + "'");
+        throw std::invalid_argument("no mean-field " + name);
     }
     return t;
 }
@@ -1132,9 +1139,7 @@ std::shared_ptr<const CubeBytes> mapped_grid(const std::string& path, int64_t nb
         ForegroundRead fg;          // (what the user waits for: never paused for maps; loads ahead pause for it)
         warm(path, *m, progress);
     }
-    if (m->lost())
-        throw std::runtime_error(fs::path(path).filename().generic_string() +
-                                 ": its disk stopped answering while it was read (unplugged?)");
+    if (m->lost()) throw std::runtime_error(disk_gone(path));
     return m;
 }
 
@@ -1171,11 +1176,11 @@ std::shared_ptr<CubeBytes> CubeBytes::map(const std::string& path, int64_t nbyte
     if (nbytes <= 0) return nullptr;
     install_bus_handler();
     const int fd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC);
-    if (fd < 0) throw std::runtime_error(path + ": cannot be read");
+    if (fd < 0) throw std::runtime_error(unread(path));
     struct stat st {};
     if (::fstat(fd, &st) != 0 || int64_t(st.st_size) < nbytes) {
         ::close(fd);
-        throw std::runtime_error(path + ": shorter than its grid");
+        throw std::runtime_error(cut_short(path));
     }
     int slot = -1;
     {
@@ -1343,7 +1348,7 @@ const char* CachedGrid::at(int64_t offset, int64_t count, std::vector<char>& buf
     for (int64_t done = 0; done < count;) {
         const ssize_t r = ::pread(fd_, buf.data() + done, size_t(count - done), off_t(offset + done));
         if (r < 0 && errno == EINTR) continue;
-        if (r <= 0) throw std::runtime_error(fs::path(path_).filename().generic_string() + ": cannot be read");
+        if (r <= 0) throw std::runtime_error(r == 0 ? cut_short(path_) : unread(path_));
         done += r;
     }
     return buf.data();
@@ -1355,7 +1360,10 @@ void CachedGrid::check() const { check_lost(path_, map_); }
 namespace {
 std::mutex g_whole_lock;
 std::set<std::string> g_whole_reads;           // outputs whose z-planes read a whole grid file (no fast-read copy)
-constexpr int64_t kWholeReadTipBytes = int64_t(1) << 30;
+int64_t whole_read_tip_bytes() {
+    static const char* const e = std::getenv("LAMINA_WHOLE_READ_BYTES");      // (tests: a lower limit)
+    return e ? std::atoll(e) : int64_t(1) << 30;
+}
 void note_whole_read(const std::string& root) {
     std::lock_guard<std::mutex> l(g_whole_lock);
     g_whole_reads.insert(root);
@@ -1527,7 +1535,7 @@ std::vector<double> raw_plane(const OutputSet& o, const FieldFile& ff, int axis,
     // window of planes can be had for less (quick_window) or the grid itself is in memory
     if (axis == 2 && !cube_kept(ff.path))
         if (const auto w = quick_window(o, ff, nbytes, index)) return plane_of_window(*w, n, ff.ncomp, bytes, index);
-    if (axis == 2 && !cube_kept(ff.path) && nbytes >= kWholeReadTipBytes) note_whole_read(o.root);
+    if (axis == 2 && !cube_kept(ff.path) && nbytes >= whole_read_tip_bytes()) note_whole_read(o.root);
     if (axis == 2)
         if (const auto id = file_identity(ff.path)) await_loading("cube|" + *id);
     if (Bytes cube = cached_cube(ff.path, nbytes, axis)) {
@@ -1592,8 +1600,38 @@ std::optional<std::vector<double>> quick_plane(const OutputSet& o, const FieldFi
     return std::nullopt;
 }
 
+std::vector<std::string> shown_components(const OutputSet& o, const std::string& name) {
+    const FieldFile* f = name == "caustic_class" ? o.file(name) : nullptr;
+    if (!f) return components(name, o.ncomp(name), o.dim);
+    static std::mutex m;
+    static std::map<std::string, int64_t> known;         // the flags of a file as it is now
+    const std::string key = file_identity(f->path).value_or("");
+    std::lock_guard<std::mutex> l(m);
+    auto it = known.find(key);
+    if (it == known.end()) {
+        int64_t flags = 0;
+        try {
+            for (double v : raw_plane(o, *f, o.dim == 2 ? 2 : 0, o.dim == 2 ? 0 : o.n / 2))
+                if (std::isfinite(v)) flags |= std::llround(v);
+        } catch (const std::exception&) {                // (the map says so)
+        }
+        it = known.emplace(key, flags).first;
+    }
+    std::vector<std::string> out{"class"};
+    if (it->second & 64) out.push_back("umbilic");
+    if (it->second & 128) out.push_back("cusp");
+    if (it->second & 256) out.push_back("swallowtail");
+    return out;
+}
+
 std::vector<double> component_values(const OutputSet& o, const std::string& name, const std::vector<double>& arr_in,
                                      int64_t cells, const std::string& component_in) {
+    if (name == "caustic_class" && is_class_part(component_in)) {
+        std::vector<double> out(static_cast<size_t>(cells));
+#pragma omp parallel for schedule(static) if (cells >= 65536)
+        for (int64_t i = 0; i < cells; i++) out[size_t(i)] = class_part(arr_in[size_t(i)], component_in);
+        return out;
+    }
     const int nc = o.ncomp(name);
     std::vector<double> curl;                // (a copy only where the values change: the curl's)
     const std::vector<double>& arr = is_curl_field(name) ? (curl = arr_in) : arr_in;
@@ -1883,7 +1921,7 @@ std::vector<RawDoubles> compute_gradient_planes(const OutputSet& o, const FieldF
     for (const PlaneAt& p : at)
         if (p.axis < 0 || p.axis > 2 || p.index < 0 || p.index >= n)
             throw std::runtime_error("plane " + std::to_string(p.index) + " along axis " + std::to_string(p.axis) +
-                                     " is outside an " + std::to_string(n) + "^3 grid");
+                                     " is outside the " + std::to_string(n) + "³ grid");
     const double box = o.length()[0];
     const auto Kd = derivative_kernel(n, box);
     std::vector<std::vector<double>> w;
@@ -2001,7 +2039,7 @@ std::vector<Gradient> gradient_planes(const OutputSet& o, const std::vector<Plan
     const FieldFile* vf = o.file("velocity");
     if (!vf) throw std::runtime_error("no velocity grid");
     const auto key = cube_key(vf->path);
-    if (!key) throw std::runtime_error(vf->path + " cannot be read");
+    if (!key) throw std::runtime_error(unread(vf->path));
     std::vector<Gradient> out(at.size());
     std::vector<PlaneAt> missing;
     std::vector<std::pair<size_t, std::shared_ptr<MfPass>>> waits;     // (plane asked for, the pass finding it)
@@ -2089,7 +2127,9 @@ std::vector<Gradient> gradient_planes(const OutputSet& o, const std::vector<Plan
     {
         const ForegroundRead::Pause pause;      // (a pass ahead of the user finds them: it goes on meanwhile)
         std::unique_lock<std::mutex> l(g_lock);
-        for (auto& [q, p] : waits) {
+        for (auto& wait : waits) {
+            const auto q = wait.first;
+            const auto& p = wait.second;
             if ((t_background == 0 || t_urgent > 0) && p->background && !p->boost.exchange(true)) {   // (its maker speeds up)
                 static const bool times = std::getenv("LAMINA_RANGE_TIMES") != nullptr;
                 if (times) std::fprintf(stderr, "range: a pass ahead asked to boost (a %s waits on it)\n", t_urgent ? "range" : "map");
@@ -2285,7 +2325,7 @@ std::shared_ptr<const CompCube> derived_values(const OutputSet& o, const std::st
     }
     int64_t most = bytes;
     if (const double free_b = available_memory_bytes(); free_b > 0) {
-        const double leave = std::min(kSmooth3dHeadroomGB * 1e9, physical_memory_bytes() / 16);
+        const double leave = std::min(kSmooth3dHeadroomGB * gb::kMemory, physical_memory_bytes() / 16);
         const double left = free_b - double(bytes) - leave - (cube_kept(vf->path) ? 0.0 : double(vb));
         if (left < double(bytes) / 4) return nullptr;
         most = std::min(most, int64_t(left));
@@ -2429,7 +2469,7 @@ std::optional<CellValues> plain_values(const OutputSet& o, const std::string& na
                                        const std::string& gradient) {
     if (o.dim != 3 || o.bytes != 4 || name == "caustic" || o.from_velocity(name, gradient)) return std::nullopt;
     const FieldFile* f = o.file(name);
-    if (!f || is_curl_field(name) || !cube_kept(f->path)) return std::nullopt;
+    if (!f || is_curl_field(name) || is_class_part(component) || !cube_kept(f->path)) return std::nullopt;
     CellValues c;
     c.n = o.n;
     c.ncomp = f->ncomp;
@@ -2499,6 +2539,7 @@ Plane slice(const OutputSet& o, const std::string& name, int axis, std::optional
             }
     }
     Plane p = make_slice(o, name, axis, index_in, component, gradient);
+    if (t_passing) return p;
     auto v = std::make_shared<const std::vector<double>>(p.v);
     {
         std::lock_guard<std::mutex> l(g_lock);
@@ -2555,7 +2596,7 @@ Plane map_plane(const OutputSet& o, const std::string& name, int axis, int64_t i
         if (!smoothed3d_kept(o, name, component, smooth_sigma)) {
             const std::string why = smooth3d_why(o, name, gradient, false, smooth_sigma);
             if (!why.empty())
-                throw Smooth3DRefused("Not smoothed in 3D: " + why + ". Untick 3D beside Smoothing to see the map.");
+                throw Smooth3DRefused("Not smoothed in 3D: " + why + ". Untick 3D.");
         }
         const int64_t n = o.n;
         if (axis < 0 || axis > 2 || index < 0 || index >= n)
@@ -2572,10 +2613,9 @@ Plane map_plane(const OutputSet& o, const std::string& name, int axis, int64_t i
     return p;
 }
 
-std::string average_why_not(const std::string& name, const std::string& component) {
-    if (component == "class") return "a class map shows one plane";
+std::string average_why_not(const std::string& name) {
     if (name == "caustic" || name == "caustic_class" || name == "hidden_streams")
-        return "a map of flags shows one plane";
+        return "one plane only";
     return "";
 }
 
@@ -2656,9 +2696,9 @@ Plane averaged_plane(const OutputSet& o, const std::string& name, int axis, int6
     if (o.dim == 2) k = 1, axis = 2, i0 = 0;
     k = std::max<int64_t>(1, std::min(k, n));
     f = std::max<int64_t>(1, f);
-    if (n % f) throw std::runtime_error("a block of " + std::to_string(f) + " cells does not divide " + std::to_string(n));
+    if (n % f) throw std::runtime_error("a " + std::to_string(f) + "-cell block does not divide " + std::to_string(n));
     if (k > 1 || f > 1) {
-        const std::string why = average_why_not(name, component);
+        const std::string why = average_why_not(name);
         if (!why.empty()) throw std::runtime_error("not averaged: " + why);
     }
     if (!wrap_in.value_or(o.wraps())) i0 = std::min(std::max<int64_t>(0, i0), n - k);
@@ -2734,14 +2774,28 @@ Plane slab_plane(const OutputSet& o, const std::string& name, int axis, int64_t 
     return averaged_plane(o, name, axis, index - (thickness - 1) / 2, thickness, 1, component, gradient, wrap);
 }
 
+std::vector<Plane> slab_planes(const OutputSet& o, const std::string& name, int axis, const std::vector<int64_t>& indices,
+                               int64_t thickness, const std::string& component, const std::string& gradient) {
+    struct Passing {
+        Passing() { t_passing = true; }
+        ~Passing() { t_passing = false; }
+    } const passing;
+    prefetch_derived(o, name, component, gradient);     // (a mean-field derivative's values in one go, when they fit)
+    std::vector<Plane> out;
+    for (int64_t i : indices) out.push_back(slab_plane(o, name, axis, i, thickness, component, gradient));
+    return out;
+}
+
 Plane matched_plane(const OutputSet& fine, int64_t coarse_n, const std::string& name, int axis, int64_t index,
-                    const std::string& component, const std::string& gradient) {
+                    const std::string& component, const std::string& gradient, int64_t thickness,
+                    std::optional<bool> wrap) {
     if (coarse_n <= 0 || fine.n % coarse_n)
         throw std::runtime_error(std::to_string(coarse_n) + " cells do not divide the " + std::to_string(fine.n) +
                                  "-cell grid");
     const int64_t f = fine.n / coarse_n;
-    if (f == 1) return slice(fine, name, axis, index, component, gradient);
-    return averaged_plane(fine, name, axis, index * f, fine.dim == 2 ? 1 : f, f, component, gradient, false);
+    if (f == 1) return slab_plane(fine, name, axis, index, thickness, component, gradient, wrap);
+    const int64_t k = std::max<int64_t>(1, thickness);
+    return averaged_plane(fine, name, axis, (index - (k - 1) / 2) * f, k * f, f, component, gradient, wrap);
 }
 
 bool comparable_across(const OutputSet& a, const OutputSet& b, const std::string& name) {
@@ -2820,26 +2874,61 @@ std::optional<Arrows> arrow_field(const OutputSet& o, const std::string& name, i
             if (a != axis) rest[r++] = a;
     }
     const int64_t index = index_in ? *index_in : o.n / 2;
-    const auto src = slice_source(o, name, axis, index, gradient);
     const int64_t n = o.n;
     const bool wrap = opt.wrap.value_or(o.wraps());
+    const bool mass = opt.mass && name == "velocity" && o.has("density");
+    const std::string along[2] = {std::string(1, "xyz"[rest[0]]), std::string(1, "xyz"[rest[1]])};
+    // the slab's planes (slab_plane's)
+    const int64_t thick = o.dim == 2 ? 1 : std::clamp<int64_t>(opt.thickness, 1, n);
+    int64_t first = index - (thick - 1) / 2;
+    if (thick > 1 && !wrap) first = std::clamp<int64_t>(first, 0, n - thick);
+    auto at = [&](int64_t t) { return thick > 1 ? ((first + t) % n + n) % n : index; };
+    auto read = [&](int64_t i, Plane& a, Plane& b) {
+        const auto src = slice_source(o, name, axis, i, gradient);
+        a.v = component_values(o, name, src, n * n, along[0]);
+        b.v = component_values(o, name, src, n * n, along[1]);
+    };
     Plane u = make_plane(n, n), v = make_plane(n, n);
-    u.v = component_values(o, name, src, n * n, std::string(1, "xyz"[rest[0]]));
-    v.v = component_values(o, name, src, n * n, std::string(1, "xyz"[rest[1]]));
+    if (thick > 1 && !mass) {
+        u = slab_plane(o, name, axis, index, thick, along[0], gradient, wrap);
+        v = slab_plane(o, name, axis, index, thick, along[1], gradient, wrap);
+    } else {
+        read(at(0), u, v);
+    }
     // the weights: the density (the velocity's mass), smoothed with the momentum so the ratio stays a velocity
     std::optional<Plane> rho;
     std::vector<double> ru, rv;     // the velocity itself, for a block without mass
-    if (opt.mass && name == "velocity" && o.has("density")) {
-        rho = slice(o, "density", axis, index);
-        ru = u.v, rv = v.v;
-        double *const m = rho->v.data(), *const a0 = u.v.data(), *const a1 = v.v.data();
-        const int64_t cells = int64_t(rho->v.size());
+    if (mass) {
+        const int64_t cells = n * n;
+        auto weigh = [cells](Plane& d, Plane& a, Plane& b) {
+            double *const m = d.v.data(), *const a0 = a.v.data(), *const a1 = b.v.data();
 #pragma omp parallel for schedule(static) if (cells >= 65536)
-        for (int64_t k = 0; k < cells; k++) {
-            const double w = std::isfinite(m[k]) ? std::max(m[k], 0.0) : 0.0;
-            m[k] = w;
-            a0[k] *= w;
-            a1[k] *= w;
+            for (int64_t k = 0; k < cells; k++) {
+                const double w = std::isfinite(m[k]) ? std::max(m[k], 0.0) : 0.0;
+                m[k] = w;
+                a0[k] *= w;
+                a1[k] *= w;
+            }
+        };
+        auto add = [cells](std::vector<double>& to, const std::vector<double>& from) {
+            double* const s = to.data();
+            const double* const x = from.data();
+#pragma omp parallel for schedule(static) if (cells >= 65536)
+            for (int64_t k = 0; k < cells; k++) s[k] += x[k];
+        };
+        rho = slice(o, "density", axis, at(0));
+        ru = u.v, rv = v.v;
+        weigh(*rho, u, v);
+        for (int64_t t = 1; t < thick; t++) {
+            Plane d = slice(o, "density", axis, at(t)), a = make_plane(n, n), b = make_plane(n, n);
+            read(at(t), a, b);
+            add(ru, a.v), add(rv, b.v);
+            weigh(d, a, b);
+            add(rho->v, d.v), add(u.v, a.v), add(v.v, b.v);
+        }
+        if (thick > 1) {
+            for (double& x : ru) x /= double(thick);
+            for (double& x : rv) x /= double(thick);
         }
     }
     if (smooth_sigma > 0) {
@@ -3224,24 +3313,12 @@ std::string smooth3d_kind(const OutputSet& o, const std::string& name, const std
     const bool is_derived =
         std::any_of(derived.begin(), derived.end(), [&](const auto& p) { return p.first == name; });
     if (!o.has(name) && !is_derived) return "no map shown";
-    if (o.dim != 3) return "a 2D grid is its one plane";
-    if (hires) return "a hi-res slice is a plane of points, not a slice of the grid";
-    if (name == "caustic" && fold_exact(o)) return "the fold map is computed slice by slice";
+    if (o.dim != 3) return "2D grid";
+    if (hires) return "hi-res slice";
+    if (name == "caustic" && fold_exact(o)) return "fold map";
     if (is_derived || (gradient == "mean-field" && o.gradient_family(name, gradient) == "mean" &&
-                       o.estimator_label() == "PS-DTFE" && !o.face_gradient())) {
-        bool written = false;
-        if (const FieldFile* vel = o.file("velocity"); vel && o.box && !o.parent) {
-            const auto files = mean_field_files(vel->path, o.length()[0]);
-            if (auto it = files.find(name); it != files.end()) {
-                struct stat st {};
-                written = ::stat(it->second.c_str(), &st) == 0 &&
-                          int64_t(st.st_size) == o.n * o.n * o.n * ncomp_of(name, 3) * o.bytes;
-            }
-        }
-        return written ? "the pipeline's mean-field grid is smoothed in 2D only"
-                       : "this map is computed slice by slice from the velocity (the mean field): this output's "
-                         "mean-field grids are not written (Runs tab: Write mean-field grids)";
-    }
+                       o.is_ps() && !o.face_gradient()))
+        return "mean-field map";
     return "";
 }
 
@@ -3271,20 +3348,13 @@ std::string smooth3d_why(const OutputSet& o, const std::string& name, const std:
     if (!why.empty()) return why;
     if ((half_smooths(o, sigma) ? double(HalfSmoothed::kept_bytes(o.n)) : 4.0 * double(o.n) * double(o.n) * double(o.n)) >
         double(budget_now()))
-        return g_capped ? "while a job runs Explore keeps no cube this large, so every layer would be smoothed again"
-                        : "the smoothed cube is larger than the memory Explore keeps for grids, so every layer would be "
-                          "smoothed again";
+        return g_capped ? "not enough memory while a job runs" : "the cube is larger than the memory Explore may use";
     const double need = smooth3d_need(o, name, sigma);
     if (need > 0) {
         const double free_b = available_memory_bytes();
-        if (free_b > 0 && need / 1e9 > free_b / 1e9 - kSmooth3dHeadroomGB) {
-            char b[256];
-            std::snprintf(b, sizeof b,
-                          "smoothing this %lld\u00b3 cube needs about %.1f GB and %.0f GB is free (it keeps %.0f GB "
-                          "for the other programs)",
-                          (long long)o.n, need / 1e9, free_b / 1e9, kSmooth3dHeadroomGB);
-            return b;
-        }
+        if (free_b > 0 && need / gb::kMemory > free_b / gb::kMemory - kSmooth3dHeadroomGB)
+            return "needs " + gb::memory(need) + ", " + gb::memory(std::max(0.0, free_b - kSmooth3dHeadroomGB * gb::kMemory)) +
+                   " is free for it";
     }
     return "";
 }
@@ -3393,7 +3463,7 @@ std::vector<float> full_smoothed(const OutputSet& o, const std::string& name, co
 Smooth smoothed3d(const OutputSet& o, const std::string& name, const std::string& component, double sigma) {
     const FieldFile* f = o.file(name);
     const auto key = smooth_key(o, name, component, sigma);
-    if (!f || !key) throw std::runtime_error((f ? f->path : name) + " cannot be read");
+    if (!f || !key) throw std::runtime_error(unread(f ? f->path : name));
     {
         std::lock_guard<std::mutex> l(g_lock);
         for (auto it = g_smooth.begin(); it != g_smooth.end(); ++it)
@@ -3634,7 +3704,7 @@ void load_full(const FullLoadPlan& plan, LoadProgress& progress) {
             const FieldFile* f = o.file(nm);
             const int64_t nb = file_bytes(o, nm);
             const auto key = cube_key(f->path);
-            if (!key) throw std::runtime_error(f->path + ": cannot be read");
+            if (!key) throw std::runtime_error(unread(f->path));
             {
                 std::lock_guard<std::mutex> l(g_lock);
                 if (find_cube_locked(*key)) {
@@ -3664,7 +3734,7 @@ void load_full(const FullLoadPlan& plan, LoadProgress& progress) {
     const int64_t layer = n * n * nc * item;
     const int64_t step = std::max<int64_t>(1, kReadChunk / layer);
     const int fd = ::open(f->path.c_str(), O_RDONLY | O_CLOEXEC);
-    if (fd < 0) throw std::runtime_error(fs::path(f->path).filename().generic_string() + " cannot be read");
+    if (fd < 0) throw std::runtime_error(unread(f->path));
     struct Close {
         int fd;
         ~Close() { ::close(fd); }
@@ -3692,9 +3762,7 @@ void load_full(const FullLoadPlan& plan, LoadProgress& progress) {
                 while (got < end) {
                     const ssize_t r = ::pread(fd, buf.data() + got, size_t(end - got), off_t(i0 * layer + got));
                     if (r < 0 && errno == EINTR) continue;
-                    if (r <= 0)
-                        throw std::runtime_error(fs::path(f->path).filename().generic_string() +
-                                                 (r == 0 ? ": shorter than its grid" : ": cannot be read"));
+                    if (r <= 0) throw std::runtime_error(r == 0 ? cut_short(f->path) : unread(f->path));
                     got += r;
                 }
             } catch (...) {

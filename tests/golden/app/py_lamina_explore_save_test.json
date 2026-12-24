@@ -1,0 +1,66 @@
+{
+ "Save options, the preset standard in words": [
+  "Standard: PNG, 200 dpi"
+ ],
+ "Save options, the preset publication in words": [
+  "Publication: PDF (vector), 300 dpi for the map"
+ ],
+ "Save options, the preset bare in words": [
+  "Bare image: PNG at full resolution"
+ ],
+ "Save options, the preset slide in words": [
+  "Slide: PNG, 200 dpi"
+ ],
+ "Save options, the note": [
+  "bare image: ",
+  "publication: ",
+  "450 dpi: ",
+  "full resolution: "
+ ],
+ "a saved map, its own title": [
+  "density ρ/ρ̄ · x = 18.59 Mpc"
+ ],
+ "a saved map: its slice, its overlays in the title and the arrows' key": [
+  "x = 18.59 Mpc",
+  "arrows",
+  "velocity: # km/s",
+  "vorticity: # km/s/Mpc"
+ ],
+ "saved figures (figs)": [
+  "Saved <TMP>/figs/a.png",
+  "Saved <TMP>/figs/a.pdf",
+  "Saved <TMP>/figs/a.svg",
+  "Saved <TMP>/figs/a.tif",
+  "Saved <TMP>/figs/w.png",
+  "Saved <TMP>/figs/full.png",
+  "Saved <TMP>/figs/bare.png",
+  "Saved <TMP>/figs/screen.png as on screen",
+  "Not saved: too large: <size>, at most 16384 a side; choose a smaller width or dpi"
+ ],
+ "saved figures (figs_py)": [
+  "Saved <TMP>/figs_py/a.png",
+  "Saved <TMP>/figs_py/a.pdf",
+  "Saved <TMP>/figs_py/a.svg",
+  "Saved <TMP>/figs_py/a.tif",
+  "Saved <TMP>/figs_py/w.png",
+  "Saved <TMP>/figs_py/full.png",
+  "Saved <TMP>/figs_py/bare.png",
+  "Saved <TMP>/figs_py/screen.png as on screen",
+  "Not saved: too large: <size>, at most 16384 a side; choose a smaller width or dpi"
+ ],
+ "saved figures, no Python here": [
+  "Saved <TMP>/native/a.png",
+  "Saved <TMP>/native/a.pdf",
+  "Saved <TMP>/native/w.png",
+  "Saved <TMP>/native/full.png",
+  "Saved <TMP>/native/bare.png",
+  "Not saved: too large: <size>, at most 16384 a side; choose a smaller width or dpi"
+ ],
+ "a saved figure grid, its title": [
+  "slice normal to x at 53% of the box (x = 18.59 Mpc)"
+ ],
+ "a map saved with its voids: the message, the table's first line": [
+  "Saved <TMP>/voids/m.png, <TMP>/voids/m_voids.csv",
+  "#  snapshot None ps: box 50 Mpc, 32^3 cells, sigma 3.2 Mpc; centres = cell centres; R_v = first up-crossing of the mean, R_eff = (a b c)^(1/3) of the catalogue's resolved ellipsoid; ell_a/b/c = the semi-axes of the ellipsoid drawn, where the quadratic fit around the minimum reaches half its depth (sqrt(|delta| / lambda)), r_ell = (a b c)^(1/3) of it"
+ ]
+}

@@ -33,6 +33,7 @@
 #include "tools.h"
 #include "util.h"
 #include "voids.h"
+#include "watershed.h"
 
 namespace lamina {
 
@@ -52,117 +53,6 @@ const std::vector<std::string> kClasses{"grows", "shrinks", "merged", "crushed",
 enum : int8_t { kGrows = 0, kShrinks = 1, kMerged = 2, kCrushed = 3, kNone = 4 };
 constexpr int64_t kMinCore = 10;   // fewer particles in a core: no volume from their second moments
 constexpr double kSurroundings = 3.;   // a void's surroundings: the contrast smoothed over this many of its smoothing lengths
-
-// ------------------------------------------------------------------ the basins of one snapshot
-struct Basins {
-    int64_t n = 0;                       // cells per axis
-    std::vector<int32_t> label;          // of every cell
-    std::vector<int64_t> cell;           // the minimum of each basin (flat, ascending)
-    std::vector<float> delta;            // the smoothed contrast there
-    std::vector<int64_t> cells;          // cells of each basin
-    Grid<float> field;                   // the smoothed contrast
-    size_t size() const { return cell.size(); }
-};
-
-// every cell points to the lowest of its 26 neighbours when that lies lower (the lower index on a tie), else to itself;
-// the pointers followed to the end give the basins
-Basins find_basins(Grid<float>&& d) {
-    Basins b;
-    const int64_t n = b.n = d.n0;
-    std::vector<int64_t> to(d.v.size());
-#pragma omp parallel for schedule(static)
-    for (int64_t i = 0; i < n; i++)
-        for (int64_t j = 0; j < n; j++)
-            for (int64_t k = 0; k < n; k++) {
-                int64_t best = d.idx(i, j, k);
-                float low = d.v[size_t(best)];
-                bool self = true;
-                for (int di = -1; di <= 1; di++) {
-                    const int64_t ii = i + di < 0 ? n - 1 : i + di == n ? 0 : i + di;
-                    for (int dj = -1; dj <= 1; dj++) {
-                        const int64_t jj = j + dj < 0 ? n - 1 : j + dj == n ? 0 : j + dj;
-                        for (int dk = -1; dk <= 1; dk++) {
-                            const int64_t kk = k + dk < 0 ? n - 1 : k + dk == n ? 0 : k + dk;
-                            const int64_t c = d.idx(ii, jj, kk);
-                            const float v = d.v[size_t(c)];
-                            // on a plateau the lower index: the pointers never close a loop
-                            if (v < low || (v == low && c < best)) low = v, best = c, self = false;
-                        }
-                    }
-                }
-                to[size_t(d.idx(i, j, k))] = self ? d.idx(i, j, k) : best;
-            }
-    for (bool moved = true; moved;) {
-        moved = false;
-        std::vector<int64_t> next(to.size());
-#pragma omp parallel for schedule(static) reduction(|| : moved)
-        for (int64_t c = 0; c < int64_t(to.size()); c++) {
-            next[size_t(c)] = to[size_t(to[size_t(c)])];
-            moved = moved || next[size_t(c)] != to[size_t(c)];
-        }
-        to.swap(next);
-    }
-    b.label.assign(to.size(), -1);
-    for (int64_t c = 0; c < int64_t(to.size()); c++)
-        if (to[size_t(c)] == c) {
-            b.label[size_t(c)] = int32_t(b.cell.size());
-            b.cell.push_back(c);
-            b.delta.push_back(d.v[size_t(c)]);
-        }
-#pragma omp parallel for schedule(static)
-    for (int64_t c = 0; c < int64_t(to.size()); c++)
-        if (to[size_t(c)] != c) b.label[size_t(c)] = b.label[size_t(to[size_t(c)])];
-    b.cells.assign(b.cell.size(), 0);
-    for (int32_t l : b.label) b.cells[size_t(l)]++;
-    b.field = std::move(d);
-    return b;
-}
-
-// ------------------------------------------------------------------ counts of (void, basin) pairs, sparse
-class PairCounts {
-public:
-    PairCounts() : key_(1024, kEmpty), val_(1024, 0) {}
-    void add(uint64_t key, int64_t n = 1) {
-        size_t at = find(key);
-        if (key_[at] == kEmpty) {
-            if (2 * (used_ + 1) > key_.size()) {
-                grow();
-                at = find(key);
-            }
-            key_[at] = key;
-            used_++;
-        }
-        val_[at] += n;
-    }
-    template <class F>
-    void each(F f) const {
-        for (size_t i = 0; i < key_.size(); i++)
-            if (key_[i] != kEmpty) f(key_[i], val_[i]);
-    }
-
-private:
-    static constexpr uint64_t kEmpty = std::numeric_limits<uint64_t>::max();
-    size_t find(uint64_t key) const {
-        const size_t mask = key_.size() - 1;
-        size_t at = size_t((key * 0x9E3779B97F4A7C15ull) >> 20) & mask;
-        while (key_[at] != kEmpty && key_[at] != key) at = (at + 1) & mask;
-        return at;
-    }
-    void grow() {
-        PairCounts big;
-        big.key_.assign(2 * key_.size(), kEmpty);
-        big.val_.assign(2 * key_.size(), 0);
-        each([&](uint64_t k, int64_t v) {
-            const size_t at = big.find(k);
-            big.key_[at] = k, big.val_[at] = v;
-        });
-        key_.swap(big.key_);
-        val_.swap(big.val_);
-    }
-    std::vector<uint64_t> key_;
-    std::vector<int64_t> val_;
-    size_t used_ = 0;
-};
 
 // ------------------------------------------------------------------ one snapshot
 struct Snap {
@@ -251,21 +141,15 @@ int run_basins(int argc, char** argv) {
     int threads = 0;
     po::options_description opts(
         "lamina basins <output> <output> [<output> ...] -o <table.h5> [--ref-snap SNAP] [options]\n\n"
-        "What the voids of one snapshot become in the others, earlier or later (the outputs: snapshot folders or grid roots "
-        "of one simulation, each beside its merged particle file combined_NNN.hdf5). Every cell of the smoothed density "
-        "flows down to a minimum, so the box is cut into basins, one a void. A void is followed by the particles in its "
-        "core, near the minimum: the basin holding most of them is its heir. Of the voids that share an heir, the one that "
-        "gives it the most matter lives on: it GROWS or SHRINKS (its heir's comoving volume against its own), the others "
-        "have MERGED into it. In a later snapshot a void is CRUSHED where its core's matter fills less comoving "
-        "volume than before, or its core has come to an overdense place. The basins do not overlap, unlike the spheres of 'lamina fate'. "
-        "The table also has the shares of the voids that merged or were crushed (all, by size and by the density around them) "
-        "and the density of one slab at every snapshot, for the figures (plot_void_basins.py).\n\nOptions");
+        "What the voids of one snapshot become in the others: each grows, shrinks, merges into another or is crushed, followed "
+        "by the particles in its core. The voids are the density's basins, which do not overlap (unlike 'lamina fate''s "
+        "spheres). Each output lies beside its combined_NNN.hdf5.\n\n"
+        "Options");
     opts.add_options()
         ("help,h", "this help")
         ("out,o", po::value(&out), "the table to write (HDF5)")
         ("ref-snap", po::value(&ref_snap), "SNAP: the snapshot whose voids are followed (default: the first output)")
-        ("smooth-mpc", po::value(&smooth_mpc), "the smoothing length in comoving Mpc (default: 10 cells of a 512^3 grid of "
-                                               "the box, the void catalogue's)")
+        ("smooth-mpc", po::value(&smooth_mpc), "the smoothing length in Mpc (default: the void catalogue's)")
         ("core", po::value(&core), "the core's radius in smoothing lengths (default 1)")
         ("estimator", po::value(&estimator), "a snapshot folder's grids: ps or dtfe (default: PS-DTFE when present)")
         ("box-mpc", po::value(&box_mpc), "the box side in Mpc, when the output does not say it")
@@ -319,8 +203,8 @@ int run_basins(int argc, char** argv) {
         const double sigma = smooth_mpc > 0 ? smooth_mpc : 10. * box / 512.;
 
         // the smoothed contrast's basins, on blocks of cells that keep at least 8 of them (else the grid's own cells)
-        // in a smoothing length
-        auto basins_of = [&](const Snap& s) {
+        // in a smoothing length. around: also the contrast smoothed over kSurroundings of those lengths, at the minima
+        auto basins_of = [&](const Snap& s, std::vector<double>* around = nullptr) {
             if (std::fabs(s.in.frame.box_mpc() / box - 1.) > 1e-5)
                 throw std::runtime_error(s.in.root + ": another box than " + snaps[ref].in.root + "'s");
             int k = 1;
@@ -329,11 +213,16 @@ int run_basins(int argc, char** argv) {
             density_contrast_inplace(g);
             Frame fr = s.in.frame;
             fr.n = g.n0, fr.cell_mpc *= k;
-            smooth_catalogue_field(g, sigma / fr.cell_mpc, fr, "fourier");
-            return find_basins(std::move(g));
+            Grid<float> wide;
+            gaussian_filter_fourier(g, sigma / fr.cell_mpc, kSurroundings * sigma / fr.cell_mpc, around ? &wide : nullptr);
+            Basins b = find_basins(std::move(g));
+            if (around)
+                for (int64_t c : b.cell) around->push_back(double(wide.v[size_t(c)]));
+            return b;
         };
         const double t0 = omp_get_wtime();
-        const Basins r = basins_of(snaps[ref]);
+        std::vector<double> around;            // how dense each void's surroundings are
+        const Basins r = basins_of(snaps[ref], &around);
         const int64_t nv = int64_t(r.size()), n0 = r.n;
         std::vector<std::array<double, 3>> centre(static_cast<size_t>(nv));
         for (int64_t v = 0; v < nv; v++) {
@@ -346,7 +235,7 @@ int run_basins(int argc, char** argv) {
             " basins at " + gfmt(sigma) + " Mpc smoothing on " + std::to_string(n0) + "^3 cells");
 
         // the basin of every particle at the reference snapshot, by ID, and whether it is in the core
-        std::vector<uint32_t> who;
+        std::vector<uint32_t> who;             // of ID id0 + i
         constexpr uint32_t kCore = 1u << 31, kNobody = kCore - 1;
         uint64_t id_min = std::numeric_limits<uint64_t>::max(), id_max = 0;
         std::vector<uint64_t> ids(static_cast<size_t>(chunk));
@@ -360,39 +249,88 @@ int run_basins(int argc, char** argv) {
             for (int d = 0; d < 3; d++) c = c * n + std::min(n - 1, int64_t(u[d] * double(n)));
             return size_t(c);
         };
-        std::vector<int64_t> n_core(size_t(nv), 0), n_matter(size_t(nv), 0);
-        int64_t np = 0;
+        // the first and second moments of a core about its void's minimum, box units: sums in fixed point, the same whatever
+        // the threads and the order
+        constexpr double kFix = 1099511627776.;   // 2^40
+        auto add_moments = [](const double* u, const std::array<double, 3>& about, int64_t* sum) {
+            double e[3];
+            for (int d = 0; d < 3; d++) {
+                e[d] = u[d] - about[size_t(d)];
+                e[d] -= std::nearbyint(e[d]);
+            }
+            const double q[9] = {e[0], e[1], e[2], e[0] * e[0], e[1] * e[1], e[2] * e[2], e[0] * e[1], e[0] * e[2], e[1] * e[2]};
+            for (int k = 0; k < 9; k++) sum[k] += std::llround(q[k] * kFix);
+        };
+        auto total = [&](std::vector<std::vector<int64_t>>& sums) {
+            std::vector<int64_t> all(size_t(nv) * 9, 0);
+            for (const std::vector<int64_t>& sum : sums)
+                for (size_t k = 0; k < sum.size(); k++) all[k] += sum[k];
+            sums.clear();
+            return all;
+        };
+        std::vector<int64_t> n_core(size_t(nv), 0), n_matter(size_t(nv), 0), ref_sums;
+        uint64_t id0 = 0;
+        int64_t np = 0, n_ids = 0;
         {
             const Particles p(snaps[ref].combined);
             np = p.n;
-            for (int64_t lo = 0; lo < np; lo += chunk) {
-                const int64_t m = std::min(chunk, np - lo);
-                h5::read_rows(p.ids, hsize_t(lo), hsize_t(m), H5T_NATIVE_UINT64, ids.data());
-                for (int64_t i = 0; i < m; i++) id_min = std::min(id_min, ids[size_t(i)]), id_max = std::max(id_max, ids[size_t(i)]);
-            }
-            if (id_max - id_min >= 4 * uint64_t(np) + 1'000'000)
-                throw std::runtime_error(snaps[ref].combined + ": the particle IDs run from " + std::to_string(id_min) + " to " +
-                                         std::to_string(id_max) + " for " + std::to_string(np) + " particles: too sparse to follow");
-            who.assign(size_t(id_max - id_min + 1), kNobody);
-            for (int64_t lo = 0; lo < np; lo += chunk) {
-                const int64_t m = std::min(chunk, np - lo);
-                h5::read_rows(p.ids, hsize_t(lo), hsize_t(m), H5T_NATIVE_UINT64, ids.data());
-                h5::read_rows(p.pos, hsize_t(lo), hsize_t(m), H5T_NATIVE_DOUBLE, x.data());
-#pragma omp parallel for schedule(static)
-                for (int64_t i = 0; i < m; i++) {
-                    double u[3], r2 = 0;
-                    for (int d = 0; d < 3; d++) u[d] = frac(x[size_t(3 * i + d)], p.box);
-                    const uint32_t v = uint32_t(r.label[cell_at(u, n0)]);
-                    for (int d = 0; d < 3; d++) {
-                        double e = u[d] - centre[v][size_t(d)];
-                        e -= std::nearbyint(e);
-                        r2 += e * e;
+            // false: an ID the table 'who' has no place for
+            auto follow = [&] {
+                std::vector<std::vector<int64_t>> sums(static_cast<size_t>(nt));
+                id_min = std::numeric_limits<uint64_t>::max(), id_max = 0;
+                for (int64_t lo = 0; lo < np; lo += chunk) {
+                    const int64_t m = std::min(chunk, np - lo);
+                    h5::read_rows(p.ids, hsize_t(lo), hsize_t(m), H5T_NATIVE_UINT64, ids.data());
+                    uint64_t least = id_min, most = id_max;
+#pragma omp parallel for schedule(static) reduction(min : least) reduction(max : most)
+                    for (int64_t i = 0; i < m; i++) least = std::min(least, ids[size_t(i)]), most = std::max(most, ids[size_t(i)]);
+                    id_min = least, id_max = most;
+                    if (id_min < id0 || id_max - id0 >= who.size()) return false;
+                    h5::read_rows(p.pos, hsize_t(lo), hsize_t(m), H5T_NATIVE_DOUBLE, x.data());
+#pragma omp parallel
+                    {
+                        std::vector<int64_t>& sum = sums[size_t(omp_get_thread_num())];
+                        if (sum.empty()) sum.assign(size_t(nv) * 9, 0);
+#pragma omp for schedule(static)
+                        for (int64_t i = 0; i < m; i++) {
+                            double u[3], r2 = 0;
+                            for (int d = 0; d < 3; d++) u[d] = frac(x[size_t(3 * i + d)], p.box);
+                            const uint32_t v = uint32_t(r.label[cell_at(u, n0)]);
+                            for (int d = 0; d < 3; d++) {
+                                double e = u[d] - centre[v][size_t(d)];
+                                e -= std::nearbyint(e);
+                                r2 += e * e;
+                            }
+                            const bool in_core = r2 <= r_core * r_core;
+                            who[size_t(ids[size_t(i)] - id0)] = v | (in_core ? kCore : 0u);
+                            if (in_core) add_moments(u, centre[v], &sum[size_t(v) * 9]);
+                        }
                     }
-                    who[size_t(ids[size_t(i)] - id_min)] = v | (r2 <= r_core * r_core ? kCore : 0u);
                 }
+                ref_sums = total(sums);
+                return true;
+            };
+            // most snapshots' IDs run from 1 to the number of particles, and one pass over the file will do; where they
+            // do not, a pass over the IDs alone gives their range first
+            who.assign(size_t(np) + 1, kNobody);
+            if (!follow()) {
+                id_min = std::numeric_limits<uint64_t>::max(), id_max = 0;
+                for (int64_t lo = 0; lo < np; lo += chunk) {
+                    const int64_t m = std::min(chunk, np - lo);
+                    h5::read_rows(p.ids, hsize_t(lo), hsize_t(m), H5T_NATIVE_UINT64, ids.data());
+                    for (int64_t i = 0; i < m; i++) id_min = std::min(id_min, ids[size_t(i)]), id_max = std::max(id_max, ids[size_t(i)]);
+                }
+                if (id_max - id_min >= 4 * uint64_t(np) + 1'000'000)
+                    throw std::runtime_error(snaps[ref].combined + ": the particle IDs run from " + std::to_string(id_min) + " to " +
+                                             std::to_string(id_max) + " for " + std::to_string(np) + " particles: too sparse to follow");
+                id0 = id_min;
+                who = std::vector<uint32_t>();
+                who.assign(size_t(id_max - id_min + 1), kNobody);
+                if (!follow()) throw std::runtime_error(snaps[ref].combined + ": the particle IDs changed while they were read");
             }
             for (uint32_t w : who)
                 if (w != kNobody) {
+                    n_ids++;
                     n_matter[w & ~kCore]++;
                     if (w & kCore) n_core[w & ~kCore]++;
                 }
@@ -432,18 +370,28 @@ int run_basins(int argc, char** argv) {
         tw.i64("n_core", n_core);
         tw.i64("n_particles_in", n_matter);
 
-        // how dense each void's surroundings are (Sheth & van de Weygaert 2004: a void in an overdense region is
-        // squeezed out of existence, one in an underdense region merges), and the voids binned by size and by that
-        std::vector<double> around(static_cast<size_t>(nv));
-        {
-            Grid<float> g = read_density(snaps[ref].in, int(snaps[ref].in.n / n0));
-            density_contrast_inplace(g);
-            Frame fr = snaps[ref].in.frame;
-            fr.cell_mpc *= double(fr.n) / double(n0), fr.n = n0;
-            smooth_catalogue_field(g, kSurroundings * sigma / fr.cell_mpc, fr, "fourier");
-            for (size_t v = 0; v < size_t(nv); v++) around[v] = double(g.v[size_t(r.cell[v])]);
-        }
+        // the voids' surroundings (Sheth & van de Weygaert 2004: a void in an overdense region is squeezed out of
+        // existence, one in an underdense region merges), and the voids binned by size and by that
         tw.f64("surroundings", around);
+        // the void's way out: its lowest pass to a deeper void (watershed.h), and how much denser than the centre that is, as a
+        // share of the centre's density
+        std::vector<double> wall, wall_height;
+        {
+            const BasinTree t = join_basins(r);
+            double highest = 0.;
+            for (size_t v = 0; v < size_t(nv); v++) {
+                const double centre_density = std::max(1. + double(r.delta[v]), 1e-6);
+                wall.push_back(t.pass[v] < 0 ? std::nan("") : double(r.field.v[size_t(t.pass[v])]));
+                wall_height.push_back(t.pass[v] < 0 ? -1. : std::max((1. + wall.back()) / centre_density - 1., 0.));
+                highest = std::max(highest, wall_height.back());
+            }
+            for (double& x : wall_height)      // the deepest void of the box has none: it counts with the highest
+                if (x < 0) x = highest;
+            tw.f64("wall", wall);
+            tw.f64("wall_height", wall_height);
+            tw.i64("wall_parent", std::vector<int64_t>(t.parent.begin(), t.parent.end()));   // the deeper void it leads to (-1: none)
+            tw.i64("wall_across", std::vector<int64_t>(t.across.begin(), t.across.end()));   // the basin right behind it
+        }
         tw.attr("surroundings_mpc", kSurroundings * sigma);
         std::vector<size_t> voids;             // the basins whose minimum is underdense: the rest are no voids
         for (size_t v = 0; v < size_t(nv); v++)
@@ -453,9 +401,10 @@ int run_basins(int argc, char** argv) {
             for (size_t v : voids) y.push_back(x[v]);
             return y;
         };
-        const Bins by_size = voids.empty() ? Bins{} : equal_bins(of_voids(radius)), by_around = voids.empty() ? Bins{} : equal_bins(of_voids(around));
+        auto binned = [&](const std::vector<double>& x) { return voids.empty() ? Bins{} : equal_bins(of_voids(x)); };
+        const Bins by_size = binned(radius), by_around = binned(around), by_wall = binned(wall_height);
         tw.attr("n_voids", int64_t(voids.size()));
-        for (const auto& [name, b] : {std::pair{"size", &by_size}, std::pair{"surroundings", &by_around}}) {
+        for (const auto& [name, b] : {std::pair{"size", &by_size}, std::pair{"surroundings", &by_around}, std::pair{"wall", &by_wall}}) {
             tw.f64(std::string(name) + "_bin_edges", b->edges);
             tw.f64(std::string(name) + "_bin_median", b->median);
             tw.i64(std::string(name) + "_bin_count", b->count);
@@ -466,7 +415,6 @@ int run_basins(int argc, char** argv) {
         std::vector<size_t> order{ref};
         for (size_t i = 0; i < snaps.size(); i++)
             if (i != ref) order.push_back(i);
-        constexpr double kFix = 1099511627776.;   // 2^40: sums in fixed point, the same whatever the threads
         size_t last = ref;                     // the latest snapshot: its lost voids choose the slab of the maps
         for (size_t s = 0; s < snaps.size(); s++)
             if (snaps[s].a > snaps[last].a) last = s;
@@ -480,8 +428,16 @@ int run_basins(int argc, char** argv) {
             std::vector<PairCounts> cores(static_cast<size_t>(nt)), matter(static_cast<size_t>(nt));
             std::vector<std::vector<int64_t>> sums(static_cast<size_t>(nt));
             const Particles p(snaps[s].combined);
+            // the reference snapshot's own matter is all in its own basins, and its moments are known, when every particle
+            // has an ID of its own; where two share one, that one is followed twice as in any other snapshot
+            const bool known = s == ref && n_ids == np;
+            if (known)
+                for (uint64_t v = 0; v < uint64_t(nv); v++) {
+                    if (n_matter[v] > 0) matter[0].add(v * nb + v, n_matter[v]);
+                    if (n_core[v] > 0) cores[0].add(v * nb + v, n_core[v]);
+                }
             int64_t lost = 0;
-            for (int64_t lo = 0; lo < p.n; lo += chunk) {
+            for (int64_t lo = 0; lo < p.n && !known; lo += chunk) {
                 const int64_t m = std::min(chunk, p.n - lo);
                 h5::read_rows(p.ids, hsize_t(lo), hsize_t(m), H5T_NATIVE_UINT64, ids.data());
                 h5::read_rows(p.pos, hsize_t(lo), hsize_t(m), H5T_NATIVE_DOUBLE, x.data());
@@ -493,7 +449,7 @@ int run_basins(int argc, char** argv) {
 #pragma omp for schedule(static)
                     for (int64_t i = 0; i < m; i++) {
                         const uint64_t id = ids[size_t(i)];
-                        const uint32_t w = id < id_min || id > id_max ? kNobody : who[size_t(id - id_min)];
+                        const uint32_t w = id < id_min || id > id_max ? kNobody : who[size_t(id - id0)];
                         if (w == kNobody) {
                             lost++;
                             continue;
@@ -502,27 +458,20 @@ int run_basins(int argc, char** argv) {
                         double u[3];
                         for (int d = 0; d < 3; d++) u[d] = frac(x[size_t(3 * i + d)], p.box);
                         const uint64_t l = uint64_t(b.label[cell_at(u, b.n)]);
-                        matter[t].add(v * nb + l);
+                        matter[t].add(v * nb + l, 1);
                         if (!(w & kCore)) continue;
-                        cores[t].add(v * nb + l);
-                        double e[3];
-                        for (int d = 0; d < 3; d++) {
-                            e[d] = u[d] - centre[v][size_t(d)];
-                            e[d] -= std::nearbyint(e[d]);
-                        }
-                        const double q[9] = {e[0], e[1], e[2], e[0] * e[0], e[1] * e[1], e[2] * e[2], e[0] * e[1], e[0] * e[2], e[1] * e[2]};
-                        for (int k = 0; k < 9; k++) sum[size_t(v) * 9 + size_t(k)] += std::llround(q[k] * kFix);
+                        cores[t].add(v * nb + l, 1);
+                        add_moments(u, centre[v], &sum[size_t(v) * 9]);
                     }
                 }
             }
             if (lost > 0)
                 say("lamina basins:   snapshot " + snaps[s].in.snap + ": " + std::to_string(lost) + " particles are not in snapshot " +
                     snaps[ref].in.snap);
+            const std::vector<int64_t> moments = known ? std::move(ref_sums) : total(sums);
             for (size_t t = 1; t < size_t(nt); t++) {
                 cores[t].each([&](uint64_t k, int64_t c) { cores[0].add(k, c); });
                 matter[t].each([&](uint64_t k, int64_t c) { matter[0].add(k, c); });
-                if (sums[0].empty()) sums[0].assign(size_t(nv) * 9, 0);
-                for (size_t k = 0; k < sums[t].size(); k++) sums[0][k] += sums[t][k];
                 cores[t] = PairCounts(), matter[t] = PairCounts();
             }
             // the heir: the basin with most of the core (the lower one on a tie)
@@ -550,7 +499,7 @@ int run_basins(int argc, char** argv) {
                 if (heir[v] < 0) continue;     // no particle in its core
                 const double c = double(n_core[v]);
                 std::array<double, 9> q;
-                for (size_t k = 0; k < 9; k++) q[k] = double(sums[0][v * 9 + k]) / kFix / c;
+                for (size_t k = 0; k < 9; k++) q[k] = double(moments[v * 9 + k]) / kFix / c;
                 const double det = det3({q[3] - q[0] * q[0], q[4] - q[1] * q[1], q[5] - q[2] * q[2], q[6] - q[0] * q[1],
                                          q[7] - q[0] * q[2], q[8] - q[1] * q[2]});
                 if (s == ref) det_ref[v] = det;
@@ -594,6 +543,7 @@ int run_basins(int argc, char** argv) {
                 write_shares(tw, pre + "share", c, std::vector<int64_t>(c.size(), 0), 1);
                 write_shares(tw, pre + "share_by_size", c, by_size.of, by_size.size());
                 write_shares(tw, pre + "share_by_surroundings", c, by_around.of, by_around.size());
+                write_shares(tw, pre + "share_by_wall", c, by_wall.of, by_wall.size());
             }
             std::vector<int64_t> cc(kClasses.size(), 0);
             std::vector<double> cv;

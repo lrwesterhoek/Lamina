@@ -5,6 +5,8 @@
 #include <cerrno>
 #include <cstring>
 #include <filesystem>
+#include <fstream>
+#include <set>
 #include <stdexcept>
 #include <thread>
 
@@ -23,36 +25,58 @@ namespace {
 bool ends_with(const std::string& s, const std::string& t) {
     return s.size() >= t.size() && s.compare(s.size() - t.size(), t.size(), t) == 0;
 }
+
+// is one of the files that a program is compiled from newer than the program? (the .d files beside its objects list them)
+bool older_than_source(const std::string& exe, const std::string& objects) {
+    namespace fs = std::filesystem;
+    std::error_code ec;
+    const fs::path repo = places().repo;
+    const auto made = fs::last_write_time(exe, ec);
+    if (ec) return false;
+    std::set<std::string> seen;
+    for (fs::directory_iterator e(objects, ec), end; !ec && e != end; e.increment(ec)) {
+        if (e->path().extension() != ".d") continue;
+        std::ifstream in(e->path());
+        for (std::string w; in >> w;) {
+            if (w.back() == ':' || w == "\\" || w[0] == '/' || !seen.insert(w).second) continue;
+            std::error_code gone;
+            if (const auto t = fs::last_write_time(repo / w, gone); !gone && t > made) return true;
+        }
+    }
+    return false;
+}
+
+// "PS-DTFE 2412d625b0 (built ...)"
+std::string version_of(const std::string& exe, const std::string& name) {
+    std::string ver;
+    // its stdout whatever the exit status, as setup_wizard.py's subprocess.run(...).stdout
+    for (int attempt = 0; attempt < 2 && ver.empty(); attempt++)   // (once more when a start gave nothing)
+        if (auto out = run_capture({exe, "--version"}, 10.0, true)) ver = py_strip(*out);
+    return ver.empty() ? name : ver;
+}
+
+constexpr const char* kOld = " \xC2\xB7 older than the source";
 }  // namespace
 
 Status binary_status(const std::string& name) {
     const std::string exe = join(places().repo, name);
     const std::string precision = ends_with(name, "-double") ? "double" : "single";
     const int dim = name.find("-2d") != std::string::npos ? 2 : 3;
-    if (!is_file(exe)) {
-        const std::string why = dim == 2 ? " (optional: the 2D programs, for snapshots in a plane)"
-                                : precision == "double" ? " (optional: the double-precision pair)"
-                                                        : "";
-        return {false, name + ": not built" + why};
-    }
-    std::string ver;
-    // its stdout whatever the exit status, as setup_wizard.py's subprocess.run(...).stdout
-    for (int attempt = 0; attempt < 2 && ver.empty(); attempt++)   // (once more when a start gave nothing)
-        if (auto out = run_capture({exe, "--version"}, 10.0, true)) ver = py_strip(*out);
+    if (!is_file(exe)) return {false, name + ": not built" + (dim == 2 || precision == "double" ? " (optional)" : "")};
     const std::string est = name.rfind("PS-DTFE", 0) == 0 ? "ps" : "dtfe";
     const std::string backend = gpu_backend(est, precision, dim);
     const std::string gpu = backend.empty() ? "CPU only" : "with GPU (" + backend + ")";
-    std::string tbb;
-    if (est == "ps" && dim == 3)   // the parallel Delaunay insertion needs the tbb library at build time (3D only)
-        tbb = tbb_built(precision) ? " \xC2\xB7 parallel triangulation (TBB)"
-                                   : " \xC2\xB7 no TBB (sequential triangulation only)";
-    return {true, (ver.empty() ? name : ver) + " \xC2\xB7 " + gpu + tbb};
+    // (the parallel Delaunay insertion needs the tbb library at build time; 3D only)
+    const std::string tbb = est == "ps" && dim == 3 && !tbb_built(precision) ? " \xC2\xB7 no TBB: slower" : "";
+    const bool old = older_than_source(exe, objdir(est, precision, dim));
+    return {true, version_of(exe, name) + " \xC2\xB7 " + gpu + tbb + (old ? kOld : ""), old};
 }
 
 Status lamina_status() {
-    if (!is_file(join(places().repo, "lamina")))
-        return {false, "lamina: not built (the void catalogues, slice stacks, coarse copies and image planes need it)"};
-    return {true, "lamina: voids, slice stacks, coarse copies, image planes"};
+    const std::string exe = join(places().repo, "lamina");
+    if (!is_file(exe)) return {false, "lamina: not built"};
+    const bool old = older_than_source(exe, join(places().repo, "o_lamina"));
+    return {true, version_of(exe, "lamina") + (old ? kOld : ""), old};
 }
 
 Status python_status() {
@@ -63,15 +87,15 @@ Status python_status() {
                                   "    try:\n        importlib.import_module(m)\n    except Exception:\n"
                                   "        bad.append(m)\nprint(' '.join(bad))"},
                                  60.0);
-    if (!out) return {false, py + ": cannot run it (set PYTHON to a Python 3 with numpy, h5py, matplotlib, scipy)"};
+    if (!out) return {false, "Python 3 is missing (for the figures)"};
     const auto bad = runlog::py_split(*out);
-    if (bad.empty()) return {true, py + ": numpy, h5py, matplotlib, scipy found"};
+    if (bad.empty()) return {true, "Python: ok"};
     std::string names, words;
     for (const auto& b : bad) {
         names += (names.empty() ? "" : ", ") + b;
         words += " " + b;
     }
-    return {false, py + ": " + names + " MISSING (pip install" + words + ")"};
+    return {false, py + ": " + names + " missing (pip install" + words + ")"};
 }
 
 bool has_packages(const std::string& python) {
@@ -122,13 +146,12 @@ void save_api_key(const std::string& key_text, const std::string& path) {
     if (key.empty()) throw std::invalid_argument("empty key");
     const std::string p = path.empty() ? api_key_file() : path;
     const int fd = ::open(p.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0600);
-    if (fd < 0) throw std::runtime_error("[Errno " + std::to_string(errno) + "] " + std::strerror(errno) + ": '" + p + "'");
+    if (fd < 0) throw std::runtime_error(p + ": " + std::strerror(errno));
     const std::string line = key + "\n";
     const ssize_t w = ::write(fd, line.data(), line.size());
     const int werr = errno;
     ::close(fd);
-    if (w != ssize_t(line.size())) throw std::runtime_error(std::string("[Errno ") + std::to_string(werr) + "] " +
-                                                            std::strerror(werr));
+    if (w != ssize_t(line.size())) throw std::runtime_error(p + ": " + std::strerror(werr));
     ::chmod(p.c_str(), 0600);
 }
 

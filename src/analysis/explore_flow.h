@@ -59,6 +59,7 @@ constexpr int kBands = 5;
 // A job's progress: 'cancel' stops it (LoadCancelled), 'say' is told the step in words.
 struct Progress {
     std::atomic<bool> cancel{false};
+    const std::atomic<bool>* cancel_too = nullptr;       // another job's stop flag, read beside 'cancel'
     std::function<void(const std::string&)> say;
 };
 struct Cancelled : std::runtime_error {
@@ -111,6 +112,7 @@ public:
     std::optional<double> z;
     bool periodic;
     std::string source;                   // what it was read from, in words
+    mutable std::string file;             // a mapped grid's file name
     double vmax = 0;
     int64_t nbytes() const { return cells_ * (d + (rp_ ? 1 : 0)) * 4; }
     // a grid read as the lines need it: it holds no memory, and before the cells round k positions are asked for,
@@ -290,7 +292,6 @@ struct Result {
     std::vector<std::optional<double>> z;
     std::optional<double> z_other;
     std::optional<double> moved, out_of_plane;
-    double seconds = 0;
 };
 Result compute(const Request& req);
 

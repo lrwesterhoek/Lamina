@@ -85,14 +85,14 @@ int run_shapes(int argc, char** argv) {
     InputOverrides ov;
     po::options_description opts(
         "lamina shapes <output> -o <table.h5> [options]\n\n"
-        "The shapes of the output's void catalogue (built or reused as 'lamina voids' would): per void b/a, c/a, BBKS e, "
-        "p and the triaxiality T with which are valid; their means, spreads and errors; the prolate and oblate "
-        "fractions by p and by T; the e and p histograms; Gaussian KDEs of (b/a, c/a), (e, p), b/a and c/a with the "
-        "levels enclosing 95, 68 and 50% of the voids; BBKS's joint (e, p) pdf of Gaussian-field minima with its "
-        "levels. The numbers plot_contour_filter, plot_shape_filter and plot_smoothing_comparison draw.\n\nOptions");
+        "The shapes of the void catalogue: axis ratios, e, p and triaxiality, with their means, histograms and densities, and "
+        "the distribution expected of a Gaussian field.\n\n"
+        "Options");
     opts.add_options()
         ("help,h", "this help")
         ("out,o", po::value(&out), "the table to write (HDF5)")
+        ("light-catalogue", po::bool_switch(&o.light), "where the output has no such catalogue yet, build one without the "
+         "raw-density radii and the fields' extrema, which the shapes do not need (a file of its own, '_light' in its name)")
         ("threads", po::value(&threads), "threads (default: all cores)");
     add_catalogue_options(opts, o, ov, estimator, box_mpc);
     po::options_description hidden;

@@ -5,6 +5,7 @@
 #pragma once
 
 #include <algorithm>
+#include <atomic>
 #include <cstdint>
 #include <vector>
 
@@ -66,11 +67,11 @@ public:
     }
 
     // One output component, sum coef d v_a / d x_b over 'terms' (summed in double, in their order, at most one of them
-    // along x), of the whole velocity grid 'v' into 'out' (n^3)
-    void component(const R* v, const std::vector<Term>& terms, R* out) const {
+    // along x), of the whole velocity grid 'v' into 'out' (n^3). Once 'cancel' is set the rest is left out
+    void component(const R* v, const std::vector<Term>& terms, R* out, const std::atomic<bool>* cancel = nullptr) const {
         const int64_t layer = n_ * n_;
         for (const Term& t : terms)
-            if (t.b == 0) x_component(v, t.a, out);
+            if (t.b == 0) x_component(v, t.a, out, cancel);
 #pragma omp parallel
         {
             Work w(*this);
@@ -78,6 +79,7 @@ public:
             std::vector<double> sum(static_cast<size_t>(layer));
 #pragma omp for schedule(dynamic, 1)
             for (int64_t i = 0; i < n_; i++) {
+                if (cancel && cancel->load(std::memory_order_relaxed)) continue;
                 std::fill(sum.begin(), sum.end(), 0.0);
                 for (const Term& t : terms) {
                     const R* from = out + i * layer;
@@ -111,7 +113,7 @@ private:
     Filter d_;
 
     // d v_a / dx of the whole grid
-    void x_component(const R* v, int a, R* out) const {
+    void x_component(const R* v, int a, R* out, const std::atomic<bool>* cancel) const {
         const int64_t layer = n_ * n_, blocks = (n_ + kBlock - 1) / kBlock;
 #pragma omp parallel
         {
@@ -119,6 +121,7 @@ private:
 #pragma omp for collapse(2) schedule(static)
             for (int64_t j = 0; j < n_; j++)
                 for (int64_t b = 0; b < blocks; b++) {
+                    if (cancel && cancel->load(std::memory_order_relaxed)) continue;
                     const int64_t at = j * n_ + b * kBlock, m = std::min(kBlock, n_ - b * kBlock);
                     for (int64_t i = 0; i < n_; i++) {
                         const R* const from = v + (i * layer + at) * 3 + a;

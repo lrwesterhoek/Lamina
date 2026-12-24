@@ -54,7 +54,7 @@ void Ask::ended(int code) {
     if (!p) return;
     proc_ = nullptr;
     const std::string out = p->readAllStandardOutput().toStdString();
-    const QString err = code == -2 ? QString("lamina did not start: build it with make lamina") : QString::fromUtf8(p->readAllStandardError()).trimmed();
+    const QString err = code == -2 ? QString("Lamina did not start: build it in Settings") : QString::fromUtf8(p->readAllStandardError()).trimmed();
     p->deleteLater();
     const Done done = std::move(done_);
     if (done) done(code, out, err);
@@ -65,20 +65,27 @@ void Ask::wait() {
 }
 
 // ---------------------------------------------------------------- what a run takes
+namespace {
+// a line as a sentence of its own ("z = 1: ..." stays as it is)
+QString capital(QString line, int at = 0) {
+    if (line.size() > at && !QStringView(line).mid(at).startsWith(u"z = ")) line[at] = line[at].toUpper();
+    return line;
+}
+}  // namespace
+
 QString needs_text(const QString& said) {
     QStringList l = said.split('\n');
     if (!l.isEmpty()) l.removeFirst();                      // (what the rows say)
+    l.removeIf([](const QString& s) { return s.trimmed().startsWith("Gadget-4: "); });      // (how it is started)
     QString t = l.join('\n');
     for (const auto& [a, b] : std::initializer_list<std::pair<const char*, const char*>>{
-             {"WARNING: ", "⚠  "}, {"NOTE: ", ""}, {": lower --particles or --pm-factor", ": choose fewer particles"},
-             {"fewer --redshifts, or another folder", "ask for fewer snapshots, or choose a folder on another disk"},
+             {"WARNING: ", "⚠  "}, {"NOTE: ", ""}, {" or --pm-factor", ""}, {": lower --particles", ": choose fewer particles"},
+             {"fewer --redshifts or another folder", "choose fewer snapshots or another disk"},
              {"a smaller --refine or --trace", "choose a smaller refinement"},
-             {"; --keep tables leaves only a few MB of each", "; keeping only the tables leaves a few MB of each"}, {" (--min-free-gb)", ""},
-             {" (--keep snapshots)", ""}, {" (--keep tables)", ""}, {" (--keep grids)", ""}, {" (--keep all)", ""},
-             {"; disk: ", "\ndisk: "}, {"; a snapshot takes ", "\ndisk: a snapshot takes "}, {" Msun", " M⊙"}, {"^3", "³"}})
+             {" (--mem)", ""}, {"; disk: ", "\ndisk: "}, {" Msun", " M⊙"}, {"^3", "³"}, {"sigma_8", "σ8"}, {"LCDM", "ΛCDM"}})
         t.replace(QString::fromUtf8(a), QString::fromUtf8(b));
-    static const QRegularExpression most(R"(about ([\d.]+) GB \(at most ([\d.]+)\))");
-    if (const auto m = most.match(t); m.hasMatch() && m.captured(1) == m.captured(2)) t.replace(m.captured(0), "about " + m.captured(1) + " GB");
+    static const QRegularExpression memory(R"((memory: [\d.e+-]+) GB of this (?:computer|job)'s )");
+    t.replace(memory, "\\1 of ");
     l = t.split('\n');
     for (QString& line : l) {
         line = line.trimmed();
@@ -86,15 +93,14 @@ QString needs_text(const QString& said) {
             static const QRegularExpression whole(R"((?<![\d.])\d{4,}(?![\d.]))");
             for (auto m = whole.match(line); m.hasMatch(); m = whole.match(line)) line.replace(m.capturedStart(), m.capturedLength(), QLocale(QLocale::English).toString(m.captured().toLongLong()));
         }
-        const int first = line.startsWith(QString::fromUtf8("⚠")) ? 3 : 0;
-        if (line.size() > first) line[first] = line[first].toUpper();
+        line = capital(line, line.startsWith(QString::fromUtf8("⚠")) ? 3 : 0);
     }
     return l.join('\n');
 }
 
 QString refusal(const QString& said) {
     static const QRegularExpression who("^(lamina [a-z-]+|lamina): ");
-    return qs(jobqueue::check_icon("error")) + QString(said).remove(who);
+    return qs(jobqueue::check_icon("error")) + capital(QString(said).remove(who));
 }
 
 RowText::RowText(const char* name) {
@@ -165,18 +171,17 @@ void SimWindow::add_footer(const std::vector<QPushButton*>& left, const std::vec
     line_->setMinimumHeight(line_->fontMetrics().height());      // (room for one line, always: the buttons stay where they are)
     column_->addWidget(line_);
     column_->addStretch(1);
-    run_ = make_button("run", "Run", "Runs it now in the run panel, which shows its progress and log and has a Stop button", [this] {
+    run_ = make_button("run", "Run", "", [this] {
         if (!take_in() || !run_->isEnabled()) return;     // (what was still being typed can have made a mistake of it)
         if (start_job && start_job(built())) accept();
-        else say("It did not start: another job is running. Add to queue puts this one behind it.", busy);
+        else refresh();
     });
-    queue_ = make_button("queue", "Add to queue", "Puts it in the run panel's queue, with these settings: the queue runs its jobs one after the other",
-                         [this] {
-                             if (!take_in() || !queue_->isEnabled()) return;
-                             const jobqueue::Built b = built();
-                             if (queue_job) queue_job(b);
-                             say_queued(b);
-                         });
+    queue_ = make_button("queue", "Add to queue", "", [this] {
+        if (!take_in() || !queue_->isEnabled()) return;
+        const jobqueue::Built b = built();
+        if (queue_job) queue_job(b);
+        say_queued(b);
+    });
     auto* close = make_button("close", "Close", "", [this] { reject(); });
     auto* row = new QHBoxLayout;
     for (QPushButton* b : left) row->addWidget(b);
@@ -194,11 +199,7 @@ void SimWindow::hand_over(const jobqueue::Built& b) {
 }
 
 void SimWindow::say_queued(const jobqueue::Built& b) {
-    const QString start = queue_button ? queue_button() : QString("Start queue");
-    say("Queued: " + qs(b.summary()) + ". " +
-            (start.isEmpty() ? QString("It starts by itself after the jobs before it.")
-                             : start + ", in the run panel's Queue tab, runs it" + (busy && busy() ? " once the job that is going is done." : ".")),
-        [this, folder = b.sim()->run_folder()] { return going && going(folder) == "waiting"; });
+    say("Queued: " + qs(b.summary()), [this, folder = b.sim()->run_folder()] { return going && going(folder) == "waiting"; });
 }
 
 bool SimWindow::take_in() {
@@ -220,20 +221,18 @@ void SimWindow::refresh() {
     const Found f = found(*j);
     QStringList lines;
     bool can = now.empty();
-    if (now == "running") lines << "It is running now: the run panel shows its progress and log.";
-    else if (now == "waiting" && message_.isEmpty()) lines << "It waits in the queue (the run panel's Queue tab).";
+    if (now == "running") lines << "Running now";
+    else if (now == "waiting" && message_.isEmpty()) lines << "Waiting in the queue";
     else if (now.empty() && !f.text.isEmpty()) lines << f.text;
     if (now.empty() && f.finished && !f.again && !f.more) can = false;
     else if (now.empty())
-        for (const auto& [level, text] : j->problems()) {
-            // (a choice still to be made is no mistake: the arrow of the Checks list)
-            const bool to_do = text.rfind("Choose ", 0) == 0 || text.rfind("Find ", 0) == 0 || text.rfind("No snapshot of this box", 0) == 0;
-            if (!f.finished || f.more) lines << qs(jobqueue::check_icon(to_do ? "hint" : level) + text + ".");
-            can = can && level != "error";
+        for (const auto& p : j->problems()) {
+            if (!f.finished || f.more) lines << qs(jobqueue::check_icon(p.first) + p.second);
+            can = can && !jobs::stops(p);
         }
     can = can && !refused();
     const bool other = busy && busy();
-    if (can && other) lines << "Another job is running: Add to queue puts this one behind it.";
+    if (can && other) lines << "Another job is running: use Add to queue";
     if (!message_.isEmpty()) lines << message_;
     line_->setText(lines.join('\n'));
     run_->setEnabled(can && !other && start_job);
@@ -273,21 +272,14 @@ void SimWindow::showEvent(QShowEvent* e) {
     QDialog::showEvent(e);
 }
 
-QLabel* path_row(QFormLayout* form, const QString& label, QLineEdit* edit, const std::function<QString()>& pick, bool with_word) {
+void path_row(QFormLayout* form, const QString& label, QLineEdit* edit, const std::function<QString()>& pick) {
     QHBoxLayout* row = dir_row(edit, [edit, pick] {
         const QString p = pick();
         if (p.isEmpty()) return;
         edit->setText(p);
         emit edit->textEdited(p);       // (as typed)
     });
-    QLabel* word = nullptr;
-    if (with_word) {
-        word = note();
-        word->setWordWrap(false);
-        row->addWidget(word);
-    }
     form->addRow(label, row);
-    return word;
 }
 
 }  // namespace lamina::app

@@ -31,6 +31,7 @@
 
 #include "../posix_compat.h"
 
+#include "../analysis/ascii.h"
 #include "../analysis/explore_data.h"
 #include "../analysis/explore_voids.h"
 #include "../analysis/jobs.h"
@@ -50,14 +51,10 @@ std::string fmt(const char* f, A... a) {
     std::snprintf(b, sizeof b, f, a...);
     return b;
 }
-std::string lower(std::string s) {
-    for (char& c : s) c = char(std::tolower(static_cast<unsigned char>(c)));
-    return s;
-}
 std::string suffix_of(const std::string& path) {               // '.png' -> 'png' (lower case), '' without
     const std::string name = std::filesystem::path(path).filename().generic_string();
     const auto k = name.rfind('.');
-    return k == std::string::npos || k == 0 ? "" : lower(name.substr(k + 1));
+    return k == std::string::npos || k == 0 ? "" : ascii::lower(name.substr(k + 1));
 }
 bool is_bool(const json::value& v) { return v.is_bool(); }
 std::optional<double> number(const json::value& v) {
@@ -105,26 +102,12 @@ const std::vector<std::array<std::string, 2>> kFormats{
     {"png", "PNG image"}, {"pdf", "PDF, vector"}, {"svg", "SVG, vector"}, {"tiff", "TIFF image"}};
 const std::vector<std::array<std::string, 2>> kUnits{{"mpc", "Mpc"}, {"mpc_h", "Mpc/h"}, {"cells", "cells"}};
 const std::vector<std::array<std::string, 2>> kMargins{
-    {"tight", "Tight crop"}, {"pad", "Tight crop with this padding"}, {"none", "None: the map fills the file"}};
+    {"tight", "Tight crop"}, {"pad", "Tight crop with padding"}, {"none", "None"}};
 const std::vector<std::array<std::string, 2>> kPresetNames{
     {"standard", "Standard"},
     {"publication", "Publication: vector PDF, 300 dpi"},
     {"bare", "Bare image: the map alone, full resolution"},
     {"slide", "Slide: large fonts"}};
-
-const std::map<std::string, std::string>& preset_tips() {
-    static const std::map<std::string, std::string> t{
-        {"standard", "What Save image and Save figure always wrote: title, axes in Mpc, colour bar, arrows, void "
-                     "outlines and critical points as on screen, PNG at 200 dpi, cropped tight"},
-        {"publication", "Everything on, as a vector PDF (the text stays text, editable) with serif text; a PNG or "
-                        "TIFF chosen in the file dialog gets 300 dpi"},
-        {"bare", "Only the map and the contour lines it shows: no frame, axes, title, colour bar, arrows or outlines; "
-                 "one data pixel per image pixel, the colours and range as on screen"},
-        {"slide", "Everything on with fonts 1.8 times larger, for a projector"},
-        {"last", "The options you used last (remembered between sessions)"},
-        {"custom", "Your changes to a preset"}};
-    return t;
-}
 
 // ------------------------------------------------------------------------------------------------- the options
 json::object defaults() {
@@ -215,13 +198,22 @@ bool writes_pixels(const json::object& opts) {
            (o.at("margins").as_string() == "none" && o.at("match_data").as_bool() && !(o.at("width").as_double() > 0));
 }
 
+json::object for_map(const json::object& opts) {
+    json::object o = options(opts);
+    if (o.at("kind").as_string() != "full" && o.at("margins").as_string() == "none") {
+        if (writes_pixels(o)) o["kind"] = "full";
+        else o["margins"] = "tight";
+    }
+    return o;
+}
+
 std::string describe(const json::object& opts) {
     const json::object o = options(opts);
     const std::string p = which_preset(o);
-    const std::string name = p.empty() ? "your options" : kPresetShort.at(p);
+    const std::string name = p.empty() ? "Custom" : kPresetShort.at(p);
     std::string f(o.at("format").as_string());
     for (char& c : f) c = char(std::toupper(static_cast<unsigned char>(c)));
-    if (writes_pixels(o)) return name + ": " + f + " at the data's own resolution";
+    if (writes_pixels(o)) return name + ": " + f + " at full resolution";
     const std::string res = o.at("match_data").as_bool() ? "dpi matched to the data"
                                                           : std::to_string(o.at("dpi").as_int64()) + " dpi";
     if (f != "PDF" && f != "SVG") return name + ": " + f + ", " + res;
@@ -336,7 +328,7 @@ const char kAxes[] = "xyz";
 std::string field_piece(const ex::OutputSet& o, const std::string& field, const std::string& component,
                         const std::string& gradient) {
     const std::string fam = o.gradient_family(field, gradient);
-    const bool ps = !fam.empty() && o.estimator_label() == "PS-DTFE";
+    const bool ps = !fam.empty() && o.is_ps();
     return name_piece(o, field, component) + (ps ? "-" + family_piece(fam) : "");
 }
 
@@ -362,19 +354,20 @@ std::string map_stem(const MapName& m) {
             if (a != axis) rest[size_t(k++)] = a;
         place.push_back(std::string(1, kAxes[rest[0]]) + kAxes[rest[1]] + "-plane");
         if (o.box) {
-            const double pos = o.lo()[size_t(axis)] + (double(m.index) + 0.5) * o.length()[size_t(axis)] / double(o.n);
+            const int64_t n = m.other ? std::min(o.n, m.other->n) : o.n;       // (a comparison's cells: the coarser grid's)
+            const double pos = o.lo()[size_t(axis)] + (double(m.index * n / o.n) + 0.5) * o.length()[size_t(axis)] / double(n);
             place.push_back(std::string(1, kAxes[axis]) + num(pos) + "Mpc");
         } else {
             place.push_back(std::string(1, kAxes[axis]) + "-cell" + std::to_string(m.index));
         }
-        if (m.thickness > 1 && !m.other) place.push_back("slab" + std::to_string(m.thickness));
+        if (m.thickness > 1) place.push_back("slab" + std::to_string(m.thickness));
     }
     std::string field = field_piece(o, m.field, m.component, m.gradient);
     if (m.hires) {                                // explore_save.map_stem: the hi-res plane's place and points
         const auto& h = *m.hires;
         place = {std::string(1, kAxes[h.rest[0]]) + kAxes[h.rest[1]] + "-plane",
                  std::string(1, kAxes[h.axis]) + num(h.center) + "Mpc", h.piece};
-        const bool fam = !o.gradient_family(m.field, m.gradient).empty() && o.estimator_label() == "PS-DTFE";
+        const bool fam = !o.gradient_family(m.field, m.gradient).empty() && o.is_ps();
         field = name_piece(o, m.field, m.component) + (fam ? "-" + family_piece("stream") : "");   // point values
     }
     if (m.zoom) {
@@ -383,7 +376,7 @@ std::string map_stem(const MapName& m) {
                         std::string(1, kAxes[z.rest[1]]) + num(z.lo[1]) + "to" + num(z.hi[1]) +
                         (o.box ? "Mpc" : "cells"));
         place.push_back(std::to_string(z.n0) + "pts" + (z.exact ? "-exact" : ""));
-        const bool ps = !z.family.empty() && o.estimator_label() == "PS-DTFE";
+        const bool ps = !z.family.empty() && o.is_ps();
         field = name_piece(o, m.field, m.component) + (ps ? "-" + family_piece(z.family) : "");
     }
     std::vector<std::string> all{sim, field, when, prefix};
@@ -392,6 +385,24 @@ std::string map_stem(const MapName& m) {
     all.insert(all.end(), place.begin(), place.end());
     all.push_back(m.zoom ? std::string() : smooth_piece(m.smooth_mpc, bool(o.box), cell, m.smooth3d && !m.hires));
     all.insert(all.end(), scale.begin(), scale.end());
+    for (const auto& v : m.overlays) all.push_back(piece(v));
+    return join(all);
+}
+
+std::string view3d_stem(const MapName& m, int detail) {
+    const ex::OutputSet& o = *m.out;
+    const auto [sim, when, prefix, grid] = output_pieces(o);
+    const double cell = o.box ? o.length()[0] / double(o.n) : 1.0;
+    if (!m.preset.empty()) {
+        std::vector<std::string> all{sim, piece(m.preset[0]), when, prefix, grid, "3D", "detail" + std::to_string(detail)};
+        for (size_t k = 1; k < m.preset.size(); k++) all.push_back(piece(m.preset[k]));
+        return join(all);
+    }
+    std::vector<std::string> all{sim, field_piece(o, m.field, m.component, m.gradient), when, prefix, grid,
+                                 detail > 0 ? "3D-volume" : "3D-planes",
+                                 detail > 0 ? "detail" + std::to_string(detail)
+                                            : smooth_piece(m.smooth_mpc, bool(o.box), cell, m.smooth3d),
+                                 m.log ? "log" : "lin"};
     for (const auto& v : m.overlays) all.push_back(piece(v));
     return join(all);
 }
@@ -411,7 +422,7 @@ std::string grid_stem(const GridName& g) {
         names.push_back(name_piece(*p->out, p->field, p->component));
         fams.push_back(p->out->gradient_family(p->field, g.gradient));
         scales.push_back(p->log ? "log" : "lin");
-        any_ps = any_ps || p->out->estimator_label() == "PS-DTFE";
+        any_ps = any_ps || p->out->is_ps();
         all3 = all3 && p->out->dim == 3;
         boxed = boxed && bool(p->out->box);
     }
@@ -429,6 +440,12 @@ std::string grid_stem(const GridName& g) {
     }
     const ex::OutputSet& first = *ps[0]->out;
     const double cell = first.box ? first.length()[0] / double(first.n) : 1.0;
+    for (const MapName* p : ps)
+        if (p->thickness > 1) {                   // (as thick in Mpc in every panel, not in cells)
+            place.push_back("slab" + (p->out->box ? num(double(p->thickness) * p->out->length()[0] / double(p->out->n)) + "Mpc"
+                                                  : std::to_string(p->thickness)));
+            break;
+        }
     std::vector<std::string> all{shared(named[0]), field, shared(named[1]), shared(named[2]), shared(named[3]),
                                  "figure-grid-" + std::to_string(g.rows) + "x" + std::to_string(g.cols)};
     all.insert(all.end(), place.begin(), place.end());
@@ -617,7 +634,7 @@ std::string save_values(const std::string& path, const std::vector<double>& plan
 
 // ------------------------------------------------------------------------------------------------- the dialog
 OptionsDialog::OptionsDialog(QWidget* parent, const json::object& opts, const Context& ctx, bool can_save)
-    : QDialog(parent), ctx_(ctx), opened_(save::options(opts)) {
+    : QDialog(parent), ctx_(ctx), opened_(ctx.grid ? save::options(opts) : for_map(opts)) {
     setLocale(QLocale::c());
     setWindowTitle("Save options");
     auto* v = new QVBoxLayout(this);
@@ -625,14 +642,7 @@ OptionsDialog::OptionsDialog(QWidget* parent, const json::object& opts, const Co
     auto* top = new QHBoxLayout;
     top->addWidget(new QLabel("Preset:"));
     preset_ = new QComboBox;
-    std::vector<std::array<std::string, 2>> names = kPresetNames;
-    names.push_back({"last", "Your last choice"});
-    names.push_back({"custom", "Custom (your changes)"});
-    for (const auto& [key, text] : names) {
-        preset_->addItem(qs(text), qs(key));
-        preset_->setItemData(preset_->count() - 1, qs(preset_tips().at(key)), Qt::ToolTipRole);
-    }
-    preset_->setToolTip("Fill in every option at once; your choices are remembered between sessions");
+    for (const auto& [key, text] : kPresetNames) preset_->addItem(qs(text), qs(key));
     top->addWidget(preset_, 1);
     v->addLayout(top);
     auto* cols = new QHBoxLayout;
@@ -651,9 +661,6 @@ OptionsDialog::OptionsDialog(QWidget* parent, const json::object& opts, const Co
                                           : "";
     kind_full_ = new QRadioButton(qs(std::string("Full resolution: ") + (ctx_.grid ? "the panels" : "the map") +
                                      " alone" + size));
-    kind_full_->setToolTip("One data pixel is one image pixel: no interpolation, the colours, range and contour lines\n"
-                           "as on screen, the arrows, void outlines and critical points when ticked below.");
-    kind_figure_->setToolTip("The figure as matplotlib draws it, at the resolution below");
     auto* grp = new QButtonGroup(this);
     grp->addButton(kind_figure_);
     grp->addButton(kind_full_);
@@ -663,20 +670,15 @@ OptionsDialog::OptionsDialog(QWidget* parent, const json::object& opts, const Co
     pv->addLayout(form);
     format_ = new QComboBox;
     for (const auto& [f, t] : kFormats) format_->addItem(qs(t), qs(f));
-    format_->setToolTip("The file dialog offers this format first; the name you type there decides (.png, .pdf, .svg, "
-                        ".tif). PDF and SVG keep the text as text.");
+    format_->setToolTip("The file name's ending decides");
     form->addRow("Format", format_);
     auto* drow = new QHBoxLayout;
     dpi_ = new QSpinBox;
     dpi_->setRange(kDpiMin, kDpiMax);
     dpi_->setSuffix(" dpi");
-    dpi_->setToolTip(qs(fmt("Dots per inch of a PNG or TIFF, and of the map inside a PDF or SVG (%d to %d)", kDpiMin,
-                            kDpiMax)));
     drow->addWidget(dpi_);
     match_ = new QCheckBox("match the data");
-    match_->setToolTip(qs(fmt("The dpi at which the map's axes hold one image pixel per data pixel (at most %d dpi):\n"
-                              "the full resolution with the axes and colour bar around it.",
-                              kDpiMax)));
+    match_->setToolTip("One image pixel per data pixel");
     drow->addWidget(match_);
     drow->addStretch(1);
     form->addRow("Resolution", drow);
@@ -685,8 +687,6 @@ OptionsDialog::OptionsDialog(QWidget* parent, const json::object& opts, const Co
     width_->setRange(0.0, 100000.0);
     width_->setDecimals(2);
     width_->setSpecialValueText("as laid out");
-    width_->setToolTip("The saved file's width (the tight crop included); 'as laid out' keeps the layout's own size "
-                       "(7 inches for one map)");
     wrow->addWidget(width_, 1);
     width_unit_ = new QComboBox;
     width_unit_->addItem("inches", "in");
@@ -695,28 +695,23 @@ OptionsDialog::OptionsDialog(QWidget* parent, const json::object& opts, const Co
     form->addRow("Width", wrow);
     auto* mrow = new QHBoxLayout;
     margins_ = new QComboBox;
-    for (const auto& [m, t] : kMargins) margins_->addItem(qs(t), qs(m));
-    margins_->setToolTip("Tight crop: the white space around the figure cut away; None: the map fills the whole file, "
-                         "without title, axes or colour bar");
+    for (const auto& [m, t] : kMargins)
+        if (ctx_.grid || m != "none") margins_->addItem(qs(t), qs(m));
     mrow->addWidget(margins_, 1);
     pad_ = new QDoubleSpinBox;
     pad_->setRange(0.0, 2.0);
     pad_->setSingleStep(0.05);
     pad_->setSuffix(" in");
-    pad_->setToolTip("The white space kept around the crop, in inches");
     mrow->addWidget(pad_);
     form->addRow("Margins", mrow);
     font_scale_ = new QSpinBox;
     font_scale_->setRange(50, 300);
     font_scale_->setSingleStep(10);
     font_scale_->setSuffix(" %");
-    font_scale_->setToolTip("Every text of the figure scaled by this");
     form->addRow("Font size", font_scale_);
     serif_ = new QCheckBox("Serif text");
-    serif_->setToolTip("Serif text with Computer Modern maths, as in many papers");
     pv->addWidget(serif_);
     transparent_ = new QCheckBox("Transparent background");
-    transparent_->setToolTip("No white behind the axes and text (PNG, TIFF, PDF, SVG)");
     pv->addWidget(transparent_);
     left->addWidget(pic);
 
@@ -724,17 +719,15 @@ OptionsDialog::OptionsDialog(QWidget* parent, const json::object& opts, const Co
     auto* ov = new QGroupBox("Colour bar and overlays");
     auto* ol = new QVBoxLayout(ov);
     colorbar_ = new QCheckBox("Colour bar");
-    colorbar_label_ = new QCheckBox("its label");
+    colorbar_label_ = new QCheckBox("label");
     auto* crow = new QHBoxLayout;
     crow->addWidget(colorbar_);
     crow->addWidget(colorbar_label_);
     crow->addStretch(1);
     ol->addLayout(crow);
-    arrows_ = new QCheckBox("Arrows and flow lines (when the map shows them)");
-    voids_ = new QCheckBox("Void outlines (when the map shows them)");
-    voids_->setToolTip("With the outlines drawn, a CSV of those voids is written beside a saved map");
-    critical_ = new QCheckBox("Critical points (when the map shows them)");
-    critical_->setToolTip("The minima, saddles and maxima marked on the map, as on screen");
+    arrows_ = new QCheckBox("Arrows and flow lines");
+    voids_ = new QCheckBox("Void outlines");
+    critical_ = new QCheckBox("Critical points");
     ol->addWidget(arrows_);
     auto* fwrow = new QHBoxLayout;
     fwrow->addSpacing(20);
@@ -743,8 +736,7 @@ OptionsDialog::OptionsDialog(QWidget* parent, const json::object& opts, const Co
     flow_width_->setRange(10, 200);
     flow_width_->setSingleStep(10);
     flow_width_->setSuffix(" %");
-    flow_width_->setToolTip("The flow lines, their arrowheads and release dots in a saved figure, as a share of how "
-                            "thick they are on screen: 50 % (the default) keeps the field underneath visible");
+    flow_width_->setToolTip("Of the width on screen");
     fwrow->addWidget(flow_width_);
     fwrow->addStretch(1);
     ol->addLayout(fwrow);
@@ -759,8 +751,7 @@ OptionsDialog::OptionsDialog(QWidget* parent, const json::object& opts, const Co
     tl->addWidget(title_);
     title_edit_ = new QLineEdit;
     title_edit_->setPlaceholderText(ctx_.auto_title.empty() ? QString("the map's own title") : qs(ctx_.auto_title));
-    title_edit_->setToolTip("Empty: the map's own title (shown greyed). A title typed here is used for this map only; a "
-                            "new field, slice or output gets its own title again.");
+    title_edit_->setToolTip("For this map only");
     {
         const json::value* t = opened_.if_contains("title_text");
         const json::value* tf = opened_.if_contains("title_for");
@@ -769,12 +760,9 @@ OptionsDialog::OptionsDialog(QWidget* parent, const json::object& opts, const Co
         if (!tt.empty() && tfor == ctx_.auto_title) title_edit_->setText(qs(tt));
     }
     tl->addWidget(title_edit_);
-    title_overlays_ = new QCheckBox("Name the overlays in the title (contours, flow lines, outlines…)");
-    title_overlays_->setToolTip("Adds what is drawn over the field to the title, e.g. '· streamlines' or '· path "
-                                "lines z = 1.00–0.00 · void outlines'; a typed title gets them too");
+    title_overlays_ = new QCheckBox("Name the overlays");
     tl->addWidget(title_overlays_);
-    panel_titles_ = new QCheckBox("Panel titles (the figure grid)");
-    panel_titles_->setToolTip("Each panel's title, or its small label inside when the axes are merged");
+    panel_titles_ = new QCheckBox("Panel titles");
     tl->addWidget(panel_titles_);
     right->addWidget(tg);
 
@@ -783,7 +771,6 @@ OptionsDialog::OptionsDialog(QWidget* parent, const json::object& opts, const Co
     auto* al = new QVBoxLayout(ag);
     auto* arow = new QHBoxLayout;
     frame_ = new QCheckBox("Frame");
-    frame_->setToolTip("The border around the map (the axes' spines)");
     ticks_ = new QCheckBox("Ticks");
     tick_labels_ = new QCheckBox("Tick labels");
     for (QWidget* w : {static_cast<QWidget*>(frame_), static_cast<QWidget*>(ticks_), static_cast<QWidget*>(tick_labels_)})
@@ -793,7 +780,6 @@ OptionsDialog::OptionsDialog(QWidget* parent, const json::object& opts, const Co
     auto* nrow = new QHBoxLayout;
     axis_names_ = new QCheckBox("Axis names");
     units_ = new QCheckBox("with the unit");
-    units_->setToolTip("'x [Mpc]' rather than 'x'");
     nrow->addWidget(axis_names_);
     nrow->addWidget(units_);
     nrow->addStretch(1);
@@ -802,15 +788,11 @@ OptionsDialog::OptionsDialog(QWidget* parent, const json::object& opts, const Co
     urow->addWidget(new QLabel("Unit"));
     unit_ = new QComboBox;
     for (const auto& [u, t] : kUnits) unit_->addItem(qs(t), qs(u));
-    const std::map<std::string, std::string> tips{
-        {"mpc", std::string("Comoving Mpc, h-free, as the code stores them") + (ctx_.box ? "" : " (no box known: cells)")},
-        {"mpc_h", ctx_.hubble ? fmt("Comoving Mpc/h, h = %.4g from the snapshot's header", *ctx_.hubble)
-                              : "Not known for this output: its snapshot header gives no h for an h-free box"},
-        {"cells", "The grid's cells, counted from the box's low corner"}};
-    for (int i = 0; i < unit_->count(); i++) unit_->setItemData(i, qs(tips.at(ss(unit_->itemData(i).toString()))), Qt::ToolTipRole);
+    unit_->setItemData(unit_->findData("mpc"), "Comoving", Qt::ToolTipRole);
+    unit_->setItemData(unit_->findData("mpc_h"), qs(ctx_.hubble ? fmt("Comoving, h = %.4g", *ctx_.hubble) : "h not known for this output"),
+                       Qt::ToolTipRole);
     if (!ctx_.hubble)
         if (auto* m = qobject_cast<QStandardItemModel*>(unit_->model())) m->item(unit_->findData("mpc_h"))->setEnabled(false);
-    unit_->setToolTip("The unit of the tick values and of the axis names");
     urow->addWidget(unit_, 1);
     al->addLayout(urow);
     right->addWidget(ag);
@@ -823,20 +805,14 @@ OptionsDialog::OptionsDialog(QWidget* parent, const json::object& opts, const Co
     v->addWidget(note_);
     // the buttons
     auto* brow = new QHBoxLayout;
-    auto* defaults_btn = new QPushButton("Reset to Standard");
-    defaults_btn->setToolTip("Back to what was always saved (the Standard preset)");
-    connect(defaults_btn, &QPushButton::clicked, this, [this] { preset_->setCurrentIndex(preset_->findData("standard")); });
-    brow->addWidget(defaults_btn);
     brow->addStretch(1);
     auto* cancel = new QPushButton("Cancel");
     connect(cancel, &QPushButton::clicked, this, &QDialog::reject);
     brow->addWidget(cancel);
     auto* ok = new QPushButton("OK");
-    ok->setToolTip("Use these options for every save from now on");
     connect(ok, &QPushButton::clicked, this, &QDialog::accept);
     brow->addWidget(ok);
     save_btn_ = new QPushButton("Save…");
-    save_btn_->setToolTip("Use these options and save the map (or the figure grid) now");
     save_btn_->setDefault(true);
     save_btn_->setEnabled(can_save);
     connect(save_btn_, &QPushButton::clicked, this, [this] {
@@ -877,7 +853,7 @@ void OptionsDialog::fill(const json::object& o) {
     match_->setChecked(o.at("match_data").as_bool());
     width_->setValue(o.at("width").as_double());
     width_unit_->setCurrentIndex(std::max(0, width_unit_->findData(qs(std::string(o.at("width_unit").as_string())))));
-    margins_->setCurrentIndex(std::max(0, margins_->findData(qs(std::string(o.at("margins").as_string())))));
+    margins_->setCurrentIndex(kind_full_->isChecked() ? 0 : std::max(0, margins_->findData(qs(std::string(o.at("margins").as_string())))));
     pad_->setValue(o.at("pad").as_double());
     font_scale_->setValue(int(std::lround(100 * o.at("font_scale").as_double())));
     flow_width_->setValue(int(std::lround(100 * o.at("flow_width").as_double())));
@@ -902,7 +878,7 @@ json::object OptionsDialog::options() const {
                    {"match_data", match_->isChecked()},
                    {"width", width_->value()},
                    {"width_unit", ss(width_unit_->currentData().toString())},
-                   {"margins", ss(margins_->currentData().toString())},
+                   {"margins", kind_full_->isChecked() ? "none" : ss(margins_->currentData().toString())},
                    {"pad", pad_->value()},
                    {"font_scale", font_scale_->value() / 100.0},
                    {"transparent", transparent_->isChecked()},
@@ -935,19 +911,21 @@ json::object OptionsDialog::options() const {
 
 void OptionsDialog::select_preset() {
     const json::object cur = options();
-    std::string name = which_preset(cur);
-    if (name.empty()) name = persistent(cur) == persistent(opened_) ? "last" : "custom";
+    const std::string name = which_preset(cur);
     const bool b = preset_->blockSignals(true);
-    preset_->setCurrentIndex(preset_->findData(qs(name)));
+    const int custom = preset_->findData("custom");           // (an entry only while the options are no preset's)
+    if (name.empty() && custom < 0) preset_->addItem("Custom", "custom");
+    preset_->setCurrentIndex(preset_->findData(qs(name.empty() ? "custom" : name)));
+    if (!name.empty() && custom >= 0) preset_->removeItem(custom);
     preset_->blockSignals(b);
 }
 
 void OptionsDialog::preset_picked() {
     const std::string name = ss(preset_->currentData().toString());
     if (name == "custom") return;
-    const json::object keep{{"title_text", ss(title_edit_->text())}};
-    fill(name == "last" ? opened_ : preset(name, &keep));
+    fill(preset(name));
     sync();
+    select_preset();
 }
 
 void OptionsDialog::edited() {
@@ -981,30 +959,9 @@ void OptionsDialog::sync() {
     title_overlays_->setEnabled(deco && !grid && title_->isChecked());
     voids_->setEnabled(ctx_.voids);
     critical_->setEnabled(!grid && ctx_.critical);
-    std::vector<std::string> notes;
-    if (full) {
-        notes.push_back(std::string("Full resolution: ") + (grid ? "the panels" : "the map") + " alone" +
-                        (ctx_.pixels ? fmt(", %lld × %lld pixels", (long long)ctx_.pixels->first,
-                                           (long long)ctx_.pixels->second)
-                                     : "") +
-                        "; the title, axes and colour bar are not drawn.");
-    } else if (borderless && match_->isChecked() && !(width_->value() > 0)) {
-        notes.push_back("No margins with 'match the data': the file is the map's own pixels, unresampled (as Full "
-                        "resolution).");
-    } else if (borderless) {
-        notes.push_back("No margins: the map fills the file, without title, axes or colour bar. Tick 'match the data' "
-                        "(no width) for the map's own pixels, unresampled.");
-    }
-    if (deco && unit_->currentData().toString() != "cells" && opened_.at("unit").as_string() == "mpc_h" && !ctx_.hubble)
-        notes.push_back(std::string(!ctx_.box ? "No box is known for this output: its axes are in cells."
-                                              : "This output's h is not known: its axes are in Mpc.") +
-                        " Mpc/h stays your choice for the outputs that know their h.");
-    if (grid) notes.push_back("The figure grid draws no arrows, flow lines or critical points.");
-    else if (!ctx_.arrows) notes.push_back("The map shows no arrows or flow lines now.");
-    if (!ctx_.voids) notes.push_back("No void outlines on screen now.");
-    std::string s;
-    for (const auto& n : notes) s += (s.empty() ? "" : " ") + n;
-    note_->setText(qs(s));
+    const bool no_h = deco && unit_->currentData().toString() != "cells" && opened_.at("unit").as_string() == "mpc_h" && !ctx_.hubble;
+    note_->setText(!no_h ? "" : !ctx_.box ? "Box not known: axes in cells" : "h not known: axes in Mpc");
+    note_->setVisible(no_h);
 }
 
 std::string OptionsDialog::note_text() const { return ss(note_->text()); }
@@ -1054,7 +1011,7 @@ void Drawer::start(const std::string& folder, const std::string& out,
                    std::function<void(bool, const std::string&, const std::string&)> done,
                    std::shared_ptr<const json::object> figure) {
     if (busy()) {
-        done(false, "a figure is being drawn: wait for it", "");
+        done(false, "a figure is still being drawn: wait for it", "");
         return;
     }
     folder_ = folder;
@@ -1115,7 +1072,7 @@ void Drawer::start_python(const std::string& out, const std::string& why_not_nat
     proc_ = new QProcess(this);
     proc_->setProcessChannelMode(QProcess::SeparateChannels);
     const std::string script = jobs::places().repo + "/python/plot/plot_explore_figure.py";
-    const std::string native_note = why_not_native.empty() ? "" : "the app's own drawing failed (" + why_not_native + ")";
+    const std::string native_note = why_not_native.empty() ? "" : "drawn with matplotlib: " + why_not_native;
     QObject::connect(proc_, qOverload<int, QProcess::ExitStatus>(&QProcess::finished), this,
                      [this, native_note](int code, QProcess::ExitStatus st) {
                          const std::string out = ss(QString::fromUtf8(proc_->readAllStandardOutput()));
@@ -1153,13 +1110,13 @@ void Drawer::start_python(const std::string& out, const std::string& why_not_nat
                          const auto k = why.find_last_not_of("\n ");
                          why = k == std::string::npos ? "" : why.substr(0, k + 1);
                          if (const auto nl = why.rfind('\n'); nl != std::string::npos) why = why.substr(nl + 1);
-                         finish(false, why.empty() ? "the figure script failed (exit " + std::to_string(code) + ")" : why, "");
+                         finish(false, why.empty() ? "the figure could not be drawn" : why, "");
                      });
     QObject::connect(proc_, &QProcess::errorOccurred, this, [this](QProcess::ProcessError e) {
         if (e != QProcess::FailedToStart || !proc_) return;
         proc_->deleteLater();
         proc_ = nullptr;
-        finish(false, "could not start " + jobs::analysis_python() + " for the figure", "");
+        finish(false, "Python not found (" + jobs::analysis_python() + "): open Settings", "");
     });
     proc_->start(qs(jobs::analysis_python()), {qs(script), qs(folder_), qs(out)});
 }
@@ -1168,7 +1125,7 @@ std::string bundle_folder() {
     std::string t = (std::filesystem::temp_directory_path() / "lamina-figure-XXXXXX").generic_string();
     std::vector<char> b(t.begin(), t.end());
     b.push_back('\0');
-    if (!mkdtemp(b.data())) throw std::runtime_error("cannot make a temporary folder for the figure");
+    if (!mkdtemp(b.data())) throw std::runtime_error("no temporary folder: is the disk full?");
     return std::string(b.data());
 }
 

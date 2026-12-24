@@ -20,6 +20,7 @@
 
 #include "../analysis/runlog.h"
 #include "../analysis/util.h"
+#include "../analysis/zoom_ics.h"
 #include "widgets.h"
 
 namespace lamina::app {
@@ -41,22 +42,19 @@ std::string name_of(const std::string& folder) { return fs::path(folder).filenam
 
 ZoomDialog::ZoomDialog(QWidget* parent, const std::string& data_root, const std::string& twin)
     : SimWindow(parent, "Zoom in on a cluster"), data_root_(data_root) {
-    add_text()->setText("One cluster of a finished twin or 1 Gpc box, simulated again with more particles. The rest of the box stays, in larger "
-                        "particles. Lamina runs it by itself: no other program is needed.");
     QFormLayout* f = add_form();
     twin_ = new QComboBox;
     twin_->setObjectName("twin");
-    twin_->setPlaceholderText("no finished twin or 1 Gpc box in the data folder yet");
+    twin_->setPlaceholderText("no finished simulation in the data folder");
     twin_->setSizeAdjustPolicy(QComboBox::AdjustToMinimumContentsLengthWithIcon);
-    twin_->setToolTip("The finished runs of the New simulation window that are in the data folder");
     connect(twin_, &QComboBox::currentIndexChanged, this, [this](int) {
         if (!filling_) twin_changed();
     });
     auto* other = new QToolButton;
     other->setText("…");
-    other->setToolTip("The folder of another finished run");
+    other->setToolTip("Another finished run's folder");
     connect(other, &QToolButton::clicked, this, [this](bool) {
-        const QString d = QFileDialog::getExistingDirectory(this, "The folder of a finished twin or 1 Gpc box", twin_->currentData().toString());
+        const QString d = QFileDialog::getExistingDirectory(this, "A finished run's folder", twin_->currentData().toString());
         if (!d.isEmpty()) choose_twin(ss(d));
     });
     auto* tr = new QHBoxLayout;
@@ -66,9 +64,7 @@ ZoomDialog::ZoomDialog(QWidget* parent, const std::string& data_root, const std:
 
     table_ = new QTableWidget(0, 5);
     table_->setObjectName("clusters");
-    table_->setHorizontalHeaderLabels({"M200c (M⊙)", "R200c (Mpc)", "Particles", "Position (Mpc)", "Nearest heavier (Mpc)"});
-    table_->horizontalHeaderItem(0)->setToolTip("The mass within R200c, where the mean density is 200 times the critical density");
-    table_->horizontalHeaderItem(4)->setToolTip("The distance to the nearest heavier cluster. A lone cluster is the cleaner one to zoom in on");
+    table_->setHorizontalHeaderLabels({"M200c (M⊙)", "R200c (Mpc)", "FoF particles", "Position (Mpc)", "Nearest heavier (Mpc)"});
     table_->setEditTriggers(QAbstractItemView::NoEditTriggers);
     table_->setSelectionBehavior(QAbstractItemView::SelectRows);
     table_->setSelectionMode(QAbstractItemView::SingleSelection);
@@ -84,8 +80,7 @@ ZoomDialog::ZoomDialog(QWidget* parent, const std::string& data_root, const std:
         default_folder();
         changed();
     });
-    find_ = make_button("find", "Find clusters", "Its " + QString::number(kZoomClusters) + " most massive clusters at z = 0 (or the snapshot closest to it). The first search takes minutes on a large box; "
-                                                 "after that they are there at once",
+    find_ = make_button("find", "Find clusters", "The " + QString::number(kZoomClusters) + " most massive, at the snapshot nearest z = 0",
                         [this] { find_clusters(); });
     table_note_ = note();
     table_note_->setObjectName("found_clusters");
@@ -99,9 +94,8 @@ ZoomDialog::ZoomDialog(QWidget* parent, const std::string& data_root, const std:
 
     refine_ = new QComboBox;
     refine_->setObjectName("refine");
-    for (int m : {2, 4, 8}) refine_->addItem(qs(std::to_string(m) + "× the particles per axis (each " + std::to_string(m * m * m) + "× lighter)"), m);
+    for (int m : {2, 4, 8}) refine_->addItem(qs(std::to_string(m) + "× per axis (particles " + std::to_string(m * m * m) + "× lighter)"), m);
     refine_->setCurrentIndex(1);
-    refine_->setToolTip("The particles of the cluster and its surroundings, against the box's own");
     connect(refine_, &QComboBox::currentIndexChanged, this, [this](int) {
         drop_estimate();
         default_folder();
@@ -110,33 +104,35 @@ ZoomDialog::ZoomDialog(QWidget* parent, const std::string& data_root, const std:
     f->addRow("Refine", refine_);
     redshifts_ = new QLineEdit("0");
     redshifts_->setObjectName("redshifts");
-    redshifts_->setPlaceholderText("numbers with commas between them, for example 0, 0.5, 1");
-    redshifts_->setToolTip("The redshifts at which the run writes a snapshot");
-    connect(redshifts_, &QLineEdit::textChanged, this, [this](const QString&) { changed(); });
+    redshifts_->setPlaceholderText("0, 0.5, 1");
+    redshifts_->setToolTip("Below 0 is the future, down to -0.99");
+    connect(redshifts_, &QLineEdit::textChanged, this, [this](const QString&) {
+        drop_estimate();
+        changed();
+    });
     f->addRow("Snapshots at z =", redshifts_);
     folder_ = new QLineEdit;
     folder_->setObjectName("folder");
     connect(folder_, &QLineEdit::textEdited, this, [this](const QString&) {
         folder_edited_ = !folder_->text().trimmed().isEmpty();
+        drop_estimate();
         changed();
     });
     path_row(f, "Folder", folder_, [this] { return QFileDialog::getExistingDirectory(this, "The zoom's folder", folder_->text()); });
     needs_ = new RowText("needs");
-    estimate_ = make_button("estimate", "Work it out", "Traces the cluster's matter back to the start and says how many particles, how much memory and how much disk its zoom takes. "
-                                                       "Nothing is written",
-                            [this] { estimate(); });
+    estimate_ = make_button("estimate", "Work it out", "", [this] { estimate(); });
     auto* nr = new QHBoxLayout;
     nr->addWidget(estimate_, 0, Qt::AlignTop);
     nr->addWidget(needs_, 1);
     f->addRow("Needs", nr);
     ask_ = new Ask(this);
 
-    use_ = make_button("use", "Use on the Grids tab", "Its last snapshot on the Grids tab, in a window around the cluster; the grids go into the zoom's own folder, where Explore finds them", [this] {
+    use_ = make_button("use", "Use on the Grids tab", "Its last snapshot, in a window around the cluster", [this] {
         if (!use_zoom) return;
         use_zoom(runlog::expand_user(trimmed(folder_)));
         accept();
     });
-    draw_ = make_button("draw", "Draw its figures", "The cluster's density profile and a map of it, as at the end of the run: they are in the Figures tab", [this] {
+    draw_ = make_button("draw", "Draw its figures", "Density profile and map, for the Figures tab", [this] {
         ZoomSettings z = settings();
         z.figures = true;
         hand_over(jobqueue::Built::of(z.kind(), z.to_dict()));
@@ -157,6 +153,7 @@ void ZoomDialog::end_search() {
 
 void ZoomDialog::drop_estimate() {
     if (estimating_) ask_->stop(), estimating_ = false;
+    refused_ = false;
     needs_->set("");
 }
 
@@ -245,13 +242,13 @@ SimWindow::Found ZoomDialog::found(const simjobs::SimJob& job) const {
     const RunState st = simjobs::run_state(folder);
     if (simjobs::folder_kind(folder) != "zoom") return {};
     if (st.what == RunState::finished)
-        return {"Finished: " + QString::number(st.there) + (st.there == 1 ? " snapshot" : " snapshots") + ". A new zoom goes into another folder.", true};
+        return {"Finished: " + QString::number(st.there) + (st.there == 1 ? " snapshot" : " snapshots"), true};
     if (st.what == RunState::stopped && !st.code.empty()) {
         // (which one: the rows above can say another cluster)
         const auto z = simjobs::zoom_in(folder);
-        const QString what = z && z->halo ? " on cluster " + QString::number(z->halo) + " of " + qs(name_of(z->twin)) + ", " + QString::number(z->refine) + "× the particles per axis," : QString();
-        return {"A zoom" + what + " stopped in this folder" + (st.wanted ? " with " + QString::number(st.there) + " of its " + QString::number(st.wanted) + (st.wanted == 1 ? " snapshot" : " snapshots") + (z ? " (z = " + qs(z->redshifts) + ")" : QString()) : QString()) +
-                " written: Run goes on with it, with the settings it was started with."};
+        const QString what = z && z->halo ? "Cluster " + QString::number(z->halo) + " of " + qs(name_of(z->twin)) + " at " + QString::number(z->refine) + "× stopped" : QString("Stopped");
+        return {what + (st.wanted ? " after " + QString::number(st.there) + " of " + QString::number(st.wanted) + (st.wanted == 1 ? " snapshot" : " snapshots") + (z ? " (z = " + qs(z->redshifts) + ")" : QString()) : QString()) +
+                ": Run continues it"};
     }
     return {};
 }
@@ -263,7 +260,7 @@ void ZoomDialog::update_rows() {
     find_->setEnabled(!asked && !z.twin.empty() && simjobs::run_state(z.twin).what == RunState::finished);
     estimate_->setEnabled(!asked && z.halo > 0 && simjobs::run_state(z.folder).what == RunState::none);
     use_->setEnabled(static_cast<bool>(use_zoom));
-    if (!searching_) table_note_->setText(table_->rowCount() ? QString::number(table_->rowCount()) + " clusters at z = " + at_z_ + ", the most massive first" : said_);
+    if (!searching_) table_note_->setText(table_->rowCount() ? QString::number(table_->rowCount()) + (table_->rowCount() == 1 ? " cluster" : " clusters") + " at z = " + at_z_ : said_);
 }
 
 void ZoomDialog::find_clusters() {
@@ -275,11 +272,11 @@ void ZoomDialog::find_clusters() {
     if (!known) {
         searching_ = true;
         if (searching) searching(true);
-        table_note_->setText("Looking for clusters: minutes for a large box, the first time…");
+        table_note_->setText("Looking for clusters…");
     }
     ask_->start({"zoom", of, "--list", "--json", "--number", std::to_string(kZoomClusters)}, [this](int code, const std::string& out, const QString& err) {
         end_search();
-        said_ = code == 0 ? QString("This run has no cluster of 100 particles or more.") : refusal(err);
+        said_ = code == 0 ? QString("No cluster of 100 particles or more") : refusal(err);
         filling_ = true;
         table_->setRowCount(0);                     // (an earlier search's, when this one has failed)
         filling_ = false;
@@ -304,13 +301,15 @@ void ZoomDialog::estimate() {
     std::vector<std::string> a = z.argv("lamina");
     a.erase(a.begin());
     a.push_back("--write-only");
-    needs_->set("Tracing the cluster's matter back to the start…");
+    refused_ = false;
+    needs_->set("Working it out…");
     estimating_ = true;
     ask_->start(a, [this](int code, const std::string&, const QString& err) {
         estimating_ = false;
+        refused_ = code != 0;
         // (the line on the region and its lattice sites is for the log)
         QStringList l = err.split('\n');
-        l.removeIf([](const QString& s) { return s.contains("parent particles end within"); });
+        l.removeIf([](const QString& s) { return s.contains(kZoomSites); });
         needs_->set(code == 0 ? needs_text(l.join('\n')) : refusal(err));
         refresh();
         if (runs_changed_) runs_changed();

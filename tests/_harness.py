@@ -12,6 +12,8 @@ from pathlib import Path
 
 REPO = Path(__file__).resolve().parents[1]
 PASS, FAIL, SKIP = [], [], []
+WRITE = "--write" in sys.argv[1:]        # the suite's golden files are written again: only their checks run (_app_golden.py)
+AT_END = []                              # what is left to do before the RESULT line
 
 
 def _windows_sysconf(name):
@@ -63,6 +65,7 @@ def setup(prefix, paths=("python", "python/plot"), mpl_agg=True, figures_sub=Non
     # lamina's own cache (catalogues of read-only folders, the fate links) in the temp folder: a suite never writes
     # the user's (a test that wants another sets LAMINA_CACHE_DIR after this)
     os.environ["LAMINA_CACHE_DIR"] = str(Path(tmp) / "lamina_cache")
+    os.environ["LAMINA_VERBOSE"] = "3"        # the whole log: the suites read its details (short_log_test.py: the short one)
     if mpl_agg:
         os.environ.setdefault("MPLBACKEND", "Agg")
     atexit.register(shutil.rmtree, tmp, True)
@@ -144,7 +147,7 @@ def data_root():
     tiers never fail for want of data (dtfelib.cli.require_data_root has no default either)."""
     root = os.environ.get("LAMINA_DATA_ROOT")
     if not root:
-        raise Skip("no data root: LAMINA_DATA_ROOT is unset")
+        raise Skip("no data folder: LAMINA_DATA_ROOT is unset")
     return Path(root).expanduser()
 
 
@@ -171,12 +174,14 @@ def same_floats(a, b):
     return bool(np.all((a[m] == b[m]) | (gap <= LIBM_ULP * np.spacing(np.maximum(np.abs(a[m]), np.abs(b[m]))))))
 
 
-def check(name, fn, missing=(), data_backed=False, required=False, crash_traceback=True, windows=None):
+def check(name, fn, missing=(), data_backed=False, required=False, crash_traceback=True, windows=None, words=False):
     """Run fn() and print one PASS / SKIP / FAIL line: SKIP on Skip (a FAIL when 'required' and LAMINA_TEST_REQUIRED=1),
     FAIL on an AssertionError. A 'missing'-type exception or NoDataRoot is a SKIP when data_backed, else a FAIL.
     Any other exception is this check's FAIL, with the traceback's last six lines unless crash_traceback is False.
     windows: why the check cannot hold on Windows (a POSIX-only setting it builds, or a reference that only runs
-    elsewhere); there it is a SKIP saying so, never run."""
+    elsewhere); there it is a SKIP saying so, never run. words: a check of the app's texts (_app_golden.py)."""
+    if WRITE and not words:
+        return
     if windows and sys.platform == "win32":
         SKIP.append(name)
         print(f"  SKIP  {name}  (not on Windows: {windows})")
@@ -223,6 +228,8 @@ def plain_machine_env(env=None):
 def check_ok(name, ok, detail="", windows=None):
     """The launcher suites' check of a value: PASS / FAIL by 'ok', the detail shown on a failure only; windows: as
     check's (a SKIP there, saying why)."""
+    if WRITE:
+        return
     if windows and sys.platform == "win32":
         SKIP.append(name)
         print(f"   SKIP  {name}  (not on Windows: {windows})")
@@ -234,6 +241,8 @@ def check_ok(name, ok, detail="", windows=None):
 def summary(blank_line=False, show_zero_skips=True):
     """Print 'RESULT: <p> passed, <f> failed, <s> skipped' (after an empty line when blank_line; without ', 0
     skipped' when show_zero_skips is False) and return the exit code: 1 when a check failed."""
+    for last in AT_END:
+        last()
     line = f"RESULT: {len(PASS)} passed, {len(FAIL)} failed"
     if show_zero_skips or SKIP:
         line += f", {len(SKIP)} skipped"

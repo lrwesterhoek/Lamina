@@ -6,8 +6,9 @@
    : the tessellation, the deposit and the device as the paths taken note them here, not as the options asked for them. The app
    takes its expected times from the logs of runs with the same engine and machine (three parts, commas between them only; where
    a run used several, ' + ' joins them), so a word changes here only when the engine itself does.
-     tessellation: 'flat Delaunay', 'CGAL Delaunay', 'cached Delaunay', 'lattice', 'none'
-     deposit:      'shared faces', 'cell by cell', 'samples', 'map', 'points', 'nearest particle', 'none' */
+     tessellation: 'flat Delaunay', 'CGAL Delaunay', 'cached Delaunay', 'lattice by layers', 'none'
+     deposit:      'shared faces', 'cell by cell', 'samples', 'cell centres', 'map', 'points', 'nearest particle',
+                   'pairs of streams', 'none' */
 #ifndef DTFE_ENGINE_NOTE_H
 #define DTFE_ENGINE_NOTE_H
 

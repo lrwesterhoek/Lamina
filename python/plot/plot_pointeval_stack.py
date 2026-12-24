@@ -13,7 +13,6 @@ STACK/figures unless -o. The maps (slices, cuts, slab means, the fold flag, |v|)
 """
 
 import _bootstrap  # noqa: F401  (puts python/ on sys.path)
-import argparse
 import json
 import shutil
 import sys
@@ -99,22 +98,21 @@ def about(st: Stack) -> tuple:
 
 
 def main(argv=None) -> int:
-    p = new_parser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    p = new_parser(description="A slice stack as maps: one slice, a cut across, a mean of slices, or a movie.")
     p.add_argument("stack", type=Path, help="the stack folder")
     what = p.add_mutually_exclusive_group()
-    what.add_argument("--slice", type=int, default=None, metavar="K", help="slice index K (0-based)")
-    what.add_argument("--at", type=float, default=None, metavar="W", help="the slice nearest W (box units) along the axis")
+    what.add_argument("--slice", type=int, default=None, metavar="K", help="this slice, counted from 0 (default: the middle one)")
+    what.add_argument("--at", type=float, default=None, metavar="W", help="the slice nearest this place along the axis")
     what.add_argument("--cut", default=None, metavar="u=F|v=F",
-                      help="the plane through the stack across the slices, at the fraction F of a slice's width (u) "
-                           "or height (v)")
+                      help="the plane across the slices, at this fraction of their width (u) or height (v)")
     what.add_argument("--project", type=int, nargs=2, default=None, metavar=("K0", "K1"),
-                      help="the mean of slices K0..K1-1 (a thick-slab map; the caustic flag is OR-ed)")
-    what.add_argument("--movie", action="store_true", help="every written slice as frames of a movie, fixed colour range")
-    p.add_argument("--fields", nargs="+", default=None, help="fields to draw (default: all stored; 'speed' from velocity)")
-    p.add_argument("--every", type=int, default=1, metavar="N", help="--movie: every N-th slice (default 1)")
-    p.add_argument("--fps", type=int, default=24, help="--movie: frames per second (default 24)")
-    p.add_argument("--movie-px", type=int, default=1080, help="--movie: frame height in pixels (default 1080)")
-    p.add_argument("-o", "--out", type=Path, default=None, help="output folder (default STACK/figures)")
+                      help="the mean of slices K0 to K1-1")
+    what.add_argument("--movie", action="store_true", help="a movie through all slices")
+    p.add_argument("--fields", nargs="+", default=None, help="fields to draw (default: all)")
+    p.add_argument("--every", type=int, default=1, metavar="N", help="every N-th slice in the movie (default 1)")
+    p.add_argument("--fps", type=int, default=24, help="its frames per second (default 24)")
+    p.add_argument("--movie-px", type=int, default=1080, help="its height in pixels (default 1080)")
+    p.add_argument("-o", "--out", type=Path, default=None, help="output folder (default: figures in the stack folder)")
     args = p.parse_args(argv)
 
     st = Stack(args.stack)
@@ -137,7 +135,7 @@ def main(argv=None) -> int:
             frac = float(frac)
             assert key in ("u", "v")
         except (ValueError, AssertionError):
-            sys.exit("--cut takes u=F or v=F, F a fraction 0..1")
+            sys.exit(f"a cut is u=F or v=F with F from 0 to 1, not {args.cut}")
         s = st.side
         if key == "v":
             pos = s["v0"] + frac * (s["v1"] - s["v0"])
@@ -146,7 +144,7 @@ def main(argv=None) -> int:
             pos = s["u0"] + frac * (s["u1"] - s["u0"])
             extent, xl, across = [s["v0"], s["v1"], s["w0"], s["w1"]], f"{v} [Mpc]", u
         if not done.all():
-            print(f"  note: {int((~done).sum())} of {st.slices} slices are not written yet; they show as the floor colour")
+            print(f"  {int((~done).sum())} of {st.slices} slices not written yet, left empty")
         t = st.maps("--cut", f"{key}={frac!r}", "--fields", *names)
         for n in names:
             draw(np.asarray(t[n]), extent, n, (f"{across} = {pos:.2f} Mpc", *about(st)), xl, f"{w} [Mpc]",
@@ -156,7 +154,7 @@ def main(argv=None) -> int:
     if args.project is not None:
         k0, k1 = args.project
         if not (0 <= k0 < k1 <= st.slices):
-            sys.exit(f"--project needs 0 <= K0 < K1 <= {st.slices}")
+            sys.exit(f"slices to average: 0 <= K0 < K1 <= {st.slices}, not {k0} {k1}")
         c = st.coords
         span = f"mean over {w} = {c[k0]:.2f} – {c[k1 - 1]:.2f} Mpc"
         t = st.maps("--mean", k0, k1, "--fields", *names)
@@ -167,7 +165,7 @@ def main(argv=None) -> int:
 
     k = st.index_of(args.at) if args.at is not None else (st.slices // 2 if args.slice is None else args.slice)
     if not (0 <= k < st.slices):
-        sys.exit(f"slice {k} is outside 0..{st.slices - 1}")
+        sys.exit(f"no slice {k}: 0 to {st.slices - 1}")
     if not done[k]:
         sys.exit(f"slice {k} is not written yet ({int(done.sum())} of {st.slices} are)")
     t = st.maps("--slice", k, "--fields", *names)

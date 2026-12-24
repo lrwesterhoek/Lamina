@@ -7,6 +7,7 @@
 #include <sstream>
 
 #include "../posix_compat.h"
+#include "ascii.h"
 #include "util.h"
 
 namespace lamina::quijote {
@@ -22,7 +23,7 @@ std::string url_quoted(const std::string& s) {
     std::string out;
     char b[8];
     for (const unsigned char c : s)
-        if (std::isalnum(c) || c == '-' || c == '_' || c == '.' || c == '~') out += char(c);
+        if (ascii::alnum(char(c)) || c == '-' || c == '_' || c == '.' || c == '~') out += char(c);
         else std::snprintf(b, sizeof b, "%%%02X", c), out += b;
     return out;
 }
@@ -64,9 +65,9 @@ const std::vector<Set>& sets() {
         {"ns_m", 512, "500, and 500 paired fixed", k2, with(&P::n_s, 0.9424)},
         {"s8_p", 512, "500, and 500 paired fixed", k2, with(&P::sigma8, 0.849)},
         {"s8_m", 512, "500, and 500 paired fixed", k2, with(&P::sigma8, 0.819)},
-        {"Mnu_p", 512, "500, and 500 paired fixed", kZ, with(&P::m_nu, 0.1), false, "and 512^3 neutrinos, left out"},
-        {"Mnu_pp", 512, "500, and 500 paired fixed", kZ, with(&P::m_nu, 0.2), false, "and 512^3 neutrinos, left out"},
-        {"Mnu_ppp", 512, "500, and 500 paired fixed", kZ, with(&P::m_nu, 0.4), false, "and 512^3 neutrinos, left out"},
+        {"Mnu_p", 512, "500, and 500 paired fixed", kZ, with(&P::m_nu, 0.1), false, "512^3 neutrinos left out"},
+        {"Mnu_pp", 512, "500, and 500 paired fixed", kZ, with(&P::m_nu, 0.2), false, "512^3 neutrinos left out"},
+        {"Mnu_ppp", 512, "500, and 500 paired fixed", kZ, with(&P::m_nu, 0.4), false, "512^3 neutrinos left out"},
         {"w_p", 512, "500", kZ, with(&P::w, -1.05)},
         {"w_m", 512, "500", kZ, with(&P::w, -0.95)},
         {"DC_p", 512, "500", kZ, kFiducial, false, "separate universe, delta_b = +0.035: the files give its cosmology"},
@@ -87,11 +88,11 @@ const std::vector<Set>& sets() {
         {"fR_pppp", 512, "500", kZ, kFiducial, false, "f(R) gravity, f_R0 = -5e-4"},
         {"latin_hypercube", 512, "2000, and 2000 fixed (NCV_X)", k2, P{}, true, "Om, Ob, h, ns, s8 differ from run to run"},
         {"latin_hypercube_HR", 1024, "2000", k2, P{}, true, "Om, Ob, h, ns, s8 differ from run to run"},
-        {"latin_hypercube_nwLH", 512, "2000", kZ, P{}, true, "and Mnu and w; 512^3 neutrinos, left out"},
+        {"latin_hypercube_nwLH", 512, "2000", kZ, P{}, true, "Om, Ob, h, ns, s8, Mnu, w differ from run to run; 512^3 neutrinos left out"},
         {"latin_hypercube_LC", 512, "1000", k2, kFiducial, false, "f_NL local differs from run to run; 46 snapshots"},
-        {"latin_hypercube_EQ", 512, "1000", k2, P{}, true, "and f_NL equilateral; 46 snapshots"},
+        {"latin_hypercube_EQ", 512, "1000", k2, P{}, true, "Om, Ob, h, ns, s8, f_NL equilateral differ from run to run; 46 snapshots"},
         {"BSQ", 512, "32768", k2, P{}, true, "Big Sobol Sequence; snap_006 is z = 1, snap_010 z = 0"},
-        {"SB7", 512, "2048", kZ, P{}, true, "f(R) gravity and neutrinos, left out"},
+        {"SB7", 512, "2048", kZ, P{}, true, "f(R) gravity; neutrinos left out"},
     };
     return all;
 }

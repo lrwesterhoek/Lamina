@@ -51,7 +51,8 @@ inline std::string cacheFileLine(char const *key, std::string const &path)
     return std::string( key ) + "=" + canonicalPath( path ) + ' ' + cacheFileStamp( path );
 }
 
-/* What a cache lookup matches of a descriptor (cacheDescriptorMatches): the descriptor itself (a PS format 3 read as 4),
+/* What a cache lookup matches of a descriptor (cacheDescriptorMatches): the descriptor itself (a PS format 3 read as 4;
+   a PS tessellation that is not split without the '1,1,1,' some have there: '--partition 1 1 1' or none, it is the same),
    without its 'padding=' line
    where a 'lagPadding=' line is in force. A Lagrangian-partitioned PS-DTFE run pads each partition by
    '--ps-lagrangian-padding' (ps_partition_plan.cc: k mean spacings replace the Eulerian fraction) and makes its periodic
@@ -65,9 +66,12 @@ inline std::string cacheMatchKey(std::string const &desc0)
     // format 4 (stored in double, 17 Dec): it is a twin, read with its own layout (tessellation_cache.h readPayload's
     // legacyEuler). A single-precision build's format 3 is NOT: its positions were rounded to float (the needle streaks
     // in caustic cells), so it is built again.
-    std::string const desc = ( desc0.compare( 0, 9, "format=3\n" ) == 0 && desc0.find( "\nbuild=PS" ) != std::string::npos
+    std::string desc = ( desc0.compare( 0, 9, "format=3\n" ) == 0 && desc0.find( "\nbuild=PS" ) != std::string::npos
                                && desc0.find( " real=8 " ) != std::string::npos )
                            ? "format=4\n" + desc0.substr( 9 ) : desc0;
+    std::string::size_type const whole = desc.find( "\npartition=0 " );
+    if ( whole != std::string::npos and desc.find( "\nbuild=PS" ) != std::string::npos )
+        desc.erase( whole + 13, desc.find_first_not_of( "0123456789,", whole + 13 ) - ( whole + 13 ) );
     if ( desc.find( "\nlagPadding=" ) == std::string::npos ) return desc;
     std::string::size_type const p = desc.find( "\npadding=" );
     if ( p == std::string::npos ) return desc;

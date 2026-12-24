@@ -38,6 +38,7 @@ import numpy as np
 
 ROOT = Path(__file__).resolve().parent.parent
 TMP = Path(os.environ.get("LAMINA_TEST_TMP", "/tmp/dtfe-tests")) / "dtfe_sweep"
+os.environ["LAMINA_VERBOSE"] = "3"
 BIN = ROOT / "DTFE"
 ALL = ["density_a", "velocity_a", "gradient_a", "divergence_a", "shear_a", "vorticity_a"]
 SUFFIX = {"density_a": "a_den", "velocity_a": "a_vel", "gradient_a": "a_velGrad", "divergence_a": "a_velDiv",
@@ -179,7 +180,7 @@ def edges():
     while time.time() - t0 < 120 and p.poll() is None and not list(away.glob("*.unfinished.*")):
         time.sleep(0.02)
     away.rename(gone)
-    said = p.communicate()[0]
+    p.communicate()
     run(big, "r", 96, ["density_a", "velocity_a"], env={"LAMINA_SWEEP_TASK": "20000"})
     found = {f.name: f for f in rescue.rglob("r.a_*")}
     check("W13 the output folder went away: the run says 3 and the grids are in the rescue folder", p.returncode == 3 and set(found) == {"r.a_den", "r.a_vel"}
@@ -339,7 +340,7 @@ def main():
     long = write("long.bin", points, (300, 60, 60))
     free = {"LAMINA_RAM_GB": "64", "LAMINA_FREE_GB": "64", "OMP_NUM_THREADS": "4", "LAMINA_SWEEP_TASK": "12000"}
     held = []
-    for out, budget in (("s1", "8"), ("s2", "0.47")):
+    for out, budget in (("s1", "8"), ("s2", "0.4377")):
         log = run(long, out, (300, 180, 180), env={**free, "LAMINA_MEM_BUDGET_GB": budget})
         held.append(int(re.search(r"at most (\d+) planes", log).group(1)) if SWEPT in log else 999)
     check("W16 with less memory the box's slabs are made one after the other", held[1] < 0.8 * held[0], f"{held[0]} and {held[1]} planes at once")

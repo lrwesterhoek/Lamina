@@ -479,20 +479,17 @@ int run_shear(int argc, char** argv) {
     bool raw = false;
     po::options_description opts(
         "lamina shear <snapshot dir> -o <table.h5> [options]\n\n"
-        "The velocity shear's magnitude and triaxiality (plot_shear_triaxial): the three middle slices smoothed at the "
-        "statistics' and the maps' sigma, and the statistics over every cell of the cube.\n\nOptions");
+        "The velocity shear's magnitude and triaxiality on the three middle slices and over the whole box.\n\n"
+        "Options");
     opts.add_options()
         ("help,h", "this help")
         ("out,o", po::value(&out), "the table to write (HDF5)")
-        ("sigma-stats-mpc", po::value(&sigma_stats_mpc),
-         "the statistics' Gaussian sigma in Mpc (default: the void catalogue's, 10 cells of a 512^3 grid of the box)")
+        ("sigma-stats-mpc", po::value(&sigma_stats_mpc), "the statistics' smoothing length in Mpc (default: the void "
+                                                         "catalogue's)")
         ("sigma-stats", po::value(&sigma_stats), "the statistics' sigma in cells of this grid instead (0: none)")
-        ("sigma-stats-grid", po::value(&sigma_grid),
-         "with --sigma-stats: the cells are those of an N^3 grid of the box (sigma = cells x box / N Mpc)")
+        ("sigma-stats-grid", po::value(&sigma_grid), "with --sigma-stats: its cells are those of an N^3 grid of the box")
         ("sigma-maps", po::value(&sigma_maps), "the maps' sigma in cells (default 1)")
-        ("stats", po::value(&stats),
-         "cube (default: over every cell; five n^3 component grids in memory) or slices (the three middle slices only, "
-         "as the Python did)")
+        ("stats", po::value(&stats), "cube (default: every cell) or slices (the three middle slices)")
         ("ps-gradient", po::value(&gradient), "PS-DTFE: mean-field (default: the mean flow's shear) or stored")
         ("estimator", po::value(&method), "auto (default), ps or dtfe")
         ("prefix", po::value(&prefix), "the grids' prefix (default: the estimator's)")
@@ -576,8 +573,8 @@ int run_shear(int argc, char** argv) {
             const double need = 5.0 * double(n) * double(n) * double(n) * double(bytes) + (ncomp == 5 ? 1 : 9) * slab;
             const double avail = available_memory_bytes();
             if (avail > 0 && need > 0.9 * avail)
-                throw std::runtime_error("the whole-cube statistics need " + fmt_g(need / 1e9, 3) + " GB for the five "
-                                         "components, " + fmt_g(avail / 1e9, 3) + " GB is free (--stats slices: the "
+                throw std::runtime_error("the whole-cube statistics need " + fmt_g(need / gb::kMemory, 3) + " GB for the five "
+                                         "components, " + fmt_g(avail / gb::kMemory, 3) + " GB is free (--stats slices: the "
                                          "three middle slices only)");
         }
         std::vector<double> sigmas{sigma_stats};

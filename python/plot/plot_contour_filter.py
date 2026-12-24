@@ -9,12 +9,12 @@ import numpy as np
 from dtfelib import config
 from dtfelib import figures as style
 from dtfelib import lamina
-from dtfelib.cli import make_parser, sim_dir
+from dtfelib.cli import add_series_arg, grids_read, make_parser, no_grids, use_snaps
 from dtfelib.cli import run_series, report_series
 
 style.apply()
 
-OUTPUT_DIR = config.figures_path('void_analysis')
+OUTPUT_DIR = config.figures_path('void_analysis', config.SIMULATION)
 MIN_VOIDS = 10                  # a snapshot's contours are drawn from this many valid voids up
 SHOWN = 0.68                    # the share of the voids inside a drawn contour (one of the table's 95/68/50%)
 
@@ -32,7 +32,7 @@ def draw_kde_contour(ax, t, name, color, label):
     if drawn:
         ax.contour(t[f'{name}_x'], t[f'{name}_y'], Z, levels=[level], colors=[color], linewidths=1.8)
     else:
-        print("    Warning: no distinct contour level, only plotting the mean")
+        print("    no contour, only the mean is drawn")
     ax.plot(*t[f'{name}_mean'], "o", ms=6, color=color, label=label, zorder=10)
     return drawn
 
@@ -75,14 +75,13 @@ def process_snapshot(snapshot, redshift, sim, method, prefix=None, data_root=Non
     try:
         t = lamina.shapes_of(sim, snapshot, method, prefix, data_root, say=print)
         if not t['@n_voids']:
-            print("  Warning: No valid minima found after filtering")
+            print("  no voids")
             return None
-        print(f"  {t['@n_voids']} voids passing the {t['@criterion']!r} eigenvalue criterion")
+        print(f"  {t['@n_voids']} voids")
         write_summary(t, snapshot, redshift, snapshot_output_dir / f'void_shape_summary_z{redshift:.2f}.txt')
         return t
     except FileNotFoundError:
-        label = method if method != 'auto' else 'DTFE/PS-DTFE'
-        print(f"  skipping snapshot {snapshot} (no {label} fields)")
+        print(f"  snapshot {snapshot}: {no_grids(method)}, left out")
         return None
     except Exception as e:
         print(f"  Error: {e}")
@@ -109,9 +108,8 @@ def plot_contour_axis_ratios(tables, snapshot_ids, output_path):
         return
     fig, ax = style.line_figure(style.MAP)
     for (redshift, _snap, t), color in zip(rows, style.shades(len(rows))):
-        print(f"  z={redshift:.2f}: {t['@n_axis']} valid axis ratio points")
         if t['@n_axis'] < MIN_VOIDS:
-            print(f"    Skipping - too few points (need at least {MIN_VOIDS})")
+            print(f"  z={redshift:.2f}: {t['@n_axis']} voids with axis ratios, not drawn (at least {MIN_VOIDS})")
             continue
         draw_kde_contour(ax, t, 'kde_axis', color, style.at_redshift(redshift))
     ax.plot([0, 1], [0, 1], color=style.MUTED, lw=1, ls=(0, (4, 3)))
@@ -129,9 +127,8 @@ def plot_contour_bbks(tables, snapshot_ids, output_path):
     # the axes reach 10% past the largest e of any snapshot (at least 0.5: BBKS's whole wedge)
     max_e = 1.1 * max([0.5] + [float(t['@e_max']) for _, _, t in rows if np.isfinite(t['@e_max'])])
     for (redshift, _snap, t), color in zip(rows, style.shades(len(rows))):
-        print(f"  z={redshift:.2f}: {t['@n_bbks']} valid BBKS points")
         if t['@n_bbks'] < MIN_VOIDS:
-            print(f"    Skipping - too few points (need at least {MIN_VOIDS})")
+            print(f"  z={redshift:.2f}: {t['@n_bbks']} voids with e and p, not drawn (at least {MIN_VOIDS})")
             continue
         draw_kde_contour(ax, t, 'kde_bbks', color, style.at_redshift(redshift))
     th = rows[0][2]                  # BBKS's (e, p) of ALL Gaussian-field minima: the same in every table
@@ -159,7 +156,6 @@ def write_summary_table(rows, output_path):
                      f"{t['@mean_p']:7.3f} {t['@std_p']:7.3f} {t['@prolate_p']:9.1f} "
                      f"{t['@mean_T']:7.3f} {t['@prolate_T']:8.1f} {t['@oblate_T']:7.1f}")
     Path(output_path).write_text('\n'.join(lines) + '\n')
-    print(f"  Summary table written: {output_path}")
 
 
 def plot_distribution_evolution(tables, snapshot_ids, key, xlabel, output_path):
@@ -215,10 +211,9 @@ def plot_shape_evolution_summary(rows, output_dir):
 
 
 def create_evolution_summary(tables, snapshot_ids):
-    print("\nCreating evolution summary plots")
     rows = _by_redshift(tables, snapshot_ids)
     if len(rows) < 2:
-        print("  Need at least 2 valid snapshots")
+        print("\nevolution over redshift: needs two snapshots with voids")
         return
     plot_contour_axis_ratios(tables, snapshot_ids, output_path=Path(OUTPUT_DIR) / 'axis_ratios_contour.png')
     plot_contour_bbks(tables, snapshot_ids, output_path=Path(OUTPUT_DIR) / 'bbks_contour.png')
@@ -232,13 +227,13 @@ def create_evolution_summary(tables, snapshot_ids):
 
 
 def main():
-    parser = make_parser("Void shape (axis-ratio / BBKS) contour evolution across snapshots.")
+    parser = make_parser("Void shapes over all snapshots.")
+    add_series_arg(parser)
     args = parser.parse_args()
+    use_snaps(args)
+    global OUTPUT_DIR
+    OUTPUT_DIR = config.figures_path('void_analysis', args.sim, grids_read(args, config.SNAPSHOT_TO_REDSHIFT))
 
-    print("Starting void shape evolution analysis")
-    print(f"Data directory: {sim_dir(args.sim, args.data_root)}")
-    print(f"Output directory: {OUTPUT_DIR}")
-    print(f"Processing {len(config.SNAPSHOT_TO_REDSHIFT)} snapshots")
     Path(OUTPUT_DIR).mkdir(parents=True, exist_ok=True)
 
     items = list(config.SNAPSHOT_TO_REDSHIFT.items())
@@ -251,7 +246,7 @@ def main():
         try:
             create_evolution_summary(tables, snapshot_ids)
         except Exception as e:
-            print(f"\nError creating evolution summary: {e}")
+            print(f"\nno evolution over redshift: {e}")
     report_series(processed_snapshots, len(config.SNAPSHOT_TO_REDSHIFT), failed_snapshots)
     print(f"Output saved to: {OUTPUT_DIR}/")
 

@@ -27,7 +27,7 @@ MC=(--max-concurrent 2)
 echo ">> D1: the uninterrupted reference (27 partitions)"
 # (into files first: under pipefail a 'grep -q' that stops reading early fails the pipe with the binary's SIGPIPE)
 "$BIN" --help > "$TMP/help.txt" 2>&1; "$BIN" --full-help > "$TMP/full_help.txt" 2>&1
-grep -q -- "--resume" "$TMP/help.txt" && grep -q "standard DTFE, partitioned runs" "$TMP/full_help.txt"
+grep -q -- "--resume  *continue a stopped" "$TMP/help.txt" && grep -q -- "--resume  *continue a stopped partitioned run" "$TMP/full_help.txt"
 check "D1 '--resume' is in the help and in the full help" $?
 "${RUN[@]}" "$TMP/ref" "${C[@]}" "${MC[@]}" > "$TMP/ref.log" 2>&1 || { echo "FAIL: ref (see $TMP/ref.log)"; exit 1; }
 grep -q "DTFE: checkpoints of the merged grids go to '$(native_path "$TMP")/ref.runlog.checkpoint'" "$TMP/ref.log" \
@@ -202,7 +202,7 @@ rc=$(drive "$TMP/d_resume.log")
 check "D11 a checkpoint beside the outputs: --resume is passed and the driver says so (exit $rc)" $?
 rc=$(drive "$TMP/d_noresume.log" LAMINA_RESUME=0)
 [ "$rc" = 0 ] && ! grep -aqE '^RUNNING: .*--resume' "$TMP/d_noresume.log" \
-    && grep -aq 'LAMINA_RESUME=0, so this run starts over' "$TMP/d_noresume.log"
+    && grep -aq "Starting over: this run replaces a killed run's checkpoint" "$TMP/d_noresume.log"
 check "D11 LAMINA_RESUME=0: no --resume, and the driver says the run starts over (exit $rc)" $?
 rm -f "$DCK/checkpoint"; : > "$DCK/checkpoint.tmp.99999"
 rc=$(drive "$TMP/d_emptyck.log")

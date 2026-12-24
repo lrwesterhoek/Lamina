@@ -8,10 +8,12 @@ Usage:  python3 tests/py_lamina_explore_voids_test.py      (exit 0 = pass; needs
 import json
 import os
 import subprocess
+import time
 from pathlib import Path
 
 import numpy as np
 
+from _app_golden import AppGolden
 from _harness import REPO, Skip, check, setup, summary
 
 TMP = Path(setup("lamina_explore_voids_", paths=("python", "tests/reference/gui", "tests"), mpl_agg=True))
@@ -19,6 +21,9 @@ LAMINA = Path(os.environ.get("LAMINA_BIN") or REPO / "lamina")
 
 import grids as G  # noqa: E402
 import explore_voids as EV  # noqa: E402
+
+words = AppGolden("py_lamina_explore_voids_test", TMP)
+TEXTS = ("info_short", "info", "ellipsoid")
 
 
 def real_catalogue(tmp):
@@ -140,11 +145,8 @@ def plain(x):
 def python_one(path, req):
     res = processed(path)
     d = G.drawn_ellipsoids(res)
-    n = len(res["_centres"])
     out = {"semi": plain(d["semi"]), "ok": plain(d["ok"]), "r": plain(d["r"]), "shown_ell": plain(res["_shown_ell"]),
-           "shown": plain(res["_shown"]), "info_short": [G.void_info(res, k, short=True) for k in range(n)],
-           "info": [G.void_info(res, k) for k in range(n)], "ellipsoid": [G.ellipsoid_text(res, k) for k in range(n)],
-           "slices": [], "scale": [list(G.scale_ellipse(*a)) for a in req.get("scale", [])]}
+           "shown": plain(res["_shown"]), "slices": [], "scale": [list(G.scale_ellipse(*a)) for a in req.get("scale", [])]}
     for s in req["slices"]:
         axis = s["axis"]
         rest = [b for b in range(3) if b != axis]
@@ -269,7 +271,7 @@ def t_voids(tmp):
         cats.append((fake_catalogue(tmp, name, rng, **kw), kw.get("box", 100.0)))
     reqs = [requests(p, rng, box) for p, box in cats]
     want = [python_one(p, r) for (p, _b), r in zip(cats, reqs)]
-    got = [numbers_in(g) for g in lamina_voids(reqs)]
+    got = [{k: v for k, v in numbers_in(g).items() if k not in TEXTS} for g in lamina_voids(reqs)]
     bad = []
     for (p, _b), g, w in zip(cats, got, want):
         why = "error: " + g["error"] if "error" in g else close(g, w, p.name)
@@ -283,16 +285,23 @@ def t_voids(tmp):
             f"ellipsoids), {n_out} outlines and marks, {picks} picks hit")
 
 
+def t_words(tmp):
+    """What the inspector says of a minimum, short and long, and of its ellipsoid (the made-up catalogue's first ones: one
+    without each of the numbers)."""
+    got = lamina_voids([{"catalogue": str(fake_catalogue(tmp, "words", np.random.default_rng(9))), "slices": [], "scale": []}])[0]
+    for k in range(14):
+        words.say(f"void {k}", [got["info_short"][k], *got["info"][k].split("<br>"), f"ellipsoid: {got['ellipsoid'][k]}"])
+
+
 def t_applicable(tmp):
-    """voids_applicable and the search's estimates (the lamina branch)."""
+    """voids_applicable and the search's block size (the lamina branch)."""
     import explore as E   # noqa: F401  (EV._explore() imports it)
     rows = []
     for n in (64, 256, 512, 1024, 2048):
         for s in (0.5, 2.0, 5.0, 10.0, 40.0):
             for free in (None, 3.0, 8.0, 30.0, 200.0):
                 rows.append((n, s, free))
-    want = [[EV.search_seconds(n, s), EV.duration_text(EV.search_seconds(n, s)), EV.lamina_coarsening(n, s, free)]
-            for n, s, free in rows]
+    want = [[None, EV.lamina_coarsening(n, s, free)] for n, s, free in rows]      # (no search yet, so no time)
     req = [{"n": n, "sigma": s, "free": free} for n, s, free in rows]
     pr = subprocess.run([str(LAMINA), "explore", "view"], input=json.dumps(
         [{"op": "void_search", **r} for r in req]), capture_output=True, text=True, timeout=120)
@@ -303,14 +312,92 @@ def t_applicable(tmp):
     return f"{len(rows)} grids, smoothings and free memories"
 
 
+def t_search_time(tmp):
+    """A search's time from the searches before: the median of the last three alike; another size and other smoothings apart."""
+    store = Path(tmp) / "times" / "run-times.jsonl"
+    store.parent.mkdir(exist_ok=True)
+    env = {**os.environ, "LAMINA_CACHE_DIR": str(store.parent)}
+    grid = Path(tmp) / "times" / "g.a_den"
+    np.random.default_rng(2).lognormal(0, 1, 32 ** 3).astype("f4").tofile(grid)
+    subprocess.run([str(LAMINA), "critical", str(grid.with_suffix("")), "--smooth-cells", "2", "--box", "32"],
+                   env=env, check=True, capture_output=True, timeout=300)
+    line = json.loads(store.read_text().splitlines()[-1])
+    assert line["kind"] == "critical points" and line["cells"] == 32 ** 3 and line["seconds"] > 0, line
+    runs = [(512, 2, 900)] * 3 + [(512, 2, 130), (512, 2, 120), (512, 2, 125), (512, 10, 60), (512, 30, 60), (512, 12, 48)]
+    with open(store, "a") as f:
+        f.write('{"kind": "voids", "seco')                                         # (a line cut short)
+        for i, (n, s, sec) in enumerate(runs):
+            like = "smoothed over 8 cells or more" if s >= 8 else f"smoothed over {s} cells"
+            f.write("\n" * (not i) + json.dumps({**line, "kind": "voids", "like": like, "cells": n ** 3, "seconds": sec, "when": i}) + "\n")
+    ask = [(512, 2), (512, 20), (1024, 20), (512, 5)]
+    pr = subprocess.run([str(LAMINA), "explore", "view"], input=json.dumps([{"op": "void_search", "n": n, "sigma": s} for n, s in ask]),
+                        env=env, capture_output=True, text=True, timeout=120)
+    said = [text for text, _block in json.loads(pr.stdout)]
+    assert [text and int("".join(filter(str.isdigit, text))) for text in said] == [2, 60, 8, None], said          # (min, s, min)
+    words.say("a void search's time: 512^3 over 2 and 20 cells, 1024^3 over 20, 512^3 over 5", [text or "-" for text in said])
+
+
+def t_memory(tmp):
+    """The memory the app asks for before a search is the peak of the search it then starts: lamina voids' at the block
+    size lamina chooses from the machine's RAM (never from what is free now), lamina critical's by the smoothing and
+    the field; measured on a 256^3 grid."""
+    def asked(rows):
+        pr = subprocess.run([str(LAMINA), "explore", "view"], input=json.dumps(
+            [{"op": "search_gb", "n": n, "sigma": s} for n, s in rows]), capture_output=True, text=True, timeout=120)
+        assert pr.returncode == 0, pr.stderr[-500:]
+        return json.loads(pr.stdout)
+    os.environ.pop("LAMINA_FREE_GB", None)
+    if hasattr(os, "sysconf") and "SC_PHYS_PAGES" in os.sysconf_names:
+        ram = float(os.sysconf("SC_PHYS_PAGES")) * os.sysconf("SC_PAGE_SIZE")
+        for limit in ("/sys/fs/cgroup/memory.max", "/sys/fs/cgroup/memory/memory.limit_in_bytes"):
+            if Path(limit).is_file() and Path(limit).read_text().strip().isdigit():
+                ram = min(ram, float(Path(limit).read_text()))
+        plan = 0.6 * ram / 1e9
+        rows = [(n, s) for n in (512, 1024, 2048) for s in (10.0, 20.0, 40.0)]
+        for (n, s), got in zip(rows, asked(rows)):
+            k = EV.lamina_coarsening(n, s, plan)
+            m, c = n / k, s / k
+            per_cell = 28 if 0.008 * m**2 > 40 * max(c, 0.5) ** 3 else 20   # 8 more with many minima
+            assert np.isclose(got[0], per_cell * m**3 / 2 ** 30), (n, s, k, got)
+    if not Path("/proc/self/status").exists():
+        raise Skip("the peaks are read from /proc (Linux): the block sizes checked")
+    n, box = 256, 100.0
+    d = tmp / "memory"
+    d.mkdir()
+    rho = np.exp(0.5 * np.random.default_rng(5).standard_normal((n,) * 3)).astype(np.float32)
+    rho.tofile(d / "ps_output.a_den")
+    (d / "ps_output.gui.json").write_text(json.dumps({"estimator": "ps", "box_mpc": [0, box] * 3}))
+    said = []
+    for what, sigma, k in (("voids", 5.0, 0), ("density", 2.0, 1), ("potential", 5.0, 2)):
+        cmd = [str(LAMINA), "voids" if what == "voids" else "critical", str(d / "ps_output.a_den"), "--smooth-mpc",
+               repr(sigma * box / n), "--cache-dir", str(d / "cache")] + (["--json"] if what == "voids" else ["--field", what])
+        with open(d / "out", "w") as out:
+            p = subprocess.Popen(cmd, stdout=out, stderr=subprocess.DEVNULL)
+            peak = 0.0
+            while p.poll() is None:
+                try:
+                    hwm = [ln for ln in Path(f"/proc/{p.pid}/status").read_text().splitlines() if ln.startswith("VmHWM")]
+                except OSError:
+                    hwm = []
+                if hwm:
+                    peak = max(peak, float(hwm[0].split()[1]) * 1024 / 2 ** 30)
+                time.sleep(0.01)
+        assert p.returncode == 0, what
+        need = asked([(n, sigma)])[0][k]
+        assert 0.85 < peak / need < 1.25, (what, f"took {peak:.3f} GB, asked for {need:.3f} GB")
+        said.append(f"{what} {peak:.2f} of {need:.2f} GB")
+    return ", ".join(said)
+
+
 def main():
     if not LAMINA.is_file():
         raise Skip("./lamina is not built (make lamina)")
     check("a real and five made-up catalogues: drawn ellipsoids, the ellipsoid sample, every slice's outlines in pixels "
-          "and Mpc, picks, extrema, scale_ellipse, the inspector's texts (lamina explore voids == grids.py)",
-          lambda: t_voids(TMP), required=True)
-    check("the void search's time, its text and lamina's block size (== explore_voids.py)", lambda: t_applicable(TMP),
-          required=True)
+          "and Mpc, picks, extrema, scale_ellipse (lamina explore voids == grids.py)", lambda: t_voids(TMP), required=True)
+    words.check("the inspector's texts of a void", lambda: t_words(TMP), required=True)
+    check("lamina's block size for a void search (== explore_voids.py)", lambda: t_applicable(TMP), required=True)
+    words.check("a void search's time, from the searches before", lambda: t_search_time(TMP), windows=None, required=True)
+    check("the memory asked for before a search is what the search takes", lambda: t_memory(TMP), required=True)
     return summary()
 
 

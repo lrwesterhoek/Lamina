@@ -136,16 +136,16 @@ def draw(table: Path, out: Path) -> list:
 
 
 def main(argv=None):
-    p = new_parser(description="The voids of a set of boxes with different seeds (lamina box-set), one figure per question.")
-    p.add_argument("--set", dest="folder", help="the folder of a set made with 'lamina box-set'")
-    p.add_argument("--table", nargs="+", help="its combined tables themselves (.h5)")
+    p = new_parser(description="The voids of a box set.")
+    p.add_argument("--set", dest="folder", help="the folder of the set")
+    p.add_argument("--table", nargs="+", help="its combined tables (.h5) instead")
     add_out_arg(p)
     a = p.parse_args(argv)
     if bool(a.folder) == bool(a.table):
         p.error("give --set FOLDER or --table FILE")
     tables = [Path(x) for x in a.table] if a.table else sorted((Path(a.folder).expanduser() / "combined").glob("*.h5"))
     if not tables:
-        p.error(f"no combined tables in {a.folder}/combined (lamina box-set writes them once a box is done)")
+        p.error(f"no combined tables in {a.folder}/combined: finish a box first")
     style.apply()
     of = Path(a.folder).expanduser().resolve().name if a.folder else ""
     out = (Path(a.out) if a.out else Path(config.figures_path("box_set")) / of).expanduser()

@@ -189,37 +189,37 @@ int run_void_halos(int argc, char** argv) {
     InputOverrides ov;
     po::options_description opts(
         "lamina void-halos <output> -o <table.h5> [options]\n\n"
-        "Halos in and around the voids of one output: around each distinct well-resolved void, the halo number in "
-        "shells of r / R per mass bin against the box mean, the matter density in the same shells and the halo bias "
-        "delta_h / delta_m (per shell and fitted), stacked per void-size bin with bootstrap bands; a per-void census "
-        "beside random spheres of the same radii; the halo mass function inside the voids against the box; each "
-        "halo's nearest void. The halos come from the snapshot's group catalogue or the merger trees. <output> is a "
-        "snapshot folder (snapdir_NNN of a simulation), its grid set's root or its density file; the void catalogue "
-        "is reused or built (lamina voids).\n\nOptions");
+        "Halos in and around the voids: their number and bias in shells around the voids, stacked per void size, a census of "
+        "each void beside random spheres, the mass function inside voids, and each halo's nearest void. <output> is a grid "
+        "set's root ('<folder>/<prefix>'), its density file or a snapshot folder.\n\n"
+        "Options");
     opts.add_options()
         ("help,h", "this help")
         ("out,o", po::value(&out), "the table to write (HDF5)")
-        ("halo-source", po::value(&hr.source), "auto (default: the group catalogue when the snapshot has one, else the merger trees), catalogue or trees")
+        ("halo-source", po::value(&hr.source), "auto (default), catalogue (the group catalogue) or trees (the merger trees)")
         ("halos", po::value(&hr.kind), "groups (default: FoF groups), centrals (each group's central subhalo) or subhalos (all)")
-        ("mass", po::value(&hr.mass), "the halo mass: m200c (default for groups), m200m, fof, or subhalo (default for centrals and subhalos)")
-        ("min-particles", po::value(&min_particles), "halos with fewer particles are left out (default 100; the group's length for groups, the subhalo's otherwise)")
-        ("mass-edges", po::value(&mass_edges)->multitoken(), "lower edges of the halo-mass bins in Msun, the last bin open (default: 1, 10 and 100 times the --min-particles mass)")
+        ("mass", po::value(&hr.mass), "m200c (default for groups), m200m, fof or subhalo (default for centrals and subhalos)")
+        ("min-particles", po::value(&min_particles), "the least particles a halo has (default 100)")
+        ("mass-edges", po::value(&mass_edges)->multitoken(), "lower edges of the mass bins in Msun, the last open (default: 1, "
+                                                             "10, 100 x --min-particles)")
         ("trees-dir", po::value(&hr.trees_dir), "the merger-tree folder (default: the simulation's)")
         ("x-max", po::value(&x_max), "the outermost shell radius in units of R (default 3)")
         ("x-bins", po::value(&x_bins), "shells between 0 and --x-max (default 30)")
-        ("census", po::value(&census)->multitoken(), "radii in units of R of the per-void census (default 0.5 1 2)")
-        ("randoms", po::value(&randoms), "random spheres per void for the census's null (default 10; 0 = none)")
-        ("massive", po::value(&massive)->multitoken(), "halo masses in Msun whose nearest member each void records (default 1e13 1e14)")
-        ("hmf-x", po::value(&hmf_x), "the mass function counts the halos within this many --hmf-radius of a void (default 0.5: in TNG100-3 at z = 0 those spheres hold about half the mean halo density, 1% of the halos in 2% of the volume; within 1 the spheres reach the walls, 14% of the halos in 16% of the volume)")
-        ("hmf-radius", po::value(&hmf_radius), "the void radius the mass function's spheres are in: crossing (default: R_v, where the mean density inside reaches the cosmic mean), delta08 (where it reaches 0.2 of it: the deep interior, a few voids only and few halos in it), ridge or r_eff")
+        ("census", po::value(&census)->multitoken(), "radii in R of the per-void census (default 0.5 1 2)")
+        ("randoms", po::value(&randoms), "random spheres per void for the census (default 10; 0: none)")
+        ("massive", po::value(&massive)->multitoken(), "halo masses in Msun whose nearest halo each void records (default 1e13 "
+                                                       "1e14)")
+        ("hmf-x", po::value(&hmf_x), "the mass function counts halos within this many --hmf-radius (default 0.5)")
+        ("hmf-radius", po::value(&hmf_radius), "crossing (default: R_v), delta08 (where the mean density inside is 0.2), ridge "
+                                               "or r_eff")
         ("hmf-per-dex", po::value(&hmf_per_dex), "mass-function bins per decade (default 5)")
-        ("fit-x", po::value(&fit_x), "the linear bias fit uses the shells up to this many R (default: --x-max)")
+        ("fit-x", po::value(&fit_x), "the linear bias fit takes the shells up to this many R (default: --x-max)")
         ("bias-min-delta", po::value(&bias_min_delta), "the per-shell bias where |delta_m| is at least this (default 0.1)")
-        ("sample", po::value(&sample), "resolved (default): the well-resolved voids; deep: those also deeper than the deep-void threshold")
-        ("radius", po::value(&radius), "the radius the shells and size bins are in: r_v (default) or r_eff")
+        ("sample", po::value(&sample), "resolved (default) or deep (also below the deep-void threshold)")
+        ("radius", po::value(&radius), "the shells' and bins' radius: r_v (default) or r_eff")
         ("definition", po::value(&definition), "which R_v: crossing (default), delta08 or ridge")
         ("keep-overlaps", po::bool_switch(&keep_overlaps), "every void of the sample, not only the distinct ones")
-        ("edges", po::value(&edges)->multitoken(), "void-size bin edges in Mpc (default as lamina profiles: in smoothing lengths, R_v 0, 2.5, 3.5, 5, and the wrap cap)")
+        ("edges", po::value(&edges)->multitoken(), "void-size bin edges in Mpc (default: a few smoothing lengths)")
         ("n-boot", po::value(&n_boot), "bootstrap resamples over the voids (default 200)")
         ("seed", po::value(&seed), "the random seed of the bootstrap and the random spheres (default 0)")
         ("min-count", po::value(&min_count), "voids a size bin needs to be stacked (default 5)")
@@ -509,7 +509,7 @@ int run_void_halos(int argc, char** argv) {
         // the matter in the same shells, and the voids' union within --hmf-x R, from the density grid
         const int kp = blocks_that_fit(in, o, 5.0);
         if (!kp) {
-            say("lamina void-halos: " + in.root + ": the density grid does not fit in 60% of the RAM; give --memory-gb");
+            say("lamina void-halos: " + in.root + ": the density grid does not fit in " + plan_room_text(o) + ": give a larger --memory-gb");
             return 1;
         }
         int64_t ng = 0, union_cells = 0;

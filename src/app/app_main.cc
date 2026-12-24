@@ -10,11 +10,14 @@
 //   lamina-app --explore-steps FILE.json             drive the Explore tab step by step, print its state (tests)
 //   lamina-app --dump-twin FILE.json                 fill the New simulation (or Zoom) window, print its widgets and job (tests)
 //   lamina-app --dump-quijote FILE.json              the same of the Quijote box window (tests)
+#include <cerrno>
 #include <clocale>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <iostream>
 #include <map>
+#include <set>
 #include <string>
 #include <optional>
 #include <tuple>
@@ -25,8 +28,6 @@
 #include <iterator>
 
 #include <QAction>
-#include <QActionGroup>
-#include <QWhatsThis>
 #include <QUrl>
 #include <QSpinBox>
 #include <QFormLayout>
@@ -71,6 +72,7 @@
 #include <QMainWindow>
 #include <QMenu>
 #include <QMenuBar>
+#include <QMessageBox>
 #include <QPlainTextEdit>
 #include <QProgressBar>
 #include <QPushButton>
@@ -87,12 +89,17 @@
 #include "volume_rhi.h"
 #include "app_icon.h"
 #include "../analysis/jobs.h"
+#include "../analysis/launcher_text.h"
 #include "../analysis/proc.h"
 #include "../analysis/run_layout.h"
+#include "../analysis/run_plan.h"
+#include "../analysis/spectral.h"
 #include "../analysis/util.h"
 #include "figures_tab.h"
+#include "folders.h"
+#include "help.h"
+#include "job_strip.h"
 #include "job_tabs.h"
-#include "mean_field_extras.h"
 #include "widgets.h"
 #include "run_panel.h"
 #include "widget_dump.h"
@@ -104,8 +111,8 @@
 #include "zoom_dialog.h"
 #include "runs_tab.h"
 #include "explore_canvas.h"
-#include "explore_runs.h"
 #include "explore_tab.h"
+#include "export_dialog.h"
 #include "explore_3d_ui.h"
 #include "view3d_ui.h"
 #include "explore_zoom_ui.h"
@@ -117,7 +124,13 @@
 #include <dispatch/dispatch.h>
 #endif
 
+// the build's git revision and time (build_info.cc)
+char const* dtfeBuildRevision();
+char const* dtfeBuildTime();
+
 namespace {
+
+std::string version_text() { return std::string("Lamina ") + dtfeBuildRevision() + " (built " + dtfeBuildTime() + ")"; }
 
 using lamina::app::FiguresTab;
 using lamina::app::JobTabs;
@@ -137,6 +150,7 @@ struct Options {
     bool dump_runs = false, dump_voids = false;
     bool dump_running = false;
     std::string screenshot;
+    std::string settings;
     std::string run_steps, run_queue, dump_tabs, dump_setup, dump_twin, dump_quijote, explore_steps, volume_check, gpu_check;
     std::string stroke_check;
     std::string make_icon, iconset;
@@ -145,37 +159,47 @@ struct Options {
 };
 
 const char* kUsage =
-    "usage: lamina-app [--root DIR] [--dir DIR]... [--dump-runs | --dump-voids | --dump-running | --screenshot FILE |\n"
-    "                  --run-steps FILE.json | --run-queue FILE.json | --dump-tabs FILE.json]\n\n"
-    "Lamina's desktop app. --root is the data root (default: the one chosen in the app, else $LAMINA_DATA_ROOT);\n"
-    "each --dir adds a custom-snapshot output folder to the Runs and Running now tabs. --dump-runs prints the Runs\n"
-    "table and each run's details instead of opening the window (--dump-voids: with each run's void catalogue state\n"
-    "first, and the Voids column), --dump-running the Running now table (each row\n"
-    "after its output path), its note and the memory strip; --screenshot draws the window into a PNG file and quits;\n"
-    "--run-steps runs the job a JSON file describes ({steps: [{label, argv, env, tee, after}], grids_sim,\n"
-    "total_snaps, total_known, stop_when}) in the run panel and prints the panel's texts when it ends;\n"
-    "--run-queue runs a saved queue ({queue: [entries], stop_on_fail, wait, start}) the same way; --dump-tabs loads\n"
-    "jobs into the job tabs ({jobs: {spec, pipeline, plots, data, custom}, tabs: [0..4]}) and prints each tab's\n"
-    "widgets, the data panel's and the run panel's checks as JSON. --explore-steps opens the Explore tab and runs the\n"
-    "steps a JSON file lists ({steps: [{set: {widget: value}} | {select: root} | {runs_explore: root} | {key: 'Right'}\n"
-    "| {focus: widget} | {hover: [x, y]} | {click: [x, y]} | {press: button} | {refresh: true} | {tab: n} |\n"
-    "{grab: FILE.png} | {dump: true}]}), waiting\n"
-    "for each map, and prints the dumps as JSON. --volume-check draws the level cubes a JSON file lists on the GPU and\n"
-    "with the CPU's reference ray-march and prints how far apart they are (tests). --gpu-check FILE.json makes the\n"
-    "mean-field gradient planes it lists ({output, planes: [[axis, index]], kept_gb}) on the CPU and the GPU and prints\n"
-    "how far apart they are and their times (tests). --stroke-check N draws N pictures of random lines with Qt and with\n"
-    "Lamina's own filler and prints how far apart they are (tests).\n--dump-twin FILE.json fills the New simulation window ({data_root,\n"
-    "make: twin | gpc | set, sim, boxes, keep, code, particles, redshifts, folder, check, monofonic, gadget, ics_only,\n"
-    "later: [{...}, ...] (more of these in turn, and look, ended, data_root, files, click, wait),\n"
-    "type: {field: keys}, write, busy, going, queue, run, use, grab: FILE.png}) and prints its widgets, the jobs its Run\n"
-    "and Add to queue buttons hand over and, with use, the Grids tab's own-file job after its Use button (tests); with\n"
-    "zoom ({data_root, twin, find, row, refine, redshifts, folder, estimate, queue, run, use, grab}) the same of the Zoom\n"
-    "window instead. --dump-quijote FILE.json does so for the Quijote box window ({data_root, set, run_no, into,\n"
-    "snapdir_00X, ics, delete_source, queue, run, use, grab}).\n"
+    "usage: lamina-app [--root DIR] [--dir DIR]... [--setup] [--screenshot FILE]\n\n"
+    "--root DIR         the data folder (else the one chosen in the app, else $LAMINA_DATA_ROOT)\n"
+    "--dir DIR          one more folder with runs\n"
+    "--setup            the steps of the first start again\n"
+    "--screenshot FILE  draw the window into a PNG file and quit\n"
+    "--version          the version and build\n"
+    "--help-tests       the options of the tests";
+
+const char* kTestUsage =
+    "The options of the tests. Each prints what it reads, or runs one part of the app, and quits.\n\n"
+    "--settings FILE.ini         the app's settings kept there, also by the options below, which else keep none\n"
+    "--dump-runs                 the Runs table and each run's details\n"
+    "--dump-voids                ... with each run's void catalogue state\n"
+    "--dump-running              the Running now table (each row after its output path), its note and the memory strip\n"
+    "--dump-tabs FILE.json       the job tabs, the data panel and the run panel's checks as JSON, for the jobs in FILE:\n"
+    "                            {jobs: {spec, pipeline, plots, data, custom}, tabs: [0..3], folders: {scratch,\n"
+    "                            tessellation, figures}}\n"
+    "--dump-setup FILE.json      the steps of the first start; {first: false}: the Settings window\n"
+    "--dump-twin FILE.json       the New simulation window and its jobs: {data_root, make: twin | gpc | set, sim, boxes,\n"
+    "                            keep, grid, code, particles, redshifts, folder, check, monofonic, gadget, ics_only,\n"
+    "                            later: [{...}, ...] (more of these in turn, and look, ended, data_root, files, click, wait),\n"
+    "                            type: {field: keys}, busy, going, queue, run, use, custom, grab: FILE.png};\n"
+    "                            with zoom ({data_root, twin, find, row, refine, redshifts, folder, estimate, queue, run, use,\n"
+    "                            grab}) the Zoom window\n"
+    "--dump-quijote FILE.json    the Quijote box window: {data_root, set, run_no, into, snapdir_00X, delete_source, queue,\n"
+    "                            run, use, grab}\n"
+    "--run-steps FILE.json       run a job in the run panel: {steps: [{label, argv, env, tee, after}], grids_sim, total_snaps,\n"
+    "                            total_known, stop_when}\n"
+    "--run-queue FILE.json       run a saved queue: {queue: [entries], stop_on_fail, wait, start, do: [steps]}\n"
+    "--explore-steps FILE.json   steps in the Explore tab, each after the map is there: {steps: [{set: {widget: value}} |\n"
+    "                            {select: root} | {runs_explore: root} | {key: 'Right'} | {focus: widget} | {hover: [x, y]} |\n"
+    "                            {click: [x, y]} | {press: button} | {refresh: true} | {tab: n} | {grab: FILE.png} |\n"
+    "                            {results: a tab of the run panel, row, button, dialog: FILE.png} | {dump: true}]}\n"
+    "--volume-check FILE.json    level cubes drawn on the GPU and with the CPU's reference ray-march: how far apart\n"
+    "--gpu-check FILE.json       mean-field gradient planes on the CPU and the GPU: how far apart, and their times:\n"
+    "                            {output, planes: [[axis, index]], kept_gb}\n"
+    "--stroke-check N            N pictures of random lines, Qt's and Lamina's own filler: how far apart\n"
+    "--draw-figure FOLDER OUT    a saved figure's folder (LAMINA_KEEP_FIGURE_DATA=1) drawn into OUT: {status, text, note,\n"
+    "                            seconds}\n"
     "--make-icon OUT.png [--iconset DIR]\n"
-    "draws the app's icon (1024 px; DIR: the sizes of a macOS .iconset) and quits (scripts/install_gui_app.sh).\n"
-    "--draw-figure FOLDER OUT draws a saved figure's folder (kept with LAMINA_KEEP_FIGURE_DATA=1) into OUT with the\n"
-    "app's own drawer and prints {status, text, note, seconds} (tests, timing).";
+    "                            the app's icon, 1024 px; DIR: the sizes of a macOS .iconset (scripts/install_gui_app.sh)";
 
 bool parse(int argc, char** argv, Options& o) {
     for (int i = 1; i < argc; i++) {
@@ -198,6 +222,8 @@ bool parse(int argc, char** argv, Options& o) {
             o.dump_runs = o.dump_voids = true;
         } else if (a == "--dump-running") {
             o.dump_running = true;
+        } else if (a == "--settings") {
+            if (!value(o.settings)) return false;
         } else if (a == "--screenshot") {
             if (!value(o.screenshot)) return false;
         } else if (a == "--run-steps") {
@@ -230,6 +256,12 @@ bool parse(int argc, char** argv, Options& o) {
             if (!value(o.draw_figure) || !value(o.draw_figure_out)) return false;
         } else if (a == "-h" || a == "--help") {
             std::cout << kUsage << std::endl;
+            std::exit(0);
+        } else if (a == "--help-tests") {
+            std::cout << kTestUsage << std::endl;
+            std::exit(0);
+        } else if (a == "--version") {
+            std::cout << version_text() << std::endl;
             std::exit(0);
         } else {
             return false;
@@ -289,31 +321,35 @@ public:
     MainWindow(const Options& o, bool test) : opts_(o) {
         setWindowTitle("Lamina");
         setLocale(QLocale::c());
-        settings_ = test ? nullptr : new QSettings(this);
+        settings_ = !o.settings.empty() ? new QSettings(QString::fromStdString(o.settings), QSettings::IniFormat, this)
+                    : test              ? nullptr
+                                        : new QSettings(this);
         panel_ = new RunPanel;
         tabs_ = new JobTabs(panel_, settings_);
         restore_jobs();
+        lamina::app::set_folders(lamina::app::kept_folders(settings_), settings_);
         results_ = panel_->results();
         figures_ = new FiguresTab;
         results_->addTab(figures_, "Figures");
-        runs_ = new RunsTab([this] { return root(); }, [this] { return dirs(); });
-        runs_->on_message = [this](const std::string& m) { statusBar()->showMessage(QString::fromStdString(m), 8000); };
+        runs_ = make_runs();
         results_->addTab(runs_, "Runs");
-        results_->setTabToolTip(results_->indexOf(runs_),
-                                "Every run on disk: settings, time, memory, size, and outputs to look at before use");
-        running_ = new RunningTab([this] { return root(); }, [this] { return dirs(); });
+        running_ = new RunningTab;
         running_->on_message = runs_->on_message;
         results_->addTab(running_, "Running now");
-        results_->setTabToolTip(results_->indexOf(running_),
-                                "Every DTFE / PS-DTFE run on this machine, wherever it was started (a terminal, nohup, "
-                                "this app): progress, ETA, memory");
+        results_->setTabToolTip(results_->indexOf(running_), "Also runs started outside the app");
         lamina::app::size_by_current_page(results_);
         mem_strip_ = new QLabel;
         mem_strip_->setStyleSheet("color: gray");
-        mem_strip_->setToolTip("Free memory (what the other programs leave), swap in use, and the DTFE / PS-DTFE "
-                               "programs running on this machine with their resident memory");
+        job_strip_ = new lamina::app::JobStrip([this] { panel_->stop(); });
+        statusBar()->addPermanentWidget(job_strip_);
         statusBar()->addPermanentWidget(mem_strip_);
-        running_->on_memory = [this](const std::string& t) { mem_strip_->setText(QString::fromStdString(t)); };
+        running_->on_memory = [this](const lamina::app::MachineReading& r) {
+            using P = memory_now::Pressure;
+            mem_strip_->setText(QString::fromStdString(r.memory_text()));
+            mem_strip_->setStyleSheet(r.mem.pressure == P::critical ? "color: #c62828" : r.mem.pressure == P::high
+                                      ? "color: #b26a00" : "color: gray");
+            if (tabs_) tabs_->free_memory_changed();
+        };
         build_explore(test);
         right_ = new QStackedWidget;
         right_->addWidget(panel_);
@@ -328,11 +364,7 @@ public:
             splitter->on_dragged = [this](int w) { settings_->setValue("left_panel_width", w); };
         }
         setCentralWidget(splitter);
-        tabs_->status_message = runs_->on_message;
-        runs_->on_load_settings = [this](const lamina::runlog::RunRecord& r) { tabs_->load_run_settings(r); };
-        runs_->on_build_voids = [this](const lamina::runlog::RunRecord& r) { queue_void_build(r); };
-        runs_->on_build_meanfield = [this](const lamina::runlog::RunRecord& r) { queue_meanfield_build(r); };
-        runs_->on_build_copies = [this](const lamina::runlog::RunRecord& r) { queue_copies_build(r); };
+        tabs_->status_message = panel_->on_message = runs_->on_message;
         tabs_->custom_output_dirs = [this] { return dirs(); };
         tabs_->on_save = [this] { save_jobs(); };
         panel_->on_run = [this] { run_current(false); };
@@ -347,13 +379,16 @@ public:
                 job_memory(false);
             }
             was_running_ = panel_->running();
+            show_job();
             tabs_->refresh();
             refresh_windows();
         };
+        panel_->on_progress = [this] { show_job(); };
         panel_->on_finished = [this](const lamina::jobrun::Finish& f) {
             const auto& job = panel_->last_job();
             tabs_->after_job(job.kind);
-            if (results_->currentWidget() == runs_) runs_->reload();
+            for (auto* t : {runs_, runs_window_ ? runs_window_->table() : nullptr})
+                if (t && t->isVisible()) t->reload();
             if (job.kind == "custom" && f.ok == f.steps) register_custom_output(true);
             std::vector<std::string> roots = {tabs_->plots.figures_root_, tabs_->pipe.figures_root_};
             if (const json::value* r = job.spec.if_contains("figures_root"); r && r->is_string() && !r->as_string().empty())
@@ -370,20 +405,13 @@ public:
         panel_->on_copy_commands = [this] { copy_commands(); };
         panel_->on_export = [this] { export_job(); };
         panel_->on_banner_action = [this](const std::string& a) { tabs_->banner_action(panel_->job_kind(), a); };
-        runs_->on_explore = [this](const std::string& root) { explore_output(root); };
-        // after a rescan Explore drops outputs whose grids left the disk (a trashed run: no menu offers it, no slice
-        // read fails; app_menus._runs_changed)
-        runs_->on_rescanned = [this] {
-            if (explore_) explore_->refresh_if_vanished();
-        };
-        tabs_->run_setup = [this] { run_setup(); };
-        tabs_->run_setup_page = [this](int page) { run_setup(page); };
+        tabs_->open_settings = [this](int page, const std::string& row) { open_settings(page, row); };
         tabs_->run_twin = [this] { run_twin(); };
+        tabs_->run_zoom = [this] { run_zoom(); };
         tabs_->run_quijote = [this] { run_quijote(); };
         build_menus();
-        if (settings_) tabs_->set_advanced_start(settings_->value("advanced_settings").toString() == "true");
         tabs_->start();
-        if (!test) {
+        if (settings_) {
             restore_queue();
             panel_->on_save_queue = [this](const json::array& q, const json::object& opts) {
                 settings_->setValue("queue", QString::fromStdString(lamina::py_json_dumps(q)));
@@ -391,6 +419,7 @@ public:
             };
         }
         resize(test ? QSize(1400, 900) : first_size());
+        if (settings_) restoreGeometry(settings_->value("window").toByteArray());       // (none yet: does nothing)
 #ifdef __APPLE__
         pressure_ = dispatch_source_create(DISPATCH_SOURCE_TYPE_MEMORYPRESSURE, 0,
                                            DISPATCH_MEMORYPRESSURE_WARN | DISPATCH_MEMORYPRESSURE_CRITICAL,
@@ -426,6 +455,13 @@ public:
 #endif
     }
 
+    void show_job() {
+        if (!panel_->running()) return job_strip_->hide();
+        job_strip_->show_job(QString::fromStdString(panel_->job_title()), *panel_->bar(),
+                             panel_->stopping() ? QString::fromUtf8("Stopping\u2026") : QString::fromStdString(panel_->time_left()),
+                             !panel_->stopping());
+    }
+
     // a job starts: Explore lets go of its caches and keeps them small while the job runs (grids.cap_cubes; the run's
     // auto-tuner budgets from the memory free at its start). A download (data) needs no memory: nothing goes then. A
     // grids, own-snapshot, pipeline or void-catalogue job is heavy: Explore's catalogue search stops too
@@ -441,327 +477,223 @@ public:
         capped_ = true;
         const bool heavy = kind == "grids" || kind == "custom" || kind == "pipeline" || kind == "voids" ||
                            kind == "meanfield" || kind == "twin" || kind == "zoom";          // (~17 GB at 1024^3: no void or critical-point search beside it)
-        const int64_t freed = explore_->job_started(heavy), mapped = lamina::explore::last_closed_mapped();
-        if (freed >= (int64_t(1) << 28) || mapped >= (int64_t(1) << 30))
-            statusBar()->showMessage(let_go_text("Explore let go of %1 GB of cached grids for the job", freed, mapped), 8000);
-        return freed;
+        return explore_->job_started(heavy);
     }
-    // the machine runs short of memory (macOS's memory-pressure event): Explore lets go of what the map shown does not
-    // need (all its caches when critical); said in the status bar
+    // the computer runs short of memory (macOS's memory-pressure event): Explore lets go of what the map shown does not
+    // need (all its caches when critical); said in the status bar when that is much
     int64_t memory_short(bool critical) {
         if (!explore_) return 0;
         const int64_t freed = explore_->memory_pressure(critical);
         const int64_t mapped = critical ? lamina::explore::last_closed_mapped() : 0;
         if (freed >= (int64_t(1) << 28) || mapped >= (int64_t(1) << 30))
-            statusBar()->showMessage(let_go_text("Memory is short: Explore let go of %1 GB of cached grids", freed, mapped),
-                                     8000);
+            statusBar()->showMessage("Memory is short: close other programs, or expect slower maps", 8000);
         return freed;
-    }
-    // the status line: the app's own bytes let go, and the grid files it had mapped (their pages the file cache's)
-    static QString let_go_text(const char* own, int64_t freed, int64_t mapped) {
-        QString t = QString(own).arg(double(freed) / 1e9, 0, 'f', 1);
-        if (mapped >= (int64_t(1) << 30))
-            t += QString(" and closed %1 GB of grid files it read from (file cache, which macOS takes back as needed)")
-                     .arg(double(mapped) / 1e9, 0, 'f', 1);
-        return t;
     }
     RunsTab* runs() const { return runs_; }
     RunPanel* panel() const { return panel_; }
     RunningTab* running() const { return running_; }
     JobTabs* job_tabs() const { return tabs_; }
+    QSettings* kept_settings() const { return settings_; }
     lamina::app::ExploreControls* explore() const { return explore_; }
     lamina::app::ExploreView* explore_view() const { return explore_view_; }
     FiguresTab* figures() const { return figures_; }
     QLabel* mem_strip() const { return mem_strip_; }
+    lamina::app::JobStrip* job_strip() const { return job_strip_; }
 
-    // View > Show Commands (the run panel's command box), Advanced Settings (job_tabs_advanced.cc)
-    void set_advanced(bool on) { advanced_action_->setChecked(on); }
+    // asked when the window closes during a job (tests answer themselves)
+    std::function<bool()> stop_and_quit = [this] {
+        QMessageBox box(QMessageBox::Question, "Lamina", "A job is running. Stop it and quit?", QMessageBox::Cancel, this);
+        const auto* yes = box.addButton("Stop and quit", QMessageBox::AcceptRole);
+        box.setDefaultButton(QMessageBox::Cancel);
+        box.exec();
+        return box.clickedButton() == yes;
+    };
+
+    // View > Show commands (the run panel's command box)
 
 private:
-    // the menu bar (app_menus.py): File, Edit, View, Run, Queue, Runs, Help, and the app's own Simulations (Explore's and
-    // the figure browser's come with those tabs); each item does what its button does, offered while that button is
+    // the menu bar; an item that repeats a button does what the button does, offered while that button is
     void build_menus() {
-        QMenuBar* bar = menuBar();
-        QMenu* file = bar->addMenu("File");
-        QAction* setup = file->addAction("Setup\u2026");
-        setup->setShortcut(QKeySequence("Ctrl+,"));
-        setup->setMenuRole(QAction::NoRole);        // macOS would move 'Setup' into the app menu
-        QObject::connect(setup, &QAction::triggered, this, [this] {
-            if (tabs_->run_setup) tabs_->run_setup();
-        });
+        const auto item = [this](QMenu* menu, const char* text, const char* keys, std::function<void()> act) {
+            QAction* a = menu->addAction(QString::fromUtf8(text));
+            a->setMenuRole(QAction::NoRole);        // (macOS would move 'Settings…' and the like into the app menu)
+            if (*keys) a->setShortcut(QKeySequence(keys));
+            QObject::connect(a, &QAction::triggered, this, std::move(act));
+            return a;
+        };
+        const auto explore = [this](std::function<void()> act) {
+            return [this, act = std::move(act)] {
+                tabs_->set_current_tab(lamina::app::EXPLORE);
+                act();
+            };
+        };
+        QMenu* file = menuBar()->addMenu("File");
+        item(file, "Open grid file\u2026", "Ctrl+O", explore([this] { explore_->open_dialog(false); }));
+        item(file, "Open folder\u2026", "", explore([this] { explore_->open_dialog(true); }));
+        item(file, "Open in Explore\u2026", "", explore([this] { open_runs(); }));
         file->addSeparator();
-        QAction* exp = file->addAction("Export Commands\u2026");
-        exp->setShortcut(QKeySequence("Ctrl+E"));
-        QObject::connect(exp, &QAction::triggered, this, [this] { export_job(); });
+        export_action_ = item(file, "Export commands\u2026", "Ctrl+E", [this] { export_job(); });
+        file->addSeparator();
+        item(file, "Settings\u2026", "Ctrl+,", [this] { open_settings(); });
+        file->addSeparator();
+        item(file, "Quit", "Ctrl+Q", [this] {
+            if (close()) QApplication::quit();
+        })->setMenuRole(QAction::QuitRole);
 
-        QMenu* edit = bar->addMenu("Edit");
-        QObject::connect(edit->addAction("Copy Commands"), &QAction::triggered, this, [this] { copy_commands(); });
-        edit->addSeparator();
-        QAction* find = edit->addAction("Find in Log");
-        find->setShortcut(QKeySequence::Find);
-        QObject::connect(find, &QAction::triggered, this, [this] {
-            panel_->results()->setCurrentWidget(panel_->log());
+        find_action_ = item(menuBar()->addMenu("Edit"), "Find in the log", "", [this] {
+            panel_->show_log();
             panel_->log_find()->setFocus();
             panel_->log_find()->selectAll();
         });
-        QObject::connect(edit->addAction("Copy Log"), &QAction::triggered, this, [this] {
-            QApplication::clipboard()->setText(panel_->log()->toPlainText());
-            statusBar()->showMessage("the log is on the clipboard", 8000);
-        });
-        QAction* open_log = edit->addAction("Open Run Log");
-        open_log->setToolTip("The newest run's full log file, beside its outputs");
-        QObject::connect(open_log, &QAction::triggered, this, [this] {
-            const std::string& p = panel_->last_log_path();
-            if (!p.empty() && QFileInfo(QString::fromStdString(p)).isFile())
-                QDesktopServices::openUrl(QUrl::fromLocalFile(QString::fromStdString(p)));
-        });
-        QObject::connect(edit, &QMenu::aboutToShow, this, [this, open_log] {
-            const std::string& p = panel_->last_log_path();
-            open_log->setEnabled(!p.empty() && QFileInfo(QString::fromStdString(p)).isFile());
-        });
+        find_action_->setShortcut(QKeySequence::Find);
 
         build_view_menu();
 
         // the simulations made here (sim_window.h)
-        QMenu* sims = bar->addMenu("Simulations");
-        for (const auto& [text, what] : std::vector<std::pair<const char*, const char*>>{
-                 {"Twin of a TNG Box…", "twin"}, {"1 Gpc Box…", "gpc"}, {"Set of Boxes…", "set"}, {"", ""}, {"Zoom In on a Cluster…", "zoom"}, {"", ""}, {"Quijote Box…", "quijote"}}) {
-            if (!*text) {
-                sims->addSeparator();
-                continue;
-            }
-            QObject::connect(sims->addAction(QString::fromUtf8(text)), &QAction::triggered, this, [this, w = std::string(what)] {
-                if (w == "zoom") run_zoom();
-                else if (w == "quijote") run_quijote();
-                else run_twin(w);
-            });
-        }
+        QMenu* sims = menuBar()->addMenu("Simulations");
+        item(sims, "New simulation\u2026", "", [this] { run_twin(); });
+        item(sims, "Zoom in on a cluster\u2026", "", [this] { run_zoom(); });
+        item(sims, "Quijote box\u2026", "", [this] { run_quijote(); });
 
-        QMenu* run = bar->addMenu("Run");
-        struct Item {
-            const char* text;
-            const char* keys;
-            std::function<QPushButton*()> button;
-        };
-        std::vector<std::pair<QAction*, std::function<QPushButton*()>>> run_items;
-        for (const Item& it : std::vector<Item>{{"Run", "Ctrl+R", [this] { return panel_->run_button(); }},
-                                                {"Add to Queue", "Ctrl+Shift+R", [this] { return panel_->queue_button(); }},
-                                                {"Stop", "Ctrl+.", [this] { return panel_->stop_button(); }},
-                                                {"Check Memory", "Ctrl+Shift+M", [this] { return panel_->memory_button(); }}}) {
-            if (std::string(it.text) == "Check Memory") run->addSeparator();
-            QAction* a = run->addAction(it.text);
-            a->setShortcut(QKeySequence(it.keys));
-            a->setEnabled(false);
-            auto button = it.button;
-            QObject::connect(a, &QAction::triggered, this, [button] {
-                if (QPushButton* b = button(); b->isEnabled() && b->isVisible()) b->click();
-            });
-            run_items.emplace_back(a, it.button);
-        }
-        QAction* mem_action = run_items.back().first;
-        // the Run menu follows the buttons below the checks (after each refresh)
-        tabs_->on_refreshed = [this, run_items, mem_action] {
-            for (const auto& [a, button] : run_items) a->setEnabled(button()->isEnabled() && !button()->isHidden());
-            mem_action->setText(tabs_->checking() ? "Cancel Memory Check" : "Check Memory");
-        };
+        build_run_menu();
+        build_explore_menu();
 
-        // Explore (app_menus._build_explore_menu): the launcher's items (and a folder of outputs to open); the
-        // tessellation's stays off
-        QMenu* xm = bar->addMenu("Explore");
-        std::vector<std::pair<QAction*, std::string>> x_items;
-        for (const auto& [text, keys, what] : std::vector<std::tuple<const char*, const char*, const char*>>{
-                 {"Open Output\u2026", "Ctrl+O", "open"}, {"Open Output Folder\u2026", "", "open_folder"},
-                 {"All Runs\u2026", "Ctrl+Shift+L", "runs"}, {"Look for Outputs Again", "", "find"},
-                 {"Save Image\u2026", "Ctrl+S", "save"}, {"Save Options\u2026", "", "save_options"},
-                 {"Magnify", "Ctrl+=", "magnify"}, {"Magnify Less", "Ctrl+-", "unmagnify"},
-                 {"Zoom Out", "Ctrl+Shift+O", "zoom"}, {"Figure Grid", "Ctrl+G", "grid"},
-                 {"Build Tessellation", "", "server"}}) {
-            if (std::string(what) == "server") xm->addSeparator();
-            QAction* a = xm->addAction(QString::fromUtf8(text));
-            if (*keys) a->setShortcut(QKeySequence(keys));
-            a->setEnabled(false);
-            const std::string w = what;
-            QObject::connect(a, &QAction::triggered, this, [this, w] {
-                auto* canvas = explore_view_->canvas;
-                if (w == "find") {
-                    tabs_->set_current_tab(lamina::app::EXPLORE);
-                    explore_->refresh_outputs();
-                } else if (w == "open" || w == "open_folder") {
-                    tabs_->set_current_tab(lamina::app::EXPLORE);
-                    explore_->open_dialog(w == "open_folder");
-                } else if (w == "runs") {
-                    tabs_->set_current_tab(lamina::app::EXPLORE);
-                    explore_->open_runs();
-                } else if (w == "magnify") {
-                    canvas->zoom_by(1.5);
-                } else if (w == "unmagnify") {
-                    canvas->zoom_by(1 / 1.5);
-                } else if (w == "zoom") {
-                    canvas->reset_view();
-                } else if (w == "save") {
-                    explore_->save_image();
-                } else if (w == "save_options") {
-                    explore_->open_save_options();
-                } else if (w == "grid") {
-                    tabs_->set_current_tab(lamina::app::EXPLORE);
-                    if (auto* b = qobject_cast<QAbstractButton*>(explore_->widget("grid_toggle"))) b->toggle();
-                }
-            });
-            x_items.emplace_back(a, w);
-        }
-        QObject::connect(xm, &QMenu::aboutToShow, this, [this, x_items] {
-            const bool on = tabs_->current_tab() == lamina::app::EXPLORE;
-            const auto v = explore_view_->canvas->view();
-            const bool zoomed = v[0] > 0 || v[1] > 0 || v[2] < 1 || v[3] < 1;
-            const bool grid = explore_->grid_on();
-            for (const auto& [a, w] : x_items) {
-                a->setEnabled(w == "find" || w == "open" || w == "open_folder" || w == "runs" ||
-                              (w == "save" && on && explore_->can_save()) ||
-                              (w == "save_options" && on) ||
-                              (w == "magnify" && on && explore_->has_outputs() && !grid) ||
-                              (w == "unmagnify" && on && zoomed && !grid) || (w == "zoom" && on && zoomed) ||
-                              (w == "grid" && explore_->has_outputs()));
-                if (w == "grid") a->setText(grid ? "Back to the Map" : "Figure Grid");
-            }
-        });
-
-        QMenu* queue = bar->addMenu("Queue");
-        std::vector<std::pair<QAction*, std::string>> q_items;
-        for (const auto& [text, what] : std::vector<std::pair<const char*, const char*>>{
-                 {"Start Queue", "start"}, {"", ""}, {"Move Job Up", "up"}, {"Move Job Down", "down"},
-                 {"Remove Job", "remove"}, {"Clear Finished Jobs", "clear"}, {"", ""}}) {
-            if (!*text) {
-                queue->addSeparator();
-                continue;
-            }
-            QAction* a = queue->addAction(text);
-            const std::string w = what;
-            QObject::connect(a, &QAction::triggered, this, [this, w] {
-                if (w == "clear") panel_->results()->setCurrentWidget(panel_->queue_tab());
-                if (QPushButton* b = panel_->queue_action_button(w); b->isEnabled()) b->click();
-            });
-            q_items.emplace_back(a, w);
-        }
-        for (const auto& [text, box] : std::vector<std::pair<const char*, QCheckBox*>>{
-                 {"Stop the Queue When a Job Fails", panel_->stop_on_fail_box()},
-                 {"Wait While Another DTFE Run Is Going", panel_->wait_box()},
-                 {"Notify When a Job or the Queue Finishes", panel_->notify_box()}}) {
-            QAction* a = queue->addAction(text);
-            a->setCheckable(true);
-            a->setChecked(box->isChecked());
-            QObject::connect(a, &QAction::toggled, box, &QCheckBox::setChecked);
-            QObject::connect(box, &QCheckBox::toggled, a, &QAction::setChecked);
-        }
-        QObject::connect(queue, &QMenu::aboutToShow, this, [this, q_items] {
-            const bool shown = panel_->results()->currentWidget() == panel_->queue_tab();
-            for (const auto& [a, w] : q_items) {
-                QPushButton* b = panel_->queue_action_button(w);
-                if (w == "start") a->setText(b->text() == "Resume queue" ? "Resume Queue" : "Start Queue");
-                a->setEnabled(b->isEnabled() && (w == "start" || w == "clear" || shown));
-            }
-        });
-
-        QMenu* figs = bar->addMenu("Figures");
-#ifdef __APPLE__
-        const char* fig_reveal = "Show in Finder";
-#else
-        const char* fig_reveal = "Show Folder";
-#endif
-        QAction* fig_refresh = figs->addAction("Refresh Figures");
-        QObject::connect(fig_refresh, &QAction::triggered, this, [this] {
-            panel_->results()->setCurrentWidget(figures_);
-            figures_->refresh_button()->click();
-        });
-        figs->addSeparator();
-        QAction* fig_open = figs->addAction("Open Figure");
-        QObject::connect(fig_open, &QAction::triggered, this, [this] {
-            if (figures_->open_button()->isEnabled()) figures_->open_button()->click();
-        });
-        QAction* fig_show = figs->addAction(fig_reveal);
-        QObject::connect(fig_show, &QAction::triggered, this, [this] {
-            if (figures_->reveal_button()->isEnabled()) figures_->reveal_button()->click();
-        });
-        QAction* fig_export = figs->addAction("Export Figure…");
-        QObject::connect(fig_export, &QAction::triggered, this, [this] {
-            if (figures_->export_button()->isEnabled()) figures_->export_button()->click();
-        });
-        QAction* fig_export_all = figs->addAction("Export All Figures…");
-        QObject::connect(fig_export_all, &QAction::triggered, this, [this] {
-            if (figures_->export_all_button()->isEnabled()) figures_->export_all_button()->click();
-        });
-        figs->addSeparator();
-        auto* fig_modes = new QActionGroup(this);
-        std::vector<QAction*> mode_actions;
-        for (int i = 0; i < 2; i++) {
-            QAction* a = figs->addAction(i == 0 ? "From the Last Run" : "All Figures");
-            a->setCheckable(true);
-            a->setChecked(i == 0);
-            fig_modes->addAction(a);
-            QObject::connect(a, &QAction::triggered, this, [this, i] {
-                panel_->results()->setCurrentWidget(figures_);
-                figures_->mode()->setCurrentIndex(i);
-            });
-            mode_actions.push_back(a);
-        }
-        QObject::connect(figs, &QMenu::aboutToShow, this, [this, fig_open, fig_show, fig_export, fig_export_all, mode_actions] {
-            const bool shown = panel_->results()->currentWidget() == figures_;
-            fig_open->setEnabled(shown && figures_->open_button()->isEnabled());
-            fig_show->setEnabled(shown && figures_->reveal_button()->isEnabled());
-            fig_export->setEnabled(shown && figures_->export_button()->isEnabled());
-            fig_export_all->setEnabled(shown && figures_->export_all_button()->isEnabled());
-            mode_actions[size_t(std::clamp(figures_->mode()->currentIndex(), 0, 1))]->setChecked(true);
-        });
-
-        QMenu* runs = bar->addMenu("Runs");
-#ifdef __APPLE__
-        const char* reveal = "Show in Finder";
-#else
-        const char* reveal = "Show Folder";
-#endif
-        std::vector<std::pair<QAction*, std::string>> r_items;
-        for (const auto& [text, what] : std::vector<std::pair<const char*, const char*>>{
-                 {"Refresh Runs", "refresh"}, {"", ""}, {"Open Log", "log"}, {"Load Settings", "load"},
-                 {"Open in Explore", "explore"}, {"Build Void Catalogue", "voids"}, {"Write Mean-Field Grids", "meanfield"}, {"Make Fast-Read Copies", "copies"}, {reveal, "reveal"}, {"", ""}, {"Move to Trash\u2026", "trash"}}) {
-            if (!*text) {
-                runs->addSeparator();
-                continue;
-            }
-            QAction* a = runs->addAction(QString::fromUtf8(text));
-            const std::string w = what;
-            QObject::connect(a, &QAction::triggered, this, [this, w] {
-                if (w == "refresh" && panel_->results()->currentWidget() != runs_) {
-                    panel_->results()->setCurrentWidget(runs_);
-                    runs_->reload();
-                    return;
-                }
-                if (QPushButton* b = runs_->button(w); b->isEnabled()) b->click();
-            });
-            r_items.emplace_back(a, w);
-        }
-        QObject::connect(runs, &QMenu::aboutToShow, this, [this, r_items] {
-            const bool shown = panel_->results()->currentWidget() == runs_;
-            for (const auto& [a, w] : r_items) a->setEnabled(w == "refresh" || (shown && runs_->button(w)->isEnabled()));
-        });
-
-        QMenu* help = bar->addMenu("Help");
-        QAction* wt = QWhatsThis::createAction(this);
-        wt->setText("What's This?");
-        help->addAction(wt);
+        QMenu* help = menuBar()->addMenu("Help");
+        item(help, "Lamina help", "", [this] {
+            if (!help_) help_ = new lamina::app::HelpWindow(this);
+            help_->show();
+            help_->raise();
+            help_->activateWindow();
+        })->setShortcut(QKeySequence::HelpContents);
+        item(help, "About Lamina", "", [this] {
+            lamina::app::AboutDialog(version_text(), this).exec();
+        })->setMenuRole(QAction::AboutRole);
     }
 
-    // Copy Commands: the active job's commands as a script's lines
-    // Setup (setup_dialog.cc): the data folder, the programs, the API key, the demo; page 1 = the programs
+    void build_run_menu() {
+        QMenu* run = menuBar()->addMenu("Run");
+        std::vector<std::pair<QAction*, QPushButton*>> items;
+        for (const auto& [text, keys, button] : std::vector<std::tuple<const char*, const char*, QPushButton*>>{
+                 {"Run", "Ctrl+R", panel_->run_button()}, {"Add to queue", "Ctrl+Shift+R", panel_->queue_button()},
+                 {"Stop", "Ctrl+.", panel_->stop_button()}, {"Check memory", "Ctrl+Shift+M", panel_->memory_button()}}) {
+            if (button == panel_->memory_button()) run->addSeparator();
+            QAction* a = run->addAction(text);
+            a->setShortcut(QKeySequence(keys));
+            a->setEnabled(false);
+            QObject::connect(a, &QAction::triggered, this, [this, b = button] {
+                if (b == panel_->stop_button()) panel_->stop();
+                else if (b->isEnabled() && b->isVisible()) b->click();
+            });
+            items.emplace_back(a, button);
+        }
+        // after each refresh as the buttons below the checks are (Explore has no job of its own to run, and no log)
+        tabs_->on_refreshed = [this, items] {
+            const bool job = tabs_->current_tab() != lamina::app::EXPLORE;
+            for (const auto& [a, b] : items) a->setEnabled(b->isEnabled() && !b->isHidden() && (job || b == panel_->stop_button()));
+            items.back().first->setText(panel_->memory_button()->text());
+            export_action_->setEnabled(job && panel_->export_button()->isEnabled());
+            find_action_->setEnabled(job);
+        };
+    }
+
+    void build_explore_menu() {
+        QMenu* xm = menuBar()->addMenu("Explore");
+        auto usable = [this](const std::string& w) {
+            const bool on = tabs_->current_tab() == lamina::app::EXPLORE && explore_->has_outputs();
+            return w == "runs" || w == "refresh" || (w == "save" && on && explore_->can_save()) ||
+                   (w == "options" && on && explore_->can_save_options()) || (w == "in" && on && explore_->can_magnify()) ||
+                   (w == "out" && on && explore_->can_zoom_out()) || (w == "whole" && on && explore_->zoomed_in()) ||
+                   (w == "slice-1" && on && explore_->can_step_slice(-1)) || (w == "slice1" && on && explore_->can_step_slice(1)) ||
+                   (w == "field-1" && on && explore_->can_step_field(-1)) || (w == "field1" && on && explore_->can_step_field(1));
+        };
+        std::vector<std::pair<QAction*, std::string>> items;
+        const auto add = [this, xm, usable, &items](const char* text, const char* keys, const std::string& w, std::function<void()> act) {
+            QAction* a = xm->addAction(QString::fromUtf8(text));
+            if (*keys) a->setShortcut(QKeySequence(keys));
+            QObject::connect(a, &QAction::triggered, this, [w, usable, act = std::move(act)] {
+                if (usable(w)) act();
+            });
+            items.emplace_back(a, w);
+            return a;
+        };
+        for (const auto& [text, keys, delta] : std::vector<std::tuple<const char*, const char*, int>>{{"Previous slice", "Left", -1}, {"Next slice", "Right", 1}})
+            slice_keys_.push_back(add(text, keys, "slice" + std::to_string(delta), [this, d = delta] { explore_->step_slice(d); }));
+        for (const auto& [text, keys, delta] : std::vector<std::tuple<const char*, const char*, int>>{{"Previous field", "Up", -1}, {"Next field", "Down", 1}})
+            field_keys_.push_back(add(text, keys, "field" + std::to_string(delta), [this, d = delta] { explore_->step_field(d); }));
+        xm->addSeparator();
+        add("Zoom in", "Ctrl+=", "in", [this] { explore_view_->canvas->zoom_by(1.5); });
+        add("Zoom out", "Ctrl+-", "out", [this] { explore_view_->canvas->zoom_by(1 / 1.5); });
+        add("Whole slice", "Ctrl+Shift+O", "whole", [this] { explore_->whole_slice(); });
+        xm->addSeparator();
+        add("Save image\u2026", "Ctrl+S", "save", [this] { explore_->save_image(); });
+        add("Save options\u2026", "", "options", [this] { explore_->open_save_options(); });
+        xm->addSeparator();
+        add("Refresh", "", "refresh", [this] {
+            tabs_->set_current_tab(lamina::app::EXPLORE);
+            explore_->refresh_outputs();
+        });
+        add("All runs\u2026", "Ctrl+Shift+L", "runs", [this] {
+            tabs_->set_current_tab(lamina::app::EXPLORE);
+            open_runs();
+        });
+        // greyed while the menu is open only: a disabled item's keys do nothing
+        QObject::connect(xm, &QMenu::aboutToShow, this, [items, usable] {
+            for (const auto& [a, w] : items) a->setEnabled(usable(w));
+        });
+        QObject::connect(xm, &QMenu::aboutToHide, this, [this, items] {
+            for (const auto& [a, w] : items) a->setEnabled(true);
+            explore_keys(-1);
+        });
+        explore_keys(-1);
+        auto* grid = new QShortcut(QKeySequence("Ctrl+G"), this);       // the Compare page's figure grid
+        connect(grid, &QShortcut::activated, this, [this] {
+            if (!explore_->has_outputs()) return;
+            tabs_->set_current_tab(lamina::app::EXPLORE);
+            if (auto* b = qobject_cast<QAbstractButton*>(explore_->widget("grid_toggle"))) b->toggle();
+        });
+    }
+    // Copy commands: the active job's commands as a script's lines
 public:
-    bool run_setup(int page = 0) {
-        SetupDialog dlg(this, tabs_->data_root_text());
-        if (page) dlg.go(page);
+    // the table of the runs in a window over the map, on the output shown there
+    lamina::app::RunsWindow* open_runs() {
+        if (!runs_window_) {
+            runs_window_ = new lamina::app::RunsWindow(make_runs(), this);
+            runs_window_->table()->show_rows_of(*runs_);
+        }
+        auto* t = runs_window_->table();
+        runs_window_->show();
+        runs_window_->raise();
+        runs_window_->activateWindow();
+        if (t->chosen().empty()) t->select({explore_->shown_root()});
+        return runs_window_;
+    }
+    // the steps of the first start (setup_dialog.h)
+    void run_setup() {
+        SetupDialog dlg(this, tabs_->data_root_text(), true);
         const bool ok = dlg.exec() == QDialog::Accepted;
         if (settings_) settings_->setValue("setup_done", 1);
-        if (!ok) return false;
-        const std::string root = dlg.data_root();
-        if (root != tabs_->data_root_text()) tabs_->set_data_root(root);
+        if (ok) apply_settings(dlg);
+    }
+    // the Settings window, at a page and a folder's row
+    void open_settings(int page = 0, const std::string& row = "") {
+        lamina::app::AppSettings now{lamina::app::folders(), "", panel_->notify_on()};
+        if (settings_) now.monofonic = settings_->value("monofonic").toString().toStdString();
+        SetupDialog dlg(this, tabs_->data_root_text(), false, now);
+        dlg.show_page(page);
+        if (!row.empty()) dlg.focus_row(row);
+        if (dlg.exec() == QDialog::Accepted) apply_settings(dlg);
+    }
+    void apply_settings(const SetupDialog& dlg) {
+        if (dlg.tabs()) {
+            const auto now = dlg.settings();
+            lamina::app::set_folders(now.folders, settings_);
+            panel_->set_notify(now.notify);
+            if (settings_) settings_->setValue("monofonic", QString::fromStdString(now.monofonic));
+            if (twin_window_) twin_window_->set_programs(now.monofonic.empty() ? "monofonIC" : now.monofonic, "");
+        }
+        if (dlg.data_root() != tabs_->data_root_text()) tabs_->set_data_root(dlg.data_root());
+        tabs_->refresh();                 // (a program built, a key saved)
         if (dlg.run_demo) start_demo();
-        return true;
     }
     // the simulation windows (sim_window.h), opened from the Simulations menu, the Data tab and the Cells row. Each is made
     // once and keeps what was filled in; its job goes to the run panel, now or through the queue
@@ -813,7 +745,6 @@ private:
         };
         w->busy = [this] { return panel_->running(); };
         w->going = [this](const std::string& folder) { return panel_->going(folder); };
-        w->queue_button = [this] { return panel_->queue_running() ? QString() : panel_->queue_start_button()->text(); };
     }
     void open_window(lamina::app::SimWindow* w) {
         w->set_data_root(tabs_->data_root_text());
@@ -857,13 +788,13 @@ private:
         if (kind == "quijote") {
             const auto& q = static_cast<const sj::QuijoteSettings&>(*job);
             if (lamina::runlog::expand_user(q.data_root) != lamina::runlog::expand_user(tabs_->data_root_text()))      // (the Grids tab has only this one's)
-                return panel_->show_next("<b>" + name + " is set up</b> in " + QString::fromStdString(q.data_root).toHtmlEscaped() + ", which is no longer the data folder.", Steps{});
-            return panel_->show_next("<b>" + name + " is set up.</b>", Steps{{"Use on the Grids tab", [this, sim = q.sim()] { tabs_->use_simulation(sim); }}});
+                return panel_->show_next("<b>" + name + " is set up</b> in " + QString::fromStdString(q.data_root).toHtmlEscaped() + ", which is no longer the data folder", Steps{});
+            return panel_->show_next("<b>" + name + " is set up</b>", Steps{{"Use on the Grids tab", [this, sim = q.sim()] { tabs_->use_simulation(sim); }}});
         }
         const auto* twin = kind == "twin" ? static_cast<const sj::TwinSettings*>(job.get()) : nullptr;
         if (twin && twin->set())
-            return panel_->show_next("<b>" + name + " is done.</b> Its figures are a set on the Plots tab: Voids of a box set.",
-                                     Steps{{"Open it on the Plots tab", [this, folder] { tabs_->use_box_set(folder); }}});
+            return panel_->show_next("<b>" + name + " is done</b>",
+                                     Steps{{"Open on the Plots tab", [this, folder] { tabs_->use_box_set(folder); }}});
         const auto snaps = sj::run_snapshots(folder);
         if (snaps.empty() || (twin && twin->ics_only)) return;
         Steps steps;
@@ -874,12 +805,21 @@ private:
         } else {
             steps = {{"Use on the Grids tab", [this, folder] { tabs_->use_zoom(folder); }}};
         }
-        panel_->show_next("<b>" + name + " is done</b>, with " + QString::number(snaps.size()) + (snaps.size() == 1 ? " snapshot." : " snapshots.") +
-                              (twin ? "" : " The cluster's profile and map are in the Figures tab."),
+        panel_->show_next("<b>" + name + " is done</b>: " + QString::number(snaps.size()) + (snaps.size() == 1 ? " snapshot" : " snapshots") +
+                              (twin ? "" : ", its figures in the Figures tab"),
                           steps);
     }
 
 public:
+    // File > Export commands…: its window for the active tab's job
+    std::unique_ptr<lamina::app::ExportDialog> export_dialog(QSettings* settings) {
+        const lamina::app::JobNeeds needs = tabs_->job_needs();
+        std::string note = "Set the paths in the script";
+        if (const auto t = tabs_->cpu_time_estimate())
+            note += ". Earlier runs on the CPU: " + lamina::times::about(*t, "\u2248 ") + " per snapshot";
+        return std::make_unique<lamina::app::ExportDialog>(tabs_->job_kind(), tabs_->job_name(), needs, QString::fromStdString(note),
+                                                           settings, this);
+    }
     // the first launch: the setup, unless this is a working installation (jobs remembered, data folder there, the
     // programs built), which it would only interrupt
     bool first_run() const {
@@ -890,16 +830,18 @@ public:
     }
     // the demo (jobs::demo_spec): generate, run, then Explore opens it
     void start_demo() {
-        const auto demo = lamina::jobs::demo_spec();
+        const auto demo = lamina::jobs::demo_spec(lamina::jobs::own_files_folder(tabs_->data_root_text()) + "/demo");
         tabs_->load_demo(demo);
         if (panel_->running()) {
-            statusBar()->showMessage("the demo is set up on the Grids tab (a snapshot file of your own): run it when the current job is done",
-                                     8000);
+            statusBar()->showMessage("Demo set up: run it after this job", 8000);
             return;
         }
         const std::string root = demo.output_root();
         after_job_ = [this, root] { explore_output(root); };
-        run_current(false);
+        if (const std::string why = run_current(false); !why.empty()) {
+            after_job_ = nullptr;
+            panel_->show_failure("<b>The demo did not start:</b> " + QString::fromStdString(why).toHtmlEscaped());
+        }
     }
 
 private:
@@ -909,68 +851,28 @@ private:
         const auto steps = b->steps();
         if (steps.empty()) return;
         QApplication::clipboard()->setText(QString::fromStdString(lamina::jobs::script_text(steps)));
-        statusBar()->showMessage(QString::fromStdString("copied " + std::to_string(steps.size()) + " command" +
+        statusBar()->showMessage(QString::fromStdString("Copied " + std::to_string(steps.size()) + " command" +
                                                         (steps.size() != 1 ? "s" : "")),
                                  8000);
     }
 
-    // Export Commands...: the active job as a bash script, or a SLURM batch job (e.g. for Hábrók)
+    // Export commands...: the active job as a bash script, or a SLURM batch job (e.g. for Hábrók)
     void export_job() {
         const auto b = current_job();
         if (!b) return;
         const auto steps = b->steps();
         if (steps.empty()) return;
-        QDialog dlg(this);
-        dlg.setWindowTitle("Export the commands");
-        auto* f = new QFormLayout(&dlg);
-        auto* kind = new QComboBox;
-        kind->addItems({"bash script", "SLURM batch job (cluster)"});
-        f->addRow("As", kind);
-        auto* name = new QLineEdit("dtfe");
-        auto* wall = new QLineEdit("24:00:00");
-        auto* cpus = new QSpinBox;
-        cpus->setRange(1, 256);
-        cpus->setValue(16);
-        auto* mem = new QLineEdit("64G");
-        auto* part = new QLineEdit("regular");
-        auto* mail = new QLineEdit;
-        mail->setPlaceholderText("optional: mail me when it ends");
-        const std::vector<std::pair<const char*, QWidget*>> rows{{"Job name", name}, {"Time limit", wall}, {"CPUs", cpus},
-                                                                 {"Memory", mem},    {"Partition", part},   {"E-mail", mail}};
-        for (const auto& [label, w] : rows) f->addRow(label, w);
-        std::string note = "No GPU on a cluster: GPU options fall back to the CPU. Set REPO and the data paths in the "
-                           "script.";
-        if (const auto t = tabs_->cpu_time_estimate())
-            note += " Earlier CPU runs: \u2248 " + lamina::runlog::format_duration(t->first) + " per snapshot.";
-        f->addRow(lamina::app::note(QString::fromStdString(note)));
-        auto sync = [rows](int i) {
-            for (const auto& [label, w] : rows) w->setEnabled(i == 1);
-        };
-        QObject::connect(kind, qOverload<int>(&QComboBox::currentIndexChanged), &dlg, sync);
-        sync(0);
-        auto* bb = new QDialogButtonBox(QDialogButtonBox::Save | QDialogButtonBox::Cancel);
-        QObject::connect(bb, &QDialogButtonBox::accepted, &dlg, &QDialog::accept);
-        QObject::connect(bb, &QDialogButtonBox::rejected, &dlg, &QDialog::reject);
-        f->addRow(bb);
-        lamina::app::grow_fields(&dlg);
-        dlg.resize(520, dlg.sizeHint().height());
-        if (dlg.exec() != QDialog::Accepted) return;
-        std::optional<json::object> slurm;
-        if (kind->currentIndex() == 1)
-            slurm = json::object{{"job_name", name->text().trimmed().toStdString()},
-                                 {"time", wall->text().trimmed().toStdString()},
-                                 {"cpus", cpus->value()},
-                                 {"mem", mem->text().trimmed().toStdString()},
-                                 {"partition", part->text().trimmed().toStdString()},
-                                 {"mail", mail->text().trimmed().toStdString()}};
-        const QString dflt = QDir::home().filePath(slurm ? "dtfe_job.slurm" : "dtfe_job.sh");
+        auto dlg = export_dialog(settings_);
+        if (dlg->exec() != QDialog::Accepted) return;
+        const auto slurm = dlg->slurm();
+        const QString dflt = QDir::home().filePath(slurm ? "lamina-job.slurm" : "lamina-job.sh");
         const QString path = QFileDialog::getSaveFileName(this, "Save the script", dflt);
         if (path.isEmpty()) return;
         const std::string now = QDateTime::currentDateTime().toString("yyyy-MM-dd HH:mm").toStdString();
         const std::string text = lamina::jobs::export_script(steps, b->summary(), slurm ? &*slurm : nullptr, now);
         QFile out(path);
         if (!out.open(QIODevice::WriteOnly | QIODevice::Truncate)) {
-            statusBar()->showMessage("cannot write " + path, 8000);
+            statusBar()->showMessage("Cannot write " + path, 8000);
             return;
         }
         out.write(QByteArray::fromStdString(text));
@@ -978,32 +880,28 @@ private:
         out.setPermissions(QFileDevice::ReadOwner | QFileDevice::WriteOwner | QFileDevice::ExeOwner |
                            QFileDevice::ReadGroup | QFileDevice::ExeGroup | QFileDevice::ReadOther |
                            QFileDevice::ExeOther);
-        statusBar()->showMessage("saved " + path + (slurm ? "  (submit with: sbatch " + QFileInfo(path).fileName() + ")"
-                                                          : QString()),
-                                 8000);
+        statusBar()->showMessage("Saved " + path, 8000);
     }
 
     // the active tab's job, built from its settings (nothing on Explore)
     std::optional<lamina::jobqueue::Built> current_job() {
-        static const char* const kinds[] = {"data", "grids", "custom", "pipeline", "plots"};
-        const int tab = tabs_->current_tab();
-        if (tab < 0 || tab > 4) return std::nullopt;
         tabs_->read_widgets();
-        const json::object d = tab == 0   ? tabs_->data.to_dict()
-                               : tab == 1 ? tabs_->spec.to_dict()
-                               : tab == 2 ? tabs_->custom.to_dict()
-                               : tab == 3 ? tabs_->pipe.to_dict()
-                                          : tabs_->plots.to_dict();
         try {
-            return lamina::jobqueue::Built::of(kinds[tab], d);
+            switch (tabs_->shown_job()) {
+                case lamina::app::DATA: return lamina::jobqueue::Built::of("data", tabs_->data.to_dict());
+                case lamina::app::GRIDS: return lamina::jobqueue::Built::of("grids", tabs_->spec.to_dict());
+                case lamina::app::OWN: return lamina::jobqueue::Built::of("custom", tabs_->custom.to_dict());
+                case lamina::app::PIPELINE: return lamina::jobqueue::Built::of("pipeline", tabs_->pipe.to_dict());
+                case lamina::app::PLOTS: return lamina::jobqueue::Built::of("plots", tabs_->plots.to_dict());
+            }
         } catch (const std::exception&) {
-            return std::nullopt;
         }
+        return std::nullopt;
     }
 
     void build_view_menu() {
         QMenu* view = menuBar()->addMenu("View");
-        auto* cmds = view->addAction("Show Commands");
+        auto* cmds = view->addAction("Show commands");
         cmds->setCheckable(true);
         cmds->setShortcut(QKeySequence("Ctrl+Shift+C"));
         const bool shown = settings_ && settings_->value("show_commands").toString() == "true";
@@ -1015,55 +913,31 @@ private:
             tabs_->refresh();
         });
         panel_->on_show_commands = [cmds](bool on) { cmds->setChecked(on); };
-        advanced_action_ = view->addAction("Advanced Settings");
-        advanced_action_->setMenuRole(QAction::NoRole);     // (macOS would move a 'Settings' item into the app menu)
-        advanced_action_->setCheckable(true);
-        advanced_action_->setToolTip("An Advanced group on the Grids and Pipeline tabs: settings the code otherwise "
-                                     "chooses");
-        QObject::connect(advanced_action_, &QAction::toggled, this, [this](bool on) { tabs_->advanced_toggled(on); });
-        tabs_->on_advanced_switched = [this](bool on) {
-            if (advanced_action_->isChecked() == on) return;
-            QSignalBlocker block(advanced_action_);
-            advanced_action_->setChecked(on);
-        };
     }
     // the Explore tab (app.py _build_explore): its controls in the tab, its map in place of the run panel, and its
-    // arrow keys: left / right step through the slices (shift: 10 at a time), up / down through the fields, wherever
-    // the focus is but in a number field or a table (those keep up / down; a text field takes left / right itself)
+    // arrow keys: left / right step through the slices (shift: 10 at a time), up / down through the fields (the Explore
+    // menu), wherever the focus is but in a number field or a table (those keep up / down; a text field takes left / right itself)
     void build_explore(bool test) {
         explore_view_ = new lamina::app::ExploreView;
         explore_ = new lamina::app::ExploreControls(explore_view_, [this] { return root(); }, [this] { return dirs(); },
                                                     test ? nullptr : settings_);
         explore_->status = runs_->on_message;
-        explore_->queue_job = [this](const std::string& kind, const json::object& spec) {   // Make column copy
-            try {
-                const auto b = lamina::jobqueue::Built::of(kind, spec);
-                panel_->enqueue(b);
-                panel_->status()->setText(QString::fromStdString(
-                    "Queued: " + b.summary() + (panel_->queue_running() ? "" : " (Start queue runs it)")));
-            } catch (const std::exception& e) {
-                runs_->on_message(std::string("Could not queue it: ") + e.what());
-            }
-        };
+        explore_->on_all_runs = [this] { open_runs(); };
+        explore_->queue_job = [this](const std::string& kind, const json::object& spec) { queue_job(kind, spec); };
         tabs_->set_explore(explore_);
         tabs_->on_tab_view = [this](int tab) { explore_tab_view(tab); };
         tabs_->on_root_changed = [this] {
             if (explore_->has_outputs()) explore_->refresh_outputs();      // Explore lists this root's outputs: follow it
+            runs_->root_changed();
+            if (figures_->isVisible()) figures_->reload();
+            if (runs_window_) runs_window_->table()->root_changed();
             for (auto* w : windows()) w->set_data_root(tabs_->data_root_text());
         };
-        const std::pair<const char*, int> slice_keys[] = {{"Left", -1}, {"Right", 1}, {"Shift+Left", -10},
-                                                          {"Shift+Right", 10}};
-        for (const auto& [keys, delta] : slice_keys) {
+        for (const auto& [keys, delta] : {std::pair<const char*, int>{"Shift+Left", -10}, {"Shift+Right", 10}}) {
             auto* sc = new QShortcut(QKeySequence(keys), this);
             sc->setEnabled(false);
             connect(sc, &QShortcut::activated, this, [this, d = delta] { explore_->step_slice(d); });
-            slice_keys_.push_back(sc);
-        }
-        for (const auto& [keys, delta] : {std::pair<const char*, int>{"Up", -1}, {"Down", 1}}) {
-            auto* sc = new QShortcut(QKeySequence(keys), this);
-            sc->setEnabled(false);
-            connect(sc, &QShortcut::activated, this, [this, d = delta] { explore_->step_field(d); });
-            field_keys_.push_back(sc);
+            far_keys_.push_back(sc);
         }
         focus_conn_ = connect(qApp, &QApplication::focusChanged, this, [this] { explore_keys(-1); });
     }
@@ -1089,18 +963,32 @@ private:
         }
     }
     void explore_keys(int tab) {
-        if (!tabs_ || slice_keys_.empty()) return;
+        if (!tabs_) return;
         const bool on = (tab < 0 ? tabs_->current_tab() : tab) == lamina::app::EXPLORE;
-        for (auto* sc : slice_keys_) sc->setEnabled(on);
+        for (auto* sc : far_keys_) sc->setEnabled(on);
+        for (auto* a : slice_keys_) a->setEnabled(on);
         QWidget* f = QApplication::focusWidget();
         const bool own = f && (qobject_cast<QAbstractSpinBox*>(f) || qobject_cast<QAbstractItemView*>(f) ||
                                (f->parentWidget() && qobject_cast<QAbstractSpinBox*>(f->parentWidget())));
-        for (auto* sc : field_keys_) sc->setEnabled(on && !own);
+        for (auto* a : field_keys_) a->setEnabled(on && !own);
     }
-    // the Runs tab's Explore: that output on the Explore tab
+    // that output on the Explore tab
     void explore_output(const std::string& root) {
         tabs_->set_current_tab(lamina::app::EXPLORE);
-        explore_->select_root(root);
+        explore_->open_output(root);
+    }
+    RunsTab* make_runs() {
+        auto* t = new RunsTab([this] { return root(); }, [this] { return dirs(); },
+                              [this] { return explore_ ? explore_->opened() : std::vector<std::string>{}; });
+        t->on_message = [this](const std::string& m) { statusBar()->showMessage(QString::fromStdString(m), 8000); };
+        t->on_load_settings = [this](const lamina::runlog::RunRecord& r) { tabs_->load_run_settings(r); };
+        t->queue_job = [this](const std::string& kind, const json::object& spec) { queue_job(kind, spec); };
+        t->on_explore = [this](const std::string& root) { explore_output(root); };
+        // (Explore drops the outputs whose grids have left the disk, e.g. of a trashed run)
+        t->on_rescanned = [this] {
+            if (explore_) explore_->refresh_if_vanished();
+        };
+        return t;
     }
 
     std::string root() const { return tabs_->spec.data_root; }
@@ -1111,8 +999,12 @@ private:
         const std::string& od = tabs_->custom.output_dir;
         const std::string cur = od.empty() ? "" : lamina::py_path(lamina::runlog::expand_user(od));
         if (!cur.empty() && std::find(mine.begin(), mine.end(), cur) == mine.end()) mine.push_back(cur);
-        if (const std::string all = lamina::jobs::custom_out_default(); std::find(mine.begin(), mine.end(), all) == mine.end())
-            mine.push_back(all);                    // (what was written there without a data root)
+        const std::string top = lamina::py_path(lamina::runlog::expand_user(root()));
+        // (what was written there without a data folder)
+        for (const std::string& home : {lamina::runs::home_folder(), std::string("~/DTFE-output")})
+            if (const std::string all = lamina::py_path(lamina::runlog::expand_user(home));
+                all != top && std::find(mine.begin(), mine.end(), all) == mine.end())
+                mine.push_back(all);
         for (const auto& c : mine) {
             std::error_code ec;
             if (std::filesystem::is_directory(c, ec) && std::find(d.begin(), d.end(), c) == d.end()) d.push_back(c);
@@ -1148,15 +1040,14 @@ private:
         {
             std::ofstream out(tmp, std::ios::binary | std::ios::trunc);
             out << lamina::py_json_dumps(spec.settings_sidecar(), 1);
-            if (!out) why = "cannot write " + tmp;
+            if (!out) why = std::strerror(errno);
         }
         if (why.empty()) {
             fs::rename(tmp, side, ec);              // never a truncated sidecar
             if (ec) why = ec.message();
         }
         if (!why.empty())
-            panel_->log()->appendPlainText(QString::fromStdString("!! cannot write the settings sidecar " +
-                                                                  fs::path(side).filename().generic_string() + ": " + why));
+            panel_->log()->appendPlainText(QString::fromStdString("!! cannot write " + side + ": " + why));
     }
     // the five jobs as the last session left them (remembered), else fresh; --root sets the data root of each
     void restore_jobs() {
@@ -1170,11 +1061,23 @@ private:
             return std::nullopt;
         };
         namespace jb = lamina::jobs;
+        if (settings_) tabs_->sim = settings_->value("sim").toString().toStdString();    // (an older version's: that of its jobs)
         if (auto d = get("spec")) tabs_->spec = jb::RunSpec::from_dict(*d);
-        if (auto d = get("pipeline")) tabs_->pipe = jb::PipelineSpec::from_dict(*d);
-        if (auto d = get("plots")) tabs_->plots = jb::PlotSpec::from_dict(*d);
+        if (auto d = get("pipeline"))
+            if (tabs_->load_pipeline(*d)) tabs_->spec.keep_tess = false;       // (it was on unless switched off)
+        if (auto d = get("plots")) {
+            // (older versions' box stopped at 1,000,000 shape particles and saved that for the default)
+            if (!settings_->contains(kPlotsVersion))
+                if (json::value* opts = d->if_contains("options"); opts && opts->is_object())
+                    if (json::value* h = opts->as_object().if_contains("halotrack"); h && h->is_object())
+                        if (const json::value* n = h->as_object().if_contains("max_particles"); n && *n == 1000000)
+                            h->as_object().erase("max_particles");
+            tabs_->plots = jb::PlotSpec::from_dict(*d);
+        }
         if (auto d = get("data")) tabs_->data = jb::DataSpec::from_dict(*d);
         if (auto d = get("custom")) tabs_->custom = jb::CustomSpec::from_dict(*d);
+        for (jb::JobSpec* s : std::initializer_list<jb::JobSpec*>{&tabs_->spec, &tabs_->custom}) s->start_over = false;    // (for one run only)
+        tabs_->spec.plan_only = tabs_->plots.redraw = false;
         if (auto d = get("presets")) tabs_->user_presets = *d;
         if (settings_) {
             try {
@@ -1193,129 +1096,52 @@ private:
     }
     void save_jobs() {
         if (!settings_) return;
+        namespace jb = lamina::jobs;
         auto put = [&](const char* k, const json::object& d) {
             settings_->setValue(k, QString::fromStdString(lamina::py_json_dumps(d)));
         };
-        put("spec", tabs_->spec.to_dict());
-        put("pipeline", tabs_->pipe.to_dict());
-        put("plots", tabs_->plots.to_dict());
+        settings_->setValue("sim", QString::fromStdString(tabs_->sim));
+        // (what is for one run only is not remembered)
+        jb::RunSpec spec = tabs_->spec;
+        jb::PipelineSpec pipe = tabs_->pipe;
+        jb::CustomSpec custom = tabs_->custom;
+        jb::PlotSpec plots = tabs_->plots;
+        plots.redraw = false;
+        spec.start_over = spec.plan_only = pipe.start_over = pipe.plan_only = custom.start_over = false;
+        put("spec", spec.to_dict());
+        put("pipeline", pipe.to_dict());
+        put("plots", plots.to_dict());
+        settings_->setValue(kPlotsVersion, 2);
         put("data", tabs_->data.to_dict());
-        put("custom", tabs_->custom.to_dict());
+        put("custom", custom.to_dict());
         put("presets", tabs_->user_presets);
         json::array cd;
         for (const auto& d : tabs_->custom_dirs) cd.emplace_back(d);
         settings_->setValue("custom_dirs", QString::fromStdString(lamina::py_json_dumps(cd)));
         settings_->setValue("tab_name", lamina::app::kTabNames[tabs_->current_tab()]);
     }
-    // Run / Add to queue: the active tab's job, as its settings stand
-    void run_current(bool queue) {
-        static const char* const kinds[] = {"data", "grids", "custom", "pipeline", "plots"};
-        const int tab = tabs_->current_tab();
-        if (tab < 0 || tab > 4) return;
-        const json::object d = tab == 0   ? tabs_->data.to_dict()
-                               : tab == 1 ? tabs_->spec.to_dict()
-                               : tab == 2 ? tabs_->custom.to_dict()
-                               : tab == 3 ? tabs_->pipe.to_dict()
-                                          : tabs_->plots.to_dict();
-        const lamina::jobqueue::Built b = lamina::jobqueue::Built::of(kinds[tab], d);
-        for (const auto& p : b.problems())
-            if (p.first == "error") return;
-        if (queue) panel_->enqueue(b);
-        else if (!panel_->running()) panel_->start(panel_->job_to_run(b));
+    // Run / Add to queue: the active tab's job, as its settings stand; why it did not start, else ''
+    std::string run_current(bool queue) {
+        const auto b = current_job();
+        if (!b || (!queue && panel_->running())) return "";
+        for (const auto& p : tabs_->shown_steps().second)
+            if (queue ? lamina::jobs::stops_queue(p) : lamina::jobs::stops(p)) return p.second;
+        bool on = true;
+        if (queue) panel_->enqueue(*b);
+        else on = panel_->start(panel_->job_to_run(*b));
+        if (on) tabs_->job_taken();
         tabs_->refresh();
+        return on ? "" : "nothing to run";
     }
-    // the Runs tab's 'Build void catalogue': lamina voids on the run's density grid, into the cache Explore reads
-    void queue_void_build(const lamina::runlog::RunRecord& r) {
-        if (!lamina::runlog::void_candidate(r)) return;
-        const json::object d{{"data_root", tabs_->spec.data_root},
-                             {"sim", r.sim},
-                             {"snap", *r.snap},
-                             {"method", r.estimator()},
-                             {"prefix", r.prefix},
-                             {"density", lamina::runlog::density_output(r)},
-                             {"cache_dir", lamina::jobs::void_cache_dir()}};
-        const auto b = lamina::jobqueue::Built::of("voids", d);
-        panel_->enqueue(b);
-        panel_->status()->setText(QString::fromStdString("Queued: " + b.summary() +
-                                                         (panel_->queue_running() ? "" : " (Start queue runs it)")));
-    }
-    // the Runs tab's 'Make fast-read copies': lamina coarse and lamina bricks on the run's output
-    void queue_copies_build(const lamina::runlog::RunRecord& r) {
-        if (!lamina::runlog::copies_candidate(r)) return;
-        std::string title = r.sim.empty() ? r.prefix : r.sim;
-        if (r.snap) {
-            char b[24];
-            std::snprintf(b, sizeof b, " snap %03lld", static_cast<long long>(*r.snap));
-            title += b;
+    // a job that no tab's settings make: Explore's column copy, the files a run lacks
+    void queue_job(const std::string& kind, const json::object& spec) {
+        try {
+            const auto b = lamina::jobqueue::Built::of(kind, spec);
+            panel_->enqueue(b);
+            runs_->on_message((panel_->queue_paused() ? "Added to the queue, which is paused: " : "Added to the queue: ") + b.summary());
+        } catch (const std::exception& e) {
+            runs_->on_message(std::string("Could not queue it: ") + e.what());
         }
-        if (!r.sim.empty()) title += " (" + r.prefix + ")";
-        const auto b = lamina::jobqueue::Built::of("copies", json::object{{"root", lamina::runlog::output_root(r)},
-                                                                           {"title", title}});
-        panel_->enqueue(b);
-        panel_->status()->setText(QString::fromStdString("Queued: " + b.summary() +
-                                                         (panel_->queue_running() ? "" : " (Start queue runs it)")));
-    }
-    // the Runs tab's 'Write mean-field grids': lamina meanfield on the run's output
-    void queue_meanfield_build(const lamina::runlog::RunRecord& r) {
-        if (!lamina::runlog::meanfield_candidate(r)) return;
-        std::string title = r.sim.empty() ? r.prefix : r.sim;
-        if (r.snap) {
-            char b[24];
-            std::snprintf(b, sizeof b, " snap %03lld", static_cast<long long>(*r.snap));
-            title += b;
-        }
-        if (!r.sim.empty()) title += " (" + r.prefix + ")";
-        // which fields: the default four (a PS-DTFE run's; standard DTFE stores its own) and the optional ones
-        const bool ps = r.estimator() == "ps";
-        QDialog dlg(this);
-        dlg.setWindowTitle("Write mean-field grids");
-        auto* lay = new QVBoxLayout(&dlg);
-        auto* note = new QLabel(QString::fromStdString(
-            title + ": the grids are written beside the run's velocity, each its own file in the run's precision (a "
-                    "cube is 4.3 GB at 1024³ float32); only those not written yet."));
-        note->setWordWrap(true);
-        lay->addWidget(note);
-        auto* defaults = new QCheckBox("Divergence, shear, vorticity and gradient (18 cubes)");
-        defaults->setChecked(ps);
-        defaults->setEnabled(ps);
-        if (!ps) defaults->setToolTip("Standard DTFE stores the mean field itself");
-        lay->addWidget(defaults);
-        auto* box = new QGroupBox("Optional fields");
-        auto* grid = new QGridLayout(box);
-        std::vector<std::pair<std::string, QCheckBox*>> extras;
-        int i = 0;
-        for (const auto& x : lamina::app::kMeanFieldExtras) {
-            auto* cb = new QCheckBox(QString::fromUtf8(x.label));
-            cb->setToolTip(QString::fromUtf8(x.tip));
-            grid->addWidget(cb, i / 3, i % 3);
-            extras.emplace_back(x.option, cb);
-            i++;
-        }
-        lay->addWidget(box);
-        auto* bb = new QDialogButtonBox(QDialogButtonBox::Ok | QDialogButtonBox::Cancel);
-        bb->button(QDialogButtonBox::Ok)->setText("Queue");
-        lay->addWidget(bb);
-        connect(bb, &QDialogButtonBox::accepted, &dlg, &QDialog::accept);
-        connect(bb, &QDialogButtonBox::rejected, &dlg, &QDialog::reject);
-        auto any = [&] {
-            bool on = defaults->isChecked();
-            for (const auto& [_, cb] : extras) on = on || cb->isChecked();
-            bb->button(QDialogButtonBox::Ok)->setEnabled(on);
-        };
-        connect(defaults, &QCheckBox::toggled, &dlg, any);
-        for (const auto& [_, cb] : extras) connect(cb, &QCheckBox::toggled, &dlg, any);
-        any();
-        if (dlg.exec() != QDialog::Accepted) return;
-        std::string extra;
-        for (const auto& [opt, cb] : extras)
-            if (cb->isChecked()) extra += (extra.empty() ? "" : " ") + opt;
-        json::object spec{{"root", lamina::runlog::output_root(r)}, {"title", title}};
-        if (!extra.empty()) spec["extra"] = extra;
-        if (!defaults->isChecked()) spec["defaults"] = false;
-        const auto b = lamina::jobqueue::Built::of("meanfield", spec);
-        panel_->enqueue(b);
-        panel_->status()->setText(QString::fromStdString("Queued: " + b.summary() +
-                                                         (panel_->queue_running() ? "" : " (Start queue runs it)")));
     }
     // the queue as the last session left it (a job running then is 'stopped')
     void restore_queue() {
@@ -1334,14 +1160,19 @@ private:
     }
 
 protected:
-    // Explore's state for the next session (app.py closeEvent), when Explore was shown in this one
+    // a running job is stopped first, after a yes; then Explore's state for the next session (app.py closeEvent), when
+    // Explore was shown in this one
     void closeEvent(QCloseEvent* e) override {
+        if (panel_->running() && !stop_and_quit()) return e->ignore();
+        panel_->stop_now();
+        if (settings_) settings_->setValue("window", saveGeometry());
         if (settings_ && explore_ && explore_seen_)
             settings_->setValue("explore", QString::fromStdString(lamina::py_json_dumps(explore_->state())));
         QMainWindow::closeEvent(e);
     }
 
 private:
+    static constexpr const char* kPlotsVersion = "plots_version";
     bool explore_seen_ = false;
     Options opts_;
     QSettings* settings_;
@@ -1355,13 +1186,17 @@ private:
     QStackedWidget* right_ = nullptr;
     std::function<void()> after_job_;
     QMetaObject::Connection focus_conn_;
-    std::vector<QShortcut*> slice_keys_, field_keys_;
+    std::vector<QShortcut*> far_keys_;
+    std::vector<QAction*> slice_keys_, field_keys_;
+    QAction *export_action_ = nullptr, *find_action_ = nullptr;
     QTabWidget* results_;
     RunsTab* runs_;
+    lamina::app::RunsWindow* runs_window_ = nullptr;
     RunningTab* running_;
     QLabel* mem_strip_;
-    QAction* advanced_action_ = nullptr;
+    lamina::app::JobStrip* job_strip_;
     FiguresTab* figures_ = nullptr;
+    lamina::app::HelpWindow* help_ = nullptr;
     double job_start_ = 0;
     bool was_running_ = false;
     bool capped_ = false;                 // Explore's caches capped for the job running (job_memory)
@@ -1385,7 +1220,7 @@ int dump_runs(MainWindow& w, bool voids) {
         std::string line;
         bool first = true;
         for (int c = 0; c < tab->columnCount(); c++) {
-            if (c == lamina::app::kVoidsColumn && !voids) continue;     // (the launcher's own cache: not compared)
+            if (c == lamina::app::C_VOIDS && !voids) continue;     // (the launcher's own cache: not compared)
             line += (first ? "" : "\t") + (tab->item(r, c) ? tab->item(r, c)->text().toStdString() : "");
             first = false;
         }
@@ -1419,7 +1254,36 @@ std::string str_of(const json::object& o, const char* k) {
     return v && v->is_string() ? std::string(v->as_string()) : std::string();
 }
 
-// --run-steps: one job through the run panel, its texts printed when it ends (tests/py_lamina_jobrun_test.py)
+// the action of the menu bar with this shortcut, as its keys find it: only while it is enabled
+QAction* action_of(MainWindow& w, const QKeySequence& keys) {
+    for (QAction* m : w.menuBar()->actions())
+        for (QAction* a : m->menu()->actions())
+            if (!a->isSeparator() && a->shortcut() == keys && a->isEnabled()) return a;
+    return nullptr;
+}
+
+// those keys pressed in the main window; false when nothing takes them
+bool press_keys(MainWindow& w, const QKeySequence& keys) {
+    for (QShortcut* sc : w.findChildren<QShortcut*>())
+        if (sc->key() == keys && sc->isEnabled()) {
+            emit sc->activated();
+            return true;
+        }
+    QAction* a = action_of(w, keys);
+    if (a) a->trigger();
+    return a != nullptr;
+}
+
+json::object strip_texts(MainWindow& w) {
+    const auto* s = w.job_strip();
+    return {{"shown", s->isVisible()}, {"name", s->name()->full_text().toStdString()}, {"time", s->time()->text().toStdString()},
+            {"bar", json::array{s->bar()->minimum(), s->bar()->maximum(), s->bar()->value()}}, {"stop", s->stop_button()->isEnabled()}};
+}
+
+// --run-steps: one job through the run panel, its texts printed when it ends (tests/py_lamina_jobrun_test.py). More of
+// the file: "tab", the tab shown while it runs; "stop_by", the Stop pressed at "stop_when": "strip" (the status bar's),
+// "menu" (its keys) or "close": the window closed, the question answered no, then yes; "grab": FILE.png, a
+// picture then (or at the end); "problems", so many presses of the log's '!'; "demo", the demo asked for first
 int run_steps(MainWindow& w, const std::string& path) {
     std::ifstream in(path);
     const std::string text{std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>()};
@@ -1446,8 +1310,22 @@ int run_steps(MainWindow& w, const std::string& path) {
     if (const auto* v = spec.if_contains("total_snaps")) job.total_snaps = v->to_number<int64_t>();
     if (const auto* v = spec.if_contains("total_known")) job.total_known = v->as_bool();
     const QString stop_when = QString::fromStdString(str_of(spec, "stop_when"));
+    job.title = str_of(spec, "title");
+    const std::string stop_by = str_of(spec, "stop_by");
+    json::object more;
     RunPanel* p = w.panel();
-    p->on_finished = [](const lamina::jobrun::Finish&) { QTimer::singleShot(0, [] { QApplication::exit(0); }); };
+    if (const auto* v = spec.if_contains("tab")) {
+        w.show();
+        w.job_tabs()->set_current_tab(v->to_number<int>());
+    }
+    if (spec.contains("demo")) {
+        w.start_demo();
+        more["demo"] = json::object{{"running", p->running()}, {"banner", p->banner()->isVisibleTo(p) ? p->banner_text()->text().toStdString() : ""}};
+    }
+    p->on_finished = [end = p->on_finished, all = spec.contains("demo")](const lamina::jobrun::Finish& f) {
+        if (all) end(f);
+        QTimer::singleShot(0, [] { QApplication::exit(0); });
+    };
     QTimer poll;
     json::value then;                                    // (the texts while it still ran)
     if (!stop_when.isEmpty()) {
@@ -1455,7 +1333,23 @@ int run_steps(MainWindow& w, const std::string& path) {
             if (p->log()->toPlainText().contains(stop_when)) {
                 poll.stop();
                 if (const auto* v = spec.if_contains("then"); v && v->as_bool()) then = panel_texts(p);
-                p->stop();
+                if (const std::string png = str_of(spec, "grab"); !png.empty()) w.grab().save(QString::fromStdString(png));
+                if (stop_by.empty()) return p->stop();
+                more["strip"] = strip_texts(w);
+                if (stop_by == "strip") {
+                    w.job_strip()->stop_button()->click();
+                } else if (stop_by == "menu") {
+                    if (QAction* a = action_of(w, QKeySequence("Ctrl+."))) a->trigger();
+                    else QApplication::exit(3);
+                } else {
+                    json::array closed;
+                    for (const bool yes : {false, true}) {
+                        w.stop_and_quit = [yes] { return yes; };
+                        w.close();
+                        closed.push_back(json::array{!w.isVisible(), p->running()});
+                    }
+                    more["closed"] = closed;
+                }
             }
         });
         poll.start(50);
@@ -1464,6 +1358,22 @@ int run_steps(MainWindow& w, const std::string& path) {
     QApplication::exec();
     json::object out = panel_texts(p);
     if (!then.is_null()) out["then"] = then;
+    if (const auto* v = spec.if_contains("problems")) {
+        json::array seen;
+        emit p->status()->linkActivated("problem");
+        for (int i = 0; i < v->to_number<int>(); i++) {
+            seen.push_back(json::value(p->log()->textCursor().selectedText().toStdString()));
+            p->next_problem();
+        }
+        more["problems"] = seen;
+        more["link"] = p->status()->text() != p->status_text();
+    }
+    if (spec.contains("tab") || spec.contains("demo")) {
+        more["after"] = strip_texts(w);
+        more["tab"] = w.job_tabs()->current_tab();
+    }
+    if (const std::string png = str_of(spec, "grab"); !png.empty() && stop_when.isEmpty()) w.grab().save(QString::fromStdString(png));
+    for (const auto& kv : more) out[kv.key()] = kv.value();
     std::cout << lamina::py_json_dumps(out) << std::endl;
     return 0;
 }
@@ -1471,9 +1381,8 @@ int run_steps(MainWindow& w, const std::string& path) {
 json::object panel_texts(RunPanel* p) {
     QProgressBar* b = p->bar();
     return {{"log", p->log()->toPlainText().toStdString()},
-            {"status", p->status()->text().toStdString()},
+            {"status", p->status_text().toStdString()},
             {"snap_label", p->snap_label()->text().toStdString()},
-            {"eta", p->eta()->text().toStdString()},
             {"bar", json::array{b->minimum(), b->maximum(), b->value(), json::value(b->format().toStdString()),
                                 json::value(b->text().toStdString())}},
             {"banner", p->banner()->isVisibleTo(p) ? p->banner_text()->text().toStdString() : ""},
@@ -1481,14 +1390,15 @@ json::object panel_texts(RunPanel* p) {
             {"clock", p->clock()->text().toStdString()}};
 }
 
-// the Queue tab as shown: each row's text, tooltip and details, the tab's title, the Start button
+// the Queue tab as shown: each row's text, tooltip and details, the tab's title, the Pause button
 json::object queue_texts(RunPanel* p) {
     QListWidget* l = p->queue_list();
     json::array rows;
     const int keep = l->currentRow();
     for (int r = 0; r < l->count(); r++) {
         l->setCurrentRow(r);
-        rows.push_back(json::object{{"text", l->item(r)->text().toStdString()},
+        rows.push_back(json::object{{"state", size_t(r) < p->queue().size() ? p->queue()[r]->state : ""},
+                                    {"text", l->item(r)->text().toStdString()},
                                     {"tip", l->item(r)->toolTip().toStdString()},
                                     {"color", l->item(r)->foreground().color().name().toStdString()},
                                     {"detail", p->queue_detail()->toPlainText().toStdString()}});
@@ -1496,8 +1406,7 @@ json::object queue_texts(RunPanel* p) {
     l->setCurrentRow(keep);
     return {{"rows", rows},
             {"tab", p->results()->tabText(p->results()->indexOf(p->queue_tab())).toStdString()},
-            {"start", p->queue_start_button()->text().toStdString()},
-            {"start_enabled", p->queue_start_button()->isEnabled()}};
+            {"button", p->queue_pause_button()->text().toStdString()}};
 }
 
 int run_queue(MainWindow& w, const std::string& path) {
@@ -1520,8 +1429,7 @@ int run_queue(MainWindow& w, const std::string& path) {
     p->set_queue(lamina::jobqueue::restore(spec["queue"]), flag("stop_on_fail", true), flag("wait", false),
                  flag("notify", true));
     json::object out{{"before", queue_texts(p)}};
-    if (flag("start", true)) {
-        p->start_queue();
+    auto until_idle = [&] {
         QTimer poll;
         int idle = 0;
         QObject::connect(&poll, &QTimer::timeout, [&] {
@@ -1530,6 +1438,31 @@ int run_queue(MainWindow& w, const std::string& path) {
         });
         poll.start(50);
         QApplication::exec();
+    };
+    if (flag("start", true)) {
+        p->resume_queue();
+        until_idle();
+    }
+    // "do": what a user does, one after the other: {"add": entry}, {"run": entry} (Run), {"press": a button's text}, {"row": n},
+    // {"stop": true}, {"idle": true} (until nothing runs); the state, the tab's title and the status after each
+    if (const json::value* v = spec.if_contains("do")) {
+        json::array done;
+        for (const auto& x : v->as_array()) {
+            const json::object& a = x.as_object();
+            if (const json::value* e = a.if_contains("add")) p->enqueue(lamina::jobqueue::QueuedJob::from_dict(e->as_object()).build());
+            if (const json::value* e = a.if_contains("run")) p->start(p->job_to_run(lamina::jobqueue::QueuedJob::from_dict(e->as_object()).build()));
+            if (const json::value* n = a.if_contains("row")) p->queue_list()->setCurrentRow(n->to_number<int>());
+            if (const std::string text = str_of(a, "press"); !text.empty())
+                for (auto* b : p->queue_tab()->findChildren<QPushButton*>())
+                    if (b->text().toStdString() == text) b->click();
+            if (a.contains("stop")) p->stop();
+            if (a.contains("idle")) until_idle();
+            json::array states;
+            for (const auto& j : p->queue()) states.emplace_back(j->state);
+            done.push_back(json::object{{"states", states}, {"running", p->running()}, {"status", p->status_text().toStdString()},
+                                        {"tab", p->results()->tabText(p->results()->indexOf(p->queue_tab())).toStdString()}});
+        }
+        out["done"] = done;
     }
     out["after"] = queue_texts(p);
     out["panel"] = panel_texts(p);
@@ -1537,7 +1470,7 @@ int run_queue(MainWindow& w, const std::string& path) {
     return 0;
 }
 
-// --dump-setup: the Setup dialog's widgets on each page asked for ({data_root, pages: [0..3], key: text to save,
+// --dump-setup: the Setup dialog's widgets on each page asked for ({data_root, pages: [0..3], key: typed on page 2,
 // double, two_d}), the build commands and the demo job, as JSON (tests/py_lamina_setup_test.py)
 int dump_setup(const std::string& path) {
     std::ifstream in(path);
@@ -1553,6 +1486,56 @@ int dump_setup(const std::string& path) {
         const json::value* v = req.if_contains(k);
         return v && v->is_string() ? std::string(v->as_string()) : std::string();
     };
+    if (const json::value* v = req.if_contains("first"); v && !v->as_bool()) {
+        // the Settings window: {settings: {scratch, tessellation, figures, monofonic, notify}, pages: [0..2], set: {field: text
+        // or tick}, press: a button once those are set, grab: PREFIX}
+        lamina::app::AppSettings now;
+        if (const json::value* s = req.if_contains("settings")) {
+            const auto at = [&](const char* k) {
+                const json::value* t = s->as_object().if_contains(k);
+                return t ? std::string(t->as_string()) : std::string();
+            };
+            now.folders = {at("scratch"), at("tessellation"), at("figures")};
+            now.monofonic = at("monofonic");
+            if (const json::value* n = s->as_object().if_contains("notify")) now.notify = n->as_bool();
+        }
+        SetupDialog dlg(nullptr, str("data_root"), false, now);
+        dlg.show();
+        if (const json::value* f = req.if_contains("set"))
+            for (const auto& [name, value] : f->as_object()) {
+                QWidget* w = dlg.findChild<QWidget*>(QString::fromStdString(std::string(name)));
+                if (auto* e = qobject_cast<QLineEdit*>(w)) e->setText(QString::fromStdString(std::string(value.as_string())));
+                else if (auto* c = qobject_cast<QCheckBox*>(w)) c->setChecked(value.as_bool());
+                else return 3;
+            }
+        json::array pages;
+        for (const auto& p : req.contains("pages") ? req["pages"].as_array() : json::array{}) {
+            const int page = int(p.to_number<int64_t>());
+            dlg.show_page(page);
+            if (page == SetupDialog::PROGRAMS) dlg.programs_now();
+            QApplication::processEvents();
+            pages.push_back(lamina::app::dump_widget(&dlg));
+            if (const std::string png = str("grab"); !png.empty())
+                dlg.grab().save(QString::fromStdString(png + "-" + std::to_string(page) + ".png"));
+        }
+        if (const std::string name = str("press"); !name.empty()) {
+            dlg.findChild<QPushButton*>(QString::fromStdString(name))->click();
+            QElapsedTimer clock;
+            clock.start();
+            while (dlg.isVisible() && !dlg.findChild<QPushButton*>("next")->isEnabled() && clock.elapsed() < 20000) {
+                QApplication::processEvents();
+                QThread::msleep(5);
+            }
+        }
+        const auto is = dlg.settings();
+        std::cout << lamina::py_json_dumps(json::object{
+                         {"pages", pages}, {"open", dlg.isVisible()}, {"ok", dlg.result() == QDialog::Accepted}, {"demo", dlg.run_demo},
+                         {"page", dlg.tabs()->currentIndex()}, {"said", dlg.said().toStdString()}, {"data_root", dlg.data_root()},
+                         {"settings", {{"scratch", is.folders.scratch}, {"tessellation", is.folders.tessellation}, {"figures", is.folders.figures},
+                                       {"monofonic", is.monofonic}, {"notify", is.notify}}}})
+                  << std::endl;
+        return 0;
+    }
     SetupDialog dlg(nullptr, str("data_root"));
     json::array pages;
     if (const json::value* pv = req.if_contains("pages"); pv && pv->is_array()) {
@@ -1562,9 +1545,44 @@ int dump_setup(const std::string& path) {
             if (page == 1) dlg.programs_now();
             if (page == 2 && req.contains("key")) {
                 for (QLineEdit* e : dlg.pages()->widget(2)->findChildren<QLineEdit*>()) e->setText(QString::fromStdString(str("key")));
-                for (QPushButton* b : dlg.pages()->widget(2)->findChildren<QPushButton*>()) b->click();
+                req.erase("key");
             }
             pages.push_back(lamina::app::dump_widget(&dlg));
+        }
+    }
+    // "press": [page, button (its object name), until]: that button pressed once 'until' is in the page's texts after the one before; what the
+    // last page then has (Finish, Skip, the words beside them) and whether the window closes; the last one is going on when
+    // the dialog goes
+    json::array pressed;
+    if (const json::value* v = req.if_contains("press")) {
+        dlg.show();
+        for (const auto& x : v->as_array()) {
+            const json::array& a = x.as_array();
+            QWidget* page = dlg.pages()->widget(a[0].to_number<int>());
+            dlg.go(a[0].to_number<int>() - dlg.pages()->currentIndex());
+            if (a[0] == 1) dlg.programs_now();
+            if (auto* b = page->findChild<QPushButton*>(QString::fromStdString(std::string(a[1].as_string())))) b->click();
+            else return 3;
+            auto said = [page, until = QString::fromStdString(std::string(a[2].as_string()))] {
+                for (const auto* t : page->findChildren<QPlainTextEdit*>()) if (t->toPlainText().contains(until)) return true;
+                for (const auto* t : page->findChildren<QLabel*>()) if (t->text().contains(until)) return true;
+                return false;
+            };
+            QElapsedTimer clock;
+            clock.start();
+            while (!said() && clock.elapsed() < 20000) {
+                QApplication::processEvents();
+                QThread::msleep(5);
+            }
+            dlg.go(3 - dlg.pages()->currentIndex());
+            const auto *finish = dlg.findChild<QPushButton*>("next"), *skip = dlg.findChild<QPushButton*>("skip");
+            json::array state{finish->isEnabled(), skip->isEnabled()};
+            for (const auto* t : dlg.findChildren<QLabel*>(QString(), Qt::FindDirectChildrenOnly)) state.push_back(json::value(t->text().toStdString()));
+            dlg.close();
+            state.push_back(dlg.isVisible());
+            pressed.push_back(state);
+            dlg.show();
+            if (const std::string png = str("grab"); !png.empty()) dlg.grab().save(QString::fromStdString(png));
         }
     }
     namespace jb = lamina::jobs;
@@ -1583,7 +1601,8 @@ int dump_setup(const std::string& path) {
                      {"demo", jb::demo_spec().to_dict()},
                      {"python", jb::analysis_python()},
                      {"offer", offer ? json::value(*offer) : json::value(nullptr)},
-                     {"data_root", dlg.data_root()}};
+                     {"data_root", dlg.data_root()},
+                     {"pressed", pressed}};
     std::cout << lamina::py_json_dumps(out) << std::endl;
     return 0;
 }
@@ -1702,8 +1721,6 @@ void stand_in_panel(lamina::app::SimWindow& w, const json::object& req, json::ob
     w.going = [s = going && going->is_string() ? std::string(going->as_string()) : std::string(), folder](const std::string& f) {
         return s.empty() && !f.empty() && f == *folder ? std::string("waiting") : s;
     };
-    const json::value* queue = req.if_contains("queue_running");
-    w.queue_button = [on = queue && queue->is_bool() && queue->as_bool()] { return QString(on ? "" : "Start queue"); };
     w.start_job = [&out](const lamina::jobqueue::Built& b) {
         out["job"] = job_state(b);
         return true;
@@ -1750,6 +1767,7 @@ int dump_zoom(MainWindow& w, const json::object& req) {
         if (const json::value* v = req.if_contains(k)) fill(dlg, k, *v);
     if (flag("estimate")) dlg.estimate();
     later(dlg, req, out);
+    out["dialog"] = lamina::app::dump_widget(&dlg);
     drive_window(dlg, req, out);
     out["searches"] = searches, out["searched"] = searched;
     json::array rows, twins, heads;
@@ -1801,14 +1819,15 @@ int dump_twin(MainWindow& w, const std::string& path) {
     stand_in_panel(dlg, req, out);
     dlg.use_snapshot = [&](const std::string& snap, const std::string& to) { w.job_tabs()->use_twin_snapshot(snap, to); };
     dlg.open_zoom = [](const std::string&) {};
+    if (const json::value* c = req.if_contains("custom"); c && c->is_object())      // (the own-file job before Use)
+        w.job_tabs()->custom = lamina::jobs::CustomSpec::from_dict(c->as_object());
     if (str("make", s)) dlg.choose(s);
     const json::value* many = req.if_contains("boxes");
     if (many) dlg.choose(many->to_number<int64_t>() > 1 ? "set" : "twin");
     if (str("sim", s)) dlg.choose(s);
-    for (const char* k : {"boxes", "code", "keep", "particles", "redshifts", "folder", "check", "monofonic", "gadget", "ics_only"})
+    for (const char* k : {"boxes", "code", "keep", "grid", "particles", "redshifts", "folder", "check", "monofonic", "gadget", "ics_only"})
         if (const json::value* v = req.if_contains(k); v && !(v == many && many->to_number<int64_t>() < 2)) fill(dlg, k, *v);
     later(dlg, req, out);
-    if (flag("write")) dlg.write_settings();
     drive_window(dlg, req, out);
     out["dialog"] = lamina::app::dump_widget(&dlg);
     json::array argv;
@@ -1851,7 +1870,7 @@ int dump_quijote(MainWindow& w, const std::string& path) {
     }
     for (const char* k : {"run_no", "into"})
         if (const auto s = str(k)) dlg.findChild<QLineEdit*>(k)->setText(QString::fromStdString(*s));
-    for (const char* k : {"snapdir_000", "snapdir_001", "snapdir_002", "snapdir_003", "snapdir_004", "ics", "delete_source"})
+    for (const char* k : {"snapdir_000", "snapdir_001", "snapdir_002", "snapdir_003", "snapdir_004", "delete_source"})
         if (const json::value* v = req.if_contains(k); v && v->is_bool()) dlg.findChild<QCheckBox*>(k)->setChecked(v->as_bool());
     QApplication::processEvents();
     out["dialog"] = lamina::app::dump_widget(&dlg);
@@ -1870,6 +1889,28 @@ int dump_quijote(MainWindow& w, const std::string& path) {
     return 0;
 }
 
+// [{object name: value}, ...]: rows filled in as a user would; a list takes the data of its ticked items, a menu an item's data
+// or its text
+void set_rows(QWidget& in, const json::array& steps) {
+    for (const auto& step : steps)
+        for (const auto& [name, to] : step.as_object()) {
+            auto* f = in.findChild<QWidget*>(QString::fromStdString(std::string(name)));
+            const QString text = to.is_string() ? QString::fromStdString(std::string(to.as_string())) : QString();
+            if (auto* list = qobject_cast<QListWidget*>(f)) {
+                std::set<std::string> on;
+                for (const auto& x : to.as_array()) on.emplace(x.as_string());
+                for (int i = 0; i < list->count(); i++)
+                    if (list->item(i)->flags() & Qt::ItemIsUserCheckable)
+                        list->item(i)->setCheckState(on.count(list->item(i)->data(Qt::UserRole).toString().toStdString()) ? Qt::Checked : Qt::Unchecked);
+            } else if (auto* c = qobject_cast<QComboBox*>(f)) c->setCurrentIndex(!to.is_string() ? c->findData(to.to_number<qlonglong>()) : c->findData(text) >= 0 ? c->findData(text) : c->findText(text));
+            else if (auto* b = qobject_cast<QCheckBox*>(f)) b->setChecked(to.as_bool());
+            else if (auto* n = qobject_cast<QSpinBox*>(f)) n->setValue(to.to_number<int>());
+            else if (auto* d = qobject_cast<QDoubleSpinBox*>(f)) d->setValue(to.to_number<double>());
+            else if (auto* e = qobject_cast<QLineEdit*>(f)) e->setText(text), emit e->editingFinished();
+            QApplication::processEvents();
+        }
+}
+
 // --dump-tabs: jobs loaded into the job tabs, then each tab's widgets as JSON (tests/py_lamina_tabs_test.py)
 int dump_tabs(MainWindow& w, const std::string& path) {
     std::ifstream in(path);
@@ -1883,30 +1924,79 @@ int dump_tabs(MainWindow& w, const std::string& path) {
     }
     namespace jb = lamina::jobs;
     JobTabs* t = w.job_tabs();
+    // {"counting": true}: the Grids page before the driver has said what is up to date; without, each count is waited for
+    const json::value* cv = req.if_contains("counting");
+    const bool in_background = cv && !cv->is_null() && !(cv->is_bool() && !cv->as_bool());
+    if (!in_background) jb::count_in_background(nullptr);
+    t->plan_by_itself = req.contains("plan");
+    const int first_tab = t->current_tab();
+    json::array opened;                     // the Settings window asked for: its page, and the row
+    t->open_settings = [&opened](int page, const std::string& row) { opened.push_back(json::array{page, json::value(row)}); };
+    if (const json::value* v = req.if_contains("folders"); v && v->is_object()) {
+        const auto at = [&](const char* k) { return str_of(v->as_object(), k); };
+        lamina::app::set_folders({at("scratch"), at("tessellation"), at("figures")}, w.kept_settings());
+    }
     if (const json::value* jv = req.if_contains("jobs"); jv && jv->is_object()) {
         const json::object& j = jv->as_object();
         auto obj = [&](const char* k) -> const json::object* {
             const json::value* v = j.if_contains(k);
             return v && v->is_object() ? &v->as_object() : nullptr;
         };
-        if (auto* d = obj("spec")) t->spec = jb::RunSpec::from_dict(*d);
-        if (auto* d = obj("pipeline")) t->pipe = jb::PipelineSpec::from_dict(*d);
+        if (auto* d = obj("spec")) t->spec = jb::RunSpec::from_dict(*d), t->pipe.sims.clear();
+        if (auto* d = obj("pipeline")) t->load_pipeline(*d);
         if (auto* d = obj("plots")) t->plots = jb::PlotSpec::from_dict(*d);
         if (auto* d = obj("data")) t->data = jb::DataSpec::from_dict(*d);
         if (auto* d = obj("custom")) t->custom = jb::CustomSpec::from_dict(*d);
+        if (auto* d = obj("mem_results")) t->mem_results = *d;
+        t->sim = "";                         // (that of the jobs)
         t->load_into_widgets();
         t->read_widgets();
         t->refresh();
     }
-    if (const json::value* v = req.if_contains("advanced"); v && v->is_bool()) w.set_advanced(v->as_bool());
     if (const json::value* v = req.if_contains("click"); v && v->is_object()) {
-        // {"tab": page, "text": a button's text}: that page shown, then its button (on the job tabs) clicked
+        // {"tab": page, "button": its object name}: that page shown, then the button (on the job tabs) clicked
         t->set_current_tab(int(v->as_object().at("tab").to_number<int64_t>()));
         QApplication::processEvents();
-        const QString text = QString::fromStdString(std::string(v->as_object().at("text").as_string()));
-        for (QPushButton* b : t->findChildren<QPushButton*>())
-            if (b->text() == text) b->click();
+        for (QPushButton* b : t->findChildren<QPushButton*>(QString::fromStdString(std::string(v->as_object().at("button").as_string())))) b->click();
         QApplication::processEvents();
+    }
+    if (const json::value* v = req.if_contains("act"); v && v->is_array())        // [kind, action] of the run panel's banner
+        t->banner_action(std::string(v->as_array().at(0).as_string()), std::string(v->as_array().at(1).as_string()));
+    if (const json::value* v = req.if_contains("enqueue"); v && v->is_array())    // [page, ...]: Add to queue there
+        for (const auto& page : v->as_array()) {
+            t->set_current_tab(int(page.to_number<int64_t>()));
+            w.panel()->on_enqueue();
+        }
+    std::string loaded;                     // what the status line said
+    if (const json::value* v = req.if_contains("type"); v && v->is_object()) {
+        // {"tab": page, "field": the object name of a text field or a choice, "text"}: typed there, then Return
+        t->set_current_tab(int(v->as_object().at("tab").to_number<int64_t>()));
+        auto keep = t->status_message;
+        t->status_message = [&loaded](const std::string& m) { loaded = m; };
+        const QString field = QString::fromStdString(std::string(v->as_object().at("field").as_string()));
+        const QString text = QString::fromStdString(std::string(v->as_object().at("text").as_string()));
+        for (QLineEdit* e : t->findChildren<QLineEdit*>(field)) {
+            e->setText(text);
+            emit e->editingFinished();
+        }
+        for (QComboBox* c : t->findChildren<QComboBox*>(field)) c->setCurrentText(text);
+        t->status_message = keep;
+    }
+    if (const std::string root = str_of(req, "data_root"); !root.empty()) t->set_data_root(root);      // chosen in Settings
+    // "set": [{object name: value}, ...]: rows of the first tab asked for, as a user would; a list takes the data of its ticked items
+    if (const json::value* v = req.if_contains("set"); v && v->is_array() && !v->as_array().empty()) {
+        t->set_current_tab(int(req.at("tabs").as_array().at(0).to_number<int64_t>()));
+        QApplication::processEvents();
+        set_rows(*t, v->as_array());
+    }
+    if (const json::value* v = req.if_contains("tick"); v && v->is_object()) {
+        // {"tab": page, "snapshots": [n, ...]}: those, and no others, ticked in its list
+        t->set_current_tab(int(v->as_object().at("tab").to_number<int64_t>()));
+        std::set<int64_t> on;
+        for (const auto& n : v->as_object().at("snapshots").as_array()) on.insert(n.to_number<int64_t>());
+        auto* list = t->findChild<QListWidget*>("snapshots");
+        for (int i = 0; i < list->count(); i++)
+            list->item(i)->setCheckState(on.count(list->item(i)->data(Qt::UserRole).toLongLong()) ? Qt::Checked : Qt::Unchecked);
     }
     json::array menus;
     if (const json::value* v = req.if_contains("menus"); v && v->is_bool() && v->as_bool()) {
@@ -1935,7 +2025,7 @@ int dump_tabs(MainWindow& w, const std::string& path) {
         for (int i = 0; i < f->list()->count(); i++)
             items.push_back(json::array{json::value(f->list()->item(i)->text().toStdString()),
                                         json::value(f->list()->item(i)->data(Qt::UserRole).toString().toStdString())});
-        figs = json::object{{"count", count}, {"items", items}, {"open", f->open_button()->isEnabled()}};
+        figs = json::object{{"count", count}, {"items", items}, {"open", f->open_button()->isEnabled()}, {"preview", f->preview()->text().toStdString()}};
         // {"export": [{to, format, all | rows, file, replace}, ...]}: the export buttons' work without their dialogs
         if (const json::value* ev = fq.if_contains("export"); ev && ev->is_array()) {
             json::array said;
@@ -1952,7 +2042,6 @@ int dump_tabs(MainWindow& w, const std::string& path) {
             figs["export"] = said;
         }
     }
-    std::string loaded;
     if (const json::value* v = req.if_contains("load_run"); v && v->is_object()) {
         // the Runs tab's Load settings on one run: {root, dirs, path} (the record found by its log's path)
         const json::object& lr = v->as_object();
@@ -1986,8 +2075,27 @@ int dump_tabs(MainWindow& w, const std::string& path) {
                              {"plan_key", t->pipe.plan_key},
                              {"running", t->checking()}};
     }
+    json::array counting;                   // {"counting": ...}: the run panel at once, and after the driver's answer
+    if (in_background) {
+        t->set_current_tab(lamina::app::GRIDS);
+        auto say = [&counting, p = w.panel()] {
+            json::array checks;
+            for (int r = 0; r < p->checks()->count(); r++) checks.emplace_back(p->checks()->item(r)->text().toStdString());
+            counting.push_back(json::object{{"estimate", p->estimate()->text().toStdString()}, {"checks", checks},
+                                            {"run", p->run_button()->isEnabled()}});
+        };
+        say();
+        QElapsedTimer clock;
+        clock.start();
+        while ((t->shown_job() == lamina::app::PIPELINE ? t->pipe.counting() : t->spec.to_compute().asking) && clock.elapsed() < 60000) {
+            QApplication::processEvents();
+            QThread::msleep(5);
+        }
+        QApplication::processEvents();
+        say();
+    }
     json::array tabs;
-    std::vector<int> which = {0, 1, 2, 3, 4};
+    std::vector<int> which = {0, 1, 2, 3};
     if (const json::value* v = req.if_contains("tabs"); v && v->is_array()) {
         which.clear();
         for (const auto& x : v->as_array()) which.push_back(int(x.to_number<int64_t>()));
@@ -1997,6 +2105,11 @@ int dump_tabs(MainWindow& w, const std::string& path) {
     const json::value* grab = req.if_contains("grab");
     if (grab && grab->is_string()) {
         w.resize(1400, 900);
+        if (const json::value* v = req.if_contains("tall")) {   // {"tall": height}: every folding group open too
+            w.resize(1400, int(v->to_number<int64_t>()));
+            for (auto* g : w.findChildren<QGroupBox*>())
+                if (auto* c = dynamic_cast<lamina::app::Collapsible*>(g)) c->set_open(true);
+        }
         w.show();
     }
     for (int i : which) {
@@ -2006,6 +2119,11 @@ int dump_tabs(MainWindow& w, const std::string& path) {
             QElapsedTimer settle;
             settle.start();
             while (settle.elapsed() < 150) QApplication::processEvents(QEventLoop::AllEvents, 20);
+        }
+        if (req.contains("plan")) {              // {"plan": true}: with the job's memory and disk worked out
+            QElapsedTimer clock;
+            clock.start();
+            while (t->planning() && clock.elapsed() < 120000) QApplication::processEvents(QEventLoop::AllEvents, 20);
         }
         if (grab && grab->is_string())
             w.grab().save(QString::fromStdString(std::string(grab->as_string()) + "-" + std::to_string(i) + ".png"), "PNG");
@@ -2031,13 +2149,84 @@ int dump_tabs(MainWindow& w, const std::string& path) {
                                     {"page", lamina::app::dump_widget(t->tabs()->widget(i))},
                                     {"panel", panel}});
     }
+    // {"new_root": folder}: the Runs tab's logs, those once that is the data folder while the tab is hidden and still scans the
+    // one before, and those when it is shown again
+    json::array runs;
+    if (const std::string root = str_of(req, "new_root"); !root.empty()) {
+        RunsTab* r = w.runs();
+        w.show();
+        w.panel()->results()->setCurrentWidget(r);
+        r->reload_now();
+        auto list = [&runs, r] {
+            json::array a;
+            for (const auto& row : r->rows()) a.emplace_back(row.log_path());
+            runs.push_back(a);
+        };
+        list();
+        w.panel()->show_log();
+        r->reload();
+        t->set_data_root(root);
+        QElapsedTimer clock;
+        clock.start();
+        while (clock.elapsed() < 500) QApplication::processEvents(QEventLoop::AllEvents, 20);     // (the old folder's scan ends)
+        list();
+        w.panel()->results()->setCurrentWidget(r);
+        while (clock.elapsed() < 10000 && (r->rows().empty() || r->rows()[0].root.rfind(root, 0) != 0)) {
+            QApplication::processEvents();
+            QThread::msleep(10);
+        }
+        list();
+    }
+    json::value cpu_time;                 // {"cpu_time": true}: Export's estimate for the Grids job, [seconds, runs] or null
+    if (const json::value* v = req.if_contains("cpu_time"); v && v->is_bool() && v->as_bool()) {
+        t->set_current_tab(lamina::app::GRIDS);
+        if (const auto e = t->cpu_time_estimate()) cpu_time = json::array{e->seconds, e->runs};
+    }
+    json::value exported;
+    if (const json::value* v = req.if_contains("export"); v && v->is_object()) {
+        // {"tab": page, "settings": FILE.ini, "set": {field: text}, "grab"}: Export commands… of that page's job, filled in
+        // and saved: what it started with, export_script's options and the script's name
+        const json::object& e = v->as_object();
+        t->set_current_tab(int(e.at("tab").to_number<int64_t>()));
+        QApplication::processEvents();
+        QSettings kept(QString::fromStdString(str_of(e, "settings")), QSettings::IniFormat);
+        const auto dlg = w.export_dialog(&kept);
+        json::object start;
+        for (const QLineEdit* f : dlg->findChildren<QLineEdit*>())
+            if (!f->objectName().startsWith("qt_")) start[f->objectName().toStdString()] = f->text().toStdString();
+        start["as"] = dlg->findChild<QComboBox*>("as")->currentText().toStdString();
+        start["cpus"] = dlg->findChild<QSpinBox*>("cpus")->value();
+        dlg->show();
+        QApplication::processEvents();
+        if (const json::value* s = e.if_contains("set"); s && s->is_object())
+            for (const auto& kv : s->as_object()) {
+                const QString text = QString::fromStdString(std::string(kv.value().as_string()));
+                auto* f = dlg->findChild<QWidget*>(QString::fromStdString(std::string(kv.key())));
+                if (auto* c = qobject_cast<QComboBox*>(f)) c->setCurrentText(text);
+                else if (auto* n = qobject_cast<QSpinBox*>(f)) n->setValue(text.toInt());
+                else if (auto* l = qobject_cast<QLineEdit*>(f)) l->setText(text);
+            }
+        if (const std::string to = str_of(e, "grab"); !to.empty()) {
+            QApplication::processEvents();
+            dlg->grab().save(QString::fromStdString(to), "PNG");
+        }
+        dlg->accept();
+        const auto slurm = dlg->slurm();
+        exported = json::object{{"start", start}, {"slurm", slurm ? json::value(*slurm) : json::value()}, {"window", lamina::app::dump_widget(dlg.get())},
+                                {"spare", dlg->height() - dlg->sizeHint().height()}};
+    }
     t->read_widgets();
+    const auto& at = lamina::app::folders();
+    const json::object dirs{{"scratch", at.scratch}, {"tessellation", at.tessellation}, {"figures", at.figures}};
     json::object jobs{{"spec", t->spec.to_dict()},
                       {"pipeline", t->pipe.to_dict()},
                       {"plots", t->plots.to_dict()},
                       {"data", t->data.to_dict()},
                       {"custom", t->custom.to_dict()}};
-    std::cout << lamina::py_json_dumps(json::object{{"tabs", tabs}, {"jobs", jobs}, {"check", check}, {"loaded", loaded}, {"menus", menus}, {"figures", figs}}) << std::endl;
+    json::array windows;                    // the other windows open now
+    for (const QWidget* x : QApplication::topLevelWidgets())
+        if (x != &w && x->isVisible() && x->isWindow()) windows.push_back(json::value(x->windowTitle().toStdString()));
+    std::cout << lamina::py_json_dumps(json::object{{"tabs", tabs}, {"jobs", jobs}, {"folders", dirs}, {"first_tab", first_tab}, {"settings_opened", opened}, {"windows", windows}, {"check", check}, {"loaded", loaded}, {"menus", menus}, {"figures", figs}, {"runs", runs}, {"counting", counting}, {"cpu_time", cpu_time}, {"export", exported}}) << std::endl;
     return 0;
 }
 
@@ -2060,15 +2249,16 @@ int explore_steps(MainWindow& w, const std::string& path) {
     w.show();
     lamina::app::ExploreControls* x = w.explore();
     json::array out;
-    std::string asked_long;                 // an exact zoom's question (answered yes: the tests never wait on a dialog)
-    x->zoom_panel()->confirm_long = [&asked_long](const std::string& t) {
+    std::string asked_long;                 // a void search's question (answered yes: the tests never wait on a dialog)
+    x->voids_panel()->confirm = [&asked_long](const std::string& t) {
         asked_long = t;
         return true;
     };
-    std::string asked_heavy;                // heavy_ok's question beside a DTFE run (answered yes, noted on the step)
-    lamina::app::heavy_ok_test_answer = [&asked_heavy](const std::string& title, const std::string& t) {
+    std::string asked_heavy;                // heavy_ok's question beside a DTFE run, noted on the step (answered yes, or
+    bool heavy_answer = true;               // as the last {"heavy": ..} step says)
+    lamina::app::heavy_ok_test_answer = [&asked_heavy, &heavy_answer](const std::string& title, const std::string& t) {
         asked_heavy += (asked_heavy.empty() ? "" : "\n") + title + ": " + t;
-        return true;
+        return heavy_answer;
     };
     auto wait = [&] {
         QApplication::processEvents();
@@ -2090,11 +2280,14 @@ int explore_steps(MainWindow& w, const std::string& path) {
         static const bool step_log = std::getenv("LAMINA_STEP_LOG") != nullptr;    // (each step said as it starts)
         if (step_log) std::cerr << "step " << &stv - sv->as_array().data() << ": " << json::serialize(stv) << std::endl;
         if (const json::value* v = st.if_contains("tab")) {
-            w.job_tabs()->set_current_tab(int(v->to_number<int64_t>()));
+            // (a number past the last page: Explore)
+            w.job_tabs()->set_current_tab(int(std::min<int64_t>(v->to_number<int64_t>(), lamina::app::EXPLORE)));
         } else if (const json::value* v = st.if_contains("window")) {     // the window's size [w, h]
             const auto& a = v->as_array();
             w.resize(int(a.at(0).to_number<int64_t>()), int(a.at(1).to_number<int64_t>()));
             QApplication::processEvents();
+        } else if (const json::value* v = st.if_contains("heavy")) {      // the answer to heavy_ok's questions from here on
+            heavy_answer = v->as_bool();
         } else if (const json::value* v = st.if_contains("refresh")) {
             (void)v;
             x->refresh_outputs();
@@ -2110,6 +2303,15 @@ int explore_steps(MainWindow& w, const std::string& path) {
                 if (path.rfind(tmp, 0) == 0 && std::filesystem::remove(path, ec)) n++;
             }
             note["removed"] = n;
+        } else if (const json::value* v = st.if_contains("copy")) {
+            // tests: [from, to] pairs, a run's files written again mid-run; only under the temporary folder
+            const std::string tmp = QDir::tempPath().toStdString() + "/";
+            for (const auto& e : v->as_array()) {
+                const std::string from(e.as_array().at(0).as_string()), to(e.as_array().at(1).as_string());
+                // (macOS's temporary folder is a link, and tempPath() its target)
+                const std::string in = std::filesystem::weakly_canonical(std::filesystem::path(to).parent_path()).generic_string() + "/";
+                if (in.rfind(tmp, 0) == 0) std::filesystem::copy_file(from, to, std::filesystem::copy_options::overwrite_existing);
+            }
         } else if (const json::value* v = st.if_contains("rescan")) {
             (void)v;                         // the Runs tab's Refresh (its rescan, then Explore's check)
             w.runs()->reload_now();
@@ -2218,8 +2420,7 @@ int explore_steps(MainWindow& w, const std::string& path) {
             t.start();
             for (int k = 0; k < count; k++) {
                 if (wheel > 0) w.explore_view()->canvas->zoom_by(wheel);
-                for (QShortcut* s : wheel > 0 ? QList<QShortcut*>() : w.findChildren<QShortcut*>())
-                    if (s->key() == seq && s->isEnabled()) emit s->activated();
+                if (wheel <= 0) press_keys(w, seq);
                 QElapsedTimer step;
                 step.start();
                 while (step.elapsed() < every) {
@@ -2272,15 +2473,16 @@ int explore_steps(MainWindow& w, const std::string& path) {
             w.explore_view()->canvas->zoom_by(v->to_number<double>());
             w.explore_view()->canvas->repaint();
         } else if (const json::value* v = st.if_contains("key")) {
-            const QKeySequence seq(QString::fromStdString(std::string(v->as_string())));
-            bool fired = false;
-            for (QShortcut* sc : w.findChildren<QShortcut*>())
-                if (sc->key() == seq && sc->isEnabled()) {
-                    emit sc->activated();
-                    fired = true;
-                    break;
-                }
-            note["fired"] = fired;
+            note["fired"] = press_keys(w, QKeySequence(QString::fromStdString(std::string(v->as_string()))));
+        } else if (st.if_contains("snapshot") || st.if_contains("ics")) {     // a file chosen by hand (Snapshot…, ICs…)
+            if (const json::value* f = st.if_contains("snapshot")) x->server_panel()->set_snapshot(std::string(f->as_string()));
+            if (const json::value* f = st.if_contains("ics")) x->server_panel()->set_ics(std::string(f->as_string()));
+        } else if (const json::value* v = st.if_contains("folders")) {               // the Settings window's
+            const auto one = [&](const char* k) {
+                const json::value* p = v->as_object().if_contains(k);
+                return p ? std::string(p->as_string()) : std::string();
+            };
+            lamina::app::set_folders({one("scratch"), one("tessellation"), one("figures")}, nullptr);
         } else if (const json::value* v = st.if_contains("hover")) {
             const json::array& p = v->as_array();
             wait();
@@ -2292,18 +2494,18 @@ int explore_steps(MainWindow& w, const std::string& path) {
             // a click that loads the tessellation or asks it: its answer waited for (5 min)
             QElapsedTimer t;
             t.start();
-            while ((x->server_panel()->phase() == "starting" || w.explore_view()->answer->text() == "asking…") &&
+            while ((x->server_panel()->phase() == "starting" || x->answering()) &&
                    t.elapsed() < 300000) {
                 QApplication::processEvents(QEventLoop::AllEvents, 50);
                 QThread::msleep(5);
             }
             QApplication::processEvents();
         } else if (const json::value* v = st.if_contains("subtab")) {
-            // {"subtab": "Compare"}: the Explore controls' own tab of that name shown (a look at its layout)
-            const QString name = QString::fromStdString(std::string(v->as_string()));
+            // {"subtab": "Compare"}: the Explore controls' own page of that object name shown (a look at its layout)
+            const QString name = QString::fromStdString(std::string(v->as_string())).toLower();
             for (QTabWidget* tw : x->findChildren<QTabWidget*>())
                 for (int i = 0; i < tw->count(); i++)
-                    if (tw->tabText(i).remove('&') == name) tw->setCurrentIndex(i);
+                    if (tw->widget(i)->objectName() == name) tw->setCurrentIndex(i);
             QApplication::processEvents();
         } else if (const json::value* v = st.if_contains("drag")) {
             // [x0, y0, x1, y1] image pixels: a rectangle dragged on the map; an exact zoom waited for (5 min)
@@ -2313,14 +2515,13 @@ int explore_steps(MainWindow& w, const std::string& path) {
                 r(p[0].to_number<double>(), p[1].to_number<double>(), p[2].to_number<double>(), p[3].to_number<double>());
             QElapsedTimer t;
             t.start();
-            while ((x->zoom_panel()->running() || x->server_panel()->phase() == "starting") && t.elapsed() < 300000) {
+            const bool stay = !st.contains("no_wait");   // (tests: what shows meanwhile)
+            while (stay && (x->zoom_panel()->running() || x->server_panel()->phase() == "starting") && t.elapsed() < 300000) {
                 QApplication::processEvents(QEventLoop::AllEvents, 50);
                 QThread::msleep(5);
             }
             QApplication::processEvents();
             note["drawn"] = wait();
-            if (!asked_long.empty()) note["asked"] = asked_long;
-            asked_long.clear();
         } else if (const json::value* v = st.if_contains("wait3d")) {
             // the 3D view's request served and its picture settled (the volume's full picture, or the planes)
             QElapsedTimer t;
@@ -2378,6 +2579,26 @@ int explore_steps(MainWindow& w, const std::string& path) {
                 note["bundle"] = false;
                 note["error"] = e.what();
             }
+        } else if (const json::value* v = st.if_contains("save_image")) {
+            // {"to": a path, "filter": words}: Save image…, its file dialog answered so ("to" a name: in the folder it opens on)
+            const json::object& sv = v->as_object();
+            wait();
+            const QString to = QString::fromStdString(std::string(sv.at("to").as_string()));
+            x->on_file_dialog = [&](const QString& start, const QString& filters, QString* chosen) {
+                note["start"] = start.toStdString();
+                json::array f;
+                for (const QString& t : filters.split(";;")) f.emplace_back(t.toStdString());
+                note["filters"] = f;
+                if (chosen && sv.contains("filter"))
+                    *chosen = QString::fromStdString(std::string(sv.at("filter").as_string()));
+                return to.isEmpty() ? QString() : QDir(QFileInfo(start).absolutePath()).filePath(to);
+            };
+            const auto say = x->status;
+            x->status = [&](const std::string& m) { note["message"] = m; };
+            x->save_image();
+            wait();
+            x->status = say;
+            x->on_file_dialog = nullptr;
         } else if (const json::value* v = st.if_contains("save_dialog")) {
             // {"options": {...} (the options it opens with), "set": {widget: value}, "accept": bool}: the dialog's
             // options, preset, note and which widgets are enabled
@@ -2404,7 +2625,13 @@ int explore_steps(MainWindow& w, const std::string& path) {
                         }
                     }
                 seen["options"] = d.options();
-                seen["preset"] = qobject_cast<QComboBox*>(d.widget("preset"))->currentData().toString().toStdString();
+                const auto* pre = qobject_cast<QComboBox*>(d.widget("preset"));
+                seen["preset"] = pre->currentData().toString().toStdString();
+                json::array presets, margins;
+                for (int i = 0; i < pre->count(); i++) presets.emplace_back(pre->itemData(i).toString().toStdString());
+                const auto* mar = qobject_cast<QComboBox*>(d.widget("margins"));
+                for (int i = 0; i < mar->count(); i++) margins.emplace_back(mar->itemData(i).toString().toStdString());
+                seen["presets"] = presets, seen["margins"] = margins;
                 seen["note"] = d.note_text();
                 json::object en;
                 for (const char* n : {"dpi", "match", "width", "pad", "title", "title_edit", "units", "colorbar_label",
@@ -2419,6 +2646,11 @@ int explore_steps(MainWindow& w, const std::string& path) {
             x->on_options_dialog = nullptr;
             note["dialog"] = seen;
             note["save_options"] = x->save_options();
+        } else if (const json::value* v = st.if_contains("queued")) {
+            if (v->is_string()) w.panel()->pause_queue();        // "paused": the jobs of the later steps stay in it
+            json::array q;                                       // the jobs in the run queue, as kept
+            for (const auto& j : w.panel()->queue()) q.push_back(j->to_dict());
+            note["queue"] = q;
         } else if (const json::value* v = st.if_contains("state")) {
             (void)v;                // what a closing window remembers of Explore
             wait();
@@ -2432,35 +2664,36 @@ int explore_steps(MainWindow& w, const std::string& path) {
             note["restored"] = x->restore_state(d);
             note["output"] = x->dump().at("output");
         } else if (const json::value* v = st.if_contains("runs")) {
-            // All Runs…: {"filter": words, "sort": column, "descending": bool, "select": root, "show": bool, "grab": file}
+            // All runs…: {"filter": words, "sort": column, "descending": bool, "select": root, "show": bool, "grab": file}
             const json::object& d = v->as_object();
-            auto* t = x->open_runs();
+            auto* window = w.open_runs();
+            RunsTab* t = window->table();
+            t->void_status = false;
+            t->reload_now();
             QTableWidget* tab = t->table();
             if (const json::value* f = d.if_contains("filter")) t->filter()->setText(QString::fromStdString(std::string(f->as_string())));
             if (const json::value* c = d.if_contains("sort"))
                 tab->sortByColumn(int(c->to_number<int64_t>()),
                                   d.if_contains("descending") && d.at("descending").as_bool() ? Qt::DescendingOrder : Qt::AscendingOrder);
-            if (const json::value* s = d.if_contains("select"))
-                for (int r = 0; r < tab->rowCount(); r++)
-                    if (tab->item(r, 0)->data(Qt::UserRole + 2).toString().toStdString() == std::string(s->as_string())) tab->selectRow(r);
+            if (const json::value* s = d.if_contains("select")) t->select({std::string(s->as_string())});
             json::array rows;
             for (int r = 0; r < tab->rowCount(); r++) {
-                if (tab->isRowHidden(r)) continue;
                 json::array cells;
                 for (int c = 0; c < tab->columnCount(); c++) cells.emplace_back(tab->item(r, c)->text().toStdString());
                 rows.push_back(cells);
             }
             note["rows"] = rows;
-            note["selected"] = t->selected();
+            note["selected"] = t->selected() ? t->selected()->root : "";
+            note["detail"] = t->detail()->toPlainText().toStdString();
             note["summary"] = t->summary()->text().toStdString();
             QApplication::processEvents();
-            if (const json::value* g = d.if_contains("grab")) t->grab().save(QString::fromStdString(std::string(g->as_string())), "PNG");
+            if (const json::value* g = d.if_contains("grab")) window->grab().save(QString::fromStdString(std::string(g->as_string())), "PNG");
             if (d.if_contains("show")) {
-                t->show_selected();
+                t->button("explore")->click();
                 wait();
                 note["output"] = x->dump().at("output");
             }
-            t->close();
+            window->close();
         } else if (const json::value* v = st.if_contains("open")) {
             // Open Output…: a grid file, a sidecar or a folder (the dialog's choice)
             note["opened"] = x->open_path(std::string(v->as_string()));
@@ -2584,6 +2817,55 @@ int explore_steps(MainWindow& w, const std::string& path) {
                 note["right_widest"] = right;
             }
             note["overflow"] = areas;
+        } else if (const json::value* v = st.if_contains("fields")) {
+            set_rows(w, v->as_array());        // the rows of any tab
+        } else if (st.if_contains("widgets")) {
+            // Explore's controls, its map's side and the run panel with its tabs, as widget dumps
+            wait();
+            note["controls"] = lamina::app::dump_widget(x);
+            note["view"] = lamina::app::dump_widget(w.explore_view());
+            note["panel"] = lamina::app::dump_widget(w.panel());
+        } else if (const json::value* v = st.if_contains("results")) {
+            // {"results": "Runs", "row": n, "button": its text, "dialog": FILE.png}: that tab of the run panel, a row of
+            // its table ("rows": several), its button; "dialog": the window the button opens, drawn and dumped, then
+            // cancelled, or accepted with the ticks of these texts, "tick": [texts] (the queue is paused before)
+            QTabWidget* r = w.panel()->results();
+            for (int i = 0; i < r->count(); i++)
+                if (r->tabText(i).startsWith(QString::fromStdString(std::string(v->as_string())))) r->setCurrentIndex(i);
+            auto* table = r->currentWidget()->findChild<QTableWidget*>();
+            if (const json::value* k = st.if_contains("row"); k && table) table->selectRow(int(k->to_number<int64_t>()));
+            if (const json::value* k = st.if_contains("rows"); k && table) {
+                table->clearSelection();
+                for (const auto& n : k->as_array())
+                    table->selectionModel()->select(table->model()->index(int(n.to_number<int64_t>()), 0), QItemSelectionModel::Select | QItemSelectionModel::Rows);
+            }
+            std::vector<std::string> ticks;
+            if (const json::value* k = st.if_contains("tick")) {
+                for (const auto& t : k->as_array()) ticks.emplace_back(t.as_string());
+                w.panel()->pause_queue();
+            }
+            const std::string to = str_of(st, "dialog"), button = str_of(st, "button");
+            auto dialog = std::make_shared<json::value>();
+            if (!to.empty())
+                QTimer::singleShot(200, &w, [dialog, to, ticks] {
+                    auto* d = qobject_cast<QDialog*>(QApplication::activeModalWidget());
+                    if (!d) return;
+                    for (auto* b : d->findChildren<QCheckBox*>())
+                        if (std::find(ticks.begin(), ticks.end(), b->text().toStdString()) != ticks.end()) b->setChecked(true);
+                    *dialog = lamina::app::dump_widget(d);
+                    d->grab().save(QString::fromStdString(to), "PNG");
+                    if (ticks.empty()) d->close();
+                    else d->accept();
+                });
+            for (auto* b : r->currentWidget()->findChildren<QPushButton*>())
+                if (!button.empty() && b->text().toStdString() == button) b->click();
+            if (!dialog->is_null()) note["dialog"] = *dialog;
+            if (!ticks.empty()) {
+                json::array jobs;
+                for (const auto& j : w.panel()->queue()) jobs.emplace_back(j->title);
+                note["queue"] = jobs;
+            }
+            QApplication::processEvents();
         } else if (const json::value* v = st.if_contains("drag_left")) {
             // the left panel's edge dragged to that place, as the mouse does
             if (auto* sp = dynamic_cast<PanelSplitter*>(w.centralWidget())) sp->drag_to(int(v->to_number<int64_t>()));
@@ -2592,12 +2874,8 @@ int explore_steps(MainWindow& w, const std::string& path) {
             for (auto* g : w.findChildren<QGroupBox*>())
                 if (auto* c = dynamic_cast<lamina::app::Collapsible*>(g)) c->set_open(v->as_bool());
             QApplication::processEvents();
-        } else if (const json::value* v = st.if_contains("advanced")) {
-            w.set_advanced(v->as_bool());
         } else if (const json::value* v = st.if_contains("figure_set")) {
-            // the Plots tab's figure set of that row picked: its options shown
-            QWidget* page = w.job_tabs()->tabs()->widget(lamina::app::PLOTS);
-            page->findChild<QListWidget*>()->setCurrentRow(int(v->to_number<int64_t>()));
+            w.job_tabs()->show_figure_set(std::string(v->as_string()));
             QApplication::processEvents();
         } else if (const json::value* v = st.if_contains("popup")) {
             // a menu's open list as an image: {"popup": the widget, "to": file}
@@ -2630,12 +2908,15 @@ int explore_steps(MainWindow& w, const std::string& path) {
             if (const auto f = x->first_look())   // first drawn in colours or with lines for now: when that showed
                 note["first_ms"] = double(std::chrono::duration_cast<std::chrono::milliseconds>(*f - step_start).count());
         }
+        if (!asked_long.empty()) note["asked"] = asked_long;
+        asked_long.clear();
         if (!asked_heavy.empty()) note["asked_heavy"] = asked_heavy;      // (any step: a search, a load, a zoom)
         asked_heavy.clear();
         if (const json::value* v = st.if_contains("dump"); v && v->as_bool()) {
             json::object d = x->dump();
             d["tab"] = w.job_tabs()->current_tab();
             d["right"] = w.explore_view()->isVisible() ? "explore" : "panel";
+            d["status_bar"] = w.statusBar()->currentMessage().toStdString();
             for (auto& [k, val] : note) d[k] = val;
             out.push_back(d);
         } else if (!note.empty()) {
@@ -2715,11 +2996,13 @@ static int draw_figure(const std::string& folder, const std::string& out) {
 }
 
 int main(int argc, char** argv) {
+    lamina::ignore_sigpipe();               // (a write to a program that has gone fails, and is said)
     Options o;
     if (!parse(argc, argv, o)) {
         std::cerr << kUsage << std::endl;
         return 2;
     }
+    lamina::fftw_shared();
     // spin boxes read and show '2.00', as every label does (not the system's '2,00'): before any widget exists
     QLocale::setDefault(QLocale::c());
     if ((!o.make_icon.empty() || !o.draw_figure.empty()) && !std::getenv("QT_QPA_PLATFORM"))

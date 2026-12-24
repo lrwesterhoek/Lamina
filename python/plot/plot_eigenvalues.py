@@ -12,12 +12,12 @@ from dtfelib import config
 from dtfelib import figures as style
 from dtfelib import settings
 from dtfelib import lamina
-from dtfelib.cli import make_parser
+from dtfelib.cli import add_series_arg, grids_read, make_parser, no_grids, use_snaps
 from dtfelib.cli import snapshot_series, run_series, report_series
 
 style.apply()
 
-OUTPUT_DIR = config.figures_path('eigenvalues')
+OUTPUT_DIR = config.figures_path('eigenvalues', config.SIMULATION)
 
 SLICE_PLANES_TO_PLOT = [0, 1, 2]
 SLICE_PLANES = config.SLICE_PLANES
@@ -29,7 +29,7 @@ FIELDS = {'lambda1': ('lambda1', 'smallest eigenvalue λ₁'), 'lambda2': ('lamb
 
 
 def visualize_eigenvalue_slice(eigenvalue_slice, name, slice_dim, box_size, save_path, redshift=None, sim=None):
-    """A slice of an eigenvalue of the density's Hessian, on this simulation's series limits."""
+    """A slice of an eigenvalue of the density's Hessian, on the series limits of 'sim' (settings.limits_name)."""
     norm = style.norm_signed_log(field='eigenvalue', vmax=settings.series_vmax('eigenvalue', eigenvalue_slice, sim=sim))
     style.slice_map(eigenvalue_slice.T, box_size, slice_dim, 'eigenvalue', save_path, norm=norm, redshift=redshift,
                     name=f"{name} of the density's Hessian", label=name)
@@ -63,16 +63,15 @@ def process_snapshot(snapshot, redshift, sim, method, prefix=None, data_root=Non
             plane_name = SLICE_PLANES[slice_dim]['name']
             plane_dir = snapshot_output_dir / plane_name
 
-            print(f"  Creating {plane_name} visualizations...")
-
             for stem, (key, name) in FIELDS.items():
-                visualize_eigenvalue_slice(eig_slices[slice_dim][key], name, slice_dim, box_size, redshift=redshift, sim=sim,
+                visualize_eigenvalue_slice(eig_slices[slice_dim][key], name, slice_dim, box_size, redshift=redshift,
+                                           sim=settings.limits_name(sim, method, prefix),
                                            save_path=plane_dir / f"{stem}_{plane_name}_z{redshift:.2f}.png")
 
         return stats_row
 
     except FileNotFoundError:
-        print(f"  skipping snapshot {snapshot} (no {method} fields)")
+        print(f"  snapshot {snapshot}: {no_grids(method)}, left out")
         return None
     except Exception as e:
         print(f"  Error: {e}")
@@ -84,7 +83,6 @@ def create_evolution_summary(rows):
     rows = [r for r in rows if r is not None]
     if len(rows) < 2:
         return
-    print("\nCreating evolution summary")
     rows.sort(key=lambda r: -r['z'])
     z = np.array([r['z'] for r in rows])
 
@@ -109,15 +107,18 @@ def create_evolution_summary(rows):
                      f"{r['lambda3']:12.3e}")
     (Path(OUTPUT_DIR) / 'eigenvalue_stats.txt'
      ).write_text('\n'.join(lines) + '\n')
-    print(f"  Table written: {Path(OUTPUT_DIR) / 'eigenvalue_stats.txt'}")
 
 def main():
 
     # For this series script --snap restricts the run to ONE snapshot; the default
     # (no --snap) keeps the original behavior of processing the whole redshift series.
-    parser = make_parser("Hessian eigenvalue slice maps, statistics and evolution summary.", snap_default=None,
-                         snap_help="process only this snapshot (default: full snapshot series)")
+    parser = make_parser("Eigenvalues of the density's Hessian: slice maps and their change over redshift.", snap_default=None,
+                         snap_help="only this snapshot (default: all)")
+    add_series_arg(parser)
     args = parser.parse_args()
+    use_snaps(args)
+    global OUTPUT_DIR
+    OUTPUT_DIR = config.figures_path('eigenvalues', args.sim, grids_read(args))
 
     snapshot_items = snapshot_series(args)
     if args.snap is not None and snapshot_items[0][1] is None:   # not on config's ladder: the snapshot's own z
@@ -127,14 +128,10 @@ def main():
         except FileNotFoundError:
             z = None
         if z is None or not math.isfinite(z):
-            print(f"skipping snapshot {snap_id} (no {args.method} fields)")
+            print(f"  snapshot {snap_id}: {no_grids(args.method)}, left out")
             return
         snapshot_items = [(snap_id, z)]
 
-    print("Starting eigenvalue analysis")
-    print(f"Simulation: {args.sim} | method: {args.method}")
-    print(f"Output directory: {OUTPUT_DIR}")
-    print(f"Processing {len(snapshot_items)} snapshots")
 
     Path(OUTPUT_DIR).mkdir(parents=True, exist_ok=True)
 
@@ -148,7 +145,7 @@ def main():
         try:
             create_evolution_summary(rows)
         except Exception as e:
-            print(f"\nError creating evolution summary: {e}")
+            print(f"\nno evolution over redshift: {e}")
 
     report_series(processed_snapshots, len(snapshot_items), failed_snapshots)
 

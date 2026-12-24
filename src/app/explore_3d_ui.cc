@@ -4,6 +4,7 @@
 #include <QApplication>
 #include <QCheckBox>
 #include <QComboBox>
+#include <QDoubleSpinBox>
 #include <QElapsedTimer>
 #include <QFontMetrics>
 #include <QHBoxLayout>
@@ -13,6 +14,7 @@
 #include <QPushButton>
 #include <QSlider>
 #include <QSpinBox>
+#include <QStandardItemModel>
 #include <QThread>
 #include <QTableWidget>
 #include <QTimer>
@@ -26,7 +28,9 @@
 #include "../analysis/explore_contours.h"
 #include "../analysis/explore_slice.h"
 #include "../analysis/explore_view.h"
+#include "../analysis/machine.h"
 #include "../analysis/util.h"
+#include "../memory_budget.h"
 #include "explore_canvas.h"
 #include "explore_tab.h"
 #include "explore_voids_ui.h"
@@ -39,42 +43,25 @@ namespace ex = explore;
 namespace vol = explore::vol;
 namespace ct = explore::contours;
 namespace json = boost::json;
+namespace ps = explore::presets;
 
 namespace {
 QString qs(const std::string& s) { return QString::fromStdString(s); }
 std::string ss(const QString& s) { return s.toStdString(); }
 const char* const kAxes[3] = {"x", "y", "z"};
 constexpr double kMarkCells = 1.5;           // a void without an ellipsoid: a sphere of this many cells (its mark)
+constexpr double kOneVoidReach = 1.75;       // "Inside one void": the window's half side, in the void's radii
 constexpr int kSaveSide = 3000, kSaveMax = 8192;
 
-const char* kViewTip =
-    "Show the map's field in 3D: the whole box as a translucent volume (or on three planes), with the voids at their "
-    "true size. Drag to turn it, right-drag (or shift-drag) to move it, scroll to zoom. Click a void to inspect it; "
-    "double-click it (or Close up) to look at it from near.";
-const char* kStyleTip =
-    "Volume: the field as a translucent cloud, ray-marched: every ray samples the field once per cell length along "
-    "its own path, so the opacity is the same at every detail, angle and perspective. Planes: the map's slice and the "
-    "middle of the other two axes, at the grid's own resolution.";
-const char* kDetailTip =
-    "The volume's cells a side, at most: the grid is averaged over blocks of its cells (a 1024³ grid in blocks of 4³ "
-    "at 256³). A close-up's cube is read again at this detail. Drawn on the GPU where there is one (said below): at "
-    "rest every pixel, while turning the cube's half on a smaller picture.";
-const char* kPerspTip =
-    "Perspective: the box seen from an eye at a finite distance, its near side larger. Zooming in moves the eye into "
-    "the box toward what is under the cursor. Off: a parallel projection, every void a circle of its true size.";
-const char* kRangeTip =
-    "The shown range on the map's scale: below its low end a cell is transparent, from there the opacity rises to its "
-    "high end; the colour spans the same range. A density's range opens at ρ/ρ̄ = 1. A diverging field is shown by "
-    "|value|.";
-const char* kOpacityTip =
-    "How opaque the densest cells are: the opacity of a cell at the high end of the range, 1/128 of the window's side "
-    "thick. Each ray takes it over its own path: the same look at every detail, close-up and turn.";
-const char* kShadeTip =
-    "Light the volume by the field's gradient (a headlight): surfaces of equal value read as shapes. Off: the colours "
-    "as the transfer function gives them.";
-const char* kCloseTip =
-    "Look at the chosen void from near: the camera flies to it and the three planes pass through its centre, cut to a "
-    "cube around it at the grid's full resolution, read periodically across the box's faces.";
+std::string sentence(std::string t) {
+    if (!t.empty() && t[0] >= 'a' && t[0] <= 'z') t[0] = char(t[0] - 'a' + 'A');
+    return t;
+}
+
+const char* kViewTip = "Drag turns, right-drag moves, scroll zooms; double-click approaches a void";
+const char* kStyleTip = "Planes: the map's slice and two planes across it";
+const char* kRangeTip = "Transparent below the low end";
+const char* kOpacityTip = "Opacity at the high end of the range";
 
 std::string fmt(const char* f, double v) {
     char b[64];
@@ -88,14 +75,18 @@ struct Request3D {
     std::string style;
     int detail = vol::kDefaultDetail, want = vol::kDefaultDetail;
     std::string note;
+    std::string asked, stored_why;       // the map's derivative; why the volume is of the stored one instead
     view3d::V3 lo{}, hi{};
     std::array<int64_t, 3> index{};
     std::array<bool, 3> shown{true, true, true};
     std::string vkey;
+    ps::Request preset;                  // (id '': the map's field)
+    std::optional<std::pair<int64_t, std::string>> closed;       // the void closed up on, of which catalogue
 };
 
 struct Result3D {
     Request3D req;
+    std::shared_ptr<const ps::Built> built;      // a preset's
     std::shared_ptr<const vol::Prepared> prep;
     std::array<std::shared_ptr<Plane3D>, 3> planes;
     view3d::V3 lo{}, hi{};
@@ -218,28 +209,59 @@ View3DPanel::~View3DPanel() {
 }
 
 void View3DPanel::build(QVBoxLayout* v) {
-    auto* note = new QLabel(kViewTip);
-    note->setWordWrap(true);
-    v->addWidget(note);
     auto* row = new WrapRow;
     toggle_ = new QPushButton("Show in 3D");
     toggle_->setCheckable(true);
     toggle_->setToolTip(kViewTip);
     connect(toggle_, &QPushButton::toggled, this, [this](bool on) { show(on); });
     reset_ = new QPushButton("Reset view");
-    reset_->setToolTip("The first oblique look, the whole window in view");
     connect(reset_, &QPushButton::clicked, this, [this] { v3_->reset_view(); });
     style_ = new QComboBox;
     style_->addItem("volume", "volume");
     style_->addItem("planes", "planes");
     style_->setToolTip(kStyleTip);
     connect(style_, qOverload<int>(&QComboBox::currentIndexChanged), this, [this] { style_changed(); });
-    persp_ = new QCheckBox("perspective");
+    persp_ = new QCheckBox("Perspective");
     persp_->setChecked(true);
-    persp_->setToolTip(kPerspTip);
     connect(persp_, &QCheckBox::toggled, this, [this](bool on) { v3_->set_perspective(on); });
     for (auto* w : std::initializer_list<QWidget*>{toggle_, reset_, style_}) row->addWidget(w);
     v->addLayout(row);
+    row = new WrapRow;
+    row->addWidget(new QLabel("Preset"));
+    row->join();
+    preset_ = new QComboBox;
+    preset_->setSizeAdjustPolicy(QComboBox::AdjustToMinimumContentsLengthWithIcon);
+    preset_->setMinimumContentsLength(18);
+    preset_->addItem("The map's field", QString());
+    for (const auto& p : ps::all()) preset_->addItem(p.name, p.id);
+    connect(preset_, qOverload<int>(&QComboBox::currentIndexChanged), this, [this] { preset_changed(); });
+    connect(preset_, qOverload<int>(&QComboBox::activated), this, [this](int j) {
+        if (std::exchange(changed_to_, -1) == j || preset().empty()) return;
+        heavy_asked_.first.clear();              // (a No holds until a preset is chosen again)
+        if ((res_ && !(res_->built && !res_->req.preset.walls)) || busy_) return;
+        if (want_voids) want_voids(false);       // the same one again, which could not be shown: tried again
+        request();
+    });
+    row->addWidget(preset_, 1);
+    v->addLayout(row);
+    smoothing_box_ = new QWidget;
+    auto* sr = new QHBoxLayout(smoothing_box_);
+    sr->setContentsMargins(0, 0, 0, 0);
+    sr->addWidget(new QLabel("Smoothing"));
+    smoothing_ = new QDoubleSpinBox;
+    smoothing_->setDecimals(1);
+    smoothing_->setSingleStep(0.5);
+    smoothing_->setRange(0.1, 100);
+    smoothing_->setSuffix(" Mpc");
+    smoothing_->setKeyboardTracking(false);
+    connect(smoothing_, qOverload<double>(&QDoubleSpinBox::valueChanged), this, [this](double mpc) {
+        smooth_of_[ps::smoothing_name(preset())] = mpc;
+        request();
+    });
+    sr->addWidget(smoothing_);
+    sr->addStretch(1);
+    smoothing_box_->setVisible(false);
+    v->addWidget(smoothing_box_);
     row = new WrapRow;                    // (the perspective tick below: one row held the column wide)
     row->addWidget(persp_);
     v->addLayout(row);
@@ -248,10 +270,10 @@ void View3DPanel::build(QVBoxLayout* v) {
     planes_box_ = new QWidget;
     auto* pr = new QHBoxLayout(planes_box_);
     pr->setContentsMargins(0, 0, 0, 0);
+    pr->addWidget(new QLabel("Normal to"));
     for (int a = 0; a < 3; a++) {
         axes_[size_t(a)] = new QCheckBox(kAxes[a]);
         axes_[size_t(a)]->setChecked(true);
-        axes_[size_t(a)]->setToolTip(QString("The plane normal to ") + kAxes[a]);
         connect(axes_[size_t(a)], &QCheckBox::toggled, this, [this] { request(); });
         pr->addWidget(axes_[size_t(a)]);
     }
@@ -259,18 +281,20 @@ void View3DPanel::build(QVBoxLayout* v) {
     plane_opacity_->setRange(10, 100);
     plane_opacity_->setSingleStep(10);
     plane_opacity_->setValue(90);
-    plane_opacity_->setSuffix(" % opaque");
-    plane_opacity_->setToolTip("The planes' opacity: below 100 % a sphere behind a plane shows through it");
+    plane_opacity_->setSuffix("%");
     connect(plane_opacity_, qOverload<int>(&QSpinBox::valueChanged), this, [this](int val) {
         v3_->plane_opacity = val / 100.0;
         v3_->update();
     });
+    pr->addWidget(new QLabel("Opacity"));
     pr->addWidget(plane_opacity_);
     row->addWidget(planes_box_);
+    detail_label_ = new QLabel("Detail");
+    row->addWidget(detail_label_);
+    row->join();
     detail_ = new QComboBox;
-    for (int d : vol::kDetails) detail_->addItem(QString::number(d) + QString::fromUtf8("³ cells"), d);
+    for (int d : vol::kDetails) detail_->addItem(QString::number(d) + QString::fromUtf8("³"), d);
     detail_->setCurrentIndex(detail_->findData(vol::kDefaultDetail));
-    detail_->setToolTip(kDetailTip);
     connect(detail_, qOverload<int>(&QComboBox::currentIndexChanged), this, [this] { request(); });
     row->addWidget(detail_);
     v->addLayout(row);
@@ -279,7 +303,7 @@ void View3DPanel::build(QVBoxLayout* v) {
     auto* vb = new QVBoxLayout(volume_box_);
     vb->setContentsMargins(0, 0, 0, 0);
     row = new WrapRow;
-    row->addWidget(new QLabel("Shown from"));
+    row->addWidget(new QLabel("Range"));
     row->join();
     lo_ = new QSlider(Qt::Horizontal);
     hi_ = new QSlider(Qt::Horizontal);
@@ -312,17 +336,15 @@ void View3DPanel::build(QVBoxLayout* v) {
         apply_tf();
     });
     opacity_text_ = new QLabel;
-    opacity_text_->setMinimumWidth(QFontMetrics(opacity_text_->font()).horizontalAdvance("100 %") + 4);
+    opacity_text_->setMinimumWidth(QFontMetrics(opacity_text_->font()).horizontalAdvance("100%") + 4);
     row->addWidget(opacity_, 1);
     row->join();
     row->addWidget(opacity_text_);
-    shade_ = new QCheckBox("Shade");
-    shade_->setToolTip(kShadeTip);
+    shade_ = new QCheckBox("Shading");
     connect(shade_, &QCheckBox::toggled, this, [this] { apply_tf(); });
     row->addWidget(shade_);
-    default_ = new QPushButton("Default range");
-    default_->setToolTip("Back to the range the volume opened with (a density: from ρ/ρ̄ = 1 to its 99.9th percentile) "
-                         "and the default opacity");
+    default_ = new QPushButton("Reset range");
+    default_->setToolTip("Also resets the opacity");
     connect(default_, &QPushButton::clicked, this, [this] { tf_default(); });
     row->addWidget(default_);
     vb->addLayout(row);
@@ -334,30 +356,29 @@ void View3DPanel::build(QVBoxLayout* v) {
     void_ = new QComboBox;
     void_->setSizeAdjustPolicy(QComboBox::AdjustToMinimumContentsLengthWithIcon);
     void_->setMinimumContentsLength(18);
-    void_->setToolTip("The voids drawn, the largest first: choose one to inspect it");
     connect(void_, qOverload<int>(&QComboBox::activated), this, [this](int j) {
         const QVariant d = void_->itemData(j);
         if (d.isValid()) select(d.toLongLong());
     });
     row->addWidget(void_, 1);
     close_btn_ = new QPushButton("Close up");
-    close_btn_->setToolTip(kCloseTip);
     connect(close_btn_, &QPushButton::clicked, this, [this] {
         const QVariant d = void_->currentData();
         close_up(d.isValid() ? std::optional<int64_t>(d.toLongLong()) : std::nullopt);
     });
     back_ = new QPushButton("Whole box");
-    back_->setToolTip("Back from the close-up to the whole box (its planes where they were)");
     connect(back_, &QPushButton::clicked, this, [this] { whole_box(); });
     row->addWidget(close_btn_);
     row->addWidget(back_);
     v->addLayout(row);
     state_ = new QLabel;
     state_->setWordWrap(true);
+    state_->setVisible(false);
     v->addWidget(state_);
-    gpu_ = new QLabel;
+    gpu_ = new QLabel("Drawn by the processor: the GPU could not");
     gpu_->setWordWrap(true);
     gpu_->setStyleSheet("color: gray;");
+    gpu_->setVisible(false);
     v->addWidget(gpu_);
     ticker_ = new QTimer(this);
     ticker_->setInterval(200);
@@ -368,24 +389,31 @@ void View3DPanel::build(QVBoxLayout* v) {
         }
         const int64_t total = progress_->total, done = progress_->done;
         const std::string stage = progress_->get_stage();
-        std::string text;
-        if (stage == "colouring") text = "colouring the volume…";
-        else if (stage == "computing") text = "computing the field from the velocity: " + std::to_string(done) + " of " + std::to_string(total);
-        else if (stage == "reading" && total > 0) text = "reading the mean-field grid: " + fmt("%.0f", 100.0 * double(done) / double(total)) + " %";
-        else if (total > 0) text = "averaging the grid to the volume: " + fmt("%.0f", 100.0 * double(done) / double(total)) + " %";
-        if (text.empty()) return;
-        if (close_) text += " (the close-up's cube)";
-        state_->setText(qs(text));
-        if (!v3_->volume()) {
+        const bool made = inflight_ && !inflight_->preset.id.empty() && !stage.empty() && stage != "averaging" && stage != "colouring";
+        if (stage != "colouring" && !made && total <= 0) return;
+        const std::string pct = total > 0 ? fmt("%.0f%%", 100.0 * double(done) / double(total)) : "";
+        const std::string text = made ? sentence(stage) + (pct.empty() ? "…" : ": " + pct)       // (a preset's own steps)
+                                 : stage == "colouring" ? "Colouring the volume…"
+                                 : stage == "computing" ? "Computing the field: " + pct : "Reading the grid: " + pct;
+        if (v3_->volume()) {
+            say(text);
+        } else {                              // (nothing drawn yet: said in the picture's place)
             v3_->message = qs(text);
             v3_->update();
         }
     });
 }
 
+// the line under the controls: only what is wrong or reduced, and a new volume's progress while the one before is shown
+void View3DPanel::say(std::string t) {
+    t = sentence(t);
+    state_->setText(qs(t));
+    state_->setVisible(!t.empty());
+}
+
 std::string View3DPanel::applicable(const ex::OutputSet* o) {
     if (!o) return "no output shown";
-    if (o->dim != 3) return "only for 3D grids";
+    if (o->dim != 3) return "it needs a 3D output";
     return "";
 }
 
@@ -395,24 +423,20 @@ void View3DPanel::buttons() {
     const auto c = context ? context() : std::nullopt;
     const std::string why = applicable(c ? c->out.get() : nullptr);
     toggle_->setEnabled(why.empty() || shown_);
-    toggle_->setToolTip(why.empty() ? kViewTip : qs("The 3D view: " + why + "."));
-    const auto vs = voids ? voids() : std::nullopt;
+    toggle_->setToolTip(why.empty() ? kViewTip : qs("No 3D view: " + why));
     close_btn_->setEnabled(shown_ && void_->currentData().isValid());
     back_->setEnabled(shown_ && close_.has_value());
     reset_->setEnabled(shown_);
-    std::string g;
-    if (VolumeGpu* gpu = VolumeGpu::get()) g = "the volume is drawn on the GPU (" + gpu->backend() + ", " + gpu->device() + ")";
-    else g = "the volume is drawn by the CPU: " + VolumeGpu::why_not();
-    if (!v3_->gpu_note().empty()) g = "the volume is drawn by the CPU: " + v3_->gpu_note();
-    gpu_->setText(qs(g));
-    (void)vs;
+    const bool gpu = VolumeGpu::get() && v3_->gpu_note().empty();
+    gpu_->setVisible(shown_ && volume_style() && !gpu);
 }
 
 void View3DPanel::sync() {
     const auto c = context ? context() : std::nullopt;
+    list_presets(c ? c->out : nullptr);
     if (shown_ && !applicable(c ? c->out.get() : nullptr).empty()) {
         show(false);
-        if (status) status("the 3D view is for 3D grids: back to the map");
+        if (status) status("Back to the map: this output is not 3D");
     }
     buttons();
 }
@@ -422,6 +446,7 @@ void View3DPanel::show(bool on) {
     if (on && !applicable(c ? c->out.get() : nullptr).empty()) on = false;
     if (on != shown_) {
         if (on) {
+            if (opening) opening();
             shown_ = true;
             refit_ = true;
             view_->canvas->setVisible(false);
@@ -429,13 +454,16 @@ void View3DPanel::show(bool on) {
             view_->streams->setVisible(false);
             view_->answer->setText("");
             view_->readout->setText(" ");
-            v3_->message = volume_style() ? "averaging the grid…" : "reading the planes…";
+            v3_->message = volume_style() ? "Reading the grid…" : "Reading the planes…";
+            if (map_left) map_left();
             follow();
         } else {
             shown_ = false;
-            if (progress_) progress_->cancel = true;
+            if (want_voids) want_voids(false);
+            drop_request();
             v3_->set_volume(nullptr, v3_->lo(), v3_->hi());
             res_.reset();
+            say("");
             v3_->setVisible(false);
             view_->canvas->setVisible(true);
             view_->readout->setText(" ");
@@ -449,31 +477,172 @@ void View3DPanel::show(bool on) {
     buttons();
 }
 
+std::optional<std::pair<Ctx3D, int>> View3DPanel::drawn() const {
+    if (!shown_ || !res_) return std::nullopt;
+    return std::pair{res_->req.c, res_->prep ? res_->req.detail : 0};
+}
+
+std::vector<std::string> View3DPanel::preset_drawn() const {
+    const auto* p = shown_ && res_ && res_->built ? ps::find(res_->req.preset.id) : nullptr;
+    if (!p) return {};
+    std::string name = p->name;
+    name.erase(std::remove(name.begin(), name.end(), ','), name.end());
+    std::vector<std::string> out{name};
+    if (res_->built->smoothing > 0) out.push_back("smooth" + fmt("%g", res_->built->smoothing) + "Mpc");
+    if (const auto& c = res_->req.closed) {
+        const auto vs = voids ? voids() : std::nullopt;
+        out.push_back(!vs || vs->key == c->second ? "void" + std::to_string(c->first) : "close-up");
+    }
+    return out;
+}
+
+// the close-up's void is still a row of the voids shown (another smoothing's have other rows)
+bool View3DPanel::closed_named() const {
+    const auto vs = voids ? voids() : std::nullopt;
+    return close_ && (!vs || vs->key == close_->key);
+}
+
 std::pair<view3d::V3, view3d::V3> View3DPanel::window(const ex::OutputSet& o) const {
     if (close_) return {close_->lo, close_->hi};
     const auto l = o.lo(), len = o.length();
     return {{l[0], l[1], l[2]}, {l[0] + len[0], l[1] + len[1], l[2] + len[2]}};
 }
 
+// ------------------------------------------------------------------------------------------------- the presets
+std::string View3DPanel::preset() const { return ss(preset_->currentData().toString()); }
+
+void View3DPanel::list_presets(const std::shared_ptr<const ex::OutputSet>& o) {
+    const auto [chosen, roots] = o && ics ? ics(*o) : std::pair<std::string, std::vector<std::string>>{};
+    if (presets_listed_ && o == presets_of_ && chosen == presets_ics_) return;     // (a refresh makes new outputs)
+    presets_listed_ = true, presets_of_ = o, presets_ics_ = chosen;
+    auto* model = qobject_cast<QStandardItemModel*>(preset_->model());
+    for (int j = 1; j < preset_->count(); j++) {
+        const auto* p = ps::find(ss(preset_->itemData(j).toString()));
+        const std::string why = ps::why_not(p->id, o, chosen, roots);
+        preset_->setItemText(j, qs(p->name + (why.empty() ? "" : " (" + why + ")")));
+        if (model && model->item(j)) model->item(j)->setEnabled(why.empty());
+    }
+}
+
+bool View3DPanel::fits(const std::shared_ptr<const ex::OutputSet>& o) const {
+    const auto [chosen, roots] = o && ics ? ics(*o) : std::pair<std::string, std::vector<std::string>>{};
+    return preset().empty() || ps::why_not(preset(), o, chosen, roots).empty();
+}
+
+// the preset's picture is still there, the sliders are the map's field's again
+bool View3DPanel::left_behind() const { return res_ && res_->built && !own_; }
+
+void View3DPanel::own_look(bool keep) {
+    if (keep == own_.has_value()) return;
+    if (keep) {
+        own_ = Look{opacity_->value(), shade_->isChecked(), tf_};
+        return;
+    }
+    const QSignalBlocker a(opacity_), b(shade_);
+    opacity_->setValue(own_->opacity);
+    shade_->setChecked(own_->shade);
+    tf_ = own_->tf;
+    own_.reset();
+    if (!shown_) apply_tf();
+}
+
+void View3DPanel::leave_preset() {
+    if (preset().empty()) return;
+    {
+        const QSignalBlocker b(preset_);
+        preset_->setCurrentIndex(0);
+    }
+    preset_was_.clear();
+    own_look(false);
+    smoothing_box_->setVisible(false);
+    if (want_voids) want_voids(false);
+    if (restyled) restyled();
+}
+
+void View3DPanel::preset_changed() {
+    const auto *p = ps::find(preset()), *was = ps::find(preset_was_);
+    preset_was_ = preset();
+    changed_to_ = preset_->currentIndex();
+    heavy_asked_.first.clear();
+    own_look(p != nullptr);
+    if (!p) smoothing_box_->setVisible(false);
+    if (was && was->close_up && close_) {        // back from its close-up
+        close_.reset();
+        index_ = box_index_;
+        refit_ = true;
+    }
+    if (p && !volume_style()) {
+        const QSignalBlocker b(style_);
+        style_->setCurrentIndex(style_->findData("volume"));
+        style_changed();
+    }
+    if (p && !shown_) {
+        show(true);
+        return;
+    }
+    if (want_voids) want_voids(shown_ && p && p->voids);
+    if (restyled) restyled();
+    request();
+}
+
+ps::Request View3DPanel::preset_request(const std::shared_ptr<const ex::OutputSet>& o) const {
+    ps::Request r;
+    r.id = preset();
+    r.out = o;
+    std::tie(r.lo, r.hi) = window(*o);
+    if (ics) std::tie(r.ics, r.ic_roots) = ics(*o);
+    if (const auto it = smooth_of_.find(ps::smoothing_name(r.id)); it != smooth_of_.end()) r.smoothing = it->second;
+    if (const auto* p = ps::find(r.id); p && p->voids)
+        if (const auto vs = voids ? voids() : std::nullopt) {
+            r.voids = vs->cat;
+            if (close_ && close_->key == vs->key) r.row = close_->row;      // (a row of that catalogue)
+        }
+    if (r.smoothing > 0)
+        if (const auto range = ps::smoothing_of(r)) r.smoothing = std::max(r.smoothing, range->least);
+    return r;
+}
+
 void View3DPanel::follow() {
     if (!shown_ || !context) return;
     const auto c = context();
     if (!c || !c->out) return;
+    list_presets(c->out);
     if (!out_ || out_->root != c->out->root || out_->n != c->out->n) {
         out_ = c->out;
+        v3_->unit = out_->box ? "Mpc" : "cells";
         close_.reset();
         index_ = {c->out->n / 2, c->out->n / 2, c->out->n / 2};
         refit_ = true;
+        if (restyled) restyled();
     }
+    out_ = c->out;                               // (read again by a refresh: with the grids it has now)
     if (!close_) index_[size_t(c->axis)] = c->index;
     request();
 }
 
+std::pair<std::string, std::string> View3DPanel::derivative_for(const Ctx3D& c) {
+    // (decided once for the field shown: a change of colours or a turn asks nothing again)
+    for (const Request3D* q : {waiting_.get(), busy_ ? inflight_.get() : nullptr, res_ ? &res_->req : nullptr})
+        if (q && q->style == "volume" && q->c.out == c.out && q->c.field == c.field && q->c.component == c.component &&
+            q->asked == c.gradient)
+            return {q->c.gradient, q->stored_why};
+    const ex::OutputSet& o = *c.out;
+    if (!vol::computed_field(o, c.field, c.gradient)) return {c.gradient, ""};
+    std::string why = vol::computed_why_not(o, c.field, c.component, c.gradient);
+    const double need = vol::computed_bytes(o, c.field);
+    if (why.empty() && !vol::computed_kept(o, c.field, c.component) &&
+        need > available_memory_bytes() + vol::computed_freed() - memory_budget::kHeadroom &&
+        !heavy_ok(owner_, "3D volume", need / gb::kMemory, nullptr))
+        why = "not computed beside the run";
+    if (why.empty()) return {c.gradient, ""};
+    return {o.has(c.field) ? "stored" : "", why};
+}
+
 std::pair<int, std::string> View3DPanel::detail_for(const ex::OutputSet& o, const view3d::V3& lo, const view3d::V3& hi) {
     const int want = detail_->currentData().toInt();
-    if (res_ && res_->req.style == "volume" && res_->req.want == want && res_->req.c.out.get() == &o &&
-        res_->req.lo == lo && res_->req.hi == hi)
-        return {res_->req.detail, res_->req.note};
+    for (const Request3D* q : {waiting_.get(), busy_ ? inflight_.get() : nullptr, res_ ? &res_->req : nullptr})
+        if (q && q->style == "volume" && q->want == want && q->c.out.get() == &o && q->lo == lo && q->hi == hi)
+            return {q->detail, q->note};
     const double need = vol::need_bytes(vol::window_shape(o, lo, hi, want)) + double(v3_->gpu_bytes());
     if (need <= 1e9) return {want, ""};
     auto fitting = [&](double room) {
@@ -484,16 +653,56 @@ std::pair<int, std::string> View3DPanel::detail_for(const ex::OutputSet& o, cons
     };
     const double free = available_memory_bytes();
     const double held = res_ && res_->prep ? double(res_->prep->bytes()) : 0.0;
-    if (free > 0 && need > free - 2e9 + held) {
-        const int d = fitting(free - 2e9 + held);
-        return {d, std::to_string(want) + "³ would need " + fmt("%.1f", need / 1e9) + " GB with " + fmt("%.1f", free / 1e9) +
-                       " GB free: " + std::to_string(d) + "³ instead"};
-    }
-    if (!heavy_ok(owner_, "3D volume", "A " + std::to_string(want) + "³ volume in the 3D view", need / 1e9, nullptr, status)) {
-        const int d = fitting(1e9);
-        return {d, "a DTFE run is going: " + std::to_string(d) + "³ instead of " + std::to_string(want) + "³"};
-    }
+    auto instead = [&](int d, const char* why) {
+        return std::pair{d, std::to_string(d) + "³ instead of " + std::to_string(want) + "³" + why};
+    };
+    if (free > 0 && need > free - 2e9 + held) return instead(fitting(free - 2e9 + held), ": memory is short");
+    if (!heavy_ok(owner_, "3D volume", need / gb::kMemory, nullptr)) return instead(fitting(1e9), " beside the run");
     return {want, ""};
+}
+
+// the Planes style switched to by the view itself, the reason said beside the planes (a 1024³ divergence showed nothing
+// but a message before)
+void View3DPanel::planes_only(const Ctx3D& c, const std::string& why) {
+    style_->blockSignals(true);
+    style_->setCurrentIndex(style_->findData("planes"));
+    style_->blockSignals(false);
+    style_changed();
+    style_note_ = "planes only: " + why;
+    style_note_field_ = c.field;
+}
+
+// the request under way is no longer wanted
+void View3DPanel::drop_request() {
+    if (progress_) progress_->cancel = true;
+    ++serial_;
+    busy_ = false;
+    waiting_.reset();
+    ticker_->stop();
+}
+
+// nothing to show: said in the view's place, under the preset's name
+void View3DPanel::say_nothing(const std::string& why, const Request3D& q) {
+    v3_->set_volume(nullptr, v3_->lo(), v3_->hi());
+    res_.reset();
+    v3_->message = qs(sentence(why));
+    say("");
+    if (const auto* p = ps::find(q.preset.id.empty() ? preset() : q.preset.id); p && q.c.out) {
+        Ctx3D c = q.c;
+        c.label = p->name, c.component.clear();
+        title(c, "");
+        view_->colorbar->clear();
+        view_->colorbar->setToolTip(QString());
+    }
+    v3_->update();
+}
+
+// why there are no voids yet, in the words of the 3D view: there is no tick here
+std::string View3DPanel::void_words() const {
+    std::string t = void_state ? void_state() : "";
+    if (t.empty()) return "finding the voids…";
+    if (const size_t at = t.find(": tick"); at != std::string::npos) t = t.substr(0, at) + ": choose the preset again";
+    return t;
 }
 
 void View3DPanel::request() {
@@ -504,36 +713,98 @@ void View3DPanel::request() {
     q->c = *c;
     q->style = volume_style() ? "volume" : "planes";
     std::tie(q->lo, q->hi) = window(*c->out);
+    if (close_) q->closed = {close_->row, close_->key};
     q->index = index_;
     for (int a = 0; a < 3; a++) q->shown[size_t(a)] = axes_[size_t(a)]->isChecked();
-    if (q->style == "volume") {
-        if (const std::string why = vol::computed_why_not(*c->out, c->field); !why.empty()) {   // choice 48's limits
-            // the Planes style shows it: switched to by itself, the reason said beside the planes (a 1024³ divergence
-            // showed nothing but a message before)
-            if (const int j = style_->findData("planes"); j >= 0) {
-                style_->blockSignals(true);
-                style_->setCurrentIndex(j);
-                style_->blockSignals(false);
-                style_changed();
-                std::string w = why;                // (the Planes style is on now: not "the Planes style shows it")
-                if (const auto at = w.find(" (the Planes style shows it)"); at != std::string::npos) w.erase(at);
-                style_note_ = "no volume of " + c->label + ": " + w;
-                style_note_field_ = c->field;
+    const auto* p = ps::find(preset());
+    auto cannot = [&](const std::string& why) {
+        drop_request();
+        say_nothing(why, *q);
+    };
+    if (p) {
+        q->preset = preset_request(c->out);
+        const std::string why_not = ps::why_not(p->id, c->out, q->preset.ics, q->preset.ic_roots);
+        const auto range = why_not.empty() ? ps::smoothing_of(q->preset) : std::nullopt;
+        smoothing_box_->setVisible(range.has_value());
+        if (range) {
+            const QSignalBlocker b(smoothing_);
+            smoothing_->setMinimum(range->least);
+            smoothing_->setValue(q->preset.smoothing > 0 ? q->preset.smoothing : range->value);
+        }
+        if (!why_not.empty()) {
+            cannot(std::string(p->name) + ": " + why_not);
+            return;
+        }
+        if (want_voids) want_voids(p->voids);
+        if (p->voids && !q->preset.voids) q->preset = preset_request(c->out);        // (kept: there at once)
+        if (p->voids && !q->preset.voids) {
+            cannot(void_words());
+            return;                              // voids_changed asks again
+        }
+        if (p->close_up) {                       // the void closed up on, else the one inspected, else the largest
+            const auto vs = voids();
+            std::optional<int64_t> row;
+            if (close_ && close_->key == vs->key) {
+                if (!close_->one) row = close_->row;         // (in the preset's own window)
+            } else {
+                if (close_) index_ = box_index_, close_.reset();     // (of another catalogue)
+                row = vs->picked;
+                if (!row)
+                    if (const auto top = ps::largest_voids(*vs->cat, 1); !top.empty()) row = top[0];
+                if (!row) {
+                    cannot("no voids here");
+                    return;
+                }
+            }
+            if (row) {
+                if (!close_up(row)) cannot("no voids here");         // (else it has asked again, with its window)
                 return;
             }
-            if (progress_) progress_->cancel = true;
-            res_.reset();
-            v3_->set_volume(nullptr, q->lo, q->hi);
-            v3_->message = qs("No volume of this field: " + why + ".");
-            v3_->update();
-            state_->setText("");
-            view_->title->setText(qs("<b>" + c->label + "</b> — " + c->out->title + " — 3D: no volume of this field"));
-            return;
         }
         q->want = detail_->currentData().toInt();
         std::tie(q->detail, q->note) = detail_for(*c->out, q->lo, q->hi);
+        q->preset.detail = q->detail;
+        q->c.label = p->name, q->c.component.clear(), q->c.cmap.clear(), q->c.gradient = "stored";
+        q->c.symmetric = q->c.contours = false, q->c.log = true;
+        auto there = [&] {                       // shown or on its way
+            q->vkey = ps::key_of(q->preset);
+            if (res_ && res_->req.vkey == q->vkey && res_->prep) {
+                if (busy_) drop_request();
+                if (!tf_ || tf_->of != "preset|" + q->preset.id) volume_shown();     // (back before the map's field was there)
+                else apply_tf();
+                return true;
+            }
+            return under_way(q->vkey);
+        };
+        if (there()) return;
+        if (const double need = ps::need_bytes(q->preset); need > 0) {
+            // (asked once for each choice of a preset; a No ends with the run)
+            const std::string of = ps::smoothing_name(p->id) + "|" + c->out->root + "|" + fmt("%g", q->preset.smoothing);
+            if (heavy_asked_.first != of || (!heavy_asked_.second && machine::dtfe_processes().runs.empty())) {
+                const bool yes = heavy_ok(owner_, "Caustic skeleton", need / gb::kMemory, nullptr);
+                heavy_asked_ = {of, yes};
+            }
+            if (!heavy_asked_.second && !p->close_up) {
+                cannot(std::string(p->name) + ": not made beside the run");
+                return;
+            }
+            q->preset.walls = heavy_asked_.second;
+            if (!q->preset.walls && there()) return;
+        }
+    } else if (q->style == "volume") {
+        smoothing_box_->setVisible(false);
+        const auto [gradient, why] = derivative_for(*c);
+        if (gradient.empty()) {          // the planes show it: switched to by itself, the reason said beside them
+            planes_only(*c, why);
+            return;
+        }
+        q->asked = c->gradient, q->stored_why = why;
+        const std::string family = c->out->gradient_family(c->field, gradient);
+        if (gradient != c->gradient) q->c.gradient = gradient, q->c.label = c->out->field_label(c->field, family);
+        q->want = detail_->currentData().toInt();
+        std::tie(q->detail, q->note) = detail_for(*c->out, q->lo, q->hi);
         std::ostringstream k;
-        k << c->out->root << "|" << c->field << "|" << c->component << "|" << c->log << "|" << q->lo[0] << "," << q->lo[1]
+        k << c->out->root << "|" << c->field << "|" << family << "|" << c->component << "|" << c->log << "|" << q->lo[0] << "," << q->lo[1]
           << "," << q->lo[2] << "|" << q->hi[0] << "," << q->hi[1] << "," << q->hi[2] << "|" << q->detail;
         q->vkey = k.str();
         if (res_ && res_->req.vkey == q->vkey && res_->prep) {      // the volume shown: recoloured only
@@ -542,36 +813,64 @@ void View3DPanel::request() {
             res_->req.c.contour_detail = c->contour_detail;
             res_->req.c.scalar_dataset = c->scalar_dataset;
             res_->req.note = q->note;
+            res_->req.asked = q->asked, res_->req.stored_why = why;
+            if (busy_) drop_request();
             apply_tf();
             return;
         }
-        if (busy_ && inflight_ && inflight_->vkey == q->vkey) return;
-        if (vol::computed_field(*c->out, c->field) && !vol::computed_kept(*c->out, c->field, c->component)) {
-            const double gb = vol::computed_bytes(*c->out, c->field) / 1e9;
-            if (!heavy_ok(owner_, "3D volume", "Computing " + c->label + " over the whole grid for the 3D view", gb, nullptr, status))
-                return;
-        }
+        if (under_way(q->vkey)) return;
     }
-    // the worker: the one before cancelled and joined (it stops within a row), this one started
-    if (progress_) progress_->cancel = true;
-    if (worker_.joinable()) worker_.join();
+    if (!res_ && q->style == "volume") {         // (no picture yet: the name of what is being made)
+        title(q->c, "");
+        view_->colorbar->clear();
+        view_->colorbar->setToolTip(QString());
+    }
+    // one worker at a time: the one under way is told to stop, and this starts when it has (waiting for it here would
+    // hold the window)
+    if (running_) {
+        progress_->cancel = true;
+        ++serial_;
+        busy_ = true;
+        waiting_ = q;
+        return;
+    }
+    start(q);
+}
+
+// the volume of this key is being made, or is next
+bool View3DPanel::under_way(const std::string& vkey) const {
+    const Request3D* q = waiting_ ? waiting_.get() : inflight_.get();
+    return busy_ && q && q->style == "volume" && q->vkey == vkey;
+}
+
+void View3DPanel::start(std::shared_ptr<Request3D> q) {
     const uint64_t serial = ++serial_;
     auto prog = std::make_shared<vol::Progress>();
     progress_ = prog;
     inflight_ = q;
     busy_ = true;
     if (q->style == "volume") ticker_->start();
+    running_ = true;
     worker_ = std::thread([this, q, prog, serial] {
         std::shared_ptr<Result3D> r;
         std::string why;
         bool cancelled = false;
         try {
-            if (q->style == "volume") {
+            if (!q->preset.id.empty()) {
                 r = std::make_shared<Result3D>();
                 r->req = *q;
-                auto p = vol::prepared_hit(*q->c.out, q->c.field, q->c.component, q->lo, q->hi, q->detail, q->c.log);
+                r->built = ps::build(q->preset, prog.get());
+                r->prep = r->built->volume;
+                r->req.c.log = r->prep->log;
+                r->lo = r->prep->lo, r->hi = r->prep->hi;
+            } else if (q->style == "volume") {
+                r = std::make_shared<Result3D>();
+                r->req = *q;
+                auto p = vol::prepared_hit(*q->c.out, q->c.field, q->c.component, q->lo, q->hi, q->detail, q->c.log,
+                                           q->c.gradient);
                 if (!p) {
-                    const auto avg = vol::average_window(q->c.out, q->c.field, q->c.component, q->lo, q->hi, q->detail, prog.get());
+                    const auto avg = vol::average_window(q->c.out, q->c.field, q->c.component, q->lo, q->hi, q->detail, prog.get(),
+                                                         q->c.gradient);
                     prog->set_stage("colouring");
                     p = vol::prepare(avg, q->c.log, prog.get());
                 }
@@ -587,6 +886,12 @@ void View3DPanel::request() {
         }
         if (prog->cancel) cancelled = true;
         QMetaObject::invokeMethod(this, [this, serial, r, why, cancelled] {
+            running_ = false;
+            worker_.join();                      // (at its end)
+            if (auto next = std::exchange(waiting_, nullptr)) {
+                start(next);
+                return;
+            }
             if (r && why.empty() && !cancelled) served(serial, r);
             else failed(serial, why, cancelled);
         }, Qt::QueuedConnection);
@@ -599,6 +904,11 @@ void View3DPanel::failed(uint64_t serial, const std::string& why, bool cancelled
     ticker_->stop();
     if (cancelled || !shown_) return;
     const bool volume = inflight_ && inflight_->style == "volume";
+    const auto* p = inflight_ ? ps::find(inflight_->preset.id) : nullptr;
+    if (p) {
+        say_nothing(std::string(p->name) + ": " + why, *inflight_);
+        return;
+    }
     v3_->message = qs("Could not read the " + std::string(volume ? "volume" : "planes") + ": " + why);
     if (volume) {
         v3_->set_volume(nullptr, v3_->lo(), v3_->hi());
@@ -606,7 +916,7 @@ void View3DPanel::failed(uint64_t serial, const std::string& why, bool cancelled
     } else {
         v3_->set_scene({}, v3_->lo(), v3_->hi());
     }
-    state_->setText(v3_->message);
+    say("");
 }
 
 void View3DPanel::served(uint64_t serial, std::shared_ptr<Result3D> r) {
@@ -615,7 +925,7 @@ void View3DPanel::served(uint64_t serial, std::shared_ptr<Result3D> r) {
     ticker_->stop();
     const auto c = context ? context() : std::nullopt;
     if (!shown_ || !c || !c->out || c->out->root != r->req.c.out->root || r->req.style != (volume_style() ? "volume" : "planes") ||
-        r->req.c.field != c->field)
+        r->req.preset.id != preset() || (r->req.preset.id.empty() && r->req.c.field != c->field))
         return;
     res_ = r;
     if (r->req.style == "volume") volume_shown();
@@ -638,34 +948,46 @@ void View3DPanel::planes_shown() {
         for (size_t k = 0; k < r.marks_of->size() && k < r.mark_rgb.size(); k++)
             marks.emplace_back((*r.marks_of)[k], QColor::fromRgbF(float(r.mark_rgb[k][0]), float(r.mark_rgb[k][1]),
                                                                   float(r.mark_rgb[k][2])));
-    view_->colorbar->set(ex::lut(q.c.cmap), r.vrange.first, r.vrange.second, qs(screen_bar_label(bar, q.c.log)), q.c.log,
+    view_->colorbar->set(q.c.cmap, r.vrange.first, r.vrange.second, qs(screen_bar_label(bar, q.c.log)), q.c.log,
                          r.nodata, marks);
-    view_->colorbar->setToolTip(QString());
-    const std::string unit = o.box ? "Mpc" : "cells";
-    std::string planes;
+    std::string planes, note;
     int stride = 1;
     for (int a = 0; a < 3; a++)
         if (const auto& pl = r.planes[size_t(a)]) {
             planes += (planes.empty() ? "" : ", ") + std::string(kAxes[a]) + " = " + fmt("%.2f", pl->pos);
             stride = std::max(stride, pl->stride);
         }
-    const std::string where = close_ ? "close-up on void " + std::to_string(close_->row) : "the whole box";
-    view_->title->setText(qs("<b>" + q.c.label + ex::component_suffix(q.c.component) + "</b> — " + o.title + " — 3D, " +
-                             where + (planes.empty() ? ": no plane shown" : ": planes " + planes + " " + unit)));
-    state_->setText(qs((planes.empty() ? std::string("no plane ticked") : "planes " + planes + " " + unit) +
-                       (stride > 1 ? " · every " + std::to_string(stride) + "th cell shown" : "") +
-                       (!style_note_.empty() && style_note_field_ == q.c.field ? " · " + style_note_ : "")));
+    title(q.c, planes.empty() ? "" : planes + (o.box ? " Mpc" : " cells"));
+    auto add = [&](const std::string& t) { note += (note.empty() ? "" : " · ") + t; };
+    if (planes.empty()) add("no plane ticked");
+    if (stride > 1) add("one cell in " + std::to_string(stride) + " drawn");
+    if (!style_note_.empty() && style_note_field_ == q.c.field) add(style_note_);
+    say(note);
     build_voids();
+}
+
+void View3DPanel::title(const Ctx3D& c, const std::string& planes) {
+    view_->title->setText(qs("<b>" + c.label + ex::component_suffix(c.component) + "</b> · 3D" +
+                             (closed_named() ? " · void " + std::to_string(close_->row) : close_ ? " · close-up" : "") + (planes.empty() ? "" : " · " + planes)));
 }
 
 void View3DPanel::volume_shown() {
     const auto& r = *res_;
     const auto& q = r.req;
+    const ps::Built* b = r.built.get();
+    v3_->set_shapes(b ? b->scene : nullptr);
     v3_->set_volume(r.prep, r.lo, r.hi);
-    const std::string of = q.c.field + "|" + q.c.component + "|" + (q.c.log ? "log" : "lin") + "|" + (q.c.symmetric ? "sym" : "");
+    const std::string of = b ? "preset|" + q.preset.id : q.c.field + "|" + q.c.out->gradient_family(q.c.field, q.c.gradient) + "|" + q.c.component + "|" + (q.c.log ? "log" : "lin") + "|" + (q.c.symmetric ? "sym" : "");
     if (!tf_ || tf_->of != of) {
-        const auto [lo, hi] = vol::default_range(*r.prep, q.c.field, q.c.symmetric);
-        tf_ = Tf{of, lo, hi};
+        const auto kept = ranges_.find(of);
+        tf_ = Tf{of, 0, 1};
+        if (kept != ranges_.end()) std::tie(tf_->lo, tf_->hi) = kept->second;
+        else tf_whole();
+        if (b) {
+            const QSignalBlocker s1(opacity_), s2(shade_);
+            opacity_->setValue(opacity_position(b->look.opacity));
+            shade_->setChecked(b->look.shade);
+        }
     }
     sliders();
     apply_tf();
@@ -681,6 +1003,7 @@ std::pair<double, double> View3DPanel::span() const {
     if (!res_ || !res_->prep) return {0.0, 1.0};
     const auto [a, b] = res_->prep->qrange;
     if (res_->req.c.symmetric) return {0.0, std::max({std::abs(a), std::abs(b), 1e-30})};
+    if (const auto* named = ex::named_colours(res_->req.c.cmap)) return named->range();
     return {a, b};
 }
 
@@ -705,16 +1028,20 @@ double View3DPanel::opacity_value() const {
 }
 
 QString View3DPanel::value_text(double s) const {
+    if (const auto* named = res_ ? ex::named_colours(res_->req.c.cmap) : nullptr)
+        return QString::number(std::clamp<int>(int(std::lround(s)), 0, int(named->names.size()) - 1));
     const bool log = res_ && res_->req.c.log;
     return qs(fmt("%.3g", log ? std::pow(10.0, s) : s));
 }
 
 void View3DPanel::tf_moved(QSlider* mover) {
+    if (left_behind()) return;
     if (!tf_ || !res_ || !res_->prep) {
         apply_tf();
         return;
     }
-    const auto [a, b] = span();
+    const auto ends = span();
+    const double a = ends.first, b = ends.second;
     int lk = lo_->value(), hk = hi_->value();
     const bool pushed = lk >= hk;
     if (pushed) {                                // pushed against each other: the one not moved gives way
@@ -732,35 +1059,76 @@ void View3DPanel::tf_moved(QSlider* mover) {
     auto value = [&](int k, QSlider* sl) { return a + double(k) / sl->maximum() * (b - a); };
     if (mover != hi_ || pushed) tf_->lo = value(lk, lo_);
     if (mover == hi_ || pushed) tf_->hi = value(hk, hi_);
+    if (!res_->built) ranges_[tf_->of] = {tf_->lo, tf_->hi};        // (a preset starts with its own)
     apply_tf();
 }
 
+// the transfer function's range at the start: a preset's, a class map's whole range, else the volume's own
+void View3DPanel::tf_whole() {
+    if (const ps::Built* b = res_->built.get()) {
+        tf_->lo = b->look.lo, tf_->hi = b->look.hi;
+        return;
+    }
+    const Ctx3D& c = res_->req.c;
+    const auto* named = ex::named_colours(c.cmap);
+    std::tie(tf_->lo, tf_->hi) = named ? named->range() : vol::default_range(*res_->prep, c.field, c.symmetric);
+}
+
 void View3DPanel::tf_default() {
-    if (!res_ || !res_->prep) return;
-    const auto [lo, hi] = vol::default_range(*res_->prep, res_->req.c.field, res_->req.c.symmetric);
-    tf_->lo = lo, tf_->hi = hi;
+    if (left_behind()) return;
+    if (!res_ || !res_->prep || !tf_) return;
+    const ps::Built* b = res_->built.get();
+    tf_whole();
+    ranges_.erase(tf_->of);
     sliders();
     opacity_->blockSignals(true);
-    opacity_->setValue(opacity_position(vol::kDefaultOpacity));
+    opacity_->setValue(opacity_position(b ? b->look.opacity : vol::kDefaultOpacity));
     opacity_->blockSignals(false);
     apply_tf();
 }
 
 void View3DPanel::apply_tf() {
     const double opacity = opacity_value(), pct = 100.0 * opacity;
-    opacity_text_->setText(qs(pct >= 10 ? fmt("%.0f %%", pct) : fmt("%.2g %%", pct)));
+    opacity_text_->setText(qs(pct >= 10 ? fmt("%.0f%%", pct) : fmt("%.2g%%", pct)));
     if (!res_ || !res_->prep || !tf_) return;
+    if (own_ && !res_->built) own_ = Look{opacity_->value(), shade_->isChecked(), tf_};   // (a preset chosen, not there yet)
     const auto& q = res_->req;
     Transfer3D t;
     t.lo = tf_->lo, t.hi = tf_->hi, t.opacity = opacity, t.cmap = q.c.cmap, t.symmetric = q.c.symmetric, t.shade = shade_->isChecked();
+    const ps::Built* b = res_->built.get();
+    if (b) {
+        t.gamma = b->look.gamma, t.colours = b->look.colours;
+        t.opacity = opacity_->value() == opacity_position(b->look.opacity) ? b->look.opacity : opacity;
+    }
     v3_->set_transfer(t);
     lo_text_->setText(value_text(tf_->lo));
     hi_text_->setText(value_text(tf_->hi));
     const double vlo = q.c.symmetric ? -tf_->hi : tf_->lo;
     std::vector<std::pair<double, QColor>> marks;
     shells(marks);
+    if (b) {
+        View3D::ShellKey k;
+        for (const auto& m : b->key) k.items.emplace_back(QColor(m.rgb[0], m.rgb[1], m.rgb[2]), qs(m.text));
+        if (!k.items.empty()) v3_->shell_key = k;
+        std::array<uint8_t, 768> lut{};
+        auto fill = [&](const std::vector<std::array<uint8_t, 3>>& c) {
+            for (size_t i = 0; i < 768; i++) lut[i] = c[i / 3][i % 3];
+        };
+        if (b->bar) {
+            fill(b->bar->colours);
+            view_->colorbar->set(lut, b->bar->lo, b->bar->hi, qs(screen_bar_label(b->bar->label, b->bar->log)), b->bar->log);
+        } else if (b->volume_bar) {
+            fill(b->look.colours);
+            const std::string label = ex::colourbar_label(q.c.out->field_label(b->field, ""), b->field, "", q.c.log);
+            view_->colorbar->set(lut, tf_->lo, tf_->hi, qs(screen_bar_label(label, q.c.log)), q.c.log);
+        } else {
+            view_->colorbar->clear();
+        }
+        state_line();
+        return;
+    }
     const std::string bar = ex::colourbar_label(q.c.label, q.c.field, q.c.component, q.c.log) + (q.c.symmetric ? " (|value| shown)" : "");
-    view_->colorbar->set(ex::lut(q.c.cmap), vlo, tf_->hi, qs(screen_bar_label(bar, q.c.log)), q.c.log, 0, marks);
+    view_->colorbar->set(q.c.cmap, vlo, tf_->hi, qs(screen_bar_label(bar, q.c.log)), q.c.log, 0, marks);
     state_line();
 }
 
@@ -824,7 +1192,6 @@ void View3DPanel::shells(std::vector<std::pair<double, QColor>>& marks) {
     if (!shells_) {
         v3_->set_surfaces(nullptr);
         v3_->shell_key.reset();
-        view_->colorbar->setToolTip(q.c.contours && side.empty() ? qs(ct::kNoShells) : QString());
         return;
     }
     const auto& sp = *shells_;
@@ -852,58 +1219,45 @@ void View3DPanel::shells(std::vector<std::pair<double, QColor>>& marks) {
     surf->key = key.str();
     v3_->set_surfaces(surf);
     View3D::ShellKey sk;
-    sk.head = qs(std::string("contour shells, ") + (sp.field == "density" ? "ρ/ρ̄" : "value") + " =");
+    sk.head = qs(std::string("contours, ") + (sp.field == "density" ? "ρ/ρ̄" : "value") + " =");
     for (size_t i = 0; i < sp.values.size(); i++) {
         const double v = sp.values[i];
         const QColor c(sp.colours[i][0], sp.colours[i][1], sp.colours[i][2]);
-        sk.items.emplace_back(c, qs(std::abs(v) >= 100 ? fmt("%.0f", v) : fmt("%.2g", v)));
+        sk.items.emplace_back(c, qs(std::abs(v) >= 99.5 ? fmt("%.0f", v) : fmt("%.2g", v)));
         const double at = sp.levels[i];
         const double lo = q.c.symmetric ? -tf_->hi : tf_->lo;
         if (at >= lo && at <= tf_->hi) marks.emplace_back(at, c);
     }
     v3_->shell_key = sk;
-    view_->colorbar->setToolTip(qs(ct::describe_shells(&sp)));
 }
 
 void View3DPanel::state_line() {
     buttons();
     if (!res_ || !res_->prep) return;
-    const auto& p = *res_->prep;
     const auto& q = res_->req;
-    const ex::OutputSet& o = *q.c.out;
-    const auto m = p.shape;
-    const std::string cells = m[0] == m[1] && m[1] == m[2] ? std::to_string(m[0]) + "³"
-                                                           : std::to_string(m[0]) + "×" + std::to_string(m[1]) + "×" + std::to_string(m[2]);
-    const std::string where = close_ ? "close-up on void " + std::to_string(close_->row) : "the whole box";
-    const bool computed = vol::computed_field(o, q.c.field) && o.mean_field_file(q.c.field).empty();
-    view_->title->setText(qs("<b>" + q.c.label + ex::component_suffix(q.c.component) + "</b> — " + o.title + " — 3D, " +
-                             where + ": a volume of " + cells + " cells" + (computed ? " (computed from the velocity)" : "")));
-    double bmax = 0;
-    std::array<double, 3> block{};
-    for (int a = 0; a < 3; a++) block[size_t(a)] = double(p.cells[size_t(a)]) / double(m[size_t(a)]), bmax = std::max(bmax, block[size_t(a)]);
-    std::string each = "the grid's own cells";
-    if (bmax > 1.0 + 1e-9) {
-        const bool same = std::abs(block[0] - std::round(block[0])) < 1e-9 && block[0] == block[1] && block[1] == block[2];
-        each = "each the mean of " + (same ? fmt("%.0f", block[0]) + "³" : fmt("%.2g", block[0]) + "×" + fmt("%.2g", block[1]) + "×" + fmt("%.2g", block[2])) + " grid cells";
-    }
-    const double frac = tf_ ? vol::visible_fraction(p, tf_->lo, q.c.symmetric) : 0.0;
-    std::string ms;
-    if (v3_->last_volume_ms() > 0) ms = " · " + fmt("%.0f", v3_->last_volume_ms()) + " ms a settled picture";
-    state_->setText(qs("volume " + cells + ", " + each + " · " + fmt("%.3g", 100.0 * frac) + " % of them above the low end" +
-                       ms + (q.note.empty() ? "" : " · " + q.note)));
+    title(q.c, "");
+    std::string note = q.note;
+    auto add = [&](const std::string& t) { note += (note.empty() || t.empty() ? "" : " · ") + t; };
+    if (res_->built) add(res_->built->note);
+    if (!q.stored_why.empty()) add("no mean field: " + q.stored_why);
+    say(note);
 }
 
 void View3DPanel::style_changed() {
     style_note_.clear();                    // (a style picked: no note of a switch made by itself)
     const bool volume = volume_style();
+    if (!volume) leave_preset();
     planes_box_->setVisible(!volume);
     volume_box_->setVisible(volume);
+    detail_label_->setVisible(volume);
     detail_->setVisible(volume);
     v3_->style = volume ? "volume" : "planes";
+    if (!volume) v3_->set_shapes(nullptr), v3_->shell_key.reset();
     if (!volume && v3_->volume()) v3_->set_volume(nullptr, v3_->lo(), v3_->hi());
     if (volume) v3_->set_scene({}, v3_->lo(), v3_->hi());
+    if (restyled) restyled();
     if (shown_) {
-        v3_->message = volume ? "averaging the grid…" : "reading the planes…";
+        v3_->message = volume ? "Reading the grid…" : "Reading the planes…";
         res_.reset();
         request();
     }
@@ -912,23 +1266,36 @@ void View3DPanel::style_changed() {
 
 // ---------------------------------------------------------------------------------------------------- the voids
 void View3DPanel::voids_changed() {
+    if (const auto* p = ps::find(preset()); p && p->voids && shown_) request();     // (a preset waiting for them)
     if (shown_) build_voids();
     else fill_list();
 }
 
+void View3DPanel::voids_noted() {
+    fill_list();
+    if (const auto* p = ps::find(preset()); p && p->voids && shown_ && !busy_ && !res_ && void_state && !void_state().empty() &&
+        fits(out_)) {
+        v3_->message = qs(sentence(void_words()));
+        v3_->update();
+    }
+}
+
 void View3DPanel::fill_list() {
     const auto vs = voids ? voids() : std::nullopt;
+    const std::string none = !(vs && !vs->rows.empty()) && void_state ? void_state() : "";
     std::string key = vs ? vs->key + "|" + (vs->ellipsoids ? "e" : "s") + "|" + std::to_string(vs->rows.size()) : "";
+    key += "|" + none;
     if (key == list_key_ && void_->count()) {
         const int j = vs && vs->picked ? void_->findData(qlonglong(*vs->picked)) : 0;
         void_->setCurrentIndex(std::max(j, 0));
         return;
     }
     list_key_ = key;
+    std::string longest = none;
     void_->blockSignals(true);
     void_->clear();
     if (!vs) {
-        void_->addItem("tick 'Voids' on the Overlays page");
+        void_->addItem(qs(none));
     } else {
         const auto& c = *vs->cat;
         const auto& radius = vs->ellipsoids ? c.drawn.r : c.r_v;
@@ -938,16 +1305,19 @@ void View3DPanel::fill_list() {
             const double ra = std::isfinite(radius[size_t(a)]) ? radius[size_t(a)] : -1, rb = std::isfinite(radius[size_t(b)]) ? radius[size_t(b)] : -1;
             return ra > rb;
         });
-        void_->addItem(rows.empty() ? QString("no void in the Sizes range") : QString("%1 voids: choose one").arg(rows.size()));
+        void_->addItem(rows.empty() ? qs(none) : QString("%1 voids: choose one").arg(rows.size()));
         for (int64_t k : rows) {
             const double r = radius[size_t(k)];
             std::string t = "void " + std::to_string(k) + " · " + (std::isfinite(r) ? name + " " + fmt("%.2f", r) + " Mpc" : "no ellipsoid");
-            if (std::isfinite(c.delta[size_t(k)])) t += " · δ " + fmt("%.2f", c.delta[size_t(k)]);
+            if (std::isfinite(c.delta[size_t(k)])) t += " · δ_min " + fmt("%.2f", c.delta[size_t(k)]);
             void_->addItem(qs(t), qlonglong(k));
+            if (t.size() > longest.size()) longest = t;
         }
         const int j = vs->picked ? void_->findData(qlonglong(*vs->picked)) : 0;
         void_->setCurrentIndex(std::max(j, 0));
     }
+    const QFontMetrics fm = void_->fontMetrics();      // a line read in full (the buttons wrap to the next line)
+    void_->setMinimumWidth(std::min(fm.horizontalAdvance(qs(longest)), 40 * fm.averageCharWidth()) + 40);
     void_->blockSignals(false);
 }
 
@@ -956,7 +1326,7 @@ void View3DPanel::fill_list() {
 // nearest the void looked at
 void View3DPanel::build_voids() {
     fill_list();
-    const auto vs = shown_ && res_ && voids ? voids() : std::nullopt;
+    const auto vs = shown_ && res_ && !res_->built && voids ? voids() : std::nullopt;     // (a preset has its own shapes)
     if (!vs) {
         v3_->selected.reset(), v3_->hover_row.reset();
         v3_->set_voids(std::nullopt);
@@ -965,7 +1335,7 @@ void View3DPanel::build_voids() {
     }
     const auto& c = *vs->cat;
     std::vector<int64_t> rows = vs->rows;
-    if (close_ && std::find(rows.begin(), rows.end(), close_->row) == rows.end()) rows.push_back(close_->row);
+    if (close_ && close_->key == vs->key && std::find(rows.begin(), rows.end(), close_->row) == rows.end()) rows.push_back(close_->row);
     const double mark = kMarkCells * (c.cell > 0 ? c.cell : c.box / std::max<int64_t>(c.n_grid, 1));
     Voids3D v;
     v.box = c.box, v.periodic = c.periodic;
@@ -992,7 +1362,7 @@ void View3DPanel::build_voids() {
         } else {
             M = view3d::sphere_matrix(mark);
             r = mark;
-            label = "void " + std::to_string(k) + " · no ellipsoid (its centre)";
+            label = "void " + std::to_string(k) + " · no ellipsoid";
         }
         if (!std::isfinite(r)) continue;
         centres.push_back(c.centres[K]);
@@ -1000,7 +1370,7 @@ void View3DPanel::build_voids() {
         reach.push_back(r);
         labels.push_back(label);
         v.rows.push_back(int(k));
-        reff.push_back(vs->ellipsoids ? c.r_v[K] : c.r_eff[K]);
+        reff.push_back(c.r_v[K]);
     }
     const auto lo = res_->lo, hi = res_->hi;
     if (close_ && v.periodic) centres = view3d::nearest_images(centres, close_->centre, v.box);
@@ -1038,32 +1408,42 @@ void View3DPanel::build_voids() {
 
 void View3DPanel::select(int64_t row) {
     if (pick_void) pick_void(row);
+    if (const auto* p = ps::find(preset()); p && p->close_up && shown_ && close_ && close_->row != row) {
+        close_up(row);
+        return;
+    }
     v3_->selected = int(row);
     v3_->update();
     fill_list();
     buttons();
 }
 
-void View3DPanel::close_up(std::optional<int64_t> row) {
+bool View3DPanel::close_up(std::optional<int64_t> row) {
     const auto vs = voids ? voids() : std::nullopt;
     const auto c = context ? context() : std::nullopt;
-    if (!vs || !row || !shown_ || !c || !c->out) return;
+    if (!vs || !row || !shown_ || !c || !c->out) return false;
     const auto& cat = *vs->cat;
     const size_t K = size_t(*row);
-    if (K >= cat.size()) return;
+    if (K >= cat.size()) return false;
     const ex::OutputSet& o = *c->out;
     const double reach = vs->ellipsoids && cat.drawn.ok[K] ? cat.drawn.semi[K][0] : cat.r_v[K];
-    double r = vs->ellipsoids ? cat.drawn.r[K] : cat.r_v[K];
+    const auto* p = ps::find(preset());
+    const bool one = p && p->close_up;
+    double r = one ? ps::void_radius(cat, *row) : vs->ellipsoids ? cat.drawn.r[K] : cat.r_v[K];
     if (!std::isfinite(r)) r = reach;
-    if (!std::isfinite(r)) return;
+    if (!std::isfinite(r)) return false;
     const auto len = o.length(), L = o.lo();
     const double cell = std::min({len[0], len[1], len[2]}) / double(o.n);
-    const auto [lo, hi] = view3d::close_up_window(cat.centres[K], r, cell, cat.box, std::isfinite(reach) ? reach : 0.0);
+    auto [lo, hi] = view3d::close_up_window(cat.centres[K], r, cell, cat.box, std::isfinite(reach) ? reach : 0.0);
+    if (one) {
+        const double half = std::min(kOneVoidReach * r, 0.5 * len[0]);
+        for (size_t a = 0; a < 3; a++) lo[a] = cat.centres[K][a] - half, hi[a] = cat.centres[K][a] + half;
+    }
     if (!close_) box_index_ = index_;
     double small = cat.r_v[K];                         // the void's smallest radius: where its shells start
     if (vs->ellipsoids && cat.drawn.ok[K])
         small = std::min({cat.drawn.semi[K][0], cat.drawn.semi[K][1], cat.drawn.semi[K][2]});
-    close_ = Close{*row, cat.centres[K], lo, hi, small};
+    close_ = Close{*row, cat.centres[K], lo, hi, small, vs->key, one};
     for (int a = 0; a < 3; a++) {
         const int64_t i = int64_t(std::floor((cat.centres[K][size_t(a)] - L[size_t(a)]) / (len[size_t(a)] / double(o.n))));
         index_[size_t(a)] = ((i % o.n) + o.n) % o.n;
@@ -1072,17 +1452,24 @@ void View3DPanel::close_up(std::optional<int64_t> row) {
     v3_->fly_to(lo, hi);
     request();
     buttons();
+    if (restyled) restyled();
+    return true;
 }
 
 void View3DPanel::whole_box() {
     const auto c = context ? context() : std::nullopt;
     if (!close_ || !c || !c->out) return;
+    if (const auto* p = ps::find(preset()); p && p->close_up) {
+        preset_->setCurrentIndex(0);             // (preset_changed goes back)
+        return;
+    }
     close_.reset();
     index_ = box_index_;
     const auto [lo, hi] = window(*c->out);
     v3_->fly_to(lo, hi);
     request();
     buttons();
+    if (restyled) restyled();
 }
 
 void View3DPanel::hover(double x, double y) {
@@ -1100,7 +1487,8 @@ void View3DPanel::hover(double x, double y) {
         const auto c = context ? context() : std::nullopt;
         const std::string unit = c && c->out && c->out->box ? "Mpc" : "cells";
         parts.push_back("x = " + fmt("%.2f", pt->xyz[0]) + "   y = " + fmt("%.2f", pt->xyz[1]) + "   z = " + fmt("%.2f", pt->xyz[2]) + " " + unit);
-        parts.push_back("value = " + fmt("%.5g", pt->value));
+        parts.push_back(ex::is_class_part(res_->req.c.component)
+                            ? ex::class_words(pt->value, res_->req.c.component, 3) : "value = " + fmt("%.5g", pt->value));
     }
     if (row && void_text) parts.push_back(void_text(*row, true));
     std::string t;
@@ -1110,9 +1498,17 @@ void View3DPanel::hover(double x, double y) {
 
 // ------------------------------------------------------------------------------------------------- state, tests
 json::object View3DPanel::state() const {
-    return {{"view3d_style", ss(style_->currentData().toString())}, {"view3d_persp", persp_->isChecked()},
+    std::string planes;
+    for (size_t a = 0; a < 3; a++)
+        if (axes_[a]->isChecked()) planes += kAxes[a];
+    json::object ranges, smooth;
+    for (const auto& [of, r] : ranges_) ranges[of] = json::array{r.first, r.second};
+    for (const auto& [k, v] : smooth_of_) smooth[k] = v;
+    return {{"view3d_preset", preset()}, {"view3d_smoothing", smooth},
+            {"view3d_style", ss(style_->currentData().toString())}, {"view3d_persp", persp_->isChecked()},
             {"view3d_opacity", plane_opacity_->value()}, {"view3d_detail", detail_->currentData().toInt()},
-            {"vol3d_opacity", opacity_->value()}, {"vol3d_shade", shade_->isChecked()}};
+            {"view3d_planes", planes}, {"vol3d_opacity", own_ ? own_->opacity : opacity_->value()},
+            {"vol3d_shade", own_ ? own_->shade : shade_->isChecked()}, {"vol3d_ranges", ranges}};
 }
 
 void View3DPanel::restore_state(const json::object& d) {
@@ -1123,6 +1519,7 @@ void View3DPanel::restore_state(const json::object& d) {
         if (v->is_double()) return int(v->as_double());
         return std::nullopt;
     };
+    leave_preset();
     const int before = style_->currentIndex();
     if (const json::value* v = d.if_contains("view3d_style"); v && v->is_string()) {
         const int j = style_->findData(qs(std::string(v->as_string())));
@@ -1154,7 +1551,32 @@ void View3DPanel::restore_state(const json::object& d) {
         opacity_->setValue(*o);
         opacity_->blockSignals(false);
     }
+    if (const json::value* v = d.if_contains("view3d_planes"); v && v->is_string())
+        for (size_t a = 0; a < 3; a++) {
+            const QSignalBlocker quiet(axes_[a]);
+            axes_[a]->setChecked(v->as_string().find(kAxes[a]) != json::string::npos);
+        }
+    if (const json::value* v = d.if_contains("vol3d_ranges"); v && v->is_object()) {
+        ranges_.clear();
+        for (const auto& [of, r] : v->as_object())
+            if (r.is_array() && r.as_array().size() == 2 && r.at(0).is_number() && r.at(1).is_number())
+                ranges_[std::string(of)] = {r.at(0).to_number<double>(), r.at(1).to_number<double>()};
+        tf_.reset();
+    }
     if (style_->currentIndex() != before) style_changed();
+    if (const json::value* v = d.if_contains("view3d_smoothing"); v && v->is_object())
+        for (const auto& [k, x] : v->as_object())
+            if (x.is_number()) smooth_of_[std::string(k)] = x.to_number<double>();
+    if (const json::value* v = d.if_contains("view3d_preset"); v && v->is_string() && !v->as_string().empty() && volume_style()) {
+        const int j = preset_->findData(qs(std::string(v->as_string())));
+        const QSignalBlocker b(preset_);
+        if (j > 0) {
+            preset_->setCurrentIndex(j);
+            preset_was_ = preset();
+            own_look(true);
+        }
+    }
+    if (shown_) request();
     apply_tf();
 }
 
@@ -1162,6 +1584,8 @@ QWidget* View3DPanel::widget(const std::string& name) const {
     if (name == "toggle") return toggle_;
     if (name == "reset") return reset_;
     if (name == "style") return style_;
+    if (name == "preset") return preset_;
+    if (name == "smoothing") return smoothing_;
     if (name == "persp") return persp_;
     if (name == "detail") return detail_;
     if (name == "opacity") return plane_opacity_;
@@ -1208,21 +1632,39 @@ json::object View3DPanel::dump() const {
     json::object d{{"shown", shown_}, {"style", ss(style_->currentData().toString())}, {"busy", busy_},
                    {"title", ss(view_->title->text())}, {"state", ss(state_->text())}, {"gpu_line", ss(gpu_->text())},
                    {"message", ss(v3_->message)}, {"drawn_by", v3_->drawn_by()}, {"close", close_.has_value()},
-                   {"perspective", v3_->cam.perspective}, {"settled", v3_->volume_settled()}};
+                   {"perspective", v3_->cam.perspective}, {"settled", v3_->volume_settled()},
+                   {"unit", ss(v3_->unit)}, {"gpu_built", VolumeGpu::built()}, {"preset", preset()}};
+    if (const auto vs = voids ? voids() : std::nullopt; close_ && vs && size_t(close_->row) < vs->cat->size()) {
+        const auto& x = vs->cat->centres[size_t(close_->row)];
+        d["close_void"] = json::array{close_->row, x[0], x[1], x[2]};         // (where the voids shown now have that row)
+    }
+    json::array list;
+    for (int j = 0; j < preset_->count(); j++) list.push_back(json::value(ss(preset_->itemText(j))));
+    d["presets"] = list;
+    if (smoothing_box_->isVisibleTo(smoothing_box_->parentWidget())) d["smoothing"] = json::array{smoothing_->value(), smoothing_->minimum()};
+    if (res_ && res_->built) {
+        const auto& b = *res_->built;
+        json::array key;
+        for (const auto& m : b.key) key.push_back(json::value(m.text));
+        json::object o{{"id", res_->req.preset.id}, {"key", key}, {"note", b.note}, {"field", b.field}};
+        if (b.bar) o["bar"] = json::array{b.bar->label, b.bar->lo, b.bar->hi};
+        if (b.scene)
+            o["shapes"] = json::array{b.scene->mesh.triangles(), int64_t(b.scene->lines.size()), int64_t(b.scene->balls.size())};
+        d["built"] = o;
+    }
     if (res_ && res_->prep) {
         const auto& p = *res_->prep;
         d["volume"] = json::object{{"shape", json::array{p.shape[0], p.shape[1], p.shape[2]}},
                                    {"cells", json::array{p.cells[0], p.cells[1], p.cells[2]}},
                                    {"qrange", json::array{p.qrange.first, p.qrange.second}},
                                    {"detail", res_->req.detail}, {"note", res_->req.note},
-                                   {"computed", vol::computed_field(*res_->req.c.out, res_->req.c.field)},
+                                   {"computed", vol::computed_field(*res_->req.c.out, res_->req.c.field, res_->req.c.gradient)},
                                    {"last_ms", v3_->last_volume_ms()}};
     }
     if (res_ && res_->prep && shells_) {
         const auto& sp = *shells_;
         json::object sh{{"side", sp.side}, {"levels", json::value_from(sp.levels)}, {"values", json::value_from(sp.values)},
-                        {"alpha", json::value_from(sp.alpha)}, {"spacing", sp.spacing}, {"region", shell_region_},
-                        {"tooltip", ss(view_->colorbar->toolTip())}};
+                        {"alpha", json::value_from(sp.alpha)}, {"spacing", sp.spacing}, {"region", shell_region_}};
         if (const auto& sf = v3_->surfaces()) {
             json::array lv;
             for (const auto& f : sf->list) lv.push_back(double(f.level));
@@ -1240,8 +1682,6 @@ json::object View3DPanel::dump() const {
             sh["key"] = json::object{{"head", ss(k->head)}, {"items", items}};
         }
         d["shells"] = sh;
-    } else if (res_ && res_->prep) {
-        d["shells_tooltip"] = ss(view_->colorbar->toolTip());
     }
     if (tf_) d["tf"] = json::object{{"lo", tf_->lo}, {"hi", tf_->hi}, {"opacity", opacity_value()}, {"shade", shade_->isChecked()}};
     if (res_ && !res_->prep) {
@@ -1275,6 +1715,7 @@ json::object View3DPanel::dump() const {
                                   json::array{res_ ? res_->hi[0] : 0.0, res_ ? res_->hi[1] : 0.0, res_ ? res_->hi[2] : 0.0}};
     }
     if (v3_->selected) d["selected"] = *v3_->selected;
+    d["void_first"] = ss(void_->itemText(0));
     d["lo"] = json::array{v3_->lo()[0], v3_->lo()[1], v3_->lo()[2]};
     d["hi"] = json::array{v3_->hi()[0], v3_->hi()[1], v3_->hi()[2]};
     return d;
@@ -1293,7 +1734,7 @@ void View3DPanel::save_png(const std::string& path, int side) {
     };
     if (!view_->title->isHidden()) parts.push_back(grab(view_->title));
     parts.push_back(v3_->render_at(k));
-    if (!view_->colorbar->isHidden()) parts.push_back(grab(view_->colorbar));
+    if (!view_->colorbar->isHidden() && view_->colorbar->range()) parts.push_back(grab(view_->colorbar));
     int W = 0, H = 0;
     for (auto& im : parts) {
         im.setDevicePixelRatio(1.0);
@@ -1308,7 +1749,7 @@ void View3DPanel::save_png(const std::string& path, int side) {
         y += im.height();
     }
     p.end();
-    if (!out.save(qs(path))) throw std::runtime_error("could not write " + path);
+    if (!out.save(qs(path))) throw std::runtime_error("cannot write " + path);
 }
 
 }  // namespace lamina::app

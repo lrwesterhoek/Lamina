@@ -20,6 +20,7 @@ REAL = np.dtype(np.float64 if DOUBLE else np.float32)    # the dtype of every gr
 # import; a value the caller set (tests/ci_suite.sh exports lib.sh's) is kept.
 os.environ.setdefault("LAMINA_RUN_MODE", "performance")
 os.environ.setdefault("LAMINA_GPU", "0")
+os.environ.setdefault("LAMINA_VERBOSE", "3")    # the whole log: the suites read its details
 
 
 def binary(name="PS-DTFE"):

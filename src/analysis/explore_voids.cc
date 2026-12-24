@@ -10,6 +10,7 @@
 #include <stdexcept>
 
 #include "util.h"
+#include "voids.h"
 
 namespace lamina::explore {
 
@@ -62,7 +63,7 @@ std::vector<std::array<double, W>> rows_array(const json::object& o, const char*
             else
                 flat.push_back(num_or_nan(x));
         }
-        if (flat.size() != W) throw std::invalid_argument(std::string(k) + ": a row of the wrong size");
+        if (flat.size() != W) throw std::invalid_argument(kUnreadable);
         std::copy(flat.begin(), flat.end(), out[i].begin());
     }
     return out;
@@ -231,14 +232,14 @@ VoidCatalogue read_catalogue(const json::object& j) {
     VoidCatalogue c;
     c.raw = j;
     const json::array* cs = arr(j, "centres_mpc");
-    if (!cs) throw std::invalid_argument("the catalogue has no 'centres_mpc'");
+    if (!cs) throw std::invalid_argument(kUnreadable);
     for (const char* k : {"r_v_mpc", "r_eff_mpc", "distinct", "box_mpc", "n_grid", "delta"})
-        if (!j.contains(k)) throw std::invalid_argument(std::string("the catalogue has no '") + k + "'");
+        if (!j.contains(k)) throw std::invalid_argument(kUnreadable);
     const size_t n = cs->size();
     c.centres.resize(n);
     for (size_t i = 0; i < n; i++) {
         const auto& row = (*cs)[i].as_array();
-        if (row.size() != 3) throw std::invalid_argument("a centre is not 3D");
+        if (row.size() != 3) throw std::invalid_argument(kUnreadable);
         for (int k = 0; k < 3; k++) c.centres[i][size_t(k)] = num_or_nan(row[size_t(k)]);
     }
     c.r_v = nums(j, "r_v_mpc", n);
@@ -270,12 +271,7 @@ std::string frame_mismatch(const VoidCatalogue& c, const OutputSet& o) {
     bool same = c.lo.size() == lo.size();
     for (size_t a = 0; same && a < lo.size(); a++) same = std::fabs(c.lo[a] - lo[a]) <= 1e-6 * mx;
     same = same && std::fabs(c.box - len[0]) <= 1e-6 * len[0];
-    if (same) return "";
-    std::string clo = "[", olo = "[";
-    for (size_t a = 0; a < c.lo.size(); a++) clo += (a ? ", " : "") + py_float_repr(c.lo[a]);
-    for (size_t a = 0; a < lo.size(); a++) olo += (a ? ", " : "") + py_float_repr(lo[a]);
-    return "the catalogue's box (" + fmt_g(c.box, 6) + " Mpc from " + clo + "]) is not the map's (" + fmt_g(len[0], 6) +
-           " Mpc from " + olo + "])";
+    return same ? "" : kOtherBox;
 }
 
 // ------------------------------------------------------------------------------------------------ slices
@@ -547,7 +543,7 @@ std::string field_extrema_kind(const std::string& field) {
 
 std::string extrema_text(const std::string& kind) {
     if (kind == "velocity_divergence_maxima") return "maxima of the smoothed velocity divergence, as +";
-    if (kind == "single_stream_regions") return "single-stream regions, dotted (the largest ball in each)";
+    if (kind == "single_stream_regions") return "single-stream regions, dotted";
     if (kind == "potential_maxima") return "maxima of the gravitational potential, as +";
     return "";
 }
@@ -583,98 +579,85 @@ std::optional<ExtremaItems> extrema_items(const VoidCatalogue& c, const std::str
 std::string ellipsoid_text(const VoidCatalogue& c, int64_t k) {
     if (!c.drawn.ok[size_t(k)]) return "";
     const auto& s = c.drawn.semi[size_t(k)];
-    return f2(s[0]) + ", " + f2(s[1]) + ", " + f2(s[2]) + " Mpc, R_ell = (a b c)^⅓ " + f2(c.drawn.r[size_t(k)]) +
-           " Mpc";
+    return f2(s[0]) + ", " + f2(s[1]) + ", " + f2(s[2]) + " Mpc · R_ell " + f2(c.drawn.r[size_t(k)]) + " Mpc";
 }
 
 std::string void_info(const VoidCatalogue& c, int64_t k, bool short_text) {
     const size_t i = size_t(k);
     auto mpc = [](double v) { return std::isnan(v) ? std::string("none") : f2(v) + " Mpc"; };
-    const json::object& res = c.raw;
-    std::vector<std::pair<std::string, double>> others;
-    if (const json::value* defs = res.if_contains("r_v_defs"); defs && defs->is_object())
-        for (const auto& kv : defs->as_object()) {
-            if (kv.key() == "crossing") continue;
-            double v = kNaN;
-            if (kv.value().is_array() && i < kv.value().as_array().size()) v = num_or_nan(kv.value().as_array()[i]);
-            others.emplace_back(std::string(kv.key()), v);
-        }
     char dbuf[64];
     std::snprintf(dbuf, sizeof dbuf, "%.3f", c.delta[i]);
-    const std::string d_text = std::isnan(c.delta[i]) ? "none" : dbuf;
-    const std::string flags = std::string(c.resolved[i] ? "resolved" : "not resolved") + ", " +
-                              (c.distinct[i] ? "distinct" : "not distinct");
-    const std::string r_ell = c.drawn.ok[i] ? "R_ell " + mpc(c.drawn.r[i]) + ", " : "";
+    const std::string depth = std::string("δ_min ") + (std::isnan(c.delta[i]) ? "none" : dbuf);
     if (short_text)
-        return "void " + std::to_string(k) + ": R_v " + mpc(c.r_v[i]) + ", " + r_ell + "R_eff " + mpc(c.r_eff[i]) +
-               ", δ " + d_text + ", " + flags;
+        return "void " + std::to_string(k) + ": R_v " + mpc(c.r_v[i]) + ", " +
+               (c.drawn.ok[i] ? "R_ell " + mpc(c.drawn.r[i]) + ", " : "") + depth;
     std::string centre;
     for (int a = 0; a < 3; a++) centre += (a ? ", " : "") + f2(c.centres[i][size_t(a)]);
-    std::string radii = "R_v " + mpc(c.r_v[i]) + " (back to the mean)";
-    for (const auto& [d, v] : others) {
-        const std::string lab = d == "delta08" ? "enclosed Δ reaches −0.8" : d == "ridge" ? "compensation ridge" : d;
-        radii += " · " + mpc(v) + " (" + lab + ")";
-    }
+    std::string radii = "R_v " + mpc(c.r_v[i]) + (std::isnan(c.r_v[i]) ? "" : " (mean)");
+    if (const json::value* defs = c.raw.if_contains("r_v_defs"); defs && defs->is_object())
+        for (const auto& kv : defs->as_object()) {
+            const std::string d(kv.key());
+            if (d == "crossing") continue;
+            double v = kNaN;
+            if (kv.value().is_array() && i < kv.value().as_array().size()) v = num_or_nan(kv.value().as_array()[i]);
+            if (!std::isnan(v)) radii += " · " + mpc(v) + " (" + (d == "delta08" ? "δ = −0.8" : d) + ")";
+        }
     const std::string ell = ellipsoid_text(c, k);
-    std::string semi_txt;
-    if (const json::array* sa = arr(res, "semi_axes_mpc"); sa && i < sa->size() && (*sa)[i].is_array()) {
-        semi_txt = "; a, b, c = ";
-        const auto& row = (*sa)[i].as_array();
-        for (size_t a = 0; a < row.size(); a++) semi_txt += (a ? ", " : "") + f2(num_or_nan(row[a]));
-        semi_txt += " Mpc";
-    }
-    std::string lines = "<b>void " + std::to_string(k) + "</b> · " + flags + " · centre (" + centre + ") Mpc";
-    lines += "<br>" + radii;
-    lines += "<br>" + (ell.empty() ? std::string("no ellipsoid (δ not below the mean, or not a minimum along every "
-                                                 "axis): its centre is marked")
-                                   : "drawn ellipsoid (where the Hessian fit reaches half the depth, δ_min/2): a, b, c = " +
-                                         ell);
-    lines += "<br>catalogue's fit: R_eff " + mpc(c.r_eff[i]) + " ((a b c)^⅓" + semi_txt + ") · central δ " +
-             d_text;
-    return lines;
+    return "<b>void " + std::to_string(k) + "</b> · centre (" + centre + ") Mpc · " + depth + "<br>" + radii + "<br>" +
+           (ell.empty() ? "no ellipsoid: only its centre is marked" : "ellipsoid a, b, c = " + ell) +
+           (std::isnan(c.r_eff[i]) ? "" : "<br>R_eff " + mpc(c.r_eff[i]));
 }
 
 std::string voids_applicable(const OutputSet* o) {
     if (!o) return "no output shown";
-    if (o->dim != 3) return "only for 3D grids";
-    if (!o->has("density")) return "needs the density grid";
-    if (!o->box) return "needs the grid's box";
+    if (o->dim != 3) return "they need a 3D output";
+    if (!o->has("density")) return "this output has no density grid";
+    if (!o->box) return "the box size of this output is unknown";
     if (auto s = o->sidecar()) {
         const json::value* w = s->if_contains("window");
         const bool on = w && !w->is_null() &&
                         !(w->is_bool() && !w->as_bool()) && !(w->is_array() && w->as_array().empty()) &&
                         !(w->is_string() && w->as_string().empty()) && !(w->is_number() && w->to_number<double>() == 0) &&
                         !(w->is_object() && w->as_object().empty());
-        if (on) return "not for a --grid-window output (only part of its grid is computed)";
+        if (on) return "only part of the box was computed";
     }
     const auto len = o->length();
     const double mx = *std::max_element(len.begin(), len.end());
-    if (mx - *std::min_element(len.begin(), len.end()) > 1e-9 * mx) return "needs cubic cells (the box is not a cube)";
+    if (mx - *std::min_element(len.begin(), len.end()) > 1e-9 * mx) return "the box is not a cube";
     return "";
 }
 
-double search_seconds(int64_t n, double sigma_cells) {
-    const double s = std::max(sigma_cells, 0.5);
-    return std::pow(double(n) / 512.0, 3) * (10.0 + 520.0 * std::pow(s, -2.6));
+double standard_sigma(const OutputSet& o) {
+    double box = o.length()[0];
+    if (o.run && o.run->box > 0) {
+        box = o.run->box;
+    } else if (const auto s = o.sidecar()) {            // (a region of the user's own snapshot)
+        const json::value* f = s->if_contains("input_file");
+        const json::value* u = s->if_contains("mpc_unit");
+        const double unit = u && u->is_number() && u->to_number<double>() > 0 ? u->to_number<double>() : 1.0;
+        if (f && f->is_string())
+            if (const auto b = header_value(std::string(f->as_string()), "BoxSize"); b && *b > 0) box = *b / unit;
+    }
+    return 10.0 * (box / 512.0);
 }
 
-std::string duration_text(double seconds) {
-    if (seconds < 90) return "about " + std::to_string(std::max<int64_t>(5, int64_t(std::nearbyint(seconds / 5.0)) * 5)) + " s";
-    return "about " + std::to_string(int64_t(std::nearbyint(seconds / 60.0))) + " min";
+std::optional<times::Expected> search_time(int64_t n, double sigma_cells) {
+    return times::expect(times::smoothed_search("voids", n, sigma_cells));
 }
 
-int lamina_coarsening(int64_t n, double sigma_cells, std::optional<double> free_gb) {
+int lamina_coarsening(int64_t n, double sigma_cells, std::optional<double> plan_gb) {
     for (int k : {1, 2, 4, 8}) {
         if (k > 1 && (n % k || sigma_cells / k < 4.0)) break;
-        if (!free_gb || 29.0 * std::pow(double(n) / k, 3) / 1e9 <= *free_gb - 4.0) return k;
+        if (!plan_gb || kVoidPlanPerCell * std::pow(double(n) / k, 3) / gb::kMemory <= *plan_gb - kVoidPlanSpare / gb::kMemory) return k;
     }
     return 1;
 }
 
-std::optional<double> void_build_gb(int64_t n, double sigma_cells, std::optional<double> free_gb) {
+std::optional<double> void_build_gb(int64_t n, double sigma_cells) {
     if (!n) return std::nullopt;
-    const int k = lamina_coarsening(n, sigma_cells, free_gb);
-    return 29.0 * std::pow(double(n) / k, 3) / 1e9;
+    const double plan = void_plan_bytes();
+    const int k = lamina_coarsening(n, sigma_cells, plan > 0 ? std::optional<double>(plan / gb::kMemory) : std::nullopt);
+    return void_build_bytes(double(n) / k, sigma_cells / k) / gb::kMemory;
 }
 
 }  // namespace lamina::explore

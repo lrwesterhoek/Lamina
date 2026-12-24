@@ -4,6 +4,7 @@
 #include <array>
 #include <cstdint>
 #include <functional>
+#include <limits>
 #include <memory>
 #include <vector>
 
@@ -28,8 +29,13 @@ public:
     // imaginary: of i factor F. last: the spectrum's final use (no second array of its size).
     void inverse(const RowFactor& factor, float* out, bool imaginary = false, bool last = false);
 
-    // The same transform's values at some cells only, in double, in any order of the cells.
-    std::vector<double> at_cells(const RowFactor& factor, const std::vector<Cell>& cells);
+    // The same transform's values at some cells only, in double, in any order of the cells. reach: without the modes of an
+    // index beyond it along any axis (their factor is not asked for).
+    std::vector<double> at_cells(const RowFactor& factor, const std::vector<Cell>& cells, int64_t reach = kEveryMode);
+    static constexpr int64_t kEveryMode = std::numeric_limits<int64_t>::max();
+    // The mean square of the grid by the modes that hold it (Parseval): [m] those whose largest index along an axis is m.
+    // The same at any number of threads.
+    std::vector<double> square_by_reach();
     // hessian_at_points() for many cells: six inverse transforms, however many.
     std::vector<double> hessian_at(const std::vector<Cell>& cells);
     // out := a derivative along an axis (SpectrumD::first_derivative)
@@ -42,9 +48,10 @@ public:
 
 private:
     // the inverse transform's rows as they come, on every thread: rows(i, j0, have, r), the value at (i, j0 + l, k) in
-    // r[P k + l]
-    template <class Rows>
-    void rows_of(const RowFactor& factor, bool imaginary, bool last, const Rows& rows);
+    // r[P k + l]. need(i, j0, have): whether any of the rows (i, j0 .. j0 + have - 1) is wanted; the others are not made.
+    // reach: at_cells's
+    template <class Need, class Rows>
+    void rows_of(const RowFactor& factor, bool imaginary, bool last, int64_t reach, const Need& need, const Rows& rows);
     double* row(double* a, int64_t i, int64_t q) const { return a + (i * int64_t(k1_.size()) + q) * 2 * h_; }
 
     int64_t n0_, n1_, n2_, h_, reach0_;     // h_: modes kept along the last axis

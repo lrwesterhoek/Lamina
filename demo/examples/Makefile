@@ -93,7 +93,10 @@ ifeq ($(TBB_STD),1)
     LIBS     += -L$(TBB_PATH)/lib -ltbb -ltbbmalloc
 endif
 
-DTFE_particle_density: main_particle_density.cpp
+# (the headers too: a program built against an older User_options crashes in the newer library)
+LIBRARY_HEADERS = $(wildcard $(ROOT)/src/*.h $(ROOT)/src/io/*.h $(ROOT)/src/CGAL_triangulation/*.h)
+
+DTFE_particle_density: main_particle_density.cpp $(LIBRARY_HEADERS)
 	$(MAKE) -C $(ROOT) library
 	$(CC) $(COMPILE_FLAGS) $(INCLUDES) main_particle_density.cpp $(LIBS) -o DTFE_particle_density
 

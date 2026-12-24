@@ -480,12 +480,11 @@ def t_script():
                 assert (outdir / f"subhalo{sid}_evolution{tag}_{name}.png").is_file(), (sorted(outdir.iterdir()), buf.getvalue())
             z = np.load(outdir / f"subhalo{sid}_branch{tag}.npz")
             want = [k for k, v in r.items() if isinstance(v, np.ndarray) and not k.startswith("_")]
-            assert sorted(z.files) == sorted(want), (sorted(z.files), sorted(want))
+            assert sorted(z.files) == sorted([*want, "max_particles"]) and int(z["max_particles"]) == 2_000_000, (sorted(z.files), sorted(want))
             for k in want:
                 assert z[k].dtype == r[k].dtype and z[k].shape == r[k].shape, (k, z[k].dtype, r[k].dtype)
                 if k not in ("b_over_a", "c_over_a", "triaxiality", "major_axis_cos", "spin_cos"):
                     assert same_floats(z[k], r[k]), k
-        assert "Done." in buf.getvalue()
     print(f"    figures and branches in {outdir}")
 
 

@@ -248,7 +248,7 @@ void openInputBinaryFile(std::fstream & inputFile,
     
     if ( not inputFile.is_open() )
     {
-        std::cout << "~~~ ERROR ~~~ The file '" << fileName << "' could not be opened for reading! The program ended unsucessfully!\n";
+        std::cout << "~~~ ERROR ~~~ The file '" << fileName << "' could not be opened for reading! The program ended unsuccessfully!\n";
         exit( EXIT_FAILURE );
     }
 }
@@ -267,7 +267,7 @@ void openOutputBinaryFile(std::fstream & outputFile,
     
     if ( not outputFile.is_open() )
     {
-        std::cout << "~~~ ERROR ~~~ The file '" << fileName << "' could not be opened for writing! The program ended unsucessfully!\n";
+        std::cout << "~~~ ERROR ~~~ The file '" << fileName << "' could not be opened for writing! The program ended unsuccessfully!\n";
         exit( EXIT_FAILURE );
     }
 }
@@ -280,7 +280,7 @@ void openInputTextFile(std::fstream & inputFile,
     
     if ( not inputFile.is_open() )
     {
-        std::cout << "~~~ ERROR ~~~ The file '" << fileName << "' could not be opened for reading! The program ended unsucessfully!\n";
+        std::cout << "~~~ ERROR ~~~ The file '" << fileName << "' could not be opened for reading! The program ended unsuccessfully!\n";
         exit( EXIT_FAILURE );
     }
 }
@@ -299,7 +299,7 @@ void openOutputTextFile(std::fstream & outputFile,
     
     if ( not outputFile.is_open() )
     {
-        std::cout << "~~~ ERROR ~~~ The file '" << fileName << "' could not be opened for writing! The program ended unsucessfully!\n";
+        std::cout << "~~~ ERROR ~~~ The file '" << fileName << "' could not be opened for writing! The program ended unsuccessfully!\n";
         exit( EXIT_FAILURE );
     }
 }

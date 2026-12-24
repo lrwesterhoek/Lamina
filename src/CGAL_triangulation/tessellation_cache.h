@@ -423,6 +423,9 @@ inline std::string makeDescriptor(User_options const &userOptions)
     d << '\n';
     // which partition this file holds
     d << "partition=" << (userOptions.partitionOn?1:0) << ' ';
+#ifdef PHASE_SPACE
+    if ( userOptions.partitionOn )       // (one that is not split is the same with '--partition 1 1 1' and without)
+#endif
     for (size_t i=0; i<userOptions.partition.size(); ++i) d << userOptions.partition[i] << ',';
     d << " partNo=" << userOptions.partNo << '\n';
 #ifdef PHASE_SPACE
@@ -588,9 +591,10 @@ inline void warnUnusable(User_options const &userOptions)
 }
 
 
-// free bytes on the volume holding 'dir' (0 when it cannot be determined)
+// free bytes on the volume holding 'dir' (0 when it cannot be determined). LAMINA_TEST_CACHE_FREE: this many (tests/ps_flat_mesh_check.sh)
 inline double freeBytes(std::string const &dir)
 {
+    if ( double const test = Env::real( "LAMINA_TEST_CACHE_FREE", 0. ); test > 0. ) return test;
     struct statvfs vfs;
     if ( ::statvfs( dir.c_str(), &vfs ) != 0 ) return 0.;
     return double(vfs.f_bavail) * double(vfs.f_frsize);
@@ -1130,6 +1134,8 @@ struct WindowLoad
     uint64_t cellsInFile = 0;      // the file's cells, infinite ones included
     uint64_t finiteInFile = 0;     // ... its finite cells
     std::vector<uint64_t> ord;     // the file's finite-cell ordinal of each loaded finite cell, in iteration order
+    bool   degrees = false;        // from a flat mesh (ps_flat_window.h): the vertices hold their degrees, their stars are not here
+    double massBound = 0.;         // ... and the bound of the whole tessellation's mass sum, with it
 };
 
 inline std::mutex &windowLoadMutex() { static std::mutex m; return m; }

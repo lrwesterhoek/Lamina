@@ -214,7 +214,7 @@ def t_driver():
                         "3"], check=True, capture_output=True)
         e = {**ENV, "LAMINA_DATA_ROOT": str(root), "LAMINA_BIN": str(LAMINA), "THREADS": "2", "SPACE_CHECK": "0",
              "PYTHON": sys.executable, "KEEP_TESSELLATION": "0", "VOIDS": "0", "BRICK_GRIDS": "0",
-             "PS_DENSITY_WEIGHTED": setting}
+             "PS_DENSITY_WEIGHTED": setting, "LAMINA_CACHE_DIR": str(root / "cache")}
         sh = [shutil.which("bash") or "bash"] if sys.platform == "win32" else []
         pr = subprocess.run([*sh, str(REPO / "scripts" / "run_ps_dtfe.sh"), "-s", SIM, "-g", "16", SNAP], cwd=REPO,
                             env=e, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, timeout=900)

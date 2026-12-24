@@ -14,7 +14,7 @@ import numpy as np
 from dtfelib import config
 from dtfelib import settings
 from dtfelib import lamina
-from dtfelib.cli import make_parser, use_data_root, snapshot_ladder
+from dtfelib.cli import make_parser, no_grids, use_data_root, snapshot_ladder
 from dtfelib.cli import DEFAULT_SNAP
 from dtfelib import figures as style
 
@@ -27,40 +27,31 @@ TRACK_KEYS = ("r_v", "r_eff", "e", "p", "ell", "prol", "delta_min", "axis_cos", 
 def parse_args(argv=None):
     def extra(p):
         p.add_argument("--n-voids", type=int, default=5,
-                       help="number of voids to track: the deepest distinct, deep, well-resolved voids with an R_v, "
-                            "the same for both links (default 5)")
+                       help="voids to track, the deepest first (default 5)")
         p.add_argument("--sel-factor", type=float, default=1.5,
-                       help="tracer selection radius in units of the void's max semi-axis (default 1.5)")
+                       help="tracers within this many times the void's largest axis (default 1.5)")
         p.add_argument("--match-factor", type=float, default=0.75,
-                       help="max centre-to-catalog-void match distance in units of the reference R_eff (default 0.75)")
+                       help="farthest void to match, in the first one's ellipsoid radius (default 0.75)")
         p.add_argument("--min-mass", type=float, default=0.0,
-                       help="minimum tracer subhalo mass [1e10 Msun/h] (default 0 = all tree subhalos)")
+                       help="least tracer mass [1e10 Msun/h] (default 0)")
         p.add_argument("--max-tracers", type=int, default=200,
-                       help="cap on tracers per void (default 200, nearest first)")
+                       help="most tracers per void, the nearest first (default 200)")
         p.add_argument("--min-tracers", type=int, default=3,
-                       help="freeze the centre when fewer branches survive (default 3)")
+                       help="keep the centre where it was with fewer tracers left (default 3)")
         p.add_argument("--radius", choices=("r_v", "r_eff"), default="r_v",
-                       help="the size drawn and summarized: r_v, the measured void radius (default), or r_eff, "
-                            "the ellipsoid fit's (abc)^(1/3) (the matching always uses R_eff)")
+                       help="the void radius: where the density is back at the mean (r_v, default), or of the ellipsoid (r_eff)")
         p.add_argument("--link", choices=("trees", "particles"), default="trees",
-                       help="how a void is followed in time: trees (default), along the merger-tree tracers; or "
-                            "particles, by its member particles (lamina fate's links: the void at the earlier "
-                            "snapshot that gave it most of them, the distinct well-resolved voids only; reads the "
-                            "combined snapshots once, then the links are cached)")
+                       help="follow the voids by merger trees (default), or by their member particles")
         p.add_argument("--exclusive", action="store_true",
-                       help="with --link particles: each particle belongs to one void only, the one whose centre is "
-                            "nearest in units of its R_v (plot_void_fate's partitioned links, files '_exclusive'); at "
-                            "z >= 1 the R_v spheres overlap, and a large progenitor sphere otherwise claims the matter "
-                            "of its neighbours")
-    parser = make_parser("Track void size / BBKS shape (e,p) / orientation along merger-tree tracers (or by their "
-                         "member particles), using lamina's void catalogue at every snapshot ('lamina track').",
+                       help="each particle in one void: the nearest")
+    parser = make_parser("Radius, depth, shape and orientation of single voids, followed back in time.",
                          snap_option="--start-snap",
-                         snap_help="the snapshot whose voids are tracked, followed back from there (default 99)")
+                         snap_help="the snapshot to follow back from (default 99)")
     extra(parser)
     settings.add_smoothing_mpc_arg(parser)
     args = parser.parse_args(argv)
     if args.exclusive and args.link != "particles":
-        parser.error("--exclusive goes with --link particles (the merger-tree tracers have no member particles)")
+        parser.error("each particle in one void needs the links by member particles")
     return args
 
 
@@ -75,7 +66,7 @@ def track_table(args, work):
         paths.append(a[0])
         est = a[1:]
     if not paths or not lamina.has_grids(args.sim, args.snap, args.method, args.prefix, args.data_root):
-        raise SystemExit(f"no {args.method} field grids at snapshot {args.snap} of {args.sim}")
+        raise SystemExit(f"{no_grids(args.method)} at snapshot {args.snap:03d} of {args.sim}")
     path = Path(work) / "track.h5"
     opts = ["--link", args.link, "--n-voids", args.n_voids]
     if args.link == "trees":
@@ -87,7 +78,7 @@ def track_table(args, work):
     try:
         lamina.run("track", *paths, *est, "-o", path, *opts, *lamina.catalogue_args(), say=print)
     except RuntimeError as e:
-        raise SystemExit(f"snapshot {args.snap} of {args.sim}: {e}")
+        raise SystemExit(f"snapshot {args.snap:03d} of {args.sim}: {e}")
     return lamina.read_table(path)
 
 
@@ -120,7 +111,7 @@ def main(argv=None):
     style.apply()
     # keep the pipeline's cache/param hash in charge of consistency: an explicit --smooth / --smooth-mpc changes
     # SMOOTHING_SIGMA_CELLS (and, in Mpc, the footprint) exactly the way a pipeline run with that value would
-    settings.apply_smoothing_args(args, "void-tracking")
+    settings.apply_smoothing_args(args)
     use_data_root(args.data_root)      # --data-root for the snapshots and the trees
     with tempfile.TemporaryDirectory(prefix="void-track-") as work:
         t = track_table(args, work)
@@ -139,7 +130,6 @@ def main(argv=None):
     if summary:
         plot_summary(summary, args, outdir, bands_of(t))
     _remove_stale(outdir, args, {k for k, _t in summary})
-    print("Done.")
 
 
 def _set_tag(args, grids):
@@ -163,7 +153,7 @@ def _remove_stale(outdir, args, written):
     smaller --n-voids, or a void skipped for too few tracers, leaves an earlier run's files beside the new ones. A run
     that tracked no void at all (a mis-set --sel-factor or --min-mass) leaves the earlier set alone, and says so."""
     if not written:
-        print("  no void tracked: the earlier files of this set are left as they are")
+        print("  no void tracked: earlier files kept")
         return
     fig = re.compile(rf"void(\d+)_evolution{re.escape(args.tag + _radius_suffix(args))}_(?:{'|'.join(VOID_FIGURES)})\.\w+")
     npz = re.compile(rf"void(\d+)_track{re.escape(args.tag)}\.npz")
@@ -171,7 +161,7 @@ def _remove_stale(outdir, args, written):
         m = fig.fullmatch(f.name) or npz.fullmatch(f.name)
         if m and int(m.group(1)) not in written:
             f.unlink()
-            print(f"  removed {f.name} (an earlier run's void, not tracked now)")
+            print(f"  removed {f.name} of an earlier run")
 
 
 def _radius_suffix(args):

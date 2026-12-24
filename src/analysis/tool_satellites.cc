@@ -56,6 +56,7 @@
 #include "tools.h"
 #include "util.h"
 #include "void_source.h"
+#include "../gb_units.h"
 
 namespace lamina {
 
@@ -489,30 +490,28 @@ int run_satellites(int argc, char** argv) {
         t_edges{0, 1, 2, 3, 4, 6, 8, 10, 14}, mu_edges{0.003, 0.01, 0.03, 0.1, 0.3, 1};
     po::options_description opts(
         "lamina satellites <output> -o <table.h5> [options]\n\n"
-        "The orbits of the satellites of the halos of one output from the SubLink merger trees: each FoF member and "
-        "each smaller distinct halo within --x-max R200 of a host followed back beside the host's main branch: first "
-        "infall through R200, pericentres and apocentres, the class today (infalling, first approach, orbiting, "
-        "backsplash), the mass loss since the peak, pre-processing, and at infall the mass ratio and the orbit's "
-        "circularity and energy, which give the merging time of Boylan-Kolchin et al. (2008); the satellites that "
-        "merged into each host the same way, their measured merging times against that prediction. With a density "
-        "grid, the infall directions against the tidal axes at the host. Stacked per host-mass bin with bootstrap "
-        "bands over hosts. <output> is a snapshot folder (snapdir_NNN of a simulation), its grid set's root or its "
-        "density file; the merger trees are the simulation's.\n\nOptions");
+        "The orbits of the satellites around the halos of one output, from the merger trees: infall, pericentres, mass loss, "
+        "backsplash and merging times, stacked per host mass; with a density grid also the infall directions. <output> is a "
+        "grid set's root ('<folder>/<prefix>'), its density file or a snapshot folder.\n\n"
+        "Options");
     opts.add_options()
         ("help,h", "this help")
         ("out,o", po::value(&out), "the table to write (HDF5)")
         ("radius", po::value(&radius), "the host radius and mass: m200m (default: R200m, M200m) or m200c")
-        ("host-min-particles", po::value(&host_min_particles), "hosts: FoF centrals whose M200 is at least this many particles (default 1000)")
-        ("min-particles", po::value(&min_particles), "satellites: at least this many particles (default 100), at the peak of their main branch or now (--select)")
-        ("select", po::value(&select), "the satellites' particle cut on their peak mass (default: the stripped ones stay in) or their mass now")
-        ("x-max", po::value(&x_max), "distinct halos within this many R200 of a more massive host are its satellites too (default 3; FoF members always are)")
+        ("host-min-particles", po::value(&host_min_particles), "hosts: FoF centrals of at least this many particles (default "
+                                                               "1000)")
+        ("min-particles", po::value(&min_particles), "satellites of at least this many particles (default 100; see --select)")
+        ("select", po::value(&select), "cut the satellites on their peak mass (default) or their mass now")
+        ("x-max", po::value(&x_max), "satellites too: halos within this many R200 of a more massive host (default 3)")
         ("no-merged", po::bool_switch(&no_merged), "leave out the satellites that merged into the hosts (their secondary progenitors)")
-        ("mass-edges", po::value(&mass_edges)->multitoken(), "lower edges of the host-mass bins (M200) in Msun, the last bin open (default: 1, 10 and 100 times the --host-min-particles mass)")
-        ("x-edges", po::value(&x_edges)->multitoken(), "edges of the r / R200 bins of the fractions today (default 0 0.25 0.5 0.75 1 1.25 1.5 2 2.5 3)")
+        ("mass-edges", po::value(&mass_edges)->multitoken(), "lower edges of the host-mass bins in Msun, the last open "
+                                                             "(default: 1, 10, 100 x --host-min-particles)")
+        ("x-edges", po::value(&x_edges)->multitoken(), "edges of the r / R200 bins (default 0 0.25 0.5 0.75 1 1.25 1.5 2 2.5 3)")
         ("t-edges", po::value(&t_edges)->multitoken(), "edges of the time-since-infall bins in Gyr (default 0 1 2 3 4 6 8 10 14)")
-        ("mu-edges", po::value(&mu_edges)->multitoken(), "edges of the infall mass-ratio bins (default 0.003 0.01 0.03 0.1 0.3 1)")
-        ("splash-mu-max", po::value(&splash_mu_max), "the first apocentres' percentiles take satellites below this infall mass ratio (default 0.03: little dynamical friction)")
-        ("web", po::value(&web), "the infall directions against the tidal axes at the host: auto (default: when the output has a density grid), tidal or none")
+        ("mu-edges", po::value(&mu_edges)->multitoken(), "edges of the infall mass-ratio bins (default 0.003 0.01 0.03 0.1 0.3 "
+                                                         "1)")
+        ("splash-mu-max", po::value(&splash_mu_max), "first apocentres of satellites below this infall mass ratio (default 0.03)")
+        ("web", po::value(&web), "infall directions against the tidal axes: auto (default: with a density grid), tidal or none")
         ("web-smooth-mpc", po::value(&web_smooth_mpc), "the tidal tensor's Gaussian smoothing in Mpc (default 3)")
         ("estimator", po::value(&estimator), "a snapshot folder's grids: ps or dtfe (default: PS-DTFE when present)")
         ("memory-gb", po::value(&memory_gb), "the memory the tidal tensor may use (default: 60% of the RAM)")
@@ -760,7 +759,7 @@ int run_satellites(int argc, char** argv) {
             const auto& list = entry.second;
             const int64_t rows = trees.chunk_rows(chunk);
             say("lamina satellites: reading " + std::to_string(rows) + " tree rows of chunk " + std::to_string(chunk) +
-                " (about " + fmt_g(double(rows) * 128.0 / 1e9, 2) + " GB)");
+                " (about " + gb::disk(double(rows) * 128.0) + ")");
             const SubLinkTrees::Rows R = trees.read_rows(chunk, 0, rows, cols);
             const auto& sid = R.at("SubhaloID").i;
             const auto& fprog = R.at("FirstProgenitorID").i;
@@ -899,7 +898,7 @@ int run_satellites(int argc, char** argv) {
             co.memory_gb = memory_gb;
             const int kp = blocks_that_fit(in, co, 24.0);
             if (!kp) {
-                say("lamina satellites: " + in.root + ": the tidal tensor does not fit in 60% of the RAM; give --memory-gb or --web none");
+                say("lamina satellites: " + in.root + ": the tidal tensor does not fit in " + plan_room_text(co) + ": give a larger --memory-gb or --web none");
                 return 1;
             }
             web_coarsen = kp;

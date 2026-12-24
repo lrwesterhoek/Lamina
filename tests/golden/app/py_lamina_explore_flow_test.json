@@ -1,0 +1,16 @@
+{
+ "no flow lines": [
+  "this output has no velocity grid   (1x)",
+  "no output shown   (1x)"
+ ],
+ "no flow across redshifts": [
+  "this output has no velocity grid   (1x)",
+  "no output shown   (1x)"
+ ],
+ "a gap in the redshifts": [
+  "no grids at another redshift   (1x)",
+  "this output has no velocity grid   (1x)",
+  "no other snapshot can be used (z = 1.00: another box)   (3x)",
+  "no output shown   (1x)"
+ ]
+}

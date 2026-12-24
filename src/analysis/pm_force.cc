@@ -471,12 +471,12 @@ struct PmForce::Impl {
     }
 
     // ---- the force on the particles of a run, onto their momenta: F_y and F_z of those with their lower node among the planes
-    // [from, from + len) (slot[i]: plane from + i), F_x of all
+    // [from, from + len) (slot[i]: plane from + i), F_x of all. later: where p + kb F goes, p itself or an array beside it
     void pull_yz(const float* s, float* p, int i, int j, int c, const double* off, int from, int len, const float* const* slot,
-                 float ka, float kb) const {
+                 float ka, float kb, float* later) const {
         Near a;
         near(s, i, j, c, off, from, len, 0, a);
-        float* q = p + 3 * ((size_t(i) * n + j) * n + c * kRun);
+        const size_t first = 3 * ((size_t(i) * n + j) * n + c * kRun);
         auto at = [](const float* e) -> V4 { return *reinterpret_cast<const V4u*>(e); };
         for (int e = 0; e < a.count; ++e) {
             const size_t y0 = frow * a.y[e], y1 = a.y[e] + 1 == nm ? 0 : y0 + frow, z = 2 * size_t(a.z[e]);
@@ -484,28 +484,30 @@ struct PmForce::Impl {
             const float fx = a.fx[e], fy = a.fy[e], fz = a.fz[e];
             const V4 v = (1.f - fx) * ((1.f - fy) * at(g0 + y0) + fy * at(g0 + y1)) + fx * ((1.f - fy) * at(g1 + y0) + fy * at(g1 + y1));
             const float vy = (1.f - fz) * v[0] + fz * v[2], vz = (1.f - fz) * v[1] + fz * v[3];
-            float* o = q + 3 * a.k[e];
+            const size_t at_k = first + 3 * a.k[e];
+            float *o = p + at_k, *l = later + at_k;
             o[1] += vy * ka;
             o[2] += vz * ka;
-            if (kb != 0.f) o[1] += vy * kb, o[2] += vz * kb;
+            if (kb != 0.f || later != p) l[1] = o[1] + vy * kb, l[2] = o[2] + vz * kb;
         }
     }
-    void pull_x(const float* s, float* p, int i, int j, int c, const double* off, float ka, float kb) const {
+    void pull_x(const float* s, float* p, int i, int j, int c, const double* off, float ka, float kb, float* later) const {
         Near a;
         near(s, i, j, c, off, 0, nm, 0, a);
-        float* q = p + 3 * ((size_t(i) * n + j) * n + c * kRun);
+        const size_t first = 3 * ((size_t(i) * n + j) * n + c * kRun);
         for (int e = 0; e < a.count; ++e) {
             const size_t y0 = row * a.y[e], y1 = a.y[e] + 1 == nm ? 0 : y0 + row;
             const float *g0 = g.get() + plane * a.x[e] + a.z[e], *g1 = a.x[e] + 1 == nm ? g.get() + a.z[e] : g0 + plane;
             const float fx = a.fx[e], fy = a.fy[e], fz = a.fz[e];
             auto at = [&](const float* r) { return (1.f - fz) * r[0] + fz * r[1]; };
             const float v = (1.f - fx) * ((1.f - fy) * at(g0 + y0) + fy * at(g0 + y1)) + fx * ((1.f - fy) * at(g1 + y0) + fy * at(g1 + y1));
-            q[3 * a.k[e]] += v * ka;
-            if (kb != 0.f) q[3 * a.k[e]] += v * kb;
+            const size_t at_k = first + 3 * a.k[e];
+            p[at_k] += v * ka;
+            if (kb != 0.f || later != p) later[at_k] = p[at_k] + v * kb;
         }
     }
 
-    void kick(PmForce& own, const float* s, float* p, const double* off, float ka, float kb, bool lattice_modes) {
+    void kick(PmForce& own, const float* s, float* p, const double* off, float ka, float kb, bool lattice_modes, float* later) {
         auto t0 = std::chrono::steady_clock::now();
         auto lap = [&](double& into) {
             const auto t = std::chrono::steady_clock::now();
@@ -573,7 +575,8 @@ struct PmForce::Impl {
                 const size_t ij = size_t(i) * n + j;
                 if (!meets(of_row[ij], i, from, len, 0)) continue;
                 for (int c = 0; c < runs_a_row; ++c)
-                    if (meets(of_run[ij * runs_a_row + c], i, from, len, 0)) pull_yz(s, p, i, j, c, off, from, len, slot.data(), ka, kb);
+                    if (meets(of_run[ij * runs_a_row + c], i, from, len, 0))
+                        pull_yz(s, p, i, j, c, off, from, len, slot.data(), ka, kb, later);
             }
             std::swap(slot[0], slot[len]);
             lap(own.t_interpolate);
@@ -607,15 +610,15 @@ struct PmForce::Impl {
 #pragma omp parallel for schedule(dynamic, 16) collapse(2)
         for (int i = 0; i < n; ++i)
             for (int j = 0; j < n; ++j)
-                for (int c = 0; c < runs_a_row; ++c) pull_x(s, p, i, j, c, off, ka, kb);
+                for (int c = 0; c < runs_a_row; ++c) pull_x(s, p, i, j, c, off, ka, kb, later);
         lap(own.t_interpolate);
     }
 };
 
 PmForce::PmForce(int n, int mesh, double box) : d(std::make_unique<Impl>(n, mesh, box)) {}
 PmForce::~PmForce() = default;
-void PmForce::kick(const float* s, float* p, const double off[3], float ka, float kb, bool lattice_modes) {
-    d->kick(*this, s, p, off, ka, kb, lattice_modes);
+void PmForce::kick(const float* s, float* p, const double off[3], float ka, float kb, bool lattice_modes, float* later) {
+    d->kick(*this, s, p, off, ka, kb, lattice_modes, later ? later : p);
 }
 double PmForce::bytes(double n3, int mesh, int threads) {
     return 4. * mesh * mesh * 2. * (mesh / 2 + 1) + (held_planes(mesh, threads) + 1) * 8. * mesh * (mesh + 1.) +

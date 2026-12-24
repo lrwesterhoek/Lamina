@@ -256,7 +256,7 @@ static void psResolveWindow(DTFE_State &state, User_options &userOptions)
             dims += ( d ? "x" : "" ) + std::to_string( state.options.psWindowDims[d] );
             lo   += ( d ? ", " : "" ) + std::to_string( state.options.psWindowLo[d] );
         }
-        MESSAGE::Message message( userOptions.verboseLevel );
+        MESSAGE::Message message( MESSAGE::brief( userOptions.verboseLevel ) );
         message << "--grid-window: the output grid is the window of " << dims << " cells at (" << lo
                 << ") of the " << MESSAGE::printElements( state.options.gridSize, "x" ) << " grid.\n" << MESSAGE::Flush;
     }
@@ -274,6 +274,14 @@ static void psServeComposite(DTFE_State &state, User_options &userOptions, PSPar
     concurrency = std::max( 1, std::min( concurrency, dtfeOmpMax() ) );
 #endif
     psServeCompositeBegin( state.options, plan.total );
+#if NO_DIM==3
+    // '--flat-mesh': a partition with neither its flat mesh nor its tessellation in the cache is tessellated as a grid run does it
+    // (ps_flat_partition.h), several times faster than CGAL's insertion; the bins are made when the first one asks
+    double const flatSpacing = psLagMeanSpacing( Real(1.), double( state.particles.size() ), plan.eulerLen );
+    bool const flatWay = plan.periodicCopies and flatSpacing > 0. and psFlatServeWanted( state.options );
+    PSLagrangianBins flatBins;
+    std::once_flag flatBinsMade;
+#endif
     ConcurrentTriangulationPlan triangulationPlan( concurrency, plan.total );
 #ifdef OPEN_MP
     #pragma omp parallel for schedule(dynamic, 1) num_threads(concurrency)
@@ -290,12 +298,26 @@ static void psServeComposite(DTFE_State &state, User_options &userOptions, PSPar
         tnum = omp_get_thread_num();
 #endif
         tempOpt.verboseLevel = (tnum == 0) ? std::min( userOptions.verboseLevel, 1 ) : 0;
+        std::function<std::shared_ptr<PSFlatPartition>(User_options&, std::string&)> flatOf;
+#if NO_DIM==3
+        if ( flatWay )
+            flatOf = [&, pi](User_options &partOpts, std::string &why) -> std::shared_ptr<PSFlatPartition>
+            {
+                std::call_once( flatBinsMade, [&]() { flatBins.build( state.particles, plan, concurrency ); } );
+                User_options o = partOpts;
+                if ( o.gridSize.size() != size_t(NO_DIM) ) o.gridSize.assign( NO_DIM, size_t(64) );   // (a grid run's: any will do)
+                int tries = 0;
+                if ( flatBins.on ) return psFlatPartition( state.particles, flatBins, plan, pi, flatSpacing, o, why, tries, true );
+                why = "no particles, or more than 2^32 of them";
+                return nullptr;
+            };
+#endif
         psServeCompositeAddPartition( pi, tempOpt,
             [&](std::vector<Particle_data> &out)
             {
                 findParticlesInBoxLagrangianPeriodic( state.particles, &out, lagPadded,
                                                       plan.eulerLen, plan.periodicCopies, 0, plan.selectionExtent() );
-            }, nullptr, nullptr );
+            }, nullptr, nullptr, flatOf );
     }
     std::vector<Particle_data>().swap( state.particles );
     psServeCompositeRun( state.options );   // answers requests until stdin closes; never returns

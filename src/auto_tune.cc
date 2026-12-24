@@ -30,21 +30,80 @@ void parallelGrid(size_t const noAvailableProcessors, User_options const &userOp
 
 #include "auto_tune/model.cc"
 
+#if defined(PHASE_SPACE) && NO_DIM==3
+// What a server without a cache keeps of its flat partitions: per particle the tetrahedra and the search tree over them, and per point
+// of the padded box its numbers (ps_serve.cc holdFlatMesh)
+constexpr double kFlatServeCellBytes = 330., kFlatServePointBytes = 92.;
+#endif
+
 void autoTuneServe(User_options &u, size_t const nParticles)
 {
     if ( u.partitionOn or u.partitionGiven or u.partNo >= 0 )
         return;
     double const N = double(nParticles);
+#if defined(PHASE_SPACE) && NO_DIM==3
+    // '--flat-mesh': the split whose flat meshes are kept, all or most of them (a grid run writes its own split's), whatever this
+    // rule would choose: they are mapped, not held in memory, and only the missing ones are built, one at a time
+    if ( u.psServeFlat )
+    {
+        std::array<int,3> split{};
+        int const have = cachedFlatSplit( u, split ), all = split[0] * split[1] * split[2];
+        if ( have > 0 and 2 * have >= all )
+        {
+            u.partition = std::vector<size_t>( split.begin(), split.end() );
+            u.partitionOn = true;
+            if ( not u.maxConcurrentOn ) u.maxConcurrent = 1;
+            MESSAGE::Message message( u.verboseLevel );
+            message << "AUTO-TUNE (serve): serving a composite of " << split[0] << " x " << split[1] << " x " << split[2] << " partitions, "
+                    << std::min( have, all ) << " of them kept as compact copies in the tessellation cache.\n" << MESSAGE::Flush;
+            return;
+        }
+    }
+#endif
     std::string budgetWhy;
     double const budget = autoTuneBudget( autoTunePhysicalRAM(), budgetWhy );
     double const partBytes = double(sizeof(Particle_data));
+#if defined(PHASE_SPACE) && NO_DIM==3
+    /* Without a cache: flat partitions in memory (ps_flat_partition.h), made on every core at once, in place of one CGAL tessellation,
+       which takes several times as long and more memory. Of the splits that fit, the one whose rounds of partitions tessellate the
+       fewest points one after another; as many at a time as fit beside the particles and the meshes already made */
+    if ( u.tessellationCacheDir.empty() and psFlatServeWanted( u ) and N >= kFlatMinN )
+    {
+        int const cores = u.maxConcurrentOn and u.maxConcurrent > 0 ? std::min( u.maxConcurrent, autoTuneCores() ) : autoTuneCores();
+        int best = 0, bestConc = 1;
+        double least = 0., bestGB = 0.;
+        for (int n = 2; n <= 8; ++n)
+        {
+            double const parts = double( n * n * n ), padded = std::pow( 1. + 2. * std::min( kFlatKeepPadding, double(u.psLagPadding) ) * double(n) / std::cbrt( N ), 3 ),
+                         made = N / parts * padded * ( kFlatBuildBytes + kFlatKeepBytes ), kept = N * ( kFlatServeCellBytes + kFlatServePointBytes * padded );
+            int const conc = std::min( { cores, int( parts ), int( std::floor( ( budget - N * partBytes - kept ) / made ) ) } );
+            if ( conc < 1 ) continue;
+            double const time = std::ceil( parts / double(conc) ) * padded / parts;
+            if ( best > 0 and time >= 0.9 * least ) continue;
+            best = n; bestConc = conc; least = time;
+            bestGB = ( N * partBytes + kept + double(conc) * made ) / 1.e9;
+        }
+        if ( best > 0 )
+        {
+            u.partition = std::vector<size_t>( 3, size_t(best) );
+            u.partitionOn = true;
+            if ( not u.maxConcurrentOn ) u.maxConcurrent = bestConc;
+            char text[400];
+            std::snprintf( text, sizeof text, "AUTO-TUNE (serve): a composite of %d x %d x %d partitions held in memory, %d made at a time; about %.3g GB at its peak "
+                           "('--partition 1 1 1' for one tessellation).\n", best, best, best, bestConc, bestGB );
+            MESSAGE::Message message( u.verboseLevel );
+            message << text << MESSAGE::Flush;
+            return;
+        }
+    }
+#endif
     // transient of the build: the particle copy that coexists with the growing tessellation, or
     // (TBB parallel insertion, PS-DTFE) the sorted point+payload copy plus CGAL's own copy of it
     // while the particles are already freed -- triangulation.cpp
 #if defined(PARALLEL_TRIANGULATION) && NO_DIM==3
-    double const kBuild = 330.;
+    double const kBuild = memory_budget::kParallelBuildBytes;
 #else
-    double const kBuild = 160.;
+    double const kBuild = memory_budget::kBuildBytes;
 #endif
 #ifdef PHASE_SPACE
     double const kDT = kPSVertexBytes + kBuild;
@@ -77,7 +136,7 @@ void autoTuneServe(User_options &u, size_t const nParticles)
     {
         MESSAGE::Warning warning( u.verboseLevel );
         warning << "AUTO-TUNE (serve): one tessellation of these " << nParticles << " particles needs ~"
-                << single/1.e9 << " GB, over the memory budget of " << budget/1.e9 << " GB (" << budgetWhy
+                << single/gb::kMemory << " GB, over the memory budget of " << budget/gb::kMemory << " GB (" << budgetWhy
                 << "). Pass '--tessellation-cache DIR' (a local directory) and the server becomes a composite of "
                 << "partition tessellations of which only a few are held in memory at once; continuing with "
                 << "one tessellation.\n" << MESSAGE::EndWarning;
@@ -121,7 +180,7 @@ void autoTuneServe(User_options &u, size_t const nParticles)
     snprintf( buf, sizeof(buf),
               "AUTO-TUNE (serve): one tessellation would need ~%.1f GB, over the %.1f GB budget -> serving a "
               "composite of %d^3 partitions (%s; ~%.1f GB each, %d built at a time); the resident set is sized "
-              "once they are built\n", single/1.e9, budget/1.e9, n, why, tessBytes(n)/1.e9,
+              "once they are built\n", single/gb::kMemory, budget/gb::kMemory, n, why, tessBytes(n)/gb::kMemory,
               u.maxConcurrentOn ? u.maxConcurrent : conc );
     message << buf << MESSAGE::Flush;
 }
@@ -339,6 +398,7 @@ AutoTuneReport autoTunePartitioning(User_options &u,
                        + autoTuneFaceOutputBytes(u.uField, ps, false) + autoTuneFaceOutputBytes(u.aField, ps, false)
                        + autoTuneExactExtrasBytes(u.uField, ps) + autoTuneExactExtrasBytes(u.aField, ps);
     autoTuneScratchSpaceCheck( u, scratchOn, gridTotal, std::max( bCell, bCellDeposit + normR ) );
+    report.scratch = scratchOn ? gridTotal * std::max( bCell, bCellDeposit + normR ) : 0.;
 
     // ---- Is the IRREDUCIBLE term alone over budget? ---- If so ('fixed > budget', ps_planner.cc irreducibleCase), no
     // --partition value can help: partitions sum into the shared full grid, and the search would end at its first
@@ -510,7 +570,10 @@ AutoTuneReport autoTunePartitioning(User_options &u,
     in.threadScratch   = threadScratch;
 #if NO_DIM == 3
     // (with a padding set below 3 spacings most partitions go to CGAL: ps_flat_partition.h)
-    in.flat            = not metalActive and nPts == 0 and u.psLagPadding >= Real(3.) and psFlatWanted( u );
+    in.flat            = not metalActive and u.psLagPadding >= Real(3.) and psFlatWanted( u );
+#endif
+#if NO_DIM == 3
+    if ( not metalActive and N >= kFlatMinN and u.psLagPadding >= Real(3.) ) report.slower = psSlowerBecause( u );
 #endif
     AutoTunePSPlanner const planner{ in, u, report, message };
     return planner.choose();

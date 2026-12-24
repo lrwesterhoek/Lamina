@@ -62,7 +62,7 @@ struct RowReader {
     RowReader(const std::string& p, int b, int64_t per_row) : path(p), bytes(b), per(per_row), kept(kept_cube(p)) {
         if (!kept) {
             fd = ::open(path.c_str(), O_RDONLY);
-            if (fd < 0) throw std::runtime_error(std::filesystem::path(path).filename().generic_string() + " cannot be read");
+            if (fd < 0) throw std::runtime_error(name() + " cannot be read");
         }
     }
     ~RowReader() {
@@ -91,8 +91,7 @@ struct RowReader {
         const char* src;
         if (kept) {
             if (int64_t(kept->size()) < off + nb)
-                throw std::runtime_error(std::filesystem::path(path).filename().generic_string() +
-                                         " is shorter than its grid (an interrupted write?)");
+                throw std::runtime_error(name() + " is incomplete: make this grid again");
             src = kept->data() + off;
         } else {
             buf.resize(static_cast<size_t>(nb));
@@ -103,16 +102,15 @@ struct RowReader {
                 got += r;
             }
             if (got != nb)
-                throw std::runtime_error(std::filesystem::path(path).filename().generic_string() +
-                                         " is shorter than its grid (an interrupted write?)");
+                throw std::runtime_error(name() + " is incomplete: make this grid again");
             src = buf.data();
         }
         return src;
     }
+    std::string name() const { return std::filesystem::path(path).filename().generic_string(); }
     void check() const {
         if (kept && kept->lost())                   // (a mapped grid whose disk stopped answering: zeros were read)
-            throw std::runtime_error(std::filesystem::path(path).filename().generic_string() +
-                                     ": its disk stopped answering while it was read (unplugged?)");
+            throw std::runtime_error("the disk with " + name() + " stopped answering: is it unplugged?");
     }
 };
 
@@ -227,7 +225,7 @@ struct ShownValue {
     }
 };
 std::optional<ShownValue> shown_value(const OutputSet& o, const std::string& name, int ncomp, const std::string& component) {
-    if (o.bytes != 4 || o.dim != 3 || is_curl_field(name)) return std::nullopt;
+    if (o.bytes != 4 || o.dim != 3 || is_curl_field(name) || is_class_part(component)) return std::nullopt;
     ShownValue s;
     s.ncomp = ncomp, s.factor = o.velocity_factor(name);
     if (ncomp > 1) {
@@ -381,10 +379,8 @@ std::shared_ptr<const OutputSet> coarse_for_volume(const std::shared_ptr<const O
     return nullptr;
 }
 
-bool computed_field(const OutputSet& o, const std::string& name) {
-    if (o.has(name) || o.dim != 3) return false;
-    const auto d = o.derived_fields();
-    return std::any_of(d.begin(), d.end(), [&](const auto& p) { return p.first == name; });
+bool computed_field(const OutputSet& o, const std::string& name, const std::string& gradient) {
+    return o.dim == 3 && o.from_velocity(name, gradient);
 }
 
 double computed_bytes(const OutputSet& o, const std::string& name) {
@@ -395,49 +391,46 @@ double computed_bytes(const OutputSet& o, const std::string& name) {
     return cells * (4.0 * o.ncomp(name) + 4.0 + 4.0 * o.bytes);
 }
 
-std::string computed_why_not(const OutputSet& o, const std::string& name) {
-    if (!computed_field(o, name)) return "";
-    if (!o.mean_field_file(name).empty()) return "";      // the pipeline's grid, read: one float32 cube
-    if (o.n > kComputedMax)
-        return "a computed field's volume needs its whole " + std::to_string(o.n) + "³ grid in memory: grids up to " +
-               std::to_string(kComputedMax) + "³ (the Planes style shows it)";
-    const double need = computed_bytes(o, name), free = available_memory_bytes();
-    if (free > 0 && need > free - 2e9) {
-        char b[160];
-        std::snprintf(b, sizeof b, "computing it needs %.1f GB with %.1f GB free (the Planes style shows it)", need / 1e9,
-                      free / 1e9);
-        return b;
-    }
-    return "";
+namespace {
+// 'freed': the bytes the last computed grid gives back first
+std::string memory_why_not(const OutputSet& o, const std::string& name, double freed = 0.0) {
+    const double need = computed_bytes(o, name) + 2e9, free = available_memory_bytes() + freed;   // (2 GB left over)
+    if (!(free > 0 && need > free)) return "";
+    return "it needs " + gb::memory(need) + " and " + gb::memory(free) + " is free";
 }
 
-namespace {
 std::mutex& g_computed_lock = *new std::mutex;   // (never destroyed, as above)
 std::pair<std::string, std::shared_ptr<const std::vector<char>>>& g_computed =
     *new std::pair<std::string, std::shared_ptr<const std::vector<char>>>;   // the last one, while a window changes
+
+std::atomic<double> g_computing{0.0};             // what the one being computed takes (bytes)
+struct Computing {
+    explicit Computing(double bytes) { g_computing = bytes; }
+    ~Computing() { g_computing = 0.0; }
+};
 
 // the map's values of a computed field over the whole grid (float32, C order): its components from the velocity
 // (lamina meanfield's spectral derivatives), then the component the map shows, as a map's plane makes it
 std::shared_ptr<const std::vector<char>> computed_cube(const OutputSet& o, const std::string& name,
                                                        const std::string& component, Progress* progress) {
-    const std::string why = computed_why_not(o, name);
-    if (!why.empty()) throw std::runtime_error(why);
     const FieldFile* v = o.file("velocity");
     const auto id = v ? file_identity(v->path) : std::nullopt;
-    if (!id) throw std::runtime_error("this output has no velocity grid to compute " + name + " from");
+    if (!id) throw std::runtime_error("this output has no velocity grid");
     const std::string key = *id + "|" + name + "|" + component;
     {
         std::lock_guard<std::mutex> l(g_computed_lock);
         if (g_computed.first == key) return g_computed.second;
         g_computed = {};                     // the one before freed first
     }
+    if (const std::string why = memory_why_not(o, name); !why.empty()) throw std::runtime_error(why);
+    const Computing taken(computed_bytes(o, name));
     const int64_t n = o.n, cells = n * n * n;
     const int nc = o.ncomp(name);
     if (const std::string written = o.mean_field_file(name); !written.empty()) {
         // the grid the pipeline wrote ('lamina meanfield'): read a plane at a time, nothing computed
         if (progress) progress->set_stage("reading"), progress->done = 0, progress->total = n;
         const int fd = ::open(written.c_str(), O_RDONLY | O_CLOEXEC);
-        if (fd < 0) throw std::runtime_error(written + ": cannot be read");
+        if (fd < 0) throw std::runtime_error(std::filesystem::path(written).filename().generic_string() + " cannot be read");
         auto out = std::make_shared<std::vector<char>>(static_cast<size_t>(cells) * 4);
         float* dst = reinterpret_cast<float*>(out->data());
         const int64_t per = n * n, plane = per * nc * o.bytes;
@@ -447,7 +440,7 @@ std::shared_ptr<const std::vector<char>> computed_cube(const OutputSet& o, const
                 int64_t got = 0;
                 while (got < plane) {
                     const ssize_t r = ::pread(fd, b.data() + got, size_t(plane - got), off_t(i * plane + got));
-                    if (r <= 0) throw std::runtime_error(written + ": cannot be read");
+                    if (r <= 0) throw std::runtime_error(std::filesystem::path(written).filename().generic_string() + " cannot be read");
                     got += r;
                 }
                 std::vector<double> arr(static_cast<size_t>(per * nc));
@@ -475,16 +468,18 @@ std::shared_ptr<const std::vector<char>> computed_cube(const OutputSet& o, const
         return out;
     }
     if (progress) progress->set_stage("computing"), progress->done = 0, progress->total = nc + 1;
-    std::vector<std::vector<float>> comps(static_cast<size_t>(nc));
+    std::vector<std::unique_ptr<float[]>> comps(static_cast<size_t>(nc));
     mean_field_components(v->path, n, o.length()[0], o.bytes, name, [&](int c, const void* cube) {
-        if (progress && progress->cancel) throw Cancelled();
-        auto& dst = comps[size_t(c)];
-        dst.resize(static_cast<size_t>(cells));
-        if (o.bytes == 4) std::memcpy(dst.data(), cube, size_t(cells) * 4);
-        else
-            for (int64_t i = 0; i < cells; i++) dst[size_t(i)] = float(static_cast<const double*>(cube)[i]);
+        comps[size_t(c)].reset(new float[size_t(cells)]);            // (every value written below: no zero fill)
+        float* const dst = comps[size_t(c)].get();
+        parallel_for(n, [&](int64_t i) {
+            const int64_t per = n * n, at = i * per;
+            if (o.bytes == 4) std::copy_n(static_cast<const float*>(cube) + at, per, dst + at);
+            else std::copy_n(static_cast<const double*>(cube) + at, per, dst + at);
+        }, progress);
         if (progress) progress->done++;
-    });
+    }, progress ? &progress->cancel : nullptr);
+    if (progress && progress->cancel) throw Cancelled();
     auto out = std::make_shared<std::vector<char>>(static_cast<size_t>(cells) * 4);
     float* dst = reinterpret_cast<float*>(out->data());
     parallel_for(n, [&](int64_t i) {               // a plane at a time: component_values as a map's plane
@@ -510,6 +505,17 @@ bool computed_kept(const OutputSet& o, const std::string& name, const std::strin
     return g_computed.second && g_computed.first == *id + "|" + name + "|" + component;
 }
 
+std::string computed_why_not(const OutputSet& o, const std::string& name, const std::string& component,
+                             const std::string& gradient) {
+    if (!computed_field(o, name, gradient) || computed_kept(o, name, component)) return "";
+    return memory_why_not(o, name, computed_freed());
+}
+
+double computed_freed() {
+    std::lock_guard<std::mutex> l(g_computed_lock);
+    return (g_computed.second ? double(g_computed.second->size()) : 0.0) + g_computing;
+}
+
 int64_t drop_computed() {
     std::lock_guard<std::mutex> l(g_computed_lock);
     // (the bytes go back only where nothing else holds the cube: a 3D view averaging from it keeps it until it is done)
@@ -519,16 +525,17 @@ int64_t drop_computed() {
 }
 
 std::string volume_key(const OutputSet& o, const std::string& name, const std::string& component,
-                       const view3d::CellWindow& w, int detail) {
+                       const view3d::CellWindow& w, int detail, const std::string& gradient) {
     std::ostringstream k;
-    if (computed_field(o, name)) {           // the velocity it is computed from
+    const bool computed = computed_field(o, name, gradient);
+    if (computed) {                          // the velocity it is computed from
         const FieldFile* v = o.file("velocity");
         const auto id = v ? file_identity(v->path) : std::nullopt;
         if (!id) return "";
         k << "computed|" << *id << "|" << o.bytes << "|" << o.n << "|" << py_round(o.length()[0], 12) << ";";
     }
     for (const auto& s : sources(o, name)) {
-        if (computed_field(o, name)) break;
+        if (computed) break;
         const FieldFile* f = o.file(s);
         const auto id = f ? file_identity(f->path) : std::nullopt;
         if (!id) return "";
@@ -541,6 +548,7 @@ std::string volume_key(const OutputSet& o, const std::string& name, const std::s
 }
 
 void cap_volumes(bool on) { g_capped = on; }
+bool volumes_capped() { return g_capped; }
 
 int64_t drop_volumes() {
     int64_t n = 0;
@@ -555,8 +563,9 @@ int64_t drop_volumes() {
 }
 
 Average average_window(const std::shared_ptr<const OutputSet>& op, const std::string& name, const std::string& component,
-                       const V3& lo, const V3& hi, int detail, Progress* progress) {
-    if (const auto c = coarse_for_volume(op, name, lo, hi, detail)) {
+                       const V3& lo, const V3& hi, int detail, Progress* progress, const std::string& gradient) {
+    const bool computed = computed_field(*op, name, gradient);   // choice 48: computed from the velocity, in memory
+    if (const auto c = computed ? nullptr : coarse_for_volume(op, name, lo, hi, detail)) {
         Average r = average_window(c, name, component, lo, hi, detail, progress);
         const auto w = window_of(*op, lo, hi);
         for (int a = 0; a < 3; a++) r.cells[size_t(a)] = int64_t(w.idx[size_t(a)].size());
@@ -565,7 +574,7 @@ Average average_window(const std::shared_ptr<const OutputSet>& op, const std::st
     const OutputSet& o = *op;
     const int64_t n = o.n;
     const auto w = window_of(o, lo, hi);
-    const std::string key = volume_key(o, name, component, w, detail);
+    const std::string key = volume_key(o, name, component, w, detail, gradient);
     if (!key.empty()) {
         std::lock_guard<std::mutex> l(g_cache);
         for (auto it = g_volumes.begin(); it != g_volumes.end(); ++it)
@@ -584,7 +593,6 @@ Average average_window(const std::shared_ptr<const OutputSet>& op, const std::st
         full[size_t(a)] = int64_t(I.size()) == n && I[0] == 0;
     }
     const auto srcs = sources(o, name);
-    const bool computed = computed_field(o, name);   // choice 48: computed from the velocity, in memory
     std::shared_ptr<const std::vector<char>> mem;
     if (computed) mem = computed_cube(o, name, component, progress);
     else
@@ -599,7 +607,7 @@ Average average_window(const std::shared_ptr<const OutputSet>& op, const std::st
     const double factor = computed ? 1.0 : o.velocity_factor(name);   // a computed cube holds the map's values
     // the cached grid itself (the whole box at its own cells, a plain scalar as stored): no averaging
     if (!computed && full[0] && full[1] && full[2] && shape == std::array<int64_t, 3>{n, n, n} && srcs.size() == 1 && srcs[0] == name &&
-        nc_own == 1 && !curl && factor == 1.0) {
+        nc_own == 1 && !curl && factor == 1.0 && !is_class_part(component)) {
         if (auto cube = kept_cube(own->path); cube && int64_t(cube->size()) >= n * n * n * o.bytes) {
             if (o.bytes == 4) {
                 base.owner = cube;
@@ -616,7 +624,8 @@ Average average_window(const std::shared_ptr<const OutputSet>& op, const std::st
     }
     auto out = std::make_shared<std::vector<float>>(static_cast<size_t>(shape[0] * shape[1] * shape[2]));
     if (progress) progress->done = 0, progress->total = shape[0];
-    const bool plain = computed || (srcs.size() == 1 && srcs[0] == name && nc_own == 1 && !curl && factor == 1.0);
+    const bool plain = computed || (srcs.size() == 1 && srcs[0] == name && nc_own == 1 && !curl && factor == 1.0 &&
+                                    !is_class_part(component));
     const bool unit = shape[0] == int64_t(w.idx[0].size()) && shape[1] == int64_t(w.idx[1].size()) &&
                       shape[2] == int64_t(w.idx[2].size());
     const bool mass = !computed && srcs.size() > 1 && is_mass_field(name);
@@ -1007,8 +1016,9 @@ std::string prep_key(const std::string& k, bool log) { return k.empty() ? "" : k
 }  // namespace
 
 std::shared_ptr<const Prepared> prepared_hit(const OutputSet& o, const std::string& name, const std::string& component,
-                                             const V3& lo, const V3& hi, int detail, bool log) {
-    const std::string key = prep_key(volume_key(o, name, component, window_of(o, lo, hi), detail), log);
+                                             const V3& lo, const V3& hi, int detail, bool log,
+                                             const std::string& gradient) {
+    const std::string key = prep_key(volume_key(o, name, component, window_of(o, lo, hi), detail, gradient), log);
     if (key.empty()) return nullptr;
     std::lock_guard<std::mutex> l(g_cache);
     for (auto it = g_prepared.begin(); it != g_prepared.end(); ++it)
@@ -1031,7 +1041,9 @@ std::shared_ptr<const Prepared> prepare(const Average& avg, bool log, Progress* 
     }
     if (progress) progress->set_stage("colouring");
     auto p = std::make_shared<Prepared>();
-    auto [qrange, floor] = value_range(avg.values, avg.shape, log, progress);
+    const auto range = value_range(avg.values, avg.shape, log, progress);
+    auto qrange = range.first;
+    const auto floor = range.second;
     if (!(qrange.second > qrange.first)) qrange.second = qrange.first + 1.0;
     const int64_t per = avg.shape[1] * avg.shape[2];
     auto q = std::make_shared<std::vector<uint8_t>>(static_cast<size_t>(avg.size()));

@@ -199,8 +199,7 @@ def draw(t, base, sim) -> list:
 # ---------------------------------------------------------------------------------------------------------- main
 
 def main(argv=None):
-    parser = make_parser("Tidal-torque theory per halo: the spin predicted from the initial conditions against the "
-                         "initial and final spins (lamina tidal-torque).")
+    parser = make_parser("Halo spins predicted from the initial tidal field against the measured ones.")
     add_snaps_arg(parser, help="snapshots (default: --snap)")
     g = parser.add_argument_group("halos")
     g.add_argument("--halos", choices=("groups", "centrals"), default=DEFAULTS["halos"])

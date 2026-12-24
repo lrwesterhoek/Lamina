@@ -85,6 +85,28 @@ run "$TMP/nocache_A" "$PS_BIN" "$SNAP" "$TMP/nocache_A" "${COMMON[@]}" "${EXACT[
 same "$TMP/nocache_A" "$TMP/exact_A_win" && echo "  PASS window A: the window load's outputs equal the uncached run's bytes" \
     || { echo "  FAIL window A: the window load differs from the uncached run"; exit 1; }
 
+echo ">> a stack's slices (--ps-no-diagnostics: the deposit by the tetrahedra's faces), windows A, C, D: cached, loaded in full, built new"
+STACK=(--exact --field density_a velocity_a --ps-caustics --ps-no-diagnostics --ps-vertex-mass)
+for w in A C D; do
+    eval "WIN=(\"\${W$w[@]}\")"
+    pair "stack_$w" "$CACHE" OMP_NUM_THREADS=3 -- "${COMMON[@]}" "${STACK[@]}" "${WIN[@]}" --partition 2 2 2
+    run "$TMP/stack_${w}_new"  "$PS_BIN" "$SNAP" "$TMP/stack_${w}_new" "${COMMON[@]}" "${STACK[@]}" "${WIN[@]}" --partition 2 2 2
+    run "$TMP/stack_${w}_loop" env LAMINA_MESH_DEPOSIT=0 "$PS_BIN" "$SNAP" "$TMP/stack_${w}_loop" "${COMMON[@]}" "${STACK[@]}" "${WIN[@]}" --partition 2 2 2
+    same "$TMP/stack_${w}_new" "$TMP/stack_${w}_win" || { echo "  FAIL stack_$w: a partition built new gives other bytes than one loaded for the window"; exit 1; }
+    "$PY" - "$TMP/stack_${w}_new" "$TMP/stack_${w}_loop" "$LAMINA_TEST_REAL" <<'PYEOF' || { echo "  FAIL stack_$w: not the grids of the loop over the cells"; exit 1; }
+import sys, numpy as np
+a, b, real = sys.argv[1:]
+worst = 0.
+for s in ("a_den", "a_vel", "a_streams"):
+    x, y = (np.fromfile(f"{r}.{s}", real).astype(float) for r in (a, b))
+    worst = max(worst, float(np.abs(x - y).max() / np.abs(y).max()))
+apart = float(np.mean(np.fromfile(f"{a}.causticClass", "u2") != np.fromfile(f"{b}.causticClass", "u2")))
+print(f"   the loop's grids to {worst:.1e} of their largest value, its caustic classes but in {apart:.1e} of the cells")
+sys.exit(not (worst < 1e-5 and apart < 1e-3))
+PYEOF
+    echo "  PASS stack_$w: a partition built new gives the same bytes, and the loop over the cells the same grids"
+done
+
 echo ">> runs that need every cell load in full: no occupancy map, LAMINA_MASS_AUDIT=1, --ps-caustic-cusps"
 NOOCC="$TMP/cache_noocc"; mkdir -p "$NOOCC"; cp "$CACHE"/*.tess "$NOOCC"/
 for f in "$CACHE"/*; do case "$f" in *.tess|*.tess.occ) ;; *) cp -R "$f" "$NOOCC"/ ;; esac; done

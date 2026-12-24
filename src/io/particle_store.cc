@@ -52,13 +52,14 @@ inline int makeFile(std::string const &dir)
     return fd;
 }
 
-// bytes as the run log writes them: GB to three digits
-inline std::string gb(double const bytes)
+// bytes as the run log writes them, GB to three digits: on disk, and in memory
+inline std::string gb(double const bytes, double const unit = ::gb::kDisk)
 {
     char b[32];
-    std::snprintf( b, sizeof(b), "%.3g GB", bytes / 1.e9 );
+    std::snprintf( b, sizeof(b), "%.3g GB", bytes / unit );
     return b;
 }
+inline std::string ram(double const bytes) { return gb( bytes, ::gb::kMemory ); }
 // ... and seconds
 inline std::string seconds(std::chrono::steady_clock::time_point const t0)
 {
@@ -294,7 +295,8 @@ static std::string particleStoreRefusal(User_options const &u)
     if ( u.inputFileType != 105 ) return "the input is no Gadget HDF5 snapshot";
     if ( u.psElements != "delaunay" or u.psLatticeIds ) return "a lattice run reads its particles onto their sites";
     if ( u.psServe ) return "a server keeps its tessellation";
-    if ( not u.psStackFile.empty() ) return "a sweep for a stack needs them all at hand";
+    if ( not u.psStackFile.empty() or u.psPointValues ) return "a sweep of the box needs them all at hand";
+    if ( u.psAnnihilation ) return "a sweep for the annihilation signal needs them all at hand";
     if ( u.interlace ) return "'--interlace' takes the particles twice";
     if ( u.regionOn or u.poisson != 0 or u.randomSample >= Real(0.) or u.transformToRedshiftSpaceOn or u.redshiftConeOn )
         return "the particles are selected or changed after they are read";
@@ -321,11 +323,15 @@ bool psOpenParticleStore(User_options *userOptions, double const planned, double
     bool const named = mode != "auto";
     MESSAGE::Message message( userOptions->verboseLevel );
     auto label = [&]() -> MESSAGE::Message & { message << MESSAGE::cBold() << "PS-DTFE:" << MESSAGE::cReset() << " particle store: "; return message; };
-    if ( std::string const why = particleStoreRefusal( *userOptions ); not why.empty() )
+    // (what the user asked for and does not get belongs in the short log)
+    auto refused = [&](std::string const &why)
     {
-        if ( named ) label() << "not used, the particles are read into memory: " << why << ".\n" << MESSAGE::Flush;
+        MESSAGE::Message( MESSAGE::brief( userOptions->verboseLevel ) ) << MESSAGE::cBold() << "PS-DTFE:" << MESSAGE::cReset()
+                << " particle store: not used, the particles are read into memory: " << why << ".\n" << MESSAGE::Flush;
         return false;
-    }
+    };
+    if ( std::string const why = particleStoreRefusal( *userOptions ); not why.empty() )
+        return named ? refused( why ) : false;
 
     // the headers, on a copy: a run the store does not take is left as it was
     User_options u = *userOptions;
@@ -352,17 +358,13 @@ bool psOpenParticleStore(User_options *userOptions, double const planned, double
         std::string why;
         plan.budget = autoTuneBudget( autoTunePhysicalRAM(), why );
         bool const known = psInMemoryPlan( u, N, plan );
-        if ( named and known and plan.partitions == 1 )
-        {
-            label() << "not used, the particles are read into memory: the run is one triangulation of all of them.\n" << MESSAGE::Flush;
-            return false;
-        }
+        if ( named and known and plan.partitions == 1 ) return refused( "the run is one triangulation of all of them" );
         if ( planned > 0. ) plan.predicted = planned + listBytes;   // (planned already, without them)
         double const loadBytes = listBytes + ( I.initialInSnapshot ? 0. : double( N ) * 4. * NO_DIM );   // (the IC table)
         if ( not named and not ( known and std::max( plan.predicted, loadBytes ) > plan.budget ) ) return false;
         // (a list this small is not what fills the memory, unless the run fits without it)
         if ( not named and listBytes < 0.1 * plan.budget and plan.predicted - listBytes > plan.budget ) return false;
-        unsure = not named and planned <= 0. and loadBytes <= plan.budget;
+        unsure = not named and planned <= 0. and loadBytes <= plan.budget and not u.planFromHeader;
         // (the streams of sample points are estimated on all the particles only: psMoveToStore, once they are read)
         if ( unsure and plan.pts > 0. ) return false;
         plan.predicted = std::max( plan.predicted, loadBytes );
@@ -432,8 +434,8 @@ bool psOpenParticleStore(User_options *userOptions, double const planned, double
               + particlestore::gb( particlestore::keepFree() ) + " it leaves free (LAMINA_PARTICLE_STORE_KEEP_GB): " + tried;
         if ( named ) throwError( "'--particle-store': " + need + "." );
         MESSAGE::Warning warning( userOptions->verboseLevel );
-        warning << "The run with its " << particlestore::gb( listBytes ) << " list of particles in memory would peak at ~"
-                << particlestore::gb( plan.predicted ) << ", above the budget of " << particlestore::gb( plan.budget ) << ", and " << need << ". The particles are read into memory "
+        warning << "The run with its " << particlestore::ram( listBytes ) << " list of particles in memory would peak at ~"
+                << particlestore::ram( plan.predicted ) << ", above the budget of " << particlestore::ram( plan.budget ) << ", and " << need << ". The particles are read into memory "
                 << "after all: expect swapping. " << ( onlyCap ? "A larger setting keeps them on disk." : "'--particle-store DIR' names another folder." ) << MESSAGE::EndWarning;
         userOptions->psStoreNoRoom = true;
         return false;
@@ -444,14 +446,20 @@ bool psOpenParticleStore(User_options *userOptions, double const planned, double
     store->N = N;
     size_t const most = size_t( std::max( 1L, Env::integer( "LAMINA_PARTICLE_STORE_SAMPLE", 16000000 ) ) );
     size_t const step = store->sampleStep = ( N - 1 ) / most + 1;
-    InitialPositions initial;
-    if ( I.initialInSnapshot )
+    if ( u.planFromHeader )   // (planned only: no pass, no sample, and the table of initial positions by its usual size)
     {
-        if ( not u.lagrangianInputFilename.empty() )
-            message << "\t Lagrangian positions: the snapshot's 'InitialCoordinates'; '" << u.lagrangianInputFilename
-                    << "' (--ps-lagrangian-input) was not read\n" << MESSAGE::Flush;
+        store->openPeak = ( I.initialInSnapshot ? 0. : 12.125 * double( N ) ) + double( N / step ) * double( sizeof(Particle_data) )
+                          + 2. * std::min( double( snapshotBlockRows() ), double( N ) ) * double( I.record() );
+        userOptions->boxCoordinates = u.boxCoordinates;
+        if ( u.averageDensity < Real(0.) ) userOptions->averageDensity = Real(1.);   // (not the plan's)
+        userOptions->psPresetN = N;
+        userOptions->psParticlesDeferred = userOptions->psParticlesOnDisk = userOptions->tunePlanOnly = true;
+        userOptions->psParticleStore = store;
+        return true;
     }
-    else
+    InitialPositions initial;
+    userOptions->sayInitialPositions( I.initialInSnapshot );
+    if ( not I.initialInSnapshot )
     {
         initial.load( *userOptions, N, message );
         if ( not u.autoTuneReport ) I.lagFile = particlestore::makeFile( I.dir );   // (a report plans and ends)
@@ -566,24 +574,26 @@ bool psOpenParticleStore(User_options *userOptions, double const planned, double
             if ( measured.predicted <= measured.budget )
             {
                 label() << "not needed, the particles are read into memory: measured on them, the run's peak of ~"
-                        << particlestore::gb( measured.predicted ) << " is within the budget of " << particlestore::gb( measured.budget ) << ".\n" << MESSAGE::Flush;
+                        << particlestore::ram( measured.predicted ) << " is within the budget of " << particlestore::ram( measured.budget ) << ".\n" << MESSAGE::Flush;
                 return false;
             }
             plan.predicted = measured.predicted;
         }
     }
-    label() << "the list of " << N << " particles (" << particlestore::gb( listBytes ) << ") stays on disk, in '" << I.dir << "'";
+    MESSAGE::Message( MESSAGE::brief( userOptions->verboseLevel ) )
+            << MESSAGE::cBold() << "PS-DTFE:" << MESSAGE::cReset() << " particle store: the list of " << N << " particles ("
+            << particlestore::ram( listBytes ) << ") stays on disk, in '" << I.dir << "'" << ( userOptions->verboseLevel==1 ? ".\n" : "" ) << MESSAGE::Flush;
     if ( not named )
-        message << ": with it in memory the run would peak at ~" << particlestore::gb( plan.predicted ) << ", above the budget of "
-                << particlestore::gb( plan.budget ) << " ('--particle-store off' reads it all the same)";
+        message << ": with it in memory the run would peak at ~" << particlestore::ram( plan.predicted ) << ", above the budget of "
+                << particlestore::ram( plan.budget ) << " ('--particle-store off' reads it all the same)";
     message << ".\n" << MESSAGE::Flush;
     if ( store->openPeak > plan.budget )
     {
         MESSAGE::Warning warning( userOptions->verboseLevel );
-        warning << "The pass over the snapshot for the particle store took ~" << particlestore::gb( store->openPeak );
-        if ( table > 0. ) warning << ", of which " << particlestore::gb( table ) << " for the initial positions by ParticleID";
-        if ( listNow > 0. ) warning << ( table > 0. ? " and " : ", of which " ) << particlestore::gb( listNow ) << " for the list it replaces";
-        warning << ": above the memory budget of " << particlestore::gb( plan.budget ) << "." << MESSAGE::EndWarning;
+        warning << "The pass over the snapshot for the particle store took ~" << particlestore::ram( store->openPeak );
+        if ( table > 0. ) warning << ", of which " << particlestore::ram( table ) << " for the initial positions by ParticleID";
+        if ( listNow > 0. ) warning << ( table > 0. ? " and " : ", of which " ) << particlestore::ram( listNow ) << " for the list it replaces";
+        warning << ": above the memory budget of " << particlestore::ram( plan.budget ) << "." << MESSAGE::EndWarning;
     }
 
     HDF5_checkGadgetSelection( userOptions, N );   // (its warnings)

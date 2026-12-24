@@ -153,29 +153,28 @@ struct Plane {
         return arr;
     }
 
-    // PointPlane.field: a stored field (its first component) or a derived one, (nv, nu)
-    std::vector<double> field(const std::string& name) const {
+    // PointPlane.field: a stored field (its first component) or a derived one, (nv, nu), from the stored field it is made
+    // of (load(base_of(name))); a field of one component is that array itself, moved out
+    std::vector<double> field(const std::string& name, std::vector<double>& stored) const {
         const size_t n = size_t(nv * nu);
+        if (pts(name) && pts(name)->comps == 1) return std::move(stored);
         std::vector<double> out(n);
-        if (pts(name) && pts(name)->comps == 1) return load(name);
+        const std::vector<double>&v = stored, &d = stored, &g9 = stored;
         if (name == "speed" || name == "denGradMag") {
-            const auto v = load(name == "speed" ? "velocity" : "denGrad");
             for (size_t q = 0; q < n; q++) {
                 const double* p = &v[q * 3];
                 out[q] = std::sqrt(p[0] * p[0] + p[1] * p[1] + p[2] * p[2]);
             }
         } else if (name == "dispTrace" || name == "dispMag") {
-            const auto d = load("dispersion");                              // xx xy xz yy yz zz
             for (size_t q = 0; q < n; q++) {
-                const double* p = &d[q * 6];
+                const double* p = &d[q * 6];                                // xx xy xz yy yz zz
                 out[q] = name == "dispTrace" ? std::sqrt(std::max(p[0] + p[3] + p[5], 0.0))
                                              : std::sqrt(p[0] * p[0] + p[3] * p[3] + p[5] * p[5] +
                                                          2 * (p[1] * p[1] + p[2] * p[2] + p[4] * p[4]));
             }
         } else if (name == "velDiv" || name == "velShear" || name == "velVort") {
-            const auto g9 = load("velGrad");                                // [d*3+j] = dv_j/dx_d
             for (size_t q = 0; q < n; q++) {
-                const double* g = &g9[q * 9];
+                const double* g = &g9[q * 9];                               // [d*3+j] = dv_j/dx_d
                 auto G = [&](int a, int b) { return g[a * 3 + b]; };
                 if (name == "velDiv") {
                     out[q] = G(0, 0) + G(1, 1) + G(2, 2);
@@ -226,6 +225,13 @@ bool plane_fits(Plane& p, const std::string& sidecar) {
     return int64_t(size / 8) == p.planes * p.nv * p.k * p.nu * p.k;
 }
 
+// the slice's file was made again after these values
+bool out_of_date(const Plane& p) {
+    std::error_code e1, e2;
+    const auto slice = fs::last_write_time(fs::path(p.sidecar).replace_extension(".bin"), e1), values = fs::last_write_time(p.prefix + ".pts_den", e2);
+    return !e1 && !e2 && slice > values;
+}
+
 void write_plane(TableWriter& t, Plane& p, std::vector<std::string> fields, double smooth, double dsmooth, bool info) {
     std::vector<std::string> avail;
     for (const char* n : kStyles)
@@ -238,8 +244,12 @@ void write_plane(TableWriter& t, Plane& p, std::vector<std::string> fields, doub
         if (fields.empty() ? n != "caustic" : std::find(fields.begin(), fields.end(), n) != fields.end()) todo.push_back(n);
     t.attr_strings("fields", todo);
     if (info) return;
-    for (const auto& n : todo) {
-        const std::vector<double> data = p.field(n);
+    std::vector<double> stored;                 // the stored field the next maps are made of, read once for all of them
+    for (size_t m = 0; m < todo.size(); m++) {
+        const std::string &n = todo[m], base = base_of(n);
+        if (m == 0 || base_of(todo[m - 1]) != base) stored = p.load(base);
+        const std::vector<double> data = p.field(n, stored);
+        if (m + 1 == todo.size() || base_of(todo[m + 1]) != base) std::vector<double>().swap(stored);
         auto smoothed = [&](double sigma) {
             Grid<double> g(2, p.nv, p.nu, 1);
             g.v = data;
@@ -369,24 +379,25 @@ int run_pointmaps(int argc, char** argv) {
     po::options_description opts(
         "lamina pointmaps plane <snapshot dir | output root> -o <table.h5> [options]\n"
         "lamina pointmaps stack <stack folder> -o <table.h5> (--slice K.. | --at W | --cut u=F|v=F | --mean K0 K1)\n\n"
-        "The point-evaluated maps ready to draw: a '--sample-points' plane's fields (the central plane or the slab's "
-        "mean, KxK sub-samples per pixel averaged, the derived fields, Gaussian-smoothed copies), or a slice stack's "
-        "slices, cuts across the slices and slab means.\n\nOptions");
+        "Maps of point values ready to draw: a '--sample-points' plane's fields, or a stack's slices, cuts across them and "
+        "means.\n\n"
+        "Options");
     opts.add_options()
         ("help,h", "this help")
         ("out,o", po::value(&out), "the table to write (HDF5)")
         ("fields", po::value(&fields)->multitoken(), "the maps (default: every available one)")
         ("estimator", po::value(&estimator), "plane, a snapshot folder: ps, dtfe or auto (default: the folder's .pts_den)")
         ("prefix", po::value(&prefix), "plane, a snapshot folder: the outputs' prefix")
-        ("plane", po::value(&plane_json), "plane: the sidecar (.json) of 'lamina plane' (default: the matching one beside the snapshot folders)")
-        ("project", po::value(&project), "plane: plane (the central sampling plane, default) or slab (the mean over the planes)")
+        ("plane", po::value(&plane_json), "plane: the sidecar (.json) of 'lamina plane' (default: found beside the snapshot "
+                                          "folders)")
+        ("project", po::value(&project), "plane: plane (default, the central one) or slab (the mean of all)")
         ("smooth", po::value(&smooth), "plane: a Gaussian smoothing of every map, sigma in pixels (default 0)")
-        ("derivative-smooth", po::value(&dsmooth), "plane: the smoothed copy of the gradient maps, sigma in pixels (default 10; 0: none)")
+        ("derivative-smooth", po::value(&dsmooth), "plane: sigma in pixels of the smoothed gradient maps (default 10; 0: none)")
         ("panels", po::bool_switch(&panels), "plane: the stream count's largest sub-sample per pixel (plot_pointeval_panels)")
         ("info", po::bool_switch(&info), "the geometry and the available maps only")
         ("slice", po::value(&slices)->multitoken(), "stack: these slices")
         ("at", po::value(&at), "stack: the slice nearest this position along the axis")
-        ("cut", po::value(&cut), "stack: the plane across the slices at u=F or v=F (F a fraction 0..1)")
+        ("cut", po::value(&cut), "stack: a plane across the slices, u=F or v=F (F from 0 to 1)")
         ("mean", po::value(&proj)->multitoken(), "stack: the mean of slices K0..K1-1 (the slab's average)");
     po::options_description hidden;
     hidden.add_options()("mode", po::value(&mode))("path", po::value(&path));
@@ -442,11 +453,13 @@ int run_pointmaps(int argc, char** argv) {
                     cands.insert(cands.end(), these.begin(), these.end());
                 }
                 for (const auto& c : cands)
-                    if ((ok = plane_fits(p, c))) break;
+                    if ((ok = plane_fits(p, c)) && !out_of_date(p)) break;
                 if (!ok)
                     throw std::runtime_error(p.prefix + ".pts_den exists but no matching *_plane_*.json in " +
                                              fs::path(snapdir).parent_path().generic_string());
             }
+            if (out_of_date(p))
+                throw std::runtime_error("the point values are older than the slice: run this snapshot again with the slice " + p.sidecar);
             // the redshift: this snapshot's header, else the sidecar's (the plane file is shared across snapshots)
             const std::string comb = first_combined_in(snapdir);
             bool from_header = false;

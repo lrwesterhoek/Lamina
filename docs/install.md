@@ -49,15 +49,13 @@ It needs a processor with AVX2 (about 2015 or later). To remove it, delete the f
 ## What a run needs
 
 Before each run the app's **Checks** and estimate say what it will write and whether it fits, and a run stops
-before writing anything when the disk is too small. The grids are large: one 1024³ float32 grid is 4.3 GB per component, and a
-PS-DTFE run at 1024³ also writes its mean-field grids (divergence, shear, vorticity, gradient: about 77 GB per
-snapshot; the optional fields and stream-average twins, ticked in the Grids and Pipeline tabs, add their own size).
-Keep the data folder on a fast disk with room to spare. On a Mac, DTFE and PS-DTFE use the GPU (Metal).
+before writing anything when the disk is too small. The grids are large: 4 bytes a cell for each component of each field
+ticked in the Grids tab. Keep the data folder on a fast disk with room to spare.
 
 ## Where Lamina keeps things
 
 Figures go to `~/Lamina/figures` and the analysis caches to `~/Library/Caches/lamina` (Mac), `~/.cache/lamina`
-(Linux) or `%LOCALAPPDATA%\Lamina\cache` (Windows), unless you set `LAMINA_FIGURES_ROOT` or
-`LAMINA_ANALYSIS_CACHE` (docs/environment.md). The grids your runs make go to the data folder you choose in the app's Setup.
+(Linux) or `%LOCALAPPDATA%\Lamina\cache` (Windows). The grids your runs make go to the data folder. The app's
+Settings choose the data and figures folders; `LAMINA_ANALYSIS_CACHE` moves the caches (docs/environment.md).
 
 Building from source instead: docs/building.md. Making these installers: docs/packaging.md.

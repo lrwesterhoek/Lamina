@@ -934,21 +934,15 @@ int run_fate(int argc, char** argv) {
     InputOverrides ov;
     po::options_description opts(
         "lamina fate <output> <output> [<output> ...] -o <table.h5> [options]\n\n"
-        "The fate of every distinct resolved void between consecutive snapshots (the outputs, in time order: snapshot "
-        "folders or grid roots of one simulation, each beside its merged particle file combined_NNN.hdf5). A void's "
-        "members are the particles within its R_v of the centre, at most 15 smoothing lengths; they are found again by "
-        "ParticleID among the members of the next snapshot's voids (its followed voids and every other minimum with a "
-        "radius). A void SURVIVES when one followed void holds half its matter, MERGES when that void holds half the "
-        "matter of another as well, is UNRESOLVED when the half lies in an unfollowed minimum, SPLITS when two or more "
-        "voids hold a quarter each, and VANISHES otherwise. --ref-snap also links that snapshot directly to the last. "
-        "The links are cached (one file per pair of snapshots) and reused while the voids and particle files are the "
-        "same.\n\nOptions");
+        "What becomes of each distinct resolved void from one snapshot to the next, by the particles inside its R_v: it "
+        "survives, merges, splits, vanishes or is unresolved. The outputs are in time order, each beside its "
+        "combined_NNN.hdf5. The links between two snapshots are kept and reused.\n\n"
+        "Options");
     opts.add_options()
         ("help,h", "this help")
         ("out,o", po::value(&out), "the table to write (HDF5)")
-        ("ref-snap", po::value(&ref_snap), "SNAP: also link this snapshot (one of the outputs) directly to the last one")
-        ("exclusive", po::bool_switch(&exclusive), "give a particle inside several voids' spheres to the one whose "
-                                                   "centre is nearest in units of its R_v (a partition of the matter)")
+        ("ref-snap", po::value(&ref_snap), "SNAP: also link this one of the outputs directly to the last")
+        ("exclusive", po::bool_switch(&exclusive), "give a particle in several voids to the nearest centre, in units of R_v")
         ("link-cache", po::value(&link_cache), "DIR: where the links are cached (default <cache>/fate)")
         ("relink", po::bool_switch(&relink), "make every link from the particles (the cache is rewritten)")
         ("no-link-cache", po::bool_switch(&no_cache), "neither read nor write cached links")

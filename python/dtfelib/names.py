@@ -25,11 +25,16 @@ R_V_DEFINITIONS = ("crossing", "delta08", "ridge")
 DEFAULT_PREFIX = {"ps": "ps_output.", "dtfe": "output."}         # io's: an estimator's own grids
 
 
+def grids_name(used) -> str:
+    """'ps', 'dtfe', a --prefix ('ps_mw') or several ('dtfe+ps'): the grids of the (method, prefix) pairs of 'used'."""
+    return "+".join(sorted({m if p == DEFAULT_PREFIX.get(m) else p.rstrip(".") for m, p in used}))
+
+
 def output_tag(used, keep_overlaps: bool = False) -> str:
     """The tag a void-population figure or table carries: '' for PS-DTFE's default grids, else '_<grids>' from
     the (method, prefix) pairs of 'used' ('_dtfe', '_ps_mw', '_dtfe+ps'), then '_overlaps' for a run that
     keeps the overlapping minima. It names caches and figures, so another run never overwrites the default."""
-    grids = "+".join(sorted({m if p == DEFAULT_PREFIX.get(m) else p.rstrip(".") for m, p in used}))
+    grids = grids_name(used)
     return ("" if grids == "ps" else f"_{grids}") + ("_overlaps" if keep_overlaps else "")
 
 

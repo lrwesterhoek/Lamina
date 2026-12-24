@@ -27,7 +27,7 @@
 #include <cstdarg>
 #include <cstdio>
 #include <filesystem>
-#include <regex>
+#include <tuple>
 
 #include "../analysis/explore_server.h"
 #include "explore_server_ui.h"
@@ -62,77 +62,51 @@ double shot_bytes(const ZoomShot& s) {
     return b;
 }
 
-constexpr const char* kGridZoomTip =
-    "Nested zoom: the first panel shows the whole slice and every next panel a square of the panel before it, "
-    "magnified, with the square drawn on that panel and lines from it to the panel that shows it. Drag a square on a "
-    "panel to choose what the next one shows (a square not chosen yet is the middle third); the squares after it move "
-    "along. The panels run around the grid: the first row left to right, the next one right to left (2 × 2: clockwise "
-    "from the top left), so each sits beside the one it magnifies. Ticking it puts the map in every panel; a row of "
-    "the table then sets another field, component or output at that step, and another field or redshift on the map "
-    "changes every panel that showed the map. A panel shows its own grid's cells (at least 4 across): the deeper the "
-    "zoom, the coarser it looks (or evaluate the squares again: below). Save figure… draws the squares and lines too, "
-    "each panel with its own axes.";
-constexpr const char* kGridZoomKindTip =
-    "What a zoomed panel shows of its square. Magnify: the panel's own grid (or hi-res slice) cells, instant. Point "
-    "values: the fields at every point of the square, at the resolution beside, from the output's tessellation (built "
-    "once on the Zoom tab, then loaded when needed). Exact cell averages: the program runs again on the square, one "
-    "slice cell thick, every cell its exact average. Each square is evaluated once per output, every field at once, "
-    "one square after the other; a panel shows its square magnified until its evaluation arrives. Evaluations are "
-    "kept in memory (the same square again: at once); a long exact run is asked about first, once for all the "
-    "squares. Cancel stops the exact run going and the squares after it.";
-
 }  // namespace
 
 // ------------------------------------------------------------------------------------------------ the controls
 void GridPanel::build_zoom(QVBoxLayout* v) {
     auto* zrow = new WrapRow;
-    zoom_tick_ = new WrapCheck("nested zoom: a square dragged on a panel");
-    zoom_tick_->setToolTip(kGridZoomTip);
+    zoom_tick_ = new WrapCheck("Nested zoom");
+    zoom_tick_->setToolTip("Drag a square on a panel: the next one shows it");
     zrow->addWidget(zoom_tick_);
     v->addLayout(zrow);
     zrow = new WrapRow;                   // (the button below the tick: side by side they held the column wide)
     zoom_reset_ = new QPushButton("Reset the squares");
-    zoom_reset_->setToolTip("Every square back to the middle third of the panel before it");
-    zoom_reset_->setEnabled(false);
     zrow->addWidget(zoom_reset_);
     v->addLayout(zrow);
     auto* erow = new WrapRow;
-    erow->addWidget(new QLabel("squares"));
+    zoom_squares_ = new QLabel("Squares");
+    erow->addWidget(zoom_squares_);
     erow->join();
     zoom_kind_ = new QComboBox;
     zoom_kind_->addItem(kZoomViewText, "view");
     zoom_kind_->addItem(kZoomPointText, "point");
     zoom_kind_->addItem(kZoomExactText, "exact");
-    zoom_kind_->setToolTip(kGridZoomKindTip);
-    erow->addWidget(zoom_kind_);
+    erow->addWidget(zoom_kind_, 1);
     zoom_res_ = new QSpinBox;
     zoom_res_->setRange(64, 4096);
     zoom_res_->setSingleStep(64);
     zoom_res_->setValue(kZoomResDefault);
     zoom_res_->setSuffix(" per side");
-    zoom_res_->setToolTip("Points along each side of an evaluated square (exact cell averages: cells); Magnify shows "
-                          "the panels' own cells");
     erow->addWidget(zoom_res_);
     v->addLayout(erow);
     auto* rrow = new QHBoxLayout;                // (a row of their own: the pane's width)
     zoom_run_ = new QPushButton("Evaluate");
-    zoom_run_->setToolTip("Evaluate the squares not evaluated yet. Exact runs start only on a request: choosing "
-                          "them, a drag, Reset, this button; stepping the slice or the redshift shows the squares "
-                          "magnified and starts none.");
     rrow->addWidget(zoom_run_);
     zoom_cancel_ = new QPushButton("Cancel");
-    zoom_cancel_->setToolTip("Stop the exact run going and the squares waiting after it");
     rrow->addWidget(zoom_cancel_);
     // the square being evaluated: its progress (the run's partitions, the points done; the time its estimate gives
-    // until they show), and under it which panel, how long it has run, about how long it still takes, the ones after
+    // until they show), and under it which panel, how long it has run and about how long it still takes
     zoom_bar_ = new QProgressBar;
     zoom_bar_->setRange(0, 1000);
     zoom_bar_->setTextVisible(false);
     zoom_bar_->setVisible(false);
     rrow->addWidget(zoom_bar_, 1);
     v->addLayout(rrow);
-    for (QWidget* w : std::initializer_list<QWidget*>{zoom_kind_, zoom_res_, zoom_run_, zoom_cancel_})
-        w->setEnabled(false);
+    for (QWidget* w : std::initializer_list<QWidget*>{zoom_reset_, zoom_squares_, zoom_kind_, zoom_res_, zoom_run_, zoom_cancel_}) w->hide();
+    zoom_run_->setEnabled(false);
+    zoom_cancel_->setEnabled(false);
     zoom_time_ = new QLabel;
     zoom_time_->setWordWrap(true);
     zoom_time_->setStyleSheet("color: gray");
@@ -150,6 +124,36 @@ void GridPanel::build_zoom(QVBoxLayout* v) {
     connect(zoom_res_, &QSpinBox::editingFinished, this, [this] { zoom_kind_changed(); });
     connect(zoom_run_, &QPushButton::clicked, this, [this] { zoom_evaluate(); });
     connect(zoom_cancel_, &QPushButton::clicked, this, [this] { zoom_cancel(); });
+}
+
+boost::json::object GridPanel::state() const {
+    return {{"layout", layout_->currentData().toString().toStdString()},
+            {"shared", shared_user_ ? *shared_user_ : shared_->isChecked()},
+            {"merge", merge_->isChecked()},
+            {"nested", zoom_on()},
+            {"nested_kind", zoom_kind_->currentData().toString().toStdString()},
+            {"nested_res", zoom_res_->value()}};
+}
+
+void GridPanel::restore_state(const boost::json::object& d) {
+    auto ticked = [&](const char* k, QCheckBox* b) {
+        if (const auto* v = d.if_contains(k); v && v->is_bool()) b->setChecked(v->as_bool());
+    };
+    auto choose = [&](const char* k, QComboBox* b) {
+        const auto* v = d.if_contains(k);
+        const int i = v && v->is_string() ? b->findData(QString::fromStdString(std::string(v->as_string()))) : -1;
+        if (i >= 0) b->setCurrentIndex(i);
+    };
+    const QSignalBlocker b0(shared_), b1(merge_), b2(zoom_tick_), b3(zoom_kind_), b4(zoom_res_);
+    choose("layout", layout_);
+    ticked("shared", shared_);
+    ticked("merge", merge_);
+    ticked("nested", zoom_tick_);
+    choose("nested_kind", zoom_kind_);
+    if (const auto* v = d.if_contains("nested_res"); v && v->is_int64()) zoom_res_->setValue(int(v->as_int64()));
+    gz_controls();
+    update_merge();
+    zoom_header();
 }
 
 bool GridPanel::zoom_on() const { return zoom_tick_ && zoom_tick_->isChecked(); }
@@ -178,9 +182,19 @@ std::vector<std::optional<ex::Square>> GridPanel::zoom_rels(int n, int axis) {
 }
 
 void GridPanel::zoom_toggled(bool on) {
-    // ticked: the map in every panel, shown as the nested zoom; unticked: the grid as it was
-    zoom_reset_->setEnabled(on);
-    zoom_kind_->setEnabled(on);
+    // ticked: the map in every panel, shown as the nested zoom; unticked: the panels chosen before
+    const bool hold = hold_;
+    hold_ = true;
+    if (!on)
+        for (size_t i = 0; i < before_zoom_.size(); i++) {
+            const auto& p = before_zoom_[i];
+            set_row(int(i), p ? p->out : nullptr, p ? p->field : "", p ? p->component : "");
+        }
+    hold_ = hold;
+    before_zoom_.clear();
+    for (int i = 0; on && i < table_->rowCount(); i++) before_zoom_.push_back(row(i));
+    if (std::none_of(before_zoom_.begin(), before_zoom_.end(), [](const auto& p) { return p.has_value(); }))
+        before_zoom_.clear();                    // (nothing chosen: the map stays)
     gz_controls();
     if (!on) gz_queue_.clear();
     else gz_rearm();                             // exact runs: ticked with them chosen is asking for them
@@ -224,7 +238,7 @@ void GridPanel::zoom_drag(double x0, double y0, double x1, double y1) {
     if (it == order.end()) return;
     const int step = int(it - order.begin());
     if (step + 1 >= int(order.size())) {
-        state_->setText("the last panel: no panel after it shows a square of it (a larger layout has more steps)");
+        state_->setText("No panel after this one: choose a larger layout");
         return;
     }
     auto clamp = [](double f) { return std::min(std::max(f, 0.0), 1.0); };
@@ -274,7 +288,7 @@ void GridPanel::zoom_evaluate() {
 
 void GridPanel::zoom_cancel() {
     // the squares waiting, the exact run going and the point evaluation going (its answer is dropped)
-    gz_decline(gz_queue_, "cancelled: the squares not evaluated show the panel before, magnified");
+    gz_decline(gz_queue_, "cancelled");
     if (gz_running_) {
         if (gz_running_->job.kind == "exact" && gz_exact_) {
             gz_exact_->cancel = true;
@@ -293,7 +307,8 @@ void GridPanel::zoom_next() { gz_next(); }
 void GridPanel::gz_controls() {
     const bool on = zoom_on();
     const std::string kind = ss(zoom_kind_->currentData().toString());
-    zoom_res_->setEnabled(on);                   // (chosen before the squares are evaluated: no run at another size)
+    for (QWidget* w : std::initializer_list<QWidget*>{zoom_reset_, zoom_squares_, zoom_kind_, zoom_res_, zoom_run_}) w->setVisible(on);
+    zoom_cancel_->setVisible(on || gz_running_.has_value());
     zoom_run_->setEnabled(on && kind != "view");
 }
 
@@ -334,7 +349,7 @@ GridPanel::GzJob GridPanel::gz_job(const GridPanelSpec& p, const GridRequest& q,
     j.a1 = {lo[r1] + reg[2] * len[r1], lo[r1] + reg[3] * len[r1]};
     ex::ZoomRegion zr;
     zr.axis = j.axis, zr.index = j.index, zr.thickness = 1, zr.rest = j.rest, zr.a0 = j.a0, zr.a1 = j.a1, zr.res = j.res;
-    j.key = zoom_memo_key(o, zr, j.kind == "exact");
+    j.key = zoom_memo_key(o, zr, j.kind == "exact", server ? server->chosen(o) : std::pair<std::string, std::string>());
     if (o.dim == 3) {                            // point values on the plane the panel shows: the hi-res slice's own
         j.pos = p.hires && q.at ? *q.at
                                 : lo[size_t(j.axis)] + (double(j.index) + 0.5) * len[size_t(j.axis)] / double(o.n);
@@ -396,8 +411,8 @@ std::string GridPanel::gz_why(const GzJob& j) {
         if (server->running_for(&o)) return "";
         if (server->phase() == "starting" && gz_load_wait_) return "loading";
         // the map's own output, built already (or small): load it, as a click or a point zoom does; a load that
-        // failed is not tried again by the squares (the Source line says why; its button retries)
-        if (!server->note().empty()) return "server";
+        // failed is not tried again by the squares (its group says why; its button retries)
+        if (!server->note().empty()) return "no tessellation";
         QPointer<GridPanel> self(this);
         if (server->load_then(j.out, [self] {
                 if (!self) return;
@@ -407,7 +422,7 @@ std::string GridPanel::gz_why(const GzJob& j) {
             gz_load_wait_ = true;
             return server->running_for(&o) ? "" : "loading";
         }
-        return "server";
+        return server->why_not(o).empty() ? "server" : "no tessellation";
     }
     if (!o.box) return "box";
     if (!gz_armed_ && !gz_allowed_.count(j.key)) return "unasked";
@@ -434,21 +449,33 @@ void GridPanel::gz_put(const std::string& key, std::shared_ptr<GzKept> kept) {
     gz_trim();
 }
 
-void GridPanel::gz_trim() {
-    // the oldest evaluations of squares not shown now dropped while they hold more than kGzKeepBytes (the squares of
-    // the nested zoom shown are kept whatever their size)
-    const bool keep_current = shown_ && zoom_on();
-    double held = 0;
-    for (const auto& [k, v] : gz_store_)
-        if (!(keep_current && gz_current_.count(k))) v->plane.reset(), held += v->bytes;
-    for (auto it = gz_store_.begin(); it != gz_store_.end() && held > ex::kGzKeepBytes;) {
-        if (keep_current && gz_current_.count(it->first)) {
+double GridPanel::zoom_held() const {
+    double b = 0;
+    for (const auto& [k, v] : gz_store_) b += v->bytes;
+    return b;
+}
+
+double GridPanel::zoom_let_go(double bytes) {
+    double freed = 0;
+    for (auto it = gz_store_.begin(); it != gz_store_.end() && freed < bytes;) {
+        if (gz_shown(it->first)) {
             ++it;
             continue;
         }
-        held -= it->second->bytes;
+        freed += it->second->bytes;
         it = gz_store_.erase(it);
     }
+    return freed;
+}
+
+void GridPanel::gz_trim() {
+    // the squares and the map's zooms down to zoom_keep_bytes(): the map's kept for a second look go first, then the
+    // oldest squares not shown (the squares of the nested zoom shown are kept whatever their size)
+    for (const auto& [k, v] : gz_store_)
+        if (!gz_shown(k)) v->plane.reset();
+    const auto over = [this] { return zoom_held() + (zoom ? zoom->held_bytes() : 0) - zoom_keep_bytes(); };
+    if (over() > 0 && zoom) zoom->let_go(over());
+    if (over() > 0) zoom_let_go(over());
 }
 
 void GridPanel::gz_rearm() {
@@ -479,13 +506,14 @@ void GridPanel::gz_schedule(const GridRequest& q) {
         const auto& p = q.panels[k];
         if (!p) continue;
         if (!p->zoom_why.empty()) whys[p->zoom_why]++;
+        if (p->zoom_why == "server" && server) gz_to_do_ = server->to_do(*p->out);
         if (p->evaluated || !p->zoom_wait) continue;
         GzJob j = gz_job(*p, q, int(k));
         if (seen.count(j.key) || j.key == run) continue;
         seen.insert(j.key);
         jobs.push_back(std::move(j));
     }
-    gz_trim();                                   // (the squares shown now kept, older ones up to kGzKeepBytes)
+    gz_trim();                                   // (the squares shown now kept, older ones up to zoom_keep_bytes())
     if (gz_armed_) {                             // the runs this request asked for (each starts once)
         gz_allowed_.clear();
         for (const auto& j : jobs) gz_allowed_.insert(j.key);
@@ -520,7 +548,7 @@ bool GridPanel::gz_start_point(const GzJob& j) {
     ex::PointZoomPlan plan = ex::point_zoom_plan(*j.out, zr, 1);   // one point per pixel, on the panel's plane
     if (!plan.note.empty()) {
         gz_skip_.insert(j.key);
-        gz_note_ = "⚠ point values: " + plan.note;
+        gz_note_ = "⚠ " + plan.note;
         return false;
     }
     if (j.out->dim == 3 && j.pos) plan.along = {*j.pos};
@@ -531,7 +559,7 @@ bool GridPanel::gz_start_point(const GzJob& j) {
     shot->i0 = plan.i0;
     shot->exact = false;
     shot->sub = plan.sub;
-    shot->ps = j.out->estimator_label() == "PS-DTFE";
+    shot->ps = j.out->is_ps();
     gz_running_ = GzRun{j, clk::now(), std::nullopt, std::nullopt, std::nullopt};
     gz_ran_.insert(j.key);
     gz_allowed_.erase(j.key);
@@ -563,11 +591,7 @@ bool GridPanel::gz_start_exact(const GzJob& j) {
     const auto o = j.out;
     ex::ZoomRegion zr;
     zr.axis = j.axis, zr.index = j.index, zr.thickness = 1, zr.rest = j.rest, zr.a0 = j.a0, zr.a1 = j.a1, zr.res = j.res;
-    ex::PlanOptions po;
-    po.repo = repo;
-    po.ic_roots = ex::ic_search_roots(data_root ? data_root() : std::string());
-    if (server && server->running_for(o.get())) po.server_partitions = server->n_partitions();   // its cache
-    if (server) po.cache_dir = server->cache_dir_for(*o);   // the Tessellation folder chosen there
+    ex::PlanOptions po = server->plan_options(*o);
     po.make_dir = false;                         // first the plan alone (the question before a long one)
     ex::ExactPlan plan;
     try {
@@ -577,30 +601,20 @@ bool GridPanel::gz_start_exact(const GzJob& j) {
     }
     if (plan.cmd.empty()) {
         gz_skip_.insert(j.key);
-        gz_note_ = "⚠ exact cell averages: " + plan.note;
+        gz_note_ = "⚠ " + plan.note;
+        if (server && plan.note == server->why_not(*o)) gz_note_ += " on the Zoom tab";   // (its buttons are there)
         return false;
     }
     std::vector<GzJob> same{j};
     for (const auto& q : gz_queue_)
         if (q.kind == "exact" && q.out->root == o->root) same.push_back(q);
     QWidget* owner = qobject_cast<QWidget*>(parent());
-    if (!heavy_ok(owner, "Exact zoom",
-                  plan.ps ? "An exact zoom runs PS-DTFE over the whole snapshot again; it"
-                          : "An exact zoom runs DTFE on the region; it",
-                  std::nullopt, confirm_heavy ? confirm_heavy : zoom ? zoom->confirm_heavy : nullptr, status)) {
-        gz_decline(same, "exact cell averages not started: a DTFE run is going");
-        return false;
-    }
     const auto est = ex::exact_zoom_estimate(plan);
-    if (est && est->seconds > ex::kExactConfirmSeconds && !gz_agreed_.count(j.key)) {
-        const std::string text = ex::exact_confirm_text(*est, int(same.size()));
-        // (the map's zoom's question when none of its own is set: the same dialog, the tests' answer)
-        const auto& ask = confirm_long ? confirm_long : zoom ? zoom->confirm_long : confirm_long;
-        const bool go = ask ? ask(text) : QMessageBox::question(owner, "Exact zoom", qs(text)) == QMessageBox::Yes;
-        if (!go) {
-            gz_decline(same, "exact cell averages not started (Evaluate asks again)");
-            return false;
-        }
+    const ex::Takes takes = est ? ex::exact_zoom_takes(*est, int(same.size())) : ex::Takes();
+    if (!gz_agreed_.count(j.key) &&              // (asked once for all its squares)
+        !start_ok(owner, kZoomExactText, takes, takes.is_long(), [&] { return ex::exact_zoom_memory_gb(plan); })) {
+        gz_decline(same, "not started");
+        return false;
     }
     for (const auto& s : same) gz_agreed_.insert(s.key);
     po.make_dir = true;
@@ -612,7 +626,7 @@ bool GridPanel::gz_start_exact(const GzJob& j) {
     }
     if (plan.cmd.empty()) {
         gz_skip_.insert(j.key);
-        gz_note_ = "⚠ exact cell averages: " + plan.note;
+        gz_note_ = "⚠ " + plan.note;
         return false;
     }
     auto shot = std::make_shared<ZoomShot>();
@@ -623,7 +637,7 @@ bool GridPanel::gz_start_exact(const GzJob& j) {
     shot->exact = true;
     shot->ps = plan.ps;
     shot->mass_weighted_map = plan.mass_weighted_map;
-    gz_running_ = GzRun{j, clk::now(), est ? std::optional<double>(est->seconds) : std::nullopt, std::nullopt,
+    gz_running_ = GzRun{j, clk::now(), est && est->time ? std::optional<double>(est->time->seconds) : std::nullopt, std::nullopt,
                         std::nullopt};
     gz_ran_.insert(j.key);                       // (a run, once: again only on a request)
     gz_allowed_.erase(j.key);
@@ -634,7 +648,7 @@ bool GridPanel::gz_start_exact(const GzJob& j) {
     gz_thread_ = std::thread([this, plan, run, shot, key] {
         std::string why;
         try {
-            ex::run_exact(plan, *run, [this](const std::string& s) {
+            ex::run_exact(plan, *run, [this](const ex::ExactStep& s) {
                 QMetaObject::invokeMethod(this, [this, s] { gz_progress(s); }, Qt::QueuedConnection);
             });
             shot->fields = std::make_shared<ex::ZoomFields>(ex::load_exact_fields(plan.root, plan.grid, shot->out->redshift));
@@ -676,20 +690,21 @@ void GridPanel::gz_done(const std::string& key, std::shared_ptr<GzKept> kept, st
     if (gz_running_ && gz_running_->job.key == key) {
         run = gz_running_;
         sec = since(gz_running_->t0);
-        if (gz_running_->job.kind == "exact") gz_join();
+        if (gz_running_->job.kind == "exact") {
+            gz_join();
+            if (server) server->refresh();       // (it keeps the tessellation it has made)
+        }
         gz_running_.reset();
         gz_point_cancel_.reset();
     }
     gz_put(key, std::move(kept));
     if (sec) {
-        gz_note_ = pf("square %d: %s in %.1f s", run->job.step + 1,
-                      run->job.kind == "exact" ? "exact cell averages" : "point values", *sec);
+        gz_note_ = pf("panel %d in ", run->job.step + 1) + times::duration(*sec);
         if (gz_batch_) {
             gz_batch_->first++;
             gz_batch_->second.push_back(*sec);
         }
     }
-    if (zoom && run && run->job.kind == "exact") zoom->set_state(zoom->state_text());   // (nothing of the map's)
     if (shown_ && zoom_on()) show(true);         // (schedules the next)
     else gz_next();
 }
@@ -698,37 +713,24 @@ void GridPanel::gz_failed(const std::string& kind, const std::string& why) {
     // the square running failed (kind 'point': the point evaluator, 'exact': the exact run)
     if (!gz_running_ || gz_running_->job.kind != kind) return;
     const GzRun run = *gz_running_;
-    if (kind == "exact") gz_join();
+    if (kind == "exact") {
+        gz_join();
+        if (server) server->refresh();
+    }
     gz_running_.reset();
     gz_point_cancel_.reset();
     gz_skip_.insert(run.job.key);
-    if (why == "cancelled") gz_decline(gz_queue_, pf("cancelled at square %d", run.job.step + 1));
-    else gz_note_ = pf("⚠ square %d: ", run.job.step + 1) + why;
+    if (why == ex::kCancelled) gz_decline(gz_queue_, pf("cancelled at panel %d", run.job.step + 1));
+    else gz_note_ = pf("⚠ panel %d: ", run.job.step + 1) + why;
     if (shown_ && zoom_on()) show(true);         // its label: magnified, not evaluating
     else gz_next();
 }
 
-void GridPanel::gz_progress(const std::string& text) {
-    // the exact run's progress line: its partitions, the program's own time left
+void GridPanel::gz_progress(const ex::ExactStep& s) {
+    // the exact run's partitions and the program's own time left
     if (!gz_running_ || gz_running_->job.kind != "exact") return;
-    static const std::regex part(R"(partition (\d+) of (\d+))");
-    static const std::regex eta(R"(about ((?:\d+h\s*)?(?:\d+m\s*)?(?:\d+s)?) left)");
-    std::smatch m;
-    if (std::regex_search(text, m, part) && std::stoll(m[2].str()) > 0)
-        gz_running_->frac = std::min(1.0, double(std::stoll(m[1].str())) / double(std::stoll(m[2].str())));
-    if (std::regex_search(text, m, eta)) {
-        const std::string t = m[1].str();
-        double s = 0;
-        bool any = false;
-        for (const auto& [u, f] : std::initializer_list<std::pair<const char*, double>>{{"h", 3600}, {"m", 60}, {"s", 1}}) {
-            std::smatch g;
-            if (std::regex_search(t, g, std::regex(std::string(R"((\d+))") + u))) {
-                s += std::stod(g[1].str()) * f;
-                any = true;
-            }
-        }
-        if (any) gz_running_->eta = std::make_pair(s, clk::now());
-    }
+    if (s.total > 0) gz_running_->frac = std::min(1.0, double(s.done) / double(s.total));
+    if (s.left) gz_running_->eta = std::make_pair(*s.left, clk::now());
     gz_update_state();
 }
 
@@ -739,12 +741,13 @@ void GridPanel::gz_join() {
 
 void GridPanel::gz_update_state() {
     // the bar beside Evaluate and the line under it while a square is evaluated: which panel (and which of the
-    // squares asked for), how long it has run, about how long it still takes, the ones after it; why other squares
-    // are shown magnified and the last outcome go to the tooltips and the status line
+    // squares asked for), how long it has run, about how long it still takes; else what the squares shown magnified wait
+    // for from the user, if anything. The last outcome and the other reasons go to the status line
     if (!zoom_kind_) return;
     const std::string kind = ss(zoom_kind_->currentData().toString());
     const bool on = zoom_on() && shown_ && kind != "view";
     zoom_cancel_->setEnabled(!gz_queue_.empty() || gz_running_.has_value());
+    zoom_cancel_->setVisible(zoom_on() || gz_running_.has_value());
     if (!gz_running_ && gz_queue_.empty()) gz_batch_.reset();
     if (gz_running_) {
         const GzRun& run = *gz_running_;
@@ -773,53 +776,41 @@ void GridPanel::gz_update_state() {
         } else {
             zoom_bar_->setRange(0, 0);           // busy: nothing to measure by yet
         }
-        const char* what = run.job.kind == "exact" ? "exact cell averages" : "point values";
-        std::string text = pf("Panel %d (%d of %d), %s: %d:%02d", run.job.step + 1, i, total, what, int(el) / 60,
-                              int(el) % 60);
-        if (left) text += ", about " + ex::fmt_duration(*left) + " left";
-        const size_t n = gz_queue_.size();
-        if (n) {
-            // each as long as the ones done took, else as this one will (its pace, its estimate)
-            std::optional<double> each;
-            if (!secs.empty()) {
-                double s = 0;
-                for (double v : secs) s += v;
-                each = s / double(secs.size());
-            } else if (left) {
-                each = el + *left;
-            } else {
-                each = run.about;
-            }
-            text += pf("; then %zu more", n) + (each && *each > 0 ? ", about " + ex::fmt_duration(*each * double(n)) : "");
-        }
+        std::string text = pf("Panel %d (%d of %d), %d:%02d", run.job.step + 1, i, total, int(el) / 60, int(el) % 60);
+        if (left) text += ", about " + times::duration(*left) + " left";
         zoom_time_->setText(qs(text));
     }
+    std::string need;
+    if (on && !gz_running_) {
+        auto waits = [&](const char* why) { return gz_whys_.count(why) ? gz_whys_.at(why) : 0; };
+        const int asleep = waits("unasked") + waits("skipped") + waits("dropped");
+        if (gz_note_.rfind("⚠", 0) == 0) need = gz_note_;
+        else if (waits("server")) need = (gz_to_do_ == "load" ? "Load" : "Build") + std::string(" the tessellation on the Zoom tab");
+        else if (waits("no tessellation")) need = "No tessellation: see the Zoom tab";
+        else if (asleep) need = pf("%d panel%s magnified: press Evaluate", asleep, asleep != 1 ? "s" : "");
+    }
+    if (!gz_running_) zoom_time_->setText(qs(need));
     zoom_bar_->setVisible(gz_running_.has_value());
-    zoom_time_->setVisible(gz_running_.has_value());
-    std::vector<std::string> parts;
-    static const std::map<std::string, std::string> names = {
-        {"server", "point values need this output's tessellation (Zoom tab, Source: build or load it)"},
-        {"loading", "the tessellation is loading"},
-        {"unasked", "press Evaluate for exact cell averages (stepping the slice or redshift starts no run)"},
-        {"box", "the output's box is unknown"},
-        {"field", "the evaluation has no values of this field"},
-        {"skipped", "not evaluated (Evaluate tries again)"},
-        {"dropped", "evaluated before, no longer kept in memory (Evaluate runs them again)"}};
+    zoom_time_->setVisible(gz_running_ || !need.empty());
+    static const std::map<std::string, const char*> names = {
+        {"server", "build the tessellation on the Zoom tab"},
+        {"no tessellation", "no tessellation, see the Zoom tab"},
+        {"loading", "loading the tessellation"},
+        {"unasked", "press Evaluate"},
+        {"skipped", "press Evaluate"},
+        {"dropped", "press Evaluate"},
+        {"box", "box size unknown"},
+        {"field", "field not evaluated"}};
+    std::string text = on ? gz_note_ : "";
+    std::map<std::string, int> whys;
     if (on)
-        for (const auto& [why, n] : gz_whys_)
-            if (auto it = names.find(why); it != names.end())
-                parts.push_back(pf("%d square%s magnified: ", n, n != 1 ? "s" : "") + it->second);
-    if (!gz_note_.empty()) parts.push_back(gz_note_);
-    std::string text;
-    if (on)
-        for (size_t k = 0; k < parts.size(); k++) text += (k ? "; " : "") + parts[k];
+        for (const auto& [why, n] : gz_whys_) whys[names.at(why)] += n;
+    for (const auto& [why, n] : whys)
+        text += (text.empty() ? "" : "; ") + pf("%d panel%s magnified: ", n, n != 1 ? "s" : "") + why;
     if (text != gz_text_) {
         gz_text_ = text;
-        if (!text.empty() && status) status("nested zoom: " + text);
+        if (!text.empty() && need.empty() && status) status("Nested zoom: " + text);
     }
-    const QString tip = qs(text.empty() ? std::string("Evaluate the squares not evaluated yet") : text);
-    zoom_bar_->setToolTip(tip);
-    zoom_time_->setToolTip(tip);
 }
 
 }  // namespace lamina::app

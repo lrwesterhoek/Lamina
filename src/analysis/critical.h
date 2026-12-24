@@ -14,6 +14,7 @@
 // the difference; the same from the top for maxima. Births are exactly the minima (maxima) and merges exactly the
 // 1-saddles (2-saddles) of the rule above, so the pairs are exact. 1-saddles paired with 2-saddles (loops) stay NaN.
 #pragma once
+#include <algorithm>
 #include <array>
 #include <functional>
 #include <cstdint>
@@ -69,8 +70,21 @@ struct Result {
     }
 };
 
+// The largest cubic grid the morse rule takes (fewer than 2^31 points)
+constexpr int64_t kMaxGrid = 1290;
+
 // The critical points of the (already smoothed) 3D grid 'f'.
 Result find(const Grid<float>& f, const Options& o);
+
+// The peak memory in bytes of 'lamina critical' (morse) on a grid of n^3 cells at sigma cells: the grid 4 a cell, smoothed
+// in place; the potential's transform another 8; and 340 a point found (the Point and its numbers in the JSON) at
+// 0.155 / (0.2 + sigma^3) points a cell, those of white noise, which has the most. Measured at 256^3 and 384^3: white
+// noise at sigma 1, 2 and 4 takes 43, 10 and 5.0 a cell (this says 48, 10 and 4.8), a cosmic density at sigma 2 to 15
+// 7.3 to 4.1; the potential 12.0.
+inline double find_bytes(double n, double sigma_cells, bool potential) {
+    const double s = std::max(sigma_cells, 0.0);
+    return (potential ? 12.0 : 4.0 + 53.0 / (0.2 + s * s * s)) * n * n * n;
+}
 
 // np.mean / np.std of a float32 grid (float32 pairwise sums, as numpy).
 void mean_std(const Grid<float>& g, double& mean, double& std_dev);

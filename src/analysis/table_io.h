@@ -32,7 +32,8 @@ public:
     void attr_strings(const std::string& name, const std::vector<std::string>& v);
     // a string attribute of a dataset or group already written ('voids/x': h5py's f[object].attrs[name] = v)
     void object_attr(const std::string& object, const std::string& name, const std::string& v);
-    void copy_attrs_from(hid_t src);    // every attribute of src (an open table), replaced by later attr() calls
+    // every attribute of src (an open table) but those in 'without', replaced by later attr() calls
+    void copy_attrs_from(hid_t src, const std::vector<std::string>& without = {});
     void close();                   // flush, then rename into place; throws h5::Error on failure
 
 private:

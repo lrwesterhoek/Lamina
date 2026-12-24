@@ -9,9 +9,10 @@ Both programs take an input file, an output root and options:
 
 The input is Gadget HDF5 by default; `--input-format` selects binary Gadget or text (the binary Gadget format is
 also recognised by itself). Lengths are in kpc unless `--mpc-unit 1`. `-h` lists the common options, `--full-help`
-all of them. The output files are described in [output-files.md](output-files.md).
+all of them. The log on the screen is short; `--verbose` prints every step. The output files are described in
+[output-files.md](output-files.md).
 
-## Exact and Fast cell averages
+## Exact and Sampled cell averages
 
 Fields whose names end in `_a` (`density_a`, `velocity_a`, ...) are averages over each grid cell; the others are
 values at the cell centre. Both programs compute the cell averages in one of two modes:
@@ -20,20 +21,27 @@ values at the cell centre. Both programs compute the cell averages in one of two
   PS-DTFE gives every cell the exact share of each tetrahedron that overlaps it, and in 3D takes the velocity
   derivatives of the mean flow from exact integrals over the cell faces (`--face-gradient`; `--per-tet-gradient`
   takes each tetrahedron's own).
-- **Fast** (`--sampled`): standard DTFE takes a Monte-Carlo average of each cell, and in 3D its velocity derivatives
+- **Sampled** (`--sampled`): standard DTFE takes a Monte-Carlo average of each cell, and in 3D its velocity derivatives
   stay exact. PS-DTFE deposits at one point per cell: quick, with noisy values per cell, so smooth the grids before
   use; its velocity derivatives are then each stream's own, averaged over the streams.
 
 PS-DTFE drops a tetrahedron squashed flatter than `|det| < 1e-6 edge^3` (a piece of the sheet at a fold). Its mass
 then goes to its neighbours (with `--ps-vertex-mass`) or out of the grid (without it). `--ps-flat-tets` keeps it
-instead, thickened along its own normal to twice that tolerance, so its whole mass stays where it lies; the run log
-counts them. A few hundred of a few million tetrahedra are this flat; without `--ps-vertex-mass` they held 0.08% of
+instead, thickened along its own normal to twice that tolerance, so its whole mass stays where it lies; the `--verbose`
+log counts them. A few hundred of a few million tetrahedra are this flat; without `--ps-vertex-mass` they held 0.08% of
 the mass on a crossed-waves test box.
+
+`--ps-halo-release D` puts each tetrahedron that is compressed beyond D times the mean density (100 to 1000) whole into
+the cell of its centroid (Stuecker et al. 2021). It saves time inside halos and the mass stays exact. It takes no part in
+`--sample-points`, and the velocity derivatives are then taken tetrahedron by tetrahedron.
+
+Without `--periodic`, PS-DTFE drops the flat tetrahedra at the edge of the particles: those with a circumradius above
+`--ps-alpha-shape` mean particle spacings (3 unless given; 0 keeps them all).
 
 ## A fine map of a cluster
 
 In a cluster's core tens of thousands of streams overlap, each made of tetrahedra as wide as the core. On a fine grid
-the exact deposit then spends its time on the cells inside them: hours for a map of 1024 x 1024 cells. `--ps-map`
+the exact deposit then spends its time on the cells inside them. `--ps-map`
 (PS-DTFE, 3D, on the CPU, `density_a` with its `.a_streams` alone) gives the same grids to float rounding from the
 tetrahedra's edges, and visits only the cells under those. Its time goes with a tetrahedron's width in cells and with
 the layers along z that it reaches, not with the number of cells in it. So make a map along z on a few cells in depth:
@@ -43,64 +51,94 @@ the layers along z that it reaches, not with the number of cells in it. So make 
     --grid 25000 25000 50 --grid-window 40 48 45 53 144 152
 ```
 
-On a zoomed cluster with streams up to 11,800 a cell (2.8 million tetrahedra in the window, 4 cloud cores) the deposit
-of a window of 1025 x 1025 cells took 30 s with 3 cells in depth and 90 s with 43, against 505 s for `--exact` with 43;
-no cell differed by more than 4 parts in a million. The pass's sums take 32 bytes a cell while it runs.
+On a zoomed cluster with streams up to 11,800 a cell (2.8 million tetrahedra in the window, 1025 x 1025 cells) the
+deposit was 6 times faster than `--exact` with 43 cells in depth, and 3 times faster again with 3; no cell differed by
+more than 4 parts in a million. The pass's sums take 32 bytes a cell while it runs.
+
+## The annihilation signal
+
+Dark matter that annihilates does so at a rate that goes with the density squared. The square of a cell's mean density
+misses the part of it that lies in clumps and folds smaller than the cell. `--ps-annihilation` (PS-DTFE, 3D, a periodic
+box, on the CPU) makes that map instead of the fields: the mean of the squared density inside every cell, from the
+tetrahedra themselves, after PyPSI (Powell & Abel 2015):
+
+```bash
+./PS-DTFE snapshot_000.hdf5 signal --mpc-unit 1 --periodic --ps-lagrangian-input ics.hdf5 \
+    --ps-elements quadratic --grid 512 512 512 --ps-annihilation
+```
+
+- `.a_annihilation` is <rho^2>/rho_bar^2 and `.a_annihilationSame` the part of it from streams that meet themselves; the
+  rest is from streams that cross. Their mean over the box is in the log, beside the density's (1).
+- A cell that one stream fills is exact. Where streams overlap, the tetrahedra's common volumes are cut out pair by pair
+  when they are few; in a halo, with thousands of pairs a cell, they are sampled at points until the cell's error is
+  below `--ps-annihilation-error` (0.03 by default). The points' error has no sign, so the box's sum is better than that.
+- At a fold a tetrahedron can be flattened to next to nothing, and its density squared grows without a limit: on a
+  128^3 box a single one made a quarter of all that streams give by themselves. Real dark matter is not perfectly cold,
+  which limits the density there. So a stream meets itself with at most `--ps-annihilation-cap` mean densities (100,000
+  by default, 0 for no limit). The log says how much that leaves out.
+- Prefer curved cells, or leave out `--ps-vertex-mass`: unequal densities of neighbouring tetrahedra count as clumps. On
+  a 64^3 box the cells below 0.15 of the mean density gave 2.5 times the curved cells' signal with it and 1.6 times
+  without. Halo cores depend on the particle number, as everything there does: that box's sum was 3250 with curved cells
+  and 5540 with `--ps-vertex-mass`.
+- The grid is written a few planes at a time, so its size costs no memory. That 64^3 box took 12 s on 104^3 cells on 4
+  cloud cores, and 34 s with curved cells. `--grid-window` works, also across the box's edges.
 
 ## Curved cells on the particle lattice
 
 `--ps-elements quadratic` replaces PS-DTFE's Delaunay tessellation with the particles' own starting lattice, for
 simulations started from a cubic lattice (N-GenIC-style initial conditions). It cannot run on glass starts: TNG's
-z = 127 positions (TNG50-3, TNG100-3, TNG300-3 checked) are a glass, so TNG runs keep the Delaunay tessellation. Every block of 2 x 2 x 2 lattice spacings is one curved
-cell through its 27 particles (Hahn & Angulo 2016's tri-quadratic element), cut into straight tetrahedra
-(`--ps-subdivide m`, default 2, per spacing and axis) whose exact cell averages fill the grid. The mass stays
-exact. On test boxes it is as accurate as linear cells on 2 to 3 times the particles. The rms per-cell density
-error was 0.36 against 0.50 for the Delaunay run on a strongly multi-stream Zel'dovich box, 0.08 against 0.19 on a
-smoother one, and 0.019 against 0.147 on crossed sine waves.
-`--ps-elements lattice-linear` cuts the lattice into straight tetrahedra instead, as a check of this path against
-the Delaunay one. `--ps-elements cubic` takes tri-cubic cells of 3 x 3 x 3 spacings through 64 particles (the last
-one or two of 2 spacings where n is no multiple of 3). It cuts about 17% more cell pieces than quadratic cells and
-took about 20% longer on 256^3 CAMELS particles.
+z = 127 positions (TNG50-3, TNG100-3, TNG300-3 checked) are a glass, so TNG runs keep the Delaunay tessellation. Every
+block of 2 x 2 x 2 lattice spacings is one curved cell through its 27 particles (Hahn & Angulo 2016's tri-quadratic
+element), cut into straight tetrahedra (`--ps-subdivide m`, default 2, per spacing and axis) whose exact cell averages
+fill the grid. The mass stays exact. On test boxes it is as accurate as linear cells on 2 to 3 times the particles. The
+rms per-cell density error was 0.36 against 0.50 for the Delaunay run on a strongly multi-stream Zel'dovich box, 0.08
+against 0.19 on a smoother one, and 0.019 against 0.147 on crossed sine waves. `--ps-elements lattice-linear` cuts the
+lattice into straight tetrahedra instead, as a check of this path against the Delaunay one. `--ps-elements cubic` takes
+tri-cubic cells of 3 x 3 x 3 spacings through 64 particles (the last one or two of 2 spacings where n is no multiple of
+3), which takes about 20% longer than quadratic cells.
 
-- It needs a periodic box of n^3 particles and `--exact`. It writes `density_a` (with `.a_streams`), `velocity_a`,
-  `gradient_a` and the divergence, shear and vorticity (each sub-tetrahedron's own gradient, volume-weighted as the
-  velocity; `--face-gradient` is refused), `dispersion_a` (about the mass-weighted mean, as the Delaunay path's) and
-  the `--ps-caustics` fold mask (bit 0 / bit 1: a sub-tetrahedron of either orientation in the cell; no
-  `.causticClass` strata, no `--ps-caustic-cusps`). On straight lattice cells these equal the Delaunay run's
-  (`--per-tet-gradient`) to float rounding. It does not combine with `--partition` (it works in x slabs of its own,
-  so the partition planner does not run), `--sample-points`, `--serve` or `--ps-halo-release`. The grid is summed in
-  x slabs (`LAMINA_LATTICE_SLAB_GB` gives their size; else they fill what the particles and the grids leave of 70% of
-  RAM, up to a quarter of it), and the log says beforehand how much memory the run takes.
+- It needs a periodic box of n^3 particles and `--exact` (or `--point-values`, [below](#values-at-the-cell-centres)).
+  It writes `density_a` (with `.a_streams`), `velocity_a`, `gradient_a` and the divergence, shear and vorticity (each
+  sub-tetrahedron's own gradient, volume-weighted as the velocity; `--face-gradient` is refused), `dispersion_a`
+  (about the mass-weighted mean, as the Delaunay path's) and the `--ps-caustics` fold mask (bit 0 / bit 1: a
+  sub-tetrahedron of either orientation in the cell; no `.causticClass` strata, no `--ps-caustic-cusps`). On straight
+  lattice cells these equal the Delaunay run's (`--per-tet-gradient`) to float rounding. It does not combine with
+  `--partition` (it works in x slabs of its own, so the partition planner does not run), `--sample-points`, `--serve`
+  or `--ps-halo-release`.
+- No grid is in memory whole. The cells come in the order of their first x layer of the grid, and a layer's sums are kept
+  only while cells reach it: then the layer goes into the output files. Where the layers do not fit in half the computer's
+  memory, or in what the particles leave of 70% of it (`LAMINA_LATTICE_SLAB_GB`: at most this many GB), the run goes in
+  passes over some of them each. The log says how many layers and passes there are, and how much memory the run takes.
 - With `--ps-lattice-ids` on a Gadget, Arepo or SWIFT HDF5 snapshot that has no initial positions of its own, the
-  particles are read straight onto their lattice sites, 24 bytes a site (36 when its positions are float64), instead of
-  into the general particle list (132 bytes a particle at its peak), and the grids are the same: a 910^3 box takes 48 GB
-  of a 64 GB machine with 1024^3 grids of the density and velocity (41 with the thinnest slabs), instead of 100.
+  particles are read straight onto their lattice sites, 24 bytes a site (36 when its positions are float64), instead
+  of into the general particle list (132 bytes a particle at its peak), and the grids are the same.
   `LAMINA_LATTICE_DIRECT=0` goes back to the list.
-- Two neighbouring tetrahedra share a face, and a run that writes no more than the density, the stream count, the velocity
-  and its gradient (with the divergence, shear and vorticity) cuts each face into the grid once for both. That is 3.8
-  times faster than cutting tetrahedron by tetrahedron (on a Mac with an M1 Max, 6 threads: a 910^3 box on a 1024^3 grid
-  in 33 minutes instead of 2 h 8, 128^3 particles on a 144^3 grid in 5.4 s instead of 21.1), with the same grids: a
-  millionth apart at most in single precision, 1e-9 in double. `dispersion_a`, `--ps-caustics`, `--ps-cell-streams`
-  and `--ps-fold-levels` still go tetrahedron by tetrahedron.
+- Two neighbouring tetrahedra share a face, and the density, the stream count, the velocity and its gradient (with the
+  divergence, shear and vorticity) come from the faces, each cut into the grid once for both. That is 3.8
+  times faster than cutting tetrahedron by tetrahedron, with the same grids: a
+  millionth apart at most in single precision, 1e-9 in double. `--ps-caustics` and `dispersion_a` are worked out beside
+  the faces, tetrahedron by tetrahedron but without cutting them, and are 3 times faster too (the caustic mask is the same
+  byte for byte). A run with `--ps-cell-streams` or `--ps-fold-levels`,
+  or with particles whose velocity is not a finite number (the log says so), cuts tetrahedron by tetrahedron.
+- `dispersion_a` of lattice cells (curved or straight) is right to rounding however thin a tetrahedron is, as at a fold or
+  in a collapsed halo: its mass and velocities are divided among the cells along its edges, without its volume or its
+  velocity gradient. (One pressed into a line or a point, or smaller than about a thousandth of a cell, is first made up
+  to 1e-4 of its length or of a cell larger, as for the density.)
 - `--grid-window` works as on the Delaunay path (wrapping across the box edge): only the elements that reach the
-  window are cut, and the window holds the full run's cells. With no tessellation to build or load this is fast: a
-  4 x 4 Mpc/h window one cell thick of a 96^3-particle box took 0.4 s, against 36 s for the whole 96^3 grid. On
-  CAMELS 512^3 (a Mac, 20 Dec) a 128^3-cell window wrapping across the box edge took 54 s and held the full run's
-  cells; a 5 x 5 Mpc/h patch one cell thick took 11-19 s, nearly all of it reading the snapshot and placing the
-  particles (the cut itself 0.3 s). These times are for the cut tetrahedron by tetrahedron, which Explore's zooms still take
-  for their dispersion and folds.
-- With `--tessellation-cache DIR` the run keeps the placed lattice there (`lattice_<key>.bin`: each site's
-  position and velocity in float, 24 bytes a particle, 3.2 GB for 512^3; 36 bytes, with the displacement in double, when
-  the snapshot's positions are float64 or the particles did not come straight from it), keyed by the snapshot (its
-  size and time), the initial-conditions file, the units, the box and the site options. The next lattice run with
-  the same inputs reads that file instead of the snapshot and only cuts: the same cells. On CAMELS the 5 x 5 Mpc/h
-  patch then took 3.8 s instead of 11.3 s and 5.2 GB instead of 17.7 GB; the run that writes the file takes about 4 s
-  longer. It is skipped when the folder's disk would keep less than 16 GB free (`LAMINA_LATTICE_CACHE_MIN_GB`);
-  `LAMINA_LATTICE_CACHE=0` turns it off. A changed snapshot gets a new file; delete old ones by hand.
-  Explore's exact zoom on a curved-cell run (the run's `.gui.json`, or the program call in its `.runlog`, names its
-  cells and site options, `--ps-lattice-tiles` included) cuts the same cells this way, with no partitions or face
-  gradient. It passes its cache folder, so the first zoom of a snapshot reads it and keeps the lattice, and later ones
-  read only the kept lattice. With sites from the IDs it reads no initial-conditions file.
+  window are cut, and the window holds the full run's cells. With no tessellation to build or load this is fast: nearly
+  all of the time goes to reading the snapshot and placing the particles. The shared faces bring nothing to a zoom whose
+  cells are many times finer than the particles' spacing.
+- With `--tessellation-cache DIR` the run keeps the placed lattice there (`lattice_<key>.bin`: each site's position
+  and velocity in float, 24 bytes a particle; 36 bytes, with the displacement in double, when the snapshot's positions
+  are float64 or the particles did not come straight from it), keyed by the snapshot (its size and time), the
+  initial-conditions file, the units, the box and the site options. The next lattice run with the same inputs reads
+  that file instead of the snapshot and only cuts: the same cells. It is skipped when the folder's disk would keep
+  less than 16 GB free (`LAMINA_LATTICE_CACHE_MIN_GB`); `LAMINA_LATTICE_CACHE=0` turns it off. A changed snapshot gets
+  a new file; delete old ones by hand. Explore's exact zoom on a curved-cell run (the run's `.gui.json`, or the
+  program call in its `.runlog`, names its cells and site options, `--ps-lattice-tiles` included) cuts the same cells
+  this way, with no partitions or face gradient. It passes its cache folder, so the first zoom of a snapshot reads it
+  and keeps the lattice, and later ones read only the kept lattice. With sites from the IDs it reads no
+  initial-conditions file.
 - The lattice site of each particle comes from its initial position (it must lie within 0.45 spacings of a site)
   or, with `--ps-lattice-ids`, from its ParticleID (ID - min ID = (i n + j) n + k, as N-GenIC numbers lattice starts). The
   ID route needs no initial-conditions file, and it keeps the displacement already present at the start redshift.
@@ -108,7 +146,7 @@ took about 20% longer on 256^3 CAMELS particles.
   axis (their `GlassTileFac`) with `--ps-lattice-tiles T`. CAMELS' N-body runs need `--ps-lattice-tiles 8` (a 64^3
   grid tiled to 512^3, read from their initial-conditions files). `--ps-lattice-tiles auto` finds the tiling itself:
   it tries each divisor of n on about 100,000 particles and keeps the one whose sites lie closest to the initial
-  positions (the log names it), so it needs those positions (`--ps-lagrangian-input` or the snapshot's own).
+  positions (the `--verbose` log names it), so it needs those positions (`--ps-lagrangian-input` or the snapshot's own).
 - `./lamina twin` makes such a run for a TNG box: see [tng.md](tng.md#a-lattice-twin-for-curved-cells).
   A zoom simulation of one of its clusters ([`lamina zoom`](tng.md#zoom-simulations-lamina-zoom)) has particles of
   several sizes and takes the straight cells.
@@ -132,7 +170,9 @@ took about 20% longer on 256^3 CAMELS particles.
   `<root>.a_stream_rec` (per stream, cell by cell, heaviest first: float32 rho_s/rho_bar, the fraction of the cell it
   covers, and its mass-weighted vx vy vz). Past K streams the K-th record holds the rest. A stream is the pieces of
   the sheet in the cell that join across neighbouring sub-cubes with the same orientation, so a fold narrower than a
-  sub-cube is not split. The streams' densities and volume fractions add up to `.a_den` and `.a_streams`.
+  sub-cube is not split. The streams' densities and volume fractions add up to `.a_den` and `.a_streams`. The pieces are
+  kept until their x layers are done (50 bytes each, about a hundred a cell where 2^3 sub-cubes fit into a cell): with
+  more of them than the memory planned holds, as haloes can make, the run goes over fewer layers at a time.
 - The sums are doubles added by the threads in any order, so a rerun can differ in the last bits. The Delaunay path
   is order-free.
 - The run logs its progress every minute (share of the elements done, time left) and puts it in the progress
@@ -155,10 +195,8 @@ across faces, 2 also across edges (the default), 3 also across corners).
   or a `--grid-window`. The records (40 B each) are kept per x slab of the output grid. Past
   `LAMINA_CELL_STREAMS_GB` (default a quarter of RAM) they spill to `<root>.streams-spill.slab<k>` files in
   `--scratch-dir` (else beside the output), which the run removes at the end, and the end reads them back in groups
-  of cells that fit that budget. On a 128^3-particle test box at grid 256 (4 cores, a 2 GB budget) the run took
-  119 s instead of 49 s, held 343 million records (13.7 GB, spilled) and peaked at 4.4 GB of RAM. On TNG50-3 at
-  grid 512, the middle 1/27 of the box (172^3 cells) took 12 min instead of 4.5 min with the cube join and held 1
-  billion records (33 GB then; about 40 GB with the face join).
+  of cells that fit that budget. A run takes 2 to 3 times as long with them. On a 128^3-particle test box at grid 256
+  it held 343 million records, and on the middle 1/27 of TNG50-3 at grid 512 (172^3 cells) 1 billion.
 - The grids (`.a_den`, `.a_vel`, `.a_streams`) are byte-identical to a run without the option; the streams'
   densities and volume fractions add up to them.
 - Accuracy, against a 64x finer reference on Zel'dovich test boxes: the face join found the streams that cover at
@@ -178,11 +216,11 @@ shows as fields, in the run's precision and cell order:
 
 | File | Explore field | Holds |
 | --- | --- | --- |
-| `.a_cellStreams` | streams in the cell (per-stream) | the streams found in the cell (fragments included) |
+| `.a_cellStreams` | streams (pieces) | the streams found in the cell (fragments included) |
 | `.a_cellStreamsMajor` | streams covering ≥5% of the cell | the streams that cover at least 5% of the cell's volume |
-| `.a_stream1Den` | heaviest stream's density | the heaviest stream's mass over the volume it covers, / ρ̄ (log scale) |
-| `.a_stream2Den` | second stream's density | the same for the second-heaviest stream; 0 where the cell holds one |
-| `.a_stream1Share` | heaviest stream's share | the heaviest stream's share of the cell's mass |
+| `.a_stream1Den` | heaviest stream's density ρ₁/ρ̄ | the heaviest stream's mass over the volume it covers, / ρ̄ (log scale) |
+| `.a_stream2Den` | second stream's density ρ₂/ρ̄ | the same for the second-heaviest stream; 0 where the cell holds one |
+| `.a_stream1Share` | heaviest stream's share of the cell's mass | the heaviest stream's share of the cell's mass |
 
 - `.a_cellStreams` is the count found, also past the cap. The other four read the records kept: past K streams
   the K-th record holds the lighter rest, so the 5% count can count that rest as one stream (and at K = 2 the
@@ -193,70 +231,114 @@ shows as fields, in the run's precision and cell order:
   from the files (`--cap K` checks it instead) and its precision from `.a_den` (`--precision` to choose).
 - The output plan (`--list-outputs`) lists the records and the maps.
 
+## Void, wall, filament or halo from the folds
+
+`./lamina fold-class <output>` sorts the matter by how it has folded, after ORIGAMI (Falck, Neyrinck & Szalay 2012):
+along how many of three perpendicular axes has a particle crossed another one since the start? None: a void; one: a
+wall; two: a filament; three: a halo. It has no smoothing length and no density threshold.
+
+```bash
+./lamina fold-class grids/ps_output -o fold_class.h5 --voids
+python3 python/plot/plot_fold_class.py --output grids/ps_output --voids     # the same, drawn
+```
+
+- It writes `<output>.a_foldClass` (0 to 3, each cell that of the particle nearest to a point in it), which Explore shows
+  as *fold class*, and prints each class's share of the mass and the volume. The table (`-o`) has these, a slice, and with
+  `--voids` the classes inside the voids and against the distance from their centres. `--particles` keeps each particle's.
+- It reads the snapshot and the initial positions the output was made from (`--snapshot`, `--ics` for others): n^3
+  particles with consecutive IDs. Every particle is tested along four sets of axes, against all others up to a quarter of
+  the box away on the line, and takes the set with the most crossings.
+- The TNG boxes start from a glass, not a lattice. There each site of a lattice moves as the particle that started nearest
+  to it. On a test box made irregular in this way each share of the mass moved by less than 3% of the box's.
+- On a 64^3 box 95% of the particles in friends-of-friends groups of 100 or more came out as halo and 0.02% as void. Fewer
+  particles resolve fewer folds: the halo share was 0.52 with 128^3 particles and 0.41 with every eighth of them, so
+  compare boxes of one resolution only.
+- 256^3 particles take 2 s on 4 cloud cores. It needs about 50 bytes of memory a particle and 4 a grid cell (8 with
+  `--voids`).
+
 ## Device
 
 Standard DTFE makes the Exact grids of a whole periodic box on the CPU, in [one sweep](#standard-dtfe-in-one-sweep). On a
-`METAL=1` build its other Exact runs go to the GPU, and so does PS-DTFE's Fast (sampled) deposit;
-standard DTFE's Fast average and point evaluation stay on the CPU. PS-DTFE's Exact deposit stays on the CPU unless
+`METAL=1` build its other Exact runs go to the GPU, and so does PS-DTFE's Sampled deposit;
+standard DTFE's Sampled average and point evaluation stay on the CPU. PS-DTFE's Exact deposit stays on the CPU unless
 asked: its geometry is in double there, while the GPU's float32 clipping can put a few percent of a thin caustic
-tetrahedron's share in the neighbouring cell (measured on TNG100-3, 17 Dec 2026). `--gpu` or `LAMINA_GPU=1` asks for
+tetrahedron's share in the neighbouring cell (measured on TNG100-3). `--gpu` or `LAMINA_GPU=1` asks for
 the GPU, `LAMINA_GPU=0` keeps the CPU. In an Exact PS-DTFE run split into partitions, `--gpu-share` sends a share of
 the partitions to the GPU and the rest to the free CPU cores at the same time; given without `--gpu` (other than `0`)
-it asks for the GPU too, which is what the launcher's Speed does (`auto`, the default with `--gpu`, splits only in
-`performance`). The run log names the device and why, and its `SUMMARY` starts with two lines for comparing run times:
+it asks for the GPU too (`auto`, the default with `--gpu`, splits only in
+`performance`). The run log names the device and why, and its `SUMMARY` has two lines for comparing run times:
 `engine`, what made the grids (as in `flat Delaunay, shared faces, CPU`), and `machine`, the processor, its cores and memory.
 
 ## Phase-space DTFE's shared faces
 
 A CPU run of PS-DTFE with Exact averages of a periodic box cuts each face between two tetrahedra once, for both, and takes the
 rest of the grid from sums along its lines (engine `shared faces`; the tetrahedra come from the program's own Delaunay
-tessellation, `flat Delaunay`, the same ones as CGAL's). This holds for the density, the velocity, its face gradient, the
-derivatives' stream averages, the stream counts and the caustics. The other ways to run cut every tetrahedron by itself (engine
-`cell by cell`), several times slower, with the same grids to single-precision rounding: `--gpu` or a GPU share, `--grid-window`,
-the per-tetrahedron gradient, the dispersion, momentum, density-gradient and density-weighted fields, per-stream values,
-`--ps-halo-release`, `--ps-caustic-cusps`, the `-double` programs. Where a run needs one of those fields for one figure only, a
-run of its own for that field leaves the others fast. Fast averages (`--sampled`) are now the slower choice.
+tessellation, `flat Delaunay`, the same ones as CGAL's). This holds for every Exact field: the density, the velocity, its face
+gradient, the derivatives' stream averages, the momentum, the density gradient, the density-weighted velocity and its
+derivatives, the dispersion, the stream counts and the caustics. What a field adds to the time: the momentum about a quarter of
+a run of density and velocity, the dispersion about three quarters.
+
+The other ways to run cut every tetrahedron by itself (engine `cell by cell`), three to eight times slower, with the same
+grids to single-precision rounding: `--gpu` or a GPU share, `--grid-window`, `--per-tet-gradient` with any gradient field,
+a scalar field, `--ps-cell-streams`, `--ps-halo-release`, `--ps-caustic-cusps`, `--ps-tet-touch`, `--ps-map` (a way of its
+own), a box that is not periodic and the `-double` programs. `--tessellation-cache` without `--flat-mesh` and a field without
+`_a` keep CGAL's tessellation and still cut each face once; a partition with a velocity that is not a number goes that way too.
+One whose sums are too small for fixed point (velocities of next to nothing) goes by CGAL and cell by cell, and the log says so.
+Sampled averages (`--sampled`) are the slower choice.
+
+The dispersion is a small difference of large sums. The shared faces take the velocities relative to the mean of the tetrahedra
+nearby, and either way each cell's second moments are taken about its own mean velocity in double precision before the grids are
+rounded: a flow of 1000 km/s keeps a dispersion of 1 km/s to better than a thousandth. The tensor is positive semi-definite to
+rounding. The tetrahedra cut by themselves take their pieces' mean velocities in single precision: up to 0.2 (km/s)^2 of noise in
+the same flow, and more in the cells of a halo core with tetrahedra far smaller than a cell.
 
 ## Standard DTFE in one sweep
 
 For a whole periodic box standard DTFE makes its Exact grids (density, velocity, its gradient, divergence, shear and
-vorticity, or a scalar) in one sweep along x instead of partition by partition: small groups of particles are tessellated and
-cut into the grid side by side, each face between two tetrahedra once for both, and a plane of the grid is written as soon as
-nothing more reaches it. The grids themselves are never in memory: the particles (41 bytes each) and the planes in the making
-are. With little free memory it makes the box's slabs one after the other, in smaller groups, for half the memory and some 15% more
-time, and if that is not enough on fewer threads. The result equals the partitioned run's to single-precision rounding and does not
-depend on the number of threads; groups of another size repeat it at rounding only. A run that needs more takes the partitions
-as before: `--partition`, `--gpu`, `--region`, a tessellation cache, the per-tetrahedron gradient, the dispersion, momentum and
-density-gradient fields, the `-double` programs, or a grid whose planes do not fit the memory budget even so (the run says so). A
+vorticity, or a scalar) in one sweep along x instead of partition by partition: small groups of particles are
+tessellated and cut into the grid side by side, each face between two tetrahedra once for both, and a plane of the
+grid is written as soon as nothing more reaches it. The grids themselves are never in memory: the particles (41 bytes
+each) and the planes in the making are. With little free memory it makes the box's slabs one after the other, in
+smaller groups, for half the memory and some 15% more time, and if that is not enough on fewer threads. The result
+equals the partitioned run's to single-precision rounding and does not depend on the number of threads; groups of
+another size repeat it at rounding only. A run that needs more takes the partitions: `--partition`, `--gpu`,
+`--region`, a tessellation cache, the per-tetrahedron gradient, the dispersion, momentum and density-gradient fields,
+the `-double` programs, or a grid whose planes do not fit the memory budget even so (the `--verbose` log says so). A
 stopped sweep starts again from the beginning; it has no checkpoints.
+
+## Phase-space DTFE in one sweep
+
+PS-DTFE has such a sweep for the density and the velocity (`density_a`, `velocity_a`, with the stream counts and
+`--ps-caustics`), with its own tessellation and shared faces. A run takes it by itself where the grid has 8 cells and
+more to a particle: a partitioned run then spends most of its memory on whole grids, one more for every partition at
+work, while the sweep holds only the planes in the making. It takes the same time or a little less, and the grids
+equal the partitioned run's to single-precision rounding. Any other field, `--partition`, `--max-concurrent`,
+`--grid-window`, a tessellation cache, `--scratch-dir`, `--resume` and whatever leaves the shared faces keep the
+partitions; so does a sweep that does not fit the memory budget (the run says so). It has no checkpoints.
+`LAMINA_PS_SWEEP=0` turns it off, `1` takes it on coarser grids too.
 
 ## Run mode
 
-`--run-mode` sets how hard a run leans on the machine: `performance` takes every core and long GPU buffers,
+`--run-mode` sets how hard a run leans on the computer: `performance` takes every core and long GPU buffers,
 `balanced` (the default; `performance` inside a SLURM or PBS job) most of the performance cores and short buffers,
 so the display never waits on the GPU, and `gentle` half of them. The mode changes no byte of PS-DTFE's
 single-precision grids (except through the GPU share) or of standard DTFE's single-precision Exact grids.
 
 ## Run times
 
-Measured on 24 December 2026 on an M1 Max with 64 GB, on the CPU, Exact averages, default run mode, each program choosing its
-own plan. TNG100-3-Dark has 94 million particles and TNG300-3-Dark 244 million, both at z = 0.
-
-| Program | Snapshot | Result | Wall time | Peak memory |
-|---|---|---|---|---|
-| `PS-DTFE` | TNG100-3-Dark | 1024³: density, velocity, streams | 5 min 11 s | 20 GB |
-| `PS-DTFE` | TNG300-3-Dark | 1024³: density, velocity, streams | 7 min 9 s | 32 GB |
-| `DTFE` | TNG300-3-Dark | 1024³: density, divergence | 6 min 32 s | 26 GB |
-| `lamina stack` | TNG100-3-Dark | 64 slices of 4096²: density, streams, caustics | 2 min 30 s | 35 GB |
+The app shows the expected time of a run before it starts, from the last three similar runs on this computer: the same
+engine, made the same way. Their times come from the run logs and from `run-times.jsonl` in Lamina's cache folder. A size
+that never ran gets a time scaled from the nearest run, marked *rough*. [Measured runs](tng.md#measured-runs) has a few
+examples.
 
 ## Memory and long runs
 
 **The automatic split.** Without `--partition` and `--max-concurrent` the program chooses both from the particle
-count, the grid, the fields and the machine, and prints its choice and the predicted peak in an `AUTO-TUNE:` line;
+count, the grid, the fields and the computer, and prints its choice and the predicted peak;
 options you give always win, and `--partition 1 1 1` keeps one tessellation. The budget is 60% of the RAM
 (`LAMINA_MEM_FRACTION`), never more than the other programs leave free less 4 GB (`LAMINA_MEM_BUDGET_GB` sets it
-outright). `--auto-tune-report` prints the plan and exits. The `SUMMARY` at the end of a run compares the predicted
-peak with the measured one.
+outright). `--auto-tune-report` prints the plan and exits; `--auto-tune-plan` does so from the header, without reading the
+particles. The peak memory at the end of a run stands beside the planned one.
 
 **The files a run writes.** `--list-outputs` prints them without reading the input: one
 `OUTPUT-PLAN <bytes> <suffix> <values per cell> <cells> sure|maybe` line a file, then the total. `maybe` marks a file
@@ -272,35 +354,43 @@ memory-mapped files on a local disk, so a grid larger than the RAM runs with bit
 local, non-synced volume.
 
 **Particles on disk.** A partitioned PS-DTFE run works on a few partitions at a time, but a list of all the particles, 72
-bytes each, would stay in memory beside them: 54 GB for the 910³ of TNG100-2, 141 GB for the 1250³ of TNG300-2. When the
+bytes each, would stay in memory beside them. When the
 run would go over the memory budget with that list, PS-DTFE keeps the particles on disk instead and loads each partition's
 share as its turn comes (`--particle-store auto`, the default; the run says so). The grids of a given split are
 byte-identical to those of a run with the list in memory; the automatic split itself can differ, because without the list
 more memory is left for the partitions, and because it may go beyond 6 an axis, to 12 for the largest sets, where only that
-fits. It takes 80 to 95 bytes a particle (165 GB for TNG300-2) in the `--scratch-dir`,
+fits. It takes 80 to 95 bytes a particle in the `--scratch-dir`,
 else the output's folder, else `$TMPDIR`: the first with room for all of it beside the run's scratch grids and checkpoint.
 It leaves 20 GB free there (`LAMINA_PARTICLE_STORE_KEEP_GB`); with less room it writes the partitions in rounds, each of
 which reads the snapshot once more. The files have no name in the folder, so they are gone when the run ends, however it
 ends. `--particle-store DIR` always uses the store, in DIR (a local, non-synced volume); `off` never does.
 It serves periodic runs of a Gadget HDF5 snapshot on more than one partition; lattice runs, `--interlace`,
-scalar fields and `--serve` read the particles into memory as before.
+scalar fields and `--serve` read the particles into memory.
 
 **Tessellation cache.** `--tessellation-cache DIR` writes the tessellation and its vertex densities once; later runs
 on the same inputs load them, whatever their grid, fields or sample points. Any change that would alter them is a
 miss and a rebuild, never a wrong result. A PS-DTFE `--grid-window` run (a zoom, a stack's runs) loads only the
 cells within reach of its window from a cached partition that has an occupancy map, with byte-identical grids;
-`LAMINA_WINDOW_LOAD=0` loads every cell. A PS-DTFE composite server with `--flat-mesh` answers each partition from a
-flat mesh beside its cached tessellation (`<cache file>.flat`: the tetrahedra it owns, their vertices and a cell index
-as plain arrays, about half the cache's size), written the first time and mapped from then on: no partition is
-reloaded between requests, and the answers are bit-identical. Explore's server and `./lamina stack --method point` use
-it (`LAMINA_FLAT_MESH=0`, `--no-flat-mesh` turn it off).
+`LAMINA_WINDOW_LOAD=0` loads every cell.
+
+**Compact copies.** With `--flat-mesh` the cache holds each partition as a compact copy instead (`<cache file>.flat`: the
+tetrahedra it owns, their vertices and a cell index as plain arrays, 250 to 300 bytes a particle). A partitioned
+PS-DTFE grid run writes them as it goes, from the tessellation it makes anyway, and saves no tessellation file; its
+grids are those of a run without the option to rounding, because the partitions are padded by one spacing more. A copy
+that finds no room beside the run's own files is left out, and the run says so. `./lamina run ps` passes the option for
+Explore (`KEEP_TESSELLATION`), but not with a `SCALAR_DATASET`: a file with particle values serves only programs that
+ask for the same values, and Explore's server asks for none. A PS-DTFE composite server with `--flat-mesh` maps the
+files, so no partition is reloaded between requests; a partition without one it makes from its cached tessellation, or
+tessellates itself. The answers are bit-identical to those from the cached tessellations, with `--ps-vertex-mass` equal
+to 1e-12; in a box so far from the origin that its float32 coordinates are coarse the densities are equal to 1e-7, as between
+two splits. Explore's server and `./lamina stack --method point` use it (`LAMINA_FLAT_MESH=0`, `--no-flat-mesh` turn it
+off). A `--grid-window` run on the CPU whose partitions are there only as compact copies reads the stretches of each file
+that reach its window and deposits from those; one on the GPU, or with `--ps-caustic-cusps`, builds them again.
 
 **Positions in double.** PS-DTFE keeps the particles' Eulerian positions in double in the single-precision build
-too (since 17 Dec 2026). A float position is off by a few parsec in a 75 Mpc box, and the exact average of a cell
-in a caustic depends on the geometry of collapsed tetrahedra at that scale: float positions moved such cells by up to
-40% against the double build (needle-like streaks a few cells long). The two builds now agree to float rounding.
-A single-precision build's tessellation caches from before (descriptor `format=3`) held float positions and are
-built again on first use (the old files can be deleted); a double build's are read as they are.
+too, because the exact average of a cell in a caustic depends on the geometry of collapsed tetrahedra at the scale of
+a float position's rounding. The two builds agree to float rounding. Tessellation caches with float positions
+(descriptor `format=3`) are built again on first use, and the old files can be deleted.
 
 **Checkpoints and resume.** A partitioned run saves its merged grids and the finished partitions in
 `<output root>.runlog.checkpoint`. After a crash, `--resume` computes only the missing partitions, and refuses,
@@ -310,11 +400,47 @@ uninterrupted one byte for byte (PS-DTFE merged in index order, standard DTFE at
 **Reproducibility.** The single-precision Exact grids are fixed-point sums that do not depend on the order of the
 additions: the same at any thread count, and at rounding on the CPU and the GPU. PS-DTFE's shared faces add a small block of
 tetrahedra at a time before they round, so after a parallel insertion, whose order varies from run to run
-(`--parallel-triangulation`, by default from a million particles in one tessellation), they repeat at rounding only. Fast grids, the unaveraged fields and the
+(`--parallel-triangulation`, by default from a million particles in one tessellation), they repeat at rounding only.
+Sampled grids, the unaveraged fields and the
 `-double` programs follow the thread count at float rounding.
+
+## Values at the cell centres
+
+A cell average holds the mass: summed over the cells it gives the box's. `--point-values` (PS-DTFE, 3D, periodic, on the CPU)
+makes grids of the other kind, the fields AT each cell's centre: what `--sample-points` answers for a list of all the centres,
+many times faster and without that list.
+
+```bash
+./PS-DTFE snapshot_000.hdf5 points --mpc-unit 1 --periodic --field density velocity --grid 512 --point-values
+```
+
+- The fields are the plain ones, `density`, `velocity`, `gradient`, `divergence`, `shear` and `vorticity` (no `_a`), in the plain
+  fields' files. The density is linear between the values at the particles and summed over the streams, in units of the mean; the
+  velocity and its gradient are the streams' mean; `.streams` counts the streams at the centre; with `--ps-caustics`, `.caustic` is
+  1 where sheets of both orientations overlap.
+- It takes the Delaunay tetrahedra or the lattice elements (`--ps-elements`), `--ps-vertex-mass`, and `--grid-window`
+  for a part of the grid. It does not combine with `--partition`: it is one sweep of the box, whose planes go into the
+  files as they are done.
+- Use it for maps, and where another code gives point values. **Do not count mass with it**: a clump smaller than a cell shows only
+  if it lies on the centre, so the grid's sum is the box's mass on average only, with a large scatter.
 
 ## Values at any points
 
 `--sample-points FILE` evaluates the fields at arbitrary points (`x y z` per line or raw float64 triples, in Mpc)
 and writes one record per point (`.pts_den`, ...). `--serve` keeps the tessellation in memory and answers point
 requests on stdin; `dtfelib.Estimator` drives it from Python.
+
+- PS-DTFE splits a periodic box of 250,000 particles and more by itself and keeps the parts as [compact copies](#memory-and-long-runs) in
+  memory, about 600 bytes a particle. With `--tessellation-cache DIR --flat-mesh` they go into files and the next start takes half a second.
+  The answers are those of CGAL's tessellations (`LAMINA_FLAT_PARTITION=0`), bit-identical but for the two cases named there.
+- Seconds for 128^3 particles of a 42 Mpc box at z = 0 on 4 cloud cores: 6.6 until a server answers, then 0.9 for a plane of 2048^2
+  points and 1.3 for a million scattered ones.
+- One slice of 2048^2 cells straight from that snapshot: 4.6 s with `--point-values --grid 2048` and a `--grid-window` one cell thick,
+  9 s for the exact averages with `./lamina stack --method exact` and a `--range`.
+
+`./lamina stream-velocities <output> --at X Y Z` gives the velocity distribution of the dark matter at a point: every
+stream there with its density, its velocity and where its matter started, and their mean and dispersion by mass.
+`--points FILE` takes many points, `-o` writes a table, and `python/plot/plot_stream_velocities.py` draws one figure per
+point. It uses the tessellation that Explore saved, or builds it. A stream's density is interpolated between the
+particles, as Explore's click shows it; codes such as PyPSI give one density to each tetrahedron, so theirs jump from
+one to the next (the streams and velocities are the same).

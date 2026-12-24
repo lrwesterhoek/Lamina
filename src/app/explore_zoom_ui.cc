@@ -17,12 +17,18 @@
 #include <cstdarg>
 #include <cstdio>
 #include <filesystem>
-#include <regex>
+#include <set>
 #include <stdexcept>
+#include <tuple>
+#include "../env_knobs.h"
+#include "../memory_budget.h"
 #include "../posix_compat.h"
 
 #include "../analysis/explore_data.h"
 #include "../analysis/explore_server.h"
+#include "../analysis/machine.h"
+#include "../analysis/util.h"
+#include "explore_rows.h"
 #include "explore_server_ui.h"
 #include "explore_voids_ui.h"
 #include "widgets.h"
@@ -43,22 +49,6 @@ std::string pf(const char* f, ...) {
     va_end(a);
     return b;
 }
-
-constexpr const char* kViewTip =
-    "Magnifies the picture on screen: nothing is evaluated again, so it is instant, and it stays while you step "
-    "through slices, fields and redshifts. The scroll wheel or a pinch zooms too; a two-finger scroll or a "
-    "middle-button drag moves the magnified picture; Back and Zoom out return.";
-constexpr const char* kPointTip =
-    "The fields AT points of the dragged region, at the resolution below (no grid involved), from the output's "
-    "tessellation: every pixel the mean of 2 × 2 points (one per pixel past 4096² points), as thick as the map's "
-    "slab; every field of the list comes from that one evaluation. The tessellation is built once (Source, above) and "
-    "loaded when a drag or a click needs it.";
-constexpr const char* kExactTip =
-    "Runs DTFE / PS-DTFE again on the dragged region, as thick as the map's slab: every cell the exact average over "
-    "its volume (mass is conserved), on square cells, that many across the region's longer side. A whole run, so "
-    "slower; a phase-space run tessellates the whole box as the original run did and deposits only into the "
-    "region, so the zoom shows exactly what a full run at that resolution would show there. It reuses the "
-    "tessellation cache on disk and skips the partitions whose streams never reach the region.";
 
 double fields_bytes(const ex::ZoomFields& f) {
     double b = 0;
@@ -94,7 +84,8 @@ int64_t ZoomShot::n1() const {
     return fields->shape[size_t(r1)];
 }
 
-std::string zoom_memo_key(const ex::OutputSet& o, const ex::ZoomRegion& z, bool exact) {
+std::string zoom_memo_key(const ex::OutputSet& o, const ex::ZoomRegion& z, bool exact,
+                          const std::pair<std::string, std::string>& chosen) {
     std::vector<std::string> stamp;
     std::vector<std::string> paths;
     for (const auto& f : o.files) paths.push_back(f.path);
@@ -114,7 +105,33 @@ std::string zoom_memo_key(const ex::OutputSet& o, const ex::ZoomRegion& z, bool 
     std::string key = o.root + pf("|%d|%lld|%lld|%.9f|%.9f|%.9f|%.9f|%d|", z.axis, (long long)z.index,
                                   (long long)z.thickness, z.a0[0], z.a0[1], z.a1[0], z.a1[1], z.res);
     for (const auto& s : stamp) key += s + ";";
-    return key + (exact ? "|exact" : "|point");
+    key += exact ? "|exact" : "|point";
+    return chosen.first.empty() && chosen.second.empty() ? key : key + "|" + chosen.first + "|" + chosen.second;
+}
+
+bool start_ok(QWidget* owner, const std::string& title, ex::Takes takes, bool is_long,
+              const std::function<std::optional<double>()>& memory) {
+    const auto runs = machine::dtfe_processes().runs;
+    if (memory) takes.memory_gb = memory();
+    else if (!is_long && runs.empty()) return true;
+    const std::optional<double> free = machine::memory_status().free_gb;
+    const bool known = takes.memory_gb && free;
+    const bool fits = known && *takes.memory_gb <= *free - (runs.empty() ? 0.0 : memory_budget::kHeadroom / gb::kMemory);
+    if (!is_long && (fits || (!known && runs.empty()))) return true;
+    std::string text = ex::takes_text(takes, free);
+    if (!runs.empty())
+        text += (text.empty() ? "" : "\n\n") + runs.front().name + " is running" + (fits ? "" : " and may be killed if memory runs out");
+    text += (text.empty() ? "" : "\n\n") + (title == kZoomExactText ? std::string("Start the zoom") : title) + "?";
+    if (heavy_ok_test_answer) return heavy_ok_test_answer(title, text);
+    return QMessageBox::question(owner, qs(title), qs(text)) == QMessageBox::Yes;
+}
+
+double zoom_keep_bytes() {
+    static const double b = [] {
+        const double gb = ::Env::real("LAMINA_ZOOM_KEEP_GB", 0);
+        return gb > 0 ? gb * gb::kMemory : physical_memory_bytes() / 8;
+    }();
+    return b;
 }
 
 std::optional<ex::Plane> zoom_field_plane(const ZoomShot& s, const std::string& name, const std::string& component) {
@@ -128,22 +145,13 @@ std::optional<ex::Plane> zoom_field_plane(const ZoomShot& s, const std::string& 
 }
 
 // ------------------------------------------------------------------------------------------------ ZoomPanel
-ZoomPanel::ZoomPanel(QVBoxLayout* v, QWidget* owner, std::string repo, std::function<std::string()> data_root)
-    : QObject(owner), owner_(owner), repo_(std::move(repo)), data_root_(std::move(data_root)) {
-    auto* note = new QLabel(
-        "Drag a rectangle on the map (or scroll, or pinch). Magnify is instant; point values and exact cell averages "
-        "evaluate the region again at the resolution below. A click on the map lists the streams at that point. A "
-        "middle-button drag moves a magnified picture.");
-    note->setWordWrap(true);
-    note->setStyleSheet("color: gray");
-    v->addWidget(note);
+ZoomPanel::ZoomPanel(QVBoxLayout* v, QWidget* owner) : QObject(owner), owner_(owner) {
     kinds_ = new QButtonGroup(this);
     view_ = new QRadioButton(kZoomViewText);
     point_ = new QRadioButton(kZoomPointText);
     exact_ = new QRadioButton(kZoomExactText);
-    view_->setToolTip(kViewTip);
-    point_->setToolTip(kPointTip);
-    exact_->setToolTip(kExactTip);
+    point_->setToolTip("From the tessellation, at up to 2 × 2 points a pixel");
+    exact_->setToolTip("Runs the program again on the region");
     view_->setChecked(true);
     auto* krow = new WrapRow;
     for (auto* b : {view_, point_, exact_}) {
@@ -157,23 +165,17 @@ ZoomPanel::ZoomPanel(QVBoxLayout* v, QWidget* owner, std::string repo, std::func
     res_->setSingleStep(64);
     res_->setValue(kZoomResDefault);
     res_->setSuffix(" per side");
-    res_->setToolTip("Cells along the zoomed region's longer side (square cells: the shorter side gets fewer)");
+    res_->setToolTip("Along the longer side");
     zrow->addWidget(res_);
     cancel_ = new QPushButton("Cancel");
-    cancel_->setToolTip("Stop the zoom that is running");
     cancel_->setEnabled(false);
     back_ = new QPushButton("Back");
-    back_->setToolTip("Back to the previous magnification or zoom level, kept in memory (no new evaluation); at the "
-                      "first level, back to the slice");
     back_->setEnabled(false);
-    out_ = new QPushButton("Zoom out");
-    out_->setToolTip("Back to the whole slice");
+    out_ = new QPushButton("Whole slice");
     out_->setEnabled(false);
     for (auto* b : {cancel_, back_, out_}) zrow->addWidget(b);
     v->addLayout(zrow);
     stretch_ = new WrapCheck("Stretch the colours to the zoom");
-    stretch_->setToolTip("Off: the zoom keeps the map's colour range, so a colour means the same value as on the "
-                         "map. On: the range is the zoomed region's own (as the colour range setting picks it)");
     v->addWidget(stretch_);
     auto* prow = new QHBoxLayout;
     bar_ = new QProgressBar;
@@ -183,7 +185,7 @@ ZoomPanel::ZoomPanel(QVBoxLayout* v, QWidget* owner, std::string repo, std::func
     prow->addWidget(bar_, 1);
     time_ = new QLabel;
     time_->setStyleSheet("color: gray");
-    time_->setToolTip("How long the zoom has been running (the last one: how long it took)");
+    time_->setVisible(false);
     prow->addWidget(time_);
     v->addLayout(prow);
     state_ = new QLabel;
@@ -194,8 +196,7 @@ ZoomPanel::ZoomPanel(QVBoxLayout* v, QWidget* owner, std::string repo, std::func
     tick_ = new QTimer(this);
     tick_->setInterval(200);
     connect(tick_, &QTimer::timeout, this, [this] {
-        const double s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0_).count();
-        time_->setText(qs(pf("%.1f s", s)));
+        time_->setText(qs(duration(std::chrono::duration<double>(std::chrono::steady_clock::now() - t0_).count())));
     });
     connect(cancel_, &QPushButton::clicked, this, [this] { cancel(); });
     connect(back_, &QPushButton::clicked, this, [this] {
@@ -207,6 +208,9 @@ ZoomPanel::ZoomPanel(QVBoxLayout* v, QWidget* owner, std::string repo, std::func
     connect(stretch_, &QCheckBox::toggled, this, [this] {
         if (shown_ && changed) changed();
     });
+    connect(view_, &QRadioButton::toggled, this, [this] { sync_rows(); });
+    connect(point_, &QRadioButton::toggled, this, [this] { need_tessellation(); });
+    sync_rows();
 }
 
 ZoomPanel::~ZoomPanel() {
@@ -227,23 +231,66 @@ void ZoomPanel::set_kind(const std::string& k) {
     (k == "exact" ? exact_ : k == "point" ? point_ : view_)->setChecked(true);
 }
 
+boost::json::object ZoomPanel::state() const {
+    return {{"kind", kind()}, {"res", res()}, {"stretch", stretch()}};
+}
+
+void ZoomPanel::restore_state(const boost::json::object& d) {
+    const auto *k = d.if_contains("kind"), *r = d.if_contains("res"), *s = d.if_contains("stretch");
+    if (r && r->is_int64()) res_->setValue(int(r->as_int64()));
+    if (s && s->is_bool()) stretch_->setChecked(s->as_bool());
+    if (k && k->is_string()) set_kind(std::string(k->as_string()));
+}
+
+void ZoomPanel::sync_rows() {
+    const bool on = kind() != "view" || shown_;
+    res_->setVisible(on);
+    stretch_->setVisible(on);
+}
+
+void ZoomPanel::need_tessellation() {
+    if (kind() == "point" && server_) server_->need();
+}
+
 int ZoomPanel::res() const { return res_->value(); }
 bool ZoomPanel::stretch() const { return stretch_->isChecked(); }
 std::string ZoomPanel::state_text() const { return ss(state_->text()); }
 
-void ZoomPanel::set_state(const std::string& text) { state_->setText(qs(text)); }
-
-void ZoomPanel::set_view_note(const std::string& text) {
-    if (running_ || shown_) return;               // the zoom's own line stays
-    if (text.empty() && !state_->text().startsWith("magnified") &&
-        !state_->text().contains("magnified from this output's grid"))
-        return;                                   // another line (a note) stays
+void ZoomPanel::set_state(const std::string& text, Line line) {
     state_->setText(qs(text));
+    line_ = line;
 }
 
-void ZoomPanel::set_buttons(bool view_zoomed, bool view_back) {
-    back_->setEnabled(view_back || view_zoomed || shown_ != nullptr);
-    out_->setEnabled(view_zoomed || shown_ != nullptr);
+void ZoomPanel::set_view_note(const std::string& text, bool kept) {
+    if (running_ || shown_) return;               // the zoom's own line stays
+    if (text.empty() && line_ != Line::magnified && line_ != Line::kept_magnified) return;   // another line (a note) stays
+    set_state(text, text.empty() ? Line::own : kept ? Line::kept_magnified : Line::magnified);
+}
+
+void ZoomPanel::drop_kept_line() {
+    if (line_ == Line::kept || line_ == Line::kept_magnified) set_state("");
+}
+
+void ZoomPanel::set_buttons(bool back, bool whole) {
+    can_back_ = back, can_out_ = whole;
+    set_3d(in_3d_);
+}
+
+void ZoomPanel::set_3d(bool on) {
+    in_3d_ = on;
+    const std::string why = on ? "not in 3D" : "";
+    for (QWidget* w : {static_cast<QWidget*>(view_), static_cast<QWidget*>(point_), static_cast<QWidget*>(exact_),
+                       static_cast<QWidget*>(res_)})
+        set_use(w, true, why);
+    set_use(stretch_, true, on ? why : no_stretch_);
+    set_use(back_, can_back_, why);
+    set_use(out_, can_out_, why);
+}
+
+void ZoomPanel::set_own_range(const std::string& why) {
+    if (why == no_stretch_) return;
+    no_stretch_ = why;
+    set_3d(in_3d_);
 }
 
 QWidget* ZoomPanel::widget(const std::string& name) const {
@@ -275,21 +322,55 @@ void ZoomPanel::memo_put(const std::string& key, std::shared_ptr<ZoomShot> shot)
             break;
         }
     memo_.emplace_front(key, std::move(shot));
-    auto total = [&] {
-        double b = 0;
-        for (const auto& [k, s] : memo_) b += s->fields ? fields_bytes(*s->fields) : 0;
-        return b;
+}
+
+double ZoomPanel::held_bytes() const {
+    std::set<const ex::ZoomFields*> f;
+    if (shown_) f.insert(shown_->fields.get());
+    for (const auto& s : history_) f.insert(s->fields.get());
+    for (const auto& [k, s] : memo_) f.insert(s->fields.get());
+    double b = 0;
+    for (const auto* p : f) b += p ? fields_bytes(*p) : 0;
+    return b;
+}
+
+double ZoomPanel::let_go(double bytes, size_t levels) {
+    const double had = held_bytes();
+    if (history_.size() > levels) history_.erase(history_.begin(), history_.end() - std::ptrdiff_t(levels));
+    auto needed = [&](const ZoomShot& s) {
+        return (shown_ && shown_->fields == s.fields) ||
+               std::any_of(history_.begin(), history_.end(), [&](const auto& h) { return h->fields == s.fields; });
     };
-    while (memo_.size() > 1 && total() > kZoomMemoBytes) memo_.pop_back();
+    for (auto it = memo_.end(); it != memo_.begin() && had - held_bytes() < bytes;) {
+        --it;
+        if (!needed(*it->second)) it = memo_.erase(it);
+    }
+    return had - held_bytes();
+}
+
+// The zooms held here and by the nested zoom down to zoom_keep_bytes(): first the nested squares not shown, then the
+// oldest zooms that Back does not need, then the first levels of Back. The one shown stays.
+void ZoomPanel::trim() {
+    const auto over = [this] { return held_bytes() + (nested_held ? nested_held() : 0) - zoom_keep_bytes(); };
+    if (over() > 0 && nested_let_go) nested_let_go(over());
+    while (over() > 0) {
+        let_go(over());
+        if (over() <= 0 || history_.empty()) return;
+        history_.erase(history_.begin());
+    }
 }
 
 void ZoomPanel::dragged(std::shared_ptr<const ex::OutputSet> o, const ex::ZoomRegion& z_in,
                         std::optional<ZoomColours> colours, int least_res) {
     if (!o) return;
     if (kind() == "view") return;                // (Magnify is the canvas's)
+    if (carrying()) {                            // (a carried window's values give way)
+        drop_carried();
+        next_ = [this, o, z_in, colours, least_res] { dragged(o, z_in, colours, least_res); };
+        return;
+    }
     if (running_) {
-        set_state(std::string(point_running_ ? "a point zoom" : "an exact zoom") +
-                  " is still running: Cancel it to start another");
+        set_state("A zoom is running: cancel it first");
         return;
     }
     ex::ZoomRegion z = z_in;
@@ -299,11 +380,7 @@ void ZoomPanel::dragged(std::shared_ptr<const ex::OutputSet> o, const ex::ZoomRe
         point(o, z, depth, colours);
         return;
     }
-    ex::PlanOptions po;
-    po.repo = repo_;
-    po.ic_roots = ex::ic_search_roots(data_root_ ? data_root_() : std::string());
-    if (server_ && server_->running_for(o.get())) po.server_partitions = server_->n_partitions();   // its cache
-    if (server_) po.cache_dir = server_->cache_dir_for(*o);   // the Tessellation folder chosen there
+    ex::PlanOptions po = server_->plan_options(*o);
     po.make_dir = false;                          // first the plan alone: its region is the memory's key
     ex::ExactPlan plan;
     try {
@@ -314,37 +391,25 @@ void ZoomPanel::dragged(std::shared_ptr<const ex::OutputSet> o, const ex::ZoomRe
     }
     if (plan.cmd.empty()) {
         set_state("⚠ " + plan.note);
+        if (plan.note == server_->why_not(*o)) server_->open_group();
         if (status) status(plan.note);
         return;
     }
     ex::ZoomRegion gridded = z;
     gridded.a0 = plan.e0, gridded.a1 = plan.e1;
-    const std::string key = zoom_memo_key(*o, gridded, true);
+    const std::string key = zoom_memo_key(*o, gridded, true, {po.snapshot, po.ics});
     if (auto hit = memo_get(key)) {               // the same exact zoom ran a moment ago: no run, no question
         auto shot = std::make_shared<ZoomShot>(*hit);
         shot->depth = depth, shot->memo = true, shot->seconds.reset();
         if (colours) shot->colours = colours;
-        time_->setText("from memory");
         show_shot(shot);
         return;
     }
-    if (!heavy_ok(owner_, "Exact zoom",
-                  plan.ps ? "An exact zoom runs PS-DTFE over the whole snapshot again; it"
-                          : "An exact zoom runs DTFE on the region; it",
-                  std::nullopt, confirm_heavy, status)) {
-        set_state("exact zoom not started: a DTFE run is going");
-        return;
-    }
-    // a long one asks first, with its estimate (explore_zoom._confirm_exact)
     const auto est = ex::exact_zoom_estimate(plan);
-    if (est && est->seconds > ex::kExactConfirmSeconds) {
-        const std::string text = ex::exact_confirm_text(*est);
-        const bool go = confirm_long ? confirm_long(text)
-                                     : QMessageBox::question(owner_, "Exact zoom", qs(text)) == QMessageBox::Yes;
-        if (!go) {
-            set_state("exact zoom not started");
-            return;
-        }
+    const ex::Takes takes = est ? ex::exact_zoom_takes(*est) : ex::Takes();
+    if (!start_ok(owner_, kZoomExactText, takes, takes.is_long(), [&] { return ex::exact_zoom_memory_gb(plan); })) {
+        set_state("Not started");
+        return;
     }
     po.make_dir = true;
     try {
@@ -371,15 +436,14 @@ void ZoomPanel::dragged(std::shared_ptr<const ex::OutputSet> o, const ex::ZoomRe
     point_running_ = false;
     begin_progress();
     const auto cells = ex::zoom_cells(z);
-    set_state(pf("exact zoom: running %s for the region (%lld × %lld cells%s)…",
-                 fs::path(plan.cmd[0]).filename().generic_string().c_str(), (long long)cells[0], (long long)cells[1],
-                 est ? (", about " + ex::fmt_duration(est->seconds)).c_str() : ""));
+    set_state(pf("Running, %lld × %lld cells", (long long)cells[0], (long long)cells[1]) +
+              (est && est->time ? ", " + times::about(*est->time) : ""));
     if (changed) changed();
     auto run = run_;
     thread_ = std::thread([this, plan, run, shot, key] {
         std::string why;
         try {
-            ex::run_exact(plan, *run, [this](const std::string& s) {
+            ex::run_exact(plan, *run, [this](const ex::ExactStep& s) {
                 QMetaObject::invokeMethod(this, [this, s] { progress(s); }, Qt::QueuedConnection);
             });
             auto f = std::make_shared<ex::ZoomFields>(ex::load_exact_fields(plan.root, plan.grid, shot->out->redshift));
@@ -402,7 +466,8 @@ void ZoomPanel::begin_progress() {
     t0_ = std::chrono::steady_clock::now();
     bar_->setRange(0, 0);
     bar_->setVisible(true);
-    time_->setText("0.0 s");
+    time_->setText(qs(duration(0)));
+    time_->setVisible(true);
     tick_->start();
 }
 
@@ -423,7 +488,7 @@ void ZoomPanel::point(std::shared_ptr<const ex::OutputSet> o, const ex::ZoomRegi
     }
     ex::ZoomRegion gridded = z;
     gridded.a0 = plan.e0, gridded.a1 = plan.e1;
-    const std::string key = zoom_memo_key(*o, gridded, false);
+    const std::string key = zoom_memo_key(*o, gridded, false, server_->chosen(*o));
     auto shot = std::make_shared<ZoomShot>();
     shot->out = o;
     shot->region = gridded;
@@ -432,13 +497,13 @@ void ZoomPanel::point(std::shared_ptr<const ex::OutputSet> o, const ex::ZoomRegi
     shot->exact = false;
     shot->sub = plan.sub;
     shot->thinned = plan.thinned;
-    shot->ps = o->estimator_label() == "PS-DTFE";
+    shot->ps = o->is_ps();
+    shot->other_cells = !ex::lattice_elements(*o).empty();
     shot->colours = colours;
     if (auto hit = memo_get(key)) {               // the same region was evaluated a moment ago
         auto s = std::make_shared<ZoomShot>(*hit);
         s->depth = depth, s->memo = true, s->seconds.reset();
         if (colours) s->colours = colours;
-        time_->setText("from memory");
         show_shot(s);
         return;
     }
@@ -447,8 +512,7 @@ void ZoomPanel::point(std::shared_ptr<const ex::OutputSet> o, const ex::ZoomRegi
         if (running_) return;
         point_running_ = true;
         begin_progress();
-        set_state("zoom: evaluating " + ex::commas_text(int64_t(plan.points())) + " points" +
-                  (plan.sub > 1 ? " (2 × 2 per pixel)" : "") + "…");
+        set_state("0 of " + ex::commas_text(int64_t(plan.points())) + " points");
         if (changed) changed();
         point_stop_ = server_->point_zoom(
             plan,
@@ -456,8 +520,7 @@ void ZoomPanel::point(std::shared_ptr<const ex::OutputSet> o, const ex::ZoomRegi
                 if (!point_running_) return;
                 bar_->setRange(0, 1000);
                 bar_->setValue(int(1000.0 * double(a) / double(std::max<uint64_t>(1, b))));
-                set_state("zoom: evaluated " + ex::commas_text(int64_t(a)) + " of " + ex::commas_text(int64_t(b)) +
-                          " points…");
+                set_state(ex::commas_text(int64_t(a)) + " of " + ex::commas_text(int64_t(b)) + " points");
             },
             [this, shot, key](std::shared_ptr<ex::ZoomFields> f) {
                 shot->fields = std::move(f);
@@ -473,69 +536,82 @@ void ZoomPanel::point(std::shared_ptr<const ex::OutputSet> o, const ex::ZoomRegi
     }
     if (server_->load_then(o, go)) {
         load_waiting_ = true;
-        set_state("zoom: loading the tessellation first…");
+        cancel_->setEnabled(true);
+        set_state("Loading the tessellation…");
         if (changed) changed();
         return;
     }
-    const std::string why = server_->why_not(*o);
-    const std::string text =
-        why.empty() ? std::string("Point values need the tessellation: Build tessellation (Zoom tab, Source), once; "
-                                  "the region is then evaluated again, point by point, at any resolution (or choose '") +
-                          kZoomViewText + "' or '" + kZoomExactText + "')."
-                    : "No point values here: " + why;
-    set_state(text);
-    if (answer) answer(text);
+    const std::string need = "Point values need the tessellation";       // (its group says what is missing)
+    const std::string todo = server_->why_not(*o).empty() ? server_->to_do(*o) : "";
+    server_->open_group();
+    set_state(need + (todo.empty() ? "" : ": " + todo + " it first"));
+    if (answer) answer(need + (todo.empty() ? ": see the Zoom tab" : ": " + todo + " it on the Zoom tab"));
 }
 
-void ZoomPanel::progress(const std::string& text) {
+void ZoomPanel::progress(const ex::ExactStep& s) {
     if (!running_) return;
-    set_state("exact zoom: " + text);
-    static const std::regex part(R"(partition (\d+) of (\d+))");
-    std::smatch m;
-    if (std::regex_search(text, m, part)) {
-        bar_->setRange(0, std::stoi(m[2].str()));
-        bar_->setValue(std::stoi(m[1].str()));
+    set_state(s.text);
+    if (s.total) {
+        bar_->setRange(0, s.total);
+        bar_->setValue(s.done);
     }
 }
 
 void ZoomPanel::end_progress() {
+    if (!point_running_ && server_) server_->refresh();      // (an exact zoom keeps the tessellation it has made)
     tick_->stop();
     bar_->setVisible(false);
+    time_->setVisible(false);
     running_ = false;
-    point_running_ = false;
+    point_running_ = carried_ = false;
     cancel_->setEnabled(false);
 }
 
+void ZoomPanel::drop_carried() {
+    if (!carrying() || !point_stop_) return;
+    dropped_ = true;
+    *point_stop_ = true;
+}
+
 void ZoomPanel::finished(std::shared_ptr<ZoomShot> shot, const std::string& key) {
+    const bool cancelled = shot->exact ? run_ && run_->cancel : point_stop_ && *point_stop_;    // (on its last step)
     end_progress();
     join();
     shot->seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0_).count();
-    time_->setText(qs(duration(*shot->seconds)));
     memo_put(key, shot);
-    show_shot(shot);
+    if (std::exchange(dropped_, false)) ended_quietly();
+    else if (cancelled) failed(ex::kCancelled);
+    else show_shot(shot);
+}
+
+void ZoomPanel::ended_quietly() {
+    if (line_ == Line::own) set_state("");         // (its progress)
+    if (auto next = std::exchange(next_, nullptr)) next();
+    else if (changed) changed();
 }
 
 void ZoomPanel::failed(const std::string& why) {
-    const std::string what = point_running_ ? "zoom" : "exact zoom";
     end_progress();
     join();
-    set_state(why == "cancelled" ? what + " cancelled" : "⚠ " + why);
-    if (status) status(why == "cancelled" ? what + " cancelled" : why);
+    if (std::exchange(dropped_, false)) {
+        ended_quietly();
+        return;
+    }
+    const bool cancelled = why == ex::kCancelled;
+    set_state(cancelled ? "Cancelled" : "⚠ " + why);
+    if (status) status(cancelled ? "Zoom cancelled" : why);
     if (changed) changed();
 }
 
-bool ZoomPanel::carry(std::shared_ptr<const ex::OutputSet> o, const ex::ZoomRegion& z, bool exact_first) {
+bool ZoomPanel::carry(std::shared_ptr<const ex::OutputSet> o, const ex::ZoomRegion& z, bool exact_first, bool points,
+                      std::optional<ZoomColours> colours) {
     if (!o || running_) return false;
     for (const bool exact : {exact_first, !exact_first}) {
         ex::ZoomRegion g = z;
+        ex::PlanOptions po = server_->plan_options(*o);
+        po.make_dir = false;
         try {
             if (exact) {
-                ex::PlanOptions po;
-                po.repo = repo_;
-                po.ic_roots = ex::ic_search_roots(data_root_ ? data_root_() : std::string());
-                if (server_ && server_->running_for(o.get())) po.server_partitions = server_->n_partitions();
-                if (server_) po.cache_dir = server_->cache_dir_for(*o);   // the Tessellation folder chosen there
-                po.make_dir = false;
                 const ex::ExactPlan plan = ex::exact_zoom_plan(*o, z, po);
                 if (plan.cmd.empty()) continue;
                 g.a0 = plan.e0, g.a1 = plan.e1;
@@ -547,16 +623,16 @@ bool ZoomPanel::carry(std::shared_ptr<const ex::OutputSet> o, const ex::ZoomRegi
         } catch (const std::exception&) {
             continue;
         }
-        if (auto hit = memo_get(zoom_memo_key(*o, g, exact))) {
+        if (auto hit = memo_get(zoom_memo_key(*o, g, exact, {po.snapshot, po.ics}))) {
             auto s = std::make_shared<ZoomShot>(*hit);
             s->depth = 1, s->memo = true, s->seconds.reset();
-            time_->setText("from memory");
             show_shot(s);
             return true;
         }
     }
-    if (server_ && server_->running_for(o.get())) {
-        point(o, z, 1, std::nullopt);
+    if (points && server_ && server_->running_for(o.get())) {
+        point(o, z, 1, colours);
+        carried_ = running_;
         return true;
     }
     return false;
@@ -565,52 +641,49 @@ bool ZoomPanel::carry(std::shared_ptr<const ex::OutputSet> o, const ex::ZoomRegi
 void ZoomPanel::show_shot(std::shared_ptr<ZoomShot> shot) {
     if (shown_ && shot->depth > shown_->depth) history_.push_back(shown_);
     shown_ = std::move(shot);
-    std::string took = shown_->memo ? "; from memory"
-                       : shown_->seconds ? pf("; %.1f s", *shown_->seconds)
-                                         : std::string();
-    const int64_t k = shown_->fields && shown_->fields->dim == 3
-                          ? shown_->fields->shape[size_t(shown_->region.axis)] : 1;
-    const std::string thick = k > 1 ? pf("%lld slice cells thick", (long long)k) : std::string("one slice cell thick");
-    const std::string how = shown_->exact ? "cells (exact cell averages, " + thick + ")"
-                                          : std::string("pixels (point values, ") +
-                                                (shown_->sub > 1 ? "2 × 2 points each, " : "one point each, ") + thick +
-                                                ", velocity mass-weighted)";
-    set_state(pf("%s level %d: %lld × %lld ", shown_->exact ? "exact zoom" : "zoom", shown_->depth,
-                 (long long)shown_->n0(), (long long)shown_->n1()) +
-              how + " on " + shown_->where() + took + "; drag again to go deeper" +
-              (shown_->thinned.empty() ? std::string() : " · " + shown_->thinned));
+    sync_rows();
+    trim();
+    say_level();
     out_->setEnabled(true);
     back_->setEnabled(true);
     if (changed) changed();
 }
 
-void ZoomPanel::load_ended(const std::string& why) {
+// the size and the region stand in the map's title
+void ZoomPanel::say_level() {
+    set_state(pf("Level %d", shown_->depth) + (shown_->memo || !shown_->seconds ? "" : " · " + duration(*shown_->seconds)) +
+              (shown_->thinned.empty() ? "" : " · " + shown_->thinned));
+}
+
+void ZoomPanel::load_ended() {
     if (!load_waiting_) return;
     load_waiting_ = false;
-    set_state("zoom: no point values: " + why);
+    cancel_->setEnabled(running_);
+    set_state("Tessellation not loaded");
     if (changed) changed();
 }
 
 void ZoomPanel::cancel() {
     if (running_ && point_running_ && point_stop_) {
         *point_stop_ = true;
-        set_state("zoom: cancelling…");
+        set_state("Cancelling…");
         return;
     }
+    if (!running_ && load_waiting_ && server_) server_->cancel_load();   // (its end comes back to load_ended)
     if (!running_ || !run_) return;
     run_->cancel = true;
     run_->kill();
-    set_state("exact zoom: cancelling…");
+    set_state("Cancelling…");
 }
 
 bool ZoomPanel::back() {
     if (!shown_) return false;
     if (history_.empty()) return false;
+    if (!carrying()) cancel();                     // (a deeper one on its way: it would come back into view)
     shown_ = history_.back();
     history_.pop_back();
     shown_->memo = true;
-    set_state(pf("%s level %d on ", shown_->exact ? "exact zoom" : "zoom", shown_->depth) + shown_->where() +
-              "; from memory");
+    say_level();
     if (changed) changed();
     return true;
 }
@@ -619,6 +692,7 @@ void ZoomPanel::clear(const std::string& why) {
     const bool had = shown_ != nullptr;
     shown_.reset();
     history_.clear();
+    sync_rows();
     if (!running_) set_state(why);
     if (had && changed) changed();
 }

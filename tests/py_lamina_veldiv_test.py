@@ -207,7 +207,7 @@ def t_script():
     from dtfelib import config
     os.environ["LAMINA_DATA_ROOT"] = str(TMP)
     out = TMP / "figs"
-    config.figures_path = lambda name: str(out / name)
+    config.figures_path = lambda name, *_: str(out / name)
     config.SNAPSHOT_TO_REDSHIFT = {"050": Z, "099": 0.0}
     sys.modules.pop("plot_velDiv_den", None)
     m = importlib.import_module("plot_velDiv_den")

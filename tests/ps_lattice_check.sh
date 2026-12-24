@@ -24,12 +24,24 @@
 #   L10 with '--ps-lattice-ids' the snapshot is read straight onto the lattice (io/lattice_sites.cc): the grids of the
 #       particle-list route (LAMINA_LATTICE_DIRECT=0) from compressed, shuffled, float64, tiled and multi-part files, in a
 #       window, and from the lattice kept by such a run; two particles with one ID are refused
-#   L11 each face cut once (CGAL_triangulation/exact_faces.h) gives the grids of the cut tetrahedron by tetrahedron
+#   L11 each face cut once (CGAL_triangulation/lattice_faces.h) gives the grids of the cut tetrahedron by tetrahedron
 #       (LAMINA_TEST_LATTICE_TETS=1): particles thrown about by several spacings (every cell in many folded streams), a
 #       lattice at rest with its faces on the cells' planes, one moved a whole spacing in x (planes met by rounding only),
 #       sheets pressed flat, into lines and into points (on the cells' planes too), collapsed haloes, every element and cut,
 #       odd sides, cells of three lengths, thin slabs, wrapping windows, sub-cubes larger than the scratch, and any choice
-#       of fields; the mass is exact
+#       of fields; the mass is exact; the caustic cells (--ps-caustics) are the same byte for byte
+#   L12 'dispersion_a' against the moments of the same tetrahedra cut plane by plane in numpy, no volume or gradient in them:
+#       rough lattices, unequal cells, tetrahedra of many cells (these from the clip's second moments, where they are not
+#       thin) and some squashed to 1e-6 of a cell (where those lose all digits), one thread; a box that moves as one has none;
+#       cells 5000 times finer than the lattice against the exact numbers of a uniform flow
+#   L13 particles without a finite velocity: the run says so, and only the cells they reach have none
+#   L14 --ps-cell-streams with little memory for the records (LAMINA_LATTICE_SLAB_GB), the particles pressed together in x so
+#       that some layers have many more than the plan's mean: the passes that turn out too large are given up and done
+#       over, and counts, records, maps and grids are those of one pass
+#   L15 windows one cell thick in x, in y or in both, on a grid much finer than the lattice, and passes of one layer: the faces are
+#       followed through the wanted columns of cells alone, so in less time than the tetrahedra one by one, with the same grids
+#   L16 a run that writes its files as it goes holds a layer of its grids for each thread, and plans them
+#   L17 thin windows as those of L15 where the particles lie 1e-12 to 1e-8 spacings from the grid's planes (L11's comparison)
 # Usage: tests/ps_lattice_check.sh [--no-build]
 set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -161,9 +173,9 @@ run r_kept1 "${TMP}/packed.hdf5" "${L10[@]}" --tessellation-cache "${TMP}/lcache
 run r_kept2 "${TMP}/packed.hdf5" "${L10[@]}" --tessellation-cache "${TMP}/lcache"
 LAMINA_LATTICE_SLAB_GB=0.0002 run r_slabs "${TMP}/packed.hdf5" "${L10[@]}"
 DIRECT=0
-# the memory check: the sites of float64 positions take 36 bytes, not 24 (13824 of them); a cached lattice's as it was kept
+# the memory check, in GB of 2^30 bytes: the sites of float64 positions take 36 bytes, not 24 (13824 of them); a cached lattice's as it was kept
 sites() { sed -n 's/.* at its peak (particles \([^,]*\),.*/\1/p' "${TMP}/$1.log"; }
-[ "$(sites r_packed_d)" = 0.000331776 ] && [ "$(sites r_wide_d)" = 0.000497664 ] || { echo "   FAIL L10 the sites' memory"; DIRECT=1; }
+[ "$(sites r_packed_d)" = 0.00030899 ] && [ "$(sites r_wide_d)" = 0.000463486 ] || { echo "   FAIL L10 the sites' memory"; DIRECT=1; }
 for t in packed wide parts tiles ics win; do
     grep -q 'straight onto their lattice sites' "${TMP}/r_${t}_d.log" && ! grep -q 'straight onto their lattice sites' "${TMP}/r_${t}_l.log" \
         || { echo "   FAIL L10 ${t}: the wrong route was taken"; DIRECT=1; }
@@ -173,8 +185,8 @@ grep -q 'Lattice cached' "${TMP}/r_kept2.log" || { echo "   FAIL L10 the kept la
 "${PY}" - "${SNAP}" "${TMP}" ${BOX} <<'PY'
 import sys, h5py, numpy as np
 src, tmp = sys.argv[1], sys.argv[2]
-def write(name, n, disp, vel, box=float(sys.argv[3])):
-    q = (np.stack(np.meshgrid(*[np.arange(n)] * 3, indexing="ij"), -1).reshape(-1, 3) + 0.5) * box / n
+def write(name, n, disp, vel, box=float(sys.argv[3]), at=0.5):       # (a site at 'at' spacings from its cell's corner)
+    q = (np.stack(np.meshgrid(*[np.arange(n)] * 3, indexing="ij"), -1).reshape(-1, 3) + at) * box / n
     with h5py.File(src) as f, h5py.File(f"{tmp}/{name}.hdf5", "w") as g:
         h = g.create_group("Header")
         for k, v in f["Header"].attrs.items(): h.attrs[k] = v
@@ -202,20 +214,42 @@ line = halo + 1e-4 * r.integers(-1, 2, (512, 3)) * [0., 1., 0.]; line[:, 0] = r.
 write("thread", 8, line, 300. * r.normal(size=(512, 3)), 1e5)
 halo[256:, 1] *= 0.5                                             # ... to one point, or to a line
 write("point", 8, halo, 300. * r.normal(size=(512, 3)))
+write("rough4", 4, 0.6 * r.normal(size=(64, 3)), 300. * r.normal(size=(64, 3)), 125., 0.25)      # (0.125 Mpc: a float32 of its own)
+write("rough5", 5, 0.4 * r.normal(size=(125, 3)), 300. * r.normal(size=(125, 3)), 125., 0.25)
+write("cold", 4, 0.6 * r.normal(size=(64, 3)), np.tile([3000., -2000., 500.], (64, 1)))
+write("flow", 4, np.zeros((64, 3)), 100. * np.stack(np.meshgrid(*[np.arange(4)] * 3, indexing="ij"), -1).reshape(-1, 3), 125.)
+q = np.stack(np.meshgrid(*[np.arange(6) + 0.25] * 3, indexing="ij"), -1).reshape(-1, 3); tent = 0.3 * r.normal(size=(216, 3))
+at = np.abs((q + tent) % 6 - 3)                                  # 3 layers on one sheet of slanted planes, 1e-6 to 1e-3 off it
+tent[:, 2] = 1. - (q[:, 2] - 0.25) % 3 + 0.45 * at[:, 0] - 0.35 * at[:, 1] + 10. ** r.uniform(-6, -3, 216) * r.choice([-1., 1.], 216)
+write("squash", 6, tent, 300. * r.normal(size=(216, 3)), 125., 0.25)
+q = np.stack(np.meshgrid(*[np.arange(12) + 0.5] * 3, indexing="ij"), -1).reshape(-1, 3)
+write("pressed", 12, 0.8 * r.normal(size=(1728, 3)) - 0.9 * (q - 6.) * [1., 0., 0.], 300. * r.normal(size=(1728, 3)))
 write("steps", 9, 0.5 * r.integers(-4, 5, (729, 3)), 300. * r.normal(size=(729, 3)))     # half spacings: tetrahedra flat to rounding
+q = np.stack(np.meshgrid(*[np.arange(16.)] * 3, indexing="ij"), -1).reshape(-1, 3); waves = [2 * np.pi * q[:, d] / p for d, p in enumerate((8, 4, 8))]
+near = 10. ** r.uniform(-12, -8, q.shape) * r.choice([-1., 1.], q.shape)      # planes of a grid of 128 all but touched, in x and in y
+near[:, 2] = 0.35 * np.sin(waves[0]) * np.cos(waves[1]) + 0.3 * np.sin(waves[2])
+write("near", 16, near, 300. * r.normal(size=(4096, 3)))
 PY
 FACES=0
 pair() {   # pair TAG SNAPSHOT EXTRA...: the two cuts of one run, the log telling them apart
-    local tag=$1 in="${TMP}/$2.hdf5" c; shift 2
+    local tag=$1 in="${TMP}/$2.hdf5" c TIMEFORMAT=%U; shift 2
     for c in f t; do
-        env $( [ ${c} = t ] && echo LAMINA_TEST_LATTICE_TETS=1 ) "${BIN}" "${in}" "${TMP}/${tag}.${c}" --periodic --input-format 105 \
-            --mpc-unit 1000 --exact "$@" > "${TMP}/${tag}.${c}.log" 2>&1 \
+        { time env $( [ ${c} = t ] && echo LAMINA_TEST_LATTICE_TETS=1 ) "${BIN}" "${in}" "${TMP}/${tag}.${c}" --periodic --input-format 105 \
+            --mpc-unit 1000 --exact "$@" > "${TMP}/${tag}.${c}.log" 2>&1; } 2> "${TMP}/${tag}.${c}.cpu" \
             || { echo "FAIL: run ${tag} (${c}) exited non-zero (log ${TMP}/${tag}.${c}.log)"; exit 1; }
     done
     grep -q 'each face cut once' "${TMP}/${tag}.f.log" && ! grep -q 'each face cut once' "${TMP}/${tag}.t.log" \
         || { echo "   FAIL L11 ${tag}: the wrong cut was taken"; FACES=1; }
 }
-ALL=(--field density_a velocity_a gradient_a divergence_a)
+timed() {  # as pair, three times on one thread (threads that wait for others count as CPU time on a busy machine)
+    local k c
+    rm -f "${TMP}/$1".[ft].cpus
+    for k in 1 2 3; do
+        OMP_NUM_THREADS=1 pair "$@"
+        for c in f t; do cat "${TMP}/$1.${c}.cpu" >> "${TMP}/$1.${c}.cpus"; done
+    done
+}
+ALL=(--field density_a velocity_a gradient_a divergence_a dispersion_a --ps-caustics)
 Q=(--ps-elements quadratic); WIN=(--grid-window 0.08 0.13 0.06 0.11 0.09 0.12)
 pair f_rough rough8 "${ALL[@]}" "${Q[@]}" --grid 20
 pair f_vel rough8 --field density_a velocity_a "${Q[@]}" --grid 20
@@ -227,8 +261,11 @@ pair f_line rough9 "${ALL[@]}" --ps-elements lattice-linear --ps-subdivide 1 --g
 pair f_cub rough9 "${ALL[@]}" --ps-elements cubic --ps-subdivide 3 --grid 16
 pair f_rest rest "${ALL[@]}" "${Q[@]}" --grid 16
 pair f_flat flat "${ALL[@]}" "${Q[@]}" --grid 16
+pair f_flatfine flat --field density_a --ps-caustics "${Q[@]}" --grid 60
 pair f_moved moved "${ALL[@]}" "${Q[@]}" --grid 96
 pair f_halo halo "${ALL[@]}" "${Q[@]}" --grid 24
+pair f_halofine halo --field density_a --ps-caustics "${Q[@]}" --grid 90
+pair f_wins moved --field density_a dispersion_a --ps-caustics "${Q[@]}" --grid 96 --grid-window 95 110 20 60 30 31.5
 pair f_point point "${ALL[@]}" "${Q[@]}" --grid 24
 pair f_plane plane "${ALL[@]}" "${Q[@]}" --ps-subdivide 5 --grid 16
 pair f_thread thread "${ALL[@]}" --ps-elements lattice-linear --ps-subdivide 1 --grid 24
@@ -239,6 +276,55 @@ pair f_winfine rough8 --field density_a velocity_a "${Q[@]}" --grid 64 "${WIN[@]
 pair f_winden rough8 --field density_a "${Q[@]}" --grid 20 "${WIN[@]}"
 pair f_large rough3 "${ALL[@]}" "${Q[@]}" --ps-subdivide 1 --grid 70
 LAMINA_LATTICE_SLAB_GB=0.0002 pair f_slabs rough8 "${ALL[@]}" "${Q[@]}" --grid 20
+# L15
+timed f_thinx crossed --field density_a velocity_a "${Q[@]}" --grid 1024 --grid-window 0.05371 0.05375 0 0.1 0 0.1
+timed f_thiny crossed --field density_a velocity_a "${Q[@]}" --grid 1024 --grid-window 0 0.1 0.09991 0.09993 0 0.1
+pair f_thinxy crossed "${ALL[@]}" "${Q[@]}" --grid 1024 --grid-window 0.05371 0.05375 0.0213 0.0214 0 0.1
+pair f_thinrough rough8 "${ALL[@]}" "${Q[@]}" --grid 64 --grid-window 0.0501 0.0504 0 0.1 0 0.1
+pair f_thinhalo halo "${ALL[@]}" "${Q[@]}" --grid 90 --grid-window 0 0.1 0.0501 0.0504 0 0.1
+pair f_thincub rough9 "${ALL[@]}" --ps-elements cubic --grid 50 --grid-window 0.0421 0.0439 0.099 0.101 0 0.1
+# L17
+NEAR=("${ALL[@]}" --ps-elements lattice-linear --ps-subdivide 1 --grid 128 --grid-window)
+pair f_thinnearx near "${NEAR[@]}" 0.046875 0.04765625 0 0.1 0 0.1
+pair f_thinneary near "${NEAR[@]}" 0 0.1 0.046875 0.04765625 0 0.1
+pair f_thinnearxy near "${NEAR[@]}" 0.046 0.0477 0.0461 0.0469 0 0.1
+LAMINA_LATTICE_SLAB_GB=1e-6 timed f_layers crossed --field density_a velocity_a "${Q[@]}" --grid 48
+# L16
+for t in 1 4; do
+    OMP_NUM_THREADS=${t} "${BIN}" "${SNAP}" "${TMP}/x" --periodic --input-format 105 --mpc-unit 1000 --exact --ps-elements lattice-linear \
+        --field density_a velocity_a gradient_a --grid 64 2048 2048 \
+        --auto-tune-report > "${TMP}/report_${t}.log" 2>&1 || { echo "FAIL: --auto-tune-report"; exit 1; }
+done
+# L12
+MOM=(--field density_a dispersion_a)
+pair m_rough4 rough4 "${MOM[@]}" "${Q[@]}" --grid 7 6 9
+pair m_rough5 rough5 "${MOM[@]}" "${Q[@]}" --grid 8
+pair m_fine rough4 "${MOM[@]}" "${Q[@]}" --ps-subdivide 1 --grid 20 21 19
+pair m_squash squash "${MOM[@]}" --ps-elements lattice-linear --ps-subdivide 1 --grid 12
+pair m_cold cold "${MOM[@]}" "${Q[@]}" --grid 8
+pair m_deep flow "${MOM[@]}" "${Q[@]}" --ps-subdivide 1 --grid 20000 --grid-window 0.0405 0.040524 0.052 0.052018 0.063 0.063012
+OMP_NUM_THREADS=1 pair m_one rough4 "${MOM[@]}" "${Q[@]}" --grid 7 6 9
+# L13: three particles of the smooth lattice without a velocity, and the same with an ordinary one
+"${PY}" - "${SNAP}" "${TMP}" <<'PY'
+import sys, h5py, numpy as np
+for name, v in (("lost", [np.nan, np.inf, np.nan]), ("found", [0., 0., 0.])):
+    with h5py.File(sys.argv[1]) as f, h5py.File(f"{sys.argv[2]}/{name}.hdf5", "w") as g:
+        h = g.create_group("Header")
+        for k, a in f["Header"].attrs.items(): h.attrs[k] = a
+        for k in f["PartType1"]: f.copy("PartType1/" + k, g.require_group("PartType1"))
+        u = g["PartType1/Velocities"][:]; u[[100, 5000, 9000], [0, 1, 2]] = v
+        g["PartType1/Velocities"][...] = u
+PY
+for t in lost found; do run n_${t} "${TMP}/${t}.hdf5" --ps-elements quadratic --field density_a velocity_a dispersion_a; done
+# L14
+ST=(--ps-cell-streams 4 --ps-caustics)
+for e in "lattice-linear 1" "quadratic 1"; do
+    t=${e%% *}
+    run st_${t} "${TMP}/pressed.hdf5" --ps-elements ${t} --ps-subdivide ${e##* } "${ST[@]}"
+    for gb in 0.02 0.005 0.00001; do
+        LAMINA_LATTICE_SLAB_GB=${gb} run st_${t}_${gb} "${TMP}/pressed.hdf5" --ps-elements ${t} --ps-subdivide ${e##* } "${ST[@]}"
+    done
+done
 refused() {   # refused LABEL PATTERN ARGS...
     local label=$1 pat=$2; shift 2
     if "${BIN}" "$@" > "${TMP}/refused.log" 2>&1; then echo "   FAIL L6 ${label}: the run went on"; return 1; fi
@@ -301,7 +387,7 @@ def check(label, cond, detail):
     global ok
     print(f"   {'OK  ' if cond else 'FAIL'} {label}: {detail}")
     ok &= bool(cond)
-import os
+import os, re
 REAL = np.dtype(os.environ.get("LAMINA_TEST_REAL", "float32"))   # the grids: tests/precision.sh
 def grid(tag, sfx="a_den"): return np.fromfile(f"{tmp}/{tag}.{sfx}", REAL).astype(np.float64)
 # the exact cell averages: x = q + A sin(k q) per axis (the generator's A = amplitude_factor / k)
@@ -399,22 +485,128 @@ check("L10 the lattice kept by such a run, and thin slabs, give the same grids",
 # L11: each face cut once against tetrahedron by tetrahedron: over the largest value of the field, cell by cell
 def apart(tag):
     out = {}
-    for f in ("a_den", "a_streams", "a_vel", "a_velGrad", "a_velDiv"):
+    for f in ("a_den", "a_streams", "a_vel", "a_velGrad", "a_velDiv", "a_velDispTensor"):
         if os.path.exists(f"{tmp}/{tag}.t.{f}"):
             x, y = grid(f"{tag}.t", f), grid(f"{tag}.f", f)
             out[f] = np.max(np.abs(x - y)) / np.max(np.abs(x)) if x.size == y.size else 1.
             if not np.all(np.isfinite(y)): out[f] = np.inf
     return out
-tags = ("rough", "vel", "den", "grad", "odd", "small", "line", "cub", "rest", "flat", "moved", "halo", "point", "plane", "thread", "steps", "fine",
-        "win", "winfine", "winden", "large", "slabs")
+tags = ("rough", "vel", "den", "grad", "odd", "small", "line", "cub", "rest", "flat", "flatfine", "moved", "wins", "halo", "halofine", "point", "plane", "thread", "steps", "fine",
+        "win", "winfine", "winden", "large", "slabs", "layers", "thinx", "thiny", "thinxy", "thinrough", "thinhalo", "thincub", "thinnearx", "thinneary", "thinnearxy")
 d = {t: apart(f"f_{t}") for t in tags}
-check("L11 each face cut once = tetrahedron by tetrahedron", max(max(v.values()) for v in d.values()) < (1e-6 if REAL.itemsize == 4 else 1e-9),
+# (all but straight lines: their densities change by some 10%, their gradients by 1e-7, when the lattice moves by 1e-11 of a cell, the
+# step that the faces' cut takes off the grid's planes; so no closer than that)
+near = {t: 1e-6 if REAL.itemsize == 4 or t == "thread" else 1e-9 for t in tags}
+check("L11 each face cut once = tetrahedron by tetrahedron", all(max(v.values()) < near[t] for t, v in d.items()),
       ", ".join(f"{t} {max(v.values()):.0e}" for t, v in d.items()))
-m = max((abs(grid(f"f_{t}.{c}").mean() - 1.), f"{t}.{c}") for t in tags if t not in ("grad", "win", "winfine", "winden") for c in "ft")
+m = max((abs(grid(f"f_{t}.{c}").mean() - 1.), f"{t}.{c}") for t in tags if t not in ("grad", "win", "wins", "winfine", "winden") and not t.startswith("thin") for c in "ft")
 check("L11 the mass is exact in all of them", m[0] < 2e-6, f"mean rho/rho_bar off by {m[0]:.0e} at most ({m[1]})")
+def same(tag): return open(f"{tmp}/f_{tag}.f.caustic", "rb").read() == open(f"{tmp}/f_{tag}.t.caustic", "rb").read()
+marked = [t for t in tags if os.path.exists(f"{tmp}/f_{t}.t.caustic")]
+share = {t: grid(f"f_{t}.t", "caustic").mean() for t in marked}
+check("L11 the same caustic cells, byte for byte", len(marked) > 15 and all(same(t) for t in marked) and share["flatfine"] < 0.9 and share["halofine"] < 0.9,
+      ", ".join(f"{t} {'' if same(t) else 'DIFFER '}{100. * v:.0f}%" for t, v in share.items()))
+# L12: the elements' sub-tetrahedra, made and cut here: every plane of the grid splits an edge that crosses it, both halves
+# kept, each with its share of the mass, until none crosses
+import h5py
+def tetrahedra(name, m, curved, G):
+    with h5py.File(f"{tmp}/{name}.hdf5") as f:
+        L, g = float(f["Header"].attrs["BoxSize"]), f["PartType1"]
+        q, x, v = (g[k][:].astype(np.float64) for k in ("InitialCoordinates", "Coordinates", "Velocities"))
+    n = round(len(q) ** (1 / 3)); h = L / n                 # (the particles are in the order of their sites)
+    d = x - q; d -= L * np.round(d / L)
+    A = np.concatenate([d, v], 1).reshape(n, n, n, 6)
+    first = list(range(0, n, 2 if curved else 1)); size = [2 if curved else 1] * len(first)
+    if curved and n % 2: first.pop(); size.pop(); size[-1] = 3
+    W = np.zeros((n * m + 1, n))
+    for a, l in zip(first, size):
+        for k in range(l * m + (a + l == n)):
+            for j in range(l + 1): W[a * m + k, (a + j) % n] += np.prod([(k / m - i) / (j - i) for i in range(l + 1) if i != j])
+    P = np.einsum("ai,bj,ck,ijkq->abcq", W, W, W, A)
+    for d, u in enumerate(np.ix_(*[np.arange(n * m + 1) / m + 0.25] * 3)): P[..., d] = (P[..., d] + u * h) * G[d] / L
+    N = n * m
+    c = [P[b & 1:N + (b & 1), b >> 1 & 1:N + (b >> 1 & 1), b >> 2:N + (b >> 2)].reshape(-1, 6) for b in range(8)]
+    kuhn = ((0, 1, 3, 7), (0, 1, 5, 7), (0, 2, 3, 7), (0, 2, 6, 7), (0, 4, 5, 7), (0, 4, 6, 7))
+    return np.stack([np.stack([c[b] for b in t], 1) for t in kuhn], 1).reshape(-1, 4, 6)
+def spread(T, G):
+    out = np.zeros((np.prod(G), 10)); T[:, :, 3:] -= T[:, :, 3:].mean((0, 1))
+    ia, ib = [0, 0, 0, 1, 1, 2], [0, 1, 2, 1, 2, 2]
+    for lot in range(0, len(T), 32):
+        S = T[lot:lot + 32]; M = np.ones(len(S))
+        for a in range(3):
+            kept = []                                   # (what lies below the plane: no later one cuts it)
+            for p in range(int(np.floor(S[:, :, a].min())) + 1, int(np.ceil(S[:, :, a].max()))):
+                done = []
+                while len(M):
+                    u = S[:, :, a]; both = (u.min(1) < p) & (u.max(1) > p)
+                    done.append((S[~both], M[~both])); S, M = S[both], M[both]
+                    r = np.arange(len(M)); i, j = S[:, :, a].argmin(1), S[:, :, a].argmax(1)
+                    t = (p - S[r, i, a]) / (S[r, j, a] - S[r, i, a]); mid = S[r, i] + t[:, None] * (S[r, j] - S[r, i]); mid[:, a] = p
+                    lo, hi = S.copy(), S.copy(); lo[r, j] = mid; hi[r, i] = mid
+                    S, M = np.concatenate([lo, hi]), np.concatenate([M * t, M * (1. - t)])
+                S, M = np.concatenate([d[0] for d in done]), np.concatenate([d[1] for d in done])
+                low = S[:, :, a].max(1) <= p; kept.append((S[low], M[low])); S, M = S[~low], M[~low]
+            kept.append((S, M)); S, M = np.concatenate([k[0] for k in kept]), np.concatenate([k[1] for k in kept])
+        c = np.floor(S[:, :, :3].mean(1)).astype(int) % G; v = S[:, :, 3:]; s = v.sum(1)
+        Q = np.concatenate([M[:, None], M[:, None] * s / 4., M[:, None] * (np.einsum("ncq,ncq->nq", v[:, :, ia], v[:, :, ib]) + s[:, ia] * s[:, ib]) / 20.], 1)
+        for q in range(10): out[:, q] += np.bincount((c[:, 0] * G[1] + c[:, 1]) * G[2] + c[:, 2], Q[:, q], len(out))
+    w = out[:, :1]; mu = out[:, 1:4] / w
+    return w[:, 0] / w.mean(), out[:, 4:] / w - mu[:, ia] * mu[:, ib]
+rms, dens = {}, {}
+for name, m, curved, G in (("rough4", 2, True, (7, 6, 9)), ("rough5", 2, True, (8, 8, 8)), ("fine", 1, True, (20, 21, 19)), ("squash", 1, False, (12, 12, 12))):
+    w, D = spread(tetrahedra("rough4" if name == "fine" else name, m, curved, G), G)
+    size = (D[:, 0] + D[:, 3] + D[:, 5])[:, None]
+    for t in ("f", "t"):
+        rms[f"{name}.{t}"] = np.max(np.abs(grid(f"m_{name}.{t}", "a_velDispTensor").reshape(-1, 6) - D) / size)
+        dens[f"{name}.{t}"] = np.max(np.abs(grid(f"m_{name}.{t}") - w)) / w.max()
+check("L12 the dispersion is that of the tetrahedra cut in numpy, cell by cell", max(max(rms.values()), max(dens.values())) < 1e-6,
+      ", ".join(f"{k} {v:.0e}" for k, v in rms.items()) + " of the trace; density " + ", ".join(f"{k} {v:.0e}" for k, v in dens.items()))
+one = np.max(np.abs(grid("m_one.f", "a_velDispTensor") - grid("m_rough4.f", "a_velDispTensor"))) / np.max(grid("m_one.f", "a_velDispTensor"))
+cold = max(np.max(np.abs(grid(f"m_cold.{t}", "a_velDispTensor"))) for t in "ft")
+check("L12 the same with one thread, and none in a box that moves as one", one < 1e-6 and cold < 1e-12, f"{one:.0e}; {cold:.0e} (km/s)^2 at 3640 km/s")
+# (a lattice at rest whose velocity grows by 100 km/s a spacing: a cell of width w has (100 w)^2 / 12 an axis, and no shear)
+deep = {t: np.max(np.abs(grid(f"m_deep.{t}", "a_velDispTensor").reshape(-1, 6) / ((100. * 4 / 20000) ** 2 / 12.) - [1., 0., 0., 1., 0., 1.])) for t in "ft"}
+check("L12 and in cells 5000 times finer than the lattice", max(deep.values()) < 1e-5, ", ".join(f"{t} {v:.0e}" for t, v in deep.items()))
+# L13
+bad = np.isnan(grid("n_lost", "a_vel").reshape(-1, 3)).any(1); badD = np.isnan(grid("n_lost", "a_velDispTensor").reshape(-1, 6)).any(1)
+far = max(np.max(np.abs(np.nan_to_num(grid("n_lost", f).reshape(bad.size, -1)[~bad] - grid("n_found", f).reshape(bad.size, -1)[~bad], nan=1e30))) / np.nanmax(np.abs(grid("n_found", f)))
+          for f in ("a_den", "a_streams", "a_vel", "a_velDispTensor"))
+said = "3 particles have no finite velocity" in open(f"{tmp}/n_lost.log").read() and "each face cut once" in open(f"{tmp}/n_found.log").read()
+check("L13 particles without a velocity leave only their own cells without one", said and np.array_equal(bad, badD) and 3 <= bad.sum() < 1600 and far < 1e-6
+      and np.isfinite(grid("n_lost")).all(), f"{bad.sum()} cells of {bad.size}; the others {far:.0e} from the run where they have one")
+# L14
+worst, told, passes, right = 0., [], [], True
+for t in ("lattice-linear", "quadratic"):
+    one = np.fromfile(f"{tmp}/st_{t}.a_stream_n", np.uint32)
+    rec = {gb: np.fromfile(f"{tmp}/st_{t}{gb}.a_stream_rec", np.float32).astype(np.float64) for gb in ("", "_0.02", "_0.005", "_0.00001")}
+    for gb in ("_0.02", "_0.005", "_0.00001"):
+        log = open(f"{tmp}/st_{t}{gb}.log").read()
+        told.append(log.count("more per-stream records than planned")); passes.append(int(re.search(r"(\d+) passes of up to", log).group(1)))
+        right &= np.array_equal(one, np.fromfile(f"{tmp}/st_{t}{gb}.a_stream_n", np.uint32)) and rec[gb].size == rec[""].size
+        right &= np.array_equal(grid(f"st_{t}", "caustic"), grid(f"st_{t}{gb}", "caustic"))
+        if not right: break
+        # (streams of all but equal density may change places in a cell: their sums, and the values in order of size)
+        cell = np.repeat(np.arange(one.size), np.minimum(one, 4))
+        a, b = rec[""].reshape(-1, 5), rec[gb].reshape(-1, 5)
+        worst = max(worst, np.max(np.abs(a[:, 0] - b[:, 0]) / a[:, 0]), *(np.max(np.abs(np.bincount(cell, a[:, 0] * a[:, c], one.size) - np.bincount(cell, b[:, 0] * b[:, c], one.size)))
+                    / np.max(np.bincount(cell, np.abs(a[:, 0] * a[:, c]), one.size)) for c in range(1, 5)),
+                    *(np.max(np.abs(grid(f"st_{t}", f) - grid(f"st_{t}{gb}", f))) / np.max(np.abs(grid(f"st_{t}", f))) for f in ("a_den", "a_streams", "a_vel")))
+check("L14 the per-stream records in passes, some of them given up, are those of one pass", right and worst < 1e-4 and sum(told[:3]) > 0 and sum(told[3:]) > 0
+      and max(told) < 12 and max(passes) == 32, f"{passes} passes, {told} given up, max difference {worst:.0e}")
+# L15
+spent = {t: [min(map(float, open(f"{tmp}/f_{t}.{c}.cpus").read().replace(",", ".").split())) for c in "ft"] for t in ("thinx", "thiny", "layers")}
+# (passes of one layer: about as long, by the processor; a fault once made them take 2 to 5 times as long)
+check("L15 a slice takes less time with shared faces than tetrahedron by tetrahedron, passes of one layer less than twice as long",
+      all(a < b * (2 if t == "layers" else 1) for t, (a, b) in spent.items()),
+      ", ".join(f"{t} {a:.2f} and {b:.2f} s" for t, (a, b) in spent.items()))
+# L16
+plan = [{w.split("=")[0]: float(w.split("=")[1]) for w in open(f"{tmp}/report_{t}.log").read().split("AUTO-TUNE-REPORT ")[1].split()} for t in (1, 4)]
+want = 3 * 2048 ** 2 * 14 * REAL.itemsize / 2 ** 30
+check("L16 the plan counts a layer of the output grids for each thread", abs(plan[1]["fixed_gb"] - plan[0]["fixed_gb"] - want) < 0.02,
+      f"{plan[0]['fixed_gb']} GB on 1 thread, {plan[1]['fixed_gb']} on 4: {want:.2f} apart")
 sys.exit(0 if ok else 1)
 PY
 rc=$?
 echo "------------------------------------------------------------"
-[ ${rc} -eq 0 ] && echo "RESULT: PASS  (lattice elements: mass exact, quadratic beats linear, cell streams consistent, zoom fields and windows, kept lattice, shared faces)" || echo "RESULT: FAIL"
+[ ${rc} -eq 0 ] && echo "RESULT: PASS  (lattice elements: mass exact, quadratic beats linear, cell streams consistent, zoom fields and windows, kept lattice, shared faces, caustic cells and dispersion beside them)" || echo "RESULT: FAIL"
 exit ${rc}

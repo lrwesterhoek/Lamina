@@ -405,7 +405,7 @@ Pairs pair_up(const Grid<float>& f, bool periodic, bool up, const std::vector<in
 Result find_morse(const Grid<float>& f, const Options& o) {
     const bool per = o.periodic;
     const int64_t n = f.size();
-    if (n >= (int64_t(1) << 31)) throw std::invalid_argument("critical points: grids of 2^31 points or more are not supported");
+    if (n >= (int64_t(1) << 31)) throw std::invalid_argument("grids over 1290³ are not supported");
     // the critical points: a point's lower link (the neighbours ranked below it) empty = minimum, its upper link empty =
     // maximum; otherwise lower components - 1 1-saddles and upper components - 1 2-saddles (Alexander duality on the
     // link's sphere), so the alternating sum is exactly the Euler characteristic. Each saddle of multiplicity m is m

@@ -640,17 +640,17 @@ inline AutoTuneReport AutoTuneStdPlanner::reportSplit(int const bestP, int const
         StdPlan const &full = planOf( bestP, chosenT );
         message << MESSAGE::cBold() << "AUTO-TUNE:" << MESSAGE::cReset() << " look-ahead kept for this run with "
                 << bestT << " threads per partition instead of " << chosenT << " (--run-mode balanced): the busiest "
-                << "partition (~" << chosen.bytes/1.e9 << " GB) plus the next one's look-ahead build (~"
-                << report.lookAhead/1.e9 << " GB) fit the " << (budget - fixedLoop - chosen.snapshot)/1.e9
+                << "partition (~" << chosen.bytes/gb::kMemory << " GB) plus the next one's look-ahead build (~"
+                << report.lookAhead/gb::kMemory << " GB) fit the " << (budget - fixedLoop - chosen.snapshot)/gb::kMemory
                 << " GB the memory budget leaves beside the partition loop's grids and particles, where with "
-                << chosenT << " threads they would not (~" << full.bytes/1.e9 << " GB plus ~"
-                << full.ahead/1.e9 << " GB).\n" << MESSAGE::Flush;
+                << chosenT << " threads they would not (~" << full.bytes/gb::kMemory << " GB plus ~"
+                << full.ahead/gb::kMemory << " GB).\n" << MESSAGE::Flush;
     }
     if ( report.lookAhead > 0. and stdPeak( chosen.bytes + chosen.snapshot + report.lookAhead, chosen.parts ) > budget )
     {
         message << MESSAGE::cBold() << "AUTO-TUNE:" << MESSAGE::cReset() << " look-ahead off for this run: the busiest "
-                << "partition (~" << chosen.bytes/1.e9 << " GB) plus the next one's look-ahead build (~"
-                << report.lookAhead/1.e9 << " GB) do not fit the " << (budget - fixedLoop - chosen.snapshot)/1.e9
+                << "partition (~" << chosen.bytes/gb::kMemory << " GB) plus the next one's look-ahead build (~"
+                << report.lookAhead/gb::kMemory << " GB) do not fit the " << (budget - fixedLoop - chosen.snapshot)/gb::kMemory
                 << " GB the memory budget leaves beside the partition loop's grids and particles; partitions are "
                 << "prepared in turn" << ( teamTried ? " (--run-mode balanced: no smaller team of 2 or more threads "
                                                        "has room for it either)" : "" ) << ".\n" << MESSAGE::Flush;
@@ -672,8 +672,8 @@ inline AutoTuneReport AutoTuneStdPlanner::reportSplit(int const bestP, int const
     if ( startUp > loopPeak )
         message << MESSAGE::cBold() << "AUTO-TUNE:" << MESSAGE::cReset() << " the predicted peak is the start-up one: "
                 << "the particles, the grids left on the heap and the zero fill of the largest scratch-backed grid (~"
-                << startUp/1.e9
-                << " GB in all) exceed the partition loop's ~" << loopPeak/1.e9 << " GB; the plan is the loop's"
+                << startUp/gb::kMemory
+                << " GB in all) exceed the partition loop's ~" << loopPeak/gb::kMemory << " GB; the plan is the loop's"
                 << ( startUp > budget ? " -- and no split lowers it: it is over the budget whatever the plan "
                                                 "(a smaller grid, fewer fields, a larger LAMINA_MEM_BUDGET_GB, or Linux, "
                                                 "where the zero fill goes to the file)" : "" )
@@ -684,7 +684,7 @@ inline AutoTuneReport AutoTuneStdPlanner::reportSplit(int const bestP, int const
                       "%d of %zu: %.0f padded vertices, %.3f GB on top of %.3f GB; per thread:",
                       dens.ok ? "counted from the particles" : "uniform", countSec, plans.size(),
                       std::chrono::duration<double>( std::chrono::steady_clock::now() - tuneStart ).count() - countSec,
-                      chosen.part + 1, chosen.parts, chosen.vertices, report.perPartition/1.e9, fixed/1.e9 );
+                      chosen.part + 1, chosen.parts, chosen.vertices, report.perPartition/gb::kMemory, fixed/gb::kMemory );
         for (double v : chosen.perThread) std::fprintf( stderr, " %.0f", v );
         std::fprintf( stderr, "\n" );
     }
@@ -710,9 +710,9 @@ inline AutoTuneReport AutoTuneStdPlanner::reportSplit(int const bestP, int const
     snprintf( buf, sizeof(buf),
               "%.3g particles, %s grid, %.3g GB RAM (budget %.3g GB) -> --partition %s, %d thread(s) "
               "(predicted peak ~%.3g GB%s%s)",
-              N, MESSAGE::printElements( u.gridSize, "x" ).c_str(), ramBytes/1.e9, budget/1.e9,
+              N, MESSAGE::printElements( u.gridSize, "x" ).c_str(), ramBytes/gb::kMemory, budget/gb::kMemory,
               MESSAGE::printElements( splitShown, " " ).c_str(),
-              bestT, predicted/1.e9, metalActive ? ", GPU interpolation" : "", vertNote );
+              bestT, predicted/gb::kMemory, metalActive ? ", GPU interpolation" : "", vertNote );
     message << "\n" << MESSAGE::cBold() << "AUTO-TUNE:" << MESSAGE::cReset() << " " << buf
             << autoTuneOverrideNote( autoPart, autoConc ) << "\n           memory budget: "
             << budgetWhy << "\n" << MESSAGE::Flush;
@@ -722,7 +722,7 @@ inline AutoTuneReport AutoTuneStdPlanner::reportSplit(int const bestP, int const
         warning << "AUTO-TUNE: no split fits the memory budget: even the least demanding one (--partition "
                 << MESSAGE::printElements( splitShown, " " )
                 << " with " << bestT << " thread(s)) is predicted to need "
-                << predicted/1.e9 << " GB against a " << budget/1.e9 << " GB budget. The run may swap or be "
+                << predicted/gb::kMemory << " GB against a " << budget/gb::kMemory << " GB budget. The run may swap or be "
                 << "killed: free memory, lower --padding (the dummy-point test reports whether it still suffices) "
                 << "or --grid, or pass a finer --partition";
         // ... or the per-tetrahedron gradient, where it books less than the face pass

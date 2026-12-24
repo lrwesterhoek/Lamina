@@ -550,7 +550,9 @@ static inline void psCpuFixedUnits(PSPassCtx const &passCtx, PSGridsCtx const &g
     else if ( !metalDeposited && field.density )
     {
 #if NO_DIM==3
-        double const bound = userOptions.psFlat ? userOptions.psFlat->massBound : psVertexMassBound( dt, userOptions );
+        auto const window = TessellationCache::windowLoaded( dt );   // (from a flat mesh: the part's vertices do not make the bound)
+        double const bound = userOptions.psFlat ? userOptions.psFlat->massBound
+                           : window && window->degrees ? window->massBound : psVertexMassBound( dt, userOptions );
 #else
         double const bound = psVertexMassBound( dt, userOptions );
 #endif

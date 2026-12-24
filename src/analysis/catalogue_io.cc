@@ -9,6 +9,7 @@
 #include <stdexcept>
 #include <type_traits>
 #include "../posix_compat.h"
+#include "h5util.h"
 #include "util.h"
 
 #include <hdf5.h>
@@ -213,6 +214,7 @@ struct H5Group {
 
 void write_catalogue(const std::string& path, const VoidCatalogue& cat, const CatalogueSource& src,
                      const std::vector<Extrema>& extrema) {
+    const h5::Gate gate;
     const std::string tmp = path + ".part." + std::to_string(getpid());
     {
         H5File f{H5Fcreate(tmp.c_str(), H5F_ACC_TRUNC, H5P_DEFAULT, H5P_DEFAULT)};
@@ -242,6 +244,7 @@ void write_catalogue(const std::string& path, const VoidCatalogue& cat, const Ca
         write_attr_str(r, "hessian", cat.settings.hessian);
         write_attr_str(r, "smoothing", cat.settings.smoothing);
         write_attr(r, "reach_cells", cat.reach_cells);
+        write_attr(r, "extrema_searched", int(src.extrema));
         char when[32];
         const std::time_t now = std::time(nullptr);
         std::strftime(when, sizeof when, "%Y-%m-%dT%H:%M:%SZ", std::gmtime(&now));
@@ -302,6 +305,7 @@ bool read_catalogue(const std::string& path, const VoidSettings& want, const Cat
         why = "no catalogue yet";
         return false;
     }
+    const h5::Gate gate;
     H5E_auto2_t old_fn;
     void* old_data;
     H5Eget_auto2(H5E_DEFAULT, &old_fn, &old_data);
@@ -346,7 +350,6 @@ bool read_catalogue(const std::string& path, const VoidSettings& want, const Cat
             why = "built with other settings";
             return false;
         }
-        cat.settings = want;
         Frame& fr = cat.frame;
         fr.dim = read_attr<int>(r, "dim");
         fr.n = read_attr<int64_t>(r, "n_grid");
@@ -354,6 +357,17 @@ bool read_catalogue(const std::string& path, const VoidSettings& want, const Cat
         const auto lo = read_attr_vec<double>(r, "lo_mpc");
         for (size_t a = 0; a < 3 && a < lo.size(); a++) fr.lo_mpc[a] = lo[a];
         fr.periodic = read_attr<int>(r, "periodic") != 0;
+        hsize_t count = 0;
+        H5Group e{H5Gopen2(r, "extrema", H5P_DEFAULT)};
+        H5Gget_num_objs(e.id, &count);
+        // (a file without the mark: a periodic 3D box's has at least the potential's maxima when they were looked for)
+        src.extrema = has_attr(r, "extrema_searched") ? read_attr<int>(r, "extrema_searched") != 0
+                                                      : count > 0 || !fr.periodic || fr.dim != 3;
+        if (want_src.extrema && !src.extrema) {
+            why = "built without the fields' extrema";
+            return false;
+        }
+        cat.settings = want;
         if (want_src.frame) {     // the grid may have had no box, or another --box-mpc, when the catalogue was built
             const double box = want_src.frame->box_mpc();
             double off = std::fabs(fr.box_mpc() - box);
@@ -400,9 +414,6 @@ bool read_catalogue(const std::string& path, const VoidSettings& want, const Cat
         cat.rc_coords = to_cells(read_ds<int64_t>(g.id, "raw08rc_coords"));
 
         extrema.clear();
-        H5Group e{H5Gopen2(r, "extrema", H5P_DEFAULT)};
-        hsize_t count = 0;
-        H5Gget_num_objs(e.id, &count);
         for (hsize_t i = 0; i < count; i++) {
             char name[256];
             H5Gget_objname_by_idx(e.id, i, name, sizeof name);

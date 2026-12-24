@@ -31,7 +31,7 @@ lamina_cluster_env() {
                 # shellcheck disable=SC1090
                 . "/cvmfs/software.eessi.io/versions/$eessi/init/lmod/bash" || return 1
             else
-                echo "lamina env: EESSI $eessi is not on this machine (no module EESSI/$eessi, no /cvmfs/software.eessi.io):" \
+                echo "lamina env: EESSI $eessi is not on this computer (no module EESSI/$eessi, no /cvmfs/software.eessi.io):" \
                      "set LAMINA_MODULES to the site's modules" >&2
                 return 1
             fi

@@ -18,6 +18,15 @@ Plane make_plane(int64_t rows, int64_t cols);
 const std::vector<std::string>& cmap_names();         // Explore's colour maps, menu order
 const std::array<uint8_t, 768>& lut(const std::string& cmap);   // 256 RGB entries (a grey ramp for an unknown name)
 
+// The colours of a map whose values are 0, 1, 2, …, each with a name (none for the colour map of a quantity)
+struct NamedColours {
+    std::vector<std::string> names;
+    std::vector<std::array<uint8_t, 3>> rgb;
+    std::pair<double, double> range() const { return {-0.5, double(names.size()) - 0.5}; }
+};
+const NamedColours* named_colours(const std::string& cmap);     // "classes", "classes2d", "flag"
+std::array<uint8_t, 768> lut_over(const std::string& cmap, double lo, double hi);   // lut, a named value's colour its own
+
 // log10 of the positive values; the others (zero, negative) at the smallest positive one's level ('floor', as
 // grids.py drew them: the bottom of the scale) or NaN (no value on a log scale)
 std::vector<double> scaled(std::vector<double> values, bool log, bool floor = true);

@@ -12,11 +12,15 @@
 #include <fstream>
 #include <map>
 #include <mutex>
+#include <set>
 #include <sstream>
 
+#include "ascii.h"
 #include "proc.h"
+#include "tess_cache.h"
 #include "util.h"
 #include "../env_knobs.h"
+#include "../memory_budget.h"
 
 namespace lamina::jobs {
 
@@ -30,8 +34,8 @@ const std::vector<std::string> kDtfeAllowedFields = {"density_a", "velocity_a", 
 const std::vector<std::string> kStackDefaultFields = {"density", "streams", "caustic"};
 const std::vector<StackField> kStackFields = {
     {"density", "density \xCF\x81/\xCF\x81\xCC\x84", 4}, {"streams", "stream count", 2},
-    {"caustic", "caustics", 1},  {"velocity", "velocity", 12},
-    {"dispTrace", "velocity dispersion \xCF\x83", 4},   {"velDiv", "divergence", 4}};
+    {"caustic", "fold cells", 1},          {"velocity", "velocity", 12},
+    {"dispTrace", "velocity dispersion", 4}, {"velDiv", "velocity divergence", 4}};
 
 namespace detail {
 
@@ -140,22 +144,21 @@ void set_places(Places p) {
     g_places.repo = canonical_path(g_places.repo);
 }
 
-std::string quality_name(const std::string& q) { return q == "fast" ? "Fast" : "Exact"; }
-std::string favor_name(const std::string& f) { return f == "speed" ? "Speed" : "Accuracy"; }
+std::string quality_name(const std::string& q) { return q == "fast" ? "Sampled" : "Exact"; }
 
 std::string advanced_row(const std::string& key) {
     static const std::map<std::string, std::string> m = {
         {"gpu", "Device"}, {"nsub", "Samples per cell axis"}, {"face_gradient", "Velocity derivatives"},
-        {"partition", "Partitions per axis"}, {"max_concurrent", "Concurrent triangulations"},
-        {"mem_budget_gb", "Memory budget (GB)"}, {"parallel_triangulation", "Parallel triangulation"},
+        {"partition", "Partitions per axis"}, {"max_concurrent", "Tessellations at once"},
+        {"mem_budget_gb", "Memory budget (GB)"}, {"parallel_triangulation", "Parallel tessellation"},
         {"ordered_merge", "Merge order"}, {"precision", "Precision"}};
     return m.at(key);
 }
 std::string advanced_name(const std::string& key) {
     static const std::map<std::string, std::string> m = {
         {"gpu", "Device"}, {"nsub", "Samples"}, {"face_gradient", "Velocity derivatives"},
-        {"partition", "Partitions"}, {"max_concurrent", "Concurrent triangulations"},
-        {"mem_budget_gb", "Memory budget"}, {"parallel_triangulation", "Parallel triangulation"},
+        {"partition", "Partitions"}, {"max_concurrent", "Tessellations at once"},
+        {"mem_budget_gb", "Memory budget"}, {"parallel_triangulation", "Parallel tessellation"},
         {"ordered_merge", "Merge order"}, {"precision", "Precision"}};
     return m.at(key);
 }
@@ -168,15 +171,14 @@ std::string binary_name(const std::string& estimator, const std::string& precisi
 bool binary_built(const std::string& estimator, const std::string& precision, int dim) {
     return is_file(join(places().repo, binary_name(estimator, precision, dim)));
 }
-std::string build_hint(const std::string& precision, int dim) {
-    return std::string("make DTFE PS-DTFE") + (dim == 2 ? " DIM=2" : "") + (precision == "double" ? " DOUBLE=1" : "");
+std::string detail::not_built(const std::string& estimator, const std::string& precision, int dim) {
+    // (Settings builds no double-precision 2D programs)
+    return binary_name(estimator, precision, dim) + " is not built: " + (precision == "double" && dim == 2 ? "choose single precision" : "open Settings");
 }
-namespace {
-std::string objdir(const std::string& estimator, const std::string& precision, int dim = 3) {
+std::string detail::objdir(const std::string& estimator, const std::string& precision, int dim) {
     return join(places().repo, std::string(estimator == "ps" ? "o_ps" : "o") + (dim == 2 ? "_2d" : "") +
                                    (precision == "double" ? "_d" : ""));
 }
-}  // namespace
 bool gpu_built(const std::string& estimator, const std::string& precision, int dim) {
     if (dim == 2) return false;
     const std::string d = objdir(estimator, precision);
@@ -192,7 +194,7 @@ bool tbb_built(const std::string& precision, int dim) {
 double machine_ram_gb() {
     const long page = ::sysconf(_SC_PAGESIZE), pages = ::sysconf(_SC_PHYS_PAGES);
     if (page <= 0 || pages <= 0) return 0.0;
-    return physical_memory_bytes() / 1e9;   // (or a batch job's or container's smaller limit)
+    return physical_memory_bytes() / gb::kMemory;   // (or a batch job's or container's smaller limit)
 }
 bool root_ok(const std::string& data_root) { return !py_strip(data_root).empty() && is_dir(expanded(data_root)); }
 
@@ -289,65 +291,71 @@ const json::value* adv_get(const Advanced& a, const std::string& k) {
 
 std::string job_precision(const JobSpec& s);
 
+bool one_run_stack(const JobSpec& s) {
+    const auto* r = dynamic_cast<const RunSpec*>(&s);
+    return r && r->is_stack() && r->stack_sweeps();
+}
+
 std::string refusal(const JobSpec& s, const std::string& key, const json::value& value, const std::string& deposit) {
     static const std::map<std::string, std::string> stack_refused = {
-        {"nsub", "a slice stack holds exact cell averages"},
-        {"face_gradient", "a slice stack takes the face integrals for its divergence"},
-        {"parallel_triangulation", "not a slice-stack setting"},
-        {"ordered_merge", "not a slice-stack setting"},
-        {"precision", "a slice stack runs the single-precision program"}};
+        {"nsub", "not for slice stacks"},
+        {"face_gradient", "not for slice stacks"},
+        {"parallel_triangulation", "not for slice stacks"},
+        {"ordered_merge", "not for slice stacks"},
+        {"precision", "slice stacks are single precision"}};
     const std::string est = s.estimator();
     const int dim = s.dim();
     const bool ps = est == "ps";
     if (stack_refused.count(key) && s.output() == "stack") return stack_refused.at(key);
+    if (key == "max_concurrent" && one_run_stack(s)) return "the stack is made in one run";
     if (key == "gpu") {
         const auto named = s.extra_device_flags();
         if (is_false(value) && !named.count("--gpu")) return "";
-        if (!named.empty()) return "the extra options name the device";
-        if (dim == 2) return "the 2D programs run on the CPU";
-        if (!job_gpu_built(s)) return "this build has no GPU (METAL=1 on a Mac)";
+        if (!named.empty()) return "set in Extra options";
+        if (dim == 2) return "2D runs on the CPU";
+        if (!job_gpu_built(s)) return "this build has no GPU";
         if (value.is_string() && value.as_string() == kDeviceMixed) {
             if (!ps) return "standard DTFE runs on one device";
-            if (job_precision(s) == "double") return "the double-precision deposit is not shared";
-            if (deposit != "exact") return "only the Exact deposit can be shared";
+            if (job_precision(s) == "double") return "needs single precision";
+            if (deposit != "exact") return "needs Exact";
         }
         return "";
     }
     if (key == "nsub") {
-        if (!ps) return "standard DTFE samples at the program's own count";
+        if (!ps) return "PS-DTFE only";
         return deposit == "exact" ? "Exact uses no samples" : "";
     }
     if (key == "face_gradient") {
-        if (!ps) return "a PS-DTFE setting";
-        if (dim == 2) return "the 2D programs have no face integrals";
-        if (const auto r = s.extra_names_route(); r && *r) return "the extra options name the route";
-        if (truthy(value) && deposit != "exact") return "the face integrals need Exact";
-        if (truthy(value) && s.halo_release() > 0) return "the halo release keeps the stream average";
+        if (!ps) return "PS-DTFE only";
+        if (dim == 2) return "3D only";
+        if (const auto r = s.extra_names_route(); r && *r) return "set in Extra options";
+        if (truthy(value) && deposit != "exact") return "needs Exact";
+        if (truthy(value) && s.halo_release() > 0) return "not with halo release";
         return "";
     }
     if (key == "parallel_triangulation") {
-        if (!ps) return "a PS-DTFE setting";
+        if (!ps) return "PS-DTFE only";
         if (dim == 2) return "3D only";
         return tbb_built(job_precision(s), dim) ? "" : "this build has no TBB";
     }
     if (key == "ordered_merge") {
-        if (!ps) return "a PS-DTFE setting";
-        if (const auto r = s.extra_names_merge(); r && *r) return "the extra options name the merge";
+        if (!ps) return "PS-DTFE only";
+        if (const auto r = s.extra_names_merge(); r && *r) return "set in Extra options";
         return "";
     }
     if (key == "precision")
-        return binary_built(est, "double", dim) ? ""
-                                                : binary_name(est, "double", dim) + " is not built (Setup builds the pair)";
+        return binary_built(est, "double", dim) ? "" : dim == 2 ? binary_name(est, "double", dim) + " is not built"
+                                                                : "open Settings to build " + binary_name(est, "double", dim);
     return "";
 }
 
-std::string job_favor(const JobSpec& s) { return one_of(kFavors, s.favor) ? s.favor : kFavorDefault; }
-
-bool favor_applies(const JobSpec& s, std::optional<std::string> deposit) {
-    const std::string dep = deposit ? *deposit : quality_mode(s.quality).deposit;
-    return s.estimator() == "ps" && s.dim() != 2 && dep == "exact" && job_precision(s) == "single" &&
+namespace {
+// PS-DTFE's Exact deposit stays on the CPU: the quicker device for it, in double precision
+bool exact_on_cpu(const JobSpec& s, const std::string& deposit) {
+    return s.estimator() == "ps" && s.dim() != 2 && deposit == "exact" && job_precision(s) == "single" &&
            gpu_built("ps", "single", 3) && s.extra_device_flags().empty();
 }
+}  // namespace
 
 QualityMode apply_advanced(QualityMode mode, const JobSpec& s) {
     const Advanced adv = job_advanced(s);
@@ -373,12 +381,7 @@ QualityMode apply_advanced(QualityMode mode, const JobSpec& s) {
             mode.ordered_merge = v.as_bool();
         }
     }
-    if (!gpu_passed && favor_applies(s, mode.deposit)) {
-        const std::string f = job_favor(s);
-        mode.favor = f;
-        if (f == "accuracy") mode.gpu = false;
-        else mode.gpu_share = kFavorGpuShare;
-    }
+    if (!gpu_passed && exact_on_cpu(s, mode.deposit)) mode.gpu = false;
     return mode;
 }
 
@@ -498,9 +501,7 @@ std::string value_words(const std::string& key, const json::value& v) {
     const std::string text = advanced_value_text(key, v);
     if (key == "mem_budget_gb") return text + " GB";
     if (key == "gpu" || in_range_key(key)) return text;
-    std::string low = text;
-    for (auto& c : low) c = char(std::tolower(static_cast<unsigned char>(c)));
-    return low;
+    return ascii::lower(text);
 }
 }  // namespace
 
@@ -509,29 +510,21 @@ std::string advanced_text(const JobSpec& s) {
     for (const auto& [k, v] : job_advanced(s)) out += (out.empty() ? "" : "; ") + advanced_name(k) + ": " + value_words(k, v);
     return out;
 }
-std::string advanced_count_text(int64_t n) {
-    return std::to_string(n) + " setting" + (n != 1 ? "s" : "") + " in the Advanced group";
-}
 
-std::string reported_device(const JobSpec& s, const json::object* checks) {
-    if (!checks || checks->empty()) return "";
-    const bool built = job_gpu_built(s);
-    std::set<std::string> found;
-    if (const json::value* recs = checks->if_contains(s.memory_key()); recs && recs->is_object())
-        for (const auto& kv : recs->as_object()) {
-            if (!kv.value().is_object()) continue;
-            const auto& r = kv.value().as_object();
-            const json::value* gb = r.if_contains("gpu_built");
-            if (!gb || !py_equal(*gb, json::value(built))) continue;
-            const json::value* d = r.if_contains("device");
-            if (d && d->is_string() && !d->as_string().empty()) found.insert(std::string(d->as_string()));
-        }
-    return found.size() == 1 ? *found.begin() : "";
+namespace {
+// what the memory checks of these settings planned, where they agree ('' otherwise)
+std::string planned_count(const JobSpec& s, const char* what, const json::object* checks) {
+    const json::value* recs = checks ? checks->if_contains(s.memory_key()) : nullptr;
+    if (!recs || !recs->is_object()) return "";
+    std::set<int64_t> found;
+    for (const auto& kv : recs->as_object())
+        if (const json::value* n = kv.value().is_object() ? kv.value().as_object().if_contains(what) : nullptr)
+            if (const auto i = runlog::py_int(*n)) found.insert(*i);
+    return found.size() == 1 ? std::to_string(*found.begin()) : "";
 }
+}  // namespace
 
 std::string automatic_text(const JobSpec& s, const std::string& key, const json::object* checks) {
-    const std::string est = s.estimator();
-    const int dim = s.dim();
     auto other = s.clone();
     json::object rest;
     for (const auto& [k, v] : job_advanced(s))
@@ -539,26 +532,20 @@ std::string automatic_text(const JobSpec& s, const std::string& key, const json:
     other->advanced = rest;
     const QualityMode m = other->mode();
     const std::string a = std::string(kAutomatic) + ": ";
-    if (key == "gpu") {
-        if (!job_gpu_built(*other)) return a + "the CPU";
-        if (!s.extra_device_flags().empty()) return a + "the extra options name the device";
-        std::string rep = reported_device(*other, checks);
-        for (auto& c : rep) c = char(std::toupper(static_cast<unsigned char>(c)));
-        return a + (rep.empty() ? "the program picks" : "the " + rep);
+    if (key == "nsub") return m.deposit == "exact" ? "Exact uses no samples" : a + std::to_string(m.nsub);
+    if (key == "max_concurrent" && one_run_stack(*other)) return refusal(*other, key, nullptr, m.deposit);
+    if (key == "partition" || (key == "max_concurrent" && s.estimator() == "ps")) {
+        const std::string n = planned_count(*other, key == "partition" ? "partition" : "mc", checks);
+        return n.empty() ? "" : a + n;
     }
-    if (key == "nsub") {
-        if (m.deposit == "exact") return "Exact uses no samples";
-        return est == "ps" ? a + std::to_string(m.nsub) : a + "the program's own count";
+    if (key == "mem_budget_gb") {
+        const auto* run = dynamic_cast<const RunSpec*>(&s);
+        // (a simulated computer has no other programs: auto_tune.h)
+        const double free = ::Env::real("LAMINA_RAM_GB", 0.0) > 0 ? -1.0 : available_memory_bytes();
+        return a + gb::memory(run && run->is_stack() ? run->stack_room()
+                                                     : memory_budget::automatic(physical_memory_bytes(), free > 0 ? free : -1.0));
     }
-    if (key == "face_gradient")
-        return a + (face_gradient_env(*other) == "1" ? "exact face integrals" : "the stream average");
-    if (key == "parallel_triangulation" && est == "ps" && dim != 2 && !tbb_built(job_precision(*other), dim))
-        return a + "the sequential insert (this build has no TBB)";
-    static const std::map<std::string, std::string> words = {
-        {"partition", "the program plans them"},  {"max_concurrent", "the program plans them"},
-        {"mem_budget_gb", "the free memory"},     {"parallel_triangulation", "the program's own rule"},
-        {"ordered_merge", "index order"},         {"precision", "single"}};
-    return a + words.at(key);
+    return key == "precision" ? a + "single" : "";
 }
 
 void keep_run_count(JobSpec& s, const runlog::RunRecord& rec) {
@@ -577,55 +564,13 @@ void keep_run_count(JobSpec& s, const runlog::RunRecord& rec) {
 Problems advanced_problems(const JobSpec& s) {
     const Advanced adv = job_advanced(s);
     if (adv.empty()) return {};
-    Problems out{{"info", "Advanced: " + advanced_text(s)}};
-    const auto refused = advanced_refused(s);
-    bool pt_refused = false;
-    for (const auto& [k, why] : refused) {
-        out.emplace_back("warning", "Advanced: " + advanced_name(k) + " set to " + value_words(k, *adv_get(adv, k)) +
-                                        " is not passed: " + why + "; Automatic applies");
-        if (k == "parallel_triangulation") pt_refused = true;
-    }
-    if (adv_get(adv, "parallel_triangulation") && !pt_refused)
-        out.emplace_back("warning", "parallel triangulation: two identical runs still write the same single-precision "
-                                    "grids to the byte, but a double-precision job and the point values differ at "
-                                    "rounding (the stream counts do not)");
+    Problems out;
+    for (const auto& [k, why] : advanced_refused(s)) out.emplace_back("warning", advanced_name(k) + ": ignored (" + why + ")");
     const double budget = job_memory_budget(s), ram = machine_ram_gb();
     if (budget != 0 && ram != 0 && budget > ram)
-        out.emplace_back("warning", "memory budget " + g_text(budget) + " GB is more than this machine's " +
-                                        fmt("%.0f", ram) + " GB: the run may swap");
+        out.emplace_back("warning", "Memory budget " + g_text(budget) + " GB is over the " + gb::memory(ram * gb::kMemory) +
+                                        " of this computer");
     return out;
-}
-
-namespace {
-const char* const kRunsOnMixedTip =
-    "A run split into partitions deposits some of them on the CPU and the others on the GPU;\n"
-    "a small or unsplit run deposits on the GPU alone. The program's log says which.";
-}
-
-std::string runs_on_text(const JobSpec& s, const json::object* checks) {
-    if (s.dim() == 2) return "Runs on: the CPU (the 2D programs have no GPU)";
-    if (!job_gpu_built(s)) return "Runs on: the CPU (this build has no GPU)";
-    const QualityMode m = s.mode();
-    if (m.favor == "accuracy") return "Runs on: the CPU (Accuracy)";
-    if (m.gpu) {
-        const std::string device = !*m.gpu ? "CPU" : job_mixes(s, &m) ? "CPU and the GPU together" : "GPU";
-        return "Runs on: the " + device + " (set in Advanced)";
-    }
-    const auto named = s.extra_device_flags();
-    const std::string reported = reported_device(s, checks);
-    if (m.favor == "speed" && reported != "cpu") return "Runs on: the CPU and the GPU together (Speed)";
-    const std::string share = named.count("--gpu-share") ? ", with their GPU share" : "";
-    if (reported == "gpu") return "Runs on: the GPU (as the memory check reported" + share + ")";
-    if (!reported.empty()) return "Runs on: the CPU (as the memory check reported)";
-    if (named.count("--gpu")) return "Runs on: the GPU (set in the Extra options" + share + ")";
-    return "Runs on: the device the program picks ('Check memory' names it)";
-}
-
-std::string runs_on_tip(const JobSpec& s, const json::object* checks) {
-    if (!job_gpu_built(s)) return "";
-    const std::string reported = reported_device(s, checks);
-    if (s.mode().favor == "speed" && reported != "cpu") return kRunsOnMixedTip;
-    return job_mixes(s, nullptr, reported) ? kRunsOnMixedTip : "";
 }
 
 // ------------------------------------------------------------------------------------------------ routes and checks
@@ -637,7 +582,6 @@ std::string face_gradient_env(const JobSpec& s) {
     if (!s.mode().face_gradient) return "0";
     return face_gradient_applies(s) ? "1" : "";
 }
-bool face_route_on(const JobSpec& s) { return s.estimator() == "ps" && face_gradient_env(s) == "1"; }
 
 namespace {
 bool from_gradient(const std::string& f) {
@@ -651,24 +595,19 @@ Problems quality_problems(const JobSpec& s, bool derivatives) {
     const bool any = std::any_of(s.fields.begin(), s.fields.end(), from_gradient);
     if (derivatives && any && !face_gradient_applies(s)) {
         if (m.deposit != "exact")
-            out.emplace_back("info", "Fast: PS-DTFE's velocity derivatives are the stream average");
+            out.emplace_back("info", "Sampled: the velocity derivatives are stream averages");
         else if (m.face_gradient)
-            out.emplace_back("info", "Exact with halo release, or in 2D: the velocity derivatives are the stream "
-                                     "average; no mass-flux divergence");
+            out.emplace_back("info", "Halo release or 2D: the velocity derivatives are stream averages");
     }
     if (m.deposit != "exact" && s.caustics)
-        out.emplace_back("info", "Fast with caustics: the classes are recorded per sample point; some fold cells "
-                                 "show none");
+        out.emplace_back("info", "Sampled: some fold cells get no caustic class");
     return out;
 }
 
 Problems ps_option_problems(const JobSpec& s) {
-    const QualityMode m = s.mode();
     Problems out;
-    if (s.fields.empty()) out.emplace_back("error", "no fields selected");
-    if (s.caustic_cusps && !s.caustics) out.emplace_back("error", "caustic cusps need 'caustics' switched on");
-    if (s.caustic_cusps && m.gpu && *m.gpu)
-        out.emplace_back("warning", "caustic cusps are a CPU-deposit pass; the GPU run leaves them to the CPU");
+    if (s.fields.empty()) out.emplace_back("error", "Tick at least one field");
+    if (s.caustic_cusps && !s.caustics) out.emplace_back("error", "Cusps need caustics: tick them too");
     const auto q = quality_problems(s);
     out.insert(out.end(), q.begin(), q.end());
     return out;
@@ -676,20 +615,30 @@ Problems ps_option_problems(const JobSpec& s) {
 
 Problems run_option_problems(const JobSpec& s) {
     Problems out;
-    if (!one_of(kQualities, s.quality)) out.emplace_back("error", "Quality: unknown value " + s.quality + " (exact or fast)");
+    if (!one_of(kQualities, s.quality)) out.emplace_back("error", "Quality: choose Exact or Sampled");
     if (!one_of(kRunModes, s.run_mode)) out.emplace_back("error", "Machine use: unknown value " + s.run_mode);
     if (const char* omp = std::getenv("OMP_NUM_THREADS"); omp && *omp)
-        out.emplace_back("info", std::string("OMP_NUM_THREADS=") + omp +
-                                     " in the launcher's environment keeps the thread count whatever the machine use");
-    if (!s.tess_cache.empty()) {
-        const std::string d = expanded(s.tess_cache);
+        out.emplace_back("info", std::string("The environment fixes the threads at ") + omp + ", whatever the machine use");
+    for (const std::string& folder : {s.tess_cache, s.keep_tess ? s.tess_folder : std::string()}) {
+        if (folder.empty()) continue;
+        const std::string d = expanded(folder);
         if (canonical_path(d).find("Mobile Documents") != std::string::npos)
-            out.emplace_back("error", "the tessellation cache is on iCloud Drive; the binary refuses it (use a local "
-                                      "folder, e.g. ~/Library/Caches/lamina/tessellations)");
-        else if (!is_dir(d) && s.is_custom())
-            out.emplace_back("error", "tessellation cache folder does not exist: " + d);
+            out.emplace_back("error", "The tessellation folder is on iCloud Drive: choose a folder on a local disk");
+        else if (!is_dir(d) && s.is_custom() && !s.tess_cache.empty())       // (the kept ones' is made)
+            out.emplace_back("error", "The tessellation folder does not exist: " + d);
     }
     return out;
+}
+
+// the steps after a good run: the drivers' knobs
+Env after_run_env(const JobSpec& s) {
+    Env env;
+    if (s.keep_tess) env.set("KEEP_TESSELLATION", "1");                        // (off: the drivers' default)
+    if (s.keep_tess && !s.tess_folder.empty()) env.set("TESSELLATION_FOLDER", expanded(s.tess_folder));
+    if (!s.brick_grids) env.set("BRICK_GRIDS", "0");                           // (on: the drivers' default)
+    if (!s.mean_field_grids) env.set("MEAN_FIELD_GRIDS", "0");                 // (on: the drivers' default)
+    if (!s.mean_field_extra.empty()) env.set("MEAN_FIELD_EXTRA", s.mean_field_extra);
+    return env;
 }
 
 Env run_option_env(const JobSpec& s) {
@@ -697,12 +646,10 @@ Env run_option_env(const JobSpec& s) {
     const double budget = job_memory_budget(s);
     if (budget > 0) env.set("LAMINA_MEM_BUDGET_GB", g_text(budget));
     if (!s.tess_cache.empty()) env.set("TESSELLATION_CACHE", expanded(s.tess_cache));
-    if (!s.keep_tess && !s.is_custom()) env.set("KEEP_TESSELLATION", "0");     // (on: the drivers' default)
-    if (!s.brick_grids && !s.is_custom()) env.set("BRICK_GRIDS", "0");         // (on: the drivers' default)
-    if (!s.mean_field_grids && !s.is_custom()) env.set("MEAN_FIELD_GRIDS", "0"); // (on: the drivers' default)
-    if (!s.mean_field_extra.empty() && !s.is_custom()) env.set("MEAN_FIELD_EXTRA", s.mean_field_extra);
-    if (!s.stream_twins.empty() && !s.is_custom() && s.estimator() == "ps") env.set("PS_STREAM_TWINS", s.stream_twins);
-    if (!s.density_weighted.empty() && !s.is_custom() && s.estimator() == "ps")
+    if (s.is_custom()) return env;                                             // (CustomSpec::steps: the step after the run)
+    env.update(after_run_env(s));
+    if (!s.stream_twins.empty() && s.estimator() == "ps") env.set("PS_STREAM_TWINS", s.stream_twins);
+    if (!s.density_weighted.empty() && s.estimator() == "ps")
         env.set("PS_DENSITY_WEIGHTED", s.density_weighted);
     return env;
 }
@@ -733,54 +680,97 @@ Env ps_exact_env(bool exact) {
 
 Problems root_problems(const std::string& data_root) {
     if (py_strip(data_root).empty())
-        return {{"error", "no data root: choose the folder that holds the simulations (the Data root field, or Setup)"}};
+        return {{"error", "No data folder: choose one in Settings"}};
     const std::string root = expanded(data_root);
     if (is_dir(root)) return {};
-    return {{"error", "data root not found: " + root + " (an external disk that is unplugged?)"}};
+    return {{"error", "Data folder not found: " + root + ". Is its disk connected?"}};
 }
 
-namespace {
-std::string gb_text(const std::optional<double>& gb) { return gb ? fmt(", %.1f GB", *gb) : ""; }
-}  // namespace
+Problem no_sim_problem(const std::string& sim) {
+    return {"error", sim + " is not in the data folder: get it on the Data tab"};
+}
 
-Problems busy_problems() {
+Problems sim_problems(const std::string& data_root, const std::string& sim) {
+    if (Problems out = root_problems(data_root); !out.empty()) return out;
+    if (sim.empty() && simulations(data_root).empty()) return {{"hint", "No simulation in the data folder: get one on the Data tab"}};
+    if (sim.empty()) return {{"hint", "Choose a simulation"}};
+    if (!is_dir(sim_dir(sim, data_root))) return {no_sim_problem(sim)};
+    return {};
+}
+
+Problems busy_problems(double need_gb, double room_gb) {
     const auto procs = machine::dtfe_processes();
     Problems out;
-    auto list = [](const std::vector<machine::Process>& v) {
-        std::string s;
-        for (size_t k = 0; k < v.size(); k++)
-            s += (k ? ", " : "") + v[k].name + " (pid " + std::to_string(v[k].pid) + gb_text(v[k].gb) + ")";
-        return s;
-    };
-    if (!procs.runs.empty())
-        out.emplace_back("warning", "already running: " + list(procs.runs) +
-                                        "; two production runs do not fit in memory together");
-    if (!procs.servers.empty())
-        out.emplace_back("info", "a tessellation loaded in Explore: " + list(procs.servers) +
-                                     "; a large run has to fit beside it (Unload it on Explore's Zoom tab if it does not)");
+    const double free = available_memory_bytes();
+    if (procs.busy()) {
+        std::set<std::string> programs;
+        for (const auto* list : {&procs.runs, &procs.tools})
+            for (const auto& p : *list) programs.insert(p.name);
+        std::string names;
+        for (const auto& name : programs) names += (names.empty() ? "" : ", ") + name;
+        out.emplace_back(need_gb > 0 ? "warning" : "info",
+                         names + (programs.size() > 1 ? " are running: " : " is running: ") + gb::memory(free) + " free" +
+                             (need_gb > 0 ? ", this run needs ~" + gb::memory(need_gb * gb::kMemory) : std::string()));
+    }
+    double held = 0;
+    for (const auto& p : procs.servers) held += p.gb.value_or(0);
+    if (need_gb > 0 && held > 0) {
+        const bool enough = !procs.busy() && need_gb <= room_gb + held;
+        out.emplace_back(enough ? "warning" : "info",
+                         "Explore's tessellation holds " + gb::memory(held * gb::kMemory) +
+                             (enough ? ", this run needs ~" + gb::memory(need_gb * gb::kMemory) : std::string()) + ": unload it on the Zoom tab");
+    }
     return out;
 }
 
 Problems scratch_problems(const std::string& scratch_dir) {
     if (scratch_dir.empty()) return {};
     const std::string sd = expanded(scratch_dir);
-    if (!is_dir(sd)) return {{"error", "scratch directory does not exist: " + sd}};
+    if (!is_dir(sd)) return {{"error", "Scratch folder not found: " + sd + ". Choose another in Settings"}};
     if (canonical_path(sd).find("Mobile Documents") != std::string::npos)
-        return {{"error", "the scratch directory is on iCloud Drive; the binary refuses it "
-                          "(use a local path, e.g. /private/tmp/dtfe-scratch)"}};
+        return {{"error", "The scratch folder is on iCloud Drive: choose a folder on a local disk"}};
     return {};
 }
 
 Problems precision_problems(const std::string& estimator, const std::string& precision, int dim) {
     if (precision != "single" && precision != "double")
-        return {{"error", "unknown precision '" + precision + "' (single or double)"}};
-    if (precision == "double" && !binary_built(estimator, "double", dim)) {
-        const std::string gpu = dim == 2 ? "" : ", with METAL=1 on Apple Silicon";
-        return {{"error", "the double-precision program " + binary_name(estimator, "double", dim) + " is not built: " +
-                              (dim == 3 ? "Setup builds the pair (or " : "build it with ") + "'" +
-                              build_hint("double", dim) + "'" + gpu + (dim == 3 ? ")" : "")}};
-    }
+        return {{"error", "Precision: unknown value " + precision}};
+    if (precision == "double" && !binary_built(estimator, "double", dim)) return {{"error", not_built(estimator, "double", dim)}};
     return {};
+}
+
+Problems detail::binary_problems(const std::string& estimator, const std::string& precision) {
+    if (precision != "single" || binary_built(estimator)) return {};
+    return {{"error", not_built(estimator)}};
+}
+
+Problems detail::initial_position_problems(const std::string& sim_path, const std::vector<int64_t>& snaps) {
+    const char* file = ::Env::value("PS_LAGRANGIAN_INPUT");      // (the run scripts' own knob)
+    if (is_file(file ? std::string(file) : join(sim_path, "combined_ics.hdf5"))) return {};
+    // what a snapshot file holds, kept until the file changes
+    struct Held {
+        time_t time;
+        off_t size;
+        bool missing;
+    };
+    static std::mutex guard;
+    static std::map<std::string, Held> held;
+    const std::lock_guard<std::mutex> lock(guard);
+    std::vector<int64_t> missing;
+    for (const auto n : std::set<int64_t>(snaps.begin(), snaps.end())) {
+        const std::string f = join(join(sim_path, "snapdir_" + snap3(n)), "combined_" + snap3(n) + ".hdf5");
+        struct stat st;
+        if (::stat(f.c_str(), &st) != 0) continue;
+        auto it = held.find(f);
+        if (it == held.end() || it->second.time != st.st_mtime || it->second.size != st.st_size) {
+            const bool none = hdf5_has(f, "InitialCoordinates") == std::optional<bool>(false);
+            it = held.insert_or_assign(f, Held{st.st_mtime, st.st_size, none}).first;
+        }
+        if (it->second.missing) missing.push_back(n);
+    }
+    if (missing.empty()) return {};
+    return {{"later", "No initial positions for " + name_of(sim_path) + " " + snaps_text(missing) +
+                          ": download the initial conditions"}};
 }
 
 std::vector<std::string> dtfe_fields(const std::vector<std::string>& fields) {
@@ -790,73 +780,7 @@ std::vector<std::string> dtfe_fields(const std::vector<std::string>& fields) {
     return out;
 }
 
-double grids_gb(int64_t grid, const std::vector<std::string>& fields, const std::string& precision, int dim, bool face,
-                const std::string& twins, const std::string& density_weighted) {
-    static const std::map<std::string, int> bytes = {{"density_a", 4}, {"velocity_a", 12}, {"gradient_a", 0},
-                                                     {"divergence_a", 4}, {"shear_a", 20}, {"vorticity_a", 12},
-                                                     {"dispersion_a", 24}};
-    auto post = [](const std::string& f) { return f == "divergence_a" || f == "shear_a" || f == "vorticity_a"; };
-    // the stream-average twins the face gradient keeps (PS_STREAM_TWINS; none: no stream average deposited either)
-    std::string spaced = " " + twins + " ";
-    std::replace(spaced.begin(), spaced.end(), ',', ' ');
-    const bool all = spaced.find(" all ") != std::string::npos;
-    const bool none = !all && (spaced.find_first_not_of(' ') == std::string::npos || spaced.find(" none ") != std::string::npos);
-    auto wants = [&](const char* w) { return all || spaced.find(std::string(" ") + w + " ") != std::string::npos; };
-    auto twin = [&](const std::string& f) {
-        return f == "gradient_a" && wants("gradient") ? 36 : f == "shear_a" && wants("shear") ? 20
-               : f == "vorticity_a" && wants("vorticity") ? 12 : 0;
-    };
-    int64_t b = 8;
-    for (const auto& f : fields)
-        if (!post(f)) b += bytes.count(f) ? bytes.at(f) : 12;
-    int64_t before = 0, after = 0;
-    for (const auto& f : fields)
-        if (post(f)) after += bytes.at(f);
-    if (std::any_of(fields.begin(), fields.end(), from_gradient)) {
-        const bool face3 = face && dim == 3;
-        b += 36;   // (the gradient grid the derivatives are made from: the mean flow's under the face gradient)
-        if (face3) {
-            int64_t kept = 4 + (wants("divergence") && !none ? 4 : 0);   // the mass flux divergence, the divergence's twin
-            for (const auto& f : fields) kept += twin(f);
-            before = 15 * 4 + kept + (contains(fields, "velocity_a") ? 0 : 12);
-            after += kept;
-        }
-    }
-    // the density-weighted fields (PS_DENSITY_WEIGHTED, 3D): their grids, and while the deposit runs the face sums of
-    // the momentum and the density the derivatives are made from (3 + 1 per face, the faces once: 16 B as Real)
-    if (dim == 3) {
-        std::string dw = " " + density_weighted + " ";
-        std::replace(dw.begin(), dw.end(), ',', ' ');
-        const bool dw_all = dw.find(" all ") != std::string::npos;
-        auto dw_wants = [&](const char* w) { return dw_all || dw.find(std::string(" ") + w + " ") != std::string::npos; };
-        if (dw_wants("velocity")) b += 12;
-        const int64_t derivs = (dw_wants("divergence") ? 4 : 0) + (dw_wants("shear") ? 20 : 0) +
-                               (dw_wants("vorticity") ? 12 : 0);
-        if (derivs > 0) {
-            before += 3 * 16;
-            after += derivs;
-        }
-    }
-    b += std::max(before, after);
-    if (precision == "double") b *= 2;
-    return std::pow(double(grid), dim) * double(b) / 1e9;
-}
-
 std::string num(double v) { return v == std::floor(v) && std::isfinite(v) ? std::to_string(int64_t(v)) : py_float_repr(v); }
-
-std::string size_gb(double b) {
-    const double gb = b / 1e9;
-    if (gb >= 10) {
-        std::string digits = fmt("%.0f", gb), out;
-        const size_t n = digits.size();
-        for (size_t k = 0; k < n; k++) {
-            out += digits[k];
-            if (k + 1 < n && (n - 1 - k) % 3 == 0) out += ',';
-        }
-        return out + " GB";
-    }
-    return gb >= 0.05 ? fmt("%.1f GB", gb) : "< 0.1 GB";
-}
 
 std::string snaps_text(const std::vector<int64_t>& snaps_in) {
     std::set<int64_t> u(snaps_in.begin(), snaps_in.end());
@@ -865,6 +789,10 @@ std::string snaps_text(const std::vector<int64_t>& snaps_in) {
     for (size_t k = 0; k < s.size() && k < 8; k++) out += (k ? " " : "") + snap3(s[k]);
     if (s.size() > 8) out += " (+" + std::to_string(s.size() - 8) + ")";
     return out;
+}
+
+std::string detail::snapshots_text(const std::vector<int64_t>& snaps) {
+    return std::string(std::set<int64_t>(snaps.begin(), snaps.end()).size() == 1 ? "snapshot " : "snapshots ") + snaps_text(snaps);
 }
 
 // ------------------------------------------------------------------------------------------------ commands as text
@@ -954,7 +882,7 @@ std::string export_script(const std::vector<Step>& steps_in, const std::string& 
             return machine::py_str(*v);
         };
         std::vector<std::pair<std::string, std::string>> opts = {
-            {"job-name", get("job_name").empty() ? "dtfe" : get("job_name")}, {"time", get("time")},
+            {"job-name", get("job_name").empty() ? "lamina" : get("job_name")}, {"time", get("time")},
             {"cpus-per-task", get("cpus")}, {"mem", get("mem")}, {"partition", get("partition")},
             {"output", "%x-%j.log"}};
         if (!get("mail").empty()) {
@@ -974,12 +902,10 @@ std::string export_script(const std::vector<Step>& steps_in, const std::string& 
         lines.push_back("# docs/cluster.md)");
         lines.push_back(image ? elsewhere : "REPO=${LAMINA_REPO:-" + q(places().repo) + "}");
         lines.push_back("cd \"$REPO\" || exit 1");
-        lines.push_back("# the cluster's compilers and libraries, as the build had them (EESSI, or LAMINA_MODULES)");
         lines.push_back("if type module >/dev/null 2>&1 && [ -f scripts/cluster/env.sh ]; then . scripts/cluster/env.sh || exit 1; fi");
-        lines.push_back("./lamina resources   # the CPUs, memory and time this job gives: the programs take them themselves");
-        lines.push_back("# machine use: performance on the cluster (the launcher's choice is for this machine)");
+        lines.push_back("./lamina resources");
     } else {
-        lines.push_back(image ? "# (on another machine: fix the data paths first)" : "# (on another machine: fix REPO and the data paths first)");
+        lines.push_back(image ? "# (on another computer: fix the data paths first)" : "# (on another computer: fix REPO and the data paths first)");
         lines.push_back(image ? elsewhere : "REPO=" + q(places().repo));
         lines.push_back("cd \"$REPO\" || exit 1");
     }
@@ -1097,7 +1023,9 @@ std::vector<std::pair<int64_t, json::object>> parse_reports(const std::string& t
         for (const auto& kv : runlog::py_split(*body)) {
             const auto eq = kv.find('=');
             const std::string k = kv.substr(0, eq), v = eq == std::string::npos ? "" : kv.substr(eq + 1);
-            if (k == "partition" || k == "mc" || k == "over_budget") {
+            if (k == "slower") {
+                rec[k] = v;
+            } else if (k == "partition" || k == "mc" || k == "over_budget") {
                 if (const auto i = runlog::py_int_text(v)) rec[k] = *i;
             } else if (const auto f = runlog::py_float(json::value(v))) {
                 rec[k] = *f;
@@ -1110,19 +1038,19 @@ std::vector<std::pair<int64_t, json::object>> parse_reports(const std::string& t
     return out;
 }
 
-std::string report_split_text(const json::object& rec, const std::string& estimator, int dim) {
-    auto geti = [&](const char* k) -> int64_t {
-        const json::value* v = rec.if_contains(k);
-        const auto i = v ? runlog::py_int(*v) : std::nullopt;
-        return i ? *i : 1;
-    };
-    const int64_t p = geti("partition"), mc = geti("mc");
-    const std::string power = dim == 2 ? kSquare : kCube;
-    if (estimator == "ps")
-        return p > 1 ? std::to_string(p) + power + " partitions, " + std::to_string(mc) + " at a time" : "one tessellation";
-    const std::string threads = std::to_string(mc) + " thread" + (mc != 1 ? "s" : "");
-    return p > 1 ? std::to_string(p) + power + " partitions one after another, " + threads + " each"
-                 : "one domain, " + threads;
+std::string slower_text(const json::object& rec) {
+    static const std::map<std::string, std::string> names = {
+        {"cusps", "cusps"}, {"per-stream", "per-stream values"}, {"halo-release", "halo release"},
+        {"velocity-std", "velocity standard deviation"}, {"scalar", "per-particle value"},
+        {"cell-centre-values", "values at the cell centres"},
+        {"tessellation-cache", "tessellation folder"}, {"double", "double precision"}, {"per-tet-gradient", "velocity derivatives per tetrahedron"}};
+    const json::value* v = rec.if_contains("slower");
+    std::string out;
+    for (const auto& w : words(v && v->is_string() ? std::string(v->as_string()) : std::string())) {
+        const auto it = names.find(w);
+        out += (out.empty() ? "" : ", ") + (it != names.end() ? it->second : w);
+    }
+    return out;
 }
 
 // ------------------------------------------------------------------------------------------------ slice stacks
@@ -1136,23 +1064,19 @@ std::optional<StackState> stack_state(const std::string& path) {
         ss << f.rdbuf();
         boost::system::error_code ec;
         const json::value d = parse_json(ss.str(), ec);
-        // the reason in words, without the parser's source location (Python's json says it its own way: the
-        // tests leave the words in brackets out)
-        if (ec) throw std::runtime_error("not JSON: " + ec.message());
-        if (!d.is_object()) throw std::runtime_error("'" + std::string(d.is_array() ? "list" : "value") +
-                                                     "' object has no attribute 'get'");
+        if (ec || !d.is_object()) throw std::runtime_error("");
         const auto& o = d.as_object();
         const json::value* m = o.if_contains("method");
         st.method = m ? machine::py_str(*m) : "point";
         if (const json::value* fs = o.if_contains("fields")) {
-            if (!fs->is_array()) throw std::runtime_error("fields is not a list");
+            if (!fs->is_array()) throw std::runtime_error("");
             for (const auto& x : fs->as_array()) st.fields.push_back(machine::py_str(x));
         }
         auto geti = [&](const char* k) {
             const json::value* v = o.if_contains(k);
             if (!v) return int64_t(0);
             const auto i = runlog::py_int(*v);
-            if (!i) throw std::runtime_error(std::string("invalid ") + k);
+            if (!i) throw std::runtime_error("");
             return *i;
         };
         st.slices = geti("slices");
@@ -1168,19 +1092,15 @@ std::optional<StackState> stack_state(const std::string& path) {
             }
         }
         return st;
-    } catch (const std::exception& e) {
+    } catch (const std::exception&) {
         StackState bad;
-        bad.error = e.what();
+        bad.readable = false;
         return bad;
     }
 }
 
 bool stack_process(const std::string& args) {
-    auto lower = [](std::string s) {
-        for (auto& c : s) c = char(std::tolower(static_cast<unsigned char>(c)));
-        return s;
-    };
-    const std::string s = lower(args);
+    const std::string s = ascii::lower(args);
     const size_t nl = s.find('\n');
     const std::string line = nl == std::string::npos ? s : s.substr(0, nl);   // '.' stops at a line end
     // ^.*?(?:^|/)lamina\s+stack(?:\s|$)
@@ -1341,7 +1261,6 @@ RunSpec::RunSpec() {
 
 void RunSpec::normalise() {
     if (quality.empty()) quality = kQualityDefault;
-    favor = job_favor(*this);
     if (!one_of(kOutputs, output_)) output_ = "grids";
     if (stack_method != "exact" && stack_method != "point") stack_method = "exact";
     std::vector<std::string> known;
@@ -1380,7 +1299,6 @@ RunSpec RunSpec::from_dict(const json::object& d) {
     }
     str("estimator", s.estimator_);
     str("quality", s.quality);
-    str("favor", s.favor);
     if (const json::value* v = d.if_contains("grid"))
         if (const auto i = runlog::py_int(*v)) s.grid = *i;
     strs("fields", s.fields, ok);
@@ -1392,6 +1310,7 @@ RunSpec RunSpec::from_dict(const json::object& d) {
     str("scratch_dir", s.scratch_dir);
     str("output_prefix", s.output_prefix);
     str("tess_cache", s.tess_cache);
+    str("tess_folder", s.tess_folder);
     boolean("keep_tess", s.keep_tess);
     boolean("brick_grids", s.brick_grids);
     boolean("mean_field_grids", s.mean_field_grids);
@@ -1399,6 +1318,7 @@ RunSpec RunSpec::from_dict(const json::object& d) {
     str("stream_twins", s.stream_twins);
     str("density_weighted", s.density_weighted);
     boolean("start_over", s.start_over);
+    boolean("plan_only", s.plan_only);
     str("output", s.output_);
     strs("stack_fields", s.stack_fields, ok);
     if (!ok && !d.at("stack_fields").is_array()) s.stack_fields = kStackDefaultFields;
@@ -1418,7 +1338,6 @@ json::object RunSpec::to_dict() const {
     d["snapshots"] = snaps;
     d["estimator"] = estimator_;
     d["quality"] = quality;
-    d["favor"] = favor;
     d["grid"] = grid;
     d["fields"] = str_array(fields);
     d["run_mode"] = run_mode;
@@ -1429,13 +1348,15 @@ json::object RunSpec::to_dict() const {
     d["scratch_dir"] = scratch_dir;
     d["output_prefix"] = output_prefix;
     d["tess_cache"] = tess_cache;
-    if (!keep_tess) d["keep_tess"] = false;     // (written only when off: the default's dict as before)
-    if (!brick_grids) d["brick_grids"] = false;   // (the same)
+    if (!tess_folder.empty()) d["tess_folder"] = tess_folder;
+    d["keep_tess"] = keep_tess;
+    if (!brick_grids) d["brick_grids"] = false;   // (written only when off)
     if (!mean_field_grids) d["mean_field_grids"] = false;
     if (!mean_field_extra.empty()) d["mean_field_extra"] = mean_field_extra;   // (written only when set)
     if (!stream_twins.empty()) d["stream_twins"] = stream_twins;               // (written only when set)
     if (!density_weighted.empty()) d["density_weighted"] = density_weighted;   // (written only when set)
     d["start_over"] = start_over;
+    if (plan_only) d["plan_only"] = true;                                      // (written only when set)
     d["output"] = output_;
     d["stack_fields"] = str_array(stack_fields);
     d["stack_columns"] = stack_columns;
@@ -1448,6 +1369,7 @@ json::object RunSpec::to_dict() const {
 std::string memory_key_of(const JobSpec& s, const std::vector<std::string>& ignore) {
     json::object d = s.to_dict();
     for (const auto& k : ignore) d.erase(k);
+    if (!s.keep_tess) d.erase("keep_tess");          // (a run in partitions writes the tessellation it keeps itself)
     if (d.contains("advanced")) {
         const auto refused = advanced_refused(s);
         json::object a;
@@ -1463,63 +1385,56 @@ std::string memory_key_of(const JobSpec& s, const std::vector<std::string>& igno
 }
 
 std::string RunSpec::memory_key() const {
-    return memory_key_of(*this, {"snapshots", "tess_cache", "keep_tess", "brick_grids", "mean_field_grids", "mean_field_extra", "start_over"});
+    return memory_key_of(*this, {"snapshots", "tess_cache", "tess_folder", "brick_grids", "mean_field_grids", "mean_field_extra", "start_over", "plan_only"});
 }
 
-double RunSpec::grid_gb() const {
-    return grids_gb(grid, estimator_ == "ps" ? fields : dtfe_fields(fields), job_precision(*this), 3,
-                    face_route_on(*this), stream_twins, estimator_ == "ps" ? density_weighted : std::string());
+std::vector<std::string> JobSpec::run_fields() const {
+    const bool ps = estimator() == "ps";
+    std::vector<std::string> out = ps ? fields : dtfe_fields(fields);
+    const auto add = [&](const std::string& ticked, std::initializer_list<std::pair<const char*, const char*>> named) {
+        const auto w = words(ticked);
+        for (const auto& [option, field] : named)
+            if (contains(w, option) || contains(w, "all")) out.push_back(field);
+    };
+    add(mean_field_extra, {{"momentum", "momentum_a"}, {"density_gradient", "densityGradient_a"}});
+    if (ps) add(density_weighted, {{"velocity", "velocityRho_a"}, {"divergence", "divergenceRho_a"}, {"shear", "shearRho_a"},
+                                   {"vorticity", "vorticityRho_a"}});
+    return out;
 }
 
 Problems RunSpec::problems() const {
-    Problems out = root_problems(data_root);
-    if (out.empty() && sim.empty()) out.emplace_back("error", "no simulation selected");
-    else if (out.empty() && !is_dir(sim_path()))
-        out.emplace_back("error", sim + " not found under " + expanded(data_root));
-    if (snapshots.empty()) out.emplace_back("error", "no snapshots selected");
+    Problems out = sim_problems(data_root, sim);
+    if (!out.empty()) return out;
+    if (snapshots.empty()) out.emplace_back("hint", "Tick the snapshots to run");
     if (grid < 8 || grid > 4096)
-        out.emplace_back("error", "grid " + std::to_string(grid) + "^3 is outside 8..4096");
+        out.emplace_back("error", "Grid " + std::to_string(grid) + kCube + ": choose 8 to 4096");
     auto add = [&](const Problems& p) { out.insert(out.end(), p.begin(), p.end()); };
+    const auto add_positions = [&] {
+        if (estimator_ == "ps") add(initial_position_problems(sim_path(), snapshots));
+    };
     if (is_stack()) {
         add(stack_problems());
+        add_positions();
         return out;
     }
+    add(binary_problems(estimator_, job_precision(*this)));
+    add_positions();
     add(scratch_problems(scratch_dir));
     add(run_option_problems(*this));
     add(advanced_problems(*this));
     if (estimator_ == "dtfe") {
         if (dtfe_fields(fields).empty())
-            out.emplace_back("error",
-                             "no field standard DTFE computes is ticked (the velocity dispersion is PS-DTFE's)");
-        else if (contains(fields, "dispersion_a"))
-            out.emplace_back("info", "the velocity dispersion is a phase-space field: standard DTFE leaves it out");
+            out.emplace_back("error", "Tick a field that standard DTFE has (dispersion needs PS-DTFE)");
     }
     if (estimator_ == "ps") {
         add(ps_option_problems(*this));
         if (!slice_plane.empty() && !is_file(slice_plane))
-            out.emplace_back("error", "slice file not found: " + slice_plane);
+            out.emplace_back("error", "Hi-res slice not found: " + slice_plane);
         bool bad = py_strip(output_prefix).empty();
         for (char c : output_prefix) bad = bad || c == '/' || py_space(c);
-        if (bad) out.emplace_back("error", "output prefix must be a single word (no spaces or '/')");
+        if (bad) out.emplace_back("error", "The output prefix must be one word, without /");
     } else if (!slice_plane.empty() && !is_file(slice_plane)) {
-        out.emplace_back("error", "slice file not found: " + slice_plane);
-    }
-    add(busy_problems());
-    const double gb = grid_gb();
-    int64_t slice_pts = 0;
-    if (!slice_plane.empty()) {
-        struct stat st;
-        if (::stat(slice_plane.c_str(), &st) == 0) slice_pts = int64_t(st.st_size) / 24;
-    }
-    if (scratch_dir.empty() && gb + double(slice_pts) * 545e-9 > 40) {
-        std::string m = "~" + fmt("%.0f", gb) + " GB of full-resolution grids";
-        if (slice_pts)
-            m += " + ~" + fmt("%.0f", double(slice_pts) * 545e-9) + " GB for " + fmt("%.0f", double(slice_pts) / 1e6) +
-                 "M slice points";
-        m += " will not fit next to the triangulation on 64 GB: set a scratch directory (bit-identical results, grids "
-             "on disk)";
-        if (!(estimator_ != "ps" || slice_pts)) m += ", or write a slice stack (Output), a few slices at a time";
-        out.emplace_back("warning", m);
+        out.emplace_back("error", "Hi-res slice not found: " + slice_plane);
     }
     return out;
 }
@@ -1603,16 +1518,14 @@ std::string RunSpec::shell_line() const {
 Step RunSpec::check_step() const {
     auto [argv, env] = command();
     env.set("AUTO_TUNE_REPORT", "1");
-    return Step{"memory check " + sim, argv, env, "", ""};
+    return Step{sim + ": memory check", argv, env, "", ""};
 }
 
 std::vector<Step> RunSpec::steps() const {
     if (is_stack()) return stack_steps();
-    const auto [argv, env] = command();
-    std::string label = name_of(argv[0]) + " ";
-    const size_t first = argv.size() - snapshots.size();
-    for (size_t k = first; k < argv.size(); k++) label += (k > first ? " " : "") + argv[k];
-    return {Step{label, argv, env, "", ""}};
+    auto [argv, env] = command();
+    if (plan_only) env.set("DRY_RUN", "1");
+    return {Step{sim + ": grids, " + snapshots_text(snapshots), argv, env, "", ""}};
 }
 
 std::string RunSpec::stack_dir(int64_t snap) const {
@@ -1627,10 +1540,10 @@ int stack_bytes_of(const std::string& n) {
         if (n == f.name) return f.bytes;
     return 0;
 }
-int stack_cell_bytes(const std::string& n) {
-    static const std::map<std::string, int> m = {{"density", 24},    {"streams", 0},   {"caustic", 6},
-                                                 {"velocity", 46},   {"dispTrace", 115}, {"velDiv", 262}};
-    return m.count(n) ? m.at(n) : 0;
+std::string stack_label(const std::string& n) {
+    for (const auto& f : kStackFields)
+        if (n == f.name) return f.label;
+    return n;
 }
 std::string stack_file(const std::string& n) {
     static const std::map<std::string, std::string> m = {
@@ -1638,10 +1551,20 @@ std::string stack_file(const std::string& n) {
         {"velocity", "velocity.f32"}, {"dispTrace", "dispTrace.f32"}, {"velDiv", "velDiv.f32"}};
     return m.at(n);
 }
+double stack_budget_gb(const RunSpec& s) {           // the Advanced row's, else what 'lamina stack' reads (0: none)
+    const double budget = job_memory_budget(s);
+    return budget > 0 ? budget : ::Env::real("LAMINA_MEM_BUDGET_GB", 0.0);
+}
+// of the first snapshot chosen that is here, else of the simulation (0: unknown)
+double run_particles(const RunSpec& s) {
+    for (const auto n : s.snapshots)
+        if (const auto c = snapshot_particles(join(join(s.sim_path(), "snapdir_" + snap3(n)), "combined_" + snap3(n) + ".hdf5"))) return double(*c);
+    return double(dm_particles(s.sim).value_or(0));
+}
 double disk_free(const std::string& p) {
     struct statvfs st;
     if (::statvfs(p.c_str(), &st) != 0) return -1;
-    return double(st.f_bavail) * double(st.f_frsize);
+    return disk_free_bytes(p);
 }
 }  // namespace
 
@@ -1655,28 +1578,51 @@ bool RunSpec::stack_sweeps() const {
     // ('lamina stack' sweep_wanted, with the options stack_command gives it)
     if (stack_method != "exact" || job_partition(*this) > 0) return false;
     const QualityMode m = mode();
-    if (m.favor == "speed" || (m.gpu && *m.gpu)) return false;
+    if (m.gpu && *m.gpu) return false;
     for (const auto& n : stack_fields)
         if (n != "density" && n != "streams" && n != "caustic") return false;
-    return true;
+    return ::Env::tristate("LAMINA_STACK_SWEEP") != 0 &&
+           stack_sweep_fits(run_particles(*this), double(grid) * double(grid), stack_budget_gb(*this));
+}
+
+double stack_sweep_room(double budget_gb) {
+    return budget_gb > 0 ? budget_gb * gb::kMemory : kSweepMemoryShare * physical_memory_bytes();
+}
+bool stack_sweep_fits(double particles, double pixels, double budget_gb) {
+    return kSweepParticleBytes * particles + 32 * 18.0 * pixels <= stack_sweep_room(budget_gb);
+}
+
+int64_t stack_cell_bytes(const std::vector<std::string>& fields) {
+    // measured on 17 Dec 2026 from the peak RSS of CPU runs of 8 and 24 slices with '--ps-no-diagnostics' (the window
+    // cropped per partition, 3 partitions in flight): the density with the stream counts, then what each field adds
+    static const std::map<std::string, int> bytes = {{"density", 24},  {"streams", 0},     {"caustic", 6},
+                                                     {"velocity", 46}, {"dispTrace", 115}, {"velDiv", 262}};
+    int64_t b = bytes.at("density");
+    for (const auto& n : fields)
+        if (n != "density" && bytes.count(n)) b += bytes.at(n);
+    return b;
+}
+
+int64_t stack_slices_per_run(const std::vector<std::string>& fields, int64_t nu, int64_t nv, double budget_gb) {
+    // (25% more than measured, and the stack tool's own slices while the next run computes: the velocity's 12 bytes, else 4)
+    const double per_slice = double(nu * nv) * (double(stack_cell_bytes(fields)) * 1.25 + (contains(fields, "velocity") ? 12 : 4));
+    return std::clamp<int64_t>(int64_t(stack_window_room(budget_gb) / per_slice), 1, kStackMaxSlicesPerRun);
+}
+
+double stack_window_room(double budget_gb) {
+    double room = kStackMemoryShare * physical_memory_bytes();
+    if (const double avail = available_memory_bytes(); avail > 0) room = std::min(room, kStackAvailableShare * avail);
+    return budget_gb > 0 ? std::min(room, budget_gb * gb::kMemory) : room;
+}
+
+double RunSpec::stack_room() const {
+    if (!stack_sweeps()) return stack_window_room(0);
+    const double avail = available_memory_bytes();
+    return avail > 0 ? std::min(stack_sweep_room(0), kSweepAvailableShare * avail) : stack_sweep_room(0);
 }
 
 int64_t RunSpec::stack_slices_per_run() const {
-    double cell = stack_cell_bytes("density");
-    for (const auto& n : stack_fields)
-        if (n != "density") cell += stack_cell_bytes(n);
-    // (the stack tool's own slices while the next run computes: the velocity's 12 bytes a cell, else 4)
-    const double per_slice = double(grid * grid) * (cell * 1.25 + (contains(stack_fields, "velocity") ? 12 : 4));
-    double ram = machine_ram_gb() * 1e9;
-    if (ram == 0) ram = 16e9;
-    // Python's float floor division (CPython float_floor_div)
-    const double a = 0.45 * ram, b = per_slice;
-    double mod = std::fmod(a, b), div = (a - mod) / b;
-    if (mod != 0 && ((b < 0) != (mod < 0))) div -= 1.0;
-    double fl = std::floor(div);
-    if (div - fl > 0.5) fl += 1.0;
-    const int64_t fit = int64_t(fl);
-    return std::max<int64_t>(1, std::min<int64_t>(std::min<int64_t>(128, grid), fit));
+    return std::min(grid, jobs::stack_slices_per_run(stack_fields, grid, grid, stack_budget_gb(*this)));
 }
 
 int64_t RunSpec::stack_run_bytes() const {
@@ -1700,7 +1646,7 @@ std::vector<RunSpec::StackRow> RunSpec::stack_plan() const {
         if (!st) {
             r.status = "new";
             r.left = total;
-        } else if (st->error) {
+        } else if (!st->readable) {
             r.status = "unreadable";
         } else if (st->method != stack_method || st->slices != grid || st->nu != grid || st->nv != grid ||
                    std::set<std::string>(st->fields.begin(), st->fields.end()) != want) {
@@ -1724,7 +1670,7 @@ std::vector<RunSpec::StackRow> RunSpec::stack_plan() const {
 
 std::vector<std::string> RunSpec::stack_fields_of(int64_t snap) const {
     const auto st = stack_state(stack_dir(snap));
-    if (st && !st->error &&
+    if (st && st->readable &&
         std::set<std::string>(st->fields.begin(), st->fields.end()) ==
             std::set<std::string>(stack_fields.begin(), stack_fields.end()))
         return st->fields;
@@ -1734,6 +1680,7 @@ std::vector<std::string> RunSpec::stack_fields_of(int64_t snap) const {
 std::pair<std::vector<std::string>, Env> RunSpec::stack_command(int64_t snap) const {
     const QualityMode m = mode();
     const bool exact = stack_method == "exact";
+    const std::string& cache = tess_cache.empty() ? tess_folder : tess_cache;
     Env env;
     env.set("LAMINA_DATA_ROOT", data_root);
     env.update(gpu_pin_env(exact ? m.gpu : std::nullopt));
@@ -1750,22 +1697,12 @@ std::pair<std::vector<std::string>, Env> RunSpec::stack_command(int64_t snap) co
             argv.push_back("--partition");
             argv.push_back(std::to_string(part));
         }
-        if (!tess_cache.empty()) {
-            argv.push_back("--cache");
-            argv.push_back(expanded(tess_cache));
-        }
+        if (!cache.empty()) argv.insert(argv.end(), {"--cache", expanded(cache)});
         return {argv, env};
     }
-    if (m.favor == "speed" || (m.gpu && *m.gpu)) {
-        argv.push_back("--favor");
-        argv.push_back("speed");
-        if (m.gpu && *m.gpu && m.gpu_share == "1") {
-            argv.push_back("--gpu-share");
-            argv.push_back("1");
-        }
-    } else if (m.gpu && !*m.gpu) {
-        argv.push_back("--favor");
-        argv.push_back("accuracy");
+    if (m.gpu && *m.gpu) {                       // the Advanced Device: the GPU, alone or with the CPU
+        argv.push_back("--gpu-share");
+        argv.push_back(m.gpu_share == "1" ? "1" : "0.4");
     }
     const int64_t part = job_partition(*this), conc = job_concurrency(*this);
     if (part > 0) {
@@ -1776,10 +1713,7 @@ std::pair<std::vector<std::string>, Env> RunSpec::stack_command(int64_t snap) co
         argv.push_back("--max-concurrent");
         argv.push_back(std::to_string(conc));
     }
-    if (!tess_cache.empty()) {
-        argv.push_back("--cache");
-        argv.push_back(expanded(tess_cache));
-    }
+    if (!cache.empty()) argv.insert(argv.end(), {"--cache", expanded(cache)});
     return {argv, env};
 }
 
@@ -1788,11 +1722,10 @@ std::vector<Step> RunSpec::stack_steps() const {
     std::set<int64_t> u(snapshots.begin(), snapshots.end());
     for (const auto n : u) {
         const auto [argv, env] = stack_command(n);
-        const std::string label =
-            std::string(stack_method == "exact" ? "exact" : "point") + " stack " + sim + " " + snap3(n);
+        const std::string label = sim + (stack_method == "exact" ? ": slice stack, " : ": slice stack of point values, ") + snapshots_text({n});
         out.push_back(Step{label, argv, env, "", ""});
         if (stack_columns)
-            out.push_back(Step{"column copy " + sim + " " + snap3(n), {places().repo + "/lamina", "columns", stack_dir(n)},
+            out.push_back(Step{sim + ": column copy, " + snapshots_text({n}), {places().repo + "/lamina", "columns", stack_dir(n)},
                                Env(), "", label});
     }
     return out;
@@ -1802,11 +1735,11 @@ Problems RunSpec::stack_problems() const {
     Problems out = run_option_problems(*this);
     const auto ap = advanced_problems(*this);
     out.insert(out.end(), ap.begin(), ap.end());
-    if (estimator_ != "ps") out.emplace_back("error", "a slice stack is PS-DTFE's: choose PS-DTFE");
+    if (estimator_ != "ps") out.emplace_back("error", "Slice stacks need PS-DTFE");
     if (quality == "fast" && stack_method == "exact")
-        out.emplace_back("error", "a stack of exact cell averages needs Exact: choose Exact, or Point values");
-    if (stack_fields.empty()) out.emplace_back("error", "no stack fields ticked");
-    if (!binary_built("ps")) out.emplace_back("error", "PS-DTFE is not built (" + build_hint() + ")");
+        out.emplace_back("error", "Exact cell averages need Exact: choose it, or Point values");
+    if (stack_fields.empty()) out.emplace_back("error", "Tick at least one stack field");
+    if (!binary_built("ps")) out.emplace_back("error", not_built("ps"));
     auto with_busy = [&] {
         const auto b = busy_problems();
         out.insert(out.end(), b.begin(), b.end());
@@ -1819,36 +1752,31 @@ Problems RunSpec::stack_problems() const {
         if (!is_file(join(join(sim_path(), "snapdir_" + snap3(n)), "combined_" + snap3(n) + ".hdf5")))
             missing.push_back(n);
     if (!missing.empty())
-        out.emplace_back("error", "no merged snapshot (combined_NNN.hdf5) for " + snaps_text(missing) +
-                                      ": merge it on the Data tab");
+        out.emplace_back("error", missing.size() > 1 ? "Snapshots " + snaps_text(missing) + " are not merged: merge them on the Data tab"
+                                                     : "Snapshot " + snaps_text(missing) + " is not merged: merge it on the Data tab");
     const auto plan = stack_plan();
     const auto writers = stack_writers();
     for (const auto& r : plan) {
-        const std::string where = "snapshot " + snap3(r.snap) + ": " + name_of(r.dir);
+        const std::string at = "Snapshot " + snap3(r.snap) + ": ", folder = name_of(r.dir);
         std::optional<int64_t> busy;
         for (const auto& [pid, args] : writers)
             if (!busy && writes_stack(args, sim, r.snap, grid, r.dir, stack_method)) busy = pid;
         if (busy) {
-            out.emplace_back("error", where + " is being written now by another run (pid " + std::to_string(*busy) +
-                                          ", started outside this window): wait for it to finish, or stop it first");
+            out.emplace_back("error", at + "another run is writing this stack (pid " + std::to_string(*busy) + "). Wait, or stop it.");
             continue;
         }
         const auto& st = r.state;
         if (r.status == "unreadable") {
-            out.emplace_back("error", where + ": its stack.json cannot be read (" + *st->error + "); move the folder away");
+            out.emplace_back("error", at + folder + " cannot be read. Move it away.");
         } else if (r.status == "other") {
             const bool same = st->method == stack_method && st->slices == grid && st->nu == grid && st->nv == grid;
             std::string fl;
-            for (size_t k = 0; k < st->fields.size(); k++) fl += (k ? ", " : "") + st->fields[k];
-            out.emplace_back("error", where + " holds " +
-                                          (same ? "other fields (" + fl + "): tick those to continue it" : "another stack") +
-                                          ", or move the folder away (it is never overwritten)");
+            for (const auto& f : st->fields) fl += (fl.empty() ? "" : ", ") + stack_label(f);
+            out.emplace_back("error", at + folder + (same ? " holds " + fl + ". Tick those, or move it away." : " holds another stack. Move it away."));
         } else if (r.status == "continue") {
-            out.emplace_back("info", where + ": " + std::to_string(st->written) + " of " + std::to_string(st->slices) +
-                                         " slices written; the job continues it");
+            out.emplace_back("info", at + "continues at slice " + std::to_string(st->written + 1) + " of " + std::to_string(st->slices));
         } else if (r.status == "complete") {
-            out.emplace_back("info", where + " is complete: nothing to compute" +
-                                         (r.columns ? std::string(", only its column copy") : std::string()));
+            out.emplace_back("info", at + "complete" + (r.columns ? ", only its column copy is left" : ""));
         }
     }
     int64_t need = 0;
@@ -1857,40 +1785,52 @@ Problems RunSpec::stack_problems() const {
         const double free = disk_free(sim_path());
         const double margin = (2.0 + 5.0 * stack_columns) * 1e9;
         if (free >= 0 && double(need) + margin > free)
-            out.emplace_back("error", "not enough free disk: the stacks need " + size_gb(double(need)) + " more (+" +
-                                          fmt("%.0f", margin / 1e9) + " GB), " + size_gb(free) +
-                                          " is free on the data disk");
+            out.emplace_back("error", "Not enough disk: ~" + gb::disk(double(need) + margin) + " needed, " + gb::disk(free) + " free");
         else if (free >= 0 && double(need) + margin + double(stack_run_bytes()) > free)
-            out.emplace_back("warning", "the disk is nearly full: each run also writes about " +
-                                            size_gb(double(stack_run_bytes())) +
-                                            " of grids into the stack folder before they are copied in, so the last "
-                                            "runs may not fit");
+            out.emplace_back("warning", "The disk will be nearly full: ~" + gb::disk(double(need) + margin + double(stack_run_bytes())) +
+                                            " needed, " + gb::disk(free) + " free");
     }
-    if (run_mode != "performance")
-        out.emplace_back("info", "Machine use " + run_mode +
-                                     (stack_sweeps() ? ": a large stack is a long run; Performance gives it every core"
-                                                     : ": a whole stack runs for hours (4096\xC2\xB3: a day or more); "
-                                                       "Performance gives it every core"));
     return with_busy();
+}
+
+std::optional<times::Expected> RunSpec::stack_time(const std::vector<StackRow>& plan) const {
+    times::Expected all;
+    const auto add = [&](times::Timing want, const char* kind, int64_t slices) {
+        want.kind = kind, want.what = sim, want.cells = double(slices) * double(grid) * double(grid), want.fields = stack_fields;
+        const auto t = times::expect(want);
+        if (t) all.seconds += t->seconds;
+        all.rough = all.rough || !t || t->rough;
+        return t.has_value();
+    };
+    times::Timing stack;
+    stack.like = times::stack_route(stack_method == "exact", stack_sweeps(), mode().gpu.value_or(false), run_mode);
+    stack.particles = double(dm_particles(sim).value_or(0));
+    for (const auto& r : plan) {
+        if (r.status != "new" && r.status != "continue") {
+            if (r.columns) add({}, "column copy", grid);
+            continue;
+        }
+        if (!(stack.particles > 0)) stack.particles = particles_in(join(sim_path(), "snapdir_" + snap3(r.snap) + "/combined_" + snap3(r.snap) + ".hdf5"));
+        if (!add(stack, "stack", r.state ? r.state->slices - r.state->written : grid)) return std::nullopt;
+        if (r.columns) add({}, "column copy", grid);
+    }
+    return all.seconds > 0 ? std::optional<times::Expected>(all) : std::nullopt;
 }
 
 std::string RunSpec::stack_estimate() const {
     std::vector<StackRow> plan;
     if (!sim.empty() && root_ok(data_root) && is_dir(sim_path())) plan = stack_plan();
     const size_t n = std::set<int64_t>(snapshots.begin(), snapshots.end()).size();
-    std::string text = "slice stack " + std::to_string(grid) + kCube + ", " + size_gb(double(stack_bytes())) +
-                       " per snapshot" + (stack_columns ? " (+ its column copy)" : "") +
-                       (stack_sweeps()          ? std::string(", in one run")
-                        : stack_method == "exact" ? ", " + std::to_string(stack_slices_per_run()) + " slices per run"
-                                                : std::string(", point values"));
+    std::string text = "\xE2\x89\x88 " + gb::disk(double(stack_bytes()) * (stack_columns ? 2 : 1)) + " per snapshot";
     const std::string sep = "   \xC2\xB7   ";
     if (!plan.empty()) {
+        if (const auto t = stack_time(plan)) text += sep + times::about(*t, "\xE2\x89\x88 ");
         int64_t need = 0;
         for (const auto& r : plan) need += r.left + r.columns;
         const double free = disk_free(sim_path());
-        const std::string free_text = free >= 0 ? ", " + size_gb(free) + " free" : "";
-        text += need ? sep + size_gb(double(need)) + " to write" + free_text : sep + "complete";
-        if (n == 1) text += sep + "into snapdir_" + snap3(plan[0].snap) + "/" + name_of(plan[0].dir);
+        const std::string free_text = free >= 0 ? ", " + gb::disk(free) + " free" : "";
+        text += need ? sep + gb::disk(double(need)) + " to write" + free_text : sep + "complete";
+        if (n == 1) text += sep + "snapdir_" + snap3(plan[0].snap) + "/" + name_of(plan[0].dir);
     }
     return text + sep + std::to_string(n) + " snapshot" + (n != 1 ? "s" : "");
 }
@@ -1898,12 +1838,10 @@ std::string RunSpec::stack_estimate() const {
 std::string RunSpec::summary() const {
     const std::string mode_text = run_mode == "balanced" ? "" : ", " + run_mode;
     std::string quality_text = ", " + quality_name(one_of(kQualities, quality) ? quality : kQualityDefault);
-    const std::string fav = mode().favor;
-    if (!fav.empty()) quality_text += " (" + favor_name(fav) + ")";
-    const std::string est = estimator_ == "ps" ? "PS-DTFE" : "DTFE";
+    const std::string est = estimator_ == "ps" ? "PS-DTFE" : "standard DTFE";
     const std::string sep = " \xC2\xB7 ";
     return "Grids" + sep + sim + sep + snaps_text(snapshots) + sep + est + (is_stack() ? " slice stack" : "") + " " +
-           std::to_string(grid) + kCube + quality_text + mode_text;
+           std::to_string(grid) + kCube + quality_text + mode_text + (plan_only && !is_stack() ? sep + "show only" : "");
 }
 
 }  // namespace lamina::jobs

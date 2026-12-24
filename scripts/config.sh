@@ -34,7 +34,7 @@ SIMULATION="${LAMINA_SIM:-}"
 # Stops a script that was not told where the simulations are (after its option parsing, so --help still works).
 require_data_root() {
     [ -n "${DATA_ROOT}" ] && return 0
-    echo "Error: no data root: set LAMINA_DATA_ROOT to the folder that holds the simulations (e.g. LAMINA_DATA_ROOT=~/IllustrisTNG)." >&2
+    echo "Error: no data folder: set LAMINA_DATA_ROOT to the folder that holds the simulations (e.g. LAMINA_DATA_ROOT=~/IllustrisTNG)." >&2
     exit 2
 }
 

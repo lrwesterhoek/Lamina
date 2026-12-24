@@ -649,8 +649,8 @@ std::vector<float> read_density_slab(const OutputInput& in, int64_t i0, int64_t 
     return out;
 }
 
-Grid<float> read_field(const OutputInput& in, const std::string& field, int k) {
-    const std::string path = in.field_path(field);
+Grid<float> read_field(const OutputInput& in, const std::string& field, int k, const std::string& from) {
+    const std::string path = from.empty() ? in.field_path(field) : from;
     if (path.empty()) return {};
     const int dim = in.dim;
     const int64_t m = in.n / k;

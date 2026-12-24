@@ -12,6 +12,7 @@
 
 #if defined(PHASE_SPACE) && NO_DIM==3 && defined(HDF5)
 
+#include "../gb_units.h"
 #include "../ps_lattice_sites.h"
 
 namespace {
@@ -117,7 +118,8 @@ bool readLatticeSites(User_options *userOptions)
     }
     if ( u.autoTuneReport ) return true;
 
-    message << "Reading " << MESSAGE::cMagenta() << N << MESSAGE::cReset() << " particles from '" << MESSAGE::cBlue() << u.inputFilename
+    MESSAGE::Message( MESSAGE::brief( u.verboseLevel ) )
+            << "Reading " << MESSAGE::cMagenta() << N << MESSAGE::cReset() << " particles from '" << MESSAGE::cBlue() << u.inputFilename
             << MESSAGE::cReset() << "' (" << segs.size() << " block" << ( segs.size() > 1 ? "s" : "" )
             << ") straight onto their lattice sites...\n" << MESSAGE::Flush;
 
@@ -357,7 +359,7 @@ bool readLatticeSites(User_options *userOptions)
     u.psLatticeSites = sites;
     message << "\t " << N << " particles on their sites in "
             << std::chrono::duration<double>( std::chrono::steady_clock::now() - t0 ).count() << " s ("
-            << double( 3 * N * ( ( wide ? sizeof(double) : sizeof(float) ) + sizeof(float) ) ) / 1e9 << " GB"
+            << double( 3 * N * ( ( wide ? sizeof(double) : sizeof(float) ) + sizeof(float) ) ) / gb::kMemory << " GB"
             << ( ordered ? ", the file in the lattice's order" : "" ) << ")\n" << MESSAGE::Flush;
     return true;
 }

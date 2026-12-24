@@ -64,7 +64,6 @@ public:
     std::function<void(const jobqueue::Built&)> queue_job;
     std::function<bool()> busy;
     std::function<std::string(const std::string& run_folder)> going;
-    std::function<QString()> queue_button;           // the name of the button that starts the queue now; '' it is running
 
     virtual std::shared_ptr<simjobs::SimJob> job() const = 0;
     virtual void set_data_root(const std::string& root) = 0;
@@ -79,7 +78,7 @@ protected:
         bool finished = false;
         bool again = false;                          // a finished one may still be run once more
         bool more = false;                           // ... and this job adds to it: what is missing for that is said too
-        std::vector<QPushButton*> next;              // the next steps of a finished one (none given: all the window has)
+        std::vector<QPushButton*> next;              // the next steps of a finished one (none given: all the window has; {nullptr}: none)
     };
     SimWindow(QWidget* parent, const QString& title);
     virtual Found found(const simjobs::SimJob& job) const = 0;
@@ -115,7 +114,7 @@ private:
     std::function<bool()> message_holds_;
 };
 
-// a path with its '…' button, and what is said after it ('found'); 'pick' gives the path chosen ('' none)
-QLabel* path_row(QFormLayout* form, const QString& label, QLineEdit* edit, const std::function<QString()>& pick, bool with_word = false);
+// a path with its '…' button; 'pick' gives the path chosen ('' none)
+void path_row(QFormLayout* form, const QString& label, QLineEdit* edit, const std::function<QString()>& pick);
 
 }  // namespace lamina::app

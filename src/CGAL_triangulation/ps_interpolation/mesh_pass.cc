@@ -16,7 +16,8 @@ struct PSMeshPass
 };
 
 // Whether the shared-face deposit can make every sum this pass asks for: a periodic single-build exact deposit on the CPU of the
-// density, the velocity, the streams, the caustic bits and the compact face sums. Everything else keeps the loop.
+// density, the velocity, the mass-weighted sums (momentum, dispersion), the streams, the caustic bits and the compact face sums.
+// Everything else keeps the loop.
 static inline bool psMeshEligible(PSPassCtx const &passCtx, PSGridsCtx const &gridsCtx, PSFxState const &fx,
                                   bool const metalDeposited, bool const massAudit, bool const slabMode)
 {
@@ -28,12 +29,13 @@ static inline bool psMeshEligible(PSPassCtx const &passCtx, PSGridsCtx const &gr
     if ( fixedShareTestNanEvery() || !PSCpuProfile::projVolumes() ) return false;   // (the tests' hooks into the loop)
     for (int g = 0; g < PS_FX_CPU_N; ++g)
     {
-        if ( !gridsCtx.fxSel[g] ) continue;
-        if ( g != PS_FX_MOM && g != PS_FX_MOMW && g != PS_FX_SV && !( g == PS_FX_GRAD && fx.face ) ) return false;
+        if ( !gridsCtx.fxSel[g] || ( g == PS_FX_DW && gridsCtx.massFxOn ) ) continue;   // (the mass grid's words are that one's too)
+        if ( g == PS_FX_SCAL || g == PS_FX_SG || g == PS_FX_RM || ( g == PS_FX_GRAD && !fx.face ) ) return false;
         if ( fx.fxg[g].w.empty() ) return false;
     }
     if ( f.density && !gridsCtx.massFxOn ) return false;
-    if ( fx.face && ( !fx.faceCompact || fx.faceDensity || fx.faceMomentum3 || fx.faceS.w.empty() ) ) return false;
+    if ( fx.face && ( !fx.faceCompact || ( fx.faceVelocity && fx.faceS.w.empty() ) || ( fx.faceDensity && fx.faceR.w.empty() )
+                      || ( fx.faceMomentum3 && fx.faceM.w.empty() ) ) ) return false;
     // (the deposit numbers vertices and tetrahedra in 32 bits)
     return size_t( passCtx.dt.number_of_vertices() ) < size_t( 1 ) << 31 && size_t( passCtx.noTotalCells ) < size_t( 1 ) << 32;
 }
@@ -47,7 +49,7 @@ static void psMeshGather(PSPassCtx const &passCtx, PSGridsCtx const &gridsCtx, P
     DT &dt = passCtx.dt;
     User_options &userOptions = passCtx.userOptions;
     Box &boxCoordinates = passCtx.boxCoordinates;
-    bool const needVel = gridsCtx.haveVel || fx.face;
+    bool const needVel = gridsCtx.haveVel || fx.face || gridsCtx.dispNeedsOwnWeight;
     bool const caustics = gridsCtx.psCaustics, flags = psFlagsWanted( userOptions );
     uint16_t const NEGATIVE = 2;   // (orientBits' parity bits: 1 upright, 2 folded)
 
@@ -92,6 +94,9 @@ static void psMeshGather(PSPassCtx const &passCtx, PSGridsCtx const &gridsCtx, P
     double const thinCut = [] { std::string const s = Env::text( "LAMINA_MESH_THIN" ); return s.empty() ? 1e300 : std::atof( s.c_str() ); }();
     std::atomic<size_t> degenerate{ 0 }, flatDropped{ 0 };
     double const rhoBar = double( userOptions.rhoBar() );
+    // --grid-window: a tetrahedron that stays more than a cell clear of the window leaves nothing in it (a partition loaded for the
+    // window holds none of them; one built just now holds them all)
+    auto const outside = [&](PosReal const (&ep)[NO_DIM+1][NO_DIM]) { return passCtx.windowMode && !psWindowTouched( passCtx, ep, 1 ); };
     forFiniteCellChunks( dt, [&](Cell_handle const *const cells, size_t const count)
     {
         chunkRanges( count, [&](size_t const a, size_t const b)
@@ -102,7 +107,7 @@ static void psMeshGather(PSPassCtx const &passCtx, PSGridsCtx const &gridsCtx, P
                 Cell_handle cell = cells[i];
                 PSCellGeometry geo;
                 what[i] = DROP;
-                if ( !psFilterCell( cell, userOptions, boxCoordinates, true, &nDeg, geo ) ) { nFlat += geo.flatDropped; continue; }
+                if ( !psFilterCell( cell, userOptions, boxCoordinates, true, &nDeg, geo, false, outside ) ) { nFlat += geo.flatDropped; continue; }
                 uint32_t *const t = &cTet[4*i];
                 double m = 0.;
                 bool number = true;                   // (a velocity that is none: the loop leaves such shares out and says so)
@@ -229,6 +234,39 @@ static void psMeshStreamGradient(PSPassCtx const &passCtx, PSFxState &fx, int co
     } );
 }
 
+// The words of a cell that no tetrahedron reaches are not all 0: the sums along its lines cancel to rounding only, and a mean
+// would divide the one leftover by the other. Where the pass covers less than 1e-9 of a cell, its velocity's sums and their
+// weight are 0; where it brings less than 1e-12 of the mean mass, that mass and the sums weighted by it are.
+static void psMeshSilence(PSGridsCtx const &gridsCtx, PSFxState &fx, double const cellVolume, double const meanMass, int const threads)
+{
+    PSFxWords &weight = fx.fxg[PS_FX_MOMW], &own = fx.fxg[PS_FX_DW], &mass = gridsCtx.massFxOn ? gridsCtx.massFx : own;
+    int64_t const v = int64_t( 1e-9 * cellVolume * double( weight.scale ) );      // (as words)
+    int64_t const m = int64_t( 1e-12 * meanMass * double( gridsCtx.massFxOn ? gridsCtx.massFxScale : own.scale ) );
+    auto const clear = [](PSFxWords &w, size_t const parts, size_t const c)
+    {
+        if ( !w.w.empty() ) std::fill_n( w.w.data() + parts * c, parts, int64_t( 0 ) );
+    };
+    parallelRanges( std::max( weight.w.size(), mass.w.size() ), threads, [&](size_t const from, size_t const to)
+    {
+        for (size_t c = from; c < to; ++c)
+        {
+            if ( !weight.w.empty() && weight.w[c] < v )
+            {
+                weight.w[c] = 0;
+                clear( fx.fxg[PS_FX_MOM], noVelComp, c );
+                clear( fx.fxg[PS_FX_GRAD], noGradComp, c );
+            }
+            if ( !mass.w.empty() && mass.w[c] < m )
+            {
+                mass.w[c] = 0;
+                clear( own, 1, c );
+                clear( fx.fxg[PS_FX_DV], noVelComp, c );
+                clear( fx.fxg[PS_FX_M2], noDispComp, c );
+            }
+        }
+    } );
+}
+
 static void psMeshDeposit(PSPassCtx const &passCtx, PSGridsCtx const &gridsCtx, PSFxState &fx, bool const psVertexMass,
                           int const maxThreads, bool const grow, PSMeshPass &out, PSFlatPartition *const flat = nullptr)
 {
@@ -293,7 +331,12 @@ static void psMeshDeposit(PSPassCtx const &passCtx, PSGridsCtx const &gridsCtx, 
             target.faceArea[a] = words( fx.faceN, area );
             target.faceFlux[a] = words( fx.faceP, area / ( rhoBar * cellVolume ) );
             target.openFaces[a] = words( fx.fxg[PS_FX_GRAD], area );
+            target.faceDensity[a] = words( fx.faceR, area / ( rhoBar * cellVolume ) );
+            target.faceMomentum[a] = words( fx.faceM, area / ( rhoBar * cellVolume ) );
         }
+    target.momentum = words( fx.fxg[PS_FX_DV], 1. );
+    target.momentumWeight = words( fx.fxg[PS_FX_DW], 1. );
+    target.second = words( fx.fxg[PS_FX_M2], 1. );
     static_assert( sizeof( PSCausticClass::CausticMask ) == sizeof( uint16_t ), "the caustic mask's type" );
     if ( caustics ) target.bits = reinterpret_cast<uint16_t*>( gridsCtx.orientBits.data() );
     if ( flags ) { target.flipped = gridsCtx.flippedFlag.data(); target.flippedBit = NEGATIVE; }
@@ -302,6 +345,7 @@ static void psMeshDeposit(PSPassCtx const &passCtx, PSGridsCtx const &gridsCtx, 
     std::vector<uint32_t> far;
     out.rep = meshDeposit::run( mesh, grid, target, maxThreads, grow, far );
     if ( target.openFaces[0].w ) psMeshStreamGradient( passCtx, fx, maxThreads );   // (the face words hold the mesh's sums alone so far)
+    psMeshSilence( gridsCtx, fx, cellVolume, grid.mean, maxThreads );
     out.tets = mesh.tets() - far.size();
     out.far = far.size();
     if ( flat )
@@ -317,8 +361,10 @@ static void psMeshDeposit(PSPassCtx const &passCtx, PSGridsCtx const &gridsCtx, 
     if ( PSCpuProfile::on() )
         std::fprintf( stderr, "PS-DTFE mesh deposit: %zu tets in %zu blocks, %zu faces cut (%.3f open); gather %.2f s, deposit %.2f s "
                       "wall on %d thread(s): fields %.2f, cutting %.2f, adding %.2f of %.2f thread-s; left to the loop: %zu flat, %zu wrapped, "
-                      "%zu thin, %zu large\n", out.tets, out.rep.blocks, out.rep.faces,
+                      "%zu thin, %zu large; %zu faces cut to polygons, density-weighted: %zu tets in one cell, %zu cut to pieces\n",
+                      out.tets, out.rep.blocks, out.rep.faces,
                       double( out.rep.open ) / double( std::max<size_t>( 1, out.rep.faces ) ), out.gatherSec, out.depositSec, out.rep.threads,
-                      out.rep.gatherSec, out.rep.cutSec, out.rep.flushSec, out.rep.threadSec, out.flat, out.wrapped, out.thin, out.far );
+                      out.rep.gatherSec, out.rep.cutSec, out.rep.flushSec, out.rep.threadSec, out.flat, out.wrapped, out.thin, out.far,
+                      out.rep.steep, out.rep.whole, out.rep.pieces );
 }
 #endif

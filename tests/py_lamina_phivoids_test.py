@@ -12,6 +12,11 @@ folder (lognormal density, a header at z = 0.5):
     a brute-force numpy match (every maximum to every void), its band over the same uniform positions, the matched
     void (smallest d / R_v), the completeness over the voids with an R_v; --match-cells keeps the Python's rule;
   * other settings reach the table; the seed moves only the random bands;
+  * the profile against a brute-force one in double (numpy transforms, the window at every mode) round a dense core whose
+    high modes the smoothing does not empty: every value to 2e-7 of the contrast's rms, at one thread and at two; round
+    spheres much wider than the box, to 1e-5 of the band;
+  * the maxima taken from the catalogue are those searched here when the catalogue has none; where memory would ask for a
+    block average the voids are still in the grid's own cells;
   * plot_phi_delta draws the table: its figures and its stats table, the numbers from lamina.
 Usage:  python3 tests/py_lamina_phivoids_test.py      (exit 0 = pass; ./lamina is built with 'make lamina')"""
 
@@ -280,6 +285,118 @@ def t_rule_options():
         raise AssertionError(f"{bad} was accepted")
 
 
+def dense_snapshot():
+    """The snapshot again with one cell of 3e4 times the mean: the smoothing's cut kernel then leaves modes everywhere."""
+    d = TMP / "SIM" / "snapdir_051"
+    if not d.is_dir():
+        import shutil
+        d.mkdir()
+        shutil.copy(SNAP / "combined_050.hdf5", d / "combined_051.hdf5")
+        rho = np.fromfile(SNAP / "ps_output.a_den", np.float32).reshape(N, N, N)
+        rho[40, 21, 9] = 3e4
+        (rho / rho.mean(dtype=float)).astype(np.float32).tofile(d / "ps_output.a_den")
+    return d / "ps_output"
+
+
+def brute_profile(t, d, seed, draws):
+    """The stacked profile and its band from the smoothed contrast 'd': numpy's transforms in double, the window at every
+    mode. And |k| along an axis, along the last one, and d's transform."""
+    pm = t["phi_maxima_coords"]
+    k, kz = 2 * np.pi * np.fft.fftfreq(N), 2 * np.pi * np.fft.rfftfreq(N)
+    km = np.sqrt(k[:, None, None] ** 2 + k[None, :, None] ** 2 + kz[None, None, :] ** 2)
+    f = np.fft.rfftn(d.astype(float))
+    rng = np.random.default_rng(seed)
+    rng.uniform(0, N, (draws * len(pm), 3))
+    cells = rng.integers(0, N, (draws * len(pm), 3))
+    radii = t["radii_mpc"] / t["@cell_mpc"]
+    at, null = [], []
+    for r in radii:
+        x = np.where(km > 0, km * r, 1.0)
+        g = np.fft.irfftn(f * np.where(km > 0, 3 * (np.sin(x) - x * np.cos(x)) / x ** 3, 1.0), s=(N, N, N), axes=(0, 1, 2))
+        at.append(g[tuple(pm.T)].mean())
+        null.append(g[tuple(cells.T)].reshape(draws, len(pm)).mean(axis=1))
+    vol = radii ** 3
+
+    def shells_of(s):
+        s = np.array(s)
+        v = vol.reshape((-1,) + (1,) * (s.ndim - 1))
+        return np.concatenate([s[:1], (v[1:] * s[1:] - v[:-1] * s[:-1]) / (v[1:] - v[:-1])])
+    lo, hi = np.percentile(shells_of(null), [2.5, 97.5], axis=1)
+    return {"profile": shells_of(at), "profile_lo": lo, "profile_hi": hi}, k, kz, f
+
+
+def t_profile_truth():
+    need_lamina()
+    from dtfelib import lamina
+    from scipy import ndimage
+    root, sigma, draws, shells, seed = dense_snapshot(), 8.0, 60, 12, 5
+    args = ["--smooth-cells", repr(sigma), "--footprint", "5", "--seed", str(seed), "--null-draws", str(draws),
+            "--shells", str(shells), "--slices"]
+    ts = []
+    for threads in ("2", "1"):
+        lamina.run("phi-voids", root, "-o", TMP / f"dense{threads}.h5", *args, "--rmax-mpc", "24", "--threads", threads, say=quiet)
+        ts.append(lamina.read_table(TMP / f"dense{threads}.h5"))
+    t = ts[0]
+    rho = np.fromfile(str(root) + ".a_den", np.float32).reshape(N, N, N)
+    mean = rho.mean()
+    d = ndimage.gaussian_filter((rho - mean) / mean, sigma, mode="wrap")
+    assert len(t["phi_maxima_coords"]) > 0, "no maximum"
+    assert np.array_equal(t["delta_slices"][0], d[:, :, t["slice_z"][0]]), "the smoothed contrast"
+    want, k, kz, f = brute_profile(t, d, seed, draws)
+    rms = float(np.sqrt(np.mean(d.astype(float) ** 2)))
+    high = np.maximum(np.maximum(abs(k)[:, None, None], abs(k)[None, :, None]), kz[None, None, :]) > 20 / sigma
+    w = np.where((kz == 0) | (kz == np.pi), 1.0, 2.0)
+    left = float(np.sqrt(np.sum(w * abs(f) ** 2 * high))) / N ** 3 / rms
+    assert left > 1e-6, f"the modes beyond 20 / sigma hold {left:.1e} of the rms: the case tests little"
+    for name in want:
+        err = float(np.max(np.abs(t[name] - want[name]))) / rms
+        assert err < 2e-7, f"{name} differs from the brute force by {err:.1e} of the rms"
+        assert np.array_equal(ts[1][name], t[name]), f"{name} depends on the threads"
+    # spheres up to forty boxes wide, whose window leaves little of the rms: to the digits of what is left
+    lamina.run("phi-voids", root, "-o", TMP / "wide.h5", *args, "--rmax-mpc", repr(40 * BOX), say=quiet)
+    t = lamina.read_table(TMP / "wide.h5")
+    want = brute_profile(t, d, seed, draws)[0]
+    for name in want:
+        size = np.abs(want["profile_hi"] - want["profile_lo"])
+        assert size[-1] < 1e-3 * rms, f"the widest shell's band is {size[-1] / rms:.1e} of the rms: the case tests little"
+        err = float(np.max(np.abs(t[name] - want[name]) / size))
+        assert err < 1e-5, f"{name} round spheres wider than the box differs from the brute force by {err:.1e} of the band"
+
+
+def t_maxima_and_blocks():
+    """The catalogue's list of the maxima, a search where it has none, and a machine whose memory asks for blocks."""
+    need_lamina()
+    import h5py
+    from dtfelib import lamina
+    a = table(name="listed.h5")
+    with h5py.File(a["@catalogue"], "r+") as f:
+        assert np.array_equal(f["extrema/potential_maxima/coords"][()], a["phi_maxima_coords"])
+        f.move("extrema/potential_maxima", "extrema/other_maxima")
+    try:
+        b = table(name="searched.h5")
+    finally:
+        with h5py.File(a["@catalogue"], "r+") as f:
+            f.move("extrema/other_maxima", "extrema/potential_maxima")
+    os.environ["LAMINA_FREE_GB"] = "4.003"                # 29 bytes a cell and 4 GB of headroom: 32^3 cells fit, not 64^3
+    os.environ["LAMINA_CACHE_DIR"] = str(TMP / "cache_small")
+    try:
+        c = TMP / "small.h5"
+        lamina.run("phi-voids", SNAP / "ps_output", "-o", c, "--smooth-cells", "8", "--seed", "92", "--null-draws", "40", say=quiet)
+        c = lamina.read_table(c)
+    finally:
+        del os.environ["LAMINA_FREE_GB"]
+        os.environ["LAMINA_CACHE_DIR"] = str(TMP / "cache")
+    d = TMP / "large.h5"
+    lamina.run("phi-voids", SNAP / "ps_output", "-o", d, "--smooth-cells", "8", "--seed", "92", "--null-draws", "40", say=quiet)
+    d = lamina.read_table(d)
+    for x, y, what in ((a, b, "searched maxima"), (d, c, "little memory")):
+        for key in x:
+            if key.startswith("@"):
+                assert key == "@catalogue" or x[key] == y[key] or (x[key] != x[key] and y[key] != y[key]), f"{what}: {key}"
+            else:
+                assert np.array_equal(x[key], y[key], equal_nan=x[key].dtype.kind == "f"), f"{what}: {key}"
+
+
 def t_seed():
     """The seed moves only the random bands, never the measured numbers."""
     need_lamina()
@@ -301,7 +418,7 @@ def t_script():
     from dtfelib import config
     frame()
     out = TMP / "figs"
-    config.figures_path = lambda name: str(out / name)
+    config.figures_path = lambda name, *_: str(out / name)
     sys.modules.pop("plot_phi_delta", None)
     m = importlib.import_module("plot_phi_delta")
     m.OUTPUT_DIR = str(out / "extrema")

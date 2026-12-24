@@ -2,53 +2,47 @@
 which the Qt app replaces: the same Pipeline job worked out from the same saved settings.
   * random: a few hundred random Pipeline jobs (plane size, axis, centre, slab, window, sub-samples, render options,
     the adaptive plan, Advanced overrides, missing folders and odd text) under a temp data root: the settings as kept,
-    the memory key, the checks, the command and its environment in order, the steps (adaptive ones too), the exported
-    script, the queue line;
+    the memory key, whether it may start, the command and its environment in order, the steps (adaptive ones too), the
+    exported script;
   * planes: per simulation, an image plane on disk that matches the job or not (centre, slab, window, sub-samples, a
     broken sidecar), the snapshots it would compute (point outputs older or newer than the snapshot and the plane, of
-    the wrong size, without their gradient, with an old run log) and the memory check's step.
+    the wrong size, without their gradient, with an old run log) and the memory check's step;
+  * a finished run: what each change of the settings has it compute;
+  * words: what the app says of these jobs, as in tests/golden/app/py_lamina_pipeline_job_test.json (_app_golden.py).
 Usage:  python3 tests/py_lamina_pipeline_job_test.py      (exit 0 = pass; needs ./lamina)"""
 import json
-import math
 import os
 import random
 import re
 import subprocess
+import sys
 import time
 from pathlib import Path
 
-from _harness import REPO, Skip, check, plain_machine_env, setup, summary
+from _app_golden import AppGolden, plain_env
+from _harness import REPO, Skip, check, hide_dtfe_runs, plain_machine_env, setup, summary
 
 TMP = Path(setup("lamina_pjob_", paths=("python", "tests/reference/gui", "tests"), mpl_agg=True))
+hide_dtfe_runs(TMP)                      # a run of the machine's own is not part of these checks
 LAMINA = Path(os.environ.get("LAMINA_BIN") or REPO / "lamina")
 os.environ.pop("LAMINA_DATA_ROOT", None)
 NOW = "2026-01-02 03:04"
 
 import runspec as rs  # noqa: E402
+import _job_reports  # noqa: E402
 import _reference_patches  # noqa: E402
 
 _reference_patches.apply_force()       # (Start over: FORCE=1 as well)
+_reference_patches.apply_pipeline()    # (the count of the snapshots to compute, adaptive jobs, replaced slices)
+_reference_patches.apply_quality()
+_reference_patches.apply_names()
 from runspec_pipeline import PipelineSpec  # noqa: E402
 
 
-
-def same(a, b, path="", tol=1e-9):
-    """Equal JSON values: numbers within tol (relative), the rest exactly; the path of the first difference."""
-    if isinstance(a, bool) or isinstance(b, bool):
-        assert a is b or a == b, (path, a, b)
-    elif isinstance(a, (int, float)) and isinstance(b, (int, float)):
-        assert math.isclose(a, b, rel_tol=tol, abs_tol=tol), (path, a, b)
-    elif isinstance(a, dict) and isinstance(b, dict):
-        assert list(a) == list(b), (path, "keys", list(a), list(b))
-        for k in a:
-            same(a[k], b[k], f"{path}.{k}", tol)
-    elif isinstance(a, list) and isinstance(b, list):
-        assert len(a) == len(b), (path, "length", a, b)
-        for i, (x, y) in enumerate(zip(a, b)):
-            same(x, y, f"{path}[{i}]", tol)
-    else:
-        assert a == b, (path, a, b)
-
+# the command of a Pipeline job's own settings, in the options that change its grids (run_settings, src/analysis/tool_run.cc)
+DEFAULT_COMMAND = ("./PS-DTFE in out --grid 512 --periodic --padding 50 --field density_a velocity_a gradient_a divergence_a "
+                   "shear_a vorticity_a --exact --ps-vertex-mass --ps-caustics --face-gradient --ps-no-stream-average "
+                   "--sample-points p.bin --pts-vel-grad")
 ROOT = TMP / "data root"
 SIMS = ("TNG50-3-Dark", "flatsim", "TNG100-3-Dark", "empty-sim")
 
@@ -69,7 +63,7 @@ def make_root():
         j.write_text("{broken" if broken else json.dumps(side))
         touch(j.with_suffix(".bin"), 24 * 10, bin_age)
 
-    log_new = "lamina run ps\n  run mode   : balanced\n"
+    log_new = "lamina run ps\n  run mode   : balanced\nRUNNING: " + DEFAULT_COMMAND + "\n"
     log_old = "lamina run ps\n  device : CPU\n"
     for sim, fam in (("TNG50-3-Dark", "TNG50"), ("TNG100-3-Dark", "TNG100"), ("flatsim", None), ("empty-sim", None)):
         sp = ROOT / fam / sim if fam else ROOT / sim
@@ -103,18 +97,14 @@ def make_root():
     (TMP / "scratch").mkdir()
 
 
-def lamina_job(specs):
+def lamina_job(specs, env=None):
     if not LAMINA.is_file():
         raise Skip(f"{LAMINA} is not built")
     pr = subprocess.run([str(LAMINA), "job", "pipeline", "--python", rs.PYTHON, "--now", NOW],
                         input=json.dumps(specs), capture_output=True, text=True, timeout=120,
-                        env={**plain_machine_env(), "LAMINA_REPO": str(REPO)})
+                        env=env or {**plain_machine_env(), "LAMINA_REPO": str(REPO)})
     assert pr.returncode == 0, pr.stderr
     return json.loads(pr.stdout)
-
-
-def step_json(st):
-    return {"label": st.label, "argv": st.argv, "env": st.env, "tee": st.tee, "after": st.after, "line": st.line()}
 
 
 def py_report(d):
@@ -125,14 +115,14 @@ def py_report(d):
     script = re.sub(r"(# exported by Lamina on )\d{4}-\d\d-\d\d \d\d:\d\d", r"\g<1>" + NOW,
                     rs.export_script(steps, summ))
     r = {"dict": s.to_dict(), "memory_key": s.memory_key(), "problems": [list(p) for p in s.problems()],
-         "command": {"argv": argv, "env": env}, "steps": [step_json(st) for st in steps], "script": script,
+         "command": {"argv": argv, "env": env}, "steps": [_job_reports.step_json(st) for st in steps], "script": script,
          "summary": summ, "adaptive_sizes": s.adaptive_sizes(), "plane_points": s.plane_points(),
-         "advanced_text": rs.advanced_text(s), "runs_on_text": rs.runs_on_text(s)}
+         "advanced_text": rs.advanced_text(s)}
     per = {}
     for sim in s.sims:
         todo, total = s.stale(sim)
         per[sim] = {"plane_json": str(s.plane_json(sim)), "plane_matches": s.plane_matches(sim),
-                    "stale": [todo, total], "check_step": step_json(s.check_step(sim, todo, s.nu)),
+                    "stale": [todo, total], "check_step": _job_reports.step_json(s.check_step(sim, todo, s.nu)),
                     "adaptive_groups": [[nu, snaps] for nu, snaps in s.adaptive_groups(sim).items()],
                     "planned_nu_4_33_99": [s.planned_nu(sim, n) for n in (4, 33, 99)]}
     r["sims"] = per
@@ -140,16 +130,7 @@ def py_report(d):
 
 
 def compare(specs):
-    got = lamina_job(specs)
-    assert len(got) == len(specs)
-    for d, g in zip(specs, got):
-        want = py_report(d)
-        try:
-            assert list(g) == list(want), ("report keys", list(g), list(want))
-            for k in want:
-                same(g[k], want[k], k)
-        except AssertionError as e:
-            raise AssertionError(f"spec {json.dumps(d)}: {e}") from None
+    _job_reports.compare("pipeline", specs, lamina_job(specs), py_report)
 
 
 ADV_VALUES = {"gpu": [True, False, "mixed"], "nsub": [1, 3, 7], "face_gradient": [True, False],
@@ -223,9 +204,17 @@ def random_spec(rng):
     return d
 
 
-def t_random():
+def random_jobs():
     rng = random.Random(81920)
-    compare([random_spec(rng) for _ in range(300)])
+    return [random_spec(rng) for _ in range(300)]
+
+
+def t_random():
+    compare(random_jobs())
+
+
+def t_words():
+    _job_reports.say_jobs(words, "pipeline", lamina_job(random_jobs(), plain_env(TMP)))
 
 
 def t_planes():
@@ -254,9 +243,113 @@ def t_adaptive():
     compare(specs)
 
 
+def t_finished():
+    """A finished run of two snapshots at 64 x 64 pixels: which snapshots each job would compute, whether it may start
+    (an adaptive one only with the sizes of a memory check) and what is said."""
+    sp = ROOT / "done"
+    side = {"box": 35.0, "nu": 64, "nv": 64, "axis": "z", "center": 17.5, "planes": 1}
+    now = time.time()
+    for name, size in (("hires_plane_z64.json", None), ("hires_plane_z64.bin", 240)):
+        sp.mkdir(exist_ok=True)
+        (sp / name).write_bytes(json.dumps(side).encode() if size is None else bytes(size))
+    for n in (50, 99):
+        d = sp / f"snapdir_{n:03d}"
+        d.mkdir(exist_ok=True)
+        for name, data in ((f"combined_{n:03d}.hdf5", b"x"), ("ps_output.pts_den", bytes(8 * 64 * 64)), ("ps_output.pts_velGrad", b"x"),
+                           ("ps_output.runlog", f"  run mode   : balanced\nRUNNING: {DEFAULT_COMMAND}\n".encode())):
+            (d / name).write_bytes(data)
+        os.utime(d / f"combined_{n:03d}.hdf5", (now - 100, now - 100))
+    for name in ("hires_plane_z64.json", "hires_plane_z64.bin"):
+        os.utime(sp / name, (now - 50, now - 50))
+    base = {"data_root": str(ROOT), "sims": ["done"], "nu": 64, "render": False}
+    env = plain_env(TMP)
+    key = lamina_job([base], env)[0]["memory_key"]
+    both, none = [50, 99], []
+    planned = dict(adaptive=True, plan_key=key, nu=128)
+
+    def favored(by, **more):
+        return json.dumps({**json.loads(key), "favor": by, **more}, sort_keys=True)
+    cases = [({}, none), ({"grid": 256}, both), ({"quality": "fast"}, both), ({"caustics": False}, both),
+             ({"fields": ["density_a"]}, none), ({"fields": ["density_a", "dispersion_a"]}, both),
+             ({"start_over": True}, both), ({"force": True}, both), ({"run_mode": "gentle"}, none),
+             ({"nu": 128}, both),
+             # a slice of another geometry on disk is replaced, whichever setting makes it one
+             ({"center": "17.5"}, none), ({"center": "20"}, both), ({"supersample": 2}, both),
+             ({"planes": 16}, both), ({"window": "0 10 0 10"}, both),
+             # adaptive: a plan is needed for what is computed alone, and counted at its sizes
+             ({"adaptive": True}, none), ({"adaptive": True, "nu": 128}, both, "stops"),
+             ({"adaptive": True, "force": True}, both, "stops"),
+             ({**planned, "plan": {"done": {"050": 64, "099": 64}}}, none),
+             ({**planned, "plan": {"done": {"050": 64, "099": 128}}}, [99]),
+             ({**planned, "plan": {"done": {"050": 64}}}, [99], "stops"),
+             ({**planned, "plan": {"done": {"050": 64, "099": 64}}, "plan_nu": 128}, none),
+             # a job saved while jobs had a 'favor' (and named keep_tess only where it was off): its plan holds for the devices
+             # jobs still run on
+             ({**planned, "plan_key": favored("accuracy"), "plan": {"done": {"050": 64, "099": 128}}}, [99]),
+             ({**planned, "keep_tess": True, "plan_key": favored("accuracy"), "plan": {"done": {"050": 64, "099": 128}}}, [99]),
+             ({**planned, "keep_tess": False, "plan_key": favored("accuracy", keep_tess=False), "plan": {"done": {"050": 64, "099": 128}}}, [99]),
+             ({**planned, "plan_key": favored("speed"), "plan": {"done": {"050": 64, "099": 128}}}, both, "stops"),
+             ({**planned, "plan": {"done": {"050": 64, "099": 64}}, "plan_nu": 256}, both, "stops"),
+             ({**planned, "plan": {"done": {"050": 64, "099": 64}}, "grid": 256}, both, "stops")]
+    got = lamina_job([{**base, **c[0]} for c in cases], env)
+    said = []
+    for (change, todo, *stops), g in zip(cases, got):
+        assert g["sims"]["done"]["stale"] == [todo, 2], (change, g["sims"]["done"]["stale"])
+        assert _job_reports.blocked(g["problems"]) == bool(stops), (change, g["problems"])
+        said += [", ".join(k if k.startswith("plan") else f"{k} {v}" for k, v in change.items()) or "nothing changed",
+                 *(f"  {level}: {text}" for level, text in g["problems"])]
+    # the slice replaced for some of the snapshots: the others' point values of it are named, not those of another slice
+    def made_at(plane, *snaps):
+        for n in snaps:
+            (sp / f"snapdir_{n:03d}" / "ps_output.runlog").write_text(
+                f"  run mode   : balanced\nRUNNING: {DEFAULT_COMMAND}\n".replace("p.bin", str(plane)))
+    made_at(sp / "hires_plane_z64.bin", 50, 99)
+    for snaps, of in (([99], "99 alone"), ([50, 99], "both")):
+        g = lamina_job([{**base, "center": "20", "snapshots": snaps}], env)[0]
+        said += [f"center 20, {of}", *(f"  {level}: {text}" for level, text in g["problems"])]
+        assert any("050 move" in text for _, text in g["problems"]) == (snaps == [99]), (snaps, g["problems"])
+    made_at(sp / "hires_plane_z128.bin", 50)
+    g = lamina_job([{**base, "center": "20", "snapshots": [99]}], env)[0]
+    assert not any("050" in text for _, text in g["problems"]), g["problems"]
+    made_at("p.bin", 50, 99)
+    words.say("pipeline: a finished run, and what is changed", said)
+    # two simulations of an adaptive job, one of them up to date: the other's plan alone is needed, and both draw
+    two = {**base, "sims": ["done", "flatsim"], "adaptive": True, "render": True, "plan_key": key, "plan_nu": 64,
+           "plan": {"flatsim": {"004": 64, "017": 64, "033": 64, "067": 64, "099": 64}}}
+    g = lamina_job([two], env)[0]
+    assert not _job_reports.blocked(g["problems"]), g["problems"]
+    ran = [(Path(st["argv"][-1 if len(st["argv"]) == 1 else 1]).name, st["env"].get("SIMS") or st["env"]["LAMINA_SIM"]) for st in g["steps"]]
+    assert ran == [("plot_pointeval.py", "done"), ("run_ps_pipeline.sh", "flatsim"), ("plot_pointeval.py", "flatsim")], ran
+    assert g["steps"][1]["env"]["NU"] == "64" and g["steps"][1]["env"]["SNAPS"] == "4 17 33 67 99", g["steps"][1]["env"]
+    # a simulation without merged snapshots is said to be left out and has no figures to draw, with sizes of their own or one
+    said = []
+    for change in ({"plan": {"done": {"050": 64, "099": 64}, "empty-sim": {}}}, {"adaptive": False}):
+        g = lamina_job([{**two, "sims": ["done", "empty-sim"], **change}], env)[0]
+        drawn = [st["env"]["LAMINA_SIM"] for st in g["steps"] if "LAMINA_SIM" in st["env"]]
+        assert drawn == ["done"], (change, drawn)
+        said.append([*g["problems"]])
+    assert said[0] == said[1], said
+    words.say("pipeline: a simulation without merged snapshots", [f"{level}: {text}" for level, text in said[0]])
+    # the pipeline's own count fails: every snapshot may have to run, and that is said
+    if sys.platform != "win32":
+        broken = TMP / "lamina that fails"
+        broken.write_text("#!/bin/bash\nexit 1\n")
+        broken.chmod(0o755)
+        said = []
+        for name, change in (("one size", {}), ("a plan without one of them", {"adaptive": True, "plan_key": key, "plan": {"done": {"050": 64}}})):
+            g = lamina_job([{**base, **change}], plain_env(TMP, LAMINA_BIN=broken))[0]
+            assert g["sims"]["done"]["stale"] == [both, 2] and not _job_reports.blocked(g["problems"]), (change, g["sims"]["done"], g["problems"])
+            said += [f"{name}: {level}: {text}" for level, text in g["problems"]]
+        words.say("pipeline: the snapshots cannot be counted", said)
+
+
 if __name__ == "__main__":
     make_root()
+    words = AppGolden("py_lamina_pipeline_job_test", TMP)
     check("planes on disk: match, staleness per snapshot, the memory check's step", t_planes)
     check("adaptive plans: one pipeline call and render per plane size", t_adaptive)
-    check("300 random Pipeline jobs: settings, checks, commands, steps, script", t_random)
+    words.check("a finished run: what a change of the settings has it compute, and what is said", t_finished, required=True,
+                windows=None)
+    check("300 random Pipeline jobs: settings, whether they may start, commands, steps, script", t_random)
+    words.check("what the app says of the random jobs", t_words)
     raise SystemExit(summary())

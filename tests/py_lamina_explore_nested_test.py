@@ -2,8 +2,8 @@
 """The figure grid's nested zoom geometry in C++ ('lamina explore nested', src/analysis/explore_nested.*) against
 tests/reference/gui/explore_grid.py: the steps' snake order, a dragged rectangle made a square, a step's region snapped to whole
 cells of its grid (square and oblong grids, a parent narrower than one cell), the plane sampled over a square, the
-regions step by step, the gaps, the squares and lines between the panels and the labels' magnification -- equal, not
-just close, on many random cases.
+regions step by step, the gaps, the squares and lines between the panels -- equal, not just close, on many random cases.
+The panels' labels: tests/golden/app/py_lamina_explore_nested_test.json.
 Usage:  python3 tests/py_lamina_explore_nested_test.py   (needs make lamina; exit 0 = pass)"""
 
 import json
@@ -13,12 +13,14 @@ from pathlib import Path
 
 import numpy as np
 
+from _app_golden import AppGolden
 from _harness import REPO, Skip, check, setup, summary
 
 TMP = Path(setup("lamina_explore_nested_", paths=("python", "tests/reference/gui", "tests"), mpl_agg=True))
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 LAMINA = Path(os.environ.get("LAMINA_BIN") or REPO / "lamina")
 RNG = np.random.default_rng(7)
+words = AppGolden("py_lamina_explore_nested_test", TMP)
 
 
 def nested(reqs):
@@ -108,7 +110,7 @@ def t_sample():
         assert np.array_equal(np.asarray(o).reshape(res, res), want), (r, res)
 
 
-def t_links_labels():
+def t_links():
     eg = EG()
     reqs, wants = [], []
     for _ in range(80):
@@ -131,32 +133,26 @@ def t_links_labels():
         reqs.append({"op": "links", "order": order, "cols": cols, "T": T, "gap": gap,
                      "regions": [None if r is None else list(r) for r in regions]})
         wants.append(eg.grid_zoom_links(req, items, max_tile=T))
-    labels = [((0.25, 0.375, 0, 1), s, n) for s in ("point", "exact", "magnified", "pending", "")
-              for n in (True, False)] + [((0.0, 1 / 2187, 0, 1), "exact", True), ((0.1, 0.7, 0, 1), "", True)]
-    out = nested(reqs + [{"op": "label", "region": list(r), "shown": s, "numbered": n} for r, s, n in labels])
+    out = nested(reqs)
     for o, w in zip(out, wants):
         assert [tuple(x) for x in o["rects"]] == [tuple(x) for x in w["rects"]], (o, w)
         assert [tuple(x) for x in o["lines"]] == [tuple(x) for x in w["lines"]], (o, w)
         assert [tuple(x) for x in o["tiles"]] == [tuple(x) for x in w["tiles"]], (o, w)
         assert (o["T"], o["gap"]) == (w["T"], w["gap"])
-    diff = {"outs": {"a"}, "sims": {"s"}, "quantities": {"q"}, "by_prefix": False}
-    for (r, s, n), o in zip(labels, out[len(reqs):]):
-        it = {"output": None, "zoom_step": 2, "region": r, "zoom_shown": s or None}
-        import explore_grid
-        base = "T"
-        orig = explore_grid.panel_label
-        explore_grid.panel_label = lambda it, diff: base
-        try:
-            want = explore_grid.grid_label(it, diff, numbered=n)
-        finally:
-            explore_grid.panel_label = orig
-        want = want[len(f"3 · {base}") if n else len(base):]
-        assert o == want, (r, s, n, o, want)
+
+
+def t_labels():
+    labels = [((0.25, 0.375, 0, 1), s, n) for s in ("point", "exact", "magnified", "pending", "")
+              for n in (True, False)] + [((0.0, 1 / 2187, 0, 1), "exact", True), ((0.1, 0.7, 0, 1), "", True)]
+    out = nested([{"op": "label", "region": list(r), "shown": s, "numbered": n} for r, s, n in labels])
+    words.say("a step's label", [f"{s or 'no plane yet'}, {r[1] - r[0]:.4g} of the width{', numbered' if n else ''}:{o}"
+                                 for (r, s, n), o in zip(labels, out)])
 
 
 if __name__ == "__main__":
     check("explore nested: order, square, gap", t_order_square_gap)
     check("explore nested: regions on whole cells", t_regions)
     check("explore nested: sampled squares", t_sample)
-    check("explore nested: links and labels", t_links_labels)
+    check("explore nested: links", t_links)
+    words.check("explore nested: the steps' labels", t_labels)
     raise SystemExit(summary())

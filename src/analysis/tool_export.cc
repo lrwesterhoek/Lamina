@@ -309,11 +309,9 @@ int run_export(int argc, char** argv) {
     InputOverrides ov;
     po::options_description opts(
         "lamina export <output> -o <folder> [options]\n\n"
-        "The void catalogue of one output as a table for other programs: <stem>.csv and <stem>.h5, one row per void "
-        "(cell, centre, central contrast, Hessian eigenvalues, BBKS shape, ellipsoid fit, R_eff, the R_v radii, the "
-        "distinct flag, axis directions, the region edge flag and the raw density's -0.8 radii), the units and "
-        "descriptions of the columns and the settings the catalogue was built with. pandas: "
-        "read_csv(path, comment='#').\n\nOptions");
+        "The void catalogue as a table for other programs: <stem>.csv and <stem>.h5, one row per void, with each column's unit "
+        "and description and the catalogue's settings. In pandas: read_csv(path, comment='#').\n\n"
+        "Options");
     opts.add_options()
         ("help,h", "this help")
         ("out,o", po::value(&out), "the folder to write into (made when missing)")

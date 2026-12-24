@@ -11,12 +11,15 @@ from pathlib import Path
 
 import numpy as np
 
+from _app_golden import AppGolden
 from _harness import REPO, Skip, check, setup, summary
 
 TMP = Path(setup("lamina_explore_contours_", paths=("python", "tests/reference/gui", "tests"), mpl_agg=True))
 LAMINA = Path(os.environ.get("LAMINA_BIN") or REPO / "lamina")
 
 import contours as C  # noqa: E402
+
+words = AppGolden("py_lamina_explore_contours_test", TMP)
 
 
 def lamina_view(reqs):
@@ -74,7 +77,7 @@ def t_levels():
             for k in ("mean", "below", "above", "step", "factor"))
         ok = ok and g["factor"] == C.factor(r["detail"], r["field"], r["compare"])
         ok = ok and g["from_stop"] == C.from_stop(r["stop"], r["field"])
-        ok = ok and g["why_not"] == C.why_not(r["field"], r["cmap"], r["compare"])
+        ok = ok and bool(g["why_not"]) == bool(C.why_not(r["field"], r["cmap"], r["compare"]))
         ok = ok and same(g["nice"], C._nice_step(r["raw"]))
         if not ok:
             bad.append((r, g, {k: (v.tolist() if isinstance(v, np.ndarray) else v) for k, v in want.items()}))
@@ -142,7 +145,7 @@ def edge_value(sv, p):
 
 
 def t_lines():
-    """every map kind: levels / colours / tooltip as contours.py; at full resolution every point is the level's
+    """every map kind: levels / colours as contours.py; at full resolution every point is the level's
     crossing of a grid edge, every crossed edge is on exactly one line once, lines step cell to cell"""
     rng = np.random.default_rng(6)
     shapes = [(2, 2), (3, 9), (40, 40), (64, 50), (257, 120), (300, 300)]
@@ -169,8 +172,8 @@ def t_lines():
             continue
         if w is None:
             continue
-        if not same(g["levels"], w["levels"]) or not same(g["colours"], w["colours"]) or g["describe"] != C.describe(w):
-            bad.append((r["field"], r["rows"], "levels/colours/describe", g["describe"], C.describe(w)))
+        if not same(g["levels"], w["levels"]) or not same(g["colours"], w["colours"]):
+            bad.append((r["field"], r["rows"], "levels/colours"))
             continue
         if not same(g["solid"], C.solid_colours(w["levels"], (r["lo"], r["hi"]), r["cmap"]), 1e-15):
             bad.append((r["field"], r["rows"], "solid colours"))
@@ -203,6 +206,16 @@ def t_lines():
                 bad.append((r["field"], r["rows"], r["cols"], li, f"{n} points for {want} crossed edges"))
     assert not bad, json.dumps(bad[:8], default=str)[:3000]
     return f"{len(reqs)} maps, {nlines} lines, {npts} points"
+
+
+def t_words():
+    """Why a map has no contour lines."""
+    no = []
+    for field, cmap, compare in (("density", "tab10", False), ("caustic", "viridis", False), ("streams", "viridis", True)):
+        g = lamina_view([{"op": "level_plan", "field": field, "lo": 0.0, "hi": 3.0, "log": False, "compare": compare, "detail": 0,
+                          "stop": 0.0, "raw": 1.0, "cmap": cmap}])[0]
+        no.append(f"{field}, {cmap}{', compared' if compare else ''}: {g['why_not']}")
+    words.say("a map without lines: why", no)
 
 
 def t_saddles():
@@ -428,8 +441,9 @@ def main():
         raise Skip("./lamina is not built (make lamina)")
     check("the levels of every kind of map, the slider's factor and old stops, why not, round steps "
           "(lamina explore view level_plan == contours.py)", t_levels, required=True)
-    check("contour lines: levels, colours and tooltip as contours.py; every point a level crossing, every crossed "
+    check("contour lines: levels and colours as contours.py; every point a level crossing, every crossed "
           "edge once, image pixels", t_lines, required=True)
+    words.check("the contour lines' tooltip, and why a map has none", t_words, required=True)
     check("saddle cells joined by the asymptotic decider", t_saddles, required=True)
     check("line lengths per level as contourpy's", t_contourpy, required=True)
     check("traced at the screen's resolution: blocks for a whole map, every cell zoomed in", t_resolution,

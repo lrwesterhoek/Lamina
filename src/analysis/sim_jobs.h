@@ -58,15 +58,18 @@ struct TwinSettings : SimJob {
     std::string sim = "TNG300", folder, redshifts = "0", check, monofonic = "monofonIC", gadget = "Gadget4";
     std::string code = "pm";                   // pm (lamina's particle-mesh run), tree (its tree code) or gadget4
     int particles = 624;
-    int boxes = 1;                             // more: a set of boxes of that size with seeds of their own
+    int boxes = 1;                             // more: a box set, each box with its own seed
     std::string keep = "snapshots";            // of a set: what stays of each box ("": the set's own choice)
+    int grid = 0;                              // of a set: its density grid, cells per axis (0: the set's own, or set_grid's)
     bool ics_only = false;
     bool set() const { return boxes > 1; }
     double box_mpc = 0;                        // a run with a size of its own (sim 'custom'), from its folder; not kept
     std::vector<std::string> argv(const std::string& lamina) const;    // without --continue
     std::string folder_problem() const;        // why this run cannot use the folder; '' it can
     bool goes_on() const;                      // a run that stopped is in the folder, and this goes on with it
+    double start() const;                      // the redshift that it starts at
     std::optional<json::object> settings_waiting() const;      // twin.json of this same run, written but not started yet
+    bool ics_made() const;                     // its initial conditions are in the folder: no monofonIC needed (twin_ics.h)
     void add_gadget(std::vector<std::string>& argv) const;
 
     std::string kind() const override { return "twin"; }
@@ -77,10 +80,10 @@ struct TwinSettings : SimJob {
     std::string run_folder() const override;
     static TwinSettings from_dict(const json::object& d);
 };
-// what the run (twin.json) or the set of boxes (set.json) in 'folder' was started with; nullopt: neither is there
+// what the run (twin.json) or the box set (set.json) in 'folder' was started with; nullopt: neither is there
 std::optional<TwinSettings> settings_in(const std::string& folder);
 
-// The set of boxes in 'folder': how many boxes it was asked for and how many have their tables; 0 boxes: no set is there.
+// The box set in 'folder': how many boxes it was asked for and how many have their tables; 0 boxes: no set is there.
 struct SetState {
     int boxes = 0, done = 0;
 };
@@ -119,8 +122,8 @@ bool clusters_known(const std::string& twin);  // lamina zoom --list has been th
 struct QuijoteSettings : SimJob {
     std::string cosmology = "fiducial", realization = "0", into, data_root;
     std::vector<int> snaps = {4};              // to download, by Quijote's numbers (004: z = 0)
-    bool ics = false, delete_source = false;
-    quijote::Download download() const { return quijote::download(cosmology, realization, snaps, ics, into); }
+    bool delete_source = false;
+    quijote::Download download() const { return quijote::download(cosmology, realization, snaps, false, into); }
     std::string sim() const { return quijote::sim_name(cosmology, realization); }
 
     std::string kind() const override { return "quijote"; }
@@ -132,8 +135,9 @@ struct QuijoteSettings : SimJob {
     static QuijoteSettings from_dict(const json::object& d);
 };
 
-// "0, 0.5,1" -> {0, 0.5, 1}; throws std::invalid_argument with words for the user on anything else
-std::vector<double> redshift_list(const std::string& text);
+// "0, 0.5,1" -> {0, 0.5, 1}; throws std::invalid_argument with words for the user on anything else, and on a redshift
+// that is not after 'start', where the simulation begins (0: not looked at)
+std::vector<double> redshift_list(const std::string& text, double start = 0);
 // the same as lamina's --redshifts takes it ("0,0.5,1"); the text without its spaces when it is no list
 std::string redshift_arg(const std::string& text);
 

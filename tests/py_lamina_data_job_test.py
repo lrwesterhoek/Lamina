@@ -2,19 +2,21 @@
 app replaces: the same Data job (downloads and merges) worked out from the same saved settings over the same disk.
   * random: a few hundred random Data jobs over a temp data root whose snapshots, group catalogues, merger trees and
     initial conditions are raw chunks, merged, half merged (a stopped merge's '.partial') or missing, with and
-    without an API key: the checks (names, nothing to do, already merged, no chunks, the disk), the download and
-    merge steps and their order, the byte estimates, what is on disk, the snapshot list, the queue line.
+    without an API key: whether it may start, the download and merge steps and their order, the byte estimates, what
+    is on disk, the snapshot list;
+  * words: what the app says of these jobs, as in tests/golden/app/py_lamina_data_job_test.json (_app_golden.py).
 Usage:  python3 tests/py_lamina_data_job_test.py      (exit 0 = pass; needs ./lamina)"""
 import json
-import math
 import os
 import random
 import subprocess
 from pathlib import Path
 
-from _harness import REPO, Skip, check, setup, summary
+from _app_golden import AppGolden, plain_env
+from _harness import REPO, Skip, check, hide_dtfe_runs, setup, summary
 
 TMP = Path(setup("lamina_djob_", paths=("python", "tests/reference/gui", "tests"), mpl_agg=True))
+hide_dtfe_runs(TMP)                      # a run of the machine's own is not part of these checks
 LAMINA = Path(os.environ.get("LAMINA_BIN") or REPO / "lamina")
 HOME = TMP / "home"
 HOME.mkdir()
@@ -23,27 +25,13 @@ os.environ["USERPROFILE"] = str(HOME)     # (Windows: Path.home() reads this, no
 os.environ.pop("TNG_API_KEY", None)
 os.environ.pop("LAMINA_DATA_ROOT", None)
 
+import _job_reports  # noqa: E402
+import _reference_patches  # noqa: E402
 import runspec as rs  # noqa: E402
 import runspec_data as rd  # noqa: E402
 
+_reference_patches.apply_data()
 ROOT = TMP / "data root"
-
-
-def same(a, b, path="", tol=1e-9):
-    if isinstance(a, bool) or isinstance(b, bool):
-        assert a is b or a == b, (path, a, b)
-    elif isinstance(a, (int, float)) and isinstance(b, (int, float)):
-        assert math.isclose(a, b, rel_tol=tol, abs_tol=tol), (path, a, b)
-    elif isinstance(a, dict) and isinstance(b, dict):
-        assert list(a) == list(b), (path, "keys", list(a), list(b))
-        for k in a:
-            same(a[k], b[k], f"{path}.{k}", tol)
-    elif isinstance(a, list) and isinstance(b, list):
-        assert len(a) == len(b), (path, "length", a, b)
-        for i, (x, y) in enumerate(zip(a, b)):
-            same(x, y, f"{path}[{i}]", tol)
-    else:
-        assert a == b, (path, a, b)
 
 
 def make_root():
@@ -77,35 +65,22 @@ def lamina_job(specs, env):
     if not LAMINA.is_file():
         raise Skip(f"{LAMINA} is not built")
     pr = subprocess.run([str(LAMINA), "job", "data", "--python", rs.PYTHON], input=json.dumps(specs),
-                        capture_output=True, text=True, timeout=120, env={**env, "LAMINA_REPO": str(REPO)})
+                        capture_output=True, text=True, timeout=120, env=env)
     assert pr.returncode == 0, pr.stderr
     return json.loads(pr.stdout)
-
-
-def step_json(st):
-    return {"label": st.label, "argv": st.argv, "env": st.env, "tee": st.tee, "after": st.after, "line": st.line()}
 
 
 def py_report(d):
     s = rd.DataSpec.from_dict(dict(d))
     todo = s._todo()
-    return {"dict": s.to_dict(), "problems": [list(p) for p in s.problems()], "steps": [step_json(st) for st in s.steps()],
+    return {"dict": s.to_dict(), "problems": [list(p) for p in s.problems()], "steps": [_job_reports.step_json(st) for st in s.steps()],
             "stale_partials": [str(p) for p in s.stale_partials()], "download_bytes": list(s.download_bytes()),
             "summary": rs.job_summary("data", s), "data_snapshots": rd.data_snapshots(s.sim_path()),
             "states": {str(n): st for n, st in todo["states"].items()}, "sim_state": rd.sim_state(s.sim_path())}
 
 
 def compare(specs):
-    got = lamina_job(specs, dict(os.environ))
-    assert len(got) == len(specs)
-    for d, g in zip(specs, got):
-        want = py_report(d)
-        try:
-            assert list(g) == list(want), ("report keys", list(g), list(want))
-            for k in want:
-                same(g[k], want[k], k)
-        except AssertionError as e:
-            raise AssertionError(f"spec {json.dumps(d)}: {e}") from None
+    _job_reports.compare("data", specs, lamina_job(specs, {**os.environ, "LAMINA_REPO": str(REPO)}), py_report)
 
 
 def random_spec(rng):
@@ -125,14 +100,58 @@ def random_spec(rng):
     return d
 
 
+def random_jobs(seed, n):
+    rng = random.Random(seed)
+    return [random_spec(rng) for _ in range(n)]
+
+
 def t_random():
-    rng = random.Random(4242)
-    compare([random_spec(rng) for _ in range(300)])
+    compare(random_jobs(4242, 300))
+
+
+def t_missing_only():
+    """Only what is missing is downloaded: a snapshot, a group catalogue or initial conditions that are there whole are only
+    merged, and a job that downloads nothing needs no API key; one with a chunk missing or cut short is downloaded first."""
+    import h5py
+    sp = ROOT / "TNG300" / "TNG300-2-Dark"
+
+    def chunks(folder, name, n, of, count):
+        (sp / folder).mkdir(parents=True, exist_ok=True)
+        for k in range(n):
+            with h5py.File(sp / folder / f"{name}.{k}.hdf5", "w") as h:
+                h.create_group("Header").attrs[count] = of
+                h["x"] = [0.0] * 2000
+        return sp / folder / f"{name}.{n - 1}.hdf5"
+    chunks("snapdir_008", "snap_008", 2, 2, "NumFilesPerSnapshot")
+    chunks("snapdir_013", "snap_013", 1, 4, "NumFilesPerSnapshot")
+    cut = chunks("snapdir_017", "snap_017", 2, 2, "NumFilesPerSnapshot")
+    cut.write_bytes(cut.read_bytes()[:-3000])
+    chunks("groups_008", "fof_subhalo_tab_008", 1, 1, "NumFiles")
+    with h5py.File(sp / "ics.hdf5", "w") as h:
+        h["x"] = [0.0]
+    d = {"data_root": str(ROOT), "sim": "TNG300-2-Dark"}
+    both = {f"{a}_{what}": True for what in ("snapshots", "groupcats") for a in ("download", "merge")}
+    jobs = [{**d, "snapshots": [8]}, {**d, "snapshots": [13]}, {**d, "snapshots": [17]}, {**d, "snapshots": [8, 13, 17]},
+            {**d, "snapshots": [8], **both}, {**d, "snapshots": [8, 13], **both},
+            {**d, "download_ics": True, "convert_ics": True}, {**d, "download_trees": True, "merge_trees": True}]
+    compare(jobs)
+    got = lamina_job(jobs, plain_env(TMP))
+    steps = [[" ".join(st["label"].split()) for st in r["steps"]] for r in got]
+    assert steps[:4] == [["merge snapshots 8"], ["download snapshots 13", "merge snapshots 13"], ["download snapshots 17", "merge snapshots 17"],
+                         ["download snapshots 13 17", "merge snapshots 8 13 17"]], steps
+    asked = [any("API key" in text for _, text in r["problems"]) for r in got]
+    assert asked == [False, True, True, True, False, True, False, True], asked
+
+
+def t_words():
+    _job_reports.say_jobs(words, "data", lamina_job(random_jobs(4242, 300), plain_env(TMP)))
+    key = plain_env(TMP, TNG_API_KEY="k")
+    words.messages("data: checks, with an API key", (f"{level}: {text}" for r in lamina_job(random_jobs(4242, 300), key) for level, text in r["problems"]),
+                   beside="data: checks")
 
 
 def t_api_key():
-    rng = random.Random(99)
-    specs = [random_spec(rng) for _ in range(60)]
+    specs = random_jobs(99, 60)
     key = HOME / ".tng_api_key"
     key.write_text("secret\n")
     try:
@@ -155,6 +174,9 @@ def t_api_key():
 
 if __name__ == "__main__":
     make_root()
-    check("300 random Data jobs: checks, download and merge steps, byte estimates, disk state, queue line", t_random)
+    words = AppGolden("py_lamina_data_job_test", TMP)
+    check("300 random Data jobs: whether they may start, download and merge steps, byte estimates, disk state", t_random)
     check("the API key: none, a key file, an empty or set TNG_API_KEY", t_api_key)
+    check("only what is missing is downloaded, and only then a key is needed", t_missing_only)
+    words.check("what the app says of the random jobs, with and without an API key", t_words)
     raise SystemExit(summary())

@@ -5,11 +5,13 @@
 // r / R_v) and the linear-theory v_r of each bin's stacked density. One HDF5 table (-o) holds it all; the figure is
 // drawn from it. --overlay adds the stack of one R bin in the voids' own Hubble flow with its linear theory, v_r / v_lin
 // and the interior single-stream fractions (plot_void_profile_evolution.evolution); --restack TABLE re-derives the
-// stacks, fits and overlay from the per-void profiles an earlier run saved, without the grids.
+// stacks, fits and overlay from the per-void profiles an earlier run saved, without the grids; --reuse TABLE does so by
+// itself where that table was measured from these very grids with these settings, and measures again where not.
 #include <algorithm>
 #include <array>
 #include <cmath>
 #include <cstdio>
+#include <ctime>
 #include <iostream>
 #include <string>
 #include <vector>
@@ -19,6 +21,7 @@
 #include "cli.h"
 #include "grid_input.h"
 #include "npstats.h"
+#include "proc.h"
 #include "spectral.h"
 #include "table_io.h"
 #include "tools.h"
@@ -152,6 +155,73 @@ Overlay overlay_of(const Measured& m, double lo, double hi, int n_boot, int min_
     return o;
 }
 
+// What the per-void profiles depend on, for --reuse: this program, the grid files read (size and time of the last change,
+// taken before they are read), the frame and the header's values, the options of the catalogue and of the shells. '' where
+// that cannot be told: a stack of slices, a file without a stamp or one changed under two seconds ago (some disks keep whole
+// seconds: another change within the same one would go unseen).
+struct Origin {
+    std::string text;
+    int64_t newest_ns = 0;        // the last change of any grid file
+};
+Origin origin_of(const OutputInput& in, const CatalogueOptions& o, const std::string& measured) {
+    Origin g;
+    if (in.kind != "grids") return g;
+    std::string t = "1;" + measured;
+    auto num = [&](const char* name, double v) {
+        char b[64];
+        std::snprintf(b, sizeof b, ";%s=%.17g", name, v);
+        t += b;
+    };
+    auto file = [&](const std::string& path) {
+        const FileStamp st = file_stamp(path);
+        t += ";" + path + ":" + std::to_string(st.size) + ":" + std::to_string(st.mtime_ns);
+        return st;
+    };
+    if (!file(self_exe_path()).ok()) return g;
+    const int64_t now = int64_t(std::time(nullptr)) * 1'000'000'000;
+    for (const char* field : {"density", "velocity", "streams", "hidden_streams"}) {
+        const std::string path = in.field_path(field);
+        t += std::string(";") + field;
+        if (path.empty()) continue;
+        const FileStamp st = file(path);
+        if (!st.ok() || st.mtime_ns > now - 2'000'000'000) return g;
+        g.newest_ns = std::max(g.newest_ns, st.mtime_ns);
+    }
+    num("n", double(in.n)), num("bytes", in.bytes), num("cell", in.frame.cell_mpc), num("box", in.full_box_mpc);
+    for (double lo : in.frame.lo_mpc) num("lo", lo);
+    num("box_known", in.box_known), num("rho_bar", in.rho_bar), num("z", in.redshift);
+    t += ";" + in.sim + ";" + in.snap + ";" + in.method + ";" + in.prefix;
+    std::string source;
+    const theory::Cosmo c = theory::snapshot_cosmology(in.root, &source);
+    num("h", c.h), num("Om", c.omega_m), num("OL", c.omega_l), num("Ob", c.omega_b), num("s8", c.sigma8), num("ns", c.n_s);
+    num("w0", c.de.w0), num("wa", c.de.wa), num("curvature", c.curvature);
+    t += ";" + source;
+    num("smooth_mpc", o.smooth_mpc), num("smooth_cells", o.smooth_cells), num("footprint", o.footprint);
+    num("coarsen", o.coarsen), num("python", o.python);
+    t += ";" + void_gate(o) + ";" + o.smoothing;
+    g.text = t;
+    return g;
+}
+std::string stamp_text(const std::string& path) {
+    const FileStamp st = file_stamp(path);
+    return st.ok() ? std::to_string(st.size) + ":" + std::to_string(st.mtime_ns) : "";
+}
+// '': the table's per-void profiles are what measuring now would give; else why not
+std::string not_current(const std::string& path, const Origin& now, int coarsen) {
+    if (now.text.empty()) return "the grids cannot be told from others";
+    const FileStamp own = file_stamp(path);
+    if (!own.ok()) return "there is no such table";
+    const TableReader t(path);
+    if (!h5::has_attr(t.id(), "made_from") || t.attr_str("format") != "lamina-void-profiles-1") return "it does not say what it was made from";
+    if (t.attr_str("made_from") != now.text) return "it was made from other grids, with other settings or by another program";
+    if (own.mtime_ns <= now.newest_ns) return "it is older than the grids";
+    if (t.attr_i64("profile_coarsen") != 1 || t.attr_i64("catalogue_coarsen") != std::max(1, coarsen))
+        return "it was measured on block averages for want of memory";
+    const std::string stamp = stamp_text(t.attr_str("catalogue"));
+    if (stamp.empty() || stamp != t.attr_str("catalogue_stamp")) return "its void catalogue is gone or was built again";
+    return "";
+}
+
 }  // namespace
 
 int run_profiles(int argc, char** argv) {
@@ -161,30 +231,31 @@ int run_profiles(int argc, char** argv) {
     uint64_t seed = 0;
     bool keep_overlaps = false;
     std::vector<double> edges, overlay;
-    std::string restack;
+    std::string restack, reuse;
     CatalogueOptions o;
     InputOverrides ov;
     po::options_description opts(
         "lamina profiles <output> -o <table.h5> [options]\n\n"
-        "Void-centred stacked profiles of one output: around each distinct well-resolved void, the shell means of the "
-        "density (rho/rho_bar), the radial velocity (km/s, positive = outflow) and the single-stream fraction at r / R, "
-        "stacked in bins of R with 16/84% bootstrap bands, the HSW (2014) fit of each bin and its linear-theory v_r. "
-        "<output> is a grid set's root, its density file or a snapshot folder; its void catalogue is reused or built "
-        "(lamina voids).\n\nOptions");
+        "The density, radial velocity and single-stream fraction around the voids, stacked in bins of their radius, with HSW "
+        "(2014) fits and linear theory. <output> is a grid set's root ('<folder>/<prefix>'), its density file or a snapshot "
+        "folder.\n\n"
+        "Options");
     opts.add_options()
         ("help,h", "this help")
         ("out,o", po::value(&out), "the table to write (HDF5)")
-        ("sample", po::value(&sample), "resolved (default): the well-resolved voids; deep: those also deeper than the deep-void threshold")
-        ("radius", po::value(&radius), "the radius the shells and bins are in: r_v (default, the measured one) or r_eff (the ellipsoid's)")
+        ("sample", po::value(&sample), "resolved (default) or deep (also below the deep-void threshold)")
+        ("radius", po::value(&radius), "r_v (default, the measured radius) or r_eff (the ellipsoid's)")
         ("definition", po::value(&definition), "which R_v: crossing (default), delta08 or ridge")
         ("keep-overlaps", po::bool_switch(&keep_overlaps), "stack every void of the sample, not only the distinct ones")
-        ("edges", po::value(&edges)->multitoken(), "radius bin edges in Mpc (default in smoothing lengths: R_v 0, 2.5, 3.5, 5; R_eff 0, 5, 6, 7; and the wrap cap L/6)")
+        ("edges", po::value(&edges)->multitoken(), "radius bin edges in Mpc (default: a few smoothing lengths)")
         ("points", po::value(&points), "points per shell (default 400)")
         ("n-boot", po::value(&n_boot), "bootstrap resamples for the bands (default 200)")
         ("seed", po::value(&seed), "the bootstrap's random seed (default 0)")
         ("min-count", po::value(&min_count), "voids a radius bin needs to be stacked (default 5)")
-        ("overlay", po::value(&overlay)->multitoken(), "LO HI: also the stack of the voids with R in [LO, HI) Mpc in their own Hubble flow, with linear theory, v_r / v_lin and interior single-stream fractions")
-        ("restack", po::value(&restack), "TABLE: re-derive the stacks, fits and overlay from the per-void profiles of an earlier table (no grids, no catalogue)")
+        ("overlay", po::value(&overlay)->multitoken(), "LO HI: also the stack of the voids of LO to HI Mpc in their own Hubble "
+                                                       "flow, with linear theory")
+        ("restack", po::value(&restack), "TABLE: make the stacks and fits again from an earlier table's profiles")
+        ("reuse", po::value(&reuse), "TABLE: take from this earlier table the profiles measured from the same grids with the same settings")
         ("threads", po::value(&threads), "threads (default: all cores)");
     add_catalogue_options(opts, o, ov, estimator, box_mpc);
     po::options_description hidden;
@@ -226,18 +297,37 @@ int run_profiles(int argc, char** argv) {
         CatalogueResult cr;
         int kp = 1;
         int64_t n_grid = 0, n_no_radius = 0, n_overlapping = 0;
+        Origin origin;
+        std::string kept;                  // the earlier table whose profiles are taken
         if (!restack.empty()) {
+            if (!reuse.empty()) return say("lamina profiles: give --restack or --reuse, not both"), 2;
             if (vm.count("radius") || vm.count("sample") || vm.count("definition") || keep_overlaps || vm.count("points"))
                 return say("lamina profiles: --restack keeps the earlier table's voids and shells: no --radius, --sample, "
                            "--definition, --keep-overlaps or --points"), 2;
             m = read_back(restack);
             radius = m.radius;
+            kept = restack;
         } else {
         in = find_output(path, ov);
         if (in.dim != 3 || !in.frame.periodic) {
             say("lamina profiles: " + in.root + ": the profiles need a periodic 3D box");
             return 1;
         }
+        origin = origin_of(in, o, sample + ";" + radius + ";" + definition + ";" + (keep_overlaps ? "all" : "distinct") + ";" +
+                                      std::to_string(points));
+        if (!reuse.empty()) {
+            std::string why;
+            try {
+                why = not_current(reuse, origin, o.coarsen);
+                if (why.empty()) m = read_back(reuse), kept = reuse;
+            } catch (const std::exception& e) {
+                why = e.what(), m = Measured{}, kept.clear();
+            }
+            say("lamina profiles: " + reuse + (why.empty() ? " was measured from these grids with these settings: its profiles are taken"
+                                                           : ": measured again (" + why + ")"));
+        }
+        }
+        if (kept.empty()) {
         try {
             cr = catalogue_for(in, o, "lamina profiles", say);
         } catch (const CatalogueRefused& e) {
@@ -270,7 +360,7 @@ int run_profiles(int argc, char** argv) {
         const double bytes = 4.0 + (has_vel ? 12.0 : 0.0) + (has_single ? 4.0 : 0.0);
         kp = blocks_that_fit(in, o, bytes);
         if (!kp) {
-            say("lamina profiles: " + in.root + ": the profile grids do not fit in 60% of the RAM; give --memory-gb");
+            say("lamina profiles: " + in.root + ": the profile grids do not fit in " + plan_room_text(o) + ": give a larger --memory-gb");
             return 1;
         }
         const double cell = in.frame.cell_mpc * kp;
@@ -363,16 +453,18 @@ int run_profiles(int argc, char** argv) {
         Overlay ov_st;
         if (!overlay.empty()) ov_st = overlay_of(m, overlay[0], overlay[1], n_boot, min_count);
         TableWriter tw(out);
-        if (!restack.empty()) {
-            const TableReader src(restack);
-            tw.copy_attrs_from(src.id());
-            tw.attr("restacked_from", restack);
+        if (!kept.empty()) {
+            const TableReader src(kept);
+            tw.copy_attrs_from(src.id(), {"overlay_count", "restacked_from"});   // (of the earlier table's own stacks)
+            if (!restack.empty()) tw.attr("restacked_from", restack);
             theory::write_cosmology(tw, m.cosmo, m.cosmo_source);
         } else {
         const VoidCatalogue& cat = cr.cat;
         tw.attr("format", "lamina-void-profiles-1");
         tw.attr("output", in.root);
+        tw.attr("made_from", origin.text);         // (--reuse)
         tw.attr("catalogue", cr.file);
+        tw.attr("catalogue_stamp", stamp_text(cr.file));
         tw.attr("rules", o.python ? "python" : "default");
         tw.attr("sample", sample);
         tw.attr("radius", radius);
@@ -494,15 +586,15 @@ int run_profiles(int argc, char** argv) {
         std::string counts;
         for (size_t i = 0; i < nbin; i++)
             counts += (i ? ", " : "") + fmt_g(edges[i], 3) + "-" + fmt_g(edges[i + 1], 3) + " Mpc: " + std::to_string(st.count[i]);
-        if (!restack.empty()) {
-            say("lamina profiles: " + std::to_string(np_) + " voids restacked from " + restack + "; per " + radius +
+        if (!kept.empty()) {
+            say("lamina profiles: " + std::to_string(np_) + " voids restacked from " + kept + "; per " + radius +
                 " bin: " + counts + (overlay.empty() ? "" : ", overlay: " + std::to_string(ov_st.st.count[0])) + " -> " + out);
             return 0;
         }
         say("lamina profiles: " + std::to_string(np_) + " " + (keep_overlaps ? "" : "distinct ") + sample +
             " voids profiled in r/" + radius + " (" + std::to_string(n_no_radius) + " without that radius, " +
             std::to_string(n_overlapping) + " overlapping a deeper one, " + std::to_string(prof.dropped) +
-            " dropped by the wrap rule); per " + radius + " bin: " + counts + " -> " + out);
+            " too large for the box); per " + radius + " bin: " + counts + " -> " + out);
         return 0;
     } catch (const std::exception& e) {
         say("lamina profiles: " + (restack.empty() ? path : restack) + ": " + e.what());

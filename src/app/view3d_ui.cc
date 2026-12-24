@@ -13,6 +13,7 @@
 #include <cstdio>
 #include <numeric>
 #include <sstream>
+#include <thread>
 
 #include "../analysis/explore_view.h"
 #include "volume_rhi.h"
@@ -20,9 +21,11 @@
 namespace lamina::app {
 
 namespace vol = explore::vol;
+namespace scene = explore::scene;
 
 namespace {
 const QColor kBg(26, 27, 31);                // the 3D view's background: white outlines read on it
+const std::array<float, 3> kBack{26 / 255.f, 27 / 255.f, 31 / 255.f};       // the same, for a preset's fog
 const QColor kSelected(255, 196, 64);
 const QColor kHovered(120, 220, 255);
 const QColor kEdge(12, 12, 14);              // the dark edge under an outline: it reads over a bright plane
@@ -32,7 +35,10 @@ const QColor kAxis[3] = {QColor(235, 95, 85), QColor(110, 205, 105), QColor(95, 
 constexpr double kFastScale = 0.5;           // while turning: a picture this size of the widget (adapted on the GPU)
 constexpr double kSharpCellPx = 3.0;         // the settled picture: no finer than this many device pixels a cell
 constexpr double kTurnBudgetMs = 20.0;       // the GPU: a turning frame's drawing, at most
+constexpr double kSharpSavePx = 4500;        // a saved preset: drawn at up to twice its pixels, no larger than this
+constexpr double kSharpBudgetMs = 250.0;     // the GPU: a preset's settled picture at twice the screen's pixels, at most
 constexpr size_t kCrowdVoids = 40;           // more voids (not a close-up): faint fills and dots
+constexpr int kQuickLayers = 4;              // the CPU's turning picture of a preset: its surfaces per pixel
 constexpr double kCrowdDotPx = 1.8;
 constexpr double kCrowdTuned = 250;
 int crowd_fill(const std::string& style) { return style == "volume" ? 8 : 20; }
@@ -81,7 +87,7 @@ bool has_zero(const std::vector<uint8_t>& q) { return std::find(q.begin(), q.end
 
 bool Transfer3D::operator==(const Transfer3D& o) const {
     if (lo != o.lo || hi != o.hi || opacity != o.opacity || cmap != o.cmap || symmetric != o.symmetric ||
-        gamma != o.gamma || shade != o.shade || shells.size() != o.shells.size())
+        gamma != o.gamma || shade != o.shade || colours != o.colours || shells.size() != o.shells.size())
         return false;
     for (size_t i = 0; i < shells.size(); i++) {
         const auto &a = shells[i], &b = o.shells[i];
@@ -149,6 +155,7 @@ void View3D::set_volume(std::shared_ptr<const vol::Prepared> p, const v3::V3& lo
         occ_of_ = nullptr;
     }
     prep_ = std::move(p);
+    if (!prep_) set_shapes(nullptr);
     gpu_pic_ = QImage(), quick_pic_ = QImage(), sharp_pic_ = QImage();
     gpu_key_.clear(), quick_key_.clear(), sharp_key_.clear();
     stop_job();
@@ -175,13 +182,25 @@ void View3D::set_surfaces(std::shared_ptr<const vol::Surfaces> s) {
     update();
 }
 
+void View3D::set_shapes(std::shared_ptr<const explore::scene::Scene> s) {
+    if (s == shapes_) return;
+    shapes_ = std::move(s);
+    timed_ = nullptr;
+    tf_serial_++;
+    if (VolumeGpu* g = VolumeGpu::get()) g->set_scene(shapes_);
+    update();
+}
+
 void View3D::make_table() {
     if (!tf_) return;
     tf_serial_++;
     const auto& t = *tf_;
-    const auto& lut = explore::lut(t.cmap);
-    std::vector<std::array<uint8_t, 3>> colours(256);
-    for (int i = 0; i < 256; i++) colours[size_t(i)] = {lut[size_t(3 * i)], lut[size_t(3 * i + 1)], lut[size_t(3 * i + 2)]};
+    std::vector<std::array<uint8_t, 3>> colours = t.colours;
+    if (colours.size() != 256) {
+        const auto lut = explore::lut_over(t.cmap, t.lo, t.hi);
+        colours.resize(256);
+        for (int i = 0; i < 256; i++) colours[size_t(i)] = {lut[size_t(3 * i)], lut[size_t(3 * i + 1)], lut[size_t(3 * i + 2)]};
+    }
     std::vector<double> levels = prep_ ? prep_->levels : std::vector<double>(vol::kLevels, 0.0);
     table_ = vol::march_table(levels, t.lo, t.hi, t.opacity, colours, t.symmetric, t.gamma, t.shells);
     if (VolumeGpu* g = VolumeGpu::get()) g->set_table(table_);
@@ -290,11 +309,17 @@ QImage View3D::render_at(double k) {
     QImage img(int(std::lround(w * k)), int(std::lround(h * k)), QImage::Format_ARGB32_Premultiplied);
     img.setDevicePixelRatio(k);
     img.fill(kBg);
-    const double keep = save_ratio;
+    const double keep = save_ratio, ms = last_volume_ms_;
     save_ratio = k;
     fast_ = false;
+    // the screen's picture put aside: a saved one is drawn at its own size
+    QImage pic = std::exchange(gpu_pic_, QImage());
+    std::string key = std::exchange(gpu_key_, std::string());
     render(&img);
     save_ratio = keep;
+    gpu_pic_ = std::move(pic), gpu_key_ = std::move(key), last_volume_ms_ = ms;
+    if (VolumeGpu* g = shapes_ ? VolumeGpu::get() : nullptr)
+        g->shrink_scene(int(std::lround(cam.width * sharp_ratio())), int(std::lround(cam.height * sharp_ratio())));
     return img;
 }
 
@@ -306,6 +331,8 @@ double View3D::ratio() const {
 
 double View3D::sharp_ratio() const {
     const double r = ratio();
+    if (shapes_ && save_ratio > 0) return r * std::clamp(kSharpSavePx / (r * double(std::max({cam.width, cam.height, 1}))), 1.0, 2.0);
+    if (shapes_) return r < 1.5 ? 2 * r : r;     // the shapes' edges: two picture pixels a screen pixel, at least
     if (!prep_ || save_ratio > 0) return r;
     double cell = 1e300;
     for (int a = 0; a < 3; a++) cell = std::min(cell, (hi_[size_t(a)] - lo_[size_t(a)]) / double(prep_->shape[size_t(a)]));
@@ -315,7 +342,7 @@ double View3D::sharp_ratio() const {
 
 std::string View3D::view_key() const {
     char b[512];
-    std::snprintf(b, sizeof b, "%p|%d|%.17g|%.17g|%.17g|%.17g|%.17g|%.17g|%d|%d|%d", static_cast<const void*>(prep_.get()),
+    std::snprintf(b, sizeof b, "%.3f|%p|%d|%.17g|%.17g|%.17g|%.17g|%.17g|%.17g|%d|%d|%d", devicePixelRatioF(), static_cast<const void*>(prep_.get()),
                   tf_serial_, cam.yaw, cam.pitch, cam.scale, cam.target[0], cam.target[1], cam.target[2], cam.width,
                   cam.height, cam.perspective ? 1 : 0);
     return b;
@@ -329,6 +356,13 @@ void View3D::gpu_failed(const std::string& why) {
     gpu_pic_ = QImage();
     gpu_key_.clear();
     update();
+}
+
+// the processor draws instead: why goes to the log, once
+void View3D::cpu_draws(const std::string& why) {
+    if (!gpu_note_.empty()) return;
+    std::fprintf(stderr, "3D view: the CPU draws the volume (%s)\n", why.c_str());
+    gpu_note_ = why;
 }
 
 void View3D::upload_tick() {
@@ -354,11 +388,15 @@ QImage View3D::gpu_picture(bool& pending) {
     pending = false;
     VolumeGpu* g = VolumeGpu::get();
     if (!g || !prep_) {
-        if (!g && gpu_note_.empty()) gpu_note_ = VolumeGpu::why_not();
+        if (!g) cpu_draws(VolumeGpu::why_not());
         return {};
     }
     if (!g->fits(prep_->shape)) {
-        gpu_note_ = "the volume is larger than the GPU's " + std::to_string(g->max_side()) + "³ textures";
+        cpu_draws("the volume is larger than the GPU's " + std::to_string(g->max_side()) + "³ textures");
+        return {};
+    }
+    if (shapes_ && shapes_ == not_on_gpu_.first) {
+        gpu_note_ = not_on_gpu_.second;
         return {};
     }
     gpu_note_.clear();
@@ -368,21 +406,58 @@ QImage View3D::gpu_picture(bool& pending) {
                 stop_job();
                 g->set_table(table_);
                 g->set_surfaces(surfaces_ ? *surfaces_ : vol::Surfaces{});
+                g->set_scene(shapes_);
                 g->begin_upload(prep_);
             }
-            upload_.start();
-            pending = true;
-            return {};
+            if (!upload_.isActive()) upload_.start();        // (started again by every paint, it would never fire)
+            if (save_ratio <= 0) {
+                pending = true;
+                return {};
+            }
+            while (!g->upload_step(0.2)) std::this_thread::sleep_for(std::chrono::milliseconds(2));      // a file: not without it
+            upload_.stop();
+            update();                            // (the screen's own picture is still to be drawn)
         }
         const bool half = fast_ && g->ready(prep_->key, true);
-        const double scale = fast_ ? std::min(turn_scale_, ratio()) : sharp_ratio();
+        const double ratio_of_screen = std::max(1.0, devicePixelRatioF());
+        double scale = fast_ ? std::min(turn_scale_, ratio()) : sharp_ratio();
+        const bool try_sharp = shapes_ && !fast_ && !sharp_fits_ && save_ratio <= 0 && scale > ratio();
+        if (try_sharp) scale = ratio();        // a preset: sharper than the screen only where that is quick
         char sc[32];
         std::snprintf(sc, sizeof sc, "%.3f", scale);
         const std::string key = std::string("gpu|") + (fast_ ? "turn" : "full") + (half ? "half|" : "|") +
                                 (fast_ ? std::string(sc) + "|" : "") + view_key();
         if (gpu_key_ == key && !gpu_pic_.isNull()) return gpu_pic_;
-        const int w = std::max(1, int(std::lround(cam.width * scale))), h = std::max(1, int(std::lround(cam.height * scale)));
-        gpu_pic_ = g->render(cam, lo_, hi_, w, h, half, tf_->shade, false);
+        auto draw = [&](double k) {
+            const int w = std::max(1, int(std::lround(cam.width * k))), h = std::max(1, int(std::lround(cam.height * k)));
+            return shapes_ ? g->render_scene(cam, lo_, hi_, w, h, half, tf_->shade, false, kBack, fast_)
+                           : g->render(cam, lo_, hi_, w, h, half, tf_->shade, false);
+        };
+        while (true) {
+            try {
+                gpu_pic_ = draw(scale);
+                break;
+            } catch (const PresetFailed& e) {    // no room for a picture this large, or not at all
+                if (scale > ratio_of_screen) scale = std::max(ratio_of_screen, scale / 2);
+                else {
+                    not_on_gpu_ = {shapes_, e.what()};
+                    gpu_note_ = e.what();
+                    return {};
+                }
+            }
+        }
+        if (try_sharp && timed_ != shapes_.get()) {          // (a scene's first frame also makes the shaders and sends the shapes)
+            gpu_pic_ = draw(scale);
+            timed_ = shapes_.get();
+        }
+        if (try_sharp && g->last_ms() * std::pow(sharp_ratio() / scale, 2) < kSharpBudgetMs) {
+            try {
+                gpu_pic_ = draw(sharp_ratio());
+                sharp_fits_ = true;
+            } catch (const PresetFailed&) {      // (no room: the one above)
+            }
+        }
+        if (shapes_ && !fast_ && save_ratio <= 0 && g->last_ms() > 1.5 * kSharpBudgetMs) sharp_fits_ = false;
         gpu_key_ = fast_ ? key : "gpu|full|" + view_key();
         if (fast_) {                           // the turning frames kept within the budget
             last_turn_ms_ = g->last_ms();
@@ -390,7 +465,7 @@ QImage View3D::gpu_picture(bool& pending) {
             else if (last_turn_ms_ < kTurnBudgetMs * 0.5) turn_scale_ = std::min(ratio(), turn_scale_ * 1.15);
         } else {
             last_volume_ms_ = g->last_ms();
-            if (on_volume_drawn) QTimer::singleShot(0, this, [this] { if (on_volume_drawn) on_volume_drawn(); });
+            if (on_volume_drawn && save_ratio <= 0) QTimer::singleShot(0, this, [this] { if (on_volume_drawn) on_volume_drawn(); });
         }
         return gpu_pic_;
     } catch (const std::exception& e) {
@@ -416,7 +491,10 @@ QImage View3D::quick_picture() {
     const int w = std::max(1, int(std::lround(cam.width * kFastScale))), h = std::max(1, int(std::lround(cam.height * kFastScale)));
     const auto p = vol::march_params(cam, lo_, hi_, shape, w, h, table_, has_zero(q), tf_->shade, false, surfaces_.get());
     const auto* region = surfaces_ && !surfaces_->region.empty() ? &surfaces_->region : nullptr;
-    quick_pic_ = to_image(vol::raymarch_cpu(q.data(), *quick_occ_, table_, p, w, h, nullptr, region), w, h);
+    quick_pic_ = to_image(shapes_ ? scene::draw_cpu(*shapes_, {q.data(), quick_occ_.get(), &table_}, p,
+                                                    scene::view_of(cam, *shapes_, w, h, kBack), w, h, true, kQuickLayers)
+                                  : vol::raymarch_cpu(q.data(), *quick_occ_, table_, p, w, h, nullptr, region),
+                          w, h);
     quick_key_ = key;
     return quick_pic_;
 }
@@ -434,8 +512,10 @@ void View3D::start_job(const std::string& key, double r) {
                                      tf_->shade, false, surfaces_.get());
     auto occ = fine_occ_;
     auto surfaces = surfaces_;
+    auto shapes = shapes_;
+    const auto view = shapes ? scene::view_of(cam, *shapes, w, h, kBack) : scene::View{};
     Job* raw = job.get();
-    job->thread = std::thread([this, raw, prep, table, p, w, h, occ, surfaces]() mutable {
+    job->thread = std::thread([this, raw, prep, table, p, w, h, occ, surfaces, shapes, view]() mutable {
         try {
             const auto t0 = std::chrono::steady_clock::now();
             if (!occ) {
@@ -443,7 +523,8 @@ void View3D::start_job(const std::string& key, double r) {
                 occ = std::make_shared<std::vector<uint8_t>>(vol::occupancy(prep->q->data(), prep->shape, nb));
             }
             const auto* region = surfaces && !surfaces->region.empty() ? &surfaces->region : nullptr;
-            auto px = vol::raymarch_cpu(prep->q->data(), *occ, table, p, w, h, &raw->progress, region);
+            auto px = shapes ? scene::draw_cpu(*shapes, {prep->q->data(), occ.get(), &table}, p, view, w, h, false, 0, &raw->progress)
+                             : vol::raymarch_cpu(prep->q->data(), *occ, table, p, w, h, &raw->progress, region);
             raw->result = to_image(px, w, h);
             raw->ms = 1e3 * std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
             raw->done = true;
@@ -470,7 +551,13 @@ void View3D::draw_volume(QPainter& p) {
     if (img.isNull() && !pending && !fast_) {    // the CPU: its settled picture, drawn on a thread
         const std::string key = "sharp|" + view_key();
         if (sharp_key_ == key && !sharp_pic_.isNull()) img = sharp_pic_;
-        else if (!job_ || job_->key != key) start_job(key, sharp_ratio());
+        else {
+            if (!job_ || job_->key != key) start_job(key, shapes_ || save_ratio > 0 ? std::max(1.0, devicePixelRatioF()) : sharp_ratio());
+            if (save_ratio > 0) {                // a file: the settled picture, not the quick one
+                if (job_->thread.joinable()) job_->thread.join();
+                if (job_->done) img = job_->result;
+            }
+        }
     }
     if (img.isNull()) img = quick_picture();
     if (img.isNull()) return;
@@ -920,16 +1007,13 @@ void View3D::draw_scale(QPainter& p) {
     const double px = length * cam.scale;
     if (!(8 <= px && px <= width() - 40)) return;
     const QFontMetrics fm(p.font());
-    char b[64];
-    std::snprintf(b, sizeof b, "%g Mpc", length);
-    QString label = b;
+    QString label = QString("%1 %2").arg(length).arg(unit);
     if (cam.perspective) {
         const auto eye = cam.eye();
         bool inside = has_window_;
         for (int a = 0; a < 3; a++) inside = inside && eye[size_t(a)] >= lo_[size_t(a)] && eye[size_t(a)] <= hi_[size_t(a)];
         if (inside) {
-            std::snprintf(b, sizeof b, " at %.3g Mpc ahead", cam.distance());
-            label += b;
+            label += QString(" at %1 %2 ahead").arg(cam.distance(), 0, 'g', 3).arg(unit);
         } else {
             label += " at the centre";
         }

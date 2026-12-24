@@ -345,7 +345,7 @@ void write_svg(const std::string& path, const QSizeF& size, const std::function<
     if (!f) throw std::runtime_error("cannot write " + path);
 #else
     (void)path, (void)size, (void)body;
-    throw Unsupported("SVG (this build has no Qt SVG)");
+    throw Unsupported("this app cannot write SVG: choose PDF or PNG");
 #endif
 }
 
@@ -422,7 +422,7 @@ std::pair<UnitMap, std::string> unit_map(const BoxOf& o, const std::string& unit
     UnitMap um;
     if (!o.box) {
         um.name = "cells";
-        return {um, (unit == "cells" || unit == "mpc") ? "" : "no box known: the axes are in cells"};
+        return {um, (unit == "cells" || unit == "mpc") ? "" : "box not known: axes in cells"};
     }
     if (unit == "cells") {
         um.name = "cells";
@@ -438,7 +438,7 @@ std::pair<UnitMap, std::string> unit_map(const BoxOf& o, const std::string& unit
             um.k0 = um.k1 = *hubble;
             return {um, ""};
         }
-        return {um, "the box's h is not known: the axes are in Mpc"};
+        return {um, "h not known: axes in Mpc"};
     }
     return {um, ""};
 }
@@ -629,6 +629,21 @@ TickFmt scalar_format(const std::vector<double>& locs, double vmin, double vmax)
         if (order != 0) sci = "1e" + std::to_string(order);
         f.offset = minus_fixed(sci + off);
     }
+    return f;
+}
+// a colour bar's ticks and their texts: a class map's values and names, else a scale's
+std::vector<double> bar_ticks(const std::string& cmap, double lo, double hi, int nbins) {
+    const explore::NamedColours* named = explore::named_colours(cmap);
+    if (!named) return max_n_ticks(lo, hi, nbins);
+    std::vector<double> t(named->names.size());
+    for (size_t k = 0; k < t.size(); k++) t[k] = double(k);
+    return t;
+}
+TickFmt bar_format(const std::string& cmap, const std::vector<double>& ticks, double lo, double hi) {
+    const explore::NamedColours* named = explore::named_colours(cmap);
+    if (!named) return scalar_format(ticks, lo, hi);
+    TickFmt f;
+    for (const std::string& n : named->names) f.labels.push_back(QString::fromStdString(n));
     return f;
 }
 
@@ -1812,8 +1827,7 @@ void check_pixels(double w_in, double h_in, double dpi) {
     const double w = w_in * dpi, h = h_in * dpi;
     if (std::max(w, h) > kMaxSidePx) {
         char b[256];
-        std::snprintf(b, sizeof b, "the figure would be %.0f \xC3\x97 %.0f pixels (%.1f GB in memory), more than %d a side: "
-                                   "choose a smaller width or dpi", w, h, 4e-9 * w * h, int(kMaxSidePx));
+        std::snprintf(b, sizeof b, "too large: %.0f \xC3\x97 %.0f pixels, at most %d a side; choose a smaller width or dpi", w, h, int(kMaxSidePx));
         throw TooLargeError(b);
     }
 }
@@ -2125,8 +2139,8 @@ private:
         }
         // the colour bar: ticks at the right, their labels, the bar's label
         if (cbar) {
-            const auto cr = max_n_ticks(lo_, hi_, nbins_for(cax_.height(), fs_, false));
-            const TickFmt cf = scalar_format(cr, lo_, hi_);
+            const auto cr = bar_ticks(str(*p_, "cmap"), lo_, hi_, nbins_for(cax_.height(), fs_, false));
+            const TickFmt cf = bar_format(str(*p_, "cmap"), cr, lo_, hi_);
             const auto& cs = cf.labels;
             if (!cf.offset.isEmpty())             // (the bar's: right-aligned over its top, 3 points up)
                 texts_.push_back(item_of(lay_out(cf.offset, fs_, serif_, {cax_.right(), cax_.top() - kOffsetPad}, 'r', 'B')));
@@ -2341,7 +2355,7 @@ private:
         auto px = [&](double x) { return ax_.left() + (x - vext_[0]) / (vext_[1] - vext_[0]) * ax_.width(); };
         auto py = [&](double y) { return ax_.bottom() - (y - vext_[2]) / (vext_[3] - vext_[2]) * ax_.height(); };
         const QRectF ext(QPointF(px(ext_[0]), py(ext_[3])), QPointF(px(ext_[1]), py(ext_[2])));
-        draw_axes_image(g, map_img_, ext, ax_, match || auto_nearest(g, map_img_, ext, ppt), ppt);
+        draw_axes_image(g, map_img_, ext, ax_, match || explore::named_colours(str(*p_, "cmap")) || auto_nearest(g, map_img_, ext, ppt), ppt);
     }
 
     void raster(const std::string& out, const QRectF& crop, double dpi, bool match) {
@@ -2613,7 +2627,7 @@ public:
             for (const auto* p : live)
                 if (!truthy(p->if_contains("hubble"))) {
                     unit_ = "mpc";
-                    note_ = "the h of a panel's box is not known: the axes are in Mpc";
+                    note_ = "h not known for a panel: axes in Mpc";
                     break;
                 }
         int k = 0;
@@ -2950,8 +2964,8 @@ private:
                 label = str(*P.p, "bar_label_merged");
             }
             const double lo = B.lo, hi = B.hi > B.lo ? B.hi : B.lo + 1.0;
-            const auto cr = max_n_ticks(lo, hi, nbins_for(B.cax.height(), tsize, false));
-            const TickFmt cf = scalar_format(cr, lo, hi);
+            const auto cr = bar_ticks(str(*P.p, "cmap"), lo, hi, nbins_for(B.cax.height(), tsize, false));
+            const TickFmt cf = bar_format(str(*P.p, "cmap"), cr, lo, hi);
             const auto& cs = cf.labels;
             double right = B.cax.right() + kTickLen;
             for (size_t i = 0; i < cr.size(); i++) {

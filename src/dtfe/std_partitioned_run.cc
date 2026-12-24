@@ -249,8 +249,8 @@ static void dtfePartitionedRun(DTFE_State &state, vector<Sample_point> &samples,
         {
             overlap = false;
             message << MESSAGE::cBold() << "DTFE:" << MESSAGE::cReset() << " look-ahead off: the ~"
-                    << std::round( aheadBytesMax/1.e7 )/100. << " GB it holds is more than the ~"
-                    << std::round( std::max( 0., state.options.stdLookAheadRoom )/1.e7 )/100. << " GB the memory "
+                    << std::round( 100. * aheadBytesMax / gb::kMemory ) / 100. << " GB it holds is more than the ~"
+                    << std::round( 100. * std::max( 0., state.options.stdLookAheadRoom ) / gb::kMemory ) / 100. << " GB the memory "
                     << "budget leaves beside one partition; partitions are prepared in turn.\n" << MESSAGE::Flush;
         }
     }
@@ -259,7 +259,7 @@ static void dtfePartitionedRun(DTFE_State &state, vector<Sample_point> &samples,
     {
         message << MESSAGE::cBold() << "DTFE:" << MESSAGE::cReset() << " look-ahead on: partition k+1 is "
                 << "triangulated on CPU threads while partition k is interpolated"
-                << ( gpuDeposit ? " on the GPU" : " (LAMINA_OVERLAP=1)" ) << " (~" << std::round( aheadBytesMax/1.e7 )/100.
+                << ( gpuDeposit ? " on the GPU" : " (LAMINA_OVERLAP=1)" ) << " (~" << std::round( 100. * aheadBytesMax / gb::kMemory ) / 100.
                 << " GB more in memory; '--no-overlap' switches it off).\n" << MESSAGE::Flush;
 
         // the partitions this process computes, each next one prepared ahead when the memory holds its own count;

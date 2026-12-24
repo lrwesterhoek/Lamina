@@ -11,6 +11,7 @@ particles whose displacements are a sum of plane waves, evolved by 'lamina twin 
 Usage:  python3 tests/py_lamina_zoom_test.py      (exit 0 = pass; needs ./lamina, h5py, numpy)"""
 import json
 import os
+import re
 import shutil
 import signal
 import subprocess
@@ -122,7 +123,25 @@ for k in (1, 2):
     short.append(json.loads(out)["clusters"] if rc == 0 else [])
 check("  a shorter list is the beginning of a longer one", short == [clusters[:1], clusters[:2]], str(short)[:300])
 rc, _, log = lamina("zoom", twin, "--halo", 1, "--refine", 2, "--write-only")
-check("--write-only: says the particles and the memory, writes nothing", rc == 0 and "memory: about" in log and not twin.with_name(twin.name + "-zoom-halo1-2x").exists(), log[-400:])
+check("--write-only: says the particles, the memory and the disk, writes nothing", rc == 0 and "\nlamina zoom: cluster 1 " in "\n" + log and "(built " not in log and "memory: " in log and " GB in all, " in log
+      and not twin.with_name(twin.name + "-zoom-halo1-2x").exists(), log[-400:])
+check("  memory, disk, the force mesh, the particles, then the warnings", re.search(r"  memory: .*; disk: .*\n  force mesh: \d+\^3\n  particles: .*\n  WARNING: ", log), log[-600:])
+log = lamina("zoom", twin, "--halo", 1, "--refine", 2, "--write-only", LAMINA_RAM_GB="64", LAMINA_FREE_GB="0.01")[2]
+check("  too little free memory is said", "WARNING: only 0.01 GB of memory is free now: quit other programs first" in log, log[-400:])
+# the disk: the initial conditions (68 bytes a particle), the snapshots (56) and two restart files (56 each)
+number = sum(int(n) for n in re.findall(r"(\d+) (?:fine|of [\d.e+]+ times their mass|larger still)", log))
+size = {}
+for z in ("0", "2,1,0"):
+    rc, _, log = lamina("zoom", twin, "--halo", 1, "--refine", 2, "--write-only", "--redshifts", z)
+    size[z] = [float(v) for v in re.search(r"disk: ([\d.e-]+) GB in all, ([\d.e-]+) GB a snapshot", log).groups()] if rc == 0 else [0, 0]
+check("  the whole zoom's room on the disk", number > 0 and all(abs(size[z][0] / (1e-9 * number * (68 + 56 * k + 112)) - 1) < 0.01
+      and abs(size[z][1] / (56e-9 * number) - 1) < 0.01 for z, k in (("0", 1), ("2,1,0", 3))), f"{number} {size}")
+many = ",".join(f"{1 + k / 1000:.3f}" for k in range(20000))                  # (more snapshots than a disk holds)
+full = twin.with_name("a full disk")
+rc, _, log = lamina("zoom", twin, "--halo", 1, "--refine", 8, "--redshifts", many, "--out", full, "--write-only")
+rc2, _, log2 = lamina("zoom", twin, "--halo", 1, "--refine", 8, "--redshifts", many, "--out", full)
+check("  one that does not fit is said, and refused before its folder is made", rc == 0 and "GB free on that disk: fewer --redshifts or another folder" in log
+      and rc2 == 1 and "GB free; this zoom needs about" in log2 and not full.exists(), log[-400:] + log2[-400:])
 
 # ---- the initial conditions ----
 small = ("--trace", 2.5, "--grow", 1, "--redshifts", "1,0")                    # (a small region: the box is small)
@@ -224,6 +243,8 @@ if check("--continue runs what --ics-only made, to z = 1 and 0", rc == 0 and sna
         old, new = mean * (L / n) ** 3 * (away(x_end, one["x_mpc_h"]) < w).sum(), d["Masses"][away(d["Coordinates"], one["x_mpc_h"]) < w].sum()
         check(f"  the mass within {w} Mpc/h of the parent's cluster: {new / old:.3f} times the parent's", abs(new / old - 1) < 0.15)
     check(f"  no larger particle in it (the nearest at {zc.get('nearest_coarse_particle_r200c', 0):.2f} R200c)", (d["type"][within] == 1).all() and zc.get("nearest_coarse_particle_r200c", 0) > 1)
+    log = lamina("zoom", twin, "--halo", 1, "--refine", 2, "--write-only", "-o", TMP / "timed", *small)[2]
+    check("  --write-only then says the time of such a zoom", "  time: about " in log, log[-400:])
     check("  cluster.json holds the same", json.loads((zoom / "cluster.json").read_text()) == r)
     # at z = 1 the cluster is elsewhere: found from its matter, beside the parent's of that time
     rc, out, log = lamina("zoom", zoom, "--report", "--json", "--snapshot", 0)

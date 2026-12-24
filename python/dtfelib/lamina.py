@@ -321,11 +321,12 @@ def shapes_of(sim: str, snap, method: str = "auto", prefix: str | None = None, r
               sigma_cells: float | None = None, say=None) -> dict:
     """The void shapes of a snapshot ('lamina shapes': per void b/a, c/a, e, p, T, their statistics, histograms, KDEs
     with their 95/68/50% levels and BBKS's theory pdf) with this process's catalogue settings; 'sigma_cells': another
-    smoothing in cells with this process's footprint (as voids_of)."""
+    smoothing in cells with this process's footprint (as voids_of), where no catalogue is there yet from one without the
+    raw-density radii and the fields' extrema (--light-catalogue)."""
     from . import config
     if sigma_cells is None:
         return output_table("shapes", sim, snap, method, prefix, root, say=say)
     cat_args = catalogue_args()
     gate = cat_args[cat_args.index("--gate"):] if "--gate" in cat_args else []
     return output_table("shapes", sim, snap, method, prefix, root, "--smooth-cells", repr(float(sigma_cells)),
-                        "--footprint", str(int(config.FOOTPRINT_SIZE)), *gate, catalogue=False, say=say)
+                        "--footprint", str(int(config.FOOTPRINT_SIZE)), "--light-catalogue", *gate, catalogue=False, say=say)

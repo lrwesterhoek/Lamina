@@ -5,7 +5,8 @@
 // programs (GPL-3) that this command only writes settings for and starts, if they are installed.
 //
 // <folder>/twin.json            what the twin is (box, seed, particles, cosmology, lattice ID order)
-// <folder>/ics/monofonic.conf   -> <folder>/ics/ics.hdf5 (positions in Mpc/h, IDs = (i n + j) n + k)
+// <folder>/ics/monofonic.conf   -> <folder>/ics/ics.hdf5 (positions in Mpc/h, IDs = (i n + j) n + k), and made.json: what
+//                               they were made for (twin_ics.h)
 // <folder>/gadget4/param.txt, outputs.txt, Config.sh (the compile options the run needs)
 // <folder>/output/snapshot_NNN.hdf5 (Gadget-4's snapshots, one per redshift asked for)
 // <folder>/run_twin.sh          the commands, to run by hand
@@ -15,6 +16,7 @@
 // --invert: the mirror universe, the same random field with its sign flipped (Pontzen et al. 2016): every void of the
 // twin starts as a proto-cluster there and every cluster as a proto-void; 'lamina anti-halos' compares the two.
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstdlib>
 #include <complex>
@@ -48,10 +50,13 @@
 #include "groupcat.h"
 #include "h5util.h"
 #include "keep_awake.h"
+#include "plan_lines.h"
 #include "proc.h"
 #include "run_layout.h"
+#include "run_times.h"
 #include "tools.h"
 #include "treepm.h"
+#include "twin_ics.h"
 #include "twin_pm.h"
 #include "twin_presets.h"
 #include "util.h"
@@ -60,7 +65,7 @@ namespace lamina {
 
 namespace {
 namespace fs = std::filesystem;
-void say(const std::string& s) { std::cerr << s << std::endl; }
+const RunLines say;
 
 // TNG's cosmology (Planck 2015)
 constexpr double kSameOutput = 1e-5;       // relative, in the scale factor: twin.json used to keep six digits of a redshift
@@ -160,14 +165,14 @@ std::vector<double> cic_density(const std::string& file, int ng) {
     for (double r : rho) mean += r;
     mean /= double(rho.size());
     for (double& r : rho) r = r / mean - 1.;
-    say("  " + file + ": " + std::to_string(n) + " particles, box " + std::to_string(box));
+    say.detail("  " + file + ": " + std::to_string(n) + " particles, box " + std::to_string(box));
     return rho;
 }
 
 // r(k) = Re<d1 d2*> / sqrt(<|d1|^2><|d2|^2>) over bands of |k| (fundamental modes); returns the 3-4 k_f band's r
 // (a mirror universe's, --invert, is -1 where the twin's is 1: times -1 then).
 double seed_check(const std::string& twin_ics, const std::string& tng_ics, int ng, bool inverted) {
-    say("seed check: the twin's initial density against TNG's own (cloud-in-cell, " + std::to_string(ng) + "^3)");
+    say.detail("seed check: the twin's initial density against TNG's own (cloud-in-cell, " + std::to_string(ng) + "^3)");
     std::vector<double> a = cic_density(twin_ics, ng), b = cic_density(tng_ics, ng);
     const int nz = ng / 2 + 1;
     std::vector<std::complex<double>> A(size_t(ng) * ng * nz), B(A.size());
@@ -200,12 +205,13 @@ double seed_check(const std::string& twin_ics, const std::string& tng_ics, int n
         if (bd[0] == 3) r34 = r;
         char line[160];
         std::snprintf(line, sizeof line, "  |k| = %2d-%2d k_f (%7ld modes): r = %+.3f", bd[0], std::min(bd[1], ng / 2), modes, r);
-        say(line);
+        say.detail(line);
     }
     if (inverted) r34 = -r34;
-    say(r34 > 0.9 ? (inverted ? "  TNG's perturbations with the sign flipped (--invert)" : "  the same perturbations as TNG's")
-                  : std::string("  NOT ") + (inverted ? "TNG's perturbations with the sign flipped" : "the same perturbations as TNG's") +
-                        " (seed, box or an odd particle count?)");
+    const std::string found = r34 > 0.9 ? (inverted ? "TNG's perturbations with the sign flipped (--invert)" : "the same perturbations as TNG's")
+                                        : std::string("NOT ") + (inverted ? "TNG's perturbations with the sign flipped" : "the same perturbations as TNG's") +
+                                              " (seed, box or an odd particle count?)";
+    say("  seed check: " + found, "  " + found);
     return r34;
 }
 
@@ -222,27 +228,20 @@ std::optional<bool> ics_inverted(const std::string& file) {
 // z = 127 stays: later starts (z = 49 or 24 with 3LPT) ran 13-22% faster but grew the multi-stream volume at z = 0
 // by 1.1 and 2.1 points and the 20-40 particle FoF haloes by 7%, so the twin would differ from TNG's own z = 127 start
 constexpr double kZstartDefault = 127.;
-constexpr const char* kZstartHelp = "the starting redshift (default 127, as TNG; later starts change the stream volume)";
+constexpr const char* kZstartHelp = "the starting redshift (default 127, as TNG)";
 constexpr const char* kPmFactorDefault = "auto";
 constexpr const char* kPmFactorHelp =
-    "the PM mesh per axis in particles per axis, 0.5 to 4, or auto (default): 2 when the run fits in this machine's "
-    "memory with room to spare, else 1.5, else 1 (a finer mesh leaves the tree less to do: with the other defaults 2 "
-    "and 1.5 ran 14% and 11% faster than 1 at 64^3, and stayed closer to the high-accuracy run)";
+    "mesh cells per particle spacing, 0.5 to 4, or auto (default: 2, 1.5 or 1, as fits in memory)";
 constexpr const char* kTimesplitDefault = "on";
-constexpr const char* kTimesplitHelp =
-    "Gadget-4's TreePM time split: on (default) = the mesh force on the largest step, the tree force on each particle's "
-    "own step; off = both every step (the old setting, 17% slower at 64^3)";
+constexpr const char* kTimesplitHelp = "Gadget-4's time split: on (default) or off (the mesh force on every step)";
 constexpr double kRcutDefault = 4.5;
-constexpr const char* kRcutHelp =
-    "the short-range force cut in mesh cells, 3 to 8 (default 4.5; 0: the code's own, 7.0 in Gadget-4)";
+constexpr const char* kRcutHelp = "the short-range force's reach in mesh cells, 3 to 8 (default 4.5; 0: the code's own)";
 constexpr const char* kAccuracyDefault = "fast";
 constexpr const char* kAccuracyHelp =
-    "force and timestep tolerances: fast (default), standard (Gadget-4's usual values, the old setting), high, or loose "
-    "(Gadget-4 only: 2.2x faster than fast at 128^3, 1.4x its distance from high; see docs/tng.md)";
+    "force and time step tolerances: fast (default), standard, high, or loose (Gadget-4 only)";
 constexpr double kSoftDefault = 1. / 40, kSoftLoose = 1. / 20;   // comoving, in mean particle spacings
 constexpr const char* kRanksHelp =
-    "MPI ranks for Gadget-4 (default: the performance cores on a Mac, else the hardware threads; 10 ranks on a Mac's "
-    "8 + 2 cores ran 29% slower than 8)";
+    "MPI ranks for Gadget-4 (default: the performance cores on a Mac, else the hardware threads)";
 
 // Force and timestep tolerances (Gadget-4: ErrTolForceAcc, ErrTolIntAccuracy, MaxSizeTimestep in d ln a; SWIFT:
 // epsilon_fmm, eta, dt_max)
@@ -277,7 +276,7 @@ struct MemoryEstimate {
 };
 MemoryEstimate memory_gb(double n3, int pm, int ranks) {
     const double tree = 210. * n3, mesh = 12. * double(pm) * pm * pm, fixed = 0.35e9 * ranks;
-    return {(std::max(tree, 100. * n3 + mesh) + fixed) / 1e9, (tree + mesh + fixed) / 1e9};
+    return {(std::max(tree, 100. * n3 + mesh) + fixed) / gb::kMemory, (tree + mesh + fixed) / gb::kMemory};
 }
 
 // Gadget-4 keeps its memory pool in an MPI shared-memory window. Open MPI on macOS backs that with a file in the
@@ -319,7 +318,7 @@ constexpr const char* kOmpiShmExhausted = "file name search - max attempts excee
 int pm_mesh(double factor, int particles) { return std::max(8, 2 * int(std::lround(factor * particles / 2.))); }
 
 // this machine's memory, or the smaller limit of the batch job or container this runs in
-double physical_ram_gb() { return physical_memory_bytes() / 1e9; }
+double physical_ram_gb() { return physical_memory_bytes() / gb::kMemory; }
 
 // Gadget-4's exit when it stopped at its time limit (TimeLimitCPU) with restart files written: resume with --continue
 constexpr int kExitTimeLimit = 75;
@@ -480,84 +479,62 @@ int run_twin(int argc, char** argv) {
     bool write_only = false, ics_only = false, reuse_ics = false, invert = false, plan = false;
     po::options_description opts(
         "lamina twin <folder> [--sim TNG300|TNG100|TNG50|Gpc] [--particles N] [--redshifts LIST | --redshifts-of DIR]\n\n"
-        "A twin of a TNG box started from a cubic lattice, for PS-DTFE's curved cells (TNG itself starts from a glass): "
-        "monofonIC rebuilds TNG's initial perturbations from its GenIC seed on a lattice and Gadget-4 (or SWIFT) evolves "
-        "them to the redshifts asked for. Writes their settings into <folder> and runs them when they are installed (all "
-        "are separate programs). The snapshots then take '--ps-elements quadratic --ps-lattice-ids'.\n\nOptions");
+        "A twin of a TNG box that starts from a cubic lattice, for PS-DTFE's curved cells: monofonIC makes the initial "
+        "conditions from the box's seed, and an N-body code evolves them. The settings go into <folder>.\n\n"
+        "Options");
     opts.add_options()("help,h", "this help")
-        ("sim", po::value(&sim), "TNG300 (default), TNG100 or TNG50: box and seed; Gpc: a box as large as TNG-Cluster's "
-                                 "(680 Mpc/h) with a seed of its own; 'custom' with --box and --seed")
+        ("sim", po::value(&sim), "TNG300 (default), TNG100, TNG50, Gpc (680 Mpc/h, a seed of its own) or custom (--box, --seed)")
         ("box", po::value(&box), "the box in Mpc/h (with --sim custom)")
-        ("seed", po::value(&seed), "the GenIC seed (with --sim custom, or another realisation of the Gpc box)")
-        ("particles", po::value(&particles), "particles per axis, EVEN (default: the -3 run's, rounded to even: 624, 456, 540; "
-                                             "Gpc 624, and 910 fits a 64 GB machine with --code pm)")
-        ("redshifts", po::value(&redshifts), "output redshifts, comma separated (default 0); below 0 the future: "
-                                             "z = -0.5 is a = 2, 11 billion years from now (--redshifts=-0.5,-0.667)")
+        ("seed", po::value(&seed), "the GenIC seed (custom), or another realisation of the Gpc box")
+        ("particles", po::value(&particles), "particles per axis, even (default 624, 456, 540; Gpc 624)")
+        ("redshifts", po::value(&redshifts), "output redshifts, comma separated (default 0; below 0 is the future, "
+                                             "--redshifts=-0.5)")
         ("redshifts-of", po::value(&sim_dir), "take the output redshifts from a simulation folder's snapshots on disk")
         ("snaps", po::value(&snaps), "with --redshifts-of: only these snapshot numbers (comma separated)")
         ("zstart", po::value(&zstart), kZstartHelp)
-        ("lpt", po::value(&lpt), "monofonIC's LPT order, 1 to 3 (default 3 from z <= 100, else 2; TNG's ICs are order 1, same random field)")
-        ("invert", po::bool_switch(&invert), "the mirror universe: the same random field with its sign flipped, so voids start as "
-                                             "proto-clusters and clusters as proto-voids (in a folder of its own; 'lamina "
-                                             "anti-halos' matches the two)")
+        ("lpt", po::value(&lpt), "monofonIC's LPT order, 1 to 3 (default 3 from z <= 100, else 2)")
+        ("invert", po::bool_switch(&invert), "the mirror universe: the random field with its sign flipped ('lamina anti-halos')")
         ("transfer", po::value(&transfer), "monofonIC's transfer plugin: CLASS (default) or eisenstein")
         ("softening", po::value(&soft), "comoving softening in mean particle spacings (default 1/40; 1/20 with --accuracy loose)")
-        ("code", po::value(&code), "the N-body code: gadget4 (default), swift, tree (built in: a tree and mesh solver with "
-                                   "Gadget-4's tolerances) or pm (built in, the Gpc box's default: a particle-mesh run with "
-                                   "FastPM's step factors, tens of steps; halo interiors softer than a tree code's)")
-        ("w0", po::value(&de.w0), "the dark energy's equation of state today, w(a) = w0 + wa (1 - a) (default -1, the "
-                                  "cosmological constant); with --code pm, tree or swift. The initial conditions stay the "
-                                  "Lambda twin's, so sigma_8 today changes with it")
+        ("code", po::value(&code), "gadget4 (default), swift, tree (built in) or pm (built in, a particle-mesh run; the Gpc "
+                                   "box's default)")
+        ("w0", po::value(&de.w0), "w(a) = w0 + wa (1 - a) (default -1); with pm, tree or swift, from the same initial conditions")
         ("wa", po::value(&de.wa), "how the equation of state changes with the scale factor (default 0)")
-        ("no-dark-energy", po::bool_switch(&no_dark_energy), "with --code pm or tree: no dark energy (nor curvature in its place): "
-                                                             "the same matter in an Einstein-de Sitter universe")
-        ("pm-steps", po::value(&pm_steps), "with --code pm: the steps from the ICs to z = 0 (default 80); past z = 0 "
-                                           "as long in log a as the last of them")
+        ("no-dark-energy", po::bool_switch(&no_dark_energy), "pm or tree: matter alone, an Einstein-de Sitter universe")
+        ("pm-steps", po::value(&pm_steps), "pm: the steps to z = 0 (default 80)")
         ("pm-factor", po::value(&pm_arg), kPmFactorHelp)
         ("timesplit", po::value(&timesplit), kTimesplitHelp)
         ("rcut", po::value(&rcut), kRcutHelp)
         ("accuracy", po::value(&accuracy), kAccuracyHelp)
         ("monofonic", po::value(&monofonic), "the monofonIC program (default 'monofonIC' in PATH)")
         ("gadget4", po::value(&gadget), "the Gadget-4 program, built with gadget4/Config.sh (default 'Gadget4' in PATH)")
-        ("swift", po::value(&swift), "the SWIFT program (built with FFTW and GSL; default 'swift' in PATH, not Apple's compiler)")
+        ("swift", po::value(&swift), "the SWIFT program (default 'swift' in PATH)")
         ("ranks", po::value(&ranks), kRanksHelp)
-        ("threads", po::value(&threads), "monofonIC's (and SWIFT's, --code pm's and tree's) threads (default: the CPUs this "
-                                         "machine or batch job gives)")
-        ("launcher", po::value(&launcher), "how Gadget-4's MPI ranks start: auto (default: srun in a Slurm job, else "
-                                           "mpirun), mpirun, srun, or a command ('-n <ranks>' added unless it holds {ranks})")
-        ("nodes", po::value(&nodes), "the nodes Gadget-4 runs on (default: the Slurm job's, else 1): the memory planned "
-                                     "is theirs together, and above 64 ranks a node Config.sh gets the listener ranks "
-                                     "Gadget-4 then needs")
-        ("memory-gb", po::value(&memory_arg), "the memory to plan for in GB, all nodes together (default: this machine's, "
-                                              "or the Slurm job's): for settings written on a cluster's login node")
-        ("continue", po::bool_switch(&resume), "go on with a Gadget-4, --code pm or tree run that stopped (a time limit, a power "
-                                               "cut, Ctrl-C) from its restart files; the settings already written are kept. "
-                                               "--code pm without a restart file: from the last snapshot in output/ to the "
-                                               "--redshifts after it")
-        ("full-snapshots", po::bool_switch(&full_snapshots), "with --code pm: snapshots in plain float32, 28 bytes a particle. "
-         "The default rounds positions to a thousandth of the particle spacing and velocities to 1/16 km/s and compresses "
-         "them (HDF5's own filters, any reader opens them): about 12 bytes; the initial conditions keep float32's own "
-         "step at the box's size and 1/64 km/s")
-        ("restart-minutes", po::value(&restart_minutes), "with --code pm or tree: minutes between restart files (default 30; 24 "
-                                                         "or 56 bytes a particle in pm/ or tree/, removed at the end; 0: only at a "
-                                                         "batch job's time limit, and with --code tree with each output)")
+        ("threads", po::value(&threads), "threads (default: the CPUs of this computer or batch job)")
+        ("launcher", po::value(&launcher), "how Gadget-4's ranks start: auto (default), mpirun, srun, or a command ({ranks} in "
+                                           "it is their number)")
+        ("nodes", po::value(&nodes), "the nodes Gadget-4 runs on (default: the Slurm job's, else 1)")
+        ("memory-gb", po::value(&memory_arg), "the memory to plan for, all nodes together (default: this computer's or job's)")
+        ("continue", po::bool_switch(&resume), "go on with a stopped run from its restart files, or (pm) from its last snapshot")
+        ("full-snapshots", po::bool_switch(&full_snapshots), "pm: positions and velocities as plain float32 instead of rounded "
+                                                             "and compressed")
+        ("restart-minutes", po::value(&restart_minutes), "pm or tree: minutes between restart files (default 30; 0: only at a "
+                                                         "job's time limit)")
         ("check", po::value(&check), "TNG's own IC file: check the twin's initial field against it (cross-correlation)")
         ("check-grid", po::value(&ng), "the check's grid (default 64)")
         ("ics-only", po::bool_switch(&ics_only), "make (and check) the initial conditions, do not run the N-body code")
         ("reuse-ics", po::bool_switch(&reuse_ics), "keep an existing ics/ics.hdf5 instead of running monofonIC again")
         ("write-only", po::bool_switch(&write_only), "write the settings and run_twin.sh only")
         ("plan", po::bool_switch(&plan), "say what the run needs (memory, disk) and stop: nothing is written")
-        ("swift-ics", po::value(&swift_ics), "add what SWIFT needs (PartType1/Masses, NumPart_Total_HighWord) to this "
-                                             "Gadget HDF5 IC file and stop (run_twin.sh does it for --code swift)");
+        ("verbose", kVerboseHelp)
+        ("swift-ics", po::value(&swift_ics), "add what SWIFT needs to this initial-conditions file, then stop");
     po::options_description hidden;
     hidden.add_options()("path", po::value(&folder))
-        ("pm-a-lin", po::value(&pm_a_lin), "with --code pm: steps uniform in log a before this scale factor, in a after")
-        ("pm-filter-a", po::value(&pm_filter_a), "with --code pm: forces from the lattice's Nyquist cube only before this a")
-        ("time-reserve", po::value(&time_reserve), "minutes before a Slurm job's end at which the run is to have stopped "
-                                                   "(default 2% of the time left, at least 20 with Gadget-4, 5 with --code pm or tree)")
-        ("pm-offset", po::value(&pm_offset), "with --code pm: the mesh's offset from the particle lattice, in mesh cells "
-                                             "(0: lattice sites on mesh nodes; 0.5: at cell centres; -1, the default: a new quasi-random "
-                                             "offset each step)");
+        ("pm-a-lin", po::value(&pm_a_lin), "pm: steps uniform in log a before this scale factor, in a after")
+        ("pm-filter-a", po::value(&pm_filter_a), "pm: forces from the lattice's Nyquist cube only before this a")
+        ("time-reserve", po::value(&time_reserve), "minutes before a Slurm job's end at which the run stops (default: 2% of the "
+                                                   "time left, at least 5 or 20)")
+        ("pm-offset", po::value(&pm_offset), "pm: the mesh's offset from the lattice in cells (default -1: another each step)");
     po::positional_options_description pos;
     pos.add("path", 1);
     po::options_description all;
@@ -568,6 +545,7 @@ int run_twin(int argc, char** argv) {
         std::cout << opts << std::endl;
         return 0;
     }
+    if (vm.count("verbose")) verbose_output() = true;
     if (!swift_ics.empty()) {
         try {
             h5::quiet();
@@ -733,6 +711,10 @@ int run_twin(int argc, char** argv) {
         // into islands of at most 64, each with its own listener rank (a single node needs none)
         const int listeners = nodes > 1 && ranks_per_node > 64 ? (ranks_per_node + 63) / 64 : 0;
 
+        char num[64];
+        auto g3 = [&](double v) { std::snprintf(num, sizeof num, "%.3g", v); return std::string(num); };
+        auto f6 = [&](double v) { std::snprintf(num, sizeof num, "%.6g", v); return std::string(num); };
+        auto f9 = [&](double v) { std::snprintf(num, sizeof num, "%.9g", v); return std::string(num); };   // (what --continue is given again)
         // the output redshifts, high to low
         std::vector<double> zs;
         if (!sim_dir.empty()) {
@@ -747,7 +729,7 @@ int run_twin(int argc, char** argv) {
         }
         for (double z : zs)
             if (!(z >= -0.99 && z < zstart))
-                throw std::runtime_error("output redshifts must lie in [-0.99, zstart): below 0 is the future (a = 1 / (1 + z))");
+                throw std::runtime_error("redshifts must lie between -0.99 and " + g3(zstart) + ", where the run starts");
         std::sort(zs.begin(), zs.end(), std::greater<double>());
         zs.erase(std::unique(zs.begin(), zs.end()), zs.end());
         if (stopped) {
@@ -856,7 +838,7 @@ int run_twin(int argc, char** argv) {
         // the memory planned for: given, or this machine's (a batch job's limit on this node, times its nodes)
         const double ram = memory_arg > 0 ? memory_arg : physical_ram_gb() * nodes;
         const char* ram_whose = memory_arg > 0 ? "the " : batch_job::in_slurm() ? (nodes > 1 ? "this job's nodes' " : "this job's ")
-                                                                                : "this machine's ";
+                                                                                : "this computer's ";
         const int mem_ranks = code == "gadget4" ? ranks : 1;
         if (code == "pm") {
             pm_factor = stopped ? double(at.mesh) / particles : pm_arg == "auto" ? pm_mesh_factor(particles, ram) : pm_factor;
@@ -882,10 +864,7 @@ int run_twin(int argc, char** argv) {
         }
         const int pm = code == "pm" ? pm_mesh_size(pm_factor, particles) : pm_mesh(pm_factor, particles);
         if (code == "tree" && TreePm::Params{}.rcut * TreePm::Params{}.asmth > 0.25 * pm)
-            throw std::runtime_error("--code tree needs a finer mesh than " + std::to_string(pm) + "^3 (at least 25 a side): more --particles or a larger --pm-factor");
-        char num[64];
-        auto f6 = [&](double v) { std::snprintf(num, sizeof num, "%.6g", v); return std::string(num); };
-        auto f9 = [&](double v) { std::snprintf(num, sizeof num, "%.9g", v); return std::string(num); };   // (what --continue is given again)
+            throw std::runtime_error("too few particles for the tree code: choose more");
 
         std::ostringstream conf;
         conf << "# written by lamina twin: " << sim << " on a " << particles << "^3 lattice"
@@ -918,7 +897,7 @@ int run_twin(int argc, char** argv) {
             put(root / "gadget4" / "outputs.txt", outs.str());
             // Gadget-4's MaxMemSize is per rank (MB), reserved at the start (pages are used only when touched): the
             // worst-case estimate without the fixed part, with 30% headroom, at least 2000
-            const long maxmem = std::max(2000L, long(1.3 * (mem.worst - 0.35 * mem_ranks) * 1e3 / ranks));
+            const long maxmem = std::max(2000L, long(1.3 * (mem.worst - 0.35 * mem_ranks) * 1024. / ranks));
             std::ostringstream par;
             // paths relative to the twin folder, where run_twin.sh and lamina twin start Gadget-4: its parameter
             // reader keeps a value only up to the first space, so absolute paths broke in folders like "Samsung T7"
@@ -1046,6 +1025,7 @@ int run_twin(int argc, char** argv) {
         for (size_t i = 0; i < zs.size(); ++i) js << (i ? ", " : "") << f9(zs[i]);
         js << "],\n  \"ps_dtfe\": \"--periodic --mpc-unit 1 --ps-elements quadratic --ps-lattice-ids --ps-lagrangian-input ics/ics.hdf5\"\n}\n";
         put(root / "twin.json", js.str());
+        const json::object asked = json::parse(js.str()).as_object();
 
         std::ostringstream sh;
         // (in braces: bash reads all of it first, and 'lamina twin' writes this file again while it runs)
@@ -1063,67 +1043,82 @@ int run_twin(int argc, char** argv) {
         put(root / "run_twin.sh", sh.str());
         if (!resume && !plan) fs::permissions(root / "run_twin.sh", fs::perms::owner_exec, fs::perm_options::add);
 
-        say("lamina twin: " + std::string(invert ? "the mirror universe of " : "") + sim + " (box " + f6(box) + " Mpc/h, seed " + std::to_string(seed) + ") on a " +
-            std::to_string(particles) + "^3 lattice, spacing " + f6(spacing) + " Mpc/h, " + std::to_string(zs.size()) +
-            " outputs from z = " + f6(zs.front()) + " to " + f6(zs.back()) + "; from " +
+        if (!plan) say(version_line());
+        const std::string twin_of = "lamina twin: " + std::string(invert ? "the mirror universe of " : "") + sim + " (box " + f6(box) + " Mpc/h, seed " +
+                                    std::to_string(seed) + ")",
+                          outputs = std::to_string(zs.size()) + (zs.size() == 1 ? " output at z = " + f6(zs.back()) : " outputs from z = " + f6(zs.front()) + " to " + f6(zs.back())),
+                          steps = code == "pm" ? std::to_string(pm_steps) + " steps" : accuracy + " accuracy";
+        say(twin_of + ", " + std::to_string(particles) + "^3 particles, " + outputs + "; " + code + ", " + steps +
+                (plan ? std::string() : "; in " + root.string()),
+            twin_of + " on a " +
+            std::to_string(particles) + "^3 lattice, spacing " + f6(spacing) + " Mpc/h, " + outputs + "; from " +
             (last.number >= 0 ? last.file.filename().string() + " (z = " + f6(1. / last.a - 1.) + "), "
-                              : "z = " + f6(zstart) + " (LPT order " + std::to_string(lpt) + "), ") + code + ", PM mesh " + std::to_string(pm) + "^3 (" + f6(pm_factor) +
-            " x particles" + (pm_arg == "auto" ? ", auto" : "") + "), " +
-            (code == "pm" ? std::to_string(pm_steps) + " steps" : accuracy + " accuracy") + (plan ? std::string() : "; settings in " + root.string()));
-        if (!lambda_twin) {
-            say("  dark energy: " + (no_dark_energy ? "none (the matter alone, H today " + f6(100 * kH * std::sqrt(kOm)) + " km/s/Mpc)"
-                                                    : "w0 = " + f6(de.w0) + ", wa = " + f6(de.wa)) +
-                "; the initial conditions are the Lambda twin's, so sigma_8 at z = 0 is " + f6(s8_today) + " instead of " + f6(kS8));
-            for (double z : zs) {   // the Lambda twin's epoch with the same linear growth, to compare at equal clustering
-                const double al = lambda_a_of_growth(growth_d(1. / (1. + z), kOm, omega_de, de), kOm);
-                say("  z = " + f6(z) + ": as much linear growth as the Lambda twin at " +
-                    (al > 0 ? "z = " + f6(1. / al - 1.) : std::string("no time (it never grows this far)")));
-            }
-        }
-        auto g3 = [&](double v) { std::snprintf(num, sizeof num, "%.3g", v); return std::string(num); };
+                              : "z = " + f6(zstart) + " (LPT order " + std::to_string(lpt) + "), ") + code + ", " + steps + (plan ? std::string() : "; settings in " + root.string()));
         // the disk: the snapshots still to come, the initial conditions (monofonIC's 28 bytes a particle, and with --code
         // pm the smaller copy that replaces them) and the restart files of lamina's own codes
         const double snap_gb = (code == "pm" ? pm_snapshot_bytes(!full_snapshots) : code == "tree" ? 28. : 32.) * n3 / 1e9;
-        const bool make_ics = !resume && !(reuse_ics && fs::exists(ics));
+        const std::string ics_form = twin_ics::form_for(code, full_snapshots);
+        const std::string ics_there = resume || reuse_ics || write_only ? "" : twin_ics::made_earlier(root, asked, ics_form);     // (run_twin.sh makes them)
+        const bool make_ics = !resume && ics_there.empty() && !(reuse_ics && fs::exists(ics));
         const bool shrinks = code == "pm" && !full_snapshots && !write_only;   // (run_twin.sh keeps monofonIC's own file)
-        const double ics_gb = !make_ics ? 0. : (28. + (shrinks ? pm_snapshot_bytes(true) : 0.)) * n3 / 1e9;
-        const double kept_gb = ics_gb > 0 ? (shrinks ? pm_snapshot_bytes(true) : 28.) * n3 / 1e9 : 0.;
+        const double ics_gb = make_ics ? (28. + (shrinks ? pm_snapshot_bytes(true) : 0.)) * n3 / 1e9 : shrinks && ics_there == twin_ics::kPlain ? pm_snapshot_bytes(true) * n3 / 1e9 : 0.;
+        const double kept_gb = make_ics ? (shrinks ? pm_snapshot_bytes(true) : 28.) * n3 / 1e9 : 0.;
         const bool going_on = stopped || (code == "tree" && resume);   // from this scale factor
         const double from_a = stopped ? at.a : tree_at.a;
         const long to_come = going_on ? std::count_if(zs.begin(), zs.end(), [&](double z) { return 1. / (1. + z) > from_a * (1. + 1e-7); }) : long(zs.size());
         const bool restarts = built_in && !ics_only && (restart_minutes > 0 || (code == "tree" && to_come > 1));   // (tree: one with each output)
         const double restart_gb = (code == "tree" ? 56e-9 : 24e-9) * n3;
         const double disk_gb = std::max(ics_gb, kept_gb + (ics_only ? 0. : double(to_come) * snap_gb + (restarts && !going_on ? restart_gb : 0.)));
-        say("  memory: about " + g3(need_gb) + " GB (at most " + g3(mem.worst) + ")" +
-            (ram > 0 ? " of " + std::string(ram_whose) + g3(ram) + " GB" : "") + "; disk: about " + g3(snap_gb) +
-            " GB a snapshot" + (restarts ? ", and " + g3(restart_gb) + " GB for a restart file " + (restart_minutes > 0 ? "every " + g3(restart_minutes) + " min" : std::string("with each output")) +
-                                               " (twice that while one is replaced)" : std::string()) +
-            "; " + g3(disk_gb) + " GB in all" + (make_ics ? " with the initial conditions" : going_on ? " still to be written" : ""));
-        {
-            const double free_gb = disk_free_bytes(nearest_folder(root.string())) / 1e9;
-            if (free_gb > 0. && disk_gb > free_gb && !write_only)
-                say("  WARNING: only " + g3(free_gb) + " GB is free on that disk: " +
-                    (going_on ? "make room" : "fewer --redshifts, or another folder"));
+        // the memory: the larger of the initial conditions' (made on one node) and the run's own
+        const double ics_need_gb = make_ics || (ics_only && ics_there.empty()) ? monofonic_memory_gb(n3) : 0., run_need_gb = ics_only ? 0. : need_gb;
+        const double most_gb = std::max(ics_need_gb, run_need_gb);
+        if (!ics_only || ics_there.empty())
+            say(plan_lines::memory(most_gb, ram, ram_whose) + "; disk: " + g3(disk_gb) +
+                (going_on ? " GB still to be written" : " GB in all") + (ics_only ? "" : ", " + g3(snap_gb) + " GB a snapshot"));
+        auto work = times::simulation(code == "pm" ? "pm, " + std::to_string(pm_steps) + " steps" : code + ", " + accuracy + " accuracy",
+                                      n3, code == "pm" || code == "tree" ? pm : 0, zs.back());
+        if (!resume && !ics_only)
+            if (const auto t = times::expect(work)) say("  time: " + times::about(*t));
+        if (!ics_only) say(plan_lines::mesh(pm, pm_factor));
+        if (!ics_there.empty()) say("  initial conditions: made earlier");
+        if (!lambda_twin) {
+            auto dark = [&](const auto& digits) {
+                return "  dark energy: " + (no_dark_energy ? "none (H today " + digits(100 * kH * std::sqrt(kOm)) + " km/s/Mpc)" : "w0 = " + f6(de.w0) + ", wa = " + f6(de.wa)) +
+                       "; sigma_8 today " + digits(s8_today) + " (" + digits(kS8) + " in LCDM)";
+            };
+            say(dark(g3), dark(f6));
+            for (double z : zs) {   // the Lambda twin's epoch with the same linear growth, to compare at equal clustering
+                const double al = lambda_a_of_growth(growth_d(1. / (1. + z), kOm, omega_de, de), kOm);
+                auto line = [&](const auto& digits) {
+                    return "  z = " + f6(z) + (al > 0 ? ": growth as in LCDM at z = " + digits(1. / al - 1.) : std::string(": more growth than LCDM ever reaches"));
+                };
+                say(plan ? line(g3) : "", line(f6));
+            }
         }
         if (code == "pm" && zs.back() < -0.67)
-            say("  NOTE: haloes keep their physical size, so past a = 3 (z = -0.67) they shrink below the mesh, whose cells "
-                "grow with the box, and dissolve slowly: read the voids there, not the haloes");
+            say("  NOTE: below z = -0.67 the halos dissolve: use only the voids");      // (they shrink below the mesh, whose cells grow with the box)
         if (code == "gadget4")
             say("  Gadget-4: " + std::to_string(ranks) + " MPI ranks" + (nodes > 1 ? " on " + std::to_string(nodes) + " nodes" : "") +
                 (listeners ? " (" + std::to_string(listeners) + " listener ranks a node)" : "") + ", started with '" +
                 launch_text + "'");
+        const bool ics_too_large = ics_need_gb > 0.9 * ram / nodes, too_large = ram > 0 && (ics_too_large || run_need_gb > 0.9 * ram);
+        if (too_large)
+            say(std::string("  WARNING: more than ") + ram_whose + "memory: lower --particles" + (ics_too_large ? "" : " or --pm-factor") +
+                (batch_job::in_slurm() && memory_arg <= 0 ? ", or ask for more memory (--mem)" : ""));
+        else if (const std::string w = nodes == 1 && memory_arg <= 0 ? plan_lines::little_free(most_gb) : ""; !w.empty())
+            say(w);
+        if (code == "pm" && pm_factor < 2 && !ics_only && !too_large && (plan || pm_arg == "auto")) say(plan_lines::kCoarse);
+        {
+            const double free_gb = disk_free_bytes(nearest_folder(root.string())) / 1e9;
+            if (free_gb > 0. && disk_gb > free_gb && !write_only)
+                say("  WARNING: only " + g3(free_gb) + " GB free on that disk: " +
+                    (going_on ? "make room" : "fewer --redshifts or another folder"));
+        }
         if (code == "gadget4" && ranks > cpus * nodes)
             say("  WARNING: " + std::to_string(ranks) + " ranks on " + std::to_string(cpus * nodes) +
                 " CPUs: Gadget-4 slows down a lot when ranks share CPUs");
         if (code == "gadget4" && batch_job::tasks() > 0 && ranks > batch_job::tasks())
             say("  WARNING: this job has " + std::to_string(batch_job::tasks()) + " MPI tasks (--ntasks): srun starts no more");
-        if (ram > 0 && need_gb > 0.9 * ram)
-            say(std::string("  WARNING: that is more than ") + ram_whose + "memory: lower --particles or --pm-factor" +
-                (batch_job::in_slurm() && memory_arg <= 0 ? ", or ask the job for more (--mem)" : ""));
-        else if (const double avail = nodes == 1 && memory_arg <= 0 ? available_memory_bytes() / 1e9 : 0.; avail > 0 && need_gb > avail)
-            // the open programs' memory would go to compressed memory and swap (on the system disk) for the whole run
-            say("  WARNING: only about " + g3(avail) + " GB is free now (open programs hold the rest): quit them before "
-                "the run, or it will swap");
         if (write_only || plan) return 0;
         if (!ics_only) mind_the_power(say);
 
@@ -1171,7 +1166,7 @@ int run_twin(int argc, char** argv) {
             spec.pipe_stdout = true;
             Child c(spec);
             std::string line;
-            while (c.read_line(line)) std::fputs((line + "\n").c_str(), lf);
+            while (c.read_line(line)) std::fputs(line.c_str(), lf);
             const int rc = c.wait();
             std::fclose(lf);
             if (rc != 0) throw std::runtime_error(what + " failed (exit " + std::to_string(rc) + "), see " + log.string());
@@ -1183,22 +1178,27 @@ int run_twin(int argc, char** argv) {
             if (is_apple_swift(swift_exe))
                 throw std::runtime_error("'" + swift_exe + "' is Apple's Swift compiler, not the SWIFT simulation code: pass --swift PATH");
         }
+        const auto t0 = std::chrono::steady_clock::now();
+        work.engine = "CPU";
         fs::current_path(root);
         bool fresh_ics = false;   // made by this run (kept ones, --reuse-ics, may be another twin's by a link: left alone)
         if (resume)
             say("  continuing from " + (code == "tree" ? tree_restart : code != "pm" ? root / "output" / "restartfiles" : stopped ? pm_restart : last.file).string());
         else if (reuse_ics && fs::exists(ics))
             say("  keeping " + ics.string());
-        else
-            run_logged({monofonic, (root / "ics" / "monofonic.conf").string()}, root / "ics" / "monofonic.log", "monofonIC"), fresh_ics = true;
+        else if (ics_there.empty())
+            fs::remove(twin_ics::mark_of(root)), run_logged({monofonic, (root / "ics" / "monofonic.conf").string()}, root / "ics" / "monofonic.log", "monofonIC"), fresh_ics = true;
         if (!resume && !fs::exists(ics)) throw std::runtime_error("monofonIC wrote no " + ics.string());
         if (const auto inv = ics_inverted(ics.string()); !resume && inv && *inv != invert)
             throw std::runtime_error(ics.string() + " holds the " + (*inv ? "inverted" : "uninverted") + " field: run without --reuse-ics" +
                                      (*inv ? ", or with --invert" : ""));
-        if (code == "pm" && !resume && !full_snapshots && fresh_ics) compact_ics(ics, say);
+        const bool own_ics = fresh_ics || !ics_there.empty();
+        if (code == "pm" && !full_snapshots && (fresh_ics || ics_there == twin_ics::kPlain)) compact_ics(ics, say);
+        if (own_ics) twin_ics::mark(root, asked, code == "swift" ? twin_ics::kPlain : ics_form);
         if (!resume && !check.empty() && seed_check(ics.string(), check, ng, invert) <= 0.9)
             throw std::runtime_error("the twin's initial field does not match TNG's: the N-body run not started");
         if (code == "swift" && !resume) add_swift_fields(ics.string());
+        if (code == "swift" && own_ics) twin_ics::mark(root, asked, ics_form);
         if (ics_only) return 0;
         if (!resume) set_aside(root / "output", say);
         if (code == "gadget4") {
@@ -1255,6 +1255,7 @@ int run_twin(int argc, char** argv) {
             std::sort(pr.out_a.begin(), pr.out_a.end());
             if (stopped) pr.out_a = at.out_a;
             pr.threads = threads;
+            pr.memory_gb = std::max(0., memory_arg);
             if (last.number >= 0) {
                 pr.start = last.file;
                 pr.a_ics = 1. / (1. + zstart);
@@ -1281,10 +1282,7 @@ int run_twin(int argc, char** argv) {
                     "('lamina twin " + folder + " --continue' goes on with it)");
             }
             std::ofstream log(root / "pm" / "run.log", std::ios::app);
-            const bool finished = run_pm(pr, [&](const std::string& line) {
-                say(line);
-                log << line << std::endl;
-            });
+            const bool finished = run_pm(pr, RunLines{&log});
             if (!finished) {
                 say("lamina twin: stopped at the time limit with a restart file; continue with 'lamina twin " + folder +
                     " --code pm --continue' (same options)");
@@ -1316,10 +1314,10 @@ int run_twin(int argc, char** argv) {
                     "('lamina twin " + folder + " --code tree --continue' goes on with it)");
             }
             std::ofstream log(root / "tree" / "run.log", std::ios::app);
-            const bool finished = run_treepm(tr, [&](const std::string& line) {
-                say(line);
-                log << line << std::endl;
-            });
+            bool on_gpu = false;
+            tr.on_gpu = &on_gpu;
+            const bool finished = run_treepm(tr, RunLines{&log});
+            if (on_gpu) work.engine = "CPU + GPU";
             if (!finished) {
                 say("lamina twin: stopped at the time limit with a restart file; continue with 'lamina twin " + folder +
                     " --code tree --continue' (same options)");
@@ -1332,7 +1330,12 @@ int run_twin(int argc, char** argv) {
                        root / "swift" / "run.log", "SWIFT");
         }
         drop_earlier(root / "output");
-        say("lamina twin: done; snapshots in " + (root / "output").string());
+        if (!resume && nodes == 1) {
+            work.seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+            work.peak_gb = std::max(times::own_peak_gb(), times::own_peak_gb(true));
+            times::record(work);
+        }
+        say("lamina twin: done; snapshots in " + (root / "output").string() + (code == "gadget4" ? "" : peak_memory()));   // (a rank's alone says little)
         return 0;
     } catch (const std::exception& e) {
         say(std::string("lamina twin: ") + e.what());

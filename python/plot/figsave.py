@@ -212,14 +212,14 @@ class UnitMap:
 def unit_map(o, rest, unit: str, hubble: float | None = None) -> tuple[UnitMap, str]:
     """(UnitMap, a note when the unit asked for cannot be used) for the in-plane axes 'rest' of output 'o'."""
     if o.box is None:
-        return UnitMap("cells"), ("" if unit == "cells" or unit == "mpc" else "no box known: the axes are in cells")
+        return UnitMap("cells"), ("" if unit == "cells" or unit == "mpc" else "box not known: axes in cells")
     if unit == "cells":
         k = [float(o.n) / float(o.length[a]) if o.length[a] > 0 else 1.0 for a in rest]
         return UnitMap("cells", k, [float(o.lo[a]) for a in rest]), ""
     if unit == "mpc_h":
         if hubble:
             return UnitMap("Mpc/h", (hubble, hubble)), ""
-        return UnitMap("Mpc"), "the box's h is not known: the axes are in Mpc"
+        return UnitMap("Mpc"), "h not known: axes in Mpc"
     return UnitMap("Mpc"), ""
 
 
@@ -370,8 +370,7 @@ def check_pixels(w_in: float, h_in: float, dpi: float) -> None:
     MAX_SIDE_PX pixels a side."""
     w, h = float(w_in) * float(dpi), float(h_in) * float(dpi)
     if max(w, h) > MAX_SIDE_PX:
-        raise TooLarge(f"the figure would be {w:.0f} × {h:.0f} pixels ({4e-9 * w * h:.1f} GB in memory), more than "
-                       f"{MAX_SIDE_PX} a side: choose a smaller width or dpi")
+        raise TooLarge(f"too large: {w:.0f} × {h:.0f} pixels, at most {MAX_SIDE_PX} a side; choose a smaller width or dpi")
 
 
 def target_width_in(opts: dict, dpi: float) -> float | None:

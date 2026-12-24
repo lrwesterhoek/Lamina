@@ -197,6 +197,26 @@ else
         echo "   $3: ${n} outputs, ${bad} differ"
         [ "${n}" -gt 0 ] && [ "${bad}" = 0 ]
     }
+    # order_close <a> <b> <label>: every output of run a as in run b to 1e-5 of its rms, the streams and the masks to the byte
+    order_close() {
+        "${PY}" - "$1" "$2" "$3" <<'PYEOF'
+import glob, sys
+import numpy as np
+a, b, label = sys.argv[1:4]
+out = [f[len(a):] for f in sorted(glob.glob(a + ".*")) if not f.endswith((".log", ".units")) and ".runlog" not in f and ".part." not in f]
+worst, bad = 0., []
+for s in out:
+    if open(a + s, "rb").read() == open(b + s, "rb").read():
+        continue
+    u, v = (np.fromfile(r + s, "<f4").astype(float) for r in (a, b))
+    d = np.abs(u - v).max() / np.sqrt((u * u).mean())
+    worst = max(worst, d)
+    if "caustic" in s or s.endswith("_streams") or not d < 1e-5:
+        bad.append(f"{s} {d:.1e}")
+print(f"   {label}: {len(out)} outputs, at most {worst:.1e} of the rms apart" + (f"; too far: {', '.join(bad)}" if bad else ""))
+sys.exit(1 if bad or not out else 0)
+PYEOF
+    }
     # a GPU run that deposited on the GPU: a GPU line (the run header's 'PS deposit ... GPU (--gpu)'; a partition's own
     # deposit line is suppressed) and no fallback or decline line
     gpu_ran() {
@@ -213,6 +233,11 @@ else
         echo "         one insertion order only)"
     else
         run_order "${TMP}/ps_ord_seq" "${SNAP}" sequential -- "${EX[@]}"
+        order_close "${TMP}/ps_ord_seq" "${TMP}/ps_ord_par" "exact deposit by the shared faces, which add up a block first" \
+            || order_fail=1
+        # (each tetrahedron cut and rounded by itself: the order is nothing)
+        run_order "${TMP}/ps_ord_par" "${SNAP}" parallel LAMINA_MESH_DEPOSIT=0 -- "${EX[@]}"
+        run_order "${TMP}/ps_ord_seq" "${SNAP}" sequential LAMINA_MESH_DEPOSIT=0 -- "${EX[@]}"
         grep -qF "${RENUM}" "${TMP}/ps_ord_seq.log" \
             || { echo "   FAIL: the log does not name the canonical vertex order's pass (see ${TMP}/ps_ord_seq.log)"
                  order_fail=1; }

@@ -17,6 +17,7 @@ export LAMINA_TEST_PRECISION="${LAMINA_TEST_PRECISION:-single}"
 # upload GBs of throwaway grids). LAMINA_TEST_TMP overrides.
 export LAMINA_TEST_TMP="${LAMINA_TEST_TMP:-${TMPDIR:-/tmp}/dtfe-tests}"
 mkdir -p "${LAMINA_TEST_TMP}"
+export LAMINA_CACHE_DIR="${LAMINA_CACHE_DIR:-${LAMINA_TEST_TMP}/lamina-cache}"   # not the user's searches and run times
 echo ">> precision: ${LAMINA_TEST_PRECISION} (${PS_BIN}, ${DTFE_BIN}; grid outputs ${LAMINA_TEST_REAL})"
 # true in double mode: the suites skip their own build step
 precision_double() { [ "${LAMINA_TEST_PRECISION}" = "double" ]; }

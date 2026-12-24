@@ -525,7 +525,7 @@ def t_fixed_r():
     assert len(arr["fixed_r_verdicts"]) == 2, arr.get("fixed_r_verdicts")
     assert "CONSISTENT with Vdn" in str(arr["fixed_r_verdicts"][0]) and arr["fixed_r_99_consistent"]
     assert arr["fixed_r_99_2_ratio"] == good["per"][2]["ratio"] and "fixed_r_33_edges_mpc" not in arr
-    # gated: refused (nothing converges with the gate on), with the run line
+    # gated: refused (nothing converges with the gate on)
     saved = config.VOID_GATE
     try:
         config.VOID_GATE = "ellipsoid"

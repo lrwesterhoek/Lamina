@@ -90,6 +90,12 @@ def t_plane():
                 close(t[f], want, (project, f))
             if f in ("velDiv", "velShear", "velVort", "denGradMag"):
                 close(t[f"{f}_smooth"], gaussian_filter(want, sigma=1.5, mode="wrap"), (project, f, "smooth"))
+        # some of the maps alone (a stored field is read once for all the maps made of it): the same bytes
+        for some in (("velVort", "dispMag", "velDiv"), ("denGradMag", "velShear", "density", "dispTrace"), ("caustic", "speed")):
+            u = maps("plane", SNAP, "--estimator", "ps", "--project", project, "--fields", *some, "--derivative-smooth", "1.5")
+            assert sorted(u["@fields"]) == sorted(some), (some, u["@fields"])
+            for f in some:
+                assert np.array_equal(u[f], t[f]), (project, some, f)
         assert list(t["extent"]) == [0.0, 100.0, 10.0, 60.0] and (t["@nu"], t["@nv"], t["@supersample"]) == (6, 4, 2)
     # --smooth: every map smoothed; --panels: the central plane's largest stream count, the density's mean
     t = maps("plane", SNAP / "ps_output", "--plane", side, "--fields", "density", "--smooth", "2")
@@ -107,6 +113,20 @@ def t_plane():
     except RuntimeError as e:
         assert "not this run's plane" in str(e), e
     assert lamina                                                    # (imported for the error's type only)
+    # values older than the slice's file, which was made again since: refused, with the slice named or found
+    points, den = side.with_suffix(".bin"), SNAP / "ps_output.pts_den"
+    points.write_bytes(b"")
+    made = den.stat().st_mtime
+    os.utime(points, (made - 10, made - 10))
+    assert maps("plane", SNAP / "ps_output", "--plane", side, "--info")["@plane"] == str(side)
+    os.utime(points, (made + 10, made + 10))
+    for named in (["--plane", side], []):
+        try:
+            maps("plane", SNAP / "ps_output", *named, "--info")
+            raise AssertionError("values of the slice before this one were taken")
+        except RuntimeError as e:
+            assert "older than the slice" in str(e), e
+    points.unlink()
 
 
 STACK_FIELDS = {"density": ("density.f32", "<f4", 1), "streams": ("streams.u16", "<u2", 1), "caustic": ("caustic.u8", "u1", 1),

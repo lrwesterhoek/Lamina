@@ -8,7 +8,7 @@ on a made-up data folder with every kind of run in it, new and old places, and o
   * lamina runs grids / place: PS-DTFE into <run>/snapdir_NNN with the options of the run's marker file, in Mpc: the
     density is that of PS-DTFE called by hand in the snapshot's Mpc/h, the velocity too; a second call skips them.
   * a zoom's window: a cube of whole cells, its place in the box as PS-DTFE took it.
-  * the app: the Simulation menu's headings, the table of all runs (its order, sorting, filter, Show in Explore).
+  * the app: the Simulation menu's headings, the table of all runs (its order, sorting, filter, Open in Explore).
 Usage:  python3 tests/py_lamina_run_layout_test.py      (exit 0 = pass; needs ./lamina, ./PS-DTFE, h5py, numpy)"""
 import json
 import os
@@ -17,12 +17,14 @@ import subprocess
 import sys
 from pathlib import Path
 
+from _app_golden import AppGolden, plain_env
 from _harness import REPO, check_ok as check, setup, summary
 from _monofonic import stand_in
 
 TMP = Path(setup("lamina_layout_", paths=("tests",)))
 LAMINA = Path(os.environ.get("LAMINA_BIN") or REPO / "lamina")
 APP = REPO / "lamina-app"
+words = AppGolden("py_lamina_run_layout_test", TMP)
 PS = REPO / ("PS-DTFE-double" if os.environ.get("LAMINA_TEST_PRECISION") == "double" else "PS-DTFE")
 if not LAMINA.exists() or not PS.exists() or sys.platform == "win32":
     print(f"SKIP: {LAMINA} or {PS} not built, or Windows (the stand-in for monofonIC is a script)")
@@ -100,7 +102,8 @@ for seed in (1001, 1002):
 quijote = ROOT / "Quijote/Quijote-fiducial-0"
 grids(quijote / "snapdir_099/ps_output")
 (quijote / "quijote.json").write_text(json.dumps({"box_mpc_h": 1000.0, "particles": 512**3, "parameters": {"h": 0.6711}}))
-grids(ROOT / "Custom/my_snapshot")
+grids(ROOT / "Custom/my_snapshot")                                             # (the older name of 'Own files')
+grids(ROOT / "Own files/other_snapshot")
 demo = TMP / "elsewhere"
 grids(demo / "demo/demo")
 
@@ -114,7 +117,7 @@ want = [("tng", "TNG50-3-Dark"), ("tng", "TNG300-3-Dark"), ("twin", "TNG300-twin
         ("gpc", "Gpc-910"), ("zoom", "TNG300-twin-624-zoom_halo1_2x"), ("box-set", "TNG300-box-set-1001"),
         ("box-set", "TNG300-box-set-1002"), ("quijote", "Quijote-fiducial-0")]
 check("runs list: every run, by kind, box and particles", rc == 0 and order[:9] == want and {k for k, _ in order[9:]} == {"custom"}, str(order) + err)
-check("  every set of grids once: 2 x 2 x 3 of TNG, 3 of the twin, one of each other run, the user's own", len(rows) == 12 + 3 + 6 + 2,
+check("  every set of grids once: 2 x 2 x 3 of TNG, 3 of the twin, one of each other run, the user's own", len(rows) == 12 + 3 + 6 + 3,
       "\n".join(r["root"] for r in rows))
 tng = [(r["snapshot"], r["grid"], Path(r["root"]).name) for r in rows if r["simulation"] == "TNG300-3-Dark"]
 check("  within a run by snapshot, the finest grid first, PS-DTFE before DTFE", tng == [
@@ -207,35 +210,46 @@ check("  Explore's box is that part of it, in Mpc", abs((z.get("grid_box_mpc") o
 # ---- the app ----
 if APP.exists():
     gpc = str(ROOT / "Gpc/Gpc-910/lamina/snapdir_000/ps_output")
-    steps = [{"tab": 5, "dump": True}, {"runs": {}}, {"runs": {"filter": "tng300 8^3", "sort": 4, "descending": True}},
+    steps = [{"tab": 5, "dump": True}, {"runs": {"sort": 0}}, {"runs": {"filter": "tng300 8^3", "sort": 3, "descending": True}},
              {"runs": {"filter": "", "select": gpc, "show": True}}, {"dump": True}, {"set": {"grid_toggle": True}}, {"dump": True}]
     (TMP / "steps.json").write_text(json.dumps({"steps": steps}))
     p = subprocess.run([str(APP), "--root", str(ROOT), "--dir", str(demo), "--explore-steps", str(TMP / "steps.json")], capture_output=True,
-                       text=True, timeout=300, env={**ENV, "LAMINA_REPO": str(REPO), "QT_QPA_PLATFORM": "offscreen"})
+                       text=True, timeout=300, env=plain_env(TMP, **{k: ENV[k] for k in ("HOME", "PYTHONUSERBASE", "LAMINA_ANALYSIS_CACHE")}))
     d = json.loads(p.stdout) if p.returncode == 0 else []
     check("the app reads the folder", bool(d), p.stderr[-600:])
     if d:
         menu = d[0]["simulation_menu"]
         heads = [m[2:] for m in menu if m.startswith("# ") and len(m) > 2]
-        check("the Simulation menu: a heading per kind, its runs below it", heads == ["TNG", "Twins", "1 Gpc boxes", "Cluster zooms", "Box sets", "Quijote"]
-              and menu[:3] == ["# TNG", "TNG50-3-Dark", "TNG300-3-Dark"] and menu[menu.index("# 1 Gpc boxes") + 1] == "Gpc-910"
-              and menu[-1] == "Custom snapshots", str(menu))
+        kinds = {}
+        for r in json.loads(out):
+            kinds.setdefault(r["kind"], set()).add(r["simulation"])
+        below = [set(part.split("\n")[1:]) for part in "\n".join(menu).split("# ")[1:]]
+        check("the Simulation menu: a heading per kind, its runs below it", len(heads) == 6 and menu[0] == "# " + heads[0]
+              and all(kinds[k] <= b for k, b in zip(("tng", "twin", "gpc", "zoom", "box-set", "quijote"), below))
+              and menu[1:3] == ["TNG50-3-Dark", "TNG300-3-Dark"], f"{menu} {kinds}")
         check("  it opens on a simulation, not on a heading, today's finest grid", d[0]["group"] == "TNG50-3-Dark"
               and d[0]["output_menu"] == ["ps_output", "output", "ps_output512"] and d[0]["output"].endswith("snapdir_099/ps_output"), d[0]["output"])
         table = d[1]["rows"]
-        check("All Runs: a row per set of grids, in the menus' order", len(table) == len(json.loads(out)) + 1
-              and [r[1] for r in table[:6]] == ["TNG50-3-Dark"] * 6 and table[0][5] == "050", f"{len(table)} {table}")
-        row = next(r for r in table if r[1] == "Gpc-910")
-        check("  with its kind, box, particles, redshift, snapshot, grid, method and place", row[:9] == [
-            "1 Gpc box", "Gpc-910", f"{680 / H:.1f}", "910³", "0.00", "099", "8³", "PS-DTFE", "ps_output"]
-            and row[11] == "Gpc/Gpc-910/lamina/snapdir_000", str(row))
+        check("All runs: a row per set of grids, in the menus' order", len(table) == len(json.loads(out)) + 1
+              and [r[0] for r in table[:6]] == ["TNG50-3-Dark"] * 6 and table[0][4] == "050", f"{len(table)} {table}")
+        row = next(r for r in table if r[0] == "Gpc-910")
+        check("  with its box, particles, redshift, snapshot, output, grid; its place and kind in the details", row[:7] == [
+            "Gpc-910", f"{680 / H:.1f}", "910³", "0.00", "099", "ps_output", "8³"]
+            and gpc in d[3]["detail"], f"{row} {d[3]['detail']}")
         some = d[2]["rows"]
-        check("  filtered by words of any column and sorted by redshift", some and all("TNG300" in " ".join(r) and "8³" in r[6] for r in some)
-              and [float(r[4]) for r in some if r[4]] == sorted((float(r[4]) for r in some if r[4]), reverse=True)
-              and "more hidden by the filter" in d[2]["summary"], str(some))
-        check("  Show in Explore: the map of that run", d[3]["output"] == gpc and d[4]["group"] == "Gpc-910" and "910³ particles" in d[4]["info"], d[4]["info"])
+        check("  filtered by words of any column and sorted by redshift", some and all("TNG300" in " ".join(r) + str(real if r[0] == real.name else "") and "8³" in r[6] for r in some)
+              and [float(r[3]) for r in some if r[3] != "—"] == sorted((float(r[3]) for r in some if r[3] != "—"), reverse=True), str(some))
+        check("  Open in Explore: the map of that run", d[3]["output"] == gpc and d[4]["group"] == "Gpc-910", d[4]["info"])
         sims = d[-1]["grid"]["sims"]
         check("the figure grid's menus have the headings too", [s for s in sims if s in heads] == heads and d[-1]["grid"]["rows"][0][0] == "Gpc-910", str(sims))
+
+        def t_words():
+            words.say("the Simulation menu", menu)
+            words.say("All runs, a 1 Gpc box", " | ".join([*row[:9], *row[10:]]))      # (all but its date)
+            words.say("All runs, its details", [ln for ln in d[3]["detail"].splitlines() if not ln.startswith("Written")])
+            words.say("All runs, the line below it: all, filtered", [d[1]["summary"], d[2]["summary"]])
+            words.say("a run's line in Explore", d[4]["info"])
+        words.check("what the app calls the runs", t_words)
 else:
     print("   SKIP  the app's menus and table (needs lamina-app)")
 

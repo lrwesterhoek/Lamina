@@ -589,7 +589,7 @@ def t_headers():
         try:
             config._box_size_mpc("Fake-1-Dark")
         except KeyError as e:
-            assert "no combined_*.hdf5" in str(e), e
+            assert "no snapshot under" in str(e), e
         else:
             raise AssertionError("no box without a combined file")
     finally:

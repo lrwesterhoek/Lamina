@@ -18,10 +18,21 @@ import numpy as np
 vel = np.fromfile("out.a_vel", dtype=np.float32).reshape(N, N, N, 3)
 ```
 
+`dtfelib` finds the files and the units of an output by itself:
+
+```python
+from dtfelib import FieldSet
+
+fs = FieldSet("/path/to/data/TNG100/TNG100-3-Dark/snapdir_099")   # the estimator found from the files
+rho = fs.density(units="mean")                  # rho/rho_bar for both estimators
+v = fs.load("velocity")                         # (N, N, N, 3) in km/s
+div = fs.load("divergence", mean_field=True)    # the divergence of the mean velocity for both estimators
+```
+
 `./lamina field-table` lists every grid file an output can hold, from the one table the programs, the analysis and
 Python read (`src/field_table.h`; `--json` prints `python/dtfelib/field_table.json`): its components in 3D and 2D,
 units, which run writes it, and how its coarse copy is made. A run's own list comes from `--list-outputs`
-(docs/running.md).
+([running.md](running.md#memory-and-long-runs)).
 
 ## PS-DTFE's extra files
 
@@ -30,12 +41,14 @@ units, which run writes it, and how its coarse copy is made. A run's own list co
 | `.streams`, `.a_streams` | The stream count |
 | `.hidden_streams` | A bitmask of streams the count misses |
 | `.tetTouch` | With the exact deposit, in a `--grid-window` run or with `--ps-tet-touch`: the tetrahedra touching each cell |
-| `.a_velDivStreams`, ... | With the face gradient, only those PS_STREAM_TWINS names (none by default): the stream average's derivatives |
+| `.a_velDivStreams`, ... | With the face gradient and `--ps-stream-twins`: the [stream average's](#mean-field-grids) derivatives |
 | `.a_massFluxDiv` | With the face gradient: the mass flux divergence |
-| `.a_velRho`, `.a_velDivRho`, `.a_velShearRho`, `.a_velVortRho` | When asked for (`PS_DENSITY_WEIGHTED`, `--field velocityRho_a` ...; the exact CPU deposit): the density-weighted velocity Σρ_s v_s / Σρ_s and its divergence, shear and vorticity (3, 1, 5, 3 components) |
+| `.a_velRho`, `.a_velDivRho`, `.a_velShearRho`, `.a_velVortRho` | With `--field velocityRho_a` ... on the CPU: the [density-weighted](#mean-field-grids) velocity and its divergence, shear and vorticity (3, 1, 5, 3 components) |
 | `.caustic`, `.causticClass` | With `--ps-caustics`: the caustics |
 | `.a_stream_n`, `.a_stream_rec` | With `--ps-cell-streams K`: each cell's stream count (uint32) and its streams' records (float32 x 5: ρ_s/ρ̄, volume fraction, vx vy vz; at most K a cell) |
-| `.a_cellStreams`, `.a_cellStreamsMajor`, `.a_stream1Den`, `.a_stream2Den`, `.a_stream1Share` | With `--ps-cell-streams`: the per-stream maps Explore shows (docs/running.md#per-stream-maps) |
+| `.a_cellStreams`, `.a_cellStreamsMajor`, `.a_stream1Den`, `.a_stream2Den`, `.a_stream1Share` | With `--ps-cell-streams`: the [per-stream maps](running.md#per-stream-maps) Explore shows |
+| `.a_annihilation`, `.a_annihilationSame` | With `--ps-annihilation`, in place of the fields: the mean of the density squared in each cell, <rho^2>/rho_bar^2, and the part of it within single streams (docs/running.md#the-annihilation-signal) |
+| `.a_foldClass` | From `./lamina fold-class`: 0 void, 1 wall, 2 filament, 3 halo, by the axes along which the matter has crossed other matter (docs/running.md#void-wall-filament-or-halo-from-the-folds) |
 
 How much of the volume is multi-stream: an averaged count (`.a_streams`) is the cell's volume-weighted mean, 1 + 2f
 where a fold of three streams fills a share f of the cell. Count the cells with 2 or more: at least about half of such a
@@ -51,22 +64,60 @@ PS-DTFE outputs of one snapshot (such as Delaunay against curved cells), beside 
 memory peak (in a periodic box the mean-flow grids stay the same to the byte). `--ps-no-diagnostics` leaves out
 `.hidden_streams`, `.tetTouch` and `.caustic` (4 B per cell less at the peak, 8 B in a window run, which writes
 `.tetTouch` too; the slice stacks' runs pass it); every other file stays the same to the byte. A whole-box run writes
-`.tetTouch` only with `--ps-tet-touch` (4 B per cell at the peak, 4.3 GB on disk per 1024³ output; ignored, with a
+`.tetTouch` only with `--ps-tet-touch` (4 B per cell at the peak and on disk; ignored, with a
 warning, with `--ps-no-diagnostics` or `--sampled`).
 
 ## Mean-field grids
 
-After each run the drivers run `./lamina meanfield <output root>` (docs/launcher.md, *Mean-field grids*): each field
-its own grid in the run's precision beside the velocity, vouched for by the output's manifest (below). The
-velocity gradient's fields (a default the run left out, the Q-criterion, the helicity) are made from the run's own
-`.a_velGrad` where it holds the mean flow's (standard DTFE, the face gradient: exact cell averages), else from the
-velocity's spectral derivative.
+Where streams overlap, a velocity derivative can mean three things:
 
-| File | Holds | Components |
-| --- | --- | --- |
-| `.a_velDivMean`, `.a_velShearMean`, `.a_velVortMean`, `.a_velGradMean` | PS-DTFE without the face gradient: the mean field's divergence, shear, vorticity, gradient (`MEAN_FIELD_GRIDS`) | 1, 5, 3, 9 |
-| `.a_phi`, `.a_tidal`, `.a_accel`, `.a_velLin`, `.a_denGrad`, `.a_momentum` | When asked for (`MEAN_FIELD_EXTRA`): the potential, tidal tensor, acceleration, linear-theory velocity, density gradient, momentum (the last two written by the run itself, exact, where its exact deposit runs on the CPU: `--field densityGradient_a momentum_a`; else by `lamina meanfield`) | 1, 6, 3, 3, 3, 3 |
-| `.a_velQ`, `.a_velHelicity`, `.a_velCurlFree`, `.a_velRot` | When asked for: the Q-criterion, the helicity, the Helmholtz parts of the velocity | 1, 1, 3, 3 |
+- **∇⟨v⟩**, the derivative of the mean velocity: what the maps and the analysis use. An Exact PS-DTFE run and standard DTFE
+  write it themselves (`.a_velDiv`, `.a_velShear`, `.a_velVort`, `.a_velGrad`). For a PS-DTFE run without the face
+  gradient, `./lamina meanfield` makes it from the velocity grid (`.a_velDivMean`, `.a_velShearMean`, `.a_velVortMean`,
+  `.a_velGradMean`).
+- **⟨∇v⟩**, the mean of the streams' own derivatives: `.a_velDivStreams`, ... (`PS_STREAM_TWINS`; *Stream-averaged
+  derivatives* on the Grids tab). In a run without the face gradient, `.a_velDiv`, ... are these.
+- The derivative of the **density-weighted velocity** Σρ_s v_s / Σρ_s, the cell's momentum over its mass (Hahn, Angulo &
+  Abel 2015): `.a_velDivRho`, ... (`PS_DENSITY_WEIGHTED`; *Density-weighted* on the Grids tab). The mean velocity weighs the
+  streams at a point equally. The two agree where there is one stream; where streams overlap, the density-weighted one has
+  vorticity although each stream has none.
+
+The drivers run `./lamina meanfield` after a run; for an older output use *Make missing files…* on the Runs tab, or the
+command itself. It also writes these optional fields, of standard DTFE too, when they are asked for (*Extra mean-field
+grids* on the Grids tab, `MEAN_FIELD_EXTRA`, or `--extra`; `--no-defaults` leaves the derivatives out):
+
+| Name | File | Holds | Components |
+| --- | --- | --- | --- |
+| `potential` | `.a_phi` | φ in (km/s)², from ∇²φ = 3/2 Ω_m H₀² δ / a | 1 |
+| `acceleration` | `.a_accel` | −∇φ | 3 |
+| `tidal` | `.a_tidal` | the tidal tensor ∂ᵢ∂ⱼ∇⁻²δ, whose trace is δ | 6 |
+| `velocity_linear` | `.a_velLin` | the velocity of linear theory, −aHf∇∇⁻²δ, in km/s | 3 |
+| `density_gradient` | `.a_denGrad` | ∇δ in 1/Mpc | 3 |
+| `momentum` | `.a_momentum` | ρ/ρ̄ v | 3 |
+| `qcriterion` | `.a_velQ` | (\|Ω\|² − \|S\|²)/2 of the velocity gradient | 1 |
+| `helicity` | `.a_velHelicity` | v·(∇×v) | 1 |
+| `helmholtz` | `.a_velCurlFree`, `.a_velRot` | the curl-free and the rotational part of the velocity | 3, 3 |
+
+```bash
+./lamina meanfield --extra "potential helmholtz tidal" /path/to/data/TNG100/TNG100-3-Dark/snapdir_099/ps_output1024
+```
+
+Each field is its own grid in the run's precision. The Q-criterion and the helicity come from the run's own `.a_velGrad`
+where that is the gradient of the mean velocity, else from the velocity's spectral derivative. A run whose Exact deposit
+is on the CPU writes the momentum and the density gradient itself, as exact cell averages
+(`--field momentum_a densityGradient_a`; PS-DTFE's density gradient needs the face gradient).
+
+## Copies for Explore
+
+- `./lamina coarse <output root>` writes every grid at 512³ and 256³ in `coarse512/` and `coarse256/`: the mean over
+  blocks of cells, for bitmasks every flag set in them, for the velocity dispersion the dispersion of the whole block.
+  Explore shows them while it reads the full grid.
+- `./lamina bricks <output root>` writes fast-read copies in `bricks/` (the density and the velocity; `--all` every grid):
+  the same bytes as bricks of 32³ cells, so that a plane across any axis is a few short reads. It takes as much disk as
+  the grids it copies; `--keep-free-gb` leaves room.
+
+The drivers make them after a run of 512³ or more, the coarse copies for PS-DTFE only. A copy counts only while its grid
+is unchanged.
 
 ## The manifest
 
@@ -76,47 +127,56 @@ Each output keeps one record of how its parts were made, `<output root>.manifest
   the program and its size and time, the run's arguments, the size and time of each file it read (the snapshot, the
   initial positions, a points file) and of each file it wrote. A later step can see from it whether the run's grids
   are still the ones that run wrote (`./lamina manifest check-run -- <command>`), and the drivers do not run a
-  snapshot again while it holds for the command they would run (docs/tng.md, *Run logs*).
-- `meanfield`: the mean-field grids (`./lamina meanfield`) and the velocity (and density) grid they were made from.
-- `coarse`: per level, the coarse copies (`./lamina coarse`) and the full grids they were made from.
-- `bricks`: the fast-read copies (`./lamina bricks`) and the grids they copy (size and time of each).
+  snapshot again while it holds for the command they would run ([tng.md](tng.md#run-logs)).
+- `meanfield`: the mean-field grids and the velocity (and density) grid they were made from.
+- `coarse`: per level, the coarse copies and the full grids they were made from.
+- `bricks`: the fast-read copies and the grids they copy (size and time of each).
 
-The fast-read copy of a grid, `bricks/<prefix>.<suffix>` beside the output, holds the same bytes as 32³ bricks:
-the bricks in C order (x slowest), each brick's cells in C order, a cell's values together, the last brick along an
-axis padded with zero cells where 32 does not divide the grid. Brick (bx, by, bz) starts at
-((bx·nb + by)·nb + bz)·32³ cells, nb = ⌈n/32⌉ bricks a side, so a plane across any axis is nb² reads of one brick each
-(for a 1024³ float32 grid about 128 MB, where a z-plane of the grid file is a pass over all 4.3 GB). Explore reads a
-copy only while the manifest vouches for it; deleting the `bricks/` folder drops them.
+The fast-read copy of a grid, `bricks/<prefix>.<suffix>`, holds the bricks in C order (x slowest), each brick's cells in
+C order, a cell's values together, the last brick along an axis padded with zero cells where 32 does not divide the
+grid. Brick (bx, by, bz) starts at ((bx·nb + by)·nb + bz)·32³ cells, nb = ⌈n/32⌉ bricks a side, so a plane across any
+axis is nb² reads of one brick each. The `bricks/` folder can be deleted.
 
 A step that finds its section no longer matching the files makes its part again and rewrites only that section; the
 file is written whole under a folder lock, so steps running side by side keep each other's sections.
-`./lamina manifest <output root>` prints it. Outputs from before the manifest have `<output root>.meanfield.json`
-and `coarse<L>/<prefix>.coarse.json` instead: these are still read, and removed when the step writes its section.
+`./lamina manifest <output root>` prints it. Older outputs have `<output root>.meanfield.json` and
+`coarse<L>/<prefix>.coarse.json` instead: these are still read, and removed when the step writes its section.
 
 ## The void catalogue
 
-After a run that wrote the density, the drivers run `./lamina voids <output root>` (`VOIDS=0`: not; see
-[building.md](building.md) for `make lamina`). It writes `<output root>.voids_gatenone.h5` (`_avg<k>` in the name when
-the grid was averaged in k^3-cell blocks to fit in memory): the minima of the density contrast smoothed at 10 cells of a
-512^3 grid of the box, under `voids/` (cell `coords`, `positions_mpc`, Hessian `eigenvalues` (from double-precision
-transforms; `--python`: float32, as Python), `semi_axes` and `r_eff_mpc` at half the depth, `r_v_cells` where the
-shell-mean contrast first rises through 0, `r_v_delta08_cells` where the enclosed contrast rises through -0.8
-(`raw08_r_cells` on the raw density), `well_resolved`, `distinct`), and under `extrema/` the other fields' own: the
-velocity divergence's and the potential's maxima and the single-stream regions. The settings it was built with are
-attributes of the file; a run that changes the grids makes `./lamina voids` build it again, and `--python` writes the
-Python pipeline's catalogue. `--smoothing fourier` applies the same truncated Gaussian kernel in Fourier space (periodic
-boxes; the double-precision result rounded once, where the default float32 passes round at every pass; `_fourier` in
-the name, `smoothing` among the attributes); the default, `real`, is the Python pipeline's. `well_resolved` marks the
-underdense minima whose curvature semi-axes, 2/√|eigenvalue|, are at least a cell long and within a factor of 10 of one
-another, whatever the void's size. `--gate ellipsoid`, the default until 22 December 2026, also leaves out those with a
-semi-axis over 10 smoothing lengths or half the box, which are the largest voids (TNG300-3 at z = 0, 5.9 Mpc: 400
-distinct voids, 573 without that limit). Its file is `<output root>.voids.h5`, so catalogues from before stay as they
-are, and neither gate's file is read for the other. Explore draws both smoothings, and the figure scripts take their
-voids from it (the void statistics through the `lamina` tables, the shape and field scripts through
+After a run that wrote the density, the drivers run `./lamina voids <output root>` (`VOIDS=0`: not). It writes
+`<output root>.voids_gatenone.h5` (`_avg<k>` in the name when the grid was averaged in k^3-cell blocks to fit in
+memory): the minima of the density contrast smoothed at 10 cells of a 512^3 grid of the box, under `voids/` (cell
+`coords`, `positions_mpc`, Hessian `eigenvalues` (from double-precision transforms; `--python`: float32, as Python),
+`semi_axes` and `r_eff_mpc` at half the depth, `r_v_cells` where the shell-mean contrast first rises through 0,
+`r_v_delta08_cells` where the enclosed contrast rises through -0.8 (`raw08_r_cells` on the raw density),
+`well_resolved`, `distinct`), and under `extrema/` the other fields' own: the velocity divergence's and the potential's
+maxima and the single-stream regions. The settings it was built with are attributes of the file; a run that changes the
+grids makes `./lamina voids` build it again, and `--python` writes the Python pipeline's catalogue.
+`--smoothing fourier` applies the same truncated Gaussian kernel in Fourier space (periodic boxes; the double-precision
+result rounded once, where the default float32 passes round at every pass; `_fourier` in the name, `smoothing` among the
+attributes); the default, `real`, is the Python pipeline's. `well_resolved` marks the underdense minima whose curvature
+semi-axes, 2/√|eigenvalue|, are at least a cell long and within a factor of 10 of one another, whatever the void's size.
+`--gate ellipsoid` also leaves out those with a semi-axis over 10 smoothing lengths or half the box, which are the
+largest voids (TNG300-3 at z = 0, 5.9 Mpc: 400 distinct voids, 573 without that limit). Its file is
+`<output root>.voids.h5`, and neither gate's file is read for the other. Explore draws both smoothings, and the figure
+scripts take their voids from it (the void statistics through the `lamina` tables, the shape and field scripts through
 `dtfelib.lamina.voids_of`).
 
+A file with `_light` at the end of its name has the voids without the raw-density radii (`raw08...` are NaN) and without
+the `extrema/`: `lamina convergence` builds it for the block-averaged grids and `lamina shapes --light-catalogue`
+(`plot_smoothing_comparison.py`) for another smoothing, where no full catalogue is there yet. The attributes say what a
+file has (`extrema_searched`: 1 when the other fields' extrema were looked for), and one without them is never read for a
+full one: `./lamina voids` builds that beside it.
+
+`plot_void_profile_evolution.py` keeps each snapshot's measured profiles (`per_snapshot/profiles_<snap>.h5` in its figure
+folder), and a later run measures a snapshot again only where the table does not hold any more (`lamina profiles
+--reuse`): its attribute `made_from` has the size and date of every grid file read and of the program, the box, the redshift
+and cosmology, and the settings, `catalogue_stamp` those of the void catalogue, and all of it must be as it is now.
+`--measure` measures all of them again, `--replot` draws from the tables without a look at the grids.
+
 Where the grids' folder is not writable, and for every catalogue the app builds (Explore's outlines, the Runs tab's
-*Build void catalogue*, the Plots tab's *Void catalogue build*), the file goes in lamina's cache instead
+*Make missing files…*), the file goes in lamina's cache instead
 (`$LAMINA_CACHE_DIR/voids`, else `~/Library/Caches/lamina/voids` on macOS, `~/.cache/lamina/voids` on Linux), named
 by the output and a hash of its path. Both sides read both places, so a catalogue is built once: `./lamina voids`
 reads a matching one in the cache before writing beside the grids, and the app reads one beside the grids.
@@ -152,12 +212,33 @@ the critical points' height pdf, fit and cdf, eigenvalue percentiles, tidal alig
 `./lamina shapes` (`plot_contour_filter`, `plot_shape_filter`, `plot_smoothing_comparison`: shape statistics,
 KDEs, contour levels, Gaussian fits, the GRF theory curves), `./lamina slices` (`plot_DTFE`, `plot_PS_DTFE`: the
 middle slices, arrows and their statistics), `./lamina skeleton` (`plot_caustic_skeleton`),
-`./lamina basins`, `./lamina convergence --pair` and `./lamina anti-halos` (`plot_void_basins`, `plot_void_pairs`,
+`./lamina basins`, `./lamina void-tree`, `./lamina convergence --pair`, `./lamina anti-halos`, `./lamina fold-class` and
+`./lamina stream-velocities` (`plot_void_basins`, `plot_void_tree`, `plot_void_pairs`, `plot_fold_class`, `plot_stream_velocities`,
 `plot_anti_halos`: these keep their table beside the figures), `./lamina zoom --report` (`plot_zoom`: `cluster.json` in
 the zoom's folder),
 `./lamina pointmaps plane|stack` (`plot_pointeval*`: point-evaluated planes, a stack's slices and slab means), and
 `./lamina redshifts` (a simulation's snapshot -> redshift table, each snapshot folder's own header redshift and the
 box; `dtfelib.config` reads the box of a simulation it does not list and checks the ladder through it).
+
+## The caustic skeleton's surfaces
+
+`./lamina skeleton-mesh <output root> -o skeleton.hdf5` writes what the 3D view's *Caustic skeleton* shows: the walls and
+filaments of the caustic skeleton (Feldbrugge et al. 2018), found in the initial conditions smoothed over `--smoothing`
+Mpc and moved to the snapshot with its particles.
+
+| Dataset | Holds |
+| --- | --- |
+| `Corners` | The walls' corners, x, y, z as fractions of the box |
+| `Normals` | Their normals, times 127 |
+| `Lambda1` | The largest eigenvalue there, on the snapshot's linear growth (1 where matter first folds) |
+| `Triangles` | Three corners each; a triangle may cross the box's edge |
+| `Swallowtail`, `Umbilic` | The filaments as segments: two points a row, as fractions of the box |
+
+`MotionFollows` in the header is how well the matter has moved as the initial conditions say: near 1 for those of the
+snapshot's own run; under 0.5 nothing is written.
+
+The app keeps these files in `$LAMINA_CACHE_DIR/skeleton` (else `~/Library/Caches/lamina/skeleton`, on Linux
+`~/.cache/lamina/skeleton`), a new one when the snapshot, the initial conditions or the smoothing change.
 
 ## Box sets
 
@@ -188,9 +269,12 @@ the set; their `<name>_err` comes from leaving out one box at a time (NaN where 
 `--sample-points FILE` writes one record per point (`.pts_den`, `.pts_vel`, ...) instead of grids; see
 [running.md](running.md#values-at-any-points).
 
+`--point-values` puts the values at the cell centres into the plain fields' grid files (`.den`, `.vel`, `.velGrad`, `.velDiv`,
+`.velShear`, `.velVort`, `.streams`, `.caustic`); see [running.md](running.md#values-at-the-cell-centres).
+
 ## Writing and progress
 
 Every output is written as `<file>.part.<pid>` and the set is renamed into place after the last file. If the output
-folder is gone by then, the program waits `LAMINA_OUTPUT_WAIT` seconds, writes the set to `$TMPDIR/dtfe-rescue/`,
+folder is gone by then, the program waits `LAMINA_OUTPUT_WAIT` seconds, writes the set to `$TMPDIR/lamina-rescue/`,
 prints the `mv` command that puts it in place and exits with status 3. While a run goes it keeps
 `<output root>.runlog.progress`, a small JSON file with the phase, the time left and the memory.

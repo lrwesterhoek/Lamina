@@ -148,7 +148,7 @@ try
     // one parseable provenance line per run: the binary, its git revision and its link time, so the run log
     // names the exact code that made the outputs
     {
-        MESSAGE::Message build( userOptions.verboseLevel );
+        MESSAGE::Message build( MESSAGE::brief( userOptions.verboseLevel ) );
         build << "Build: " << BINARY_NAME << " " << dtfeBuildRevision() << " (built " << dtfeBuildTime()
               << ")\n" << MESSAGE::Flush;
     }
@@ -164,7 +164,7 @@ try
             MESSAGE::Warning warning( userOptions.verboseLevel );
             warning << "The output folder '" << outDir << "' cannot be written now. The run goes on; at the end it waits "
                     << "for the folder (LAMINA_OUTPUT_WAIT seconds, default 300) and otherwise writes the results to a "
-                    << "rescue folder under $TMPDIR/dtfe-rescue.\n" << MESSAGE::EndWarning;
+                    << "rescue folder under $TMPDIR/lamina-rescue.\n" << MESSAGE::EndWarning;
         }
     }
 
@@ -183,6 +183,7 @@ try
     // DTFE() reads them late only if a partition the window needs is not cached (ps_globals_record.h)
     bool particlesDeferred = false;
     userOptions.psBoxAsGiven = userOptions.boxCoordinates;
+    userOptions.outputsAsMade = not userOptions.interlace;      // (interlacing takes the grids of two runs)
 #if defined(PHASE_SPACE) && NO_DIM==3
     userOptions.psGlobalsKey = PSGlobals::key( userOptions );   // before the read changes the box's units
     if ( PSGlobals::eligible( userOptions ) )
@@ -202,11 +203,9 @@ try
             userOptions.psPresetN = rec.n;
             userOptions.psParticlesDeferred = true;
             particlesDeferred = true;
-            MESSAGE::Message message( userOptions.verboseLevel );
-            message << "Particles deferred: the globals of these " << rec.n << " particles (box, mean density, "
-                    << "initial-position bounding box) are recorded in '" << PSGlobals::path( userOptions )
-                    << "'; they are read only if a partition the window needs is not in the tessellation cache.\n"
-                    << MESSAGE::Flush;
+            MESSAGE::Message message( MESSAGE::brief( userOptions.verboseLevel ) );
+            message << "Particles deferred: " << rec.n << " particles (read only if the window needs a partition that is not "
+                    << "in the tessellation cache).\n" << MESSAGE::Flush;
         }
     }
     // a lattice run ('--ps-elements') whose placed lattice an earlier run kept in the tessellation cache: no particles
@@ -230,7 +229,7 @@ try
             userOptions.psLatticeCacheFile = file;
             userOptions.psSiteBytes = h.raw ? 24. : 36.;
             particlesDeferred = true;
-            MESSAGE::Message message( userOptions.verboseLevel );
+            MESSAGE::Message message( MESSAGE::brief( userOptions.verboseLevel ) );
             message << "Lattice cached: the " << h.N << " particles' sites, displacements and velocities are read from '"
                     << file << "'; the snapshot is not read.\n" << MESSAGE::Flush;
         }
@@ -253,7 +252,8 @@ try
     // (ps_particle_store.h)
     if ( not particlesDeferred and psOpenParticleStore( &userOptions ) ) particlesDeferred = true;
 #endif
-    if ( not particlesDeferred )
+    if ( not particlesDeferred and userOptions.planFromHeader ) planInputHeader( &userOptions );
+    else if ( not particlesDeferred )
         readInputData( &particles, &samplingCoordinates, &userOptions ); // may also set box dimensions / grid size
 #ifdef PHASE_SPACE
     if ( not particlesDeferred ) psMoveToStore( &userOptions, &particles );
@@ -358,7 +358,6 @@ try
     }
     else
     {
-        userOptions.outputsAsMade = true;
         DTFE( &particles, samplingCoordinates, userOptions, &uQuantities, &aQuantities );  // clears 'particles'
     }
 
@@ -371,7 +370,7 @@ try
         runProgressPhase( "writing" );
         // every file goes to '<file>.part.<pid>' (or the rescue folder) and the set is renamed into place only
         // after the last one is written: a kill here leaves the previous set intact (output_staging.h)
-        if ( not userOptions.outputsWritten )   // (the standard sweep writes its own as it goes: dtfe/std_sweep_run.cc)
+        if ( not userOptions.outputsWritten )   // (some runs write their own as they go: output_planes.h)
         {
             outputStageBegin( userOptions.outputFilename );
             writeOutputData( uQuantities, aQuantities, userOptions );
@@ -392,7 +391,10 @@ try
     if ( userOptions.verboseLevel >= 1 )
     {
         double const wallSec = std::chrono::duration<double>( std::chrono::steady_clock::now() - wallStart ).count();
-        phase << MESSAGE::banner("SUMMARY");
+        MESSAGE::Message( MESSAGE::brief( userOptions.verboseLevel ) ) << MESSAGE::banner("SUMMARY");
+        bool const all = userOptions.verboseLevel >= 2;
+        if ( std::string const files = outputStageWritten( userOptions.outputFilename ); not files.empty() )
+            std::cout << MESSAGE::cYellowD() << "   files written     : " << MESSAGE::cReset() << files << "\n";
         std::cout << MESSAGE::cYellowD() << "   engine            : " << MESSAGE::cReset() << engineNote::engine() << "\n"
                   << MESSAGE::cYellowD() << "   machine           : " << MESSAGE::cReset()
                   << engineNote::machine( dtfeHardwareThreads(), autoTunePhysicalRAM() ) << "\n" << std::flush;
@@ -402,30 +404,33 @@ try
         if ( getrusage( RUSAGE_SELF, &ru ) == 0 )
         {
 #ifdef __APPLE__
-            double const peakGB = double(ru.ru_maxrss) / (1024.0*1024.0*1024.0);  // ru_maxrss is BYTES on macOS
+            double const peakGB = double(ru.ru_maxrss) / gb::kMemory;  // ru_maxrss is BYTES on macOS
 #else
             double const peakGB = double(ru.ru_maxrss) / (1024.0*1024.0);          // ru_maxrss is KILOBYTES on Linux
 #endif
+            // (the short log names the auto-tuner's figure here, the whole one in the line of its own below)
+            char planned[48] = "";
+            if ( not all and runProgressPredicted() > 0. )
+                std::snprintf( planned, sizeof planned, ", %.2f GB planned", runProgressPredicted()/gb::kMemory );
             std::cout << MESSAGE::cYellowD() << "   peak memory (RSS) : " << MESSAGE::cReset()
-                      << MESSAGE::cMagenta() << std::setprecision(4) << peakGB << " GB" << MESSAGE::cReset() << "\n" << std::flush;
+                      << MESSAGE::cMagenta() << std::setprecision(4) << peakGB << " GB" << MESSAGE::cReset() << planned << "\n" << std::flush;
         }
-        // the auto-tuner's predicted peak against the measured one, both in GB of 1e9 B (the tuner's
-        // unit; the RSS line above is in 2^30 B, as the run scripts' footprint): a model that drifts low shows up
-        // in every runlog instead of only when someone reads two logs side by side (run_progress.h)
+        // the auto-tuner's predicted peak against the measured one: a model that drifts low shows up in every runlog
+        // instead of only when someone reads two logs side by side (run_progress.h)
         double const predicted = runProgressPredicted();
         double maxRss = -1.;
         double const measured = runProgressPeak( &maxRss );
-        if ( predicted > 0. and measured > 0. )
+        if ( all and predicted > 0. and measured > 0. )
         {
             char line[256];
             std::snprintf( line, sizeof(line), "%.2f GB predicted (auto-tune) vs %.2f GB measured (%s; max RSS %.2f GB): "
-                           "%+.2f GB, %+.0f%% (GB of 1e9 B)", predicted/1.e9, measured/1.e9,
+                           "%+.2f GB, %+.0f%%", predicted/gb::kMemory, measured/gb::kMemory,
 #ifdef __APPLE__
                            "peak footprint",
 #else
                            "max RSS",
 #endif
-                           maxRss/1.e9, (measured - predicted)/1.e9, 100.*(measured - predicted)/predicted );
+                           maxRss/gb::kMemory, (measured - predicted)/gb::kMemory, 100.*(measured - predicted)/predicted );
             std::cout << MESSAGE::cYellowD() << "   memory model      : " << MESSAGE::cReset() << line << "\n" << std::flush;
             // --scratch-dir: both plans book a partition's blocks of the threshold or more as memory, though they are
             // scratch files, and leave the full grids out (auto_tune.cc): the footprint counts neither file, the max
@@ -443,7 +448,7 @@ try
         }
         // ... and the peak when the post-processing began: equal to the run's peak when the partition loop set it,
         // or the start-up before it (the full grids' sizing: their zero fill under --scratch-dir, run_progress.h)
-        if ( double const loopPeak = runProgressLoopPeak(); loopPeak > 0. and measured > 0. )
+        if ( double const loopPeak = runProgressLoopPeak(); all and loopPeak > 0. and measured > 0. )
         {
             double const startPeak = runProgressStartPeak(), preGrids = runProgressPreGridsPeak();
             char const *who = loopPeak < measured ? "the post-processing raised it"
@@ -453,7 +458,7 @@ try
                                                                              "grids' sizing"
                             : "the loop set the run's peak";
             std::cout << MESSAGE::cYellowD() << "   before post-proc  : " << MESSAGE::cReset() << std::fixed
-                      << std::setprecision(2) << loopPeak/1.e9 << " GB peak (" << who << ")\n" << std::defaultfloat
+                      << std::setprecision(2) << loopPeak/gb::kMemory << " GB peak (" << who << ")\n" << std::defaultfloat
                       << std::flush;
         }
         std::cout << MESSAGE::cYellowD() << "   total wall time   : " << MESSAGE::cReset()

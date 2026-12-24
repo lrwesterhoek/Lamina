@@ -376,12 +376,12 @@ void interpolateGrid_phaseSpace(DT &dt,
         if ( psVertexMass ) degreesLazy = true;   // (the walk computes them: keptList.lazyDegrees below)
     }
     keptList.lazyDegrees = keptList.want && degreesLazy;
-    if ( degreesLazy )
+    if ( degreesLazy && !( windowLoad && windowLoad->degrees ) )
     {
         for (DT::Finite_vertices_iterator vit = dt.finite_vertices_begin(); vit != dt.finite_vertices_end(); ++vit)
             vit->info().psDegree() = -1;
     }
-    else if ( psVertexMass && !userOptions.psFlat )   // (a flat partition has them)
+    else if ( psVertexMass && !userOptions.psFlat && !( windowLoad && windowLoad->degrees ) )   // (a flat partition has them, and a window from a flat mesh)
         fullDegreePass();
     // (the lazy degrees themselves: lazyDegrees in psGpuExtractAndDeposit)
 
@@ -2064,7 +2064,7 @@ void interpolateGrid_phaseSpace(DT &dt,
         if ( not userOptions.psSuppressGridStats or userOptions.verboseLevel >= 3 )
             message << MESSAGE::cBold() << "PS-DTFE:" << MESSAGE::cReset() << " CPU deposit on " << started
                     << ( started == 1 ? " thread" : " threads" ) << " (copy mode: 0 MB of private accumulators per extra "
-                    << "thread, budget " << psDepositThreadBytes() / 1.e9 << " GB; the fixed-point grids, counts and flags "
+                    << "thread, budget " << psDepositThreadBytes() / gb::kMemory << " GB; the fixed-point grids, counts and flags "
                     << "are shared), a dynamic team: "
                     << ( useKept ? "chunks of the window's kept list (" + std::to_string( keptList.cells.size() )
                                    + " cells, the bound walk's) of " + std::to_string( kclaim.blockLen )

@@ -60,6 +60,12 @@ struct Target
     Words faceFlux[3];                   // ... 3 c + a: density (mass per cell) x normal velocity
     Words openFaces[3];                  // the open faces' share of the streams' own gradient (mesh_faces.h, OpenFace), along axis
                                          // a: words 9 c + 3 i + a, i the velocity's component. Wants the faces' velocity too
+    // the sums weighted by the density, that is by mass (mesh_faces.h, Weighted)
+    Words momentum;                      // 3: mass times velocity
+    Words momentumWeight;                // 1: the mass again, the divisor of these
+    Words second;                        // 6: mass times velocity times velocity (xx, xy, xz, yy, yz, zz)
+    Words faceDensity[3];                // the plane below the cell on axis a: words 3 c + a: the density (mass per cell)
+    Words faceMomentum[3];               // ... words 9 c + 3 a .. + 2: density times velocity
     uint16_t *bits = nullptr;            // the caustic bits of the tetrahedra that overlap the cell with positive volume
     unsigned char *flipped = nullptr;    // 1 where a tetrahedron with 'flippedBit' does
     uint16_t flippedBit = 0;
@@ -70,6 +76,7 @@ struct Report
 {
     size_t blocks = 0, faces = 0, open = 0, edges = 0, steep = 0;   // faces cut (on a fold or a block's boundary; cut to polygons)
     size_t inside = 0;                                               // tetrahedra summed whole, in one cell (LinearDeposit)
+    size_t whole = 0, pieces = 0;                                    // ... their density-weighted sums alone: in one cell; cut to pieces
     int threads = 1;
     double threadSec = 0., gatherSec = 0., cutSec = 0., flushSec = 0.;
 };
@@ -78,9 +85,9 @@ struct Report
    deposits them its own way: their neighbours' faces were cut as the boundary they then are). */
 Report run(Mesh const &mesh, Grid const &grid, Target const &target, int maxThreads, bool grow, std::vector<uint32_t> &far);
 
-/* A STACK of the grid's planes along one axis, made plane by plane (dtfe/ps_stack_run.cc): of the grid only 'held' planes are in
+/* A STACK of the grid's planes along one axis, made plane by plane (dtfe/ps_plane_sweep.cc): of the grid only 'held' planes are in
    memory, plane k at k mod held, and a block of tetrahedra is deposited once, when all its planes are there. The density, the
-   volumes and the caustic bits; the words are the caller's, who reads and clears a plane once no block that reaches it is left. */
+   volumes, the caustic bits and, where the target has room for it, the velocity; the words are the caller's, who reads and clears a plane once no block that reaches it is left. */
 
 // Halves, in place, the tetrahedra that reach over more than 'tall' planes along 'axis' or whose box is too large for a block: the
 // same linear field on both halves, half the mass each

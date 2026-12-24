@@ -1,6 +1,7 @@
 // The run panel (see run_panel.h).
 #include "run_panel.h"
 
+#include <algorithm>
 #include <csignal>
 #include <filesystem>
 #include <cstdlib>
@@ -9,8 +10,10 @@
 
 #include <QApplication>
 #include <QCheckBox>
+#include <QElapsedTimer>
 #include <QListWidgetItem>
 #include <QClipboard>
+#include <QDesktopServices>
 #include <QFontDatabase>
 #include <QFrame>
 #include <QHBoxLayout>
@@ -26,15 +29,20 @@
 #include <QScrollBar>
 #include <QTabWidget>
 #include <QTextCursor>
+#include <QTextBlock>
 #include <QTextDocument>
+#include <QTextDocumentFragment>
+#include <QThread>
 #include <QTimer>
 #include <QToolButton>
+#include <QUrl>
 #include <QVBoxLayout>
 
 #include "../analysis/machine.h"
 #include "../analysis/proc.h"
 #include "../analysis/runlog.h"
 #include "../env_knobs.h"
+#include "wrap_row.h"
 
 namespace lamina::app {
 
@@ -54,9 +62,6 @@ QLabel* note(const QString& text = {}) {
     l->setStyleSheet("color: gray");
     return l;
 }
-
-// app.py PROBLEM_LINES: the log's 'next problem'
-const char* kProblemLines = R"((?i)\berror\b|\bwarning\b|failed|mismatch|out of memory|^!! )";
 
 // {pid: start time as ps prints it} for the live ones; nullopt when ps cannot say
 std::optional<std::map<int64_t, std::string>> start_times(const std::vector<int64_t>& pids) {
@@ -90,6 +95,19 @@ void kill_leftovers(const std::vector<int64_t>& pids, const std::optional<std::m
         }
         ::kill(static_cast<pid_t>(pid), SIGKILL);
     }
+}
+
+// a step's processes, asked to end (deepest first), and when each started
+struct Ended {
+    std::vector<int64_t> pids;
+    std::optional<std::map<int64_t, std::string>> started;
+};
+Ended end_tree(QProcess* proc) {
+    Ended t{process_tree(proc->processId()), {}};
+    for (auto it = t.pids.rbegin(); it != t.pids.rend(); ++it) ::kill(static_cast<pid_t>(*it), SIGTERM);
+    proc->terminate();
+    t.started = start_times(t.pids);
+    return t;
 }
 
 }  // namespace
@@ -132,7 +150,7 @@ std::vector<int64_t> process_tree(int64_t pid) {
 
 RunPanel::RunPanel(QWidget* parent) : QWidget(parent) {
     auto* v = new QVBoxLayout(this);
-    // the exact commands a run executes: hidden unless asked for (View > Show Commands)
+    // the exact commands a run executes: hidden unless asked for (View > Show commands)
     cmd_box_ = new QWidget;
     auto* cb = new QVBoxLayout(cmd_box_);
     cb->setContentsMargins(0, 0, 0, 0);
@@ -141,11 +159,9 @@ RunPanel::RunPanel(QWidget* parent) : QWidget(parent) {
     cmd_title_->setStyleSheet("font-weight: bold");
     head->addWidget(cmd_title_, 1);
     auto* copy = new QPushButton("Copy");
-    copy->setToolTip("Copy the commands, to run them in a terminal");
     connect(copy, &QPushButton::clicked, this, [this] { if (on_copy_commands) on_copy_commands(); });
     head->addWidget(copy);
     export_btn_ = new QPushButton(QString::fromUtf8("Export\u2026"));
-    export_btn_->setToolTip("Save the commands as a bash script, or as a SLURM job for a cluster");
     connect(export_btn_, &QPushButton::clicked, this, [this] { if (on_export) on_export(); });
     head->addWidget(export_btn_);
     auto* hide = new QPushButton("Hide");
@@ -178,12 +194,11 @@ RunPanel::RunPanel(QWidget* parent) : QWidget(parent) {
     run_btn_->setDefault(true);
     queue_btn_ = new QPushButton("Add to queue");
     mem_btn_ = new QPushButton("Check memory");
-    mem_btn_->setToolTip("Ask the binary's auto-tuner what this run needs per snapshot, against this machine's\n"
-                         "memory budget: it reads each snapshot and computes nothing.\n\n"
-                         "It also says how it would split the work (the partitions and how many run at once).");
+    mem_btn_->setToolTip("Predicts each snapshot's memory without running it");
     stop_btn_ = new QPushButton("Stop");
     stop_btn_->setEnabled(false);
     status_ = new QLabel("Idle");
+    status_->setMinimumWidth(1);                                                      // (a long job's name does not widen the window)
     for (auto* b : {run_btn_, queue_btn_, mem_btn_, stop_btn_}) buttons->addWidget(b);
     buttons->addWidget(status_, 1);
     v->addLayout(buttons);
@@ -191,6 +206,7 @@ RunPanel::RunPanel(QWidget* parent) : QWidget(parent) {
     connect(queue_btn_, &QPushButton::clicked, this, [this] { if (on_enqueue) on_enqueue(); });
     connect(mem_btn_, &QPushButton::clicked, this, [this] { if (on_check_memory) on_check_memory(); });
     connect(stop_btn_, &QPushButton::clicked, this, [this] { stop(); });
+    connect(status_, &QLabel::linkActivated, this, [this] { next_problem(true); });
 
     auto* prog = new QHBoxLayout;
     snap_label_ = new QLabel("");
@@ -198,7 +214,6 @@ RunPanel::RunPanel(QWidget* parent) : QWidget(parent) {
     bar_->setRange(0, 1);
     bar_->setValue(0);
     bar_->setFormat("");
-    eta_ = new QLabel("");
     clock_ = new QLabel("");
     clock_->setStyleSheet("color: gray");
     clock_timer_ = new QTimer(this);
@@ -207,10 +222,10 @@ RunPanel::RunPanel(QWidget* parent) : QWidget(parent) {
         if (!run_) return;
         run_->tick();
         clock_->setText(qs(run_->panel().clock));
+        if (on_progress) on_progress();
     });
     prog->addWidget(snap_label_);
     prog->addWidget(bar_, 1);
-    prog->addWidget(eta_);
     prog->addWidget(clock_);
     v->addLayout(prog);
 
@@ -234,10 +249,14 @@ RunPanel::RunPanel(QWidget* parent) : QWidget(parent) {
     log_->setFont(mono());
     log_->setMaximumBlockCount(20000);
     follow_end(log_);
-    results_->addTab(log_, "Log");
+    log_page_ = new QWidget;
+    auto* page = new QVBoxLayout(log_page_);
+    page->setContentsMargins(0, 0, 0, 0);
+    page->addLayout(build_log_buttons());
+    page->addWidget(log_, 1);
+    results_->addTab(log_page_, "Log");
     queue_tab_ = build_queue_tab();
     results_->addTab(queue_tab_, "Queue");
-    results_->setCornerWidget(build_log_find(), Qt::TopRightCorner);
     v->addWidget(results_, 1);
 }
 
@@ -250,17 +269,16 @@ void follow_end(QPlainTextEdit* log) {
 }
 
 RunPanel::~RunPanel() {
-    if (proc_) {
-        proc_->disconnect();
-        proc_->kill();
-        proc_->waitForFinished(2000);
-    }
+    if (!proc_) return;
+    proc_->disconnect();
+    const Ended t = end_tree(proc_);
+    proc_->waitForFinished(2000);
+    kill_leftovers(t.pids, t.started);
 }
 
-QWidget* RunPanel::build_log_find() {
-    auto* w = new QWidget;
-    auto* h = new QHBoxLayout(w);
-    h->setContentsMargins(0, 0, 4, 0);
+QLayout* RunPanel::build_log_buttons() {
+    auto* h = new QHBoxLayout;
+    h->setContentsMargins(4, 4, 4, 0);
     find_ = new QLineEdit;
     find_->setPlaceholderText("Find in the log");
     find_->setClearButtonEnabled(true);
@@ -275,7 +293,7 @@ QWidget* RunPanel::build_log_find() {
     };
     for (const B& b : {B{"\xE2\x96\xB2", "Previous match", [this] { find_in_log(find_->text(), true); }},
                        B{"\xE2\x96\xBC", "Next match (Enter)", [this] { find_in_log(find_->text()); }},
-                       B{"!", "Next error, warning or failure", [this] { find_in_log(kProblemLines, false, true); }}}) {
+                       B{"!", "Next problem", [this] { next_problem(); }}}) {
         auto* t = new QToolButton;
         t->setText(b.text);
         t->setToolTip(b.tip);
@@ -285,17 +303,33 @@ QWidget* RunPanel::build_log_find() {
     find_count_ = new QLabel("");
     find_count_->setStyleSheet("color: gray");
     h->addWidget(find_count_);
-    return w;
+    auto* copy = new QToolButton;
+    copy->setText("Copy log");
+    connect(copy, &QToolButton::clicked, this, [this] {
+        QApplication::clipboard()->setText(log_->toPlainText());
+        if (on_message) on_message("Log copied");
+    });
+    open_log_ = new QToolButton;
+    open_log_->setText("Open log");
+    connect(open_log_, &QToolButton::clicked, this, [this] { QDesktopServices::openUrl(QUrl::fromLocalFile(qs(last_log_path_))); });
+    h->addStretch(1);
+    h->addWidget(copy);
+    h->addWidget(open_log_);
+    log_file_changed();
+    return h;
 }
 
-bool RunPanel::find_in_log(const QString& text, bool back, bool regex) {
+void RunPanel::show_log() { results_->setCurrentWidget(log_page_); }
+
+void RunPanel::log_file_changed() {
+    std::error_code ec;
+    open_log_->setEnabled(!last_log_path_.empty() && std::filesystem::is_regular_file(last_log_path_, ec));
+}
+
+bool RunPanel::find_in_log(const QString& text, bool back) {
     if (text.isEmpty()) return false;
-    results_->setCurrentWidget(log_);
-    QString pat = regex ? text : QRegularExpression::escape(text);
-    QRegularExpression::PatternOptions opts =
-        QRegularExpression::MultilineOption | QRegularExpression::CaseInsensitiveOption;
-    if (pat.startsWith("(?i)")) pat = pat.mid(4);         // (Python's inline flag: the option above says the same)
-    const QRegularExpression re(pat, opts);
+    show_log();
+    const QRegularExpression re(QRegularExpression::escape(text), QRegularExpression::CaseInsensitiveOption);
     if (!re.match(log_->toPlainText()).hasMatch()) {
         find_count_->setText("no match");
         return false;
@@ -323,16 +357,42 @@ bool RunPanel::find_in_log(const QString& text, bool back, bool regex) {
     return found;
 }
 
+bool RunPanel::next_problem(bool first) {
+    show_log();
+    std::vector<int> lines;
+    for (QTextBlock b = log_->document()->begin(); b.isValid(); b = b.next())
+        if (jobrun::problem_line(b.text().toStdString())) lines.push_back(b.blockNumber());
+    if (lines.empty()) {
+        find_count_->setText("none");
+        return false;
+    }
+    const QTextCursor at = log_->textCursor();
+    const int from = first ? job_log_.blockNumber() : at.blockNumber() + (at.hasSelection() ? 1 : 0);
+    auto it = std::lower_bound(lines.begin(), lines.end(), from);
+    if (it == lines.end()) it = lines.begin();
+    QTextCursor c(log_->document()->findBlockByNumber(*it));
+    c.movePosition(QTextCursor::EndOfBlock, QTextCursor::KeepAnchor);
+    log_->setTextCursor(c);
+    log_->centerCursor();
+    find_count_->setText(QString("%1 of %2").arg(it - lines.begin() + 1).arg(lines.size()));
+    return true;
+}
+
+QString RunPanel::status_text() const {
+    const QString t = status_->text();
+    return Qt::mightBeRichText(t) ? QTextDocumentFragment::fromHtml(t).toPlainText() : t;
+}
+
 void RunPanel::apply() {
     if (!run_) return;
     const auto& p = run_->panel();
     status_->setText(qs(p.status));
     snap_label_->setText(qs(p.snap_label));
-    eta_->setText(qs(p.eta));
     clock_->setText(qs(p.clock));
     const bool busy = running();
     run_btn_->setEnabled(!busy);
     stop_btn_->setEnabled(busy);
+    if (on_progress) on_progress();
 }
 
 bool RunPanel::start(JobToRun job, QueuedPtr qjob) {
@@ -340,25 +400,31 @@ bool RunPanel::start(JobToRun job, QueuedPtr qjob) {
     run_ = std::make_unique<jobrun::Run>(std::move(job.steps), job.grids_sim, job.total_snaps, job.total_known,
                                          job.per_snap_prior);
     run_->append_log = [this](const std::string& t) { log_->appendPlainText(qs(t)); };
-    run_->log_path_changed = [this] { last_log_path_ = run_->last_log_path(); };
+    run_->log_path_changed = [this] {
+        last_log_path_ = run_->last_log_path();
+        log_file_changed();
+    };
     run_->bar_range = [this](int64_t lo, int64_t hi) { bar_->setRange(int(lo), int(hi)); };
     run_->bar_value = [this](int64_t v) { bar_->setValue(int(v)); };
     run_->bar_format = [this](const std::string& f) { bar_->setFormat(qs(f)); };
     banner_->hide();
     current_job_ = qjob;
+    title_ = qjob ? qjob->title : !job.title.empty() ? job.title : run_->steps()[0].label;
     if (!job.kind.empty()) {
         last_job_ = job;
         last_job_.steps.clear();
     }
+    queue_timer_->stop();
     if (!qjob) {
         log_->clear();
     } else {
         const std::string rule(72, '=');
-        log_->appendPlainText(QString(log_->document()->blockCount() > 1 ? "\n" : "") + qs(rule) + "\nQueue job " +
-                              QString::number(queue_index(qjob) + 1) + "/" + QString::number(queue_.size()) + ": " +
-                              qs(qjob->title) + "\n" + qs(rule));
+        log_->appendPlainText(QString(log_->document()->blockCount() > 1 ? "\n" : "") + qs(rule) + "\n" + qs(qjob->title) + "\n" + qs(rule));
     }
-    results_->setCurrentWidget(log_);
+    job_log_ = QTextCursor(log_->document());
+    job_log_.movePosition(QTextCursor::End);
+    job_log_.setKeepPositionOnInsert(true);
+    show_log();
     run_->begin();
     clock_timer_->start();
     apply();
@@ -431,6 +497,7 @@ void RunPanel::finish_job() {
     apply();
     if (!f.failed_codes.empty() && !f.stopped) show_banner(f.diagnoses);
     last_log_path_ = run_->last_log_path();
+    log_file_changed();
     const std::string summary = run_->summary();
     const int64_t problems = run_->problems();
     const bool stopping = run_->stopping();
@@ -442,28 +509,29 @@ void RunPanel::finish_job() {
         const int n = f.steps, ok = f.ok;
         qjob->state = stopping ? "stopped" : ok == n ? "done" : "failed";
         qjob->note = (!summary.empty() ? summary : std::to_string(ok) + "/" + std::to_string(n) + " steps OK") +
-                     (problems ? ", " + std::to_string(problems) + " problem line" + (problems > 1 ? "s" : "") +
-                                     " in the log"
-                               : "") +
+                     (problems ? ", " + std::to_string(problems) + " problem line" + (problems > 1 ? "s" : "") : "") +
                      (f.took.empty() ? "" : ", took " + f.took);
         save_queue();
         refresh_queue();
     }
-    if (queue_running_) {
-        if (stopping) {
-            queue_running_ = false;
-            status_->setText("Stopped; the queue is paused");
-        } else if (qjob && qjob->state == "failed" && q_stop_on_fail_->isChecked()) {
-            queue_running_ = false;
-            status_->setText(qs("Queue stopped: '" + qjob->title + "' failed"));
-            notify("Queue stopped", "'" + qjob->title + "' failed after " + f.took);
-        } else {
-            QTimer::singleShot(0, this, [this] { next_queued(); });
+    const bool failed = !stopping && f.ok < f.steps;
+    if (waiting() && !paused_ && (stopping || (failed && q_stop_on_fail_->isChecked()))) {
+        pause_queue(false);
+        status_->setText(stopping ? "Stopped; the queue is paused" : qs("Queue paused: '" + title_ + "' failed"));
+        if (failed) notify("Queue paused", "'" + title_ + "' failed after " + f.took);
+    } else {
+        const bool goes_on = waiting() && !paused_;
+        if (!f.notify_title.empty() && (!queue_running_ || (!goes_on && ran_.size() < 2))) notify(f.notify_title, title_ + f.notify_text);
+        if (goes_on) {
+            if (!queue_running_) ran_.clear();
+            queue_running_ = true;
+            queue_timer_->start(0);
+        } else if (queue_running_) {
+            queue_ended("");
         }
-    } else if (!f.notify_title.empty()) {
-        notify(f.notify_title, f.notify_text);
     }
-    (void)status;
+    if (problems && status_->text() == qs(status))
+        status_->setText("<a href=\"problem\">" + qs(status).toHtmlEscaped() + "</a>");
     run_btn_->setEnabled(true);
     stop_btn_->setEnabled(false);
     queue_buttons();
@@ -473,21 +541,38 @@ void RunPanel::finish_job() {
 
 void RunPanel::stop() {
     if (!proc_ || !run_) {
-        if (queue_running_ && !run_) {     // waiting for another run: just stop waiting
-            queue_running_ = false;
-            status_->setText("Queue paused");
-            refresh_queue();
-        }
+        if (queue_running_ && !run_) pause_queue(false);     // (waiting for another run)
         return;
     }
     run_->stop();
-    const std::vector<int64_t> tree = process_tree(proc_->processId());
-    for (auto it = tree.rbegin(); it != tree.rend(); ++it) ::kill(static_cast<pid_t>(*it), SIGTERM);   // deepest first
-    proc_->terminate();
     // after a grace period, force every process of the run that is still there (a pid reused meanwhile is not ours)
-    const auto started = start_times(tree);
-    QTimer::singleShot(5000, this, [tree, started] { kill_leftovers(tree, started); });
+    const Ended t = end_tree(proc_);
+    QTimer::singleShot(5000, this, [t] { kill_leftovers(t.pids, t.started); });
     apply();
+}
+
+void RunPanel::stop_now() {
+    if (run_) {
+        run_->stop();
+        const Ended t = proc_ ? end_tree(proc_) : Ended{};
+        apply();
+        auto wait = [this, &t](int ms) {
+            auto going = [this, &t] {
+                return running() || std::any_of(t.pids.begin(), t.pids.end(), [](int64_t pid) { return ::kill(static_cast<pid_t>(pid), 0) == 0; });
+            };
+            QElapsedTimer clock;
+            clock.start();
+            while (going() && clock.elapsed() < ms) {
+                QApplication::processEvents(QEventLoop::ExcludeUserInputEvents);
+                QThread::msleep(10);
+            }
+        };
+        wait(5000);
+        kill_leftovers(t.pids, t.started);
+        wait(2000);
+    }
+    queue_timer_->stop();
+    queue_running_ = false;
 }
 
 void RunPanel::show_banner(const std::vector<runlog::Diagnosis>& ds) {
@@ -512,6 +597,8 @@ void RunPanel::show_banner(const std::vector<runlog::Diagnosis>& ds) {
 }
 
 void RunPanel::show_next(const QString& text, const std::vector<std::pair<QString, std::function<void()>>>& steps) { fill_banner(text, steps, false); }
+
+void RunPanel::show_failure(const QString& text) { fill_banner(text, {}, true); }
 
 void RunPanel::fill_banner(const QString& text, const std::vector<std::pair<QString, std::function<void()>>>& buttons, bool failure) {
     while (banner_buttons_->count()) {
@@ -559,7 +646,7 @@ std::string RunPanel::going(const std::string& run_folder) const {
 
 void RunPanel::notify(const std::string& title, const std::string& text) {
     if (const char* e = ::Env::value("LAMINA_GUI_NO_NOTIFY"); e && std::string(e) == "1") return;
-    if (!q_notify_->isChecked()) return;
+    if (!notify_) return;
     const auto cmd = notify_command("Lamina: " + title, text);
     if (cmd.empty()) return;
     QStringList args;
@@ -584,24 +671,27 @@ QWidget* RunPanel::build_queue_tab() {
     q_list_ = new QListWidget;
     connect(q_list_, &QListWidget::currentRowChanged, this, [this](int r) { show_queued(r); });
     v->addWidget(q_list_, 2);
-    q_start_ = new QPushButton("Start queue");
+    queue_timer_ = new QTimer(this);
+    queue_timer_->setSingleShot(true);
+    connect(queue_timer_, &QTimer::timeout, this, [this] { next_queued(); });
+    q_pause_ = new QPushButton("Pause queue");
     q_up_ = new QPushButton("Up");
     q_down_ = new QPushButton("Down");
+    q_again_ = new QPushButton("Run again");
     q_remove_ = new QPushButton("Remove");
     q_clear_ = new QPushButton("Clear finished");
-    connect(q_start_, &QPushButton::clicked, this, [this] { start_queue(); });
+    connect(q_pause_, &QPushButton::clicked, this, [this] { paused_ ? resume_queue() : pause_queue(); });
     connect(q_up_, &QPushButton::clicked, this, [this] { move_queued(-1); });
     connect(q_down_, &QPushButton::clicked, this, [this] { move_queued(+1); });
+    connect(q_again_, &QPushButton::clicked, this, [this] { run_again(); });
     connect(q_remove_, &QPushButton::clicked, this, [this] { remove_queued(); });
     connect(q_clear_, &QPushButton::clicked, this, [this] { clear_finished(); });
-    auto* row = new QHBoxLayout;
-    for (auto* b : {q_start_, q_up_, q_down_, q_remove_, q_clear_}) row->addWidget(b);
-    row->addStretch(1);
+    auto* row = new WrapRow;
+    for (auto* b : {q_pause_, q_up_, q_down_, q_again_, q_remove_, q_clear_}) row->addWidget(b);
     v->addLayout(row);
-    q_stop_on_fail_ = new QCheckBox("Stop the queue when a job fails (later jobs usually need its output)");
-    q_wait_ = new QCheckBox("Before a grids, pipeline, custom-snapshot or simulation job, wait while another DTFE / PS-DTFE run is going");
-    q_notify_ = new QCheckBox("Notify me when a job or the queue finishes (a desktop notification)");
-    for (auto* cb : {q_stop_on_fail_, q_wait_, q_notify_}) {
+    q_stop_on_fail_ = new QCheckBox("Pause when a job fails");
+    q_wait_ = new QCheckBox("Wait for other runs on this computer");
+    for (auto* cb : {q_stop_on_fail_, q_wait_}) {
         cb->setChecked(true);
         connect(cb, &QCheckBox::toggled, this, [this] { save_queue(); });
         v->addWidget(cb);
@@ -617,11 +707,13 @@ QWidget* RunPanel::build_queue_tab() {
 void RunPanel::set_queue(std::vector<jobqueue::QueuedJob> q, bool stop_on_fail, bool wait, bool notify_on) {
     queue_.clear();
     for (auto& j : q) queue_.push_back(std::make_shared<jobqueue::QueuedJob>(std::move(j)));
-    for (auto [cb, on] : {std::pair{q_stop_on_fail_, stop_on_fail}, {q_wait_, wait}, {q_notify_, notify_on}}) {
+    notify_ = notify_on;
+    for (auto [cb, on] : {std::pair{q_stop_on_fail_, stop_on_fail}, {q_wait_, wait}}) {
         cb->blockSignals(true);
         cb->setChecked(on);
         cb->blockSignals(false);
     }
+    if (waiting()) pause_queue(false);
     refresh_queue();
 }
 
@@ -636,7 +728,7 @@ void RunPanel::save_queue() {
     json::array a;
     for (const auto& j : queue_) a.push_back(j->to_dict());
     on_save_queue(a, json::object{{"stop_on_fail", q_stop_on_fail_->isChecked()}, {"wait", q_wait_->isChecked()},
-                                  {"notify", q_notify_->isChecked()}});
+                                  {"notify", notify_}});
 }
 
 JobToRun RunPanel::job_to_run(const jobqueue::Built& b) const {
@@ -644,6 +736,7 @@ JobToRun RunPanel::job_to_run(const jobqueue::Built& b) const {
     job.steps = b.steps();
     job.kind = b.kind();
     job.spec = b.to_dict();
+    job.title = b.summary();
     if (b.kind() == "grids") {
         const auto& r = static_cast<const jobs::RunSpec&>(*b.run_spec());
         job.grids_sim = r.sim;
@@ -654,9 +747,14 @@ JobToRun RunPanel::job_to_run(const jobqueue::Built& b) const {
         // every simulation's snapshots, for the ETA: the script announces each one when it starts
         const auto& p = static_cast<const jobs::PipelineSpec&>(*b.run_spec());
         try {
+            bool known = true;
             for (const auto& sim : p.sims)
-                if (std::filesystem::is_directory(jobs::sim_dir(sim, p.data_root)))
-                    job.total_snaps += int64_t(p.stale(sim).first.size());
+                if (std::filesystem::is_directory(jobs::sim_dir(sim, p.data_root))) {
+                    const auto c = p.to_compute(sim);
+                    known = known && c.unsure.empty();
+                    job.total_snaps += int64_t(c.todo.size());
+                }
+            if (!known) job.total_snaps = 0;
             job.total_known = job.total_snaps > 0;
         } catch (const std::exception&) {
             job.total_snaps = 0;
@@ -672,39 +770,66 @@ void RunPanel::enqueue(const jobqueue::Built& b) {
     refresh_queue();
     q_list_->setCurrentRow(int(queue_.size()) - 1);
     results_->setCurrentWidget(queue_tab_);
-    if (!proc_ && !run_ && !queue_running_) status_->setText(qs("Queued: " + q->title));
-}
-
-void RunPanel::start_queue() {
-    if (queue_running_ || !jobqueue::next_waiting([this] {
-            std::vector<jobqueue::QueuedJob> v;
-            for (const auto& j : queue_) v.push_back(*j);
-            return v;
-        }()))
-        return;
-    queue_running_ = true;
-    if (!proc_ && !run_) log_->clear();
+    if (paused_ && !running()) say_paused();
     next_queued();
-    queue_buttons();
 }
 
-void RunPanel::next_queued() {
-    if (!queue_running_ || proc_ || run_) return;      // paused, or a job is running (its end calls this again)
-    QueuedPtr q;
-    for (const auto& j : queue_)
-        if (j->state == "waiting") {
-            q = j;
-            break;
-        }
-    if (!q) {
-        queue_running_ = false;
+int RunPanel::waiting() const {
+    return int(std::count_if(queue_.begin(), queue_.end(), [](const QueuedPtr& j) { return j->state == "waiting"; }));
+}
+
+void RunPanel::say_paused() {
+    const int n = waiting();
+    status_->setText("Queue paused" + (n ? QString(": %1 job%2 waiting").arg(n).arg(n == 1 ? "" : "s") : QString()));
+}
+
+void RunPanel::pause_queue(bool chosen) {
+    paused_ = true;
+    pause_chosen_ = chosen;
+    queue_running_ = false;
+    queue_timer_->stop();
+    refresh_queue();
+    if (running()) return;
+    say_paused();
+    if (on_state) on_state();
+}
+
+void RunPanel::resume_queue() {
+    paused_ = false;
+    queue_running_ = static_cast<bool>(current_job_);
+    refresh_queue();
+    if (!running()) status_->setText("Idle");
+    next_queued();
+}
+
+void RunPanel::queue_ended(const std::string& single) {
+    queue_running_ = false;
+    if (ran_.size() > 1) {
         std::vector<jobqueue::QueuedJob> v;
-        for (const auto& j : queue_) v.push_back(*j);
+        for (const auto& j : ran_) v.push_back(*j);
         const std::string counts = jobqueue::state_counts(v);
         status_->setText(qs("Queue finished: " + counts));
         notify("Queue finished", counts);
-        refresh_queue();
+    } else if (!single.empty()) {
+        status_->setText(qs(single));
+    }
+    refresh_queue();
+    if (on_state) on_state();
+}
+
+void RunPanel::next_queued() {
+    if (paused_ || running()) return;                  // (the end of the job that runs calls this again)
+    const auto first = std::find_if(queue_.begin(), queue_.end(), [](const QueuedPtr& j) { return j->state == "waiting"; });
+    if (first == queue_.end()) {
+        if (queue_running_) queue_ended("");
         return;
+    }
+    const QueuedPtr q = *first;
+    if (!queue_running_) {
+        queue_running_ = true;
+        ran_.clear();
+        log_->clear();
+        if (on_state) on_state();
     }
     std::optional<jobqueue::Built> b;
     try {
@@ -715,22 +840,26 @@ void RunPanel::next_queued() {
     }
     if (jobqueue::heavy_kind(q->kind) && q_wait_->isChecked()) {
         const machine::Processes procs = machine::dtfe_processes(0.0);
-        if (!procs.runs.empty()) {
-            const auto& r = procs.runs.front();
-            std::string eta;
+        if (const machine::Process* busy = procs.busy()) {
+            const auto& r = *busy;
+            std::string left;
             if (wait_eta)
-                if (auto e = wait_eta(r.pid); e && *e >= 0) eta = ", ETA " + runlog::format_duration(*e);
-            status_->setText(qs("Queue: waiting for " + r.name + " (pid " + std::to_string(r.pid) + eta +
-                                ") to finish before '" + q->title + "'"));
-            QTimer::singleShot(wait_poll_ms, this, [this] { next_queued(); });
+                if (auto e = wait_eta(r.pid); e && *e >= 0) left = ", ~" + times::duration(*e) + " left";
+            status_->setText(qs("Waiting for " + r.name + " (pid " + std::to_string(r.pid) + ")" + left));
+            queue_timer_->start(wait_poll_ms);
             return;
         }
     }
+    if (b->kind() == "pipeline" && static_cast<const jobs::PipelineSpec&>(*b->run_spec()).counting()) {
+        status_->setText(qs("Counting the snapshots of '" + q->title + "'…"));
+        queue_timer_->start(100);
+        return;
+    }
     const std::vector<jobs::Step> steps = b->steps();
     std::string error;
-    for (const auto& [lv, m] : b->problems())
-        if (lv == "error") {
-            error = m;
+    for (const auto& p : b->problems())
+        if (jobs::stops(p)) {
+            error = p.second;
             break;
         }
     if (steps.empty()) {
@@ -741,6 +870,7 @@ void RunPanel::next_queued() {
         skip_queued(q, error, true);
         return;
     }
+    ran_.push_back(q);
     q->state = "running";
     q->note.clear();
     save_queue();
@@ -753,16 +883,20 @@ void RunPanel::next_queued() {
 void RunPanel::skip_queued(const QueuedPtr& q, const std::string& why, bool failed) {
     q->state = failed ? "skipped" : "done";
     q->note = why;
-    log_->appendPlainText(qs(std::string(failed ? "Skipped" : "Nothing to do for") + " '" + q->title + "': " + why));
+    ran_.push_back(q);
+    const std::string said = failed ? "'" + q->title + "' could not start: " + why : "Nothing to do for '" + q->title + "'";
+    log_->appendPlainText(qs(said));
     save_queue();
     refresh_queue();
-    if (failed && q_stop_on_fail_->isChecked()) {
-        queue_running_ = false;
-        status_->setText(qs("Queue stopped: '" + q->title + "' could not start (" + why + ")"));
-        queue_buttons();
-        return;
+    if (!waiting()) {
+        queue_ended(said);
+    } else if (failed && q_stop_on_fail_->isChecked()) {
+        pause_queue(false);
+        status_->setText(qs("Queue paused: " + said));
+        notify("Queue paused", said);
+    } else {
+        queue_timer_->start(0);
     }
-    QTimer::singleShot(0, this, [this] { next_queued(); });
 }
 
 void RunPanel::refresh_queue() {
@@ -779,10 +913,9 @@ void RunPanel::refresh_queue() {
     q_list_->blockSignals(false);
     if (!queue_.empty()) q_list_->setCurrentRow(std::min(std::max(row, 0), int(queue_.size()) - 1));
     show_queued(q_list_->currentRow());
-    int waiting = 0;
-    for (const auto& j : queue_) waiting += j->state == "waiting";
-    results_->setTabText(results_->indexOf(queue_tab_),
-                         waiting ? QString("Queue (%1 waiting)").arg(waiting) : QString("Queue"));
+    const int n = waiting();
+    results_->setTabText(results_->indexOf(queue_tab_), (n ? QString("Queue (%1 waiting").arg(n) + (paused_ ? ", paused)" : ")")
+                                                           : QString(paused_ ? "Queue (paused)" : "Queue")));
     queue_buttons();
 }
 
@@ -790,28 +923,28 @@ void RunPanel::queue_buttons() {
     const int row = q_list_->currentRow();
     const QueuedPtr sel = row >= 0 && row < int(queue_.size()) ? queue_[size_t(row)] : nullptr;
     const bool editable = sel && sel != current_job_;
-    bool waiting = false, other = false, finished = false;
-    for (const auto& j : queue_) {
-        waiting |= j->state == "waiting";
-        other |= j->state != "waiting";
-        finished |= j->state != "waiting" && j->state != "running";
-    }
-    q_start_->setEnabled(!queue_running_ && waiting);
-    q_start_->setText(other && waiting ? "Resume queue" : "Start queue");
+    const bool finished = std::any_of(queue_.begin(), queue_.end(), [](const QueuedPtr& j) { return j->state != "waiting" && j->state != "running"; });
+    q_pause_->setText(paused_ ? "Resume queue" : "Pause queue");
     q_up_->setEnabled(editable && row > 0);
     q_down_->setEnabled(editable && row < int(queue_.size()) - 1);
+    q_again_->setEnabled(editable && (sel->state == "failed" || sel->state == "stopped" || sel->state == "skipped"));
     q_remove_->setEnabled(editable);
     q_clear_->setEnabled(finished);
 }
 
 void RunPanel::show_queued(int row) {
     if (row < 0 || row >= int(queue_.size())) {
-        q_detail_->setPlainText("Queue jobs from any tab with 'Add to queue'.");
+        q_detail_->setPlainText(queue_.empty() ? "The queue is empty" : "");
         queue_buttons();
         return;
     }
     q_detail_->setPlainText(qs(jobqueue::queue_detail(*queue_[size_t(row)])));
     queue_buttons();
+}
+
+void RunPanel::counted() {
+    const int row = q_list_->currentRow();
+    if (row >= 0 && row < int(queue_.size()) && queue_[size_t(row)]->kind == "pipeline") show_queued(row);
 }
 
 void RunPanel::move_queued(int delta) {
@@ -823,12 +956,24 @@ void RunPanel::move_queued(int delta) {
     q_list_->setCurrentRow(to);
 }
 
+void RunPanel::run_again() {
+    const int row = q_list_->currentRow();
+    if (row < 0 || row >= int(queue_.size()) || queue_[size_t(row)] == current_job_) return;
+    const QueuedPtr q = queue_[size_t(row)];
+    q->state = "waiting";
+    q->note.clear();
+    std::erase(ran_, q);
+    save_queue();
+    refresh_queue();
+    if (paused_ && !running()) say_paused();
+    next_queued();
+}
+
 void RunPanel::remove_queued() {
     const int row = q_list_->currentRow();
     if (row >= 0 && row < int(queue_.size()) && queue_[size_t(row)] != current_job_) {
         queue_.erase(queue_.begin() + row);
-        save_queue();
-        refresh_queue();
+        jobs_removed();
     }
 }
 
@@ -837,8 +982,21 @@ void RunPanel::clear_finished() {
     for (const auto& j : queue_)
         if (j->state == "waiting" || j->state == "running") keep.push_back(j);
     queue_ = std::move(keep);
+    jobs_removed();
+}
+
+void RunPanel::jobs_removed() {
+    const bool over = paused_ && !pause_chosen_ && !waiting();
+    if (over) paused_ = false;
     save_queue();
     refresh_queue();
+    if (paused_ && !running()) {
+        say_paused();
+    } else if (!running() && (over || (queue_running_ && !waiting()))) {
+        status_->setText("Idle");
+        next_queued();
+    }
+    if (over && on_state) on_state();
 }
 
 }  // namespace lamina::app

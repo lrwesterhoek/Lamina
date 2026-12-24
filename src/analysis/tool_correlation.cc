@@ -157,10 +157,10 @@ int run_correlation(int argc, char** argv) {
     InputOverrides ov;
     po::options_description opts(
         "lamina correlation <output> -o <table.h5> [options]\n\n"
-        "The marked correlations of the catalogue's void shapes with separation (plot_marked_correlation_BBKS): the "
-        "Pearson correlation of the BBKS ellipticity and prolateness of void pairs, the marked correlation M(r) of the "
-        "ellipticity and the orientation correlation of the major axes, in windows that widen with separation, each "
-        "with the central band of the same curve over random reassignments of the marks.\n\nOptions");
+        "How the shapes of a catalogue's voids go together with separation: the correlation of their ellipticity and "
+        "prolateness, the marked correlation of the ellipticity and the alignment of their major axes, each beside random "
+        "reassignments.\n\n"
+        "Options");
     opts.add_options()
         ("help,h", "this help")
         ("out,o", po::value(&out), "the table to write (HDF5)")

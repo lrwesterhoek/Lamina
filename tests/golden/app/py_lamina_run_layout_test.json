@@ -1,0 +1,42 @@
+{
+ "the Simulation menu": [
+  "# TNG",
+  "TNG50-3-Dark",
+  "TNG300-3-Dark",
+  "# Twins",
+  "small-twin",
+  "TNG300-twin-624",
+  "TNG300-twin-624-mirror",
+  "# 1 Gpc boxes",
+  "Gpc-910",
+  "# Cluster zooms",
+  "small-zoom",
+  "TNG300-twin-624-zoom_halo1_2x",
+  "# Box sets",
+  "TNG300-box-set-1001",
+  "TNG300-box-set-1002",
+  "# Quijote",
+  "Quijote-fiducial-0",
+  "# ",
+  "Own files"
+ ],
+ "All runs, a 1 Gpc box": [
+  "Gpc-910 | 1003.8 | 910³ | 0.00 | 099 | ps_output | 8³ | — | PS-DTFE | — | — | < 0.1 GB | "
+ ],
+ "All runs, its details": [
+  "<TMP>/data/Gpc/Gpc-910/lamina/snapdir_000/ps_output.*",
+  "",
+  "ℹ No run log",
+  "",
+  "Kind\t1 Gpc box",
+  "Outputs\t1 file, < 0.1 GB",
+  "Settings\tPS-DTFE"
+ ],
+ "All runs, the line below it: all, filtered": [
+  "27 runs · 14 simulations · < 0.1 GB",
+  "11 runs · 7 simulations · < 0.1 GB"
+ ],
+ "a run's line in Explore": [
+  "8³ grid · box 1003.8 Mpc · 910³ particles"
+ ]
+}

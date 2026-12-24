@@ -2,6 +2,7 @@
 #include "../env_knobs.h"
 #include "../field_table.h"
 #include "grid.h"
+#include "h5util.h"
 #include "manifest.h"
 
 #include <algorithm>
@@ -318,7 +319,20 @@ std::vector<std::string> MeanFieldWork::names() const {
     return out;
 }
 
-MeanFieldWork mean_field_work(bool defaults, const std::vector<std::string>& run_wrote,
+std::vector<std::string> mean_field_wanted(const std::vector<std::string>& fields) {
+    std::vector<std::string> out;
+    for (const auto& [name, _] : mean_field_defaults())
+        if (contains(fields, name) || contains(fields, name + "_a")) out.push_back(name);
+    return out;
+}
+
+std::vector<std::string> mean_field_wanted() {
+    std::vector<std::string> out;
+    for (const auto& [name, _] : mean_field_defaults()) out.push_back(name);
+    return out;
+}
+
+MeanFieldWork mean_field_work(const std::vector<std::string>& wanted, const std::vector<std::string>& run_wrote,
                               const std::vector<std::string>& extras, const std::map<std::string, std::string>& have) {
     MeanFieldWork w;
     auto ncomp = [](const std::string& nm) {
@@ -331,9 +345,8 @@ MeanFieldWork mean_field_work(bool defaults, const std::vector<std::string>& run
         into.push_back(nm);
         w.comps += ncomp(nm);
     };
-    if (defaults)
-        for (const auto& [nm, _] : mean_field_defaults())
-            if (!contains(run_wrote, nm)) want(nm, w.grad_names);
+    for (const auto& nm : wanted)
+        if (!contains(run_wrote, nm)) want(nm, w.grad_names);
     for (const auto& x : extras) {
         if (!extra_field(x)) throw std::runtime_error("unknown mean-field extra " + x);
         want(x, x == "qcriterion" || x == "helicity"                       ? w.grad_names
@@ -545,7 +558,7 @@ static std::string expand_user(const std::string& p) {
 std::string require_data_root() {
     const char* env = ::Env::value("LAMINA_DATA_ROOT");
     if (env && *env) return py_path(expand_user(env));
-    fail("no data root: set LAMINA_DATA_ROOT to the folder that holds the simulations");
+    fail("no data folder: set LAMINA_DATA_ROOT to the folder that holds the simulations");
 }
 
 std::string sim_dir(const std::string& sim) {
@@ -600,6 +613,7 @@ std::string require_sim(const std::string& sim) {
 }
 
 SnapshotMeta read_snapshot_meta(const std::string& combined) {
+    const h5::Gate gate;
     {
         H5Quiet q;
         if (H5Fis_hdf5(combined.c_str()) <= 0)       // say why (h5py's words), not only that the header is missing
@@ -642,6 +656,30 @@ SnapshotMeta read_snapshot_meta(const std::string& combined) {
     return m;
 }
 
+// the same for the grids of a file of one's own, by the settings beside them ('<root>.gui.json'): the box and redshift said
+// there, the rest from the file's header when it has one. nullopt without them, and for a part of a box or an uneven one
+std::optional<SnapshotMeta> own_file_meta(const std::string& root) {
+    const auto v = read_json_file(root + ".gui.json");
+    if (!v || !v->is_object()) return std::nullopt;
+    const json::object& o = v->as_object();
+    const json::value *file = o.if_contains("input_file"), *box = o.if_contains("box_mpc"), *window = o.if_contains("window");
+    if (!file || !file->is_string() || !box || !box->is_array() || box->as_array().size() != 6) return std::nullopt;
+    if (window && window->is_array() && !window->as_array().empty()) return std::nullopt;
+    std::vector<double> b;
+    for (const auto& x : box->as_array()) b.push_back(x.is_number() ? x.to_number<double>() : 0.0);
+    const double side = b[1] - b[0];
+    if (!(side > 0) || std::abs(b[3] - b[2] - side) > 1e-6 * side || std::abs(b[5] - b[4] - side) > 1e-6 * side) return std::nullopt;
+    SnapshotMeta m;
+    try {
+        m = read_snapshot_meta(std::string(file->as_string()));
+    } catch (const std::exception&) {                    // (no HDF5 file, or a header without them)
+    }
+    m.box_mpc = side;
+    if (const json::value* z = o.if_contains("redshift"); z && z->is_number()) m.redshift = z->to_number<double>();
+    m.rho_bar = double(m.n_particles) * m.particle_mass / std::pow(side, 3.0);
+    return m;
+}
+
 // ------------------------------------------------------------------ FieldSet
 FieldSet::FieldSet(const std::string& dir, const std::string& meth, bool avg, const std::string& pfx)
     : snapdir(dir), averaged(avg) {
@@ -655,9 +693,7 @@ FieldSet::FieldSet(const std::string& dir, const std::string& meth, bool avg, co
         if (meth == "auto") {
             const bool ps = has_fields("ps_output."), dt = has_fields("output.");
             if (ps && dt) {
-                std::cout << "[dtfelib] " << name_of(snapdir)
-                          << ": both ps_output.* and output.* present; using method='ps' (pass --estimator dtfe to switch)"
-                          << std::endl;
+                std::cout << name_of(snapdir) << ": PS-DTFE and standard DTFE grids found, PS-DTFE taken" << std::endl;
                 method = "ps";
             } else if (ps) method = "ps";
             else if (dt) method = "dtfe";
@@ -678,8 +714,9 @@ FieldSet::FieldSet(const std::string& dir, const std::string& meth, bool avg, co
         fail("no field grids with prefix '" + prefix + "' in " + snapdir + " (written with run_ps_dtfe.sh OUTPUT_PREFIX=" +
              prefix.substr(0, prefix.size() - 1) + "?)");
     const std::string combined = first_combined_in(snapdir);
-    if (combined.empty()) fail("no combined_*.hdf5 snapshot in " + snapdir + " (needed for units)");
-    meta = read_snapshot_meta(combined);
+    if (!combined.empty()) meta = read_snapshot_meta(combined);
+    else if (const auto own = own_file_meta(root())) meta = *own;
+    else fail("no combined_*.hdf5 snapshot in " + snapdir + " (needed for units)");
 }
 
 bool FieldSet::has_fields(const std::string& pfx) const {

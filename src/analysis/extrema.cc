@@ -329,6 +329,8 @@ Extrema single_stream_regions(const Grid<float>& streams, const Grid<float>* hid
         const int64_t len = streams.dim == 3 ? streams.n2 : streams.n1, lines = multi.size() / std::max<int64_t>(1, len);
 #pragma omp parallel for schedule(static)
         for (int64_t l = 0; l < lines; l++) line_mask(l, &multi.v[size_t(l * len)]);
+        // no wall to measure from: no region (every cell would be as far as any other, and each of them a candidate)
+        if (std::none_of(multi.v.begin(), multi.v.end(), [](uint8_t m) { return m != 0; })) return out;
         const Grid<float> dist = distance_to(multi, fr.periodic);
         cand.clear(), radius.clear();
         for (const Cell& c : local_extrema(dist, footprint, fr.periodic, true)) {

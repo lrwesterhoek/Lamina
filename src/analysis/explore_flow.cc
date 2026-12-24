@@ -47,7 +47,7 @@ Settings& settings() {
 namespace {
 
 void check(Progress* p) {
-    if (p && p->cancel.load()) throw Cancelled();
+    if (p && (p->cancel.load() || (p->cancel_too && p->cancel_too->load()))) throw Cancelled();
 }
 void say(Progress* p, const std::string& t) {
     if (p && p->say) p->say(t);
@@ -92,6 +92,8 @@ int64_t mtime_ns(const struct stat& st) {
 }
 
 std::string base_name(const std::string& p) { return fs::path(p).filename().generic_string(); }
+std::runtime_error cannot_read(const std::string& name) { return std::runtime_error(name + " cannot be read"); }
+std::runtime_error incomplete(const std::string& name) { return std::runtime_error(name + " is incomplete: make this grid again"); }
 
 // ---- .npy (numpy format 1.0, '<f4', C order): the flow grids kept in the user cache, shared with Python
 bool load_npy_f4(const std::string& path, const std::vector<int64_t>& shape, std::vector<float>& out) {
@@ -207,7 +209,7 @@ Blocks read_blocks(const OutputSet& src, int64_t f, Progress* prog, const FieldF
     const int d = src.dim, item = src.bytes;
     const std::string name = base_name(ff->path);
     std::ifstream fh(ff->path, std::ios::binary);
-    if (!fh) throw std::runtime_error(name + ": cannot be read");
+    if (!fh) throw cannot_read(name);
     fh.seekg(0, std::ios::end);
     const int64_t size = int64_t(fh.tellg());
     std::ifstream dh;
@@ -224,9 +226,7 @@ Blocks read_blocks(const OutputSet& src, int64_t f, Progress* prog, const FieldF
     const int64_t dlayer = layer / d;
     Blocks out;
     const int64_t m = n / f;
-    if (size != n * layer * item)
-        throw std::runtime_error(name + ": " + std::to_string(size) + " bytes is not a " + std::to_string(n) + "^" +
-                                 std::to_string(d) + " velocity grid");
+    if (size != n * layer * item) throw incomplete(name);
     const int64_t k = std::max<int64_t>(1, settings().slab_bytes / (f * layer * item));
     int64_t cells = 1;
     for (int q = 0; q < d; q++) cells *= m;
@@ -241,13 +241,13 @@ Blocks read_blocks(const OutputSet& src, int64_t f, Progress* prog, const FieldF
     std::vector<char> vbuf, dbuf;
     auto read_part = [](const std::string& path, const std::string& label, char* dst, int64_t count, int64_t offset) {
         const int fd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC);
-        if (fd < 0) throw std::runtime_error(label + ": cannot be read");
+        if (fd < 0) throw cannot_read(label);
         while (count > 0) {
             const ssize_t r = ::pread(fd, dst, size_t(std::min<int64_t>(count, int64_t(1) << 30)), off_t(offset));
             if (r < 0 && errno == EINTR) continue;
             if (r <= 0) {
                 ::close(fd);
-                throw std::runtime_error(label + ": the file ended early");
+                throw incomplete(label);
             }
             dst += r, count -= r, offset += r;
         }
@@ -288,12 +288,6 @@ Blocks read_blocks(const OutputSet& src, int64_t f, Progress* prog, const FieldF
         // the grid's own cells: a 1024^3 velocity grid is 12.9 GB, so read in 256 MB slabs, 4 reads side by side
         // (or copied from the cube cache when Explore holds the grid), straight into float32
         const int64_t count = layer * n;
-        if (size != count * item) {
-            std::string shape;
-            for (int q = 0; q < d; q++) shape += std::to_string(n) + " x ";
-            throw std::runtime_error(name + ": " + std::to_string(size) + " bytes is not a " + shape +
-                                     std::to_string(d) + " " + (item == 4 ? "float32" : "float64") + " grid");
-        }
         out.v.resize(static_cast<size_t>(count));
         if (den) out.rho.resize(static_cast<size_t>(count / d));
         const auto vc = kept_cube(ff->path);
@@ -675,7 +669,7 @@ std::string cache_dir() {
 
 int64_t flow_cache_cap() {
     if (settings().cache_cap_bytes >= 0) return settings().cache_cap_bytes;
-    if (const char* e = std::getenv("LAMINA_FLOW_CACHE_GB"); e && *e) return int64_t(std::atof(e) * 1e9);
+    if (const char* e = std::getenv("LAMINA_FLOW_CACHE_GB"); e && *e) return int64_t(std::atof(e) * gb::kMemory);
     return kFlowCacheCap;
 }
 
@@ -739,11 +733,11 @@ int64_t drop_flow_grids() {
 }
 
 std::string flow_why(const OutputSet* o, bool across) {
-    if (!o) return "no map shown";
+    if (!o) return "no output shown";
     const FieldFile* ff = o->file("velocity");
     if (!ff || ff->ncomp != o->dim) return "this output has no velocity grid";
-    if (!o->box) return "this output's box is not known (its positions are in cells, its velocity in km/s)";
-    if (across && !o->redshift) return "this output's redshift is not known";
+    if (!o->box) return "the box size of this output is unknown";
+    if (across && !o->redshift) return "the redshift of this output is unknown";
     return "";
 }
 
@@ -800,7 +794,7 @@ std::shared_ptr<const FlowGrid> flow_grid(const std::shared_ptr<const OutputSet>
     const Source s = flow_source(o, at_most);
     const std::string path = s.src->file("velocity")->path;
     struct stat st{};
-    if (::stat(path.c_str(), &st) != 0) throw std::runtime_error(base_name(path) + ": cannot be read");
+    if (::stat(path.c_str(), &st) != 0) throw cannot_read(base_name(path));
     const int64_t m = s.src->n / s.f;
     const std::optional<double> z = o->redshift;
     const FieldFile* den = s.src->file("density");
@@ -858,6 +852,7 @@ std::shared_ptr<const FlowGrid> flow_grid(const std::shared_ptr<const OutputSet>
             grid = std::make_shared<const FlowGrid>(std::move(mv), fac, nullptr, d, m, o->lo(), o->length(), a_grid,
                                                     periodic, z, s.words, std::move(reader), vmax);
             grid->read_through = !vmax;
+            grid->file = base_name(path);
             if (!vmax && !grid->lost()) keep_vmax(kept, grid->vmax);
         }
     }
@@ -868,7 +863,7 @@ std::shared_ptr<const FlowGrid> flow_grid(const std::shared_ptr<const OutputSet>
         for (int q = 0; q < d; q++) cells *= m;
         if (int64_t(st.st_size) == cells * d * 4) {
             LoadProgress lp;
-            if (prog) lp.cancel_too = &prog->cancel;
+            if (prog) lp.cancel_too = prog->cancel_too ? prog->cancel_too : &prog->cancel;
             try {
                 auto mv = mapped_grid(path, cells * d * 4, &lp);
                 std::shared_ptr<const CubeBytes> mr;
@@ -879,9 +874,11 @@ std::shared_ptr<const FlowGrid> flow_grid(const std::shared_ptr<const OutputSet>
                     mr = mapped_grid(den->path, cells * 4, &lp);
                     ok = bool(mr);
                 }
-                if (ok)
+                if (ok) {
                     grid = std::make_shared<const FlowGrid>(std::move(mv), fac, std::move(mr), d, m, o->lo(),
                                                             o->length(), a_grid, periodic, z, s.words);
+                    grid->file = base_name(path);
+                }
             } catch (const LoadCancelled&) {
                 throw Cancelled();
             }
@@ -1053,32 +1050,22 @@ std::string series_gap(const std::shared_ptr<const OutputSet>& o, const Outputs&
     if (!why.empty()) return why;
     if (series(o, outputs).size() > 1) return "";
     const std::string sim = o->sim;
-    const std::string name = sim.empty() ? "the custom outputs" : sim;
     Outputs others;
     for (const auto& b : outputs)
         if (b->root != o->root && b->sim == sim && (!b->redshift || std::fabs(*b->redshift - *o->redshift) > 1e-4))
             others.push_back(b);
-    if (others.empty())
-        return name + " has grids at this redshift only: run the grids of another snapshot (PS-DTFE writes its "
-                      "velocity) and look for outputs again (↻)";
+    if (others.empty()) return "no grids at another redshift";
     std::vector<std::pair<std::string, std::set<std::string>>> lacks;
     for (const auto& b : others) {
         std::string r;
         const std::string w = flow_why(b.get(), true);
         const std::string tail = "no velocity grid";
         if (w.size() >= tail.size() && w.compare(w.size() - tail.size(), std::string::npos, tail) == 0) {
-            const auto fields = b->field_names();
-            if (!fields.empty()) {
-                r = "no velocity grid (";
-                for (size_t i = 0; i < fields.size() && i < 3; i++) r += (i ? ", " : "") + fields[i];
-                r += " only)";
-            } else {
-                r = "no velocity grid";
-            }
+            r = tail;
         } else if (!b->redshift) {
-            r = "no redshift (no combined_NNN.hdf5 header beside it)";
+            r = "no redshift";
         } else if (!b->box) {
-            r = "no box (no combined_NNN.hdf5 header beside it)";
+            r = "no box size";
         } else {
             r = "another box";
         }
@@ -1100,7 +1087,7 @@ std::string series_gap(const std::shared_ptr<const OutputSet>& o, const Outputs&
         for (size_t i = 0; i < w.size(); i++) joined += (i ? ", " : "") + w[i];
         parts += (parts.empty() ? "" : "; ") + joined + ": " + r;
     }
-    return "no other snapshot of " + name + " can be used (" + parts + ")";
+    return "no other snapshot can be used (" + parts + ")";
 }
 
 Outputs between(const Outputs& chain, double z0, double z1) {
@@ -1162,9 +1149,7 @@ Flow::Flow(const std::vector<std::shared_ptr<const OutputSet>>& outs, const std:
 namespace {
 // a mapped grid whose disk stopped answering read zeros: the lines are not to be trusted
 void check_lost(const FlowGrid* g) {
-    if (g && g->lost())
-        throw std::runtime_error("the velocity grid (" + g->source +
-                                 ")'s disk stopped answering while the lines were carried (unplugged?)");
+    if (g && g->lost()) throw std::runtime_error("the disk with " + g->file + " stopped answering: is it unplugged?");
 }
 void check_lost(const std::shared_ptr<const FlowGrid>& g) { check_lost(g.get()); }
 }  // namespace
@@ -1735,11 +1720,11 @@ struct PFile {
         ids = h5::open_dataset(file, "PartType1/ParticleIDs");
         if (h5::exists(file, "PartType1/Velocities")) vel = h5::open_dataset(file, "PartType1/Velocities");
         n = int64_t(h5::shape_of(ids).rows());
-        if (!(box > 0)) throw std::runtime_error(path + ": no positive Header BoxSize");
+        if (!(box > 0)) throw std::runtime_error(base_name(path) + ": no box size in its header");
         for (const hid_t d : {hid_t(pos), vel.ok() ? hid_t(vel) : hid_t(pos)}) {
             const auto sh = h5::shape_of(d);
             if (sh.dims.size() != 2 || sh.dims[1] != 3 || int64_t(sh.dims[0]) != n)
-                throw std::runtime_error(path + ": PartType1 coordinates and velocities are not one row of 3 per particle");
+                throw std::runtime_error(base_name(path) + ": its particle data cannot be read");
         }
         raw_pos = RawColumn::of(pos, path, false);
         raw_ids = RawColumn::of(ids, path, true);
@@ -1773,14 +1758,14 @@ struct Picked {
 
 std::string particles_why(const OutputSet& o) {
     const auto f = o.snapshot_file();
-    if (!f) return "no snapshot file (combined_NNN.hdf5) beside the grids";
+    if (!f) return "no snapshot file beside the grids";
     try {
         h5::quiet();
         const h5::Id file = h5::open_file(*f);
         if (!h5::exists(file, "PartType1/Coordinates") || !h5::exists(file, "PartType1/ParticleIDs"))
-            return file_name(*f) + " holds no PartType1 coordinates and IDs";
-    } catch (const std::exception& e) {
-        return file_name(*f) + ": " + e.what();
+            return file_name(*f) + " has no dark-matter positions and IDs";
+    } catch (const std::exception&) {
+        return file_name(*f) + " cannot be read";
     }
     return "";
 }
@@ -1788,8 +1773,8 @@ std::string particles_why(const OutputSet& o) {
 Paths particle_paths(const OutputSet& shown, const std::vector<ParticleSnap>& snaps, const Cosmology& c, int axis,
                      std::array<int, 2> rest, double position, double half_width, std::array<double, 2> lo,
                      std::array<double, 2> hi, int count, Progress* prog, int64_t chunk) {
-    if (shown.dim != 3) throw std::invalid_argument("particle paths are drawn on 3D outputs");
-    if (snaps.size() < 2) throw std::invalid_argument("particle paths need the snapshot files of both ends");
+    if (shown.dim != 3) throw std::invalid_argument("particle paths need a 3D output");
+    if (snaps.size() < 2) throw std::invalid_argument("particle paths need the snapshot files of both redshifts");
     if (chunk <= 0) chunk = std::max<int64_t>(1, settings().particle_chunk);
     const std::vector<double> blo = shown.lo(), blen = shown.length();
     const double a_shown = shown.redshift ? 1.0 / (1.0 + *shown.redshift) : 1.0;
@@ -1802,7 +1787,7 @@ Paths particle_paths(const OutputSet& shown, const std::vector<ParticleSnap>& sn
     // 1. the particles on the slice at the snapshot shown: the 'want' smallest keys among those inside. The keys are a
     // bijection of the unique IDs, so the set does not depend on the order looked at: each thread keeps its own heap
     // over its share of a chunk, merged at the end, and the next chunk is read while this one is looked at
-    say(prog, "finding the particles on the slice in " + file_name(snaps[at].file));
+    say(prog, "finding the particles on the slice");
     std::vector<Picked> heap;                  // a max-heap on key
     auto cmp = [](const Picked& a, const Picked& b) { return a.key < b.key; };
     auto keep = [&](std::vector<Picked>& h, const Picked& p) {
@@ -1937,7 +1922,7 @@ Paths particle_paths(const OutputSet& shown, const std::vector<ParticleSnap>& sn
             for (const Picked& p : h) keep(heap, p);
         if (parts) keep_slab_rows(snaps[at].file, read_as, axis, std::move(parts));
     }
-    if (heap.empty()) throw std::invalid_argument("no particle of " + file_name(snaps[at].file) + " on this slice");
+    if (heap.empty()) throw std::invalid_argument("no particles on this slice");
     std::sort(heap.begin(), heap.end(), [](const Picked& a, const Picked& b) { return a.id < b.id; });
     const size_t k = heap.size();
     std::vector<uint64_t> ids(k);
@@ -1948,8 +1933,7 @@ Paths particle_paths(const OutputSet& shown, const std::vector<ParticleSnap>& sn
     std::vector<double> fr(S * k * 3, std::nan("")), vp(S * k * 3, 0.0);
     std::vector<char> found(S * k, 0), has_v(S, 0);
     for (size_t s = 0; s < S; s++) {
-        say(prog, "following " + std::to_string(k) + " particles: " + file_name(snaps[s].file) + " (" +
-                      std::to_string(s + 1) + " of " + std::to_string(S) + ")");
+        say(prog, "following the particles (" + std::to_string(s + 1) + " of " + std::to_string(S) + ")");
         const std::string read_as = rows_identity(snaps[s].file);
         const PFile pf(snaps[s].file);
         std::vector<int64_t> rows(k, -1);
@@ -2116,26 +2100,24 @@ void project(const Paths& p, int axis, std::array<int, 2> rest, std::vector<Line
 }  // namespace
 
 namespace {
-// "256³ cells" : the flow grid's size for an output at a resolution
+// "256³": the flow grid's size for an output at a resolution
 std::string level_words(const std::shared_ptr<const OutputSet>& o, int64_t at_most) {
     const int64_t m = flow_level(o->n, at_most);
     return std::to_string(m) + (o->dim == 3 ? "³" : "²");
 }
-std::string fmt_gb(int64_t bytes) {
-    char b[32];
-    std::snprintf(b, sizeof b, "%.1f GB", double(bytes) / 1e9);
-    return b;
+// "z = 0.50 (2 of 4)"
+std::string at_snapshot(const OutputSet& b, size_t i, size_t n) {
+    return "z = " + fixed2(*b.redshift) + " (" + std::to_string(i) + " of " + std::to_string(n) + ")";
 }
 }  // namespace
 
 Result compute(const Request& req) {
-    const auto t0 = std::chrono::steady_clock::now();
     Result res;
     res.mode = req.mode;
     Progress* prog = req.progress;
     const auto& o = req.output;
     if (req.mode == "stream") {
-        say(prog, "reading the velocity (" + level_words(o, req.resolution) + ")");
+        say(prog, "reading the velocity");
         const auto g = flow_slice(o, req.axis, req.position, prog, req.resolution);
         check(prog);
         Streamlines sl = even_streamlines(*g, req.axis, req.position, req.rest, req.lo, req.hi, req.count);
@@ -2157,10 +2139,10 @@ Result compute(const Request& req) {
         res.z = {o->redshift};
     } else {
         if (!req.other || !o->redshift || !req.other->redshift)
-            throw std::invalid_argument("no other snapshot of this simulation to run the lines to");
+            throw std::invalid_argument("no grids at another redshift");
         const double z_now = *o->redshift, z_other = *req.other->redshift;
         const Outputs run = between(req.chain, z_now, z_other);
-        if (run.size() < 2) throw std::invalid_argument("no other snapshot of this simulation to run the lines to");
+        if (run.size() < 2) throw std::invalid_argument("no grids at another redshift");
         const double a_now = 1.0 / (1.0 + z_now), a_other = 1.0 / (1.0 + z_other);
         Paths ends;
         if (req.mode == "particles") {
@@ -2172,8 +2154,8 @@ Result compute(const Request& req) {
                 const bool end = b == run.front() || b == run.back();
                 if (f && why.empty()) snaps.push_back({*f, 1.0 / (1.0 + *b->redshift)});
                 else if (end)
-                    throw std::invalid_argument("no particle paths: at z = " + fixed2(*b->redshift) + ", " +
-                                                (why.empty() ? std::string("no snapshot file") : why));
+                    throw std::invalid_argument((why.empty() ? std::string("no snapshot file") : why) + " at z = " +
+                                                fixed2(*b->redshift));
             }
             ends = particle_paths(*o, snaps, cosmology(*o), req.axis, req.rest, req.position, req.half_width,
                                   req.lo, req.hi, req.count, prog);
@@ -2194,9 +2176,8 @@ Result compute(const Request& req) {
             const double most = settings().hold_bytes > 0 ? double(settings().hold_bytes) : ram / 3;
             bool lazy = double(all) > most;
             if (lazy && double(two) > 0.6 * ram)
-                throw std::invalid_argument(fmt_gb(two) + " for two snapshots' velocity at " + level_words(o, N) +
-                                            " is more than this machine's memory allows (" + fmt_gb(int64_t(ram)) +
-                                            "): choose a coarser flow resolution");
+                throw std::invalid_argument("too little memory for " + level_words(o, N) + " (" + gb::memory(double(two)) +
+                                            "): choose a coarser Flow resolution");
             std::vector<std::shared_ptr<const FlowGrid>> grids;
             std::unique_ptr<Flow> flow_p;
             std::shared_ptr<const FlowGrid> seed_grid;
@@ -2207,8 +2188,7 @@ Result compute(const Request& req) {
             if (!lazy) {
                 double held = 0;
                 for (size_t i = 0; i < ns && !lazy; i++) {
-                    say(prog, "reading the velocity at z = " + fixed2(*run[i]->redshift) + " (" + std::to_string(i + 1) +
-                                  " of " + std::to_string(ns) + ", " + level_words(run[i], N) + ")");
+                    say(prog, "reading the velocity at " + at_snapshot(*run[i], i + 1, ns));
                     grids.push_back(flow_grid(run[i], prog, N));
                     grids.back()->forget();
                     held += double(grids.back()->held_bytes());
@@ -2237,18 +2217,14 @@ Result compute(const Request& req) {
                 });
                 for (size_t c = 0; c < ns; c++) {
                     const size_t i = order[c];
-                    say(prog, "the fastest flow at z = " + fixed2(*run[i]->redshift) + " (" + std::to_string(c + 1) +
-                                  " of " + std::to_string(ns) + ", " + level_words(run[i], N) + ")");
+                    say(prog, "reading the velocity at " + at_snapshot(*run[i], c + 1, ns));
                     vm[i] = flow_vmax(run[i], prog, N);
                     check(prog);
                 }
                 auto count = std::make_shared<int>(0);
                 flow_p = std::make_unique<Flow>(run, vm, N, cosmology(*o),
                                                 [prog, N, ns, count](const std::shared_ptr<const OutputSet>& b) {
-                                                    say(prog, "carrying the matter: reading the velocity at z = " +
-                                                                  fixed2(*b->redshift) + " (" + std::to_string(++*count) +
-                                                                  " of " + std::to_string(ns) + ", " +
-                                                                  level_words(b, N) + ", two held at a time)");
+                                                    say(prog, "following the flow: " + at_snapshot(*b, size_t(++*count), ns));
                                                     auto g = flow_grid(b, prog, N);
                                                     g->forget();
                                                     check(prog);
@@ -2259,7 +2235,7 @@ Result compute(const Request& req) {
             // seeds by mass need the density; a grid at the cells' own size has none: the quick grid's then
             if (req.seeding != "area" && req.mode == "path" && (!seed_grid || !seed_grid->has_rho()))
                 seed_grid = flow_grid(seed_out, prog);
-            if (!lazy) say(prog, "carrying the matter through " + std::to_string(ns) + " snapshots");
+            if (!lazy) say(prog, "following the flow");
             if (req.mode == "path") {
                 const auto seeds2 = req.seeding == "area"
                                         ? seed_points(req.lo, req.hi, req.count)
@@ -2305,7 +2281,6 @@ Result compute(const Request& req) {
         res.moved = median(moved);
         res.out_of_plane = ends.d == 3 ? median(out) : 0.0;
     }
-    res.seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
     return res;
 }
 

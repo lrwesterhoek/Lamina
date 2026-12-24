@@ -48,7 +48,7 @@ inline constexpr Row kRows[] = {
     {"streams", kGrid, "streams", 1, 1, true, -1, "mean", false, "", "PS-DTFE, every grid pass", "", "stream count", false, false},
     {"hidden_streams", kGrid, "hidden_streams", 1, 1, true, -1, "or", false, "", "PS-DTFE, every grid pass", "",
      "hidden streams", false, false},
-    {"caustic", kGrid, "caustic", 1, 1, true, -1, "or", false, "", "PS-DTFE --ps-caustics", "", "caustic (fold) cells",
+    {"caustic", kGrid, "caustic", 1, 1, true, -1, "or", false, "", "PS-DTFE --ps-caustics", "", "fold cells",
      false, false},
     {"caustic_class", kGrid, "causticClass", 1, 1, true, -1, "or", false, "", "PS-DTFE --ps-caustics (where strata are found)",
      "", "caustic class", false, false},
@@ -80,13 +80,13 @@ inline constexpr Row kRows[] = {
     // PS-DTFE's density-weighted velocity and its derivatives (Hahn, Angulo & Abel 2015): the streams weighted by their
     // density, where the velocity rows weigh them equally (the exact CPU deposit; PS_DENSITY_WEIGHTED in the drivers)
     {"velocity_rho", kGrid, "velRho", 3, 2, true, 0.5, "mean", false, "velocityRho", "PS-DTFE (--exact, velocityRho_a)",
-     "km/s", "velocity, density-weighted Σρv/Σρ", false, false},
+     "km/s", "density-weighted velocity", false, false},
     {"divergence_rho", kGrid, "velDivRho", 1, 1, true, 0.5, "mean", false, "divergenceRho",
-     "PS-DTFE (--exact, face gradient, divergenceRho_a)", "km/s/Mpc", "velocity divergence (density-weighted)", true, false},
+     "PS-DTFE (--exact, face gradient, divergenceRho_a)", "km/s/Mpc", "density-weighted divergence", true, false},
     {"shear_rho", kGrid, "velShearRho", 5, 2, true, 0.5, "mean", false, "shearRho",
-     "PS-DTFE (--exact, face gradient, shearRho_a)", "km/s/Mpc", "shear (density-weighted)", true, false},
+     "PS-DTFE (--exact, face gradient, shearRho_a)", "km/s/Mpc", "density-weighted shear", true, false},
     {"vorticity_rho", kGrid, "velVortRho", 3, 1, true, 0.5, "mean", false, "vorticityRho",
-     "PS-DTFE (--exact, face gradient, vorticityRho_a)", "km/s/Mpc", "vorticity (density-weighted)", true, false},
+     "PS-DTFE (--exact, face gradient, vorticityRho_a)", "km/s/Mpc", "density-weighted vorticity", true, false},
     // the run's grids outside FieldSet
     {"scalar", kAux, "scalar", 1, 1, false, -1, "mean", false, "scalar", "both binaries (--scalar-dataset)", "",
      "per-particle scalar", false, false},
@@ -97,7 +97,7 @@ inline constexpr Row kRows[] = {
     // PS-DTFE '--ps-cell-streams': the per-stream maps made from its records at the end of the run, or by 'lamina
     // streams' for an older output (src/cell_stream_maps.h); 3D only
     {"cell_streams", kAux, "cellStreams", 1, 1, true, -1, "", false, "", "PS-DTFE --ps-cell-streams (or lamina streams)",
-     "", "streams in the cell (per-stream)", false, false},
+     "", "streams (pieces)", false, false},
     {"cell_streams_major", kAux, "cellStreamsMajor", 1, 1, true, -1, "", false, "",
      "PS-DTFE --ps-cell-streams (or lamina streams)", "", "streams covering ≥5% of the cell", false, false},
     {"stream1_density", kAux, "stream1Den", 1, 1, true, -1, "", false, "", "PS-DTFE --ps-cell-streams (or lamina streams)",
@@ -106,6 +106,14 @@ inline constexpr Row kRows[] = {
      "", "second stream's density ρ₂/ρ̄", false, true},
     {"stream1_share", kAux, "stream1Share", 1, 1, true, -1, "", false, "", "PS-DTFE --ps-cell-streams (or lamina streams)",
      "", "heaviest stream's share of the cell's mass", false, false},
+    // PS-DTFE '--ps-annihilation' (dtfe/ps_annihilation_run.cc); 3D only
+    {"annihilation", kAux, "annihilation", 1, 1, true, -1, "mean", false, "", "PS-DTFE --ps-annihilation", "",
+     "annihilation signal ⟨ρ²⟩/ρ̄²", false, true},
+    {"annihilation_same", kAux, "annihilationSame", 1, 1, true, -1, "mean", false, "", "PS-DTFE --ps-annihilation", "",
+     "annihilation signal within one stream", false, true},
+    // 'lamina fold-class' (analysis/tool_foldclass.cc); 3D only
+    {"fold_class", kAux, "foldClass", 1, 1, true, -1, "mean", false, "", "lamina fold-class", "",
+     "fold class (0 void, 1 wall, 2 filament, 3 halo)", false, false},
     // 'lamina meanfield': the mean field ∇⟨v⟩ of the '_a' velocity, after a PS-DTFE run (MEAN_FIELD_GRIDS)
     {"divergence", kMean, "velDivMean", 1, 1, false, 0.5, "mean", false, "", "lamina meanfield", "km/s/Mpc",
      "velocity divergence (mean field ∇⟨v⟩)", true, false},
@@ -123,7 +131,7 @@ inline constexpr Row kRows[] = {
     {"acceleration", kExtra, "accel", 3, 2, false, -1, "", true, "acceleration", "lamina meanfield --extra", "(km/s)²/Mpc",
      "acceleration −∇φ", true, false},
     {"velocity_linear", kExtra, "velLin", 3, 2, false, -1, "", true, "velocity_linear", "lamina meanfield --extra", "km/s",
-     "linear-theory velocity", true, false},
+     "linear velocity", true, false},
     // (these two a run with the exact deposit writes itself, as their cell averages: '--field densityGradient_a
     // momentum_a', 3D; then 'lamina meanfield' keeps the run's files)
     {"density_gradient", kExtra, "denGrad", 3, 2, false, -1, "", true, "density_gradient",
@@ -135,9 +143,9 @@ inline constexpr Row kRows[] = {
     {"helicity", kExtra, "velHelicity", 1, 1, false, 1.0, "", false, "helicity", "lamina meanfield --extra", "(km/s)²/Mpc",
      "helicity v·ω", true, false},
     {"velocity_curl_free", kExtra, "velCurlFree", 3, 2, false, 0.5, "", false, "helmholtz", "lamina meanfield --extra",
-     "km/s", "velocity, curl-free part", true, false},
+     "km/s", "curl-free velocity", true, false},
     {"velocity_rotational", kExtra, "velRot", 3, 2, false, 0.5, "", false, "helmholtz", "lamina meanfield --extra", "km/s",
-     "velocity, rotational part", true, false},
+     "rotational velocity", true, false},
 };
 inline constexpr int kRowCount = int( sizeof(kRows) / sizeof(kRows[0]) );
 

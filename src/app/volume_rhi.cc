@@ -1,6 +1,8 @@
 // The 3D view's GPU ray-march through Qt's RHI (volume_rhi.h).
 #include "volume_rhi.h"
 
+#include "scene_rhi.h"
+
 #include <QByteArray>
 #include <QGuiApplication>
 #include <QtGui/qtguiglobal.h>
@@ -34,6 +36,7 @@ struct VolumeGpu::Impl {};
 VolumeGpu::VolumeGpu() = default;
 VolumeGpu::~VolumeGpu() = default;
 VolumeGpu* VolumeGpu::get() { return nullptr; }
+bool VolumeGpu::built() { return false; }
 std::string VolumeGpu::why_not() { return "this build's Qt (" QT_VERSION_STR ") has no RHI headers or Shader Tools"; }
 void VolumeGpu::give_up(const std::string&) {}
 void VolumeGpu::shut() {}
@@ -52,6 +55,12 @@ void VolumeGpu::set_surfaces(const vol::Surfaces&) {}
 QImage VolumeGpu::render(const view3d::Camera&, const view3d::V3&, const view3d::V3&, int, int, bool, bool, bool) {
     return {};
 }
+void VolumeGpu::set_scene(std::shared_ptr<const explore::scene::Scene>) {}
+QImage VolumeGpu::render_scene(const view3d::Camera&, const view3d::V3&, const view3d::V3&, int, int, bool, bool, bool,
+                               const std::array<float, 3>&, bool, int) {
+    return {};
+}
+void VolumeGpu::shrink_scene(int, int) {}
 const vol::MarchParams& VolumeGpu::last_params() const {
     static const vol::MarchParams p{};
     return p;
@@ -288,6 +297,7 @@ State& state() {
 }
 
 constexpr int64_t kSlabBytes = 24 << 20;
+constexpr int kLayers = 14, kQuickLayers = 6;    // a preset's surfaces drawn per pixel: settled, and while turning
 
 struct Level {
     std::array<int64_t, 3> shape{0, 0, 0}, nb{0, 0, 0};
@@ -361,6 +371,8 @@ struct VolumeGpu::Impl {
 
     vol::MarchParams last;
     double last_ms = 0;
+    std::shared_ptr<const explore::scene::Scene> scene;      // a preset's shapes, and what draws them
+    std::unique_ptr<ScenePass> scenes;
 
     void stop_worker() {
         if (worker.joinable()) {
@@ -385,6 +397,7 @@ struct VolumeGpu::Impl {
 
     ~Impl() {
         stop_worker();
+        scenes.reset();
         full.clear(), half.clear();
         release_target();
         delete lut;
@@ -405,6 +418,13 @@ struct VolumeGpu::Impl {
         }
         cb->resourceUpdate(u);
         if (rhi->endOffscreenFrame() != QRhi::FrameOpSuccess) throw std::runtime_error("the GPU could not finish a frame");
+    }
+
+    // give back at once what was dropped between frames: a backend keeps it for a frame or two, and none may follow
+    void free_dropped() {
+        QRhiCommandBuffer* cb = nullptr;
+        if (rhi->beginOffscreenFrame(&cb) == QRhi::FrameOpSuccess) rhi->endOffscreenFrame();
+        rhi->finish();
     }
 
     // send layers of 'lv' until the slab budget: true when it has sent anything
@@ -462,6 +482,13 @@ struct VolumeGpu::Impl {
         desc.setEntries(entries.cbegin(), entries.cend());
         u->uploadTexture(lv.occt, desc);
         lv.occ_sent = true;
+    }
+
+    void send_colours(QRhiResourceUpdateBatch* u) {
+        if (!lut_dirty) return;
+        QByteArray bytes(reinterpret_cast<const char*>(table.rgba.data()), qsizetype(table.rgba.size() * 16));
+        u->uploadTexture(lut, QRhiTextureUploadDescription(QRhiTextureUploadEntry(0, 0, QRhiTextureSubresourceUploadDescription(bytes))));
+        lut_dirty = false;
     }
 
     void make_srb(Level& lv) {
@@ -618,6 +645,8 @@ VolumeGpu* VolumeGpu::get() {
     return s.gpu.get();
 }
 
+bool VolumeGpu::built() { return true; }
+
 std::string VolumeGpu::why_not() {
     State& s = state();
     std::lock_guard<std::mutex> l(s.lock);
@@ -739,12 +768,17 @@ bool VolumeGpu::ready(const std::string& key, bool half) const {
 
 void VolumeGpu::forget() {
     d->stop_worker();
+    const bool held = d->full.vol;
+    if (d->scenes) d->scenes->forget_volume();
     d->full.clear(), d->half.clear();
     d->key.clear();
     d->prepared.reset();
+    if (held) d->free_dropped();
 }
 
-int64_t VolumeGpu::held_bytes() const { return d->full.bytes() + d->half.bytes(); }
+int64_t VolumeGpu::held_bytes() const {
+    return d->full.bytes() + d->half.bytes() + (d->scenes ? d->scenes->held_bytes() : 0);
+}
 
 void VolumeGpu::set_surfaces(const vol::Surfaces& s) {
     const bool region_same = s.region == d->surfaces.region && s.region_nb == d->surfaces.region_nb && d->regt;
@@ -836,11 +870,7 @@ QImage VolumeGpu::render(const view3d::Camera& cam, const view3d::V3& lo, const 
     u->updateDynamicBuffer(d->ubuf, 0, sizeof(U), U);
     u->updateDynamicBuffer(d->ubuf, sizeof(U), sizeof(SL), SL);
     u->updateDynamicBuffer(d->ubuf, sizeof(U) + sizeof(SL), sizeof(SC), SC);
-    if (d->lut_dirty) {
-        QByteArray bytes(reinterpret_cast<const char*>(d->table.rgba.data()), qsizetype(d->table.rgba.size() * 16));
-        u->uploadTexture(d->lut, QRhiTextureUploadDescription(QRhiTextureUploadEntry(0, 0, QRhiTextureSubresourceUploadDescription(bytes))));
-        d->lut_dirty = false;
-    }
+    d->send_colours(u);
     cb->beginPass(d->rt, QColor(0, 0, 0, 0), {1.0f, 0}, u);
     cb->setGraphicsPipeline(d->pipeline);
     cb->setViewport({0, 0, float(width), float(height)});
@@ -856,6 +886,50 @@ QImage VolumeGpu::render(const view3d::Camera& cam, const view3d::V3& lo, const 
     QImage img(reinterpret_cast<const uchar*>(rb.data.constData()), width, height, bpl, QImage::Format_RGBA8888_Premultiplied);
     d->last_ms = 1e3 * std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
     return img.copy();
+}
+
+void VolumeGpu::set_scene(std::shared_ptr<const explore::scene::Scene> s) {
+    const int64_t before = held_bytes();
+    d->scene = std::move(s);
+    if (d->scenes) d->scenes->set(d->scene);
+    if (!d->scene && held_bytes() < before) d->free_dropped();
+}
+
+QImage VolumeGpu::render_scene(const view3d::Camera& cam, const view3d::V3& lo, const view3d::V3& hi, int width, int height,
+                               bool half, bool shade, bool jitter, const std::array<float, 3>& background, bool quick, int layers) {
+    const auto t0 = std::chrono::steady_clock::now();
+    Level& lv = half && d->half.complete() ? d->half : d->full;
+    if (!lv.complete()) throw std::runtime_error("the volume is not on the GPU yet");
+    if (!d->scene || d->table.rgba.size() != size_t(vol::kLevels)) throw std::runtime_error("the preset is not on the GPU yet");
+    width = std::max(width, 1), height = std::max(height, 1);
+    if (d->lut_dirty) {
+        QRhiResourceUpdateBatch* u = d->rhi->nextResourceUpdateBatch();
+        d->send_colours(u);
+        d->submit(u);
+    }
+    d->last = vol::march_params(cam, lo, hi, lv.shape, width, height, d->table, lv.masked, shade, jitter);
+    const auto view = explore::scene::view_of(cam, *d->scene, width, height, background);
+    try {
+        if (!d->scenes) {
+            d->scenes = std::make_unique<ScenePass>(d->rhi);
+            d->scenes->set(d->scene);
+        }
+        const QImage img = d->scenes->draw({lv.vol, lv.occt, d->lut, d->linear, d->nearest}, d->last, view, width, height, quick,
+                                           layers > 0 ? layers : quick ? kQuickLayers : kLayers);
+        d->last_ms = 1e3 * std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+        return img;
+    } catch (const GpuLost&) {
+        throw;
+    } catch (const std::exception& e) {
+        d->scenes.reset();
+        throw PresetFailed(e.what());
+    }
+}
+
+void VolumeGpu::shrink_scene(int width, int height) {
+    const int64_t before = held_bytes();
+    if (d->scenes) d->scenes->drop_larger(width, height);
+    if (held_bytes() < before) d->free_dropped();
 }
 
 #endif  // LAMINA_NO_RHI

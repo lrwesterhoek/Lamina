@@ -8,14 +8,14 @@ from pathlib import Path
 
 import numpy as np
 
-from dtfelib.cli import make_parser
+from dtfelib.cli import add_series_arg, grids_read, make_parser, no_grids, use_snaps
 from dtfelib import config
 from dtfelib import figures as style
 from dtfelib import lamina
 
 style.apply()
 
-OUTPUT_DIR = config.figures_path('tidal')
+OUTPUT_DIR = config.figures_path('tidal', config.SIMULATION)
 
 N_PERM = config.CORRELATION_N_PERMUTATIONS
 
@@ -59,42 +59,41 @@ def analyze_snapshot(snapshot, redshift, output_root, sim, method, prefix=None, 
                                  seed=config.CORRELATION_SEED + int(snapshot), say=print)
         n = t['@n_voids']
         if n < 10:
-            print(f"  Only {n} voids; skipping")
+            print(f"  only {n} voids, left out")
             return None
-        print(f"  Voids: {n}; the tidal tensor at each from lamina")
+        print(f"  {n} voids")
         row = {'snapshot': snapshot, 'z': redshift, 'n': n}
         for combo in COMBOS:
             row[combo] = {k: t[f'@{k}_{combo}'] for k in ('mean', 'std')}
             row[combo].update(lo=t[f'@null_lo_{combo}'], hi=t[f'@null_hi_{combo}'],
                               significant=bool(t[f'@significant_{combo}']))
             plot_alignment_histogram(t, combo, redshift, snapshot, output_dir)
-            print(f"  {combo}: <|cos|> = {row[combo]['mean']:.3f} "
-                  f"(null {row[combo]['lo']:.3f}-{row[combo]['hi']:.3f})"
-                  f"{'  SIGNIFICANT' if row[combo]['significant'] else ''}")
+            print(f"  {combo}: mean |cos| {row[combo]['mean']:.3f} "
+                  f"(at random {row[combo]['lo']:.3f}-{row[combo]['hi']:.3f})"
+                  f"{', significant' if row[combo]['significant'] else ''}")
         return row
     except FileNotFoundError:
-        print(f"  skipping snapshot {snapshot} (no {method} fields)")
+        print(f"  snapshot {snapshot}: {no_grids(method)}, left out")
         return None
     except Exception as e:
-        print(f"  Error analyzing snapshot {snapshot}: {e}")
+        print(f"  Error processing snapshot {snapshot}: {e}")
         import traceback
         traceback.print_exc()
         return None
 
 
 def main():
-    parser = make_parser("Void-tidal field alignment (histograms, "
-                         "permutation null bands, redshift evolution).")
+    parser = make_parser("Alignment of the voids with the tidal field.")
     for action in parser._actions:
         if action.dest == 'snap':
             action.default = None
-            action.help = ("process only this snapshot "
-                           "(default: all snapshots in the config table)")
+            action.help = "only this snapshot (default: all)"
+    add_series_arg(parser)
     args = parser.parse_args()
+    use_snaps(args)
+    global OUTPUT_DIR
+    OUTPUT_DIR = config.figures_path('tidal', args.sim, grids_read(args))
 
-    print("Void-tidal field alignment "
-          f"({N_PERM} pairing permutations for the null band)")
-    print(f"  sim: {args.sim}; method: {args.method}")
     output_root = Path(OUTPUT_DIR)
     output_root.mkdir(parents=True, exist_ok=True)
 
@@ -103,7 +102,7 @@ def main():
         want = f"{args.snap:03d}"
         items = [(s, z) for s, z in items if s == want]
         if not items:
-            print(f"snapshot {want} not in config.SNAPSHOT_TO_REDSHIFT; nothing to do")
+            print(f"snapshot {want} is not in the series")
             return
 
     rows = []
@@ -113,7 +112,7 @@ def main():
         if r is not None:
             rows.append(r)
     if not rows:
-        print("No results; aborting")
+        print("nothing to draw")
         return
 
     for combo in COMBOS:
@@ -135,7 +134,6 @@ def main():
             f"{'yes' if b['significant'] else 'no':>4}")
     table = output_root / 'tidal_alignment_stats.txt'
     table.write_text('\n'.join(lines) + '\n')
-    print(f"\nTable written: {table}")
     print(f"Output saved to: {OUTPUT_DIR}/")
 
 

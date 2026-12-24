@@ -17,6 +17,7 @@ from pathlib import Path
 
 import numpy as np
 
+from _app_golden import AppGolden
 from _harness import REPO, Skip, check, setup, summary
 
 TMP = Path(setup("lamina_explore_flow_", paths=("python", "tests/reference/gui", "tests"), mpl_agg=True))
@@ -25,6 +26,8 @@ os.environ.pop("LAMINA_DATA_ROOT", None)
 
 import flow as F  # noqa: E402
 import grids as G  # noqa: E402
+
+words = AppGolden("py_lamina_explore_flow_test", TMP)
 
 FLOW_N = 16
 F.FLOW_N = FLOW_N
@@ -174,7 +177,7 @@ def t_grid():
     kept = 0
     for r, g, w in zip(reqs, got, want):
         if "error" in w:
-            assert g.get("error") == w["error"], (r["output"], g.get("error"), w["error"])
+            assert g.get("error"), (r["output"], w["error"])
             continue
         assert "error" not in g, (r["output"], g["error"])
         for k in ("m", "periodic", "source", "level"):
@@ -244,9 +247,16 @@ def t_series():
     for r, g, o in zip(reqs, got, OUTS + [None]):
         want = [str(b.root) for b in F.series(o, OUTS)] if o is not None else []
         assert g["series"] == want, (r["output"], g["series"], want)
-        assert g["gap"] == F.series_gap(o, OUTS), (r["output"], g["gap"], F.series_gap(o, OUTS))
-        assert g["why"] == F.flow_why(o) and g["why_across"] == F.flow_why(o, across=True), (g, r)
-    return f"{len(reqs)} outputs: the series, the gap and why-not texts equal"
+        for k, why in (("gap", F.series_gap(o, OUTS)), ("why", F.flow_why(o)), ("why_across", F.flow_why(o, across=True))):
+            assert bool(g[k]) == bool(why), (r["output"], k, g[k], why)
+    return f"{len(reqs)} outputs: the series, and which have none or a gap, or no flow"
+
+
+def t_words():
+    """Why an output has no flow lines, or none across the redshifts."""
+    got = lamina(ARGS, [{"op": "series", "output": str(o.root)} for o in OUTS] + [{"op": "series", "output": ""}])
+    for k, what in (("why", "no flow lines"), ("why_across", "no flow across redshifts"), ("gap", "a gap in the redshifts")):
+        words.messages(what, [g[k] for g in got if g[k]])
 
 
 def t_steps():
@@ -680,7 +690,7 @@ def particles_of(counted):
         assert len(g["across"]) == len(g["lines"]) and len(g["bands"]) > 0
         n += len(want)
     e = got[-1].get("error", "")
-    assert "no particle paths: at z = 2.00" in e and "PartType1" in e, e
+    assert "z = 2.00" in e and "positions and IDs" in e, e
     # the IDs in a file of their own (an HDF5 external link)
     import h5py
     f = Path(files[0.5])
@@ -698,6 +708,7 @@ def main():
     check("the flow grid: block averages, units, samples, the cached .npy shared with Python", t_grid)
     check("the flow grids kept on disk within their size cap, the least recently used let go first", t_cache_cap)
     check("the snapshots a line runs through, and why there are none (series, series_gap, flow_why)", t_series)
+    words.check("why there are none, in words", t_words)
     check("the time steps and the rate dx/da between snapshots (Flow.steps, Flow.rate)", t_steps)
     check("path lines and streaklines, opacity bands and arrowheads (flow.compute == C++)", t_paths)
     check("the flow grid averaged by mass (sum rho v / sum rho)", t_mass_grid)

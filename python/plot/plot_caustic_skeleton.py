@@ -153,7 +153,7 @@ def plot_skeleton(t, summ, voids, sim, path):
         return
     ok = np.isfinite(voids["dist_reff"])
     if not ok.any():
-        print("    no void has a wall within the cut-out: no figure of the voids")
+        print("    no void has a wall near enough: no figure of the voids")
         style.remove_figure(style.part(path, "voids"))
         return
     radius = "$R_v$" if voids.get("radius") == "r_v" else "$R_\\mathrm{eff}$"
@@ -161,7 +161,7 @@ def plot_skeleton(t, summ, voids, sim, path):
     fig, ax = style.line_figure()
     ax.scatter(voids["fold"][ok], voids["dist_reff"][ok], s=10, alpha=0.7, lw=0, color=style.COLORS[0], label="one void")
     if not ok.all():
-        print(f"    {int((~ok).sum())} of {len(ok)} voids have no wall within the cut-out: not on the figure")
+        print(f"    {int((~ok).sum())} of {len(ok)} voids have no wall near enough: not on the figure")
     null = summ.get("null")
     if null:
         fold, dist = null["metrics"]["fold"], null["metrics"]["dist_r"]
@@ -208,45 +208,35 @@ def skeleton_tag(args, prefix, default_shells):
 
 
 def main():
-    parser = make_parser("The caustic skeleton (walls, filaments, nodes) from the caustic_class grid of a --ps-caustics run.")
+    parser = make_parser("The caustic skeleton: walls, filaments and nodes of a run with caustics.")
     add_snaps_arg(parser)
-    parser.add_argument("--connectivity", type=int, choices=(6, 18, 26), default=26)
+    parser.add_argument("--connectivity", type=int, choices=(6, 18, 26), default=26, help="neighbours that join two cells (default 26)")
     parser.add_argument("--per-void", dest="voids", action="store_true",
-                        help="per void: the shell's fold fraction and the nearest sheet (pipeline catalogue)")
+                        help="per void: the folded share of its shell and the distance to the nearest wall")
     parser.add_argument("--cutout", type=int, default=None,
-                        help="the farthest wall distance searched, in cells: a void with no sheet that near is 'beyond the "
-                             "cut-out' (default 10 smoothing lengths: R_eff is 5-7 sigma, so the old 32 cells left "
-                             "almost every void beyond it)")
+                        help="farthest wall searched, in cells (default: 10 smoothing lengths)")
     parser.add_argument("--radius", choices=("r_v", "r_eff"), default="r_v",
-                        help="the void radius the shells and the wall distance are in: r_v, the measured one (default), "
-                             "or r_eff, the ellipsoid's (~1.75 r_v)")
+                        help="the void radius: where the density is back at the mean (r_v, default), or of the ellipsoid (r_eff)")
     parser.add_argument("--shells", default=None,
-                        help="the shells' radii in units of --radius for the fold / sheet fractions, comma-separated "
-                             "(default 0.8-1.2 R_v around the wall, or 1.0-1.3 R_eff)")
+                        help="the shells' radii in void radii, separated by commas")
     parser.add_argument("--keep-overlaps", action="store_true",
-                        help="--per-void: every resolved void, not only the distinct ones (none whose centre lies inside "
-                             "a deeper void's min(R_v, R_eff))")
+                        help="also voids whose centre lies inside a deeper void")
     parser.add_argument("--null-draws", type=int, default=NULL_DRAWS,
-                        help=f"--per-void: realisations of the random-sphere null (one sphere per void, at a random cell, "
-                             f"with that void's radius); the voids' medians against it as z-scores (default {NULL_DRAWS}; "
-                             "0: no null)")
-    parser.add_argument("--null-seed", type=int, default=0, help="the null's random seed (default 0)")
+                        help=f"random spheres per void to compare with (default {NULL_DRAWS}; 0: none)")
+    parser.add_argument("--null-seed", type=int, default=0, help="seed of the random spheres (default 0)")
     parser.add_argument("--min-component", type=int, default=0, metavar="CELLS",
-                        help="--per-void: take the shells and the wall distance on sheet components of at least this many "
-                             "cells only (default 0: every sheet cell)")
+                        help="leave out wall pieces of fewer cells (default 0)")
     parser.add_argument("--min-component-mass", type=float, default=0.0, metavar="FRACTION",
-                        help="--per-void: and of at least this fraction of the box's mass (default 0)")
+                        help="leave out wall pieces with a smaller share of the box's mass (default 0)")
     parser.add_argument("--sheet-min-density", type=float, default=0.0, metavar="RHO",
-                        help="--per-void: count only the sheet cells denser than RHO times the mean (default 0: every one); "
-                             "the k >= 1 sheet percolates through the voids, its dense part is the walls")
+                        help="only walls denser than this, times the mean (default 0: all)")
     parser.add_argument("--all-caustic", action="store_true",
-                        help="every snapshot of the simulation that has a caustic_class grid under this prefix "
-                             "(instead of --snap / --snaps)")
+                        help="every snapshot with caustics")
     settings.add_smoothing_mpc_arg(parser)
     add_out_arg(parser, f"{OUTPUT_DIR}/<sim>")
     args = parser.parse_args()
     style.apply()
-    settings.apply_smoothing_args(args, "caustic-skeleton")    # --smooth / --smooth-mpc: the --per-void catalogue's
+    settings.apply_smoothing_args(args)    # --smooth / --smooth-mpc: the --per-void catalogue's
     default_shells = "0.8,0.9,1.0,1.1,1.2" if args.radius == "r_v" else "1.0,1.1,1.2,1.3"
     if args.shells is None:
         args.shells = default_shells
@@ -255,10 +245,7 @@ def main():
     snaps = args.snaps if args.snaps else [args.snap]
     if args.all_caustic:
         snaps = caustic_snapshots(args.sim, args.data_root, method, args.prefix)
-        print(f"caustic_class grids ({args.prefix or 'ps_output'}) at snapshot(s) {snaps or 'none'}")
-        if len(snaps) < 2:
-            print("  one snapshot shows where the walls are, not when they form at R_v: a --ps-caustics rerun of more "
-                  "snapshots (050 and 033, z = 1 and 2; 25-40 min each for TNG100-3-Dark at 512^3) would add that epoch")
+        print(f"snapshots with caustics: {' '.join(f'{s:03d}' for s in snaps) or 'none'}")
     extra = ["--connectivity", args.connectivity, "--radius", args.radius, "--shells", args.shells]
     if args.voids:
         extra += ["--per-void", "--null-draws", args.null_draws, "--null-seed", args.null_seed,

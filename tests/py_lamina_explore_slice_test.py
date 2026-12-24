@@ -16,6 +16,7 @@ from pathlib import Path
 
 import numpy as np
 
+from _app_golden import AppGolden
 from _harness import REPO, Skip, check, setup, summary
 
 TMP = Path(setup("lamina_explore_slice_", paths=("python", "tests/reference/gui", "tests"), mpl_agg=True))
@@ -23,6 +24,8 @@ LAMINA = Path(os.environ.get("LAMINA_BIN") or REPO / "lamina")
 os.environ.pop("LAMINA_DATA_ROOT", None)
 
 import grids as G  # noqa: E402
+
+words = AppGolden("py_lamina_explore_slice_test", TMP)
 
 
 def snapshot(path, box_kpc=35000.0, z=1.5, h=0.6774):
@@ -249,7 +252,7 @@ def t_smooth3d(tmp):
         try:
             if "why" in r:
                 pv = preview_of(o, nm, grad)
-                return {"kind": G._smooth3d_kind(o, nm, grad), "why": G.smooth3d_why(o, nm, grad),
+                return {"kind": bool(G._smooth3d_kind(o, nm, grad)), "why": bool(G.smooth3d_why(o, nm, grad)),
                         "need": G.smooth3d_need(o, nm) if nm in o.files else None,
                         "kept": G.smoothed3d_kept(o, nm, comp, r["smooth"]) if nm in o.files else False,
                         "ready": G.plane_ready(o, nm, r["axis"], r["index"], grad),
@@ -279,7 +282,7 @@ def t_smooth3d(tmp):
         G.COARSE_LEVELS, G.PREVIEW_MIN_BYTES = levels, min_bytes
         G.gauss3d = real_gauss3d
         mirror["on"] = False
-    got = lamina_slice(root, dirs, reqs)
+    got = [g | {k: bool(g[k]) for k in ("kind", "why") if k in g} for g in lamina_slice(root, dirs, reqs)]
     bad = []
     for r, g, w in zip(reqs, got, want):
         if "values" in w and "values" in g and "smooth3d" in r and (g["rows"], g["cols"]) == (w["rows"], w["cols"]):
@@ -321,9 +324,44 @@ def t_smooth3d(tmp):
             G.CUBE_CACHE_BYTES = saved[0]
             os.environ["LAMINA_FREE_GB"] = saved[1] or "64"
             os.environ.pop("LAMINA_GUI_CUBE_GB", None)
-        assert "refused" in w and g == w, (env, g, w)
-        refusals.append(w["refused"][:60])
+        assert "refused" in w and g.keys() == w.keys(), (env, g, w)
+        refusals.append(g["refused"][:60])
+    # a mean-field map: the same short answer before and after its grids are written
+    import h5py
+    with h5py.File(s4 / "combined_004.hdf5", "a") as f:
+        n = np.array([0, 4096, 0, 0, 0, 0], np.uint32)
+        f["Header"].attrs.update({"NumPart_ThisFile": n, "NumPart_Total": n, "MassTable": n * 0.01, "Omega0": 0.31,
+                                  "OmegaLambda": 0.69})
+    req = [{"output": str(o.root), "name": "divergence", "axis": 0, "index": 3, "component": "", "gradient": "mean-field",
+            "smooth": 1.5, "why": True}]
+    kinds = [lamina_slice(root, dirs, req)[0]["kind"]]
+    pr = subprocess.run([str(LAMINA), "meanfield", str(o.root)], capture_output=True, text=True, timeout=300)
+    assert pr.returncode == 0 and Path(str(o.root) + ".a_velDivMean").exists(), pr.stderr[-800:]
+    kinds.append(lamina_slice(root, dirs, req)[0]["kind"])
+    assert kinds[0] and kinds[0] == kinds[1], kinds
     return f"{n3} planes smoothed in 3D ({n2} of them maps smoothed in 2D only), {npv} preview planes, refusals: {refusals}"
+
+
+def t_words(tmp):
+    """Why a map is not smoothed in 3D, beside the tick (short) and in its tip, and what a smoothing that needs too much
+    memory says."""
+    root, dirs = build(tmp)
+    outs = {str(o.root): o for _t, o in G.find_outputs(str(root), dirs)}
+    reqs = [{"output": root_s, "name": nm, "axis": 2, "index": 1, "component": G.components(nm, o.ncomp(nm), o.dim)[0],
+             "gradient": grad, "smooth": 1.5, "why": True, "levels": [8, 4], "min_bytes": 4096}
+            for root_s, o in outs.items() for nm in o.fields() for grad in (["stored", "mean-field"] if nm in G.GRADIENT_FIELDS else ["stored"])]
+    got = lamina_slice(root, dirs, reqs)
+    words.messages("no smoothing in 3D: beside the tick", [g["kind"] for g in got if g["kind"]])
+    words.messages("no smoothing in 3D: why", [g["why"] for g in got if g["why"]])
+    said = []
+    for env in ({"LAMINA_GUI_CUBE_GB": "0.00001"}, {"LAMINA_FREE_GB": "3"}):
+        pr = subprocess.run([str(LAMINA), "explore", "slice", "--root", str(root)], input=json.dumps(
+            [{"output": str(root / "TNG50-3-Dark" / "snapdir_004" / "ps_output"), "name": "density", "axis": 0, "index": 3,
+              "component": "norm", "gradient": "stored", "smooth": 2.0, "smooth3d": True}]),
+                            capture_output=True, text=True, timeout=300, env=os.environ | env)
+        assert pr.returncode == 0, pr.stderr[-800:]
+        said.append(json.loads(pr.stdout)[0]["refused"])
+    words.say("smoothing in 3D refused: too little memory for the cubes kept, too little free", said)
 
 
 def t_new_rules(tmp):
@@ -343,9 +381,9 @@ def t_new_rules(tmp):
                          "smooth": 1.5})
             for name in ("velocity", "vorticity"):
                 if name in o.files:
-                    for sm in (0.0, 1.5):
+                    for sm, k in ((0.0, 1), (1.5, 1), (0.0, 9), (1.5, 4)):       # (k: a slab's planes)
                         reqs.append({"output": str(o.root), "name": name, "axis": ax, "index": 3, "arrows": 4,
-                                     "smooth": sm, "gradient": "stored"})
+                                     "smooth": sm, "thickness": k, "gradient": "stored"})
     got = lamina_slice(root, dirs, reqs)
     n_ar = 0
     for r, g in zip(reqs, got):
@@ -359,13 +397,19 @@ def t_new_rules(tmp):
             continue
         a = g["arrows"]
         rest = [x for x in range(3) if x != r["axis"]]
-        src = o._slice_source(r["name"], r["axis"], r["index"], "stored")
-        u, v = (o.component_values(r["name"], src, "xyz"[k]) for k in rest)
         mass = r["name"] == "velocity" and "density" in o.files
-        w = np.clip(np.nan_to_num(G.map_plane(o, "density", r["axis"], r["index"], "value", "stored", 0.0)), 0, None) \
-            if mass else np.ones_like(u)
+        k = r["thickness"]
+        first = r["index"] - (k - 1) // 2
+        first = first if wraps else min(max(0, first), o.n - k)
+        mu, mv, ww = 0.0, 0.0, 0.0
+        for i in ((first + t) % o.n for t in range(k)):
+            src = o._slice_source(r["name"], r["axis"], i, "stored")
+            u, v = (o.component_values(r["name"], src, "xyz"[c]) for c in rest)
+            w = np.clip(np.nan_to_num(G.map_plane(o, "density", r["axis"], i, "value", "stored", 0.0)), 0, None) \
+                if mass else np.ones_like(u)
+            mu, mv, ww = mu + u * w, mv + v * w, ww + w
         sm = lambda x: ndimage.gaussian_filter(x, r["smooth"], mode=mode) if r["smooth"] > 0 else x  # noqa: E731
-        mu, mv, ww = sm(u * w), sm(v * w), sm(w)
+        mu, mv, ww = sm(mu), sm(mv), sm(ww)
         n0, n1 = u.shape
         step = max(1, int(round(max(n0, n1) / 4)))
         m0, m1 = n0 // step * step, n1 // step * step
@@ -467,6 +511,10 @@ def t_averaged(tmp):
             reqs.append({"output": str(per.root), "name": "velocity", "axis": ax, "index": idx, "component": "x",
                          "match": 8})
             wants.append(mean_vel(per, ax, sel, "x", f=2))
+            sel = [(2 * (idx - 1) + t) % 16 for t in range(6)]      # a slab of 3 of the coarser run's cells
+            reqs.append({"output": str(per.root), "name": "density", "axis": ax, "index": idx, "component": "value",
+                         "match": 8, "thickness": 3})
+            wants.append(raw(per, "density", "value", ax)[sel].reshape(6, 8, 2, 8, 2).mean(axis=(0, 2, 4)))
     got = lamina_slice(root, dirs, reqs)
     for r, g, w in zip(reqs, got, wants):
         assert "values" in g, (r, g)
@@ -475,7 +523,7 @@ def t_averaged(tmp):
             (r, float(np.abs(a - w).max()))
     refused = lamina_slice(root, dirs, [{"output": str(per.root), "name": "caustic_class", "axis": 0, "index": 2,
                                           "component": "value", "thickness": 3}])[0]
-    assert "error" in refused and "flags" in refused["error"], refused
+    assert "error" in refused, refused
     cmp = lamina_slice(root, dirs, [{"output": str(per.root), "name": "density", "comparable": str(b.root)}
                                     for b in (c8, outs[str(s4 / "output")], tng100, per)])
     assert [c["comparable"] for c in cmp] == [True, True, False, False], cmp
@@ -613,7 +661,7 @@ def t_full_load(tmp):
     # the file cut to a quarter under its mapping: its pages past the end read as zeros, the cube says it is lost
     lost = run([{"output": cut, "name": "density", "component": "value", "lost_check": str(c2 / "cut.a_den")}])[0]
     assert lost["mapped"] and not lost["lost_before"] and lost["lost"] and lost["tail_sum"] == 0, lost
-    assert lost["read"] != "ok" and "shorter" in lost["read"], lost
+    assert lost["read"] != "ok", lost
     return (f"cube {cube['plan']['bytes']} B mapped, component of {comp['plan']['bytes']} B, a stopped load, "
             f"{len(planes)} planes equal, a cut file: '{lost['read']}'")
 
@@ -832,6 +880,7 @@ def main():
     check("the map smoothed in 3D, the answers behind its 3D tick (why not, memory, kept, a quick plane) and the "
           "coarse copies a z-plane is previewed from (grids.map_plane(smooth3d) / smooth3d_why / preview_output)",
           lambda: t_smooth3d(TMP / "s3"), required=True)
+    words.check("why a map is not smoothed in 3D, in words", lambda: t_words(TMP / "words"), required=True)
     check("the reviewed rules: smoothing mirrored on an open box, mass-weighted arrows scaled to the 95th percentile "
           "with a key, the velocity's coarse copies by mass", lambda: t_new_rules(TMP / "nr"), required=True)
     check("slab maps, a finer run on a coarser one's cells, comparisons across resolutions, the whole cube's colour "

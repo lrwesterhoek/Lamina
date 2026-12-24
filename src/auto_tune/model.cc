@@ -4,13 +4,10 @@
 namespace {
 
 // ---- The model's constants: one name and one source each ----
-// a finished PS-DTFE tessellation, per vertex: the 120 B vertex (112 B before its Eulerian position went to double, 17 Dec) + 6.77 cells x 72 B (CGAL's cell) + slack (sizeof probe and runs)
-constexpr double kPSVertexBytes = 666.;
-// Delaunay tetrahedra per vertex of a 3D tessellation (the Poisson mean, which the measured runs follow)
-constexpr double kTetsPerVertex = 6.77;
-// ... and a standard-DTFE one, itemized (CGAL's Tds with Parallel_tag): the vertex (16 B), Point_3<Epick> (24), vertexData
-// (48 in single precision: std_plan.cc stdVertexDataBytes) and 6.77 cells of 72 B. Fitted on the TNG100-3-Dark partitions at 512^3.
-constexpr double kStdVertexBytes = 16. + 24. + 48. + kTetsPerVertex * 72.;
+using memory_budget::kPSVertexBytes;     // (memory_budget.h: lamina plans with them too)
+using memory_budget::kStdVertexBytes;
+using memory_budget::kFlatMinN;          // (they take a split below kAutoMinN too)
+using memory_budget::kTetsPerVertex;
 // PS-DTFE's '--parallel-triangulation' (TBB): the sorted point+payload copy and CGAL's own copy, per vertex in flight, beyond the
 // finished tessellation. Fitted on the 27 partitions of a 256^3 Zel'dovich box at 512^3, 6 threads, with freed memory handed back
 // (main.cpp dtfeAllocatorReexec); TNG partitions inserting in parallel are not measured. (Standard DTFE: std_plan.cc stdInsertBytes.)
@@ -20,8 +17,11 @@ constexpr double kParInsertBytes = 250.;
 // cells of 64 B, the tetrahedra read off them), and what stays through the deposit. Fitted with '--max-concurrent 1' on a
 // 128^3 box of cosmological displacements (measured 750 and 230)
 constexpr double kFlatBuildBytes = 800., kFlatMeshBytes = 260., kFlatPadding = 3.9;
-// ... and from this many particles on they take a split below kAutoMinN too: they cost a third of one domain's CGAL cells
-constexpr double kFlatMinN = 2.5e5;
+// ... beside the tessellation with a field weighted by the density: 8 B for each tetrahedron, what its sums are bounded with
+constexpr double kFlatReachBytes = 50.;
+// ... and with '--flat-mesh' (ps_flat_select.cc: 4 spacings, one layer more whole stars) also each point's ID, scalar, density and
+// mass ratio and the sums these are made of
+constexpr double kFlatKeepBytes = 60., kFlatKeepPadding = 4.5;
 // the PS GPU deposit's flat arrays per tetrahedron: the 16-float record (64 B), the mass and the finite-cell ordinal
 // (4 B each)
 constexpr double kGpuTetBytes = 72.;
@@ -530,78 +530,127 @@ inline double autoTunePadWidths(User_options const &u, double const padFracAxis,
     return std::max( floorFrac, padFracAxis * double(n) );
 }
 
+/* Whether a descriptor of the tessellation cache is a partition of THIS snapshot for this run, and of which split: compares the
+   format line and the lines that name the snapshot and the build, exactly the text tessellation_cache.h writes (FORMAT_VERSION and
+   CHUNK_MARKER there, KEEP IN STEP; cache_key_lines.h), plus periodicity and length unit. */
+struct CachedSplitKey
+{
+    std::string input, build, other, scalar;
+#ifdef PHASE_SPACE
+    std::string lagrange, lagPadding;
+#endif
+    explicit CachedSplitKey(User_options const &u)
+    {
+        input = cacheFileLine( "input", u.inputFilename ) + '\n';
+#ifdef PHASE_SPACE
+        lagrange = cacheFileLine( "lagrange", u.lagrangianInputFilename ) + '\n';
+        // tessellation_cache.h's 'lagPadding=<k>' line, written by every partition of a k > 0 run
+        if ( u.psLagPadding > Real(0.) )
+        {
+            std::ostringstream pad;
+            pad << "\nlagPadding=" << u.psLagPadding << '\n';
+            lagPadding = pad.str();
+        }
+#endif
+        build = cacheBuildLines();
+        std::ostringstream o;
+        o << "MpcUnit=" << u.MpcValue << '\n' << "periodic=" << (u.periodicInput ? 1 : 0) << '\n';
+        other = o.str();
+        if ( not u.scalarDataset.empty() ) scalar = "\nscalarDataset=" + u.scalarDataset + '\n';
+    }
+    // the split's numbers in 'split' (false: another snapshot's, another build's, one tessellation)
+    bool matches(std::string const &desc, std::array<int,3> &split) const
+    {
+        // the descriptor's first line (tessellation_cache.h makeDescriptor)
+        // (PS-DTFE: 4 since 17 Dec, its format-3 files read as twins: cache_key_lines.h cacheMatchKey)
+        static char const FORMAT[] = "format=3\n";
+        static char const FORMAT4[] = "format=4\n";
+        if ( desc.compare( 0, sizeof(FORMAT) - 1, FORMAT ) != 0 and desc.compare( 0, sizeof(FORMAT4) - 1, FORMAT4 ) != 0 ) return false;
+#ifdef PHASE_SPACE
+        // a single-precision build's format 3 is built again, not read (cacheMatchKey keeps only a double build's as a twin)
+        if ( cacheMatchKey( desc ).compare( 0, sizeof(FORMAT) - 1, FORMAT ) == 0 ) return false;
+#endif
+        if ( desc.find( build ) == std::string::npos or desc.find( input ) == std::string::npos or desc.find( other ) == std::string::npos )
+            return false;
+        // (the particle value of another run, or none: such a file would miss)
+        if ( scalar.empty() ? desc.find( "\nscalarDataset=" ) != std::string::npos : desc.find( scalar ) == std::string::npos ) return false;
+#ifdef PHASE_SPACE
+        if ( desc.find( lagrange ) == std::string::npos ) return false;
+        // the partition padding: a split cached under another padding (the Eulerian rule writes no line)
+        // would miss in the run, so it must not steer the split either
+        if ( lagPadding.empty() ? desc.find( "\nlagPadding=" ) != std::string::npos : desc.find( lagPadding ) == std::string::npos )
+            return false;
+#endif
+        static char const SPLIT[] = "\npartition=1 ";
+        size_t const p = desc.find( SPLIT );
+        if ( p == std::string::npos ) return false;
+        split = { { 0, 0, 0 } };
+        return std::sscanf( desc.c_str() + p + sizeof(SPLIT) - 1, "%d,%d,%d", &split[0], &split[1], &split[2] ) == 3;
+    }
+};
+
+// f(descriptor, split) for the cache folder's files of this snapshot's partitions whose names end in 'suffix' and whose first
+// bytes are 'magic' ('.tess': the chunked body's marker after the descriptor). Reads each file's uncompressed header only.
+template <class F>
+inline void forCachedPartitions(User_options const &u, std::string const &suffix, F const &f)
+{
+    if ( u.tessellationCacheDir.empty() ) return;
+    bool const flat = suffix != ".tess";
+    CachedSplitKey const key( u );
+    DIR *dir = ::opendir( u.tessellationCacheDir.c_str() );
+    if ( dir == nullptr ) return;
+    while ( struct dirent *e = ::readdir( dir ) )
+    {
+        std::string const name = e->d_name;
+        if ( name.size() < 6 + suffix.size() or name.compare( 0, 5, "tess_" ) != 0
+             or name.compare( name.size() - suffix.size(), suffix.size(), suffix ) != 0 ) continue;
+        std::ifstream is( ( u.tessellationCacheDir + "/" + name ).c_str(), std::ios::binary );
+        char magic[8], marker[8];
+        uint32_t len = 0, fmt = 0;
+        if ( not is.read( magic, 8 ) or std::string( magic, 8 ) != ( flat ? "DTFEFLAT" : "DTFETESS" ) ) continue;
+        if ( flat and ( not is.read( reinterpret_cast<char*>(&fmt), 4 ) or ( fmt != 2 and fmt != 3 ) ) ) continue;   // (ps_flat_mesh.h FORMAT)
+        if ( not is.read( reinterpret_cast<char*>(&len), 4 ) or len == 0 or len > (1u << 20) ) continue;
+        std::string desc( len, '\0' );
+        if ( not is.read( &desc[0], len ) ) continue;
+        if ( not flat and ( not is.read( marker, 8 ) or std::string( marker, 8 ) != "DTFECHK1" ) ) continue;
+        std::array<int,3> split;
+        if ( key.matches( desc, split ) ) f( desc, split );
+    }
+    ::closedir( dir );
+}
+
 /* The partition splits of THIS snapshot already in the tessellation cache folder: n -> the number of cached n^3 partition
-   files. Reads only each file's uncompressed header and the chunked body's marker, and compares the format line and the lines
-   that name the snapshot and the build, exactly the text tessellation_cache.h writes (FORMAT_VERSION and CHUNK_MARKER there,
-   KEEP IN STEP; cache_key_lines.h), plus periodicity and length unit; twins of one partition (cacheMatchKey) count once. A file of another format misses in the run, so it does
+   files; twins of one partition (cacheMatchKey) count once. A file of another format misses in the run, so it does
    not steer the split either. Read-only. */
 inline std::map<int,int> cachedServeSplits(User_options const &u)
 {
     std::map<int,int> out;
     std::map<int, std::set<std::string>> seen;     // a partition cached twice (twins of another padding) counts once
-    if ( u.tessellationCacheDir.empty() ) return out;
-    std::string const wantInput = cacheFileLine( "input", u.inputFilename ) + '\n';
-#ifdef PHASE_SPACE
-    std::string const wantLag = cacheFileLine( "lagrange", u.lagrangianInputFilename ) + '\n';
-    // tessellation_cache.h's 'lagPadding=<k>' line, written by every partition of a k > 0 run
-    std::string wantPad;
-    if ( u.psLagPadding > Real(0.) )
+    forCachedPartitions( u, ".tess", [&](std::string const &desc, std::array<int,3> const &s)
     {
-        std::ostringstream pad;
-        pad << "\nlagPadding=" << u.psLagPadding << '\n';
-        wantPad = pad.str();
-    }
-#endif
-    std::string const wantBuild = cacheBuildLines();
-    std::ostringstream other;
-    other << "MpcUnit=" << u.MpcValue << '\n' << "periodic=" << (u.periodicInput ? 1 : 0) << '\n';
-    std::string const wantOther = other.str();
-    DIR *dir = ::opendir( u.tessellationCacheDir.c_str() );
-    if ( dir == nullptr ) return out;
-    while ( struct dirent *e = ::readdir( dir ) )
-    {
-        std::string const name = e->d_name;
-        if ( name.size() < 11 or name.compare( 0, 5, "tess_" ) != 0 or name.compare( name.size() - 5, 5, ".tess" ) != 0 )
-            continue;
-        std::ifstream f( ( u.tessellationCacheDir + "/" + name ).c_str(), std::ios::binary );
-        char magic[8];
-        uint32_t len = 0;
-        if ( not f.read( magic, 8 ) or std::string( magic, 8 ) != "DTFETESS" ) continue;
-        if ( not f.read( reinterpret_cast<char*>(&len), 4 ) or len == 0 or len > (1u << 20) ) continue;
-        std::string desc( len, '\0' );
-        char marker[8];
-        if ( not f.read( &desc[0], len ) or not f.read( marker, 8 ) or std::string( marker, 8 ) != "DTFECHK1" )
-            continue;
-        // the descriptor's first line (tessellation_cache.h makeDescriptor)
-        // (PS-DTFE: 4 since 17 Dec, its format-3 files read as twins: cache_key_lines.h cacheMatchKey)
-        static char const FORMAT[] = "format=3\n";
-        static char const FORMAT4[] = "format=4\n";
-        if ( desc.compare( 0, sizeof(FORMAT) - 1, FORMAT ) != 0 and desc.compare( 0, sizeof(FORMAT4) - 1, FORMAT4 ) != 0 )
-            continue;
-#ifdef PHASE_SPACE
-        // a single-precision build's format 3 is built again, not read (cacheMatchKey keeps only a double build's as a twin)
-        if ( cacheMatchKey( desc ).compare( 0, sizeof(FORMAT) - 1, FORMAT ) == 0 ) continue;
-#endif
-        if ( desc.find( wantBuild ) == std::string::npos or desc.find( wantInput ) == std::string::npos
-             or desc.find( wantOther ) == std::string::npos )
-            continue;
-#ifdef PHASE_SPACE
-        if ( desc.find( wantLag ) == std::string::npos ) continue;
-        // the partition padding: a split cached under another padding (the Eulerian rule writes no line)
-        // would miss in the run, so it must not steer the split either
-        if ( wantPad.empty() ? desc.find( "\nlagPadding=" ) != std::string::npos : desc.find( wantPad ) == std::string::npos )
-            continue;
-#endif
-        static char const SPLIT[] = "\npartition=1 ";
-        size_t const p = desc.find( SPLIT );
-        if ( p == std::string::npos ) continue;
-        int a = 0, b = 0, c = 0;
-        if ( std::sscanf( desc.c_str() + p + sizeof(SPLIT) - 1, "%d,%d,%d", &a, &b, &c ) == 3 and a == b and ( NO_DIM == 2 or b == c ) and a > 1
-             and seen[a].insert( cacheMatchKey( desc ) ).second )
-            ++out[a];
-    }
-    ::closedir( dir );
+        if ( s[0] == s[1] and ( NO_DIM == 2 or s[1] == s[2] ) and s[0] > 1 and seen[s[0]].insert( cacheMatchKey( desc ) ).second ) ++out[s[0]];
+    } );
     return out;
+}
+
+/* The split whose flat meshes the cache holds ('--flat-mesh': a grid run leaves those of its own split, cubic or not), and how many of
+   its partitions: the one with the largest share of them, the finer of two. No partition of any: 0. */
+inline int cachedFlatSplit(User_options const &u, std::array<int,3> &split)
+{
+    std::map<std::array<int,3>, std::set<std::string>> seen;
+    forCachedPartitions( u, ".tess.flat", [&](std::string const &desc, std::array<int,3> const &s) { seen[s].insert( cacheMatchKey( desc ) ); } );
+    double best = 0.;
+    int have = 0;
+    for (auto const &kv : seen)
+    {
+        double const parts = double( kv.first[0] ) * double( kv.first[1] ) * double( NO_DIM == 3 ? kv.first[2] : 1 );
+        double const share = std::min( 1., double( kv.second.size() ) / std::max( 1., parts ) );
+        if ( parts < 2. or share < best or ( share == best and int( kv.second.size() ) <= have ) ) continue;
+        best = share;
+        have = int( kv.second.size() );
+        split = kv.first;
+    }
+    return have;
 }
 
 // One partition's padding factor in an n^3 split: the padded particles over the owned ones, the product over the axes

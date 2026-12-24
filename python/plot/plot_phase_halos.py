@@ -367,7 +367,7 @@ def plot_accretion(t, where, path):
     if "diemer20_p75_rsp_r200m" in t and np.isfinite(t["diemer20_p75_rsp_r200m"]).any():
         style.line(ax, gg, t["diemer20_p75_rsp_r200m"], color=style.INK, lw=1.4, ls="--", marker=None, label="Diemer (2020)")
     if t["@mass"] != "m200m":
-        print("    the fits are in R200m, the halos here in another radius: compare the trend only")
+        print("    published fits are in R200m, these halos are not: compare the trend only")
     ax.set(xlabel="accretion rate Γ = dln M/dln a", ylabel=f"splashback radius / ${r_name}$", xlim=(left, None))
     style.finish(fig, ax, style.part(path, "radius"), "splashback radius", *where)
     return True
@@ -408,9 +408,7 @@ def draw(t, base, sim) -> list:
 # ---------------------------------------------------------------------------------------------------------- main
 
 def main(argv=None):
-    parser = make_parser("Halos in the phase-space fields: volume and mass by stream count and collapse class, the "
-                         "stream count around halos and their phase-space boundary, single-stream against non-FoF "
-                         "mass (lamina phase-halos).")
+    parser = make_parser("Halos against stream count and collapse class, and their splashback boundary.")
     add_snaps_arg(parser, help="snapshots (default: --snap)")
     g = parser.add_argument_group("halos")
     g.add_argument("--halo-source", choices=("auto", "catalogue", "trees"), default=DEFAULTS["halo_source"])
@@ -430,10 +428,9 @@ def main(argv=None):
     g.add_argument("--n-boot", type=int, default=DEFAULTS["n_boot"])
     g.add_argument("--seed", type=int, default=DEFAULTS["seed"])
     g.add_argument("--min-count", type=int, default=DEFAULTS["min_count"])
-    g = parser.add_argument_group("boundary and splashback radius (log-spaced profiles, their steepest slopes)")
+    g = parser.add_argument_group("boundary and splashback radius")
     g.add_argument("--boundary", choices=("steepest", "fraction"), default=DEFAULTS["boundary"],
-                   help="steepest: where the stream count falls most steeply; fraction: where the multi-stream "
-                        "fraction falls below --boundary-level")
+                   help="steepest: the steepest fall of the stream count; fraction: where the multi-stream share falls below --boundary-level")
     g.add_argument("--boundary-level", type=float, default=DEFAULTS["boundary_level"])
     g.add_argument("--log-x-min", type=float, default=DEFAULTS["log_x_min"])
     g.add_argument("--log-x-max", type=float, default=DEFAULTS["log_x_max"])
@@ -444,12 +441,12 @@ def main(argv=None):
     g.add_argument("--stack-coverage", type=float, default=DEFAULTS["stack_coverage"])
     g.add_argument("--rho-min-particles", type=int, default=DEFAULTS["rho_min_particles"])
     g.add_argument("--dk14", choices=("fixed", "free", "none"), default=DEFAULTS["dk14"],
-                   help="fit Diemer & Kravtsov's profile to the stacked densities (fixed beta, gamma, alpha(nu); free)")
+                   help="Diemer & Kravtsov (2014) fit: some slopes fixed, all free, or none")
     g.add_argument("--rho-satellites", choices=("keep", "remove"), default=DEFAULTS["rho_satellites"],
-                   help="the particles' density profiles with the satellite subhalos' particles (keep) or without")
-    g = parser.add_argument_group("accretion (the splashback test)")
+                   help="density profiles with (keep) or without (remove) satellites")
+    g = parser.add_argument_group("accretion")
     g.add_argument("--accretion", action="store_true",
-                   help="each halo's accretion rate from the merger trees; profiles and boundary per Gamma bin")
+                   help="profiles and boundary by accretion rate")
     g.add_argument("--accretion-dlna", type=float, default=ACCRETION_DLNA)
     add_list_arg(g, "--gamma-edges", kind=float, default=list(GAMMA_EDGES), metavar="GAMMA")
     g.add_argument("--gamma", choices=("dyn", "dlna"), default=ACCRETION_DEFAULTS["gamma"])

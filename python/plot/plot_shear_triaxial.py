@@ -11,14 +11,12 @@ import numpy as np
 from dtfelib import lamina
 from dtfelib import config
 from dtfelib import figures as style
-from dtfelib.cli import make_parser, snapdir_path, add_ps_gradient_arg, mean_field_wanted
+from dtfelib.cli import add_series_arg, grids_read, make_parser, snapdir_path, add_ps_gradient_arg, mean_field_wanted, use_snaps
 from dtfelib.cli import snapshot_series
 
 style.apply()
 
-OUTPUT_DIR = config.figures_path('shear')
-
-
+OUTPUT_DIR = config.figures_path('shear', config.SIMULATION)
 
 
 SLICE_PLANES = config.SLICE_PLANES
@@ -72,26 +70,26 @@ def compute_snapshot_slices(snapdir, method, prefix=None, raw=False, mean_field=
     out['sigma_stats_cells'] = float(t['@sigma_stats'])
     out['sigma_stats_mpc'] = float(t.get('@sigma_stats_mpc', np.nan))
     out['redshift'], out['box_mpc'] = float(t['@redshift']), float(t['@box_mpc'])
-    print(f"  Statistics over the {'whole cube' if out['over'] == 'cube' else 'three middle slices'} at sigma = "
-          f"{out['sigma_stats_mpc']:.3g} Mpc ({out['sigma_stats_cells']:g} cells); maps at "
-          f"{config.SHEAR_MAPS_SIGMA} cells")
+    print(f"  statistics of the {'whole box' if out['over'] == 'cube' else 'three middle slices'}, smoothed over "
+          f"{out['sigma_stats_mpc']:.3g} Mpc; maps over {config.SHEAR_MAPS_SIGMA} cells")
     return out
 
 
 def main():
     # For this series script --snap restricts the run to ONE snapshot; the default
     # (no --snap) keeps the original behavior of processing the whole redshift series.
-    parser = make_parser("Shear magnitude and triaxiality slice maps + statistics.", snap_default=None,
-                         snap_help="process only this snapshot (default: full snapshot series)")
+    parser = make_parser("Slice maps of the shear's magnitude and triaxiality, and their statistics.", snap_default=None,
+                         snap_help="only this snapshot (default: all)")
     add_ps_gradient_arg(parser)
+    add_series_arg(parser)
     args = parser.parse_args()
+    use_snaps(args)
+    global OUTPUT_DIR
+    OUTPUT_DIR = config.figures_path('shear', args.sim, grids_read(args, uses=("raw",)))
     lamina.binary()                                 # FileNotFoundError at once when ./lamina is not built
 
     snapshots = [snapshot for snapshot, _ in snapshot_series(args)]
 
-    print("Starting shear analysis")
-    print(f"Simulation: {args.sim} | method: {args.method}")
-    print(f"Processing {len(snapshots)} snapshots")
 
     results = {}
     for snapshot in snapshots:
@@ -100,26 +98,25 @@ def main():
         print(f"\nProcessing snapshot {snapshot}{z_txt}")
         snapdir = snapdir_path(args.sim, snapshot, args.data_root)      # flat or per-family
         if not Path(snapdir).is_dir():
-            print(f"  skipping snapshot {snapshot} (no snapshot folder {snapdir})")
+            print(f"  snapshot {snapshot}: no folder {snapdir}, left out")
             continue
         try:
             r = compute_snapshot_slices(snapdir, args.method, args.prefix, args.raw, mean_field_wanted(args))
         except RuntimeError as e:                     # lamina's own message: no fields, no shear, both estimators...
-            print(f"  skipping snapshot {snapshot}: {e}")
+            print(f"  snapshot {snapshot}: left out: {e}")
             continue
         if z_cfg is not None:
             r['redshift'] = z_cfg
         results[snapshot] = r
 
     if not results:
-        print("No snapshots processed")
+        print("nothing to draw")
         return
 
     all_mag = np.concatenate([r['map_planes'][d]['magnitude'].ravel()
                               for r in results.values() for d in (0, 1, 2)])
     norm = style.norm_positive_log(data=all_mag, field='shear')
-    print(f"\nShared shear map scale (sigma = {config.SHEAR_MAPS_SIGMA} cells): "
-          f"[{norm.vmin:.3g}, {norm.vmax:.3g}] km/s/Mpc")
+    print(f"\nmaps drawn from {norm.vmin:.3g} to {norm.vmax:.3g} km/s/Mpc")
 
     stats_lines = [
         f"{'z':>7} {'snap':>5} {'mean|S|':>10} {'p99.5|S|':>10} {'max|S|':>10} "
@@ -175,7 +172,6 @@ def main():
     stats_file = Path(OUTPUT_DIR) / 'shear_stats.txt'
     stats_file.parent.mkdir(parents=True, exist_ok=True)
     stats_file.write_text('\n'.join(stats_lines) + '\n')
-    print(f"\nShear statistics written: {stats_file}")
     print(f"Output saved to: {OUTPUT_DIR}/")
 
 

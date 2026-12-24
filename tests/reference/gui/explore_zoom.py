@@ -176,13 +176,15 @@ def load_exact_planes(root, grid, redshift=None):
 def exact_partition(o, kw: dict, side: dict, cache: Path, server_partitions: int = 0,
                     real_bytes: int = 4) -> tuple[tuple | None, dict]:
     """The split an exact zoom of a phase-space run uses, and this snapshot's cached partition sets (those its binary,
-    of real_bytes floats, can load): the running query server's."""
+    of real_bytes floats, can load): the running query server's (n^d, but where only another split of as many partitions is
+    cached, a run's 4 x 2 x 1, that one)."""
     d = o.dim
     sets = {t: v for t, v in G.cached_partition_sets(cache, kw["snapshot"], kw.get("lagrangian_input"),
                                                      bool(kw.get("periodic", True)), real_bytes).items() if len(t) == d}
     if server_partitions > 1:
         n = round(server_partitions ** (1.0 / d))
-        if n ** d == server_partitions:
+        other = (n,) * d not in sets and any(int(np.prod(t)) == server_partitions for t in sets)
+        if n ** d == server_partitions and not other:
             return (n,) * d, sets
     if sets:
         best = max(sets, key=lambda t: (len(sets[t]) / float(np.prod(t)), len(sets[t])))

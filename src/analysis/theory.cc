@@ -101,7 +101,7 @@ Cosmo snapshot_cosmology(const std::string& path, std::string* source) {
     Cosmo c;
     std::string file;
     std::error_code ec;
-    if (fs::is_regular_file(path, ec) && ends_with(path, ".hdf5")) file = path;
+    if (fs::is_regular_file(path, ec) && H5Fis_hdf5(path.c_str()) > 0) file = path;
     else {
         // a snapshot folder holds its combined_*.hdf5; a grid root '<folder>/<prefix>' and a stack folder sit in one
         if (fs::is_directory(path, ec)) file = first_combined_in(path);

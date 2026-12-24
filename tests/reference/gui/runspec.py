@@ -1654,8 +1654,8 @@ VOID_HALO_OPTS = (
         help="the void mass function counts the halos within this many void radii (of the radius picked beside)",
         limits=(0.1, 10.0, 2), row=SHELL_ROW),
     Opt("hmf_radius", "R", "choice", "crossing", ("crossing", "delta08", "ridge", "r_eff"),
-        help="crossing: R_v, where the mean density inside reaches the cosmic mean (half of it holds about half the "
-             "mean halo density); delta08: where it reaches 0.2 of the mean (the deep interior: few voids, few halos)",
+        help="crossing: R_v, the first radius where the smoothed density on the shell is back at the mean; delta08: where "
+             "the mean density inside is 0.2 of the mean",
         row=SHELL_ROW),
     Opt("fit_x", "fit to R", "float", 0.0, help="the linear bias fit uses the shells out to here; 0: all",
         limits=(0.0, 20.0, 2), row=BIAS_ROW),
@@ -1957,6 +1957,9 @@ _BASIN_OPTS = (
         help="the smoothing length that makes the voids (0: the void catalogue's)", limits=(0.0, 100.0, 4), row="Voids"),
     Opt("beside", "Beside it", "text", "", help="a second simulation, drawn in the same figures (blank: none)"),
     Opt("table", "Redraw a table", "text", "", help="a table these figures were drawn from (.h5): drawn again without measuring"))
+_TREE_OPTS = (
+    Opt("smooth_mpc", "smoothing (Mpc)", "float", 0.0,
+        help="makes the voids, instead of the tab's smoothing (0: the void catalogue's)", limits=(0.0, 100.0, 4), row="Voids"),)
 _PAIR_OPTS = (
     Opt("other", "Second run", "text", "", help="its simulation (blank: the selected one, with the grid prefix below)"),
     Opt("other_prefix", "Its grid prefix", "text", "", help="such as ps_curved (blank: the usual grids)"),
@@ -2047,9 +2050,12 @@ FIGURE_SETS: tuple[FigureSet, ...] = (
               "splits or vanishes.", "void_fate/<sim>", opts=_FATE_OPTS),
     # the void figures: one thing per figure, each its own PNG and PDF
     FigureSet("voidbasins", "What becomes of the voids", "plot/plot_void_basins.py", "series",
-              "How many voids of the first snapshot have merged or been crushed by the later ones, by their size and "
-              "their surroundings, and the same slab of the universe at each time. One figure per question, each as a "
+              "How many voids of the first snapshot have merged or been crushed by the later ones, by their size, their "
+              "walls and their surroundings, and the same slab of the universe at each time. One figure per question, each as a "
               "PNG and a PDF. Needs two or more snapshots with their particles.", "void_basins/<sim>", opts=_BASIN_OPTS),
+    FigureSet("voidtree", "Voids inside voids", "plot/plot_void_tree.py", "snapshot",
+              "Which void lies inside which, how dense the walls between them are, and which stand out from the particles' noise.",
+              "void_tree/<sim>/snapNNN", opts=_TREE_OPTS),
     FigureSet("voidpairs", "The same voids in two runs", "plot/plot_void_pairs.py", "series",
               "Two sets of grids of one box, such as curved against standard cells, or a universe without dark energy "
               "against one with it: the multi-stream volume in the voids, their shape, and how much each measure of the "

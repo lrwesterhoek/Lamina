@@ -1,6 +1,6 @@
 /* The run's progress sidecar '<output>.runlog.progress': a small JSON file ({pid, phase, done, total, elapsed_s, eta_s,
    rss_gb, gpu_retries, gpu_retries_by_cause, predicted_gb, peak_gb, updated}) rewritten at every phase change and
-   partition so the launcher can follow a run. Memory is in GB of 1e9 bytes, -1 = unknown. */
+   partition so the launcher can follow a run. Memory is in GB (gb_units.h), -1 = unknown. */
 
 /* Written atomically ('.tmp.<pid>' then rename). Removed on success and by the atexit handler on an error (throwError
    ends in exit(), which skips main()'s destructors); a leftover means a live or killed run, or phase 'rescued' (exit 3:
@@ -22,6 +22,7 @@
 
 #include "user_options.h"
 #include "env_knobs.h"
+#include "gb_units.h"
 
 #ifdef PHASE_SPACE
 // failed GPU command buffers (3 failures of one chunk send the partition to the CPU), counted by the GPU host
@@ -202,8 +203,8 @@ inline void runProgressWriteLocked(RunProgress &p)
                      "{\"innocent\": %d, \"timeout\": %d, \"oom\": %d, \"other\": %d}, \"predicted_gb\": %.3f, "
                      "\"peak_gb\": %.3f, \"updated\": %ld}\n",
                   long( ::getpid() ), p.phase.c_str(), p.done, p.total, elapsed, p.eta,
-                  rss < 0. ? -1. : rss / 1.e9, retries, byCause[0], byCause[1], byCause[2], byCause[3],
-                  p.predicted < 0. ? -1. : p.predicted / 1.e9, peak < 0. ? -1. : peak / 1.e9,
+                  rss < 0. ? -1. : rss / gb::kMemory, retries, byCause[0], byCause[1], byCause[2], byCause[3],
+                  p.predicted < 0. ? -1. : p.predicted / gb::kMemory, peak < 0. ? -1. : peak / gb::kMemory,
                   long( std::time( nullptr ) ) );
     bool const ok = std::fflush( f ) == 0;
     std::fclose( f );

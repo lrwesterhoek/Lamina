@@ -1,5 +1,5 @@
 """The Qt app's Save (Luuk's choice 29; src/app/explore_save.cc, python/plot/plot_explore_figure.py), driven offscreen
-on made-up runs: the Save options are figsave's (the same defaults, ranges, presets and words), the dialog's presets and
+on made-up runs: the Save options are figsave's (the same defaults, ranges and presets), the dialog's presets and
 what it enables, the file name offered, the values written as .npy and .csv as explore_save.save_values writes them,
 the figure's data (the plane, range and overlays on screen), the figures the script draws in every format and kind
 (full resolution = the screen's pixels), a PNG as on screen, a picture too large refused, the figure grid, and the
@@ -9,12 +9,14 @@ import csv
 import io
 import json
 import os
+import re
 import shutil
 import subprocess
 from pathlib import Path
 
 import numpy as np
 
+from _app_golden import AppGolden, plain_env
 from _harness import REPO, Skip, check, setup, summary
 
 TMP = Path(setup("lamina_explore_save_", paths=("python", "tests/reference/gui", "tests"), mpl_agg=True))
@@ -23,6 +25,7 @@ APP = Path(os.environ.get("LAMINA_APP_BIN") or REPO / "lamina-app")
 os.environ.pop("LAMINA_DATA_ROOT", None)
 N = 16
 BOX = 35.0
+words = AppGolden("py_lamina_explore_save_test", TMP, mask=[(r"(too large:) \d+ [x×] \d+ pixels", r"\1 <size>")])
 
 
 # the app with no Python at all; matplotlib's DejaVu fonts are the system's on Linux and the user site's on a Mac, and
@@ -70,6 +73,7 @@ def build():
         snapshot(sd / f"combined_{snap:03d}.hdf5", z)
         for sfx, nc in (("a_den", 1), ("a_vel", 3)):
             g[(snap, sfx)] = grid(sd / f"ps_output.{sfx}", N, nc, rng)
+    grid(sd.parent / "snapdir_003" / "ps_output.a_velVort", N, 3, np.random.default_rng(6))
     return g
 
 
@@ -106,8 +110,7 @@ def steps(*st, dirs=(), env=None):
     for d in dirs:
         args += ["--dir", str(d)]
     p = subprocess.run(args + ["--explore-steps", str(f)], capture_output=True, text=True, timeout=900,
-                       env={**os.environ, "LAMINA_REPO": str(REPO), "QT_QPA_PLATFORM": "offscreen",
-                            "LAMINA_ANALYSIS_CACHE": str(TMP / "cache"), **(env or {})})
+                       env=plain_env(TMP, LAMINA_REPO=REPO, LAMINA_ANALYSIS_CACHE=TMP / "cache", **(env or {})))
     assert p.returncode == 0, p.stderr[-2000:]
     return json.loads(p.stdout)
 
@@ -149,8 +152,7 @@ def t_options():
     for i, name in enumerate(("standard", "publication", "bare", "slide")):
         dlg, info = d[len(cases) + 2 * i], d[len(cases) + 2 * i + 1]
         assert dlg["dialog"]["preset"] == name, (name, dlg["dialog"]["preset"])
-        want = FS.describe(FS.preset(name))
-        assert info["describe"] == want, (info["describe"], want)
+        words.say(f"Save options, the preset {name} in words", info["describe"])
     return f"{len(cases)} option sets, 4 presets"
 
 
@@ -159,25 +161,37 @@ def t_dialog():
               {"save_dialog": {"options": {}, "set": {"preset": "bare"}, "accept": True}},
               {"save_dialog": {"set": {"preset": "publication"}, "accept": True}},
               {"save_dialog": {"set": {"dpi": 450}, "accept": False}},
-              {"save_dialog": {"set": {"margins": "none", "match": True}, "accept": False}},
+              {"save_dialog": {"set": {"kind_full": True}, "accept": False}},
               {"save_dialog": {"set": {"title_edit": "A title"}, "accept": True}},
-              {"save_info": True})
+              {"save_info": True}, {"save_dialog": {"options": {"margins": "none", "match_data": True}, "accept": False}},
+              {"save_dialog": {"options": {"margins": "none"}, "accept": False}},
+              {"save_dialog": {"options": {"dpi": 90}, "set": {"preset": "slide"}, "accept": False}},
+              {"set": {"grid_toggle": True}}, {"save_dialog": {"options": {"margins": "none"}, "accept": False}})
     bare = d[0]
     want = mine(FS.preset("bare"))
     want["critical"] = False
     same(bare["save_options"], want)
     en = bare["dialog"]["enabled"]
     assert not en["dpi"] and not en["title"] and not en["unit"] and en["save"], en
-    assert bare["dialog"]["note"].startswith(f"Full resolution: the map alone, {N} × {N} pixels"), bare["dialog"]["note"]
     pub = d[1]
     assert pub["dialog"]["preset"] == "publication" and pub["save_options"]["format"] == "pdf", pub["dialog"]
     assert pub["save_options"]["dpi"] == 300 and pub["save_options"]["serif"], pub["save_options"]
     assert d[2]["dialog"]["preset"] == "custom" and not d[2]["accepted"], d[2]["dialog"]["preset"]
     assert d[2]["save_options"]["dpi"] == 300, "a cancelled dialog changed the options"
-    assert "unresampled" in d[3]["dialog"]["note"] and not d[3]["dialog"]["enabled"]["dpi"], d[3]["dialog"]
+    assert not d[3]["dialog"]["enabled"]["dpi"], d[3]["dialog"]
+    words.say("Save options, the note", [f"{name}: {x['dialog']['note']}" for name, x in
+                                         zip(("bare image", "publication", "450 dpi", "full resolution"), d)])
+    # Custom an entry only while it is the state; a map without margins is one at full resolution, a grid keeps the choice
+    named = ["standard", "publication", "bare", "slide"]
+    assert [x["dialog"]["presets"] for x in d[:4]] == [named, named, named + ["custom"], named + ["custom"]], d[2]["dialog"]["presets"]
+    full, plain, back, grid = (d[k]["dialog"] for k in (6, 7, 8, 9))
+    assert (full["options"]["kind"], full["options"]["margins"], full["margins"]) == ("full", "none", ["tight", "pad"]), full
+    assert (plain["options"]["kind"], plain["options"]["margins"], plain["preset"]) == ("figure", "tight", "standard"), plain
+    assert (back["preset"], back["presets"]) == ("slide", named), back
+    assert (grid["options"]["kind"], grid["options"]["margins"], grid["margins"]) == ("figure", "none", ["tight", "pad", "none"]), grid
     t = d[4]["save_options"]
     assert t["title_text"] == "A title" and t["title_for"] == d[5]["context"]["auto_title"], t
-    return d[5]["context"]["auto_title"]
+    words.say("a saved map, its own title", d[5]["context"]["auto_title"])
 
 
 def t_stem_values():
@@ -203,12 +217,14 @@ def t_stem_values():
 
 
 def t_bundle():
-    b1, b2 = TMP / "b1", TMP / "b2"
-    for b in (b1, b2):
+    b1, b2, b3 = TMP / "b1", TMP / "b2", TMP / "b3"
+    for b in (b1, b2, b3):
         b.mkdir(exist_ok=True)
     d = steps({"tab": 5}, {"set": {"contours": True}, "dump": True}, {"save_bundle": {"dir": str(b1)}},
               {"set": {"field": "velocity", "component": "x", "vectors": True, "contours": False}, "dump": True},
-              {"save_bundle": {"dir": str(b2), "options": {"kind": "full"}}})
+              {"save_bundle": {"dir": str(b2), "options": {"kind": "full"}}},
+              {"select": str(TMP / "data" / "TNG50-3-Dark" / "snapdir_003" / "ps_output")},
+              {"set": {"field": "vorticity"}, "dump": True}, {"save_bundle": {"dir": str(b3)}})
     assert all(x.get("bundle", True) for x in d), [x.get("error") for x in d]
     d = [x for x in d if "map" in x]
     m = d[0]["map"]
@@ -230,7 +246,7 @@ def t_bundle():
         for ln in c["lines"]:
             a = np.asarray(ln)
             assert (a >= -cell).all() and (a <= BOX + cell).all(), "a contour point outside the map"
-    assert f["slice"]["text"] == f"x = {(N // 2 + 0.5) * BOX / N:.2f} Mpc" and f["hubble"] == 0.6774, f["slice"]
+    assert f["hubble"] == 0.6774, f["hubble"]
     assert "rgb" not in p, "a figure needs no pixels"
     g = json.loads((b2 / "figure.json").read_text())
     q = g["panels"][0]
@@ -238,7 +254,33 @@ def t_bundle():
     assert rgb.shape == (N, N, 3) and rgb.ravel().tolist() == d[1]["map"]["rgb"], "the pixels are not the screen's"
     ar = q["overlay"]["arrows"]
     assert d[1]["map"]["arrows"]["count"] == len(ar["x"]) > 0 and ar["key"], (d[1]["map"]["arrows"], ar["key"])
+    assert "arrows" in dict(g["overlay_words"]), g["overlay_words"]
+    vort = json.loads((b3 / "figure.json").read_text())["panels"][0]
+    # the arrows' key in the field's own unit
+    words.say("a saved map: its slice, its overlays in the title and the arrows' key", [
+        f["slice"]["text"], *(w for _k, w in g["overlay_words"]),
+        *(f"{name}: {re.sub('[0-9.]+', '#', x['overlay']['arrows']['key']['text'])}" for name, x in (("velocity", q), ("vorticity", vort)))])
     return f"{lines} contour lines, {len(ar['x'])} arrows"
+
+
+def t_save_image():
+    """Save image… saves what is on screen: the map, the figure grid, the 3D view; its dialog opens in the folder used last,
+    the first time in 'explore' under the figures root (gone again when nothing is saved there)."""
+    figs, other = TMP / "figures_first", TMP / "elsewhere"
+    other.mkdir(exist_ok=True)
+    d = steps({"tab": 5}, {"save_image": {"to": ""}}, {"save_image": {"to": str(other / "a.png")}}, {"save_image": {"to": "b.png"}},
+              {"save_image": {"to": "values.npy"}}, {"set": {"grid_toggle": True}}, {"save_image": {"to": "grid.png"}},
+              {"set": {"grid_toggle": False}}, {"set": {"view3d_toggle": True}}, {"wait3d": 60000}, {"save_image": {"to": "three.png"}},
+              {"set": {"view3d_toggle": False}}, {"save_image": {"to": str(figs / "explore" / "c.png")}}, env={"LAMINA_FIGURES_ROOT": str(figs)})
+    none, first, a, npy, grid, v3, last = (x for x in d if "start" in x)
+    assert Path(none["start"]).parent == Path(first["start"]).parent == figs / "explore" and "message" not in none, none
+    assert not (figs / "explore").exists() and (other / "a.png").is_file(), first
+    assert "Not saved" in last["message"], last
+    for x, name in ((a, "b.png"), (npy, "values.npy"), (grid, "grid.png"), (v3, "three.png")):
+        assert Path(x["start"]).parent == other and (other / name).is_file(), x
+    assert len({(other / n).read_bytes() for n in ("b.png", "grid.png", "three.png")}) == 3
+    assert v3["filters"] == ["PNG image (*.png)"] and len(a["filters"]) == 7 and len(grid["filters"]) == 4, (v3, a, grid)
+    return Path(v3["start"]).name
 
 
 def t_figures(env=None, sub="figs"):
@@ -258,7 +300,7 @@ def t_figures(env=None, sub="figs"):
     from PIL import Image
     for k in range(8):
         assert d[k]["saved"], d[k]["message"]
-    assert "PDF" in d[1]["message"] and "PNG" not in d[1]["message"], d[1]["message"]
+    words.say(f"saved figures ({sub})", [x["message"] for x in d[:9]])
     assert (out / "a.pdf").read_bytes()[:4] == b"%PDF" and b"<svg" in (out / "a.svg").read_bytes()[:400]
     assert Image.open(out / "a.tif").format == "TIFF"
     assert Image.open(out / "w.png").size[0] == 900, Image.open(out / "w.png").size
@@ -268,7 +310,7 @@ def t_figures(env=None, sub="figs"):
         np.testing.assert_array_equal(im, rgb)
     assert Image.open(out / "screen.png").size[0] > 100
     big = d[8]
-    assert not big["saved"] and "the figure would be" in big["message"], big["message"]
+    assert not big["saved"], big["message"]
     assert not (out / "big.png").exists(), "a picture too large was replaced by the screen's"
     return Image.open(out / "a.png").size
 
@@ -326,7 +368,8 @@ def t_native():
               *([{"save": {"path": str(out / "full.svg"), "options": {"kind": "full"}}}] if svg else []), env=alone)
     from PIL import Image
     for k in list(range(5)) + [7] + ([8] if svg else []):
-        assert d[k]["saved"] and "as the screen shows it" not in d[k]["message"], d[k]["message"]
+        assert d[k]["saved"], d[k]["message"]
+    words.say("saved figures, no Python here", [x["message"] for x in d[:6]])
     full_vector(out / "full.pdf", out / "full.svg" if svg else None, N, N)
     assert (out / "a.pdf").read_bytes()[:4] == b"%PDF"
     assert Image.open(out / "w.png").size[0] == 900, Image.open(out / "w.png").size
@@ -334,7 +377,7 @@ def t_native():
     for name in ("full.png", "bare.png"):
         np.testing.assert_array_equal(np.asarray(Image.open(out / name).convert("RGB")), rgb)
     big = d[5]
-    assert not big["saved"] and "the figure would be" in big["message"], big["message"]
+    assert not big["saved"], big["message"]
     assert not (out / "big.png").exists()
     # the script's figure of the same map: the same size within a few pixels (matplotlib 3.11's layout, its own
     # fonts: no site matplotlibrc)
@@ -446,7 +489,7 @@ def t_grid():
     for p, snap in zip(f["panels"], (3, 4)):
         np.testing.assert_array_equal(np.load(out / p["values"]), G[(snap, "a_den")][N // 2].astype(np.float64).T)
     assert f["panels"][0]["lo"] == f["panels"][1]["lo"], "one range for one field (choice 27)"
-    assert f["title"].startswith("slice normal to x at 53% of the box"), f["title"]
+    words.say("a saved figure grid, its title", f["title"])
     for p in f["panels"]:                          # each panel's contour labels, in log10 (choice 30)
         ov = p["overlay"]
         texts = {"%.3g" % c["level"] for c in ov["contours"]}
@@ -471,11 +514,12 @@ def t_voids_csv():
               {"set": {"index": at}},
               {"save": {"path": str(out / "m.png")}}, {"save": {"path": str(out / "only.csv"), "how": "voids"}},
               {"dump": True}, dirs=(root.parent,))
-    assert d[1]["saved"] and "m_voids.csv" in d[1]["message"], d[1]["message"]
+    assert d[1]["saved"], d[1]["message"]
     text = (out / "only.csv").read_text()
     assert text == (out / "m_voids.csv").read_text()
     head, body = text.split("\n", 1)
-    assert head.startswith("# ") and "sigma 3.2 Mpc" in head, head
+    assert head.startswith("# "), head
+    words.say("a map saved with its voids: the message, the table's first line", [d[1]["message"], head])
     rows = list(csv.reader(io.StringIO(body)))
     cols = rows[0]
     assert cols[:5] == ["void", "x_mpc", "y_mpc", "z_mpc", "r_v_mpc"] and cols[-4:] == ["ell_a_mpc", "ell_b_mpc",
@@ -550,20 +594,21 @@ def t_flow_scale():
     return "; ".join(out)
 
 
-check("the Save options: figsave's defaults, ranges and presets, the words describing them", t_options)
-check("the Save options dialog: presets, what each kind enables, its note, a cancel keeps the options, a typed "
-      "title", t_dialog)
+words.check("the Save options: figsave's defaults, ranges and presets, the words describing them", t_options, windows=None)
+words.check("the Save options dialog: presets, what each kind enables, its note, a cancel keeps the options, a typed "
+            "title", t_dialog, windows=None)
 check("the file name offered and the values as .npy and .csv (explore_save.save_values)", t_stem_values)
-check("the figure's data: the plane, range, contour lines and labels, arrows; the screen's pixels", t_bundle)
-check("figures: PNG, PDF, SVG, TIFF, a width in pixels, full resolution = the screen's pixels, PNG as on screen, a "
-      "picture too large refused", t_figures)
-check("the same figures by the Python script (LAMINA_NATIVE_FIGURES=0, and what the app cannot draw itself)",
-      lambda: t_figures({"LAMINA_NATIVE_FIGURES": "0"}, "figs_py"))
-check("the app's own drawer: PNG, PDF, a width in pixels, full resolution (PNG, PDF, SVG), too large refused, no "
-      "Python needed; the script draws what it cannot", t_native)
-check("the figure grid saved: figure, full resolution, no margins; its data", t_grid)
+check("Save image…: the map, the figure grid, the 3D view as they are on screen; the folder its dialog opens on", t_save_image)
+words.check("the figure's data: the plane, range, contour lines and labels, arrows; the screen's pixels", t_bundle, windows=None)
+words.check("figures: PNG, PDF, SVG, TIFF, a width in pixels, full resolution = the screen's pixels, PNG as on screen, a "
+            "picture too large refused", t_figures, windows=None)
+words.check("the same figures by the Python script (LAMINA_NATIVE_FIGURES=0, and what the app cannot draw itself)",
+            lambda: t_figures({"LAMINA_NATIVE_FIGURES": "0"}, "figs_py"), windows=None)
+words.check("the app's own drawer: PNG, PDF, a width in pixels, full resolution (PNG, PDF, SVG), too large refused, no "
+            "Python needed; the script draws what it cannot", t_native, windows=None)
+words.check("the figure grid saved: figure, full resolution, no margins; its data", t_grid, windows=None)
 check("the figure grid drawn by the app itself: separate panels, a width, PDF, full resolution (PNG, PDF, SVG), no "
       "margins, merged, a nested zoom; as large as the script's", t_native_grid)
-check("the voids' CSV beside a saved map and on its own", t_voids_csv)
+words.check("the voids' CSV beside a saved map and on its own", t_voids_csv, windows=None)
 check("flow lines the same share of the map in a full-resolution file as in the figure", t_flow_scale)
 raise SystemExit(summary())

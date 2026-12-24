@@ -1,4 +1,4 @@
-// lamina coarse: the coarse copies of a 3D output's grids, for the launcher's Explore (it shows a z-plane from a small
+// lamina coarse: the coarse copies of a 3D output's grids, for Lamina's Explore (it shows a z-plane from a small
 // copy at once while the full plane is read, and its 3D view averages a copy instead of the whole grid).
 //
 // For each level L (default 512 256) below the grid's N that divides it, every grid file '<prefix>.<suffix>' gets a
@@ -32,6 +32,7 @@
 #include "fieldset.h"
 #include "tools.h"
 #include "util.h"
+#include "../gb_units.h"
 
 namespace fs = std::filesystem;
 
@@ -398,9 +399,7 @@ std::string write_output(const std::string& root_in, const std::vector<int>& lev
         for (const auto& sfx : sfxs) need += double(file_stamp(grids[sfx]).size) * std::pow(double(lv) / double(n), 3);
     const std::string parent = fs::path(root).parent_path().generic_string();
     if (disk_free_bytes(parent.empty() ? "." : parent) < need + 1e9) {
-        char b[64];
-        std::snprintf(b, sizeof b, "%.1f", need / 1e9);
-        throw std::runtime_error(root + ": " + parent + " needs " + b + " GB free");
+        throw std::runtime_error(root + ": " + parent + " needs " + gb::disk(need) + " free");
     }
     const auto t0 = std::chrono::steady_clock::now();
     for (const auto& [lv, sfxs] : todo) {
@@ -480,7 +479,7 @@ std::string write_output(const std::string& root_in, const std::vector<int>& lev
     std::sort(done_lv.rbegin(), done_lv.rend());
     const double secs = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
     char b[128];
-    std::snprintf(b, sizeof b, " (%.2f GB) in %.0f s", need / 1e9, secs);
+    std::snprintf(b, sizeof b, " (%s) in %.0f s", gb::disk(need).c_str(), secs);
     return root + ": " + std::to_string(written) + " grids at " + levels_text(done_lv) + b;
 }
 
@@ -492,13 +491,11 @@ int run_coarse(int argc, char** argv) {
     bool force = false;
     po::options_description opts(
         "lamina coarse <output>... [options]\n\n"
-        "Coarse copies of 3D outputs' grids for the launcher's Explore: '<dir>/coarse<L>/<prefix>.<suffix>' for each "
-        "level L below the grid's N that divides it, then the level's record in '<prefix>.manifest.json' that vouches for "
-        "them while the full grids are unchanged. A copy is the block mean (cell averages), a bitwise OR (bitmasks and flags) or the "
-        "mass-weighted dispersion (the velocity dispersion). The run drivers call "
-        "this after each run (COARSE_GRIDS=0: not). <output> is '<snapshot dir>/<prefix>'.\n\nOptions");
+        "Coarse copies of an output's grids for Explore, in '<folder>/coarse<L>': the mean over blocks of cells, or every flag "
+        "set in them. The run drivers make them after each run. <output> is '<folder>/<prefix>'.\n\n"
+        "Options");
     opts.add_options()("help,h", "this help")
-        ("levels", po::value(&levels)->multitoken(), "the coarse grids' cells a side (default: 512 256; only those below N that divide it)")
+        ("levels", po::value(&levels)->multitoken(), "the coarse grids' cells a side (default: 512 256)")
         ("force", po::bool_switch(&force), "write copies that are up to date again");
     po::options_description hidden;
     hidden.add_options()("outputs", po::value(&outputs)->multitoken());

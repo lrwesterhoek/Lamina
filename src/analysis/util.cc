@@ -1,5 +1,6 @@
 #include "util.h"
 #include "../env_knobs.h"
+#include "../free_memory.h"
 #include "../machine_limits.h"
 
 #include <algorithm>
@@ -27,10 +28,7 @@
 
 #include <hdf5.h>
 
-#ifdef __APPLE__
-#include <mach/mach.h>
-#include <sys/sysctl.h>
-#endif
+#include "h5util.h"
 
 namespace fs = std::filesystem;
 
@@ -199,6 +197,7 @@ namespace {
 std::mutex g_value_lock;
 std::map<std::string, std::optional<double>> g_values;      // "path|size|mtime|what" -> value
 bool g_values_loaded = false;
+thread_local bool t_remembered_only = false, t_missed = false;
 
 std::string value_memo_path() {
     if (const char* e = std::getenv("LAMINA_NO_VALUE_MEMORY"); e && *e && std::string(e) != "0") return "";
@@ -232,14 +231,21 @@ std::optional<double> remembered_value(const std::string& file, const std::strin
     const FileStamp st = file_stamp(file);
     if (!st.ok()) return std::nullopt;
     const std::string memo = value_memo_path();
-    if (memo.empty() || file.find_first_of("\t\n") != std::string::npos || what.find_first_of("\t\n") != std::string::npos)
-        return read();
+    if (memo.empty() || file.find_first_of("\t\n") != std::string::npos || what.find_first_of("\t\n") != std::string::npos) {
+        if (!t_remembered_only) return read();
+        t_missed = true;
+        return std::nullopt;
+    }
     const std::string size = std::to_string(st.size), mtime = std::to_string(st.mtime_ns);
     const std::string key = file + "|" + size + "|" + mtime + "|" + what;
     {
         std::lock_guard<std::mutex> l(g_value_lock);
         if (!g_values_loaded) load_values_locked(memo);
         if (auto it = g_values.find(key); it != g_values.end()) return it->second;
+    }
+    if (t_remembered_only) {
+        t_missed = true;
+        return std::nullopt;
     }
     const std::optional<double> v = read();
     std::lock_guard<std::mutex> l(g_value_lock);
@@ -254,6 +260,13 @@ std::optional<double> remembered_value(const std::string& file, const std::strin
     }
     return v;
 }
+
+RememberedOnly::RememberedOnly() {
+    t_remembered_only = true;
+    t_missed = false;
+}
+RememberedOnly::~RememberedOnly() { t_remembered_only = false; }
+bool RememberedOnly::missed() const { return t_missed; }
 
 std::string legacy_cache_dir() {
     const char* h = std::getenv("HOME");
@@ -490,24 +503,6 @@ std::string fmt_g(double v, int digits) {
     return b;
 }
 
-std::string gb_text(double bytes) {
-    // Python's f"{b / 1e9:,.1f} GB"
-    char b[64];
-    std::snprintf(b, sizeof b, "%.1f", bytes / 1e9);
-    std::string s = b, sign;
-    if (!s.empty() && s[0] == '-') {
-        sign = "-";
-        s = s.substr(1);
-    }
-    const size_t dot = s.find('.');
-    std::string ip = s.substr(0, dot), out;
-    for (size_t i = 0; i < ip.size(); i++) {
-        if (i && (ip.size() - i) % 3 == 0) out += ',';
-        out += ip[i];
-    }
-    return sign + out + s.substr(dot) + " GB";
-}
-
 std::string duration_text(double seconds) {
     const long s = std::lround(seconds);
     const long h = (s / 60) / 60, m = (s / 60) % 60;
@@ -527,47 +522,33 @@ std::string now_text() {
     return b;
 }
 
-double available_memory_bytes() {
-    if (const char* e = ::Env::value("LAMINA_FREE_GB")) return std::atof(e) * 1e9;
-#ifdef __APPLE__
-    vm_statistics64_data_t vs;
-    mach_msg_type_number_t count = HOST_VM_INFO64_COUNT;
-    if (host_statistics64(mach_host_self(), HOST_VM_INFO64, reinterpret_cast<host_info64_t>(&vs), &count) == KERN_SUCCESS) {
-        vm_size_t page = 0;
-        host_page_size(mach_host_self(), &page);
-        return double(page) * double(uint64_t(vs.free_count) + vs.inactive_count + vs.speculative_count + vs.purgeable_count);
-    }
-    return 0.0;
-#elif defined(_WIN32)
-    return std::max(0.0, available_physical_bytes());
-#else
-    std::ifstream f("/proc/meminfo");
-    std::string key;
-    double kb;
-    std::string unit;
-    double avail = -1.0;
-    while (f >> key >> kb >> unit)
-        if (key == "MemAvailable:") {
-            avail = kb * 1024.0;
-            break;
-        }
-    // inside a batch job's or container's memory limit: at most the limit less what its programs use
-    return std::max(0.0, machine_limits::limited_available_bytes(avail));
-#endif
-}
+double available_memory_bytes() { return std::max(0.0, memory_now::available()); }
 
 double physical_memory_bytes() {
-    const long pages = sysconf(_SC_PHYS_PAGES), page = sysconf(_SC_PAGE_SIZE);
-    if (pages > 0 && page > 0) return machine_limits::memory_limit_bytes(double(pages) * double(page));
-    return 16e9;
+    const double all = memory_now::installed();
+    return all > 0 ? all : 16 * gb::kMemory;
 }
 
 int usable_threads() { return machine_limits::usable_cpus(int(std::max(1u, std::thread::hardware_concurrency()))); }
 
 double disk_free_bytes(const std::string& path) {
+    if (const char* e = ::Env::value("LAMINA_FREE_DISK_GB")) return std::atof(e) * 1e9;     // (tests)
     struct statvfs s {};
     if (statvfs(path.c_str(), &s) != 0) return 0.0;
     return double(s.f_bavail) * double(s.f_frsize);
+}
+
+std::string keep_free_gb() {
+    char b[32];
+    std::snprintf(b, sizeof b, "%g", kKeepFreeBytes / 1e9);
+    return b;
+}
+
+double keep_free_bytes(const std::string& folder) {
+    const char* share = std::getenv("LAMINA_KEEP_TESS_FREE");
+    struct statvfs s {};
+    if (!share || !*share || statvfs(folder.c_str(), &s) != 0) return kKeepFreeBytes;
+    return std::atof(share) * double(s.f_blocks) * double(s.f_frsize);
 }
 
 std::string nearest_folder(const std::string& path) {
@@ -575,6 +556,28 @@ std::string nearest_folder(const std::string& path) {
     std::filesystem::path p = std::filesystem::absolute(path, ec);
     while (!std::filesystem::is_directory(p, ec) && p != p.parent_path()) p = p.parent_path();
     return p.string();
+}
+
+// (src/partition_checkpoint.h directoryFor; tests/lib.sh ps_checkpoint_dir)
+std::string checkpoint_dir(std::string out, std::string scratch) {
+    if (scratch.empty()) return out + ".runlog.checkpoint";
+    out = lamina_slashes(out);
+    if (!lamina_is_abs(out)) {
+        char b[PATH_MAX], r[PATH_MAX];
+        const char* here = getcwd(b, sizeof b) ? realpath(b, r) ? r : b : ".";
+        out = std::string(here) + "/" + out;
+    }
+    uint64_t h = 14695981039346656037ull;
+    for (unsigned char c : out) h = (h ^ c) * 1099511628211ull;
+    while (scratch != "/" && !scratch.empty() && scratch.back() == '/') scratch.pop_back();
+    char hex[20];
+    std::snprintf(hex, sizeof hex, "%016llx", static_cast<unsigned long long>(h));
+    return scratch + "/" + out.substr(out.rfind('/') + 1) + "." + hex + ".runlog.checkpoint";
+}
+
+bool same_disk(const std::string& a, const std::string& b) {
+    struct stat x {}, y {};
+    return ::stat(nearest_folder(a).c_str(), &x) == 0 && ::stat(nearest_folder(b).c_str(), &y) == 0 && x.st_dev == y.st_dev;
 }
 
 H5Quiet::H5Quiet() {
@@ -587,6 +590,7 @@ H5Quiet::H5Quiet() {
 H5Quiet::~H5Quiet() { H5Eset_auto2(H5E_DEFAULT, reinterpret_cast<H5E_auto2_t>(fn_), data_); }
 
 std::optional<std::vector<double>> h5_attr(const std::string& file, const std::string& group, const std::string& name) {
+    const h5::Gate gate;
     H5Quiet q;
     std::optional<std::vector<double>> out;
     const hid_t f = H5Fopen(file.c_str(), H5F_ACC_RDONLY, H5P_DEFAULT);
@@ -605,6 +609,7 @@ std::optional<std::vector<double>> h5_attr(const std::string& file, const std::s
 }
 
 bool h5_attr_exists(const std::string& file, const std::string& group, const std::string& name) {
+    const h5::Gate gate;
     H5Quiet q;
     bool out = false;
     const hid_t f = H5Fopen(file.c_str(), H5F_ACC_RDONLY, H5P_DEFAULT);

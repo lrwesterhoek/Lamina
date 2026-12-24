@@ -5,17 +5,23 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdlib>
+#include <filesystem>
 #include <fstream>
+#include <map>
 #include <set>
 
 #include <hdf5.h>
 
 #include "../gadget_binary.h"
+#include "explore_zoom.h"
+#include "fieldset.h"
 #include "h5util.h"
 #include "jobs.h"
 #include "jobs_detail.h"
 #include "launcher_text.h"
 #include "proc.h"
+#include "run_layout.h"
+#include "tess_cache.h"
 #include "util.h"
 
 namespace lamina::jobs {
@@ -46,21 +52,15 @@ std::string joined(const std::vector<std::string>& v, const std::string& sep) {
 }
 std::string option_name(const std::string& t) { return t.substr(0, t.find('=')); }   // t.split('=', 1)[0]
 
-// shlex.split's ValueError words for a line whose quotes or escape do not close
-std::string shlex_error(const std::string& s) {
-    if (runlog::shlex_split(s + "x")) return "No escaped character";
-    if (!s.empty() && s.back() == '\\' && runlog::shlex_split(s + "x\"") && !runlog::shlex_split(s + "\""))
-        return "No escaped character";
-    return "No closing quotation";
-}
-
 h5::Id open_quiet(const std::string& path) {
+    const h5::Gate gate;
     h5::quiet();
     return h5::Id(H5Fopen(path.c_str(), H5F_ACC_RDONLY, H5P_DEFAULT));
 }
 
 // the root's link names in name order (h5py's keys())
 std::vector<std::string> root_names(hid_t f) {
+    const h5::Gate gate;
     std::vector<std::string> out;
     H5G_info_t gi;
     if (H5Gget_info(f, &gi) < 0) return out;
@@ -76,6 +76,7 @@ std::vector<std::string> root_names(hid_t f) {
 }
 
 H5I_type_t kind_of(hid_t loc, const std::string& name) {
+    const h5::Gate gate;
     const hid_t o = H5Oopen(loc, name.c_str(), H5P_DEFAULT);
     if (o < 0) return H5I_BADID;
     const H5I_type_t t = H5Iget_type(o);
@@ -86,6 +87,7 @@ H5I_type_t kind_of(hid_t loc, const std::string& name) {
 // 'path in group' as h5py answers it: every link along the path exists
 bool has_path(hid_t loc, const std::string& path) {
     if (path.empty()) return false;
+    const h5::Gate gate;
     std::string sofar;
     size_t i = path[0] == '/' ? 1 : 0;
     if (i) sofar = "/";
@@ -104,6 +106,7 @@ bool has_path(hid_t loc, const std::string& path) {
 
 // float(attrs[name]) of /Header: one value, else nullopt (as Python's float() of a longer array raises)
 std::optional<double> header_attr_read(const std::string& path, const char* name) {
+    const h5::Gate gate;
     try {
         const h5::Id f = open_quiet(path);
         if (!f.ok() || !has_path(f, "Header")) return std::nullopt;
@@ -124,7 +127,17 @@ std::optional<double> header_attr(const std::string& path, const char* name) {
 }  // namespace
 
 // ------------------------------------------------------------------------------------------------ probes
-std::string custom_out_default() { return py_path(runlog::expand_user("~") + "/DTFE-output"); }
+std::vector<std::string> own_files_places(const std::string& data_root) {
+    const std::string root = expanded(data_root);
+    std::vector<std::string> out = {join(runs::home_folder(), runs::kOwnFiles[0]), join(runlog::expand_user("~"), "DTFE-output")};
+    if (root_ok(data_root)) out.insert(out.begin(), {join(root, runs::kOwnFiles[0]), join(root, runs::kOwnFiles[1])});
+    return out;
+}
+std::string own_files_folder(const std::string& data_root) {
+    const auto p = own_files_places(data_root);
+    return !is_dir(p[0]) && is_dir(p[1]) ? p[1] : p[0];
+}
+std::string custom_out_default() { return own_files_folder(""); }
 
 CustomSpec demo_spec(const std::string& output_dir) {
     const std::string od = output_dir.empty() ? custom_out_default() + "/demo" : py_path(runlog::expand_user(output_dir));
@@ -152,6 +165,7 @@ std::optional<int> snapshot_dim(const std::string& path, int64_t input_type) {
     if (!is_file(p)) return std::nullopt;
     if (input_type == 105) {
         try {
+            const h5::Gate gate;
             const h5::Id f = open_quiet(p);
             if (!f.ok()) return std::nullopt;
             auto names = root_names(f);
@@ -206,6 +220,7 @@ std::optional<double> hdf5_boxsize(const std::string& path) {
 std::optional<double> hdf5_redshift(const std::string& path) { return header_attr(path, "Redshift"); }
 
 std::optional<bool> hdf5_has(const std::string& path, const std::string& dataset) {
+    const h5::Gate gate;
     try {
         const h5::Id f = open_quiet(path);
         if (!f.ok()) return std::nullopt;
@@ -222,6 +237,49 @@ std::optional<bool> hdf5_has(const std::string& path, const std::string& dataset
     }
 }
 
+FileTells file_tells(const std::string& path) {
+    static std::string known;
+    static FileTells last;
+    const std::string p = expanded(path), key = p + "|" + file_stamp(p);
+    if (key == known) return last;
+    FileTells t;
+    if (is_file(p)) {
+        const h5::Gate gate;
+        h5::quiet();
+        if (H5Fis_hdf5(p.c_str()) > 0) {
+            t.input_type = 105;
+            t.dim = snapshot_dim(p);
+            t.box = hdf5_boxsize(p);
+            t.initial_positions = hdf5_has(p, "InitialCoordinates");
+        } else if (gadgetbin::format_of(p) > 0) {
+            t.input_type = 101;
+            t.initial_positions = false;
+            for (const int cols : {3, 2}) try {
+                const gadgetbin::Reader file(p, cols);
+                if (file.header().box > 0) t.box = file.header().box;
+                t.dim = cols;
+                break;
+            } catch (const std::exception&) {
+            }
+        }
+    }
+    known = key, last = t;
+    return t;
+}
+
+double CustomSpec::box_mpc() const {
+    if (!(mpc_unit > 0)) return 0;
+    if (int64_t(box.size()) == 2 * dim_) return (box[1] - box[0]) / mpc_unit;
+    const FileTells t = box.empty() ? file_tells(input_file) : FileTells();
+    return t.box ? *t.box / mpc_unit : 0;
+}
+
+std::string mpc_text(double v) {
+    char b[40];
+    std::snprintf(b, sizeof b, v >= 1000 ? "%.0f Mpc" : "%.4g Mpc", v);
+    return b;
+}
+
 std::vector<std::string> extra_options(const std::string& text) {
     auto v = runlog::shlex_split(text);
     return v ? *v : std::vector<std::string>{};
@@ -229,14 +287,12 @@ std::vector<std::string> extra_options(const std::string& text) {
 
 // ------------------------------------------------------------------------------------------------ the Custom job
 CustomSpec::CustomSpec() {
-    fields = {"density_a", "velocity_a", "dispersion_a"};
-    caustics = false;
+    fields = kDefaultFields;
     output_dir = custom_out_default();
 }
 
 void CustomSpec::normalise() {
     if (quality.empty()) quality = kQualityDefault;
-    favor = job_favor(*this);
     advanced = advanced_object(clean_advanced(advanced, advanced_keys()));
 }
 
@@ -280,7 +336,6 @@ CustomSpec CustomSpec::from_dict(const json::object& d) {
     str("lagrangian_file", s.lagrangian_file);
     integer("grid", s.grid);
     str("quality", s.quality);
-    str("favor", s.favor);
     strs("fields", s.fields);
     str("run_mode", s.run_mode);
     boolean("vertex_mass", s.vertex_mass);
@@ -293,6 +348,15 @@ CustomSpec CustomSpec::from_dict(const json::object& d) {
     str("output_name", s.output_name);
     str("scratch_dir", s.scratch_dir);
     str("tess_cache", s.tess_cache);
+    str("tess_folder", s.tess_folder);
+    boolean("keep_tess", s.keep_tess);
+    boolean("brick_grids", s.brick_grids);
+    str("mean_field_extra", s.mean_field_extra);
+    str("stream_twins", s.stream_twins);
+    str("density_weighted", s.density_weighted);
+    boolean("start_over", s.start_over);
+    boolean("after_steps", s.after_steps);
+    if (!d.contains("after_steps") && !d.contains("stream_twins")) s.stream_twins = "all";      // (saved before these keys: every run wrote them)
     str("sample_points", s.sample_points);
     boolean("pts_vel_grad", s.pts_vel_grad);
     reals("window", s.window);
@@ -330,7 +394,6 @@ json::object CustomSpec::to_dict() const {
     d["lagrangian_file"] = lagrangian_file;
     d["grid"] = grid;
     d["quality"] = quality;
-    d["favor"] = favor;
     d["fields"] = str_array(fields);
     d["run_mode"] = run_mode;
     d["vertex_mass"] = vertex_mass;
@@ -355,6 +418,15 @@ json::object CustomSpec::to_dict() const {
     if (subdivide != 2) d["subdivide"] = subdivide;
     if (cell_streams != 0) d["cell_streams"] = cell_streams;
     if (flat_tets) d["flat_tets"] = true;
+    // (the steps after the run and what else a simulation's grids get, only when set)
+    if (!tess_folder.empty()) d["tess_folder"] = tess_folder;
+    if (keep_tess) d["keep_tess"] = true;
+    if (!brick_grids) d["brick_grids"] = false;
+    if (!mean_field_extra.empty()) d["mean_field_extra"] = mean_field_extra;
+    if (!stream_twins.empty()) d["stream_twins"] = stream_twins;
+    if (!density_weighted.empty()) d["density_weighted"] = density_weighted;
+    if (start_over) d["start_over"] = true;
+    d["after_steps"] = after_steps;
     d["extra_args"] = extra_args;
     d["demo_n"] = demo_n;
     d["demo_file"] = demo_file;
@@ -364,7 +436,8 @@ json::object CustomSpec::to_dict() const {
 }
 
 std::string CustomSpec::memory_key() const {
-    return memory_key_of(*this, {"output_dir", "output_name", "demo_n", "demo_file", "tess_cache"});
+    return memory_key_of(*this, {"output_dir", "output_name", "demo_n", "demo_file", "tess_cache", "tess_folder",
+                                "brick_grids", "start_over", "after_steps"});
 }
 
 std::set<std::string> CustomSpec::extra_device_flags() const {
@@ -417,10 +490,15 @@ std::vector<std::string> CustomSpec::own_command() const {
         a.push_back("--box");
         for (const double v : box) a.push_back(g_text(v));
     }
-    std::vector<std::string> fs = ps ? fields : dtfe_fields(fields);
+    const std::vector<std::string> ticked = ticked_fields();
+    CustomSpec grids = *this;
+    if (!whole_box()) grids.mean_field_extra.clear();
+    std::vector<std::string> fs = lattice() ? ticked : grids.run_fields();
+    const bool added = fs.size() > ticked.size();
     if (!scalar_dataset.empty() && !contains(fs, "scalar_a")) fs.push_back("scalar_a");
     a.push_back("--field");
     a.insert(a.end(), fs.begin(), fs.end());
+    if (added) a.push_back("--exact-extras-cpu-only");
     if (!scalar_dataset.empty()) a.insert(a.end(), {"--scalar-dataset", scalar_dataset});
     if (!tess_cache.empty()) a.insert(a.end(), {"--tessellation-cache", expanded(tess_cache)});
     if (ps) {
@@ -450,6 +528,18 @@ std::vector<std::string> CustomSpec::own_command() const {
         }
         if (cell_streams > 0) a.insert(a.end(), {"--ps-cell-streams", std::to_string(cell_streams)});
         if (flat_tets) a.push_back("--ps-flat-tets");
+        // (none ticked: not made at all, which '--ps-stream-twins none' alone does not say)
+        const auto theirs = extra_options(extra_args);
+        const bool named = std::any_of(theirs.begin(), theirs.end(), [](const std::string& t) {
+            const std::string o = option_name(t);
+            return o == "--ps-no-stream-average" || o == "--ps-stream-twins";
+        });
+        const auto w = words(stream_twins);
+        const bool all = std::set<std::string>(w.begin(), w.end()) == std::set<std::string>{"divergence", "gradient", "shear", "vorticity"};
+        if (three && !named && !all && stream_twins != "all") {
+            a.push_back(w.empty() ? "--ps-no-stream-average" : "--ps-stream-twins");
+            a.insert(a.end(), w.begin(), w.end());
+        }
         if (!periodic && alpha_shape != 3.0) a.insert(a.end(), {"--ps-alpha-shape", g_text(alpha_shape)});
         if (!m.ordered_merge) a.insert(a.end(), {"--ps-merge", "completion-order"});
         else if (!*extra_names_merge()) a.insert(a.end(), {"--ps-merge", "index-order"});
@@ -506,7 +596,19 @@ Step CustomSpec::check_step() const {
     const std::string n = input_file.empty() ? "" : name_of(input_file);
     auto argv = command();
     argv.push_back("--auto-tune-report");
-    return Step{"memory check " + (n.empty() ? std::string("?") : n), argv, run_env(), "", ""};
+    return Step{(n.empty() ? std::string("?") : n) + ": memory check", argv, run_env(), "", ""};
+}
+
+std::vector<std::string> CustomSpec::ticked_fields() const { return estimator_ == "ps" ? fields : dtfe_fields(fields); }
+
+std::string CustomSpec::after_driver() const {
+    return after_steps && dim_ == 3 ? estimator_ : "";
+}
+
+bool CustomSpec::whole_box() const { return dim_ == 3 && periodic && (window.empty() || estimator_ != "ps"); }
+
+std::vector<std::string> CustomSpec::after_fields() const {
+    return after_driver() == "ps" && mean_field_grids && whole_box() ? mean_field_wanted(fields) : std::vector<std::string>{};
 }
 
 std::vector<Step> CustomSpec::steps() const {
@@ -525,16 +627,30 @@ std::vector<Step> CustomSpec::steps() const {
         g.insert(g.end(), {"--out", demo, "--n", std::to_string(demo_n), "--box", "100", "--amplitude-factor", "1.5",
                            "--crossed-waves"});
         if (dim_ == 2) g.insert(g.end(), {"--dim", "2"});
-        out.push_back(Step{"generate the demo snapshot (" + std::to_string(demo_n) + (dim_ == 2 ? kSquare : kCube) +
-                               " particles, crossed waves)",
-                           g, Env{}, "", ""});
+        out.push_back(Step{"make the demo snapshot", g, Env{}, "", ""});
     }
     const std::string root = output_root();
     if (!is_dir(parent_of(root)) && parent_of(root) != parent_of(expanded(input_file)))
         out.push_back(Step{"create the output folder", {"mkdir", "-p", parent_of(root)}, Env{}, "", ""});
     const std::string n = input_file.empty() ? "" : name_of(input_file);
-    out.push_back(Step{name_of(binary()) + " " + (n.empty() ? std::string("?") : n), command(), run_env(),
-                       root + ".runlog", ""});
+    const std::string label = n.empty() ? std::string("?") : n;
+    auto argv = command();
+    if (!start_over && is_file(checkpoint_dir(root, scratch_dir.empty() ? "" : expanded(scratch_dir)) + "/checkpoint"))
+        argv.push_back("--resume");
+    out.push_back(Step{label + ": grids", argv, run_env(), root + ".runlog", ""});
+    if (const std::string driver = after_driver(); !driver.empty()) {
+        Env env = after_run_env(*this);
+        if (!whole_box()) {                                // (a derivative over the box needs all of it)
+            env.set("MEAN_FIELD_GRIDS", "0");
+            env.set("MEAN_FIELD_EXTRA", "");
+        }
+        const bool part = !window.empty() && estimator_ == "ps";
+        env.set("GRID_SIZE", part ? "0" : std::to_string(grid));                                     // (a window: no copies)
+        if (part) env.set("VOIDS", "0");
+        env.set("FIELDS", joined(ticked_fields(), " "));
+        out.push_back(Step{label + ": extra grids and copies", {places().repo + "/lamina", "run", "after", driver, root}, env, "",
+                           out.back().label});
+    }
     return out;
 }
 
@@ -564,59 +680,43 @@ namespace {
 // the cells and per-stream values: what PS-DTFE refuses at its start (user_options.cc), said on the tab first
 Problems new_method_problems(const CustomSpec& s) {
     Problems out;
-    const bool ps = s.estimator() == "ps";
-    const bool any = s.elements != "delaunay" || s.cell_streams > 0 || s.flat_tets;
-    if (!ps) {
-        if (any)
-            out.emplace_back("info", "curved cells, per-stream values and flat tetrahedra are PS-DTFE options: this "
-                                     "standard-DTFE run leaves them out");
-        return out;
-    }
+    if (s.estimator() != "ps") return out;
     if (!one_of(kElements, s.elements))
-        out.emplace_back("error", "unknown cells '" + s.elements + "' (delaunay, quadratic or lattice-linear)");
+        out.emplace_back("error", "Cells: unknown value " + s.elements);
     if (!one_of(kLatticeSites, s.lattice_sites))
-        out.emplace_back("error", "unknown lattice sites '" + s.lattice_sites + "' (positions, ids or ids_auto)");
+        out.emplace_back("error", "Lattice sites: unknown value " + s.lattice_sites);
     const bool exact = s.mode().deposit == "exact";
     if (s.lattice()) {
-        const std::string what = s.elements == "quadratic" ? "curved cells" : "straight lattice cells";
+        const std::string what = s.elements == "quadratic" ? "Curved cells" : "Straight cells";
         if (s.dim() != 3) out.emplace_back("error", what + " are 3D only");
-        if (!s.periodic) out.emplace_back("error", what + " need a periodic box: the particle lattice wraps around it");
-        if (!exact) out.emplace_back("error", what + " deposit exactly: choose Exact");
+        if (!s.periodic) out.emplace_back("error", what + " need a periodic box");
+        if (!exact) out.emplace_back("error", what + " need Exact");
         std::vector<std::string> other;          // (named as the Fields group labels them)
         for (const auto& f : s.fields) {
             bool known = false;
             for (const auto& [name, text] : texts::ps_fields()) known = known || name == f;
-            if (!known) other.push_back(f);
+            if (!known) other.push_back(texts::field_label(f, f));
         }
         if (!other.empty())
-            out.emplace_back("error", what + " write the density, velocity, its gradient (divergence, shear, "
-                                             "vorticity) and dispersion only: untick " + joined(other, ", "));
-        if (!s.sample_points.empty()) out.emplace_back("error", what + " write grids only: clear the sample points");
-        if (s.caustic_cusps) out.emplace_back("error", what + " mark folds only (no cusps): untick the cusps");
-        if (s.halo_release() > 0) out.emplace_back("error", what + " do not take the halo release: set it off");
+            out.emplace_back("error", what + " cannot write " + joined(other, ", ") + ": untick " + (other.size() > 1 ? "them" : "it"));
+        if (!s.sample_points.empty()) out.emplace_back("error", what + " take no sample points: clear them");
+        if (s.caustic_cusps) out.emplace_back("error", what + " mark no cusps: untick them");
+        if (s.halo_release() > 0) out.emplace_back("error", what + " take no halo release: turn it off");
         if (!(1 <= s.subdivide && s.subdivide <= 16))
-            out.emplace_back("error", "the subdivision takes 1 to 16 sub-cubes per particle spacing");
-        if (s.lattice_sites == "positions")
-            out.emplace_back("info", what + " find each particle's lattice site from its initial position, which must "
-                                         "lie within 0.45 spacings of a site: an initial-conditions snapshot at high "
-                                         "redshift, or the ParticleIDs");
+            out.emplace_back("error", "Sub-cubes per spacing must be 1 to 16");
     }
     if (s.cell_streams > 0) {
-        if (s.dim() != 3) out.emplace_back("error", "per-stream values are 3D only");
-        if (!exact) out.emplace_back("error", "per-stream values come from the exact deposit: choose Exact");
+        if (s.dim() != 3) out.emplace_back("error", "Per-stream values are 3D only");
+        if (!exact) out.emplace_back("error", "Per-stream values need Exact");
         if (!contains(s.fields, "density_a") || !contains(s.fields, "velocity_a"))
-            out.emplace_back("error", "per-stream values need the density and velocity: tick both");
+            out.emplace_back("error", "Per-stream values need the density and velocity: tick both");
         if (!s.sample_points.empty())
-            out.emplace_back("error", "per-stream values are written for the grid: clear the sample points");
+            out.emplace_back("error", "Per-stream values take no sample points: clear them");
         if (s.cell_streams < 2 || s.cell_streams > 1000000)
-            out.emplace_back("error", "per-stream values keep 2 or more streams a cell");
+            out.emplace_back("error", "Per-stream values keep at least 2 streams a cell");
         if (!s.lattice() && s.window.empty() && s.grid >= 512)
-            out.emplace_back("warning", "per-stream values on the whole " + std::to_string(s.grid) + kCube +
-                                            " grid keep tens of bytes for every tetrahedron piece of every cell (about 1 TB "
-                                            "for TNG50-3 at 512\xC2\xB3): set a grid window, or a smaller grid");
+            out.emplace_back("warning", "Per-stream values on the whole " + std::to_string(s.grid) + kCube + " grid need much memory: set a grid window");
     }
-    if (s.flat_tets && s.lattice())
-        out.emplace_back("info", "flat tetrahedra: the lattice cells thicken their flat sub-tetrahedra anyway");
     return out;
 }
 }  // namespace
@@ -624,45 +724,43 @@ Problems new_method_problems(const CustomSpec& s) {
 Problems CustomSpec::problems() const {
     Problems out;
     const bool ps = estimator_ == "ps";
-    if (input_file.empty()) return {{"error", "no snapshot file chosen"}};
+    if (input_file.empty()) return {{"hint", "Choose a snapshot file"}};
     const std::string f = expanded(input_file);
     const bool pending = demo_pending();
-    if (!is_file(f) && !pending) out.emplace_back("error", "snapshot file not found: " + f);
+    if (!is_file(f) && !pending) out.emplace_back("error", "Snapshot file not found: " + f);
     if (std::find(std::begin(kInputTypes), std::end(kInputTypes), input_type) == std::end(kInputTypes))
-        out.emplace_back("error", "unknown input type " + std::to_string(input_type));
+        out.emplace_back("error", "Format: unknown value " + std::to_string(input_type));
     const int64_t d = dim_;
     if (d != 3 && d != 2) {
-        out.emplace_back("error", "unknown dimension " + std::to_string(d) + " (2 or 3)");
+        out.emplace_back("error", "Dimensions: unknown value " + std::to_string(d) + ", choose 2 or 3");
         return out;
     }
     const auto found = is_file(f) ? snapshot_dim(f, input_type) : std::nullopt;
     if (found && *found != d) {
         const std::string n = std::to_string(*found);
-        out.emplace_back("error", "this snapshot is " + n + "D (its coordinates have " + n +
-                                      " columns): set the dimensions to " + n + "D");
+        out.emplace_back("error", "This snapshot is " + n + "D: set the dimensions to " + n + "D");
     }
     if (ps && input_type != 105 && input_type != 101)
-        out.emplace_back("error", "the phase-space estimator needs a Gadget snapshot (particle IDs and "
-                                  "initial positions); use standard DTFE for this format");
-    if (mpc_unit <= 0) out.emplace_back("error", "the length unit must be positive (1 Mpc in the file's units)");
+        out.emplace_back("error", "PS-DTFE needs a Gadget snapshot: choose standard DTFE");
+    if (mpc_unit <= 0) out.emplace_back("error", "The length unit must be above 0");
+    if (const double wide = box_mpc(); wide > 0 && (wide < kSmallBoxMpc || wide > kLargeBoxMpc))
+        out.emplace_back("warning", "The box is " + mpc_text(wide) + " wide: check the length unit");
     if (alpha_shape < 0)
-        out.emplace_back("error",
-                         "the alpha shape takes a number of mean particle spacings >= 0 (0 keeps the whole hull)");
+        out.emplace_back("error", "The alpha shape must be 0 or more");
     for (auto& p : precision_problems(estimator_, precision, int(d))) out.push_back(p);
     if (!box.empty()) {
         bool bad = int64_t(box.size()) != 2 * d;
         for (int64_t i = 0; !bad && i < d; i++) bad = box[2 * i + 1] <= box[2 * i];
         if (bad) {
             const std::string names = std::string("xlo xhi ylo yhi") + (d == 3 ? " zlo zhi" : "");
-            out.emplace_back("error", "the box needs " + std::to_string(2 * d) + " numbers, " + names +
+            out.emplace_back("error", "The box needs " + std::to_string(2 * d) + " numbers: " + names +
                                           ", each hi > lo");
         } else {
             double lo = box[0];
             for (const double v : box)
                 if (v < lo) lo = v;
             if (lo < 0)
-                out.emplace_back("error", "box corners must be >= 0 (the binary's option parser reads a negative "
-                                          "number as an option): shift the coordinates, or leave the box to the header");
+                out.emplace_back("error", "Box corners must be ≥ 0: shift the coordinates, or leave the box empty");
         }
     }
     if (ps && is_file(f) && (input_type == 105 || input_type == 101)) {
@@ -671,69 +769,51 @@ Problems CustomSpec::problems() const {
         // (lattice sites from the ParticleIDs alone need no initial positions)
         const bool ids_only = lattice() && lattice_sites == "ids";
         if (lagrangian == "file" && has_ic == std::optional<bool>(false) && !ids_only)
-            out.emplace_back("error", "this snapshot stores no 'InitialCoordinates': choose the initial-"
-                                      "conditions file, or use standard DTFE");
+            out.emplace_back("error", "This snapshot has no initial positions: choose their file, or standard DTFE");
         if (lagrangian == "separate" && (lagrangian_file.empty() || !is_file(expanded(lagrangian_file))))
-            out.emplace_back("error", "choose the initial-conditions file (the particles' Lagrangian positions)");
+            out.emplace_back("error", "Choose the file with the initial positions");
         if (!scalar_dataset.empty() && input_type == 105 && hdf5_has(f, scalar_dataset) == std::optional<bool>(false))
-            out.emplace_back("error", "no dataset '" + scalar_dataset + "' in the snapshot's particle groups");
+            out.emplace_back("error", "This snapshot has no '" + scalar_dataset + "'");
     }
     if (!scalar_dataset.empty() && input_type != 105)
-        out.emplace_back("error", "a per-particle scalar dataset needs Gadget HDF5 input");
+        out.emplace_back("error", "Per-particle values need a Gadget HDF5 file");
     const int64_t hi = d == 2 || (ps && !window.empty()) ? 65536 : 4096;      // (a window: the cells inside it count)
     if (!(8 <= grid && grid <= hi))
-        out.emplace_back("error", "grid " + std::to_string(grid) + (d == 2 ? kSquare : kCube) + " is outside 8.." +
+        out.emplace_back("error", "Grid " + std::to_string(grid) + (d == 2 ? kSquare : kCube) + ": choose 8 to " +
                                       std::to_string(hi));
-    if (ps && fields.empty()) out.emplace_back("error", "no fields selected");
+    if (ps && fields.empty()) out.emplace_back("error", "Tick at least one field");
     if (!ps && dtfe_fields(fields).empty())
-        out.emplace_back("error", "no field standard DTFE computes is ticked (the velocity dispersion is PS-DTFE's)");
+        out.emplace_back("error", "Tick a field that standard DTFE has (dispersion needs PS-DTFE)");
     const std::string nm = name();
     bool bad_name = false;
     for (char c : nm) bad_name = bad_name || c == '/' || py_space(c);
-    if (bad_name) out.emplace_back("error", "output name must be a single word (no spaces or '/')");
+    if (bad_name) out.emplace_back("error", "The output prefix must be one word, without /");
     const std::string od = expanded(output_dir);
-    if (py_strip(output_dir).empty()) out.emplace_back("error", "choose an output folder");
+    if (py_strip(output_dir).empty()) out.emplace_back("error", "Choose an output folder");
     else if (od.find("Mobile Documents") != std::string::npos)
-        out.emplace_back("warning", "the output folder is in iCloud Drive: grids are large, and syncing them "
-                                    "is slow, so a local folder is better");
-    if (!is_file(binary()) && precision == "single") {
-        const std::string bn = name_of(binary());
-        const std::string how = d == 3 ? "'make " + bn + "'" : "'" + build_hint("single", 2) + "'";
-        out.emplace_back("error", bn + " is not built (Setup, or " + how + ")");
-    }
+        out.emplace_back("warning", "The output folder is on iCloud Drive: a local one is faster");
+    if (!is_file(binary()) && precision == "single") out.emplace_back("error", not_built(estimator_, precision, int(d)));
     for (auto& p : scratch_problems(scratch_dir)) out.push_back(p);
     for (auto& p : run_option_problems(*this)) out.push_back(p);
     for (auto& p : advanced_problems(*this)) out.push_back(p);
     if (!sample_points.empty() && !is_file(expanded(sample_points)))
-        out.emplace_back("error", "sample-points file not found: " + sample_points);
-    if (!window.empty()) {
-        if (!ps) {
-            out.emplace_back("info", "the window is a PS-DTFE option: this standard-DTFE run ignores it");
-        } else {
-            bool bad = int64_t(window.size()) != 2 * d;
-            for (const double v : window) bad = bad || !std::isfinite(v);
-            for (int64_t i = 0; !bad && i < d; i++) bad = window[2 * i + 1] <= window[2 * i];
-            if (bad)
-                out.emplace_back("error", "the window needs " + std::to_string(2 * d) +
-                                              " numbers in Mpc, each upper > lower");
-        }
+        out.emplace_back("error", "Sample points file not found: " + sample_points);
+    if (ps && !window.empty()) {
+        bool bad = int64_t(window.size()) != 2 * d;
+        for (const double v : window) bad = bad || !std::isfinite(v);
+        for (int64_t i = 0; !bad && i < d; i++) bad = window[2 * i + 1] <= window[2 * i];
+        if (bad)
+            out.emplace_back("error", "The grid window needs " + std::to_string(2 * d) + " numbers in Mpc, each upper > lower");
     }
-    if ((per_stream || per_stream_ids) && sample_points.empty())
-        out.emplace_back("warning", "the per-stream outputs apply to sample points: choose a points file (or they do "
-                                    "nothing)");
-    if (!ps && (per_stream || per_stream_ids || halo_release_ > 0))
-        out.emplace_back("info", "per-stream outputs and the halo release are PS-DTFE options: this standard-DTFE run "
-                                 "leaves them out");
     for (auto& p : new_method_problems(*this)) out.push_back(p);
     if (ps)
         for (auto& p : quality_problems(*this, !*extra_names_route())) out.push_back(p);
     if (exists(join(parent_of(output_root()), nm + ".a_den")))
-        out.emplace_back("info", "'" + nm + "' already has outputs in this folder: they will be overwritten");
+        out.emplace_back("warning", "'" + nm + "' exists in this folder: the run overwrites it");
     if (!py_strip(extra_args).empty()) {
         const auto extra = runlog::shlex_split(extra_args);
         if (!extra) {
-            out.emplace_back("error", "the extra options do not parse (" + shlex_error(extra_args) +
-                                          "): close the quotes");
+            out.emplace_back("error", "Extra options: close the quotes");
         } else {
             auto names = [](const std::vector<std::string>& tokens) {
                 std::set<std::string> found;
@@ -749,49 +829,137 @@ Problems CustomSpec::problems() const {
             for (const auto& n : theirs)
                 if (mine.count(n)) twice.push_back(n);
             if (!twice.empty())
-                out.emplace_back("error", "the extra options repeat " + joined(twice, ", ") +
-                                              ", which the tab sets already (the program takes each option once): "
-                                              "change it on the tab");
-            if (!ps && theirs.count("--gpu-share"))
-                out.emplace_back("error", "the extra options' --gpu-share is a PS-DTFE option, which standard DTFE "
-                                          "refuses at the start: take it out");
+                out.emplace_back("error", "Extra options: " + joined(twice, ", ") + (twice.size() > 1 ? " are" : " is") + " already set on the tab");
+            if (!ps && theirs.count("--gpu-share")) out.emplace_back("error", "Extra options: --gpu-share needs PS-DTFE, take it out");
         }
     }
-    for (auto& p : busy_problems()) out.push_back(p);
     return out;
 }
 
-double window_share(const CustomSpec& s) {
-    const size_t n = size_t(2 * s.dim_);
-    if (s.estimator_ != "ps" || s.window.size() != n || s.mpc_unit <= 0) return 1.0;
-    std::optional<double> side;
-    if (s.box.size() != n && s.input_type == 105) side = hdf5_boxsize(expanded(s.input_file));
-    if (s.box.size() != n && s.input_type == 101) {
-        try {
-            side = gadgetbin::Reader(expanded(s.input_file)).header().box;
-        } catch (const std::exception&) {   // (PS-DTFE says what is wrong with the file)
+double particles_in(const std::string& snapshot) {
+    if (const auto n = snapshot_particles(snapshot)) return double(*n);
+    try {
+        double n = 0;
+        const gadgetbin::Reader file(snapshot);
+        for (const uint32_t k : file.header().npart_total) n += double(k);
+        return n;
+    } catch (const std::exception&) {
+        return 0;
+    }
+}
+
+runlog::EstimateQuery earlier_runs_query(const JobSpec& s, const std::string& sim, int64_t grid, double points) {
+    const QualityMode m = s.mode();
+    runlog::EstimateQuery q;
+    q.sim = sim;
+    q.grid = grid;
+    q.particles = double(dm_particles(sim).value_or(0));
+    q.points = points;
+    q.estimator = s.estimator();
+    q.gpu = m.gpu;
+    q.sliced = points > 0;
+    q.precision = job_precision(s);
+    q.run_mode = s.run_mode;
+    q.exact = m.deposit == "exact";
+    if (s.estimator() == "ps" && m.deposit == "sampled") q.nsub = m.nsub;
+    q.method = runlog::method_text(job_partition(s), !s.tess_cache.empty());
+    q.fields = s.run_fields();
+    return q;
+}
+
+namespace {
+// The tessellation 'lamina explore keep-tessellation' keeps of a snapshot: its folder, and the bytes a run would add there
+// (0: there already, or in another folder Explore looks in), and whether the memory holds it in partitions only. One answer
+// kept for as long as the snapshot and those folders stay as they are.
+struct Keeps {
+    std::string cache;
+    double bytes = 0;
+    bool split = false;
+};
+Keeps tessellation_to_keep(const std::string& sim_path, const std::string& data_root, int64_t snap, bool ps,
+                           const std::string& chosen, const std::string& scratch) {
+    const std::string folder = join(sim_path, "snapdir_" + snap3(snap)), input = join(folder, "combined_" + snap3(snap) + ".hdf5");
+    Keeps out;
+    out.cache = explore::default_cache_dir(folder, {chosen, ""});
+    const auto roots = explore::ic_search_roots(data_root);
+    std::string looked;
+    for (const auto& d : explore::kept_cache_dirs(folder, {chosen, scratch}, roots)) {
+        std::error_code ec;
+        const auto when = static_cast<long long>(std::filesystem::last_write_time(d, ec).time_since_epoch().count());
+        looked += "|" + d + "|" + (ec ? "" : std::to_string(when));
+    }
+    static std::map<std::string, std::pair<double, bool>> known;
+    if (known.size() > 2000) known.clear();
+    const auto [it, unknown] = known.try_emplace(input + "|" + file_stamp(input) + "|" + std::to_string(ps) + looked);
+    if (unknown) {
+        TessRun run;
+        run.snapshot = input, run.lagrangian = ps ? explore::find_ics(sim_path, roots) : "", run.phase_space = ps;
+        const std::string kept = explore::kept_cache_dir(run, folder, {chosen, scratch}, roots);
+        const bool ready = tessellation_state(kept, input, run.lagrangian, std::nullopt, ps).ready;
+        const auto cost = ready ? std::nullopt : server_cost(input, ps);
+        it->second = {ready ? 0 : cost ? cost->disk_bytes(true, compact_alone(ps, true, 3)) : 1, cost && cost->split};
+    }
+    out.bytes = it->second.first, out.split = it->second.second;
+    return out;
+}
+}  // namespace
+
+std::optional<times::Expected> snapshots_time(const JobSpec& s, const std::vector<runlog::RunRecord>& runs,
+                                              const std::string& sim, const std::string& data_root,
+                                              const std::vector<int64_t>& snapshots, int64_t grid, double points) {
+    if (snapshots.empty()) return std::nullopt;
+    const bool ps = s.estimator() == "ps";
+    runlog::EstimateQuery q = earlier_runs_query(s, sim, grid, points);
+    if (!(q.particles > 0)) {
+        const std::string n = snap3(snapshots.front());
+        q.particles = particles_in(join(sim_dir(sim, data_root), "snapdir_" + n + "/combined_" + n + ".hdf5"));
+    }
+    auto all = runlog::time_estimate(runs, q);
+    if (!all) return std::nullopt;
+    all->seconds *= double(snapshots.size());
+    const auto add = [&](times::Timing want, const char* kind, size_t n) {
+        want.kind = kind, want.what = sim;
+        const auto t = times::expect(want);
+        all->rough = all->rough || !t || t->rough;
+        if (t) all->seconds += t->seconds * double(n);
+    };
+    times::Timing after, tess;
+    after.like = s.estimator() + ": " + times::steps_after(ps && s.mean_field_grids, s.mean_field_extra, ps && grid >= 512,
+                                                           s.brick_grids && grid >= 512 ? "1" : "0", true);
+    after.cells = std::pow(double(grid), 3);
+    add(after, "after grids", snapshots.size());
+    if (s.keep_tess) {
+        // (a PS-DTFE run in partitions writes it itself, as it goes: tool_run.cc keep_flat_args; exact averages on the CPU go in
+        // partitions from kFlatMinN particles on, the others where the memory asks for it)
+        const bool writes = ps && q.precision == "single" && s.tess_cache.empty() && job_partition(s) != 1;
+        const bool splits = q.exact && !q.gpu && q.particles >= memory_budget::kFlatMinN;
+        // (each while it leaves the disk its free space)
+        size_t fresh = 0;
+        double taken = 0;
+        const auto* grids = dynamic_cast<const RunSpec*>(&s);
+        const auto* pipeline = dynamic_cast<const PipelineSpec*>(&s);
+        const std::string scratch = grids ? grids->scratch_dir : pipeline ? pipeline->scratch_dir : "";
+        for (const int64_t n : snapshots) {
+            const Keeps k = tessellation_to_keep(sim_dir(sim, data_root), data_root, n, ps, s.tess_folder.empty() ? s.tess_cache : s.tess_folder, scratch);
+            if (!(k.bytes > 0) || disk_free_bytes(nearest_folder(k.cache)) - taken - k.bytes < keep_free_bytes(nearest_folder(k.cache))) continue;
+            taken += k.bytes;
+            if (!writes || !(splits || k.split || job_partition(s) > 1)) fresh++;
         }
+        tess.like = s.estimator(), tess.particles = q.particles;
+        if (fresh) add(tess, "tessellation", fresh);
     }
-    double part = 1.0;
-    for (size_t k = 0; k < n; k += 2) {
-        const double len = (s.box.size() == n ? s.box[k + 1] - s.box[k] : side.value_or(0.0)) / s.mpc_unit;
-        if (!(len > 0)) return 1.0;
-        part *= std::clamp((s.window[k + 1] - s.window[k]) / len, 0.0, 1.0);
-    }
-    return part;
+    return all;
 }
 
 std::string CustomSpec::summary() const {
     const std::string mode_text = run_mode == "balanced" ? "" : ", " + run_mode;
     std::string quality_text = ", " + quality_name(one_of(kQualities, quality) ? quality : kQualityDefault);
-    const std::string fav = mode().favor;
-    if (!fav.empty()) quality_text += " (" + favor_name(fav) + ")";
     const std::string sep = " \xC2\xB7 ";
-    const std::string est = estimator_ == "ps" ? "PS-DTFE" : "DTFE";
+    const std::string est = estimator_ == "ps" ? "PS-DTFE" : "standard DTFE";
     std::string methods;                                  // (the cells and per-stream values, when set)
-    if (lattice()) methods += elements == "quadratic" ? ", curved cells" : ", straight lattice cells";
+    if (lattice()) methods += elements == "quadratic" ? ", curved cells" : ", straight cells";
     if (estimator_ == "ps" && cell_streams > 0) methods += ", per-stream values";
-    return "Custom snapshot" + sep + (input_file.empty() ? "" : name_of(input_file)) + sep + est + " " +
+    return "Own file" + sep + (input_file.empty() ? "" : name_of(input_file)) + sep + est + " " +
            std::to_string(grid) + (dim_ == 2 ? kSquare : kCube) + quality_text + mode_text + methods + " -> " +
            output_root();
 }

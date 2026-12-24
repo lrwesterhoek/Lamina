@@ -1,0 +1,108 @@
+{
+ "3D view, a volume": [
+  "<b>density ρ/ρ̄</b> · 3D",
+  ""
+ ],
+ "3D view, a volume computed from the velocity": [
+  "<b>shear (mean field ∇⟨v⟩), xx</b> · 3D"
+ ],
+ "3D view, a derivative's volume": [
+  "mean field: <b>velocity divergence (mean field ∇⟨v⟩)</b> · 3D | ",
+  "stored: <b>velocity divergence (stream average ⟨∇v⟩)</b> · 3D | ",
+  "no memory for the mean field: <b>velocity divergence (stream average ⟨∇v⟩)</b> · 3D | No mean field: it needs 1.9 GB and 1.0 GB is free",
+  "... and none stored: <b>velocity divergence (mean field ∇⟨v⟩)</b> · 3D · x = 25.78, y = 25.78, z = 25.78 Mpc | Planes only: it needs 1.9 GB and 1.0 GB is free"
+ ],
+ "3D view, a volume beside a run: the question; refused, the planes": [
+  "3D volume: PS-DTFE is running. This needs < 0.1 GB and 4.0 GB is free; the run may be killed. Start anyway?",
+  "Planes only: not computed beside the run"
+ ],
+ "a saved 3D view": [
+  "Saved <TMP>/save_same.png",
+  "Saved <TMP>/save_named.pdf.png",
+  "Saved <TMP>/save_grid.png as on screen",
+  "Saved <TMP>/save_map.png as on screen"
+ ],
+ "3D view, the list of voids, its first line": [
+  "no voids: tick Voids under Overlays",
+  "finding the voids…",
+  "no voids of this size and depth",
+  "11 voids: choose one"
+ ],
+ "3D view, three planes: without a box, with one": [
+  "<b>density ρ/ρ̄</b> · 3D · x = 16.50, y = 16.50, z = 16.50 cells",
+  "<b>density ρ/ρ̄</b> · 3D · x = 25.78, y = 25.78, z = 25.78 Mpc"
+ ],
+ "3D view, another field picked while a volume is computed": [
+  "computing: <b>density ρ/ρ̄</b> · 3D | Computing the field: #%",
+  "the volume before still shown: <b>density ρ/ρ̄</b> · 3D | ",
+  "the other field's: <b>stream count</b> · 3D | "
+ ],
+ "3D view, contour shells: the key's head": [
+  "density: contours, ρ/ρ̄ =",
+  "divergence: contours, value ="
+ ],
+ "3D view, what does not act on it": [
+  "a volume: [x] arrows  (grey) · tip: Not in 3D",
+  "a volume: list x (normal)  (grey) · tip: Not in a volume",
+  "a volume: number 16  (0 to 31)  (grey) · tip: Not in a volume",
+  "a volume: slider  (grey) · ",
+  "a volume: number 3 cells  (1 to 256)  (grey) · tip: Not in a volume",
+  "a volume: button Save options…  (grey) · tip: 3D is saved as on screen",
+  "a volume: list whole cube  (grey) · tip: Not in a volume",
+  "a volume: number 0 % clipped each end  (0 to 20)  (grey) · tip: Not in a volume",
+  "a volume: number 3 Mpc  (0 to 100)  (grey) · tip: Not in a volume",
+  "a volume: [x] Contours  (grey) · tip: In a volume: density, divergence and potential only",
+  "a volume: text fewer  (grey) · ",
+  "a volume: text more  (grey) · ",
+  "a volume: text 17 lines  (grey) · ",
+  "a volume: button Show the smoothed density  (grey) · tip: Not in a volume",
+  "a volume: list streamlines  (grey) · tip: Not in 3D",
+  "a volume: number 32/side  (1 to 128)  (grey) · tip: Not in 3D",
+  "a volume: list velocity across the slice  (grey) · tip: Not in 3D",
+  "a volume: list off  (grey) · tip: Not in 3D",
+  "a volume: (o) Magnify  (grey) · tip: Not in 3D",
+  "a volume: ( ) Point values  (grey) · tip: Not in 3D",
+  "a volume: ( ) Exact cell averages  (grey) · tip: Not in 3D",
+  "planes: [x] arrows  (grey) · tip: Not in 3D",
+  "planes: number 3 cells  (1 to 256)  (grey) · tip: Not on the planes",
+  "planes: button Save options…  (grey) · tip: 3D is saved as on screen",
+  "planes: list streamlines  (grey) · tip: Not in 3D",
+  "planes: number 32/side  (1 to 128)  (grey) · tip: Not in 3D",
+  "planes: list velocity across the slice  (grey) · tip: Not in 3D",
+  "planes: list off  (grey) · tip: Not in 3D",
+  "planes: (o) Magnify  (grey) · tip: Not in 3D",
+  "planes: ( ) Point values  (grey) · tip: Not in 3D",
+  "planes: ( ) Exact cell averages  (grey) · tip: Not in 3D",
+  "a close-up's planes: [x] arrows  (grey) · tip: Not in 3D",
+  "a close-up's planes: list x (normal)  (grey) · tip: Not in a close-up",
+  "a close-up's planes: number 16  (0 to 31)  (grey) · tip: Not in a close-up",
+  "a close-up's planes: slider  (grey) · tip: Not in a close-up",
+  "a close-up's planes: number 3 cells  (1 to 256)  (grey) · tip: Not on the planes",
+  "a close-up's planes: button Save options…  (grey) · tip: 3D is saved as on screen",
+  "a close-up's planes: button Go to the void's centre  (grey) · tip: Not in a close-up",
+  "a close-up's planes: list streamlines  (grey) · tip: Not in 3D",
+  "a close-up's planes: number 32/side  (1 to 128)  (grey) · tip: Not in 3D",
+  "a close-up's planes: list velocity across the slice  (grey) · tip: Not in 3D",
+  "a close-up's planes: list off  (grey) · tip: Not in 3D",
+  "a close-up's planes: (o) Magnify  (grey) · tip: Not in 3D",
+  "a close-up's planes: ( ) Point values  (grey) · tip: Not in 3D",
+  "a close-up's planes: ( ) Exact cell averages  (grey) · tip: Not in 3D",
+  "the density's volume: list x (normal)  (grey) · tip: Not in a volume",
+  "the density's volume: number 16  (0 to 31)  (grey) · tip: Not in a volume",
+  "the density's volume: slider  (grey) · tip: Not in a volume",
+  "the density's volume: number 3 cells  (1 to 256)  (grey) · tip: Not in a volume",
+  "the density's volume: button Save options…  (grey) · tip: 3D is saved as on screen",
+  "the density's volume: list whole cube  (grey) · tip: Not in a volume",
+  "the density's volume: number 0 % clipped each end  (0 to 20)  (grey) · tip: Not in a volume",
+  "the density's volume: number 3 Mpc  (0 to 100)  (grey) · tip: Not in a volume",
+  "the density's volume: button Show the smoothed density  (grey) · tip: Not in a volume",
+  "the density's volume: button Go to the void's centre  (grey) · tip: Not in a volume",
+  "the density's volume: list streamlines  (grey) · tip: Not in 3D",
+  "the density's volume: number 32/side  (1 to 128)  (grey) · tip: Not in 3D",
+  "the density's volume: list velocity across the slice  (grey) · tip: Not in 3D",
+  "the density's volume: list off  (grey) · tip: Not in 3D",
+  "the density's volume: (o) Magnify  (grey) · tip: Not in 3D",
+  "the density's volume: ( ) Point values  (grey) · tip: Not in 3D",
+  "the density's volume: ( ) Exact cell averages  (grey) · tip: Not in 3D"
+ ]
+}

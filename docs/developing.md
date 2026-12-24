@@ -7,11 +7,12 @@
 | `src/` | The C++ programs: `DTFE.cpp` and `main.cpp`, the tessellation and deposits in `CGAL_triangulation/`, partitioned runs in `dtfe/`, readers in `io/`, the memory planner in `auto_tune/` |
 | `metal/` | The Metal GPU kernels (Apple Silicon) |
 | `python/dtfelib/` | The Python package: loaders (`FieldSet`, `PointPlane`, `PointStack`), the point server client (`Estimator`), what the figure scripts share; `dtfelib.lamina` runs `./lamina` |
-| `src/analysis/` | `./lamina` (C++20): voids and extrema, the analysis tables, slice stacks, coarse copies, image planes, merges, and the app's data side |
+| `src/analysis/` | `./lamina` (C++20): voids and extrema, the analysis tables, slice stacks, coarse copies, hi-res slices, merges, and the app's data side |
 | `src/app/` | `./lamina-app`, the desktop app (Qt 6) |
 | `python/plot/` | The figure scripts (they draw `./lamina`'s tables); `python/analyze.py` runs them |
-| `tests/reference/gui/` | The old Python launcher, kept frozen as the reference the app's parity tests compare with |
-| `tests/oracle/` | The old Python analysis (`dtfelib` modules) and the launcher's `void_outlines.py`, the reference `./lamina`'s tests compare with; `tests/_harness.py` adds them to `dtfelib` |
+| `tests/reference/gui/` | The old Python launcher, kept frozen as the reference for what reaches a run: commands, settings, files, estimates |
+| `tests/golden/app/` | The app's texts, menus and order of rows as the tests see them; `tests/write_app_golden.sh` writes them again |
+| `tests/oracle/` | The old Python analysis (`dtfelib` modules) and the old launcher's `void_outlines.py`, the reference `./lamina`'s tests compare with; `tests/_harness.py` adds them to `dtfelib` |
 | `scripts/` | Install scripts and the IllustrisTNG batch drivers |
 | `tests/` | The test suites; `tests/dev/` holds the local tools CI does not run |
 | `third_party/` | r3d (exact polyhedron clipping) and metal-cpp |
@@ -49,12 +50,32 @@ rebuilds the programs for the CPU. `tests/dev/battery.sh` runs CI's stages plus 
   binary with the same command and `cmp` every output, on the CPU and the GPU, single and double, one domain and
   split.
 - **The deposit loops and the Metal kernels are timed before and after an edit**, old and new binary alternating on
-  an idle machine (`LAMINA_GPU_TIMING=1` on the GPU).
+  an idle computer (`LAMINA_GPU_TIMING=1` on the GPU).
 - **Kernels and hosts share their parameter blocks** (`ps_kernel_params.h`, `dtfe_deposit_params.h`): plain C++
   that is also valid Metal, the layout pinned by `static_assert`s.
 - **Environment variables go through `src/env_knobs.h`**, one rule for every variable.
 - **What the docs name exists:** `tests/docs_drift_check.py` checks every option, variable and knob that the README
   and `docs/` name against the code, and the knob tables' defaults against the scripts.
+- **No typed number of time, speed, memory or disk in the app's texts**, and one name for each thing:
+  `tests/app_words_check.py`.
+
+## How Explore reads its grids
+
+- An x-plane is one block of a grid file, a y- or z-plane a pass over all of it. So Explore opens an output on an x-plane,
+  loads the grid whole in the background, and shows a plane of the coarse copy meanwhile. It reads z-planes from a
+  fast-read copy where there is one.
+- While nothing else is asked for it works ahead, in memory: the output's other grids, the planes beside the one
+  shown, the whole-cube colour ranges, and then the critical points and the voids. This never changes a map.
+- A map whose whole-cube range is not known yet is drawn in provisional colours first. Contours are traced coarsely first.
+- When a job starts, and when macOS warns that memory is short, Explore lets go of what it keeps.
+- `$LAMINA_CACHE_DIR/explore` keeps the colour ranges, the snapshots' header values and what was learnt of each disk;
+  `$LAMINA_CACHE_DIR/flow` keeps the block-averaged velocity grids of the flow lines, the least recently used going first.
+- Flow lines move with dx/da = v / (a² H(a)), linear in a between the snapshots and trilinear in space
+  (`src/analysis/explore_flow.cc`).
+- The grid's tetrahedra often give several critical points for one place. `lamina critical` flags the extra ones
+  (`split`) and Explore leaves them out; an extremum of persistence 0.1 or more always stays.
+- On Linux the passes over the velocity grid may run on a GPU that Qt can use, where that is measured faster; on macOS
+  only with `LAMINA_GPU_SUMS`. `lamina-app --gpu-check` compares the two.
 
 ## Developer switches
 
@@ -65,7 +86,7 @@ Tuning and diagnostic variables of the programs, for comparisons and profiling; 
 |---|---|---|
 | `LAMINA_CACHED_PARTITION_GB` | PS-DTFE `--grid-window` runs whose partitions all come from the tessellation cache: the most the memory gate books per partition in flight, in GB (the tuner's figure is a build's, far larger) | the tuner's |
 | `LAMINA_AUTO_MINN` | PS-DTFE: below this many particles one domain unless a split is clearly faster | 2e6 |
-| `LAMINA_AUTO_PTS_N`, `LAMINA_AUTO_PTS_VEL_GRAD`, `LAMINA_AUTO_PTS_BOXMEAN` | the points the auto-tuner budgets for, their velocity gradients, their streams over the whole box | the file's |
+| `LAMINA_AUTO_PTS_N`, `LAMINA_AUTO_PTS_VEL_GRAD`, `LAMINA_AUTO_PTS_BOXMEAN` | the points the auto-tuner budgets for and `--list-outputs` counts, their velocity gradients, their streams over the whole box | the file's |
 | `LAMINA_DEPOSIT_THREADS`, `LAMINA_PTS_THREADS` | threads of a partition's CPU deposit, of the point evaluation | the cores left |
 | `LAMINA_WALK_THREADS` | PS-DTFE GPU deposit: threads of the walk that extracts a partition's tetrahedra for the GPU (`1`: one thread; the records are the same bytes at any count) | the partition's cores |
 | `LAMINA_GPU_SLOTS` | PS-DTFE `--gpu-share live`: the most partitions on the GPU path at once; a partition that finds them taken deposits on the CPU | 2 |
@@ -75,7 +96,7 @@ Tuning and diagnostic variables of the programs, for comparisons and profiling; 
 | `LAMINA_PARTICLE_STORE_SAMPLE` | PS-DTFE: about how many particles stand for all of them in the plans of a run with the particle store | 16000000 |
 | `LAMINA_DEPOSIT_SLABS`, `LAMINA_DEPOSIT_NSLABS` | PS-DTFE's CPU deposit in slabs along x (`1` forces, `0` forbids); their number | automatic |
 | `LAMINA_SWEEP_TASK` | standard DTFE's sweep: about how many particles a task tessellates (the same grids to rounding) | 200000 |
-| `LAMINA_SWEEP_WRITE` | standard DTFE's sweep: `0` keeps its grids in memory and writes them at the end (the same bytes) | writes as it goes |
+| `LAMINA_SWEEP_WRITE` | standard DTFE's sweep and PS-DTFE's lattice cells: `0` keeps their grids in memory and writes them at the end (the same bytes) | writes as it goes |
 | `LAMINA_TRIANGULATION_THREADS` | forces the parallel insert with this many threads (`1`: sequential) | the rule |
 | `LAMINA_OVERLAP` | the look-ahead: `1` forces it, `0` forbids it | with a GPU deposit |
 | `LAMINA_GPU_ITEMS` | `0`: the GPU's per-tetrahedron kernels instead of the item kernels (for comparisons) | on |
@@ -86,7 +107,7 @@ Tuning and diagnostic variables of the programs, for comparisons and profiling; 
 | `LAMINA_WINDOW_LOAD_PROFILE` | `1`: the stage times of a `--grid-window` run's cache load | off |
 | `LAMINA_MASS_AUDIT` | `1`: PS-DTFE prints its deposit's mass bookkeeping per pass and per run (stderr; changes no output) | off |
 | `LAMINA_FACE_CHECK` | `1`: standard DTFE compares the face gradient with the per-tetrahedron one, one `FACE-CHECK` line per sub-domain | off |
-| `LAMINA_FLAT_MESH` | `0`: Explore's point values reload the partitions' cached tessellations instead of mapping their flat meshes (`--flat-mesh`; the same answers) | 1 |
+| `LAMINA_FLAT_MESH` | `0`: Explore's point values reload the partitions' cached tessellations instead of mapping their compact copies (`--flat-mesh`; the same answers) | 1 |
 | `LAMINA_RANGE_TIMES`, `LAMINA_CONTOUR_TIMES` | `1`: Explore prints the stage times of each whole-cube colour range and of each map's contour lines (stderr; changes no output) | off |
 | `LAMINA_MAP_TIMES` | `1`: Explore prints for each map it makes the ms of its plane and of its picture (stderr; changes no output) | off |
 | `LAMINA_QT_STROKES` | `1`: Explore's contour lines are filled by Qt's painter, not by the app's own filler (slower; the same pixels, but dashed lines start their dashes afresh where they come back into the picture) | off |
@@ -95,11 +116,32 @@ Tuning and diagnostic variables of the programs, for comparisons and profiling; 
 | `LAMINA_DIRECT_SMOOTH` | where Explore's 3D smoothing goes over every cell, it sums the neighbours up to this width in cells and uses Fourier transforms above it; `0`: always transforms (the same map to 1e-6 of each cell) | 7 on ARM (arm64), else 3.5 |
 | `LAMINA_TIMING` | `1`: `./lamina voids` (and the tools that build catalogues) prints the seconds of each stage, `timing <stage> <s>` on stderr (changes no output) | off |
 
+The app's own (a switch is off unless the default says otherwise):
+
+| variable | effect | default |
+|---|---|---|
+| `LAMINA_NO_PRELOAD`, `LAMINA_NO_GRID_AHEAD`, `LAMINA_NO_RANGE_AHEAD`, `LAMINA_NO_OVERLAYS_AHEAD` | `1`: no planes, grids, colour ranges, or critical points and voids made ahead | off |
+| `LAMINA_NO_DERIVED_CUBE`, `LAMINA_NO_DERIVED_LOAD` | `1`: a field computed from the velocity is not kept for the whole box; does not load the velocity grid whole | off |
+| `LAMINA_NO_PROVISIONAL`, `LAMINA_NO_QUICK_LINES` | `1`: a map waits for its colour range; contours are traced once, at the screen's detail | off |
+| `LAMINA_NO_MAP_AGAIN`, `LAMINA_NO_RECOLOUR`, `LAMINA_NO_GRID_MEMO`, `LAMINA_NO_STROKE_THREAD` | `1`: each change makes the map afresh; new colours too; the figure grid all its panels; contour lines are stroked on the screen's thread | off |
+| `LAMINA_NO_MMAP`, `LAMINA_NO_BRICKS`, `LAMINA_NO_PLANE_GATHER`, `LAMINA_NO_BLOCK_READS`, `LAMINA_NO_RANGE_FFT` | `1`: a private copy of the grid instead of the mapped file; no fast-read copies; no z-planes gathered from the file cache; the flow lines read whole files; the ranges of smoothed planes by direct sums | off |
+| `LAMINA_NO_KEPT_RANGES`, `LAMINA_NO_VALUE_MEMORY`, `LAMINA_NO_DISK_MEMORY` | `1`: colour ranges, header values, the disks' speeds are neither kept between sessions nor read | off |
+| `LAMINA_SLOW_DISK` | `1`: every disk counts as slow (only the velocity grid is loaded ahead), `0`: none | measured |
+| `LAMINA_GPU_SUMS` | the velocity's derivatives on the GPU: `auto`, `always` or `never` (as `LAMINA_NO_GPU_SUMS=1`) | `never` on macOS, else `auto` |
+| `LAMINA_GPU_SUMS_GB`, `LAMINA_GPU_TIMES` | the GPU memory for them, in GB; `1` prints each pass's time | a quarter of the RAM, 60% of a card's own; off |
+| `LAMINA_BACKGROUND`, `LAMINA_NO_BACKGROUND_QOS` | macOS: `1`: `lamina` runs at the utility class, as Explore starts its searches ahead; `1`: the app's work ahead stays at the app's class | off |
+| `LAMINA_FLOW_N` | the cells a side of the flow lines' quick grid | 256 |
+| `LAMINA_PAINT_TIMES` | `1` prints each overlay's drawing time | off |
+| `LAMINA_NATIVE_FIGURES` | `0`: `python/plot/plot_explore_figure.py` draws *Save image…* | on |
+| `LAMINA_NO_PROGRAM_BUILD` | `1`: `scripts/gui.sh` does not rebuild `./PS-DTFE` and `./DTFE` when they are older than `./lamina` | off |
+
 Test hooks, set only by the suites: `LAMINA_TEST_EXACT_R3D=1` (the exact deposit clips with r3d instead of the projection),
 `LAMINA_TEST_LATTICE_TETS=1` (curved cells are cut tetrahedron by tetrahedron, not face by face),
 `LAMINA_TEST_NO_WINDOW_CROP=1` (each partition keeps the whole `--grid-window`), `LAMINA_TEST_CHECK_WINDOW_CROP`,
 `LAMINA_TEST_WALK`, `LAMINA_TEST_DEGREES` and `LAMINA_TEST_FX_BOUNDS` (internal consistency checks), `LAMINA_GPU_FAULT_AT`
-(a simulated GPU fault), `LAMINA_KEEP_TESS_FREE` (the share of the disk `keep-tessellation` leaves free).
+(a simulated GPU fault), `LAMINA_KEEP_TESS_FREE` (the share of the disk the tessellation kept for Explore leaves free),
+`LAMINA_TEST_CACHE_FREE` (the bytes the tessellation cache's disk is taken to have free) and `LAMINA_TEST_CACHE_HOLD_S` (the
+seconds between a compact copy's claim of its room and its writing).
 
 ## Upstream
 

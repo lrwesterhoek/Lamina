@@ -11,6 +11,7 @@
 // <folder>/gadget4/...              with --code gadget4
 // <folder>/cluster.json             the cluster in the zoom and in its parent ('--report')
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <filesystem>
@@ -29,10 +30,13 @@
 #include "halo_so.h"
 #include "h5util.h"
 #include "keep_awake.h"
+#include "plan_lines.h"
 #include "run_layout.h"
+#include "run_times.h"
 #include "spectral.h"
 #include "theory.h"
 #include "tools.h"
+#include "tess_cache.h"
 #include "treepm.h"
 #include "util.h"
 #include "zoom_ics.h"
@@ -42,7 +46,7 @@ namespace lamina {
 namespace {
 
 namespace fs = std::filesystem;
-void say(const std::string& s) { std::cerr << s << std::endl; }
+const RunLines say;
 
 constexpr double kOb = 0.0486, kNs = 0.9667;     // lamina twin's (they shape the power beyond the parent's)
 constexpr int kExitTimeLimit = 75;               // stopped at a batch job's time limit with a restart file
@@ -492,6 +496,8 @@ struct Options {
     bool list = false, as_json = false, ics_only = false, write_only = false, resume = false, report = false;
 };
 
+times::Timing zoom_work(double particles, int mesh, double z) { return times::simulation("zoom, tree", particles, mesh, z); }
+
 // the run itself: from the initial conditions, or from the restart file
 int evolve(const fs::path& root, const json::object& z, const Options& o, bool resume) {
     TreeRun r;
@@ -513,10 +519,21 @@ int evolve(const fs::path& root, const json::object& z, const Options& o, bool r
     const double left = batch_job::seconds_left();
     if (left > 0.) r.stop_after = std::max(60., left - (o.time_reserve > 0. ? 60. * o.time_reserve : std::max(300., 0.02 * left)));
     mind_the_power(say);
+    const auto t0 = std::chrono::steady_clock::now();
+    const auto cost = server_cost(r.ics.string(), false);
+    auto work = zoom_work(cost ? double(cost->particles) : 0, r.force.mesh, 1. / r.out_a.back() - 1.);
+    bool on_gpu = false;
+    r.on_gpu = &on_gpu;
     if (!run_treepm(r, say)) {
         say("lamina zoom: stopped before the job's time limit; 'lamina zoom " + root.string() + " --continue' goes on");
         return kExitTimeLimit;
     }
+    if (!resume && cost) {
+        work.engine = on_gpu ? "CPU + GPU" : "CPU";
+        work.seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count(), work.peak_gb = times::own_peak_gb();
+        times::record(work);
+    }
+    say("lamina zoom: done; snapshots in " + (root / "output").string() + peak_memory());
     try {
         report(root, -1, false);
     } catch (const std::exception& e) {      // (the run is done all the same)
@@ -534,37 +551,39 @@ int run_zoom(int argc, char** argv) {
         "lamina zoom <twin folder> --list\n"
         "lamina zoom <twin folder> --halo N [--refine 4] [-o FOLDER] [--redshifts LIST]\n"
         "lamina zoom <zoom folder> --continue | --report\n\n"
-        "A cluster of a lattice twin ('lamina twin') simulated again with 2, 4 or 8 times the particles per axis: its "
-        "particles are traced back to the twin's lattice, that region is refined with the small-scale waves it can now "
-        "hold, the rest of the box goes into ever larger particles, and the built-in tree solver runs it.\n\nOptions");
+        "A cluster of a twin ('lamina twin') simulated again with 2, 4 or 8 times the particles per axis, in the same "
+        "surroundings.\n\n"
+        "Options");
     opts.add_options()("help,h", "this help")
         ("list", po::bool_switch(&o.list), "the twin's most massive clusters: number, mass, radius, place")
         ("number", po::value(&o.number), "how many clusters to list (default 20)")
-        ("snapshot", po::value(&o.snapshot), "the twin's snapshot to find clusters in, by number (default: the one closest to z = 0); with --report the zoom's")
+        ("snapshot", po::value(&o.snapshot), "find clusters in this snapshot of the twin (default: closest to z = 0); --report: "
+                                             "of the zoom")
         ("halo", po::value(&o.halo), "zoom in on this cluster of the list (1: the most massive)")
-        ("mass", po::value(&o.mass), "zoom in on the cluster whose M200c is closest to this, in Msun")
-        ("at", po::value(&o.at), "zoom in on a place, x,y,z in Mpc/h (a void, a filament), with --radius")
+        ("mass", po::value(&o.mass), "zoom in on the cluster whose M200c in Msun is closest to this")
+        ("at", po::value(&o.at), "zoom in on a place, x,y,z in Mpc/h, with --radius")
         ("radius", po::value(&o.radius), "refine all matter that ends within this distance, in Mpc/h (default: --trace)")
         ("trace", po::value(&o.trace), "the same in R200c of the cluster (default 5)")
         ("refine", po::value(&o.refine), "times the twin's particles per axis: 2, 4 (default) or 8")
         ("redshifts", po::value(&o.redshifts), "output redshifts, comma separated (default 0)")
         ("out,o", po::value(&o.out), "the zoom's folder (default beside the twin: <twin folder>-zoom-halo<N>-<refine>x)")
         ("softening", po::value(&o.soft), "comoving softening in mean spacings of each kind of particle (default 1/60)")
-        ("mesh", po::value(&o.mesh), "cells a side of the mesh for the smooth part of gravity (default: by size)")
+        ("mesh", po::value(&o.mesh), "the gravity mesh's cells a side (default: by size)")
         ("zoom-seed", po::value(&o.seed), "the seed of the added small-scale waves (default 1)")
-        ("code", po::value(&o.code), "tree (default, built in) or gadget4 (writes Gadget-4's settings and run_zoom.sh, runs nothing)")
+        ("code", po::value(&o.code), "tree (default, built in) or gadget4 (writes its settings and run_zoom.sh, runs nothing)")
         ("ics-only", po::bool_switch(&o.ics_only), "make the initial conditions, do not run them")
         ("write-only", po::bool_switch(&o.write_only), "say what the zoom would take, write nothing")
         ("continue", po::bool_switch(&o.resume), "go on with a run that stopped, from its restart file")
-        ("restart-minutes", po::value(&o.restart_minutes), "minutes between restart files (default 30; 0: only with each output and at a batch job's time limit)")
-        ("report", po::bool_switch(&o.report), "the cluster in the zoom's last snapshot beside the parent's: mass, radius, profile, "
-                                               "how close larger particles come (also in cluster.json)")
+        ("restart-minutes", po::value(&o.restart_minutes), "minutes between restart files (default 30; 0: only with each output)")
+        ("report", po::bool_switch(&o.report), "the cluster in the zoom's last snapshot beside the parent's (also in "
+                                               "cluster.json)")
         ("json", po::bool_switch(&o.as_json), "print --list and --report as JSON")
-        ("threads", po::value(&o.threads), "threads (default: the CPUs this machine or batch job gives)");
+        ("verbose", kVerboseHelp)
+        ("threads", po::value(&o.threads), "threads (default: the CPUs of this computer or batch job)");
     po::options_description hidden;
     hidden.add_options()("path", po::value(&o.folder))
         ("grow", po::value(&o.grow), "parent sites added around the traced ones (default 2)")
-        ("pad", po::value(&o.pad), "each kind of particle fills a shell at least this many of its own sides thick (default 6)")
+        ("pad", po::value(&o.pad), "the least thickness of each particle kind's shell, in its own sides (default 6)")
         ("coarsest", po::value(&o.coarsest), "the largest particles' side in parent spacings, a power of 2")
         ("eta", po::value(&o.eta), "the time steps: sqrt(2 eta softening / acceleration) (default 0.025)")
         ("max-step", po::value(&o.max_step), "the longest step in ln a (default 0.03)")
@@ -580,6 +599,7 @@ int run_zoom(int argc, char** argv) {
         std::cout << opts << std::endl;
         return 0;
     }
+    if (vm.count("verbose")) verbose_output() = true;
     if (o.folder.empty()) {
         std::cerr << "lamina zoom: error: give a twin's folder (or a zoom's, with --continue or --report)" << std::endl;
         return 2;
@@ -621,7 +641,7 @@ int run_zoom(int argc, char** argv) {
         const std::vector<double> zs = redshift_list(o.redshifts);
         if (const auto t = h5_attr(parent_ics.string(), "Header", "Time"); t && !t->empty())
             for (double z : zs)
-                if (1. / (1. + z) < t->at(0) * (1. - 1e-6)) throw std::runtime_error("--redshifts: the zoom starts at z = " + gn(1. / t->at(0) - 1., 4) + ", as its parent");
+                if (1. / (1. + z) < t->at(0) * (1. - 1e-6)) throw std::runtime_error("the zoom starts at z = " + gn(1. / t->at(0) - 1., 4) + ": give lower redshifts");
         if (o.code != "tree" && o.code != "gadget4") throw std::runtime_error("--code takes tree or gadget4");
         if (o.number < 1) throw std::runtime_error("--number takes 1 or more");
         if (!(o.soft > 0. && o.soft <= 0.2)) throw std::runtime_error("--softening takes a fraction of the particle spacing, up to 0.2");
@@ -687,7 +707,7 @@ int run_zoom(int argc, char** argv) {
         p.omega_l = universe.omega_l;
         if (o.code == "gadget4" && (!universe.de.lambda() || p.omega_l == 0.))
             throw std::runtime_error("the parent's dark energy is not Gadget-4's cosmological constant: use the built-in solver (--code tree)");
-        if (radius > 0.25 * p.box) throw std::runtime_error("the region would reach over half the box");
+        if (radius > 0.25 * p.box) throw std::runtime_error(std::string("the region would span over half the box: ") + (cluster ? "choose another cluster" : "lower --radius"));
         ZoomLevels levels;
         levels.refine = o.refine, levels.pad = o.pad, levels.coarsest = o.coarsest ? o.coarsest : zoom_coarsest(p.n);
         std::vector<int64_t> sites = traced_sites(snapshot, p, centre, radius);
@@ -704,31 +724,44 @@ int run_zoom(int argc, char** argv) {
         if (mesh < 32 || mesh > 4096 || mesh % 2) throw std::runtime_error("--mesh takes an even number from 32 to 4096");
         const double extent = double(*std::max_element(region.size.begin(), region.size.end())) * p.spacing();
 
+        if (!o.write_only) say(version_line());
         if (cluster) {
             say("lamina zoom: cluster " + std::to_string(rank) + " of " + snapshot.string() + " (z = " + gn(1. / time_of(snapshot) - 1., 3) + "): M200c " +
                 msun(cluster->m200, hubble) + " Msun, R200c " + gn(cluster->r200 / hubble, 3) + " Mpc, " + std::to_string(std::llround(cluster->m200 / p.site_mass)) + " particles inside");
-            if (cluster->m200 / p.site_mass < 500.)
-                say("  WARNING: below about 500 particles in the parent the region a cluster forms from is not well known (Onorbe et al. 2014)");
         } else {
             say("lamina zoom: the matter that ends within " + gn(radius) + " Mpc/h of (" + gn(centre[0]) + ", " + gn(centre[1]) + ", " + gn(centre[2]) + ") Mpc/h");
         }
-        say("  " + std::to_string(sites.size()) + " parent particles end within " + gn(radius / hubble, 3) + " Mpc; the region refined holds " + std::to_string(region.sites) +
+        say.detail("  " + std::to_string(sites.size()) + kZoomSites + gn(radius / hubble, 3) + " Mpc; the region refined holds " + std::to_string(region.sites) +
             " parent sites, " + gn(extent / hubble, 3) + " Mpc across at the start");
         std::string kinds;
-        for (size_t k = 1; k < 6; ++k)
-            if (!tiles.type[k].empty())
-                kinds += (kinds.empty() ? "" : ", ") + std::to_string(tiles.type[k].size()) + (k == 1 ? " fine" : k < 5 ? " of " + gn(std::pow(double(tiles.side[k]), 3)) + " times their mass" : " larger still");
-        say("  particles: " + kinds + "; the finest " + msun(hm, hubble) + " Msun" +
-            (cluster ? ", about " + round_count(cluster->m200 / hm) + " of them inside R200c" : std::string()) + ", softening " + gn(1e3 * o.soft * p.spacing() / o.refine / hubble, 3) + " kpc");
-        const double gb = treepm_memory_gb(np, mesh), ram = physical_memory_bytes() / 1e9, ics_gb = zoom_ics_memory_gb(p.n, region, levels, np);
-        say("  memory: about " + gn(ics_gb, 2) + " GB for the initial conditions, " + gn(gb, 2) + " GB for the run" + (ram > 0. ? ", of this machine's " + gn(ram, 3) + " GB" : std::string()) + "; a snapshot takes " + gn(1e-9 * np * kSnapshotBytes, 2) + " GB");
-        if (ram > 0. && std::max(gb, ics_gb) > 0.9 * ram) say("  WARNING: that is more than this machine's memory: a smaller --refine or --trace");
-        if (o.write_only) return 0;
+        size_t coarser = 0;
+        for (size_t k = 2; k < 6; ++k)
+            if (const size_t n = tiles.type[k].size()) coarser += n, kinds += ", " + std::to_string(n) + (k < 5 ? " of " + gn(std::pow(double(tiles.side[k]), 3)) + " times their mass" : " larger still");
+        const std::string fine = "  particles: " + std::to_string(tiles.type[1].size()) + " fine (" + msun(hm, hubble) + " Msun" + (cluster ? ", about " + round_count(cluster->m200 / hm) + " inside R200c)" : ")"),
+                          soft = "; softening " + gn(1e3 * o.soft * p.spacing() / o.refine / hubble, 3) + " kpc";
+        const double gb = treepm_memory_gb(np, mesh), ram = physical_memory_bytes() / gb::kMemory, ics_gb = zoom_ics_memory_gb(p.n, region, levels, np);
+        const double need = 1e-9 * np * (kIcsBytes + kSnapshotBytes * double(zs.size()) + (o.code == "tree" ? 2. * kRestartBytes : 0.));
+        say(plan_lines::memory(std::max(gb, ics_gb), ram) + "; disk: " + gn(need, 3) + " GB in all, " +
+            gn(1e-9 * np * kSnapshotBytes, 3) + " GB a snapshot");
+        if (o.code == "tree" && !o.ics_only)
+            if (const auto t = times::expect(zoom_work(np, mesh, *std::min_element(zs.begin(), zs.end())))) say("  time: " + times::about(*t));
+        if (!o.ics_only) say(plan_lines::mesh(mesh));
+        say(fine + (coarser ? ", " + std::to_string(coarser) + " coarser" : "") + soft, fine + kinds + soft);
+        if (ram > 0. && std::max(gb, ics_gb) > 0.9 * ram) say("  WARNING: more than this computer's memory: a smaller --refine or --trace");
+        else if (const std::string w = plan_lines::little_free(std::max(gb, ics_gb)); !w.empty()) say(w);
+        if (cluster && cluster->m200 / p.site_mass < 500.)
+            say("  WARNING: under 500 parent particles within R200c: the region it forms from is uncertain");
 
         // ---- the folder
         const std::string name = rank ? "halo" + std::to_string(rank) : "x" + gn(centre[0]) + "_y" + gn(centre[1]) + "_z" + gn(centre[2]);
         const fs::path dir = o.out.empty() ? fs::path(root.string() + "-zoom-" + name + "-" + std::to_string(o.refine) + "x")
                                            : folder(o.out);
+        const double room = disk_free_bytes(nearest_folder(dir.string())) / 1e9;
+        const bool full = room > 0. && room < need;
+        if (o.write_only) {
+            if (full) say("  WARNING: only " + gn(room, 3) + " GB free on that disk: fewer --redshifts or another folder");
+            return 0;
+        }
         if (dir == root) throw std::runtime_error("the zoom needs a folder of its own");
         std::optional<runs::FolderHold> hold;
         if (fs::is_directory(dir)) hold.emplace(dir.string(), "lamina zoom");       // (a run that is going there is no stopped one)
@@ -745,12 +778,10 @@ int run_zoom(int argc, char** argv) {
             for (size_t d = 0; d < 3; ++d) same = same && std::abs(json_num(t.at("x_mpc_h").as_array().at(d)) - centre[d]) < 1e-6;
             if (!same) throw std::runtime_error(dir.string() + " holds another zoom: another folder with -o, or delete it");
         }
+        if (full) throw std::runtime_error(dir.string() + " has " + gn(room, 3) + " GB free; this zoom needs about " + gn(need, 3) + " GB");
         fs::create_directories(dir / "ics");
         fs::create_directories(dir / "output");
         if (!hold) hold.emplace(dir.string(), "lamina zoom");
-        const double need = 1e-9 * np * (kIcsBytes + kSnapshotBytes * double(zs.size()) + (o.code == "tree" ? 2. * kRestartBytes : 0.));
-        if (const double room = disk_free_bytes(dir.string()) / 1e9; room > 0. && room < need)
-            throw std::runtime_error("the disk of " + dir.string() + " has " + gn(room, 3) + " GB free; the zoom takes about " + gn(need, 3));
 
         ZoomIcs how;
         how.out = dir / "ics" / "ics.hdf5";
@@ -762,7 +793,7 @@ int run_zoom(int argc, char** argv) {
             std::sort(how.core.begin(), how.core.end());
         }
         const ZoomIcsInfo info = write_zoom_ics(p, region, tiles, how, say);
-        say("  initial conditions: " + how.out.string() + "; rms displacement " + gn(1e3 * info.rms_parent, 3) + " kpc/h of the parent's waves and " +
+        say("  initial conditions: " + how.out.string(), "  initial conditions: " + how.out.string() + "; rms displacement " + gn(1e3 * info.rms_parent, 3) + " kpc/h of the parent's waves and " +
             gn(1e3 * info.rms_small, 3) + " kpc/h of the added ones");
 
         json::object z;

@@ -16,6 +16,7 @@
 #include "tools.h"
 #include "util.h"
 #include "../env_knobs.h"
+#include "../gb_units.h"
 
 namespace lamina {
 
@@ -206,7 +207,7 @@ int run_runs_list(int argc, char** argv) {
         rows.push_back({"   ", o->snap ? fmt_s("%03.0f", double(*o->snap)) : "", o->redshift ? "z = " + fmt_s("%.2f", *o->redshift) : "",
                         std::to_string(o->n) + (o->dim == 2 ? "²" : "³"), ex::method_label(*o),
                         (o->run && o->root.rfind(o->run->folder + "/", 0) == 0 ? o->root.substr(o->run->folder.size() + 1) : o->root),
-                        fmt_s("%.1f GB", double(ex::output_bytes(*o)) / 1e9)});
+                        gb::disk(double(ex::output_bytes(*o)))});
     }
     std::vector<size_t> w(rows[0].size(), 0);
     for (const auto& r : rows)

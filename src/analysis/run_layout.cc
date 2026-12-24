@@ -183,7 +183,7 @@ const char* kind_title(Kind k) {
         case Kind::box_set: return "Box sets";
         case Kind::quijote: return "Quijote";
         case Kind::other: return "Other simulations";
-        case Kind::custom: return "Custom snapshots";
+        case Kind::custom: return "Own files";
         case Kind::opened: return "Opened files";
     }
     return "";
@@ -196,7 +196,7 @@ const char* kind_name(Kind k) {
         case Kind::zoom: return "Cluster zoom";
         case Kind::box_set: return "Box of a set";
         case Kind::other: return "Other";
-        case Kind::custom: return "Custom snapshot";
+        case Kind::custom: return "Own file";
         case Kind::opened: return "Opened file";
         default: return kind_title(k);
     }
@@ -265,6 +265,12 @@ std::shared_ptr<Run> read_run(const std::string& folder_in) {
     }
     if (!tng_name(r->name, *r) && starts(r->name, "Quijote-")) r->kind = Kind::quijote;
     return r;
+}
+
+Kind kind_of(const std::string& path, const std::string& name) {
+    if (const std::string folder = marked_folder(path); !folder.empty()) return read_run(folder)->kind;
+    Run r;
+    return tng_name(name, r) ? Kind::tng : starts(name, "Quijote-") ? Kind::quijote : Kind::other;
 }
 
 std::string marked_folder(const std::string& path, const std::string& top_in) {
@@ -412,9 +418,18 @@ std::vector<double> cube_window(const std::vector<double>& w, double box, int64_
     return out;
 }
 
+std::string home_folder() {
+    const std::string dir = runlog::expand_user("~/Lamina");
+    std::error_code ec;
+    return fs::exists(dir + "/Makefile", ec) ? dir + "-data" : dir;
+}
+
 std::string new_run_folder(const std::string& data_root, const std::string& family, const std::string& name) {
     const std::string root = data_root.find_first_not_of(" \t") == std::string::npos ? "" : absolute(data_root);
-    if (root.empty() || !is_dir(root)) return jobs::custom_out_default() + "/" + name;
+    if (root.empty() || !is_dir(root)) {
+        const std::string mine = home_folder(), old = runlog::expand_user("~/DTFE-output");
+        return (is_dir(old + "/" + name) || (is_dir(old) && !is_dir(mine)) ? old : mine) + "/" + name;
+    }
     return lamina_in(root, family) + "/" + name;
 }
 
@@ -426,6 +441,21 @@ std::string grids_folder_of(const std::string& snapshot) {
     const std::string run = f.parent_path().parent_path().generic_string();
     if (marked_folder(run, run).empty()) return "";
     return snapdir(*read_run(run), *own);
+}
+
+std::string ics_file(const std::string& sim_folder) {
+    std::error_code ec;
+    const fs::path top = sim_folder;
+    for (const char* name : {"combined_ics.hdf5", "ics/combined_ics.hdf5", "ics.hdf5", "snap_ics.hdf5", "ics/ics.hdf5"})
+        if (fs::is_regular_file(top / name, ec)) return (top / name).generic_string();
+    for (const fs::path& dir : {top, top / "ics"}) {
+        std::vector<std::string> named;                 // (TNG300-3-Dark_ics.hdf5)
+        if (!fs::is_directory(dir, ec)) continue;
+        for (const auto& e : fs::directory_iterator(dir, ec))
+            if (const std::string n = e.path().filename().generic_string(); n.size() > 9 && n.compare(n.size() - 9, 9, "_ics.hdf5") == 0 && e.is_regular_file(ec)) named.push_back(e.path().generic_string());
+        if (!named.empty()) return *std::min_element(named.begin(), named.end());
+    }
+    return "";
 }
 
 std::vector<Found> search(const std::string& top_in, int depth, const std::function<bool(const std::string&)>& wanted) {
@@ -493,7 +523,7 @@ bool box_done(const std::string& dir, const std::vector<double>& redshifts, cons
 namespace {
 std::string hold_file(const std::string& folder) { return (fs::path(folder) / ".running").string(); }
 std::runtime_error in_use(const std::string& folder, const std::string& who) {
-    return std::runtime_error("a simulation is running in " + folder + (who.empty() ? "" : " (" + who + ")") + ": wait until it is done, or give another folder");
+    return std::runtime_error("A simulation is running in " + folder + (who.empty() ? "" : " (" + who + ")") + ": wait, or choose another folder");
 }
 }  // namespace
 

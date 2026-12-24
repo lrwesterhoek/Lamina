@@ -437,7 +437,7 @@ def _available_ram_bytes() -> int:
         try:
             v = float(env)
             if v > 0:
-                return int(v * 1e9)
+                return int(v * 2 ** 30)
         except ValueError:
             pass
     try:
@@ -570,8 +570,7 @@ class FieldSet:
         self.prefix = _PREFIX[self.method] if prefix is None else prefix
         if prefix is not None and not self._has_fields(prefix):
             raise FileNotFoundError(
-                f"no field grids with prefix {prefix!r} in {self.snapdir} "
-                f"(written with run_ps_dtfe.sh OUTPUT_PREFIX={prefix.rstrip('.')}?)")
+                f"no grids with prefix {prefix.rstrip('.')!r} in {self.snapdir}")
         self.meta = self._read_meta()
         self._grid_n: int | None = None
 
@@ -590,12 +589,11 @@ class FieldSet:
         if ps and dt:
             # both estimators on disk: default deterministically to PS-DTFE (the primary
             # estimator of this project) rather than erroring -- but say so, loudly.
-            print(f"[dtfelib] {self.snapdir.name}: both ps_output.* and output.* present; "
-                  "using method='ps' (pass --estimator dtfe to switch)")
+            print(f"{self.snapdir.name}: PS-DTFE and standard DTFE grids found, PS-DTFE taken")
             return "ps"
         if ps: return "ps"
         if dt: return "dtfe"
-        raise FileNotFoundError(f"no DTFE output fields (ps_output.*/output.*) in {self.snapdir}")
+        raise FileNotFoundError(f"no grids in {self.snapdir}")
 
     def _field_path(self, name: str) -> Path:
         if name not in FIELDS:
@@ -738,13 +736,9 @@ class FieldSet:
                 if not self._field_path(name).exists():
                     if not self.averaged:           # (the '_u' pass's face run: face_gradient read its run log)
                         raise FileNotFoundError(
-                            f"{self._field_path(name)}: the unaveraged pass of a face-gradient run writes no stream "
-                            f"average of {plain!r} (the binary writes it beside the '_a' grids only); a "
-                            "'--per-tet-gradient' run stores it under the plain name")
+                            f"{self._field_path(name)}: the stream average of {plain!r} comes with the volume-averaged grids only")
                     raise FileNotFoundError(
-                        f"{self._field_path(name)}: this face-gradient run wrote no stream average of {plain!r}; it is "
-                        f"written beside the mean flow's when {plain + '_a'!r} is asked (an older binary "
-                        "wrote the divergence alone, 'divergence_streams')")
+                        f"{self._field_path(name)}: this run has no stream average of {plain!r}: compute {plain + '_a'!r} again")
         if mean_field:
             if name not in MEAN_FIELD_NAMES:
                 raise ValueError(f"mean_field=True serves the velocity-gradient family {', '.join(MEAN_FIELD_NAMES)}; "
@@ -760,12 +754,9 @@ class FieldSet:
         if mode == "memmap":
             if factor is not None:
                 raise MemoryError(
-                    f"field {name!r} ({self.field_nbytes(name)/1e9:.1f} GB) exceeds the load "
-                    f"budget ({_load_budget_bytes()/1e9:.1f} GB) but needs the u-units factor "
-                    f"{float(factor):.4g} (z={self.meta.redshift:.2f}), which a read-only "
-                    f"memmap cannot carry. Use load_slice() for plot planes, iter_slabs() for "
-                    f"streaming access, scaled=False for raw u-units, or mode='ram' to force "
-                    f"an eager load.")
+                    f"field {name!r} ({self.field_nbytes(name) / 2 ** 30:.1f} GB) does not fit in the "
+                    f"{_load_budget_bytes() / 2 ** 30:.1f} GB set for loading: use load_slice() or iter_slabs(), "
+                    f"or force it with mode='ram'")
             return self._open_memmap(name)
         path = self._field_path(name)
         if not path.exists():
@@ -810,8 +801,8 @@ class FieldSet:
         vel = self.load("velocity", scaled=False, mode="memmap")          # raw u-units, never materialized whole
         peak = _fields.mean_field_peak_bytes(self.grid_n, wanted, vel.dtype.itemsize)
         if peak > _available_ram_bytes():
-            raise MemoryError(f"the mean-field {', '.join(wanted)} of a {self.grid_n}^3 grid needs ~{peak / 1e9:.1f} GB "
-                              f"(available {_available_ram_bytes() / 1e9:.1f} GB; LAMINA_PY_RAM_GB overrides the detection)")
+            raise MemoryError(f"the mean-field {', '.join(wanted)} of a {self.grid_n}^3 grid needs ~{peak / 2 ** 30:.1f} GB "
+                              f"({_available_ram_bytes() / 2 ** 30:.1f} GB free)")
         out = _fields.mean_field_derivatives(vel, self.meta.box_mpc, wanted)
         del vel
         return self._mean_field_scaled(out, wanted, single, scaled)
@@ -904,10 +895,8 @@ class FieldSet:
             return "physical"
         # neither convention: stale pre-overhaul grid; pick the closer one in log space but say so
         guess = "mean" if abs(np.log10(max(m, 1e-30))) < abs(np.log10(max(ratio, 1e-30))) else "physical"
-        print(f"[dtfelib] WARNING: {self.snapdir.name}: density grid mean {m:.3e} matches neither "
-              f"rho/rho_bar (~1) nor the physical mean ({self.meta.rho_bar:.3e}); this looks like a "
-              f"stale output of an older binary -- absolute values are unreliable, regenerate with the "
-              f"current binary. Proceeding as units='{guess}'.")
+        print(f"{self.snapdir.name}: the density's mean is {m:.3e}, not 1 or {self.meta.rho_bar:.3e}: compute this "
+              f"snapshot again (read here in units of '{guess}')")
         return guess
 
     def velocity_single_stream(self) -> np.ndarray:
@@ -1027,15 +1016,13 @@ class PointPlane:
             self.redshift = self._redshift_from_snapdir()
             if self.redshift is None:
                 self.redshift = float(self.side.get("redshift", 0.0))
-                print(f"[dtfelib] PointPlane: no combined_*.hdf5 next to {self.prefix.name}; "
-                      f"falling back to the plane sidecar's z={self.redshift:.3f} for the "
-                      f"velocity scaling -- pass redshift= if that is not this snapshot's z")
+                print(f"{self.prefix.name}: no snapshot beside it, z = {self.redshift:.3f} taken from the slice's own file")
         n_disk = Path(f"{self.prefix}.pts_den").stat().st_size // 8
         k = self.supersample
         if n_disk != self.planes * self.nv * k * self.nu * k:
             raise ValueError(
-                f"{self.prefix}.pts_den holds {n_disk} points but the sidecar describes "
-                f"{self.planes}x{self.nv * k}x{self.nu * k}; wrong plane file for this run?")
+                f"{self.prefix}.pts_den holds {n_disk} points, the slice has "
+                f"{self.planes}x{self.nv * k}x{self.nu * k}: wrong slice file for this run")
 
     def _redshift_from_snapdir(self) -> float | None:
         """This snapshot's redshift from its own combined_*.hdf5 (the prefix's directory)."""

@@ -20,11 +20,13 @@
 #include "../analysis/explore_contours.h"
 #include "../analysis/explore_data.h"
 #include "../analysis/explore_voids.h"
+#include "../analysis/presets3d.h"
 #include "../analysis/volume3d.h"
 #include "view3d_ui.h"
 
 class QCheckBox;
 class QComboBox;
+class QDoubleSpinBox;
 class QLabel;
 class QPushButton;
 class QSlider;
@@ -67,18 +69,34 @@ public:
 
     std::function<std::optional<Ctx3D>()> context;
     std::function<std::optional<VoidSource3D>()> voids;
+    std::function<void(bool)> want_voids;                 // a preset needs the void catalogue, ticked or not
+    // the initial conditions chosen for this output ('' its own) and the folders to look for them
+    std::function<std::pair<std::string, std::vector<std::string>>(const explore::OutputSet&)> ics;
     std::function<void(int64_t)> pick_void;               // inspect this row (the Overlays rows' inspector)
     std::function<std::string(int64_t, bool)> void_text;  // void_info(row, short)
+    std::function<void()> opening;                        // about to take the map's place (the figure grid leaves)
+    std::function<std::string()> void_state;              // why there are no voids to choose from ('' where there are)
+    std::function<void()> map_left;                       // the view takes the map's place
     std::function<void()> map_back;                       // the map drawn again (the view left)
+    std::function<void()> restyled;                       // another style or preset, a close-up begun or ended: other settings act on it
     std::function<void(const std::string&)> status;
 
     bool shown() const { return shown_; }
+    bool volume() const { return shown_ && volume_style(); }          // ... as a volume, not planes
+    bool closed_up() const { return shown_ && close_.has_value(); }
+    bool fits(const std::shared_ptr<const explore::OutputSet>& o) const;      // the preset chosen can be made of this output
+    bool preset_on() const { return shown_ && !preset().empty(); }    // ... of its own fields and colours
+    // the picture on screen: what it is of, a volume's detail (0: the planes); none before the first one
+    std::optional<std::pair<Ctx3D, int>> drawn() const;
+    std::vector<std::string> preset_drawn() const;        // its name, smoothing and void, for a file name; none: a field
     void show(bool on);
     void follow();                                        // the map changed: the planes / volume follow
     void sync();                                          // another output: a 2D one leaves the view
     void voids_changed();
+    void voids_noted();                                   // void_state may have changed
     static std::string applicable(const explore::OutputSet* o);   // '' when the view can show it
 
+    std::string preset() const;                           // the preset shown ('': the map's field)
     boost::json::object state() const;
     void restore_state(const boost::json::object& d);
     boost::json::object dump() const;
@@ -92,8 +110,21 @@ public:
 private:
     void build(QVBoxLayout* page);
     void buttons();
+    void preset_changed();
+    void list_presets(const std::shared_ptr<const explore::OutputSet>& o);     // which of them this output can show
+    void leave_preset();                                  // the map's field again (nothing asked for)
+    void own_look(bool keep);                             // the volume's settings outside the presets, kept or put back
+    bool left_behind() const;
+    explore::presets::Request preset_request(const std::shared_ptr<const explore::OutputSet>& o) const;
     void style_changed();
+    void planes_only(const Ctx3D& c, const std::string& why);
     void request();
+    bool under_way(const std::string& vkey) const;
+    void start(std::shared_ptr<struct Request3D> q);
+    void drop_request();
+    void say_nothing(const std::string& why, const struct Request3D& q);
+    std::string void_words() const;
+    bool closed_named() const;
     void served(uint64_t serial, std::shared_ptr<struct Result3D> r);
     void failed(uint64_t serial, const std::string& why, bool cancelled);
     void volume_shown();
@@ -105,16 +136,21 @@ private:
     QString value_text(double s) const;
     void tf_moved(QSlider* mover);
     void tf_default();
+    void tf_whole();
     void apply_tf();
     void shells(std::vector<std::pair<double, QColor>>& marks);
     void state_line();
+    void say(std::string t);
+    void title(const Ctx3D& c, const std::string& planes);
     void fill_list();
     void build_voids();
     void select(int64_t row);
-    void close_up(std::optional<int64_t> row);
+    bool close_up(std::optional<int64_t> row);
     void whole_box();
     void hover(double x, double y);
     std::pair<view3d::V3, view3d::V3> window(const explore::OutputSet& o) const;
+    // the derivative a volume is made with ("": none can be) and why it is not the map's
+    std::pair<std::string, std::string> derivative_for(const Ctx3D& c);
     std::pair<int, std::string> detail_for(const explore::OutputSet& o, const view3d::V3& lo, const view3d::V3& hi);
     bool volume_style() const;
 
@@ -122,13 +158,15 @@ private:
     View3D* v3_;
     QWidget* owner_;
     QPushButton *toggle_ = nullptr, *reset_ = nullptr, *default_ = nullptr, *close_btn_ = nullptr, *back_ = nullptr;
-    QComboBox *style_ = nullptr, *detail_ = nullptr, *void_ = nullptr;
+    QComboBox *preset_ = nullptr, *style_ = nullptr, *detail_ = nullptr, *void_ = nullptr;
     QCheckBox *persp_ = nullptr, *shade_ = nullptr;
     std::array<QCheckBox*, 3> axes_{};
     QSpinBox* plane_opacity_ = nullptr;
-    QWidget *planes_box_ = nullptr, *volume_box_ = nullptr;
+    QDoubleSpinBox* smoothing_ = nullptr;
+    QWidget *smoothing_box_ = nullptr, *planes_box_ = nullptr, *volume_box_ = nullptr;
     QSlider *lo_ = nullptr, *hi_ = nullptr, *opacity_ = nullptr;
     QLabel *lo_text_ = nullptr, *hi_text_ = nullptr, *opacity_text_ = nullptr, *state_ = nullptr, *gpu_ = nullptr;
+    QLabel* detail_label_ = nullptr;
     QTimer* ticker_ = nullptr;
 
     bool shown_ = false, refit_ = false;
@@ -138,6 +176,8 @@ private:
         int64_t row;
         view3d::V3 centre, lo, hi;
         double small = 0;                                  // its smallest radius (the drawn ellipsoid's c, else R_v)
+        std::string key;                                   // the catalogue 'row' is of
+        bool one = false;                                  // the window is the preset's own
     };
     std::optional<Close> close_;
     struct Tf {
@@ -145,6 +185,7 @@ private:
         double lo = 0, hi = 1;
     };
     std::optional<Tf> tf_;
+    std::map<std::string, std::pair<double, double>> ranges_;      // the volume's ranges set by hand, by field (Tf::of)
     std::shared_ptr<struct Result3D> res_;                // what is shown
     // the contour shells (choices 49-51): the plan drawn, and what a close-up's basin needs, kept per volume
     std::optional<explore::contours::ShellPlan> shells_;
@@ -157,12 +198,27 @@ private:
         std::map<double, std::shared_ptr<const explore::vol::BasinBlocks>> basins;   // per bound (null: none)
     } shell_cache_;
     bool shell_region_ = false;                           // the shells drawn within a close-up's basin
-    // the worker: one request at a time, the latest wins
+    // the worker: one request at a time, the latest wins; the next waits for the end of the one told to stop
     uint64_t serial_ = 0;
+    bool running_ = false;
+    std::shared_ptr<struct Request3D> waiting_;
     std::thread worker_;
     std::shared_ptr<explore::vol::Progress> progress_;
     std::shared_ptr<struct Request3D> inflight_;
     std::string list_key_;
+    std::shared_ptr<const explore::OutputSet> presets_of_;                    // what the menu's grey entries are for
+    std::string presets_ics_;
+    bool presets_listed_ = false;
+    std::string preset_was_;                              // the preset before the one chosen
+    int changed_to_ = -1;                                 // the entry just changed to (its 'activated' follows)
+    std::pair<std::string, bool> heavy_asked_;            // a skeleton beside a run: what was asked, and the answer
+    struct Look {
+        int opacity = 0;
+        bool shade = false;
+        std::optional<Tf> tf;
+    };
+    std::optional<Look> own_;                             // the map's field's settings, while a preset is shown
+    std::map<std::string, double> smooth_of_;             // a preset's smoothing where changed, Mpc
     bool busy_ = false;
     std::string style_note_, style_note_field_;   // why the view went to the Planes style by itself, and for which field
 };

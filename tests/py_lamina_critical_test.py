@@ -14,6 +14,7 @@ import json
 import math
 import os
 import subprocess
+import time
 from pathlib import Path
 
 import numpy as np
@@ -296,13 +297,24 @@ def t_fields_and_cache():
         assert res["persistence_unit"] == "nu" and all(
             res["points"][kd]["persistence"] == res["points"][kd]["persistence_nu"] for kd in KINDS), fld
         assert all(res["points"][kd]["count"] > 0 for kd in KINDS), fld
+        assert res["eig_unit"] == "unit of value per Mpc^2", (fld, res.get("eig_unit"))
     _, err = run(SNAP_R, "--field", "mass_flux_divergence", code=1)
     assert "has no mass_flux_divergence grid" in err, err
     _, err = run(SNAP_R, "--field", "streams", code=2)
+    # another file of the output's cells as the field's grid
+    own, _ = run(SNAP_R, "--field", "divergence", "--smooth-cells", "2.5")
+    other, _ = run(SNAP_R, "--field", "dispersion", "--smooth-cells", "2.5", "--grid", own["grid"])
+    assert other["points"] == own["points"] and other["grid"] == own["grid"], (other["grid"], own["grid"])
+    _, err = run(SNAP_R, "--grid", own["grid"], code=2)
+    _, err = run(SNAP_R, "--field", "divergence", "--grid", str(TMP / "none.a_velDiv"), code=1)
+    assert "cannot read" in err, err
     cache = TMP / "keep"
     a, e1 = run(SNAP_R, "--smooth-cells", "2", "--cache-dir", str(cache))
     b, e2 = run(SNAP_R, "--smooth-cells", "2", "--cache-dir", str(cache))
     assert "(kept)" not in e1 and "(kept)" in e2 and a == b, (e1, e2)
+    assert "eig_unit" not in a                       # (the contrast's eig_mpc2 is in 1/Mpc^2, as its name says)
+    d, e = zip(*(run(SNAP_R, "--field", "divergence", "--smooth-cells", "2", "--cache-dir", str(cache)) for _ in range(2)))
+    assert "(kept)" in e[1] and d[0] == d[1] and "eig_unit" in d[1], e
     c, e3 = run(SNAP_R, "--smooth-cells", "2.5", "--cache-dir", str(cache))
     assert "(kept)" not in e3 and c != a
     # the progress lines the app shows while a search runs: rising, every step named, the last at 1
@@ -313,8 +325,28 @@ def t_fields_and_cache():
     for st in ("read", "smooth", "classify", "polish", "minima", "maxima", "boxes", "split", "write"):
         assert st in steps, (st, steps)
     assert not any(ln.startswith("lamina critical: progress ") for ln in e2.splitlines()), e2   # (kept: none)
+    # --status: whether a result is kept, nothing found
+    s1, _ = run(SNAP_R, "--smooth-cells", "2", "--cache-dir", str(cache), "--status")
+    s2, e4 = run(SNAP_R, "--smooth-cells", "3", "--cache-dir", str(cache), "--status")
+    assert (s1, s2) == ({"state": "cached"}, {"state": "absent"}) and "progress" not in e4, (s1, s2, e4)
+    assert run(SNAP_R, "--smooth-cells", "3", "--cache-dir", str(cache), "--status")[0]["state"] == "absent"
+
+
+def t_too_large():
+    """A grid of 2^31 points or more is refused by its size, before it is read (a sparse file here)."""
+    d = TMP / "large"
+    d.mkdir()
+    n = 1291
+    with open(d / "ps_output.a_den", "wb") as f:
+        f.truncate(4 * n ** 3)
+    (d / "ps_output.gui.json").write_text(json.dumps({"estimator": "ps", "box_mpc": [0, 100, 0, 100, 0, 100]}))
+    t = time.time()
+    _, err = run(d / "ps_output.a_den", code=1)
+    assert "grids over 1290³ are not supported" in err and "progress" not in err, err
+    assert time.time() - t < 20, "the grid was read first"
 
 
 check("other fields, a missing field, the kept result, the progress lines", t_fields_and_cache)
+check("a grid over 1290^3: refused before it is read", t_too_large)
 
 raise SystemExit(summary())

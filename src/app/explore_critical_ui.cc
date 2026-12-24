@@ -1,4 +1,5 @@
 #include "explore_critical_ui.h"
+#include "explore_rows.h"
 #include "wrap_row.h"
 
 #include <QCheckBox>
@@ -23,6 +24,7 @@
 #include <filesystem>
 #include <map>
 
+#include "../analysis/critical.h"
 #include "../analysis/explore_data.h"
 #include "../analysis/explore_view.h"
 #include "../analysis/npstats.h"
@@ -34,7 +36,6 @@ namespace ex = lamina::explore;
 namespace json = boost::json;
 
 namespace {
-constexpr double kCritBytesPerCell = 16.0;   // lamina critical: the grid, its smoothing, the basin labels (f32 + i32)
 QString qs(const std::string& s) { return QString::fromStdString(s); }
 
 const char* const kKinds[4] = {"minima", "saddle1", "saddle2", "maxima"};
@@ -45,11 +46,17 @@ constexpr double kNaN = std::numeric_limits<double>::quiet_NaN();
 
 std::string field_text(const std::string& f) {
     static const std::map<std::string, std::string> t = {
-        {"density", "the density contrast"},           {"divergence", "the velocity divergence"},
-        {"dispersion", "the velocity dispersion"},     {"mass_flux_divergence", "the mass-flux divergence"},
-        {"scalar", "the scalar"},                      {"potential", "the gravitational potential"}};
+        {"density", "density contrast"},           {"divergence", "velocity divergence"},
+        {"dispersion", "velocity dispersion"},     {"mass_flux_divergence", "mass flux divergence"},
+        {"scalar", "scalar"},                      {"potential", "gravitational potential"}};
     auto it = t.find(f);
     return it == t.end() ? f : it->second;
+}
+
+std::string mpc_text(double v) {
+    char b[32];
+    std::snprintf(b, sizeof b, "%.3g Mpc", v);
+    return b;
 }
 
 double num(const json::value& v) {
@@ -69,29 +76,8 @@ std::vector<double> nums(const json::object& o, const char* k) {
     return out;
 }
 
-const char* kTip =
-    "Draw the shown field's critical points, smoothed in 3D at the map's own σ (or the voids' σ, chosen beside "
-    "PDF / CDF…; an unsmoothed map uses the voids' σ): minima ○, 1-saddles ×, 2-saddles △ and "
-    "maxima +, large and filled on this slice's own layer, thin within σ of it. All four are found by one rule (each "
-    "grid point against its 14 neighbours of the grid's triangulation), so on a periodic box minima − 1-saddles + "
-    "2-saddles − maxima = 0 exactly; each position is refined below a cell. In the density, 1-saddles sit in the walls "
-    "between two voids and 2-saddles on the filaments between two clusters. Fields: density, velocity divergence, "
-    "dispersion, mass-flux divergence, a custom scalar, and the potential φ (where its grid is written)";
-const char* kSplitTip =
-    "Also draw the points the grid makes of one place: the grid's triangulation often finds a minimum and a 1-saddle, "
-    "two saddles, or a 2-saddle and a maximum side by side (each refined to within 1.5 cells of the other, the pair a "
-    "single flat spot or nothing at all in the smooth field), and a multi-saddle or two refined grid points as the same "
-    "kind on one spot. Hidden, the counts follow a smooth Gaussian field's (about three saddles of each kind per "
-    "extremum); the Euler sum counts them all";
-const char* kPersistTip =
-    "Hide the minor points: a minimum's persistence is how far its basin fills before it spills over a 1-saddle into a "
-    "deeper one, a maximum's how far its peak drops before joining a higher one. For the density it is measured in "
-    "ln(1 + δ) (0.1 = a basin 10% emptier than its rim); for the other fields in units of the field's spread σ (ν). "
-    "The saddle that closes such a pair takes its persistence; saddles paired with another saddle have none and are "
-    "hidden while a cut is set. Unlike a box of cells, the cut means the same on every grid";
-const char* kBoxTip =
-    "Only the minima and maxima that are also the extremum of their footprint box: the void catalogue's own rule (the "
-    "thesis's), so the minima drawn are the catalogue's voids";
+const char* const kUnit[2] = {" ln(1+δ)", " σ"};
+const char* const kTip = "Filled on this slice, thin within one smoothing length of it";
 }  // namespace
 
 CritResult read_critical(const json::object& j) {
@@ -101,7 +87,6 @@ CritResult read_critical(const json::object& j) {
     r.sigma = num(j.at("sigma_mpc"));
     r.box = num(j.at("box_mpc"));
     if (const json::value* p = j.if_contains("periodic"); p && p->is_bool()) r.periodic = p->as_bool();
-    r.euler = j.at("euler").to_number<int64_t>();
     const json::object& pts = j.at("points").as_object();
     for (int t = 0; t < 4; t++) {
         const json::object& k = pts.at(kKinds[t]).as_object();
@@ -115,7 +100,7 @@ CritResult read_critical(const json::object& j) {
         if (split.empty()) split.assign(n, 0.0);
         if (pos.size() != 3 * n || eig.size() != 3 * n || c.persistence.size() != n || box.size() != n ||
             split.size() != n)
-            throw std::invalid_argument("lamina critical's points are malformed");
+            throw std::invalid_argument(ex::kUnreadable);
         for (size_t i = 0; i < n; i++) {
             c.pos.push_back({pos[3 * i], pos[3 * i + 1], pos[3 * i + 2]});
             c.eig.push_back({eig[3 * i], eig[3 * i + 1], eig[3 * i + 2]});
@@ -301,11 +286,10 @@ CritPanel::CritPanel(QFormLayout* form, QWidget* owner, std::string lamina, std:
         b->setCheckable(true);
         b->setChecked(true);
         const auto& c = kCritColour[size_t(k)];
-        b->setStyleSheet(QString("QToolButton:checked { color: rgb(%1,%2,%3); font-weight: bold }")
+        b->setStyleSheet(QString("QToolButton:checked { font-weight: bold } QToolButton:checked:enabled { color: rgb(%1,%2,%3) }")
                              .arg(c[0])
                              .arg(c[1])
                              .arg(c[2]));
-        b->setToolTip(QString("Draw the ") + kKindLabel[k]);
         row->addWidget(b);
         kind_[size_t(k)] = b;
     }
@@ -317,55 +301,41 @@ CritPanel::CritPanel(QFormLayout* form, QWidget* owner, std::string lamina, std:
     persist_->setRange(0.0, 20.0);
     persist_->setDecimals(2);
     persist_->setSingleStep(0.1);
-    persist_->setSuffix(QString::fromUtf8(" σ"));
+    persist_->setSuffix(QString::fromUtf8(kUnit[unit_]));
     persist_->setSpecialValueText("any");
     persist_->setKeyboardTracking(false);
-    persist_->setToolTip(kPersistTip);
+    persist_->setToolTip("Hides basins shallower and peaks lower than this");
     krow->addWidget(persist_);
-    box_ = new QCheckBox("box extrema only");
-    box_->setToolTip(kBoxTip);
+    box_ = new QCheckBox("The voids' rule only");
+    box_->setToolTip("The lowest or highest point of the cells around it");
     krow->addWidget(box_);
-    split_ = new QCheckBox("grid's split points");
-    split_->setToolTip(kSplitTip);
-    krow->addWidget(split_);
     form->addRow("Keep", krow);
+    rows_.push_back(krow);
     krow = new WrapRow;                   // (the distributions' button below: one row held the column wide)
-    dist_btn_ = new QPushButton(QString::fromUtf8("PDF / CDF…"));
-    dist_btn_->setToolTip(QString::fromUtf8("The distributions of ν = (value − mean) / σ of the points drawn, per kind"));
+    dist_btn_ = new QPushButton(QString::fromUtf8("Distributions…"));
     krow->addWidget(dist_btn_);
-    krow->addWidget(new QLabel("smoothed as"));
+    krow->addWidget(new QLabel("Smoothing"));
     krow->join();
     smooth_ = new QComboBox;
     smooth_->addItem("the map");
-    smooth_->addItem(QString::fromUtf8("the voids' σ"));
-    smooth_->setToolTip(QString::fromUtf8(
-        "The 3D Gaussian smoothing the points are found at: the map's own smoothing length (Smoothing above; an "
-        "unsmoothed map uses the voids' σ), or always the voids' σ. Each smoothing is a search of its own (the whole "
-        "grid read and smoothed, about a minute at 1024³; the note below shows how far it is); a smoothing searched "
-        "before is kept on disk and draws at once"));
+    smooth_->addItem("the voids");
+    smooth_->setToolTip("An unsmoothed map uses the voids' smoothing");
     krow->addWidget(smooth_);
     form->addRow("", krow);
+    rows_.push_back(krow);
     note_ = new QLabel;
     note_->setWordWrap(true);
     note_->setStyleSheet("color: gray");
     form->addRow("", note_);
     form->setRowVisible(note_, false);
-    auto enable = [this] {
-        const bool on = tick_->isChecked();
-        for (auto* b : kind_) b->setEnabled(on);
-        for (QWidget* w : {static_cast<QWidget*>(persist_), static_cast<QWidget*>(box_),
-                           static_cast<QWidget*>(split_), static_cast<QWidget*>(dist_btn_),
-                           static_cast<QWidget*>(smooth_)})
-            w->setEnabled(on);
-    };
-    enable();
+    show_rows();
     auto redraw = [this] {
         note();
         refresh_dist();
         if (changed) changed();
     };
-    connect(tick_, &QCheckBox::toggled, this, [this, enable, redraw](bool on) {
-        enable();
+    connect(tick_, &QCheckBox::toggled, this, [this, redraw](bool on) {
+        show_rows();
         if (on)
             for (auto it = cache_.begin(); it != cache_.end();)
                 it = it->second.error.empty() ? std::next(it) : cache_.erase(it);
@@ -374,7 +344,6 @@ CritPanel::CritPanel(QFormLayout* form, QWidget* owner, std::string lamina, std:
     });
     for (auto* b : kind_) connect(b, &QToolButton::toggled, this, redraw);
     connect(box_, &QCheckBox::toggled, this, redraw);
-    connect(split_, &QCheckBox::toggled, this, redraw);
     connect(persist_, qOverload<double>(&QDoubleSpinBox::valueChanged), this, redraw);
     connect(smooth_, qOverload<int>(&QComboBox::currentIndexChanged), this, [this, redraw] {
         sigma_ = pick_sigma();
@@ -389,9 +358,7 @@ CritPanel::CritPanel(QFormLayout* form, QWidget* owner, std::string lamina, std:
             return;
         }
         read_progress();
-        if (ahead_) return;                   // (a search ahead is said nowhere)
-        note();
-        if (status) status("finding the critical points: " + progress_text());
+        if (!ahead_) note();                  // (a search ahead is said nowhere)
     });
     connect(dist_btn_, &QPushButton::clicked, this, [this] {
         if (!dialog_) dialog_ = new CritDistDialog(owner_);
@@ -409,7 +376,6 @@ QWidget* CritPanel::widget(const std::string& name) const {
         if (name == std::string("crit_") + kKinds[k]) return kind_[size_t(k)];
     if (name == "crit_persist") return persist_;
     if (name == "crit_box") return box_;
-    if (name == "crit_split") return split_;
     if (name == "crit_dist") return dist_btn_;
     if (name == "crit_smooth") return smooth_;
     if (name == "crit_note") return note_;
@@ -427,17 +393,61 @@ std::string CritPanel::key_of(const ex::OutputSet& o, const std::string& fld, do
     }
     char s[64];
     std::snprintf(s, sizeof s, "%.6f", sigma);
-    return o.root + "|" + std::to_string(o.n) + "|" + stamp + "|" + fld + "|" + s;
+    return o.root + "|" + std::to_string(o.n) + "|" + stamp + "|" + fld + "|" + grid_ + "|" + s;
 }
 
 std::string CritPanel::why_not() const {
     if (!out_ || !geom_) return "no output shown";
+    if (geom_->compared) return "not on a comparison";
     if (out_->dim != 3) return "they need a 3D output";
+    if (!out_->box) return "the box size of this output is unknown";
+    if (out_->n > critical::kMaxGrid) return "grids over " + std::to_string(critical::kMaxGrid) + "³ are not supported";
     if (!out_->has("density")) return "this output has no density grid";
-    if (crit_field(geom_->field).empty())
-        return "the " + geom_->field + " field has none worth drawing (they are drawn for the density, the velocity "
-               "divergence, the dispersion, a scalar and the potential)";
+    const std::string fld = crit_field(geom_->field);
+    if (fld.empty()) return "not for this field";
+    if (!grid_why_.empty()) return grid_why_;
+    if (grid_.empty() && fld != "potential" && !out_->file(fld)) return "this field has no grid";
     return "";
+}
+
+// the options of points that are not drawn: none; where they cannot be drawn: greyed
+void CritPanel::show_rows() {
+    const bool on = tick_->isChecked();
+    const std::string why = in_3d_ ? "not in 3D" : out_ && geom_ ? why_not() : "";
+    set_use(tick_, true, why.empty() || in_3d_ ? why : "No critical points: " + why);
+    for (auto* b : kind_) set_use(b, on, on ? why : "");
+    for (QWidget* w : {static_cast<QWidget*>(persist_), static_cast<QWidget*>(box_), static_cast<QWidget*>(dist_btn_),
+                       static_cast<QWidget*>(smooth_)})
+        set_use(w, on, why);
+    for (QLayout* r : rows_) form_->setRowVisible(r, on);
+}
+
+void CritPanel::set_3d(bool on) {
+    if (on == in_3d_) return;
+    in_3d_ = on;
+    show_rows();
+}
+
+// the points are those of the grid the map shows: the divergence's mean field or stream average, the potential written
+void CritPanel::pick_grid() {
+    grid_.clear(), grid_why_.clear();
+    const std::string& f = geom_->field;
+    const ex::FieldFile* own = out_->file(f);
+    if (f == "divergence" && geom_->family == "mean" && out_->from_velocity(f, "mean-field")) {
+        grid_ = out_->mean_field_file(f);
+        if (grid_.empty()) grid_why_ = "write the mean-field grids first (Runs tab)";
+    } else if (f == "divergence" && !own) {
+        grid_why_ = "this output has no stream average of the divergence";
+    } else if ((f == "divergence_streams" || f == "potential") && own) {
+        grid_ = own->path;
+    }
+}
+
+// the search's peak memory; the smoothing 0 is the standard one, as in lamina
+double CritPanel::need_gb(const std::string& fld) const {
+    const double sigma = sigma_ > 0 ? sigma_ : ex::standard_sigma(*out_);
+    return critical::find_bytes(double(out_->n), sigma * double(out_->n) / out_->length()[0],
+                                fld == "potential" && grid_.empty()) / gb::kMemory;
 }
 
 const CritPanel::Entry* CritPanel::entry() const {
@@ -457,11 +467,11 @@ void CritPanel::request() {
     }
     if (cache_.count(key) || (proc_ && proc_key_ == key)) return;
     stop();
-    const double n = double(out_->n);
-    if (!heavy_ok(owner_, "Find the critical points",
-                  "Finding the critical points of " + out_->title + " reads and smooths the whole grid; that",
-                  kCritBytesPerCell * n * n * n / 1e9, confirm_heavy, status)) {
-        cache_[key] = Entry{nullptr, "not started while a DTFE run is going (tick again to retry)"};
+    const std::string why = memory_refused(
+        owner_, "Find the critical points", need_gb(fld),
+        [&] { return search_kept(lamina_, search_args(fld), QProcessEnvironment::systemEnvironment()); }, confirm_heavy);
+    if (!why.empty()) {
+        cache_[key] = Entry{nullptr, why};
         note();
         return;
     }
@@ -475,19 +485,21 @@ bool CritPanel::ahead() {
     if (proc_ || tick_->isChecked() || !why_not().empty() || std::getenv("LAMINA_NO_OVERLAYS_AHEAD")) return false;
     const std::string fld = crit_field(geom_->field);
     const std::string key = key_of(*out_, fld, sigma_);
-    if (cache_.count(key)) return false;
-    const double n = double(out_->n);
-    if (!ahead_room(kCritBytesPerCell * n * n * n / 1e9)) return false;
+    if (cache_.count(key) || ahead_failed_.count(key)) return false;
+    if (!ahead_room(need_gb(fld))) return false;
     ahead_ = true;
     start_search(fld, key);
     return true;
 }
 
-void CritPanel::start_search(const std::string& fld, const std::string& key) {
-    const ex::FieldFile* f = out_->file("density");
-    QStringList args = {"critical", qs(f->path), "--field", qs(fld)};
+QStringList CritPanel::search_args(const std::string& fld) const {
+    QStringList args = {"critical", qs(out_->file("density")->path), "--field", qs(fld)};
     if (sigma_ > 0) args << "--smooth-mpc" << QString::number(sigma_, 'g', 17);
-    args << "--cache-dir" << qs(cache_dir_);
+    if (!grid_.empty()) args << "--grid" << qs(grid_);
+    return args << "--cache-dir" << qs(cache_dir_);
+}
+
+void CritPanel::start_search(const std::string& fld, const std::string& key) {
     proc_ = new QProcess(this);
     if (ahead_) nice_child(proc_);
     QProcessEnvironment env = QProcessEnvironment::systemEnvironment();
@@ -498,10 +510,11 @@ void CritPanel::start_search(const std::string& fld, const std::string& key) {
     proc_out_ = out_;
     err_buf_.clear();
     prog_ = 0;
-    prog_step_.clear();
     read_f_ = -1;
     read_s_ = 0;
     t0_ = std::chrono::steady_clock::now();
+    const double cell = out_->length()[0] / double(out_->n);
+    est_ = times::expect(times::smoothed_search("critical points", out_->n, sigma_ > 0 ? sigma_ / cell : ex::standard_sigma(*out_) / cell, fld));
     ticker_->start();
     QProcess* p = proc_;
     connect(p, &QProcess::finished, this, [this, p](int code, QProcess::ExitStatus) {
@@ -510,14 +523,14 @@ void CritPanel::start_search(const std::string& fld, const std::string& key) {
     });
     connect(p, &QProcess::errorOccurred, this, [this, p](QProcess::ProcessError err) {
         if (err != QProcess::FailedToStart || p != proc_) return;
-        cache_[proc_key_] = Entry{nullptr, "could not start lamina: " + p->errorString().toStdString()};
+        cache_[proc_key_] = Entry{nullptr, not_started(*p)};
         proc_ = nullptr;
         ahead_ = false;
         p->deleteLater();
         note();
         if (changed) changed();
     });
-    p->start(qs(lamina_), args);
+    p->start(qs(lamina_), search_args(fld));
     note();
 }
 
@@ -558,35 +571,26 @@ void CritPanel::done(int code) {
         }
         err = kept;
     }
-    auto last_line = [](std::string s) {
-        while (!s.empty() && (s.back() == '\n' || s.back() == '\r' || s.back() == ' ')) s.pop_back();
-        const size_t k = s.rfind('\n');
-        return k == std::string::npos ? s : s.substr(k + 1);
-    };
     try {
-        if (code != 0 || last_line(out).empty()) {
-            std::string e = last_line(err);
-            if (e.rfind("lamina critical: ", 0) == 0) e = e.substr(17);
-            throw std::runtime_error(e.empty() ? "lamina exited with " + std::to_string(code) : e);
+        if (code != 0 || last_line(out).empty()) throw std::runtime_error(search_error("critical", err, code));
+        json::object j;
+        std::shared_ptr<CritResult> r;
+        try {
+            j = lamina::parse_json(last_line(out)).as_object();
+            r = std::make_shared<CritResult>(read_critical(j));
+        } catch (const std::exception&) {
+            throw std::runtime_error(ex::kUnreadable);
         }
-        const json::object j = lamina::parse_json(last_line(out)).as_object();
-        auto r = std::make_shared<CritResult>(read_critical(j));
         if (o && o->box) {
             const auto lo = o->lo(), len = o->length();
             const json::array& jl = j.at("lo_mpc").as_array();
             bool same = std::fabs(r->box - len[0]) <= 1e-6 * len[0];
             for (size_t a = 0; a < 3 && a < jl.size(); a++) same = same && std::fabs(num(jl[a]) - lo[a]) <= 1e-6 * len[0];
-            if (!same) throw std::runtime_error("the points' box is not the map's");
+            if (!same) throw std::runtime_error(ex::kOtherBox);
         }
         cache_[key] = Entry{r, ""};
-        std::string msg = "critical points of " + field_text(r->field) + ": ";
-        for (int k = 0; k < 4; k++)
-            msg += (k ? ", " : "") + std::to_string(r->kinds[size_t(k)].nu.size()) + " " + kKindLabel[k];
-        char b[64];
-        std::snprintf(b, sizeof b, " (σ %.3g Mpc)", r->sigma);
-        if (status && !quiet) status(msg + b);
     } catch (const std::exception& e) {
-        if (quiet) cache_.erase(key);        // (asked for later: tried again, and said then)
+        if (quiet) cache_.erase(key), ahead_failed_.insert(key);        // (asked for later: tried again, and said then)
         else cache_[key] = Entry{nullptr, e.what()};
     }
     note();
@@ -603,10 +607,57 @@ std::vector<int64_t> CritPanel::rows(const CritResult& r, int kind) const {
     for (size_t i = 0; i < p.nu.size(); i++) {
         if (cut > 0 && !(p.persistence[i] >= cut)) continue;        // NaN (a saddle paired with a saddle) is not kept
         if (box_->isChecked() && (kind == 0 || kind == 3) && !p.box[i]) continue;
-        if (!split_->isChecked() && i < p.split.size() && p.split[i]) continue;
+        if (i < p.split.size() && p.split[i]) continue;             // the grid's own duplicates of a point
         out.push_back(int64_t(i));
     }
     return out;
+}
+
+// the persistence is in ln(1+δ) for the density, in standard deviations for the other fields: a limit of each
+void CritPanel::set_unit(const std::string& fld) {
+    const int u = fld.empty() ? unit_ : fld == "density" ? 0 : 1;
+    if (u == unit_) return;
+    cut_[size_t(unit_)] = persist_->value();
+    unit_ = u;
+    const QSignalBlocker quiet(persist_);
+    persist_->setSuffix(QString::fromUtf8(kUnit[u]));
+    persist_->setValue(cut_[size_t(u)]);
+}
+
+json::object CritPanel::state() const {
+    auto cut = cut_;
+    cut[size_t(unit_)] = persist_->value();
+    json::array kinds;
+    for (size_t k = 0; k < 4; k++)
+        if (kind_[k]->isChecked()) kinds.emplace_back(kKinds[k]);
+    return {{"on", tick_->isChecked()}, {"kinds", kinds}, {"persistence_ln", cut[0]}, {"persistence_sigma", cut[1]},
+            {"voids_rule", box_->isChecked()}, {"smoothing", smooth_->currentIndex() == 1 ? "voids" : "map"}};
+}
+
+void CritPanel::restore_state(const json::object& d, bool tick) {
+    auto ticked = [&](const char* k) {
+        const json::value* v = d.if_contains(k);
+        return v && v->is_bool() && v->as_bool();
+    };
+    auto limit = [&](const char* k) {
+        const json::value* v = d.if_contains(k);
+        return v && v->is_number() ? v->to_number<double>() : 0.0;
+    };
+    cut_ = {limit("persistence_ln"), limit("persistence_sigma")};
+    {
+        const QSignalBlocker b0(persist_), b1(box_), b2(smooth_);
+        persist_->setValue(cut_[size_t(unit_)]);
+        box_->setChecked(ticked("voids_rule"));
+        const json::value* s = d.if_contains("smoothing");
+        smooth_->setCurrentIndex(s && s->is_string() && s->as_string() == "voids" ? 1 : 0);
+    }
+    if (const json::value* v = d.if_contains("kinds"); v && v->is_array())
+        for (size_t k = 0; k < 4; k++) {
+            const QSignalBlocker quiet(kind_[k]);
+            kind_[k]->setChecked(std::find(v->as_array().begin(), v->as_array().end(), json::value(kKinds[k])) != v->as_array().end());
+        }
+    if (tick && ticked("on") && !tick_->isChecked()) tick_->setChecked(true);
+    else if (changed) changed();
 }
 
 double CritPanel::pick_sigma() const {
@@ -617,18 +668,19 @@ std::optional<CritLayer> CritPanel::layer(std::shared_ptr<const ex::OutputSet> o
                                           double voids_sigma) {
     out_ = std::move(o);
     geom_ = g;
+    pick_grid();
     voids_sigma_ = voids_sigma;
     map_sigma_ = g.smooth_mpc;
     sigma_ = pick_sigma();
+    set_unit(crit_field(g.field));
     shown_.clear();
     reach_ = std::max(3.0, 0.012 * std::max(g.n0, g.n1));
+    show_rows();
     request();
     const Entry* e = entry();
-    const QString unit = QString::fromUtf8(e && e->res && e->res->unit == "ln(1+delta)" ? " ln(1+δ)" : " σ");
-    if (persist_->suffix() != unit) persist_->setSuffix(unit);
     note();
     refresh_dist();
-    if (!e || !e->res || g.compared) return std::nullopt;
+    if (!e || !e->res) return std::nullopt;
     const CritResult& r = *e->res;
     CritLayer L;
     for (int k = 0; k < 4; k++) {
@@ -658,45 +710,38 @@ std::string CritPanel::hover_text(double x, double y) const {
     const CritPoints& p = e->res->kinds[size_t(best->kind)];
     const size_t i = size_t(best->row);
     char b[320];
-    const bool ext = best->kind == 0 || best->kind == 3;
     std::string pers;
     if (std::isfinite(p.persistence[i])) {
         char q[80];
         std::snprintf(q, sizeof q, ", persistence %.2f%s", p.persistence[i],
-                      e->res->unit == "ln(1+delta)" ? " in ln(1+δ)" : "σ");
+                      e->res->unit == "ln(1+delta)" ? " in ln(1+δ)" : " σ");
         pers = q;
     }
-    std::snprintf(b, sizeof b, "%s%s: ν %.2f%s, λ (%.3g, %.3g, %.3g) Mpc⁻²", kKindName[best->kind],
-                  ext && p.box[i] ? " (box extremum)" : "", p.nu[i], pers.c_str(), p.eig[i][0], p.eig[i][1],
-                  p.eig[i][2]);
+    // the curvature in the map's own unit (the grid's times its scale factor) per Mpc²
+    const std::string& f = geom_->field;
+    std::string unit = f == "scalar" ? out_->scalar_units().second : ex::field_unit(f);
+    if (unit.empty()) unit = "Mpc⁻²";
+    else unit += unit.size() > 4 && unit.compare(unit.size() - 4, 4, "/Mpc") == 0 ? "³" : "/Mpc²";
+    const double k = out_->velocity_factor(f);
+    std::snprintf(b, sizeof b, "%s: ν %.2f%s, λ (%.3g, %.3g, %.3g) %s", kKindName[best->kind], p.nu[i], pers.c_str(),
+                  k * p.eig[i][0], k * p.eig[i][1], k * p.eig[i][2], unit.c_str());
     return b;
 }
 
 void CritPanel::note() {
     std::string t;
     if (tick_->isChecked()) {
-        const std::string why = why_not();
-        if (!why.empty()) {
-            t = "no critical points: " + why;
+        if (!why_not().empty()) {
         } else if (proc_ && proc_key_ == key_of(*out_, crit_field(geom_->field), sigma_)) {
-            char b[96];
-            std::snprintf(b, sizeof b, " at σ %.3g Mpc (%s): ", sigma_,
-                          smooth_->currentIndex() == 1 || !(map_sigma_ > 0) ? "the voids'" : "the map's");
-            t = "finding the critical points of " + field_text(crit_field(geom_->field)) + b + progress_text();
+            t = "Finding the critical points: " + progress_text();
         } else if (const Entry* e = entry()) {
             if (!e->res) {
-                t = "no critical points: " + e->error;
+                t = "No critical points: " + e->error;
             } else {
-                char b[96];
-                std::snprintf(b, sizeof b, " smoothed at σ %.3g Mpc: ", e->res->sigma);
-                t = "of " + field_text(e->res->field) + b;
-                bool first = true;
-                for (int k = 0; k < 4; k++) {
-                    if (!kind_[size_t(k)]->isChecked()) continue;
-                    t += (first ? "" : ", ") + std::to_string(rows(*e->res, k).size()) + " " + kKindLabel[k];
-                    first = false;
-                }
-                t += " in the box; Euler sum of every point found " + std::to_string(e->res->euler);
+                for (int k = 0; k < 4; k++)
+                    if (kind_[size_t(k)]->isChecked())
+                        t += (t.empty() ? "" : ", ") + std::to_string(rows(*e->res, k).size()) + " " + kKindLabel[k];
+                if (!t.empty()) t += " in the box · smoothed at " + mpc_text(e->res->sigma);
             }
         }
     }
@@ -713,11 +758,7 @@ void CritPanel::read_progress() {
     for (size_t at = err_buf_.rfind(tag, end); at != std::string::npos && at < end;) {
         if (at == 0 || err_buf_[at - 1] == '\n') {
             double f = 0;
-            char step[64] = {};
-            if (std::sscanf(err_buf_.c_str() + at + tag.size(), "%lf %63s", &f, step) == 2) {
-                prog_ = std::clamp(f, 0.0, 1.0);
-                prog_step_ = step;
-            }
+            if (std::sscanf(err_buf_.c_str() + at + tag.size(), "%lf", &f) == 1) prog_ = std::clamp(f, 0.0, 1.0);
             if (read_f_ < 0) {                    // the read's own line (its time is the disk's, not the work's)
                 const size_t r = err_buf_.find(tag);
                 for (size_t a = r; a != std::string::npos && a < end; a = err_buf_.find(tag, a + 1)) {
@@ -739,33 +780,24 @@ void CritPanel::read_progress() {
 }
 
 std::string CritPanel::progress_text() const {
-    // the step running after the one finished (tool_critical.cc's progress names)
-    static const std::map<std::string, std::string> next = {
-        {"", "reading the grid"},          {"read", "smoothing"},       {"smooth", "classifying the grid points"},
-        {"classify", "refining them"},     {"polish", "pairing the minima"}, {"minima", "pairing the maxima"},
-        {"maxima", "the box extrema"},     {"boxes", "the split points"}, {"split", "writing"},
-        {"write", "writing"}};
-    const auto it = next.find(prog_step_);
-    const std::string doing = it == next.end() ? prog_step_ : it->second;
     const double secs = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0_).count();
-    char b[160];
+    char b[64];
     if (prog_ <= 0) {
-        std::snprintf(b, sizeof b, "%s, %.0f s so far (a result found before takes a second)", doing.c_str(), secs);
-    } else {
-        // the rate since the grid was read (a slow disk's read said nothing about the rest)
-        const bool past_read = read_f_ > 0 && prog_ > read_f_ + 1e-6 && secs > read_s_;
-        const double left = past_read ? (secs - read_s_) * (1.0 - prog_) / (prog_ - read_f_)
-                                      : secs * (1.0 - prog_) / prog_;
-        std::snprintf(b, sizeof b, "%.0f%% (%s), about %.0f s left", 100.0 * prog_, doing.c_str(), std::max(1.0, left));
+        std::snprintf(b, sizeof b, "%.0f s ", secs);
+        return b + (est_ ? "of " + times::about(*est_) : "so far");
     }
-    return b;
+    // the rate since the grid was read (a slow disk's read said nothing about the rest)
+    const bool past_read = read_f_ > 0 && prog_ > read_f_ + 1e-6 && secs > read_s_;
+    const double left = past_read ? (secs - read_s_) * (1.0 - prog_) / (prog_ - read_f_) : secs * (1.0 - prog_) / prog_;
+    std::snprintf(b, sizeof b, "%.0f%%, about ", 100.0 * prog_);
+    return b + times::duration(std::max(1.0, left)) + " left";
 }
 
 void CritPanel::refresh_dist() {
     if (!dialog_ || !dialog_->isVisible()) return;
     const Entry* e = entry();
     if (!e || !e->res) {
-        dialog_->show_data("No critical points for the map now (tick Critical points; the field must have them).", {});
+        dialog_->show_data("No critical points on the map", {});
         return;
     }
     std::map<int, std::vector<double>> d;
@@ -775,28 +807,28 @@ void CritPanel::refresh_dist() {
         for (int64_t i : rows(*e->res, k)) v.push_back(e->res->kinds[size_t(k)].nu[size_t(i)]);
         d[k] = std::move(v);
     }
-    char b[96];
-    std::snprintf(b, sizeof b, " at σ %.3g Mpc, the whole box", e->res->sigma);
-    std::string t = out_->title + ": " + field_text(e->res->field) + b;
+    std::string t = out_->title + ": " + field_text(e->res->field) + ", smoothed at " + mpc_text(e->res->sigma) + ", whole box";
     if (persist_->value() > 0) {
         char q[80];
         std::snprintf(q, sizeof q, ", persistence ≥ %g%s", persist_->value(),
-                      e->res->unit == "ln(1+delta)" ? " in ln(1+δ)" : "σ");
+                      e->res->unit == "ln(1+delta)" ? " in ln(1+δ)" : " σ");
         t += q;
     }
-    if (box_->isChecked()) t += ", box extrema only";
-    if (split_->isChecked()) t += ", with the grid's split points";
+    if (box_->isChecked()) t += ", the voids' rule only";
     dialog_->show_data(qs(t), std::move(d));
 }
 
 json::object CritPanel::dump() const {
     json::object d;
     d["ticked"] = tick_->isChecked();
+    d["enabled"] = tick_->isEnabled();
     d["searching"] = searching();
     d["note"] = note_->text().toStdString();
+    d["tip"] = tick_->toolTip().toStdString();
     d["smooth"] = smooth_->currentIndex() == 1 ? "voids" : "map";
     d["sigma"] = sigma_;
     d["progress"] = prog_;
+    d["persist"] = persist_->text().toStdString();
     d["suffix"] = persist_->suffix().toStdString();
     const Entry* e = entry();
     d["error"] = e && !e->res ? json::value(e->error) : json::value(nullptr);

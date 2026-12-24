@@ -12,7 +12,7 @@ import numpy as np
 from dtfelib import config
 from dtfelib import lamina, names, settings
 
-from dtfelib.cli import make_parser, use_data_root, snapshot_ladder, add_snaps_arg, add_rv_definition_arg
+from dtfelib.cli import make_parser, use_data_root, snapshot_ladder, no_grids, add_snaps_arg, add_rv_definition_arg
 from dtfelib import figures as style
 from dtfelib import cli
 
@@ -261,7 +261,7 @@ def classify_tracks(files, sim, method, prefix, args, work_dir):
             g = centres_table(sim, ref, meth if pref is None else "ps", pref or prefix, rows, args,
                               Path(work_dir) / f"tracks_{ref:03d}.h5")
         except (RuntimeError, OSError) as e:
-            print(f"  tracking: reference snapshot {ref} unusable: {e}")
+            print(f"  tracked voids of snapshot {ref} left out: {e}")
             continue
         given, kept = np.asarray(g["given_r_v_mpc"], dtype=float), [int(i) for i in g["index"]]
         for i, k in enumerate(ks):
@@ -300,33 +300,26 @@ def plot_tracking(typed, sim, factor, path):
 
 
 def main(argv=None):
-    parser = make_parser("Void-in-void versus void-in-cloud across the snapshots (by default: net infall in the "
-                         "2-3 R_v shell), with the sizes, depths and shapes of the two types, the agreement of the "
-                         "criteria and the tracked voids' trajectories by type.")
+    parser = make_parser("Voids in clouds against voids in voids, and how both kinds evolve.")
     parser.add_argument("--criterion", type=criterion_arg, default=names.DEFAULT_CRITERION,
                         metavar="{" + ",".join(CRITERION_ARGS) + "}",
-                        help="what makes a void void-in-cloud: velocity (default; the mean peculiar radial velocity "
-                             "of the 2-3 R_v shell is negative), density-smoothed (the smoothed density contrast "
-                             "within 3 R_v is positive) or density-raw (the raw one within 2 R_v, Ceccarelli et al. "
-                             "2013); every criterion is measured and compared, this one sets the type")
+                        help="what makes a void a void in a cloud: infall (default), or a smoothed or unsmoothed density above the mean")
     parser.add_argument("--factor", type=float, default=names.ENV_FACTOR,
-                        help=f"the raw density criterion's radius: its enclosed contrast is taken within this many "
-                             f"R_v (default {names.ENV_FACTOR:g}, Ceccarelli et al. 2013)")
+                        help=f"the unsmoothed density within this many void radii (default {names.ENV_FACTOR:g})")
     add_rv_definition_arg(parser, names.R_V_DEFINITIONS,
                           "which R_v: crossing (the mean, default), delta08 (enclosed contrast -0.8) or ridge (the "
                           "compensation ridge); a catalogue without it is rebuilt by the pipeline or gives no void",
                           dest="r_v_definition")
     parser.add_argument("--keep-overlaps", action="store_true",
-                        help="every resolved void with a radius, not only the distinct ones")
+                        help="also voids whose centre lies inside a deeper void")
     add_snaps_arg(parser, help="snapshots (default: every one with grids)")
     parser.add_argument("--tracking-dir", default=None,
-                        help="folder of plot_void_tracking's void<K>_track.npz files (default: void_tracking/<sim> "
-                             "under the figure root)")
-    parser.add_argument("--tracking-tag", default="", help="the tracking set's file tag (default: the untagged set)")
+                        help="the folder of the tracked voids (default: void_tracking/<sim>)")
+    parser.add_argument("--tracking-tag", default="", help="their file tag")
     settings.add_smoothing_mpc_arg(parser)
     args = parser.parse_args(argv)
     style.apply()
-    settings.apply_smoothing_args(args, "void-environment")
+    settings.apply_smoothing_args(args)
     use_data_root(args.data_root)
     ztab = lamina.redshift_table(args.sim)
     ladder = snapshot_ladder(args.sim)
@@ -341,7 +334,7 @@ def main(argv=None):
         try:
             e = environment_table(args.sim, s, args, Path(work_dir.name) / f"snap_{s:03d}.h5")
         except (RuntimeError, OSError) as err:      # an unreadable snapshot, a bad grid, a refused catalogue
-            print(f"  snap {s:3d}: left out: {err}")
+            print(f"  snapshot {s:03d}: left out: {err}")
             refused.append(s)
             continue
         method_used[s] = str(e["@method"])
@@ -349,16 +342,15 @@ def main(argv=None):
         zs[s] = float(ztab.get(s, e["@redshift"]))
         envs[s], summ[s] = e, summary_of(e)
         st = summ[s]
-        print(f"  snap {s:3d} (z={zs[s]:6.2f}): {st['n']:4d} voids, {st['n_S']:4d} void-in-cloud, {st['n_R']:4d} "
-              f"void-in-void: f_vic = {st['f_vic']:.3f} [{st['f_vic_lo']:.3f}, {st['f_vic_hi']:.3f}]"
+        print(f"  snapshot {s:03d} (z={zs[s]:6.2f}): {st['n']:4d} voids, {st['n_S']:4d} in clouds (S), {st['n_R']:4d} "
+              f"in voids (R): f_vic = {st['f_vic']:.3f} [{st['f_vic_lo']:.3f}, {st['f_vic_hi']:.3f}]"
               f"  median R_v R {st['r_v_mpc_R_pct'][1]:.2f} / S {st['r_v_mpc_S_pct'][1]:.2f} Mpc"
-              + (f"  ({st['dropped']} beyond the wrap rule)" if st["dropped"] else ""))
+              + (f"  ({st['dropped']} too large for the box)" if st["dropped"] else ""))
         print("             f_vic " + ", ".join(f"{c} {st[f'f_vic_{c}']:.3f}" for c in names.CRITERIA)
               + "; agree " + ", ".join(f"{a}/{b} {st[agree_key(a, b)]:.3f}" for i, a in enumerate(names.CRITERIA)
                                        for b in names.CRITERIA[i + 1:]))
     if not envs:
-        raise SystemExit(f"no {args.method} field grids for {args.sim} -- nothing to classify"
-                         + (f" ({len(refused)} snapshot(s) left out, see above)" if refused else ""))
+        raise SystemExit(f"{no_grids(args.method)} of {args.sim}" + (f" ({len(refused)} snapshot(s) left out)" if refused else ""))
     snaps = sorted(envs, key=lambda s: -zs[s])            # high z first
     tag = name_tag(method_used, prefix_used, args.keep_overlaps, args.factor, args.r_v_definition, args.criterion)
     outdir = Path(config.figures_path(FOLDER)) / args.sim / settings.smoothing_tag()
@@ -377,11 +369,11 @@ def main(argv=None):
         typed = classify_tracks(files, args.sim, args.method, args.prefix, args, work_dir.name)
         if typed:
             plot_tracking(typed, args.sim, args.factor, outdir / f"environment_tracking{tag}.png")
-            print(f"  tracked voids typed by {criterion_text(args.criterion, args.factor)}: "
+            print(f"  tracked voids by {criterion_text(args.criterion, args.factor)}: "
                   + ", ".join(f"{k}: {t['type']} ({DECIDING[args.criterion]} {t['measure']:+.3f})"
                               for k, t in typed.items()))
     else:
-        print(f"  no tracking files in {tdir}: the trajectories by type are skipped (plot_void_tracking.py writes them)")
+        print(f"  no tracked voids in {tdir}: draw 'Void tracking' first for their figures")
     if not typed:
         for name in TRACKED:                                                  # an earlier run's are not this one's
             style.remove_figure(outdir / f"environment_tracking{tag}_{name}.png")

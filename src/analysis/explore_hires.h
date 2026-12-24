@@ -17,6 +17,8 @@
 #include <string>
 #include <vector>
 
+#include <stdexcept>
+
 #include "explore_data.h"
 #include "explore_view.h"
 #include "pointstack.h"
@@ -27,6 +29,9 @@ inline constexpr const char* kStackPrefix = "stack:";     // the menu's data of 
 inline constexpr int64_t kHiresMaxSide = 4096;            // a wider plane is shown block-averaged to this many pixels
 inline constexpr int64_t kStackPreviewSide = 1024;        // a stack plane's quick preview while it is made
 inline constexpr int64_t kSlowColumn = int64_t(2) << 30;  // a cut at fixed u reading more without a column copy: refused
+struct NoColumnCopy : std::runtime_error {                // ... with this
+    using std::runtime_error::runtime_error;
+};
 
 // Where a hi-res plane lies and what it is (the sidecar's keys Explore reads: geometry, read-out, title, file names)
 struct HiresGeom {

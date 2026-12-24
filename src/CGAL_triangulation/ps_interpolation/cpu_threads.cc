@@ -71,7 +71,7 @@ static inline void psDepositThreadMode(PSPassCtx const &passCtx, PSLayoutCtx con
     if ( !metalDeposited && !slabMode && !dynamicTeam && ( not userOptions.psSuppressGridStats or userOptions.verboseLevel >= 3 ) )
         message << MESSAGE::cBold() << "PS-DTFE:" << MESSAGE::cReset() << " CPU deposit on " << nDepThreads
                 << ( nDepThreads == 1 ? " thread" : " threads" ) << " (copy mode: " << accBytes / 1.e6
-                << " MB of private accumulators per extra thread, budget " << psDepositThreadBytes() / 1.e9
+                << " MB of private accumulators per extra thread, budget " << psDepositThreadBytes() / gb::kMemory
                 << " GB; the fixed-point grids, counts and flags are shared).\n" << MESSAGE::Flush;
 }
 

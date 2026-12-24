@@ -137,7 +137,7 @@ for drv in ("ps", "dtfe"):
     same(drv, D, ["--gpu=1", "99"], "a value for a switch", rc=1)
     same(drv, D, ["-s", "HASIC", "x9"], "a snapshot that is not a number", rc=2)
     same(drv, D, ["99"], "no simulation", rc=2)
-    same(drv, {**D, "LAMINA_DATA_ROOT": None}, ["-s", "HASIC", "99"], "no data root", rc=2)
+    same(drv, {**D, "LAMINA_DATA_ROOT": None}, ["-s", "HASIC", "99"], "no data folder", rc=2)
     same(drv, {**D, "LAMINA_DATA_ROOT": None}, ["-d", str(ROOT / "HASIC"), "-s", "HASIC", "99"], "-d without a data root")
     same(drv, {**D, "LAMINA_DATA_ROOT": str(TMP / "unmounted")}, ["-s", "HASIC", "99"], "an unmounted data root", rc=2)
     same(drv, D, ["-s", "NOSUCH", "99"], "a simulation with no snapshots", rc=1)
@@ -178,7 +178,7 @@ for drv in ("ps", "dtfe"):
     assert not (TMP / "tess cache").exists(), "a dry run made the tessellation cache"
     # the resume checkpoint, beside the outputs and in a scratch folder
     same(drv, D, ["-s", "RES", "99"], "a killed run's checkpoint: --resume", must=["Resuming"])
-    same(drv, {**D, "LAMINA_RESUME": "false"}, ["-s", "RES", "99"], "LAMINA_RESUME=false starts over", must=["Note"])
+    same(drv, {**D, "LAMINA_RESUME": "false"}, ["-s", "RES", "99"], "LAMINA_RESUME=false starts over", must=["Starting over"])
     same(drv, {**D, "AUTO_TUNE_REPORT": "on"}, ["-s", "RES", "99"], "a report never resumes")
     same(drv, {**D, "SCRATCH_DIR": str(SCR) + "//"}, ["-s", "SCR", "99"], "a checkpoint in the scratch folder",
          must=["Resuming"])
@@ -207,7 +207,7 @@ for env, label in (
         ({"PS_LAGRANGIAN_INPUT": ""}, "PS_LAGRANGIAN_INPUT= forces the snapshot's own positions"),
         ({"PS_LAGRANGIAN_INPUT": str(TMP / "elsewhere.hdf5")}, "a PS_LAGRANGIAN_INPUT that is not there")):
     same("ps", {**D, **env}, ["-s", "HASIC", "-g", "16", "99"], label)
-same("ps", D, ["-s", "NOIC", "99"], "no Lagrangian positions anywhere: skipped", rc=1, must=["NO Lagrangian"])
+same("ps", D, ["-s", "NOIC", "99"], "no Lagrangian positions anywhere: skipped", rc=1, must=["has no initial positions"])
 same("ps", {**D, "PS_LAGRANGIAN_INPUT": ""}, ["-s", "FAM-1-Dark", "99"], "the snapshot's own positions, no IC named")
 same("ps", D, ["-s", "BAD", "99"], "an unreadable snapshot: cannot check", must=["cannot check"])
 same("ps", D, ["-s", "DSET", "99"], "a PartType that is a dataset: no positions", rc=1)

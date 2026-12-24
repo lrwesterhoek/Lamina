@@ -7,14 +7,13 @@ from pathlib import Path
 from dtfelib import config
 from dtfelib import figures as style
 from dtfelib import lamina
-from dtfelib.cli import make_parser
+from dtfelib.cli import add_series_arg, grids_read, make_parser, no_grids, use_snaps
 
 style.apply()
 
-OUTPUT_DIR = config.figures_path('smoothing_comparison')
+OUTPUT_DIR = config.figures_path('smoothing_comparison', config.SIMULATION)
 
 SIGMAS = list(config.SMOOTHING_COMPARISON_SIGMAS)
-PANEL_SNAPSHOTS = list(config.PANEL_SNAPSHOTS)
 
 # the statistics drawn, as 'lamina shapes' attributes (valid voids: 0 <= c/a <= b/a <= 1; e >= 0, |p| <= e)
 STATS = {'n_voids': '@n_voids', 'mean_ca': '@mean_ca', 'mean_e': '@mean_e', 'mean_p': '@mean_p',
@@ -47,16 +46,15 @@ def plot_statistic(rows, redshifts, snapshots, cell_mpc, key, ylabel, name, fnam
 def main():
     # For this series script --snap restricts the run to ONE snapshot; the default
     # (no --snap) keeps the original behavior of processing the panel snapshots.
-    parser = make_parser("Void-catalog robustness against the Gaussian smoothing scale.", snap_default=None,
-                         snap_help="process only this snapshot (default: panel snapshot series)")
+    parser = make_parser("Void statistics against the smoothing length.", snap_default=None,
+                         snap_help="only this snapshot (default: a few over redshift)")
+    add_series_arg(parser)
     args = parser.parse_args()
+    use_snaps(args)
+    global OUTPUT_DIR
+    snapshots = [f"{args.snap:03d}"] if args.snap is not None else list(config.PANEL_SNAPSHOTS)
+    OUTPUT_DIR = config.figures_path('smoothing_comparison', args.sim, grids_read(args, snapshots))
 
-    snapshots = [f"{args.snap:03d}"] if args.snap is not None else PANEL_SNAPSHOTS
-
-    print("Smoothing-robustness comparison")
-    print(f"  simulation: {args.sim} | method: {args.method}")
-    print(f"  sigmas: {SIGMAS} cells")
-    print(f"  snapshots: {snapshots}")
     Path(OUTPUT_DIR).mkdir(parents=True, exist_ok=True)
 
     rows = {}
@@ -67,11 +65,11 @@ def main():
         z_cfg = config.get_redshift(snap)
         z_cfg = float('nan') if z_cfg is None else z_cfg
         for sigma in SIGMAS:
-            print(f"  snapshot {snap} (z={z_cfg:.2f}), sigma={sigma:g} cells")
+            print(f"  snapshot {snap} (z={z_cfg:.2f}), smoothed over {sigma:g} cells")
             try:
                 t = shapes_for(snap, sigma, args)
             except FileNotFoundError:
-                print(f"    skipping snapshot {snap} (no {args.method} fields)")
+                print(f"    {no_grids(args.method)}, left out")
                 continue
             except Exception as e:
                 print(f"    FAILED: {e}")
@@ -80,12 +78,11 @@ def main():
             redshifts[snap] = t['@redshift']
             prolate_cut = t['@prolate_cut']
             rows[(snap, sigma)] = {k: t[a] for k, a in STATS.items()}
-            print(f"    N={rows[(snap, sigma)]['n_voids']}, "
-                  f"<e>={rows[(snap, sigma)]['mean_e']:.3f}, "
-                  f"<p>={rows[(snap, sigma)]['mean_p']:.3f}")
+            print(f"    {rows[(snap, sigma)]['n_voids']} voids, mean e {rows[(snap, sigma)]['mean_e']:.3f}, "
+                  f"mean p {rows[(snap, sigma)]['mean_p']:.3f}")
 
     if not rows:
-        print("No results; aborting")
+        print("nothing to draw")
         return
 
     for key, ylabel, name, fname in (
@@ -111,7 +108,6 @@ def main():
                          f"{r['mean_p']:7.3f} {r['prolate_frac']:9.1f} {r['prolate_frac_T']:8.1f}")
     table = Path(OUTPUT_DIR) / 'smoothing_comparison.txt'
     table.write_text('\n'.join(lines) + '\n')
-    print(f"\nTable written: {table}")
     print(f"Output saved to: {OUTPUT_DIR}/")
 
 

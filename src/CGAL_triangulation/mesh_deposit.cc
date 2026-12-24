@@ -31,6 +31,9 @@ using meshFaces::Jump;
 using meshFaces::Slopes;
 using meshFaces::Sweep;
 using meshFaces::Vec;
+using meshFaces::Weighted;
+using meshFaces::WeightedSums;
+using meshFaces::Whole;
 
 double now() { return std::chrono::duration<double>( std::chrono::steady_clock::now().time_since_epoch() ).count(); }
 
@@ -42,6 +45,17 @@ struct Field
 {
     double r, o, g[3], p[3];
 };
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wignored-attributes"   // (a vector's elements have the type's natural alignment: more than asked)
+// ... and what the sums weighted by the density take from it: rho, rho dv/dz and rho dv/dz dv/dz (mesh_faces.h, Weighted). All 0 for a
+// tetrahedron whose own sums went to their cells without the faces (Whole)
+struct Dense
+{
+    double r;
+    Vec p;
+    meshFaces::Pair h;
+};
+#pragma GCC diagnostic pop
 
 // One lock per column of the sub-box (shared by hash): a column's words are added under it, so the adds are plain ones
 struct ColumnLocks
@@ -69,10 +83,16 @@ struct ColumnLocks
 // timed on cosmological boxes at 1.6, 2.2, 4.5 and 9 cells per particle spacing. And its vertices' numbers fit 16 bits
 struct Limits
 {
-    static size_t cells(int const S) { return S & meshFaces::SUM_FACES ? size_t( 1 ) << 16 : size_t( 1 ) << 18; }
-    static size_t crowd(int const S) { return S & meshFaces::SUM_FACES ? 1000 : 8000; }
+    static constexpr int FACES = meshFaces::SUM_FACES, WEIGHTED = meshFaces::SUM_MOMENTUM;
+    static size_t cells(int const S)
+    {   // (at most 32 MB a thread, one tetrahedron alone four times that)
+        size_t n = S & FACES ? size_t( 1 ) << 16 : size_t( 1 ) << 18;
+        while ( S & WEIGHTED && n * size_t( meshFaces::stride( S ) ) > size_t( 1 ) << 22 ) n /= 2;
+        return n;
+    }
+    static size_t crowd(int const S) { return S & FACES ? 1000 : 8000; }
     // (the sums over faces keep 200 bytes an edge: a block's fit in the second cache. Timed at 1500 to 16000)
-    static size_t tets(int const S) { return S & meshFaces::SUM_FACES ? 3000 : 16000; }
+    static size_t tets(int const S) { return S & FACES ? 3000 : 16000; }
 };
 
 // The box of tetrahedra t[0 .. n), in cells
@@ -204,6 +224,10 @@ struct Ring
     long held = 0, lo = 0, hi = 0;      // (the planes the sweep makes: lo .. hi - 1)
 };
 
+// The sums a pass with density-weighted ones makes: its cells' own, the faces' of the velocity and its mass flux, or of the whole momentum
+constexpr int MOMENTS = meshFaces::SUM_VELOCITY | meshFaces::SUM_MOMENTUM, SECONDS = MOMENTS | meshFaces::SUM_SECOND,
+              FLUXES = meshFaces::SUM_FACES | meshFaces::SUM_FLUX, PLANES = meshFaces::SUM_FACES | meshFaces::SUM_FACE_MOMENTUM;
+
 struct Worker
 {
     Mesh const *mesh;
@@ -223,6 +247,8 @@ struct Worker
 #pragma GCC diagnostic push
 #pragma GCC diagnostic ignored "-Wignored-attributes"   // (a vector's elements have the type's natural alignment: more than asked)
     std::vector<Vec> x, v;                        // the block's vertices, in cells of its box, and their velocities
+    std::vector<Dense> dense;                     // (SUM_MOMENTUM: beside 'field')
+    std::vector<Weighted> weightedEdges;          // (... beside 'edges')
 #pragma GCC diagnostic pop
     std::vector<Edge> edges;
     std::vector<Slot> edgeTable;
@@ -266,13 +292,19 @@ struct Worker
             case 3: depositBlock<3>( t, n, first, cells ); break;
             case 9: depositBlock<9>( t, n, first, cells ); break;
             case 11: depositBlock<11>( t, n, first, cells ); break;
+            case MOMENTS: depositBlock<MOMENTS>( t, n, first, cells ); break;
+            case MOMENTS | FLUXES: depositBlock<MOMENTS | FLUXES>( t, n, first, cells ); break;
+            case MOMENTS | PLANES: depositBlock<MOMENTS | PLANES>( t, n, first, cells ); break;
+            case SECONDS: depositBlock<SECONDS>( t, n, first, cells ); break;
+            case SECONDS | FLUXES: depositBlock<SECONDS | FLUXES>( t, n, first, cells ); break;
+            case SECONDS | PLANES: depositBlock<SECONDS | PLANES>( t, n, first, cells ); break;
             default: depositBlock<7>( t, n, first, cells );
         }
     }
 
     template <int SS> void depositBlock(uint32_t const *t, size_t n, long const (&first)[3], long const (&cells)[3])
     {
-        constexpr bool LINEAR = ( SS & meshFaces::SUM_LINEAR ) != 0;
+        constexpr bool LINEAR = ( SS & meshFaces::SUM_LINEAR ) != 0, MOM = ( SS & meshFaces::SUM_MOMENTUM ) != 0;
         double const t0 = now();
         // the vertices, numbered in the order the tetrahedra name them
         uint32_t const vMask = slots( slotV, 8 * n );
@@ -314,6 +346,8 @@ struct Worker
         bool const folds = ( SS & meshFaces::SUM_FACES ) != 0 && target.openFaces[0].w;
         if ( folds ) block.startFolds();
         if constexpr ( LINEAR ) n = inOneCell<SS>( n );
+        double spread = 0.;                       // the velocities' mean square from their mean
+        if constexpr ( MOM ) spread = ownVelocity();
 
         // each tetrahedron's field
         field.resize( n );
@@ -340,6 +374,7 @@ struct Worker
                 for (int j = 0; j < 3; ++j) { F.g[j] = F.o * g[j]; F.p[j] = F.r * g[j]; }
             }
         }
+        if constexpr ( MOM ) weigh<SS>( t, n, spread );
 
         // the block's faces: each one either meets its second tetrahedron here or lies on the block's boundary
         uint32_t const fMask = slots( table, 6 * n );
@@ -350,6 +385,7 @@ struct Worker
         double const heavy = LINEAR ? 1e4 : 1e5 * grid.mean;   // (the linear density is in units of the mean)
         uint32_t const eMask = slots( edgeTable, 8 * n ), eTick = tick;   // (six edges to a tetrahedron that shares none)
         edges.clear();
+        weightedEdges.clear();
         auto const cut = [&](uint32_t const face, Field const *const other, uint16_t const otherBits)
         {
             size_t const i = face >> 2;
@@ -373,13 +409,33 @@ struct Worker
             rep.open += J.w != 0.;
             if ( folds && J.w != 0. ) meshFaces::OpenFace::face( block, P, V, J.w );
             Slopes slopes;
-            bool const swept = Sweep<SS>::slopes( P, V, J, heavy, slopes );
-            if ( swept ) sweep.face( P, V, J, slopes );
+            bool swept = Sweep<SS>::slopes( P, V, J, heavy, slopes );
+            Weighted W;
+            W.on = false;
+            if constexpr ( MOM )
+            {
+                Dense const &D = dense[i];
+                Dense const *const E = other ? &dense[size_t( other - field.data() )] : nullptr;
+                W.on = D.r != 0. || ( E && E->r != 0. );
+                if ( W.on )
+                {
+                    W.r = D.r - ( E ? E->r : 0. );
+                    W.p = E ? D.p - E->p : D.p;
+                    W.h = D.h;
+                    if ( E ) W.h.add( -1., E->h );
+                    if ( swept )
+                    {
+                        meshFaces::weigh<SS>( W, slopes.a, slopes.b );
+                        swept = meshFaces::light<SS>( W, P, LARGE * grid.mean * typical<SS>( spread ) );
+                    }
+                }
+            }
+            if ( swept ) sweep.face( P, V, J, slopes, W );
             else
             {
                 ++rep.steep;
-                if ( J.w == 0. ) Cut<SS, false>::face( block, P, V, J );
-                else Cut<SS, true>::face( block, P, V, J );
+                if ( J.w == 0. ) Cut<SS, false>::face( block, P, V, J, W );
+                else Cut<SS, true>::face( block, P, V, J, W );
             }
             for (int e = 0; e < 3; ++e)
             {
@@ -394,10 +450,13 @@ struct Worker
                     edges.push_back( Edge() );
                     edges.back().from = a;
                     edges.back().to = b;
+                    if constexpr ( MOM ) weightedEdges.push_back( Weighted() );
                 }
                 Edge &E = edges[edgeTable[h].value];
                 if ( swept ) Sweep<SS>::join( E, sign, J, slopes );
                 else E.open = true;   // (what the other faces around it add up to does not vanish)
+                if constexpr ( MOM )
+                    if ( swept ) Sweep<SS>::join( weightedEdges[edgeTable[h].value], sign, W );
             }
         };
         order.clear();
@@ -432,9 +491,14 @@ struct Worker
             }
         for (uint32_t const e : order)
             if ( e != DONE ) cut( e, nullptr, 0 );
-        for (Edge const &E : edges)
-            if ( E.open ) sweep.template edge<true>( x[E.from], x[E.to], v[E.from], v[E.to], E );
-            else sweep.template edge<false>( x[E.from], x[E.to], v[E.from], v[E.to], E );
+        Weighted const none = {};
+        for (size_t e = 0; e < edges.size(); ++e)
+        {
+            Edge const &E = edges[e];
+            Weighted const &W = MOM ? weightedEdges[e] : none;
+            if ( E.open ) sweep.template edge<true>( x[E.from], x[E.to], v[E.from], v[E.to], E, W );
+            else sweep.template edge<false>( x[E.from], x[E.to], v[E.from], v[E.to], E, W );
+        }
         rep.edges += edges.size();
         if ( !mesh->bits.empty() )
             for (size_t i = 0; i < n; ++i) insideCells( i, mesh->bits[t[i]] );
@@ -444,6 +508,81 @@ struct Worker
         if ( folds ) flushFolds();
         rep.flushSec += now() - t2;
         ++rep.blocks;
+    }
+
+    // The velocity the block's density-weighted sums are taken from (Block::base), and its vertices' mean square from it
+    double ownVelocity()
+    {
+        Vec sum = {}, square = {};
+        for (Vec const &u : v) sum += u;
+        sum *= 1. / double( v.size() );
+        for (Vec const &u : v) square += ( u - sum ) * ( u - sum );
+        for (int d = 0; d < 3; ++d) block.base[d] = sum[d];
+        return ( square[0] + square[1] + square[2] ) / double( v.size() );
+    }
+
+    // The largest term that may go by the shared faces, in the mean mass of a cell times the block's mean square velocity (the second
+    // moments; its root for the momentum): some 1e-12 of that is left of it in the cells around, by the arithmetic
+    static constexpr double LARGE = 1e4;
+    template <int SS> static double typical(double const spread) { return ( SS & meshFaces::SUM_SECOND ) != 0 ? spread : std::sqrt( spread ); }
+
+    // The tetrahedra's part in the sums weighted by the density: those that lie in one cell give it here, and so do those too thin
+    // for the faces (LARGE: a halo core's tetrahedra, or one drawn out of it); the others by their faces
+    template <int SS> void weigh(uint32_t const *const t, size_t const n, double const spread)
+    {
+        constexpr bool SEC = ( SS & meshFaces::SUM_SECOND ) != 0;
+        dense.resize( n );
+        Vec const base = { block.base[0], block.base[1], block.base[2], -1. };
+        for (size_t i = 0; i < n; ++i)
+        {
+            uint16_t const *const l = &local[4 * i];
+            Vec const a = x[l[0]], b = x[l[1]], c = x[l[2]], d = x[l[3]];
+            int at[3];
+            double reach[3];
+            bool in = true;
+            for (int e = 0; e < 3; ++e)
+            {
+                double const lo = std::min( std::min( a[e], b[e] ), std::min( c[e], d[e] ) ), hi = std::max( std::max( a[e], b[e] ), std::max( c[e], d[e] ) );
+                at[e] = int( std::floor( lo ) );
+                reach[e] = hi - lo;
+                in = in && hi <= std::floor( lo ) + 1.;
+            }
+            Field const &F = field[i];
+            Dense &D = dense[i];
+            D = Dense();
+            bool thin = false;
+            if ( !in )
+            {
+                Vec const A = b - a, B = c - a, C = d - a, u1 = v[l[1]] - v[l[0]], u2 = v[l[2]] - v[l[0]], u3 = v[l[3]] - v[l[0]];
+                double const o = F.o * F.r / ( 6. * mesh->mass[t[i]] );   // 1 / |det|
+                double slope = 0.;
+                for (int e = 0; e < 2; ++e)
+                {   // (the velocity's slopes along x and y; that along z is the field's)
+                    int const f = ( e + 1 ) % 3, g = ( e + 2 ) % 3;
+                    Vec const s = o * ( ( B[f] * C[g] - B[g] * C[f] ) * u1 + ( C[f] * A[g] - C[g] * A[f] ) * u2
+                                        + ( A[f] * B[g] - A[g] * B[f] ) * u3 );
+                    slope += s[0] * s[0] + s[1] * s[1] + s[2] * s[2];
+                }
+                slope += F.g[0] * F.g[0] + F.g[1] * F.g[1] + F.g[2] * F.g[2];
+                thin = !( std::fabs( F.r ) * ( SEC ? slope : std::sqrt( slope ) ) * reach[1] <= LARGE * grid.mean * typical<SS>( spread ) );
+            }
+            if ( in || thin )
+            {
+                Whole<SS> W{ block, std::fabs( F.r ) };
+                Vec const w[4] = { v[l[0]] - base, v[l[1]] - base, v[l[2]] - base, v[l[3]] - base };
+                if ( in ) W.inCell( at, w, mesh->mass[t[i]] );
+                else W.template cut<0>( at, { a, b, c, d }, w, mesh->mass[t[i]] );
+                ++( in ? rep.whole : rep.pieces );
+                continue;
+            }
+            D.r = F.r;
+            D.p = Vec{ F.p[0], F.p[1], F.p[2], 0. };
+            if constexpr ( SEC )
+            {
+                Vec const g = { F.o * F.g[0], F.o * F.g[1], F.o * F.g[2], 0. };
+                D.h = meshFaces::Pair{ D.p * g, D.p * meshFaces::next( g ) };
+            }
+        }
     }
 
     // Of a block's n tetrahedra those that lie in one cell: they go straight into the cell's own sums, volume times the vertices' mean,
@@ -482,8 +621,7 @@ struct Worker
             int at[3];
             for (int e = 0; e < 3; ++e) at[e] = int( std::floor( std::min( std::min( o[e], x[l[1]][e] ), std::min( x[l[2]][e], x[l[3]][e] ) ) ) );
             size_t const col = size_t( at[0] ) * size_t( block.dim[1] ) + size_t( at[1] );
-            block.lo[col] = std::min( block.lo[col], at[2] );
-            block.hi[col] = std::max( block.hi[col], at[2] );
+            meshFaces::reach( block.ends.data(), long( col ), at[2], at[2] );
             Vec *const c = reinterpret_cast<Vec*>( block.cells() + ( col * size_t( block.dim[2] ) + size_t( at[2] ) ) * size_t( meshFaces::stride( SS ) ) );
             c[1] += ( det * ( 1. / 24. ) ) * ( v[l[0]] + v[l[1]] + v[l[2]] + v[l[3]] );
         }
@@ -540,6 +678,16 @@ struct Worker
 
     // one column's words: its numbers times the words' scale, to the nearest integer. The caller holds the column's lock
     static MESH_INLINE int64_t fixed(double const value, double const scale) { return int64_t( std::llrint( value * scale ) ); }
+
+    // ... of the density-weighted sums over the lower face on axis f of cell c, the mass flux through it among them
+    static MESH_INLINE void faceWeighted(Target const &T, int const f, size_t const c, WeightedSums const &q)
+    {
+        Words const R = T.faceDensity[f], M = T.faceMomentum[f], F = T.faceFlux[f];
+        if ( R.w ) R.w[3 * c + size_t( f )] += fixed( q.face[f][3], R.scale );
+        if ( M.w )
+            for (int m = 0; m < 3; ++m) M.w[9 * c + size_t( 3 * f + m )] += fixed( q.face[f][m], M.scale );
+        if ( F.w ) F.w[3 * c + size_t( f )] += fixed( q.face[f][f], F.scale );
+    }
 
     // the open faces' sums (after 'flush', whose maps they use)
     void flushFolds()
@@ -658,10 +806,11 @@ struct Worker
                 if ( A.w ) A.w[3 * c + size_t( f )] += fixed( s[k].area[f], A.scale );
                 if constexpr ( ( SS & meshFaces::SUM_FLUX ) != 0 )
                     if ( M.w ) M.w[3 * c + size_t( f )] += fixed( s[k].face[f][3], M.scale );
+                if constexpr ( ( SS & meshFaces::SUM_FACE_MOMENTUM ) != 0 ) faceWeighted( T, f, c, block.weighted[size_t( k )] );
             }
         };
         if ( ring.axis >= 0 )
-        {   // (a sweep's sums: the mass, the volume, the bits)
+        {   // (a sweep's sums: the mass, the volume, the bits, the velocity)
             uint64_t seen = 0;
             uint64_t const bias = uint64_t( 1 ) << 40;   // (a sum of nothing but roundings may be a little below zero)
             block.flush<SS>( [&](int const i, int const j, int const k0, int const k1, CellSums const *const s, uint16_t const *const bits)
@@ -678,6 +827,12 @@ struct Worker
                     int64_t const v = T.volume.w[c] += fixed( s[k].volume, T.volume.scale );
                     seen |= ( uint64_t( m ) + bias ) | ( uint64_t( v ) + bias );
                     if ( T.bits ) T.bits[c] |= bits[k];
+                    if constexpr ( ( SS & meshFaces::SUM_VELOCITY ) != 0 )
+                        for (int d = 0; d < 3; ++d)
+                        {
+                            int64_t const u = T.velocity.w[3 * c + size_t( d )] += fixed( s[k].velocity[d], T.velocity.scale );
+                            seen |= uint64_t( u < 0 ? -u : u );
+                        }
                 }
             } );
             top |= seen;
@@ -700,6 +855,18 @@ struct Worker
                     if constexpr ( ( SS & meshFaces::SUM_VELOCITY ) != 0 )
                         if ( T.velocity.w )
                             for (int m = 0; m < 3; ++m) T.velocity.w[3 * c + size_t( m )] += fixed( s[k].velocity[m], T.velocity.scale );
+                    if constexpr ( ( SS & meshFaces::SUM_MOMENTUM ) != 0 )
+                    {
+                        WeightedSums const &q = block.weighted[size_t( k )];
+                        if ( T.momentum.w )
+                            for (int m = 0; m < 3; ++m) T.momentum.w[3 * c + size_t( m )] += fixed( q.momentum[m], T.momentum.scale );
+                        if ( T.momentumWeight.w ) T.momentumWeight.w[c] += fixed( s[k].mass, T.momentumWeight.scale );
+                        if constexpr ( ( SS & meshFaces::SUM_SECOND ) != 0 )
+                        {
+                            double const vv[6] = { q.second[0][0], q.second[1][0], q.second[1][2], q.second[0][1], q.second[1][1], q.second[0][2] };
+                            for (int m = 0; m < 6; ++m) T.second.w[6 * c + size_t( m )] += fixed( vv[m], T.second.scale );
+                        }
+                    }
                     if ( T.covered && T.covered[c] == 0 && s[k].volume > 1e-9 ) T.covered[c] = 1;
                     if ( bits[k] )
                     {
@@ -719,6 +886,7 @@ struct Worker
                         if ( A.w ) A.w[3 * c + 2] += fixed( s[k].area[2], A.scale );
                         if constexpr ( ( SS & meshFaces::SUM_FLUX ) != 0 )
                             if ( M.w ) M.w[3 * c + 2] += fixed( s[k].face[2][3], M.scale );
+                        if constexpr ( ( SS & meshFaces::SUM_FACE_MOMENTUM ) != 0 ) faceWeighted( T, 2, c, block.weighted[size_t( k )] );
                     }
                 }
             }
@@ -738,6 +906,7 @@ double blockSide(int const S, double const spacing) { return std::min( 8., std::
 void addReport(Report &all, Report const &r)
 {
     all.blocks += r.blocks; all.faces += r.faces; all.open += r.open; all.edges += r.edges; all.steep += r.steep; all.inside += r.inside;
+    all.whole += r.whole; all.pieces += r.pieces;
     all.threadSec += r.threadSec; all.gatherSec += r.gatherSec; all.cutSec += r.cutSec; all.flushSec += r.flushSec;
 }
 
@@ -783,6 +952,13 @@ Report run(Mesh const &mesh, Grid const &grid, Target const &target, int const m
     if ( target.velocity.w ) S |= meshFaces::SUM_VELOCITY;
     if ( target.faceVelocity[0].w ) S |= meshFaces::SUM_VELOCITY | meshFaces::SUM_FACES;
     if ( target.faceFlux[0].w ) S |= meshFaces::SUM_VELOCITY | meshFaces::SUM_FACES | meshFaces::SUM_FLUX;
+    if ( target.momentum.w || target.second.w || target.faceDensity[0].w || target.faceMomentum[0].w )
+    {
+        bool const faces = ( S & meshFaces::SUM_FACES ) != 0;
+        S = target.second.w ? SECONDS : MOMENTS;
+        if ( target.faceDensity[0].w || target.faceMomentum[0].w ) S |= PLANES;   // (the momentum through a face has the mass flux in it)
+        else if ( faces ) S |= FLUXES;
+    }
     Report all;
     if ( mesh.tets() == 0 ) return all;
 
@@ -925,6 +1101,7 @@ void sweepBlocks(Mesh &mesh, Grid const &grid, int const axis, long const tall, 
         for (size_t i = 0; i < n; ++i) std::memcpy( &tet[4 * i], &mesh.tet[4 * size_t( order[i] )], 4 * sizeof( uint32_t ) );
         mesh.tet.swap( tet );
     }
+    if ( !mesh.mass.empty() )
     {
         std::vector<double> mass( n );
         for (size_t i = 0; i < n; ++i) mass[i] = mesh.mass[order[i]];
@@ -953,7 +1130,7 @@ StackDeposit::StackDeposit(Grid const &grid, Target const &target, int const axi
     I->target = target;
     for (int i = 0; i < threads; ++i)
     {
-        I->workers.emplace_back( new Worker( nullptr, I->grid, I->target, 0, I->locks ) );
+        I->workers.emplace_back( new Worker( nullptr, I->grid, I->target, target.velocity.w ? meshFaces::SUM_VELOCITY : 0, I->locks ) );
         Ring &r = I->workers.back()->ring;
         r.axis = axis; r.held = held; r.lo = lo; r.hi = hi;
     }

@@ -61,6 +61,7 @@ bool same_file(hid_t file, const std::string& path) {
 }  // namespace
 
 std::optional<RawColumn> RawColumn::of(hid_t dset, const std::string& path, bool ids) {
+    const h5::Gate gate;
     const h5::Id plist(H5Dget_create_plist(dset));
     if (!plist.ok() || H5Pget_layout(plist) != H5D_CONTIGUOUS || H5Pget_external_count(plist) != 0) return std::nullopt;
     const haddr_t at = H5Dget_offset(dset);

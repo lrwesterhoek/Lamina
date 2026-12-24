@@ -85,6 +85,8 @@ run_program_suites() {
     if [ "${LAMINA_TEST_PRECISION:-single}" != double ]; then
         step "standard DTFE in one sweep == partition by partition"; "$PY" tests/dtfe_sweep_test.py --no-build
         step "PS-DTFE: its own tessellation and shared faces == CGAL, tetrahedron by tetrahedron"; "$PY" tests/ps_flat_partition_test.py
+        step "PS-DTFE: the fields at the cell centres (--point-values) == a search at each"; "$PY" tests/ps_point_values_test.py --no-build
+        step "PS-DTFE: the exact averages in one sweep == partition by partition"; "$PY" tests/ps_grid_sweep_test.py --no-build
     fi
     step "PS-DTFE --face-gradient (the mean flow: conservative, pancake folds, splits, window, dtfelib)"; tests/ps_face_gradient_check.sh --no-build
     # method 2, the redshift cone and the grid's point values: closed forms, other code paths and stored
@@ -100,6 +102,7 @@ run_program_suites() {
     step "vertex mass";                         tests/ps_vertex_mass_check.sh --no-build
     step "flat tets";                           tests/ps_flat_tets_check.sh --no-build
     step "the exact deposit from the tetrahedra's edges (--ps-map) == cell by cell"; "$PY" tests/ps_map_test.py --no-build
+    step "the annihilation signal (--ps-annihilation): slabs of a known density, the density at points"; "$PY" tests/ps_annihilation_test.py --no-build
     step "lattice elements";                    tests/ps_lattice_check.sh --no-build
     step "cell streams (Delaunay)";             tests/ps_cell_streams_check.sh --no-build
     step "volume weighted";                     tests/ps_volume_weighted_check.sh --no-build
@@ -204,6 +207,7 @@ stage_core() {
     step "lamina convergence == the old Python statistics (block means, matches, stacks, estimators)"; LAMINA_TEST_REQUIRED=1 "$PY" tests/py_lamina_convergence_test.py
     step "lamina fate == the old Python links and classes (members, pool, cache)"; LAMINA_TEST_REQUIRED=1 "$PY" tests/py_lamina_fate_test.py
     step "lamina basins == a slow Python watershed and links"; LAMINA_TEST_REQUIRED=1 "$PY" tests/py_lamina_basins_test.py
+    step "lamina void-tree == the density raised cell by cell; the noise's share on random points"; LAMINA_TEST_REQUIRED=1 "$PY" tests/py_lamina_void_tree_test.py
     step "the field scripts' voids and field table from lamina (voids_of, fields_of == the Python products)"; LAMINA_TEST_REQUIRED=1 "$PY" tests/py_lamina_fields_test.py
     step "the field figures' numbers from lamina (lamina fieldstats == the old Python's pdf, fits, cdf, densities, eigenvalue percentiles, tidal alignment and band; the three scripts draw its tables)"; LAMINA_TEST_REQUIRED=1 "$PY" tests/py_lamina_fieldstats_test.py
     step "the caustic skeleton from lamina (lamina skeleton == dtfelib.skeleton's fractions and components, the old void_block's shells and wall distances, the random-sphere null; the script writes its table)"; LAMINA_TEST_REQUIRED=1 "$PY" tests/py_lamina_skeleton_test.py
@@ -227,6 +231,7 @@ stage_core() {
     step "the Runs browser from lamina (lamina runs == results.py: scan, every record field, one log, failure advice; the app's Runs tab and its Voids column)"; LAMINA_TEST_REQUIRED=1 "$PY" tests/py_lamina_runs_test.py
     step "where runs are saved and how Explore lists them (lamina runs list|grids|place: every kind of run beside its box, snapshot numbers, a run's grids == PS-DTFE by hand, a zoom's window; the app's grouped menu and its table of all runs)"; LAMINA_TEST_REQUIRED=1 "$PY" tests/py_lamina_run_layout_test.py
     step "the Running now panel from lamina (lamina runs now == runspec.py: command lines, DTFE processes, progress sidecars, memory strip)"; LAMINA_TEST_REQUIRED=1 "$PY" tests/py_lamina_machine_test.py
+    step "the memory and disk space a job needs, said before it runs (--auto-tune-plan == --auto-tune-report from the header, lamina diskplan, the Grids tab beside a running program and an earlier peak, iCloud folders)"; LAMINA_TEST_REQUIRED=1 "$PY" tests/py_lamina_memory_test.py
     step "the lattice twin from lamina (lamina twin: monofonIC and Gadget-4 settings, refusals, the seed check on mock fields)"; LAMINA_TEST_REQUIRED=1 "$PY" tests/py_lamina_twin_test.py
     step "many boxes as one set (lamina box-set: two and three boxes from a stand-in for monofonIC, the combined tables, --keep, going on, plot_box_set.py)"; LAMINA_TEST_REQUIRED=1 "$PY" tests/py_lamina_box_set_test.py
     step "Quijote boxes (lamina quijote: compressed HDF5 and binary boxes in Quijote's format, the initial grid from the IDs, refusals; PS-DTFE and DTFE on the downloads; to voids; the app's window)"; LAMINA_TEST_REQUIRED=1 "$PY" tests/py_lamina_quijote_test.py
@@ -234,15 +239,18 @@ stage_core() {
     step "a cluster zoomed (lamina zoom: the clusters, initial conditions, run, stop and continue, PS-DTFE and DTFE on it)"; LAMINA_TEST_REQUIRED=1 "$PY" tests/py_lamina_zoom_test.py
     step "dark energy other than Lambda in lamina twin --code pm (growth, plane waves, headers, H(z) in the tools)"; LAMINA_TEST_REQUIRED=1 "$PY" tests/py_lamina_dark_energy_test.py
     step "a twin and its mirror universe (lamina anti-halos == a k-d tree and NumPy reference: groups, regions, ellipsoids, correlation, void matches, history; plot_anti_halos.py)"; LAMINA_TEST_REQUIRED=1 "$PY" tests/py_lamina_anti_halos_test.py
+    step "void, wall, filament or halo from the folds (lamina fold-class == every pair on a line in NumPy: lattices, a glass, the grid, voids; plot_fold_class.py)"; LAMINA_TEST_REQUIRED=1 "$PY" tests/py_lamina_fold_class_test.py
+    step "every stream at a point (lamina stream-velocities on a sheet folded once: densities, velocities, starts; plot_stream_velocities.py)"; LAMINA_TEST_REQUIRED=1 "$PY" tests/py_lamina_stream_velocities_test.py
     step "Lamina in a batch job (cgroup and Slurm limits on CPUs and memory, lamina resources, lamina twin with srun, the time limit and --continue)"; LAMINA_TEST_REQUIRED=1 "$PY" tests/py_lamina_cluster_test.py
     step "the Grids job from lamina (lamina job grids == runspec.py: settings, checks, commands, steps, exported script, Advanced rows, slice-stack plans)"; LAMINA_TEST_REQUIRED=1 "$PY" tests/py_lamina_jobs_test.py
     step "the Pipeline job from lamina (lamina job pipeline == runspec_pipeline.py: settings, checks, commands, adaptive steps, plane staleness, memory-check step)"; LAMINA_TEST_REQUIRED=1 "$PY" tests/py_lamina_pipeline_job_test.py
     step "the Custom job from lamina (lamina job custom == runspec_custom.py: snapshot probes, checks, program call, steps, demo, settings sidecar)"; LAMINA_TEST_REQUIRED=1 "$PY" tests/py_lamina_custom_job_test.py
     step "the Data job from lamina (lamina job data == runspec_data.py: what is on disk, download and merge steps, checks, byte estimates)"; LAMINA_TEST_REQUIRED=1 "$PY" tests/py_lamina_data_job_test.py
     step "the Plots job from lamina (lamina job plots == runspec_plot.py: figure sets table, settings, checks, steps, script, summary, plane sidecars)"; LAMINA_TEST_REQUIRED=1 "$PY" tests/py_lamina_plot_job_test.py
+    step "the Plots tab as the owner uses it (lists of what is on disk, options without an effect, More, the shared rows, older settings, sets without their data)"; LAMINA_TEST_REQUIRED=1 "$PY" tests/py_lamina_plots_tab_test.py
     step "critical points from lamina (lamina critical: minima, saddles, maxima of a field, Euler sum, persistence == a plain sweep, thesis rule == lamina fields)"; LAMINA_TEST_REQUIRED=1 "$PY" tests/py_lamina_critical_test.py
-    step "the run panel from lamina (lamina job progress == runspec.parse_progress; the Qt app's run panel == the launcher's: log, texts, bar, banner, run-log files; the run queue, the demo's settings sidecar == the launcher's)"; LAMINA_TEST_REQUIRED=1 "$PY" tests/py_lamina_jobrun_test.py
-    step "the job tabs from lamina-app (lamina job texts == presets.py: wrapping, help tooltips, presets; the Qt app's five job tabs, data panel, Advanced groups, memory check, Load settings, Figures tab and menus == the launcher's, widget by widget; the figures' export)"; LAMINA_TEST_REQUIRED=1 "$PY" tests/py_lamina_tabs_test.py
+    step "the run panel from lamina (lamina job progress == runspec.parse_progress; the Qt app's run panel == the launcher's: log, bar, banner, run-log files; the run queue, the demo's settings sidecar == the launcher's; its texts == tests/golden/app)"; LAMINA_TEST_REQUIRED=1 "$PY" tests/py_lamina_jobrun_test.py
+    step "the job tabs from lamina-app (lamina job presets == presets.py; the Qt app's five job tabs, data panel, Advanced groups, memory check, Load settings and Figures tab: jobs and commands == the launcher's, texts and menus == tests/golden/app; the figures' export)"; LAMINA_TEST_REQUIRED=1 "$PY" tests/py_lamina_tabs_test.py
     step "the Setup dialog from lamina-app (every page, build and cache-move commands, the demo job, the analysis Python == setup_wizard.py)"; LAMINA_TEST_REQUIRED=1 "$PY" tests/py_lamina_setup_test.py
     step "the newer PS-DTFE methods in the app (curved cells, lattice sites, per-stream values and their maps, flat tetrahedra: job commands and checks, Grids tab rows, a run through the job's call, Explore drawing the maps, the New simulation and Zoom windows, their runs in the run panel and the queue)"; LAMINA_TEST_REQUIRED=1 "$PY" tests/py_lamina_new_methods_app_test.py
     step "the Explore tab's data side from lamina (lamina explore fields|outputs == grids.py: the runs with grids, their files, dimension, box, fields, labels)"; LAMINA_TEST_REQUIRED=1 "$PY" tests/py_lamina_explore_data_test.py
@@ -261,6 +269,7 @@ stage_core() {
     step "the app's own filler of crowded lines: the pixels of Qt's painter"; LAMINA_TEST_REQUIRED=1 "$PY" tests/py_lamina_strokes_test.py
     step "the Explore 3D volume from lamina (lamina explore volume == volume3d.py: window averages, transfer, quantising; the ray-march (46) by path length, cells without a value, the GPU = the CPU's march; computed fields (48))"; LAMINA_TEST_REQUIRED=1 "$PY" tests/py_lamina_volume3d_test.py
     step "the Qt app's 3D view (Show in 3D: the volume on the GPU and the CPU alike, Shade (47), a computed field, planes following the slice, voids' periodic images (36), close-up, a 2D output, remembered settings)"; LAMINA_TEST_REQUIRED=1 "$PY" tests/py_lamina_explore_3d_test.py
+    step "the 3D view's presets (lamina skeleton-mesh on two crossed waves, whose skeleton is known; the voids' surfaces, halos, flow lines and spheres; the GPU = the CPU; the Preset menu)"; LAMINA_TEST_REQUIRED=1 "$PY" tests/py_lamina_presets3d_test.py
     step "the mean-field passes on the GPU (lamina-app --gpu-check: each axis's planes, the grid kept, sent slab by slab, small slabs, many planes a pass == the CPU's to 1e-5)"; "$PY" tests/py_lamina_gpu_sums_test.py
     step "the tessellation cache read without the binary (lamina explore tess == grids.py: server_cost, cached_partition_sets, tessellation_state, globals_recorded, occupancy maps)"; LAMINA_TEST_REQUIRED=1 "$PY" tests/py_lamina_tess_cache_test.py
     step "halos around voids (lamina void-halos == a NumPy reference: shells, bias, census, randoms, mass function; plot_void_halos.py)"; LAMINA_TEST_REQUIRED=1 "$PY" tests/py_lamina_void_halos_test.py
@@ -280,8 +289,11 @@ stage_core() {
     step "size function on the raw density";    MPLBACKEND=Agg "$PY" tests/py_size_function_test.py
     step "void-in-cloud criteria";               MPLBACKEND=Agg "$PY" tests/py_vic_test.py
     step "python CLIs: each script's options parse, none guessed from an abbreviation; LAMINA_SMOOTH_MPC"; MPLBACKEND=Agg "$PY" tests/py_cli_alias_test.py
+    step "the short log and --verbose (the same grids and the same record of the run; the details in the tools' own logs; -h)"; LAMINA_TEST_REQUIRED=1 "$PY" tests/py_lamina_short_log_test.py
+    step "command line help (lamina --help names every command, each answers --help; lamina-app --help and --help-tests)"; LAMINA_TEST_REQUIRED=1 "$PY" tests/py_lamina_help_test.py
     # what the README and docs/ tell a user to type exists in the code, and the drivers' knobs are documented
     step "docs drift (README and docs/ against the code)"; "$PY" tests/docs_drift_check.py
+    step "the app's words (no typed number of time, speed, memory or disk; one name for each thing)"; "$PY" tests/app_words_check.py
     # the python analysis stack end to end on a synthetic two-snapshot set (pins its own temp folders)
     step "python selftest (synthetic pipeline + the core plot scripts)"; MPLBACKEND=Agg "$PY" python/selftest.py
 }

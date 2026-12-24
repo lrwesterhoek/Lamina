@@ -7,9 +7,10 @@
 // twice); the merged partitions' 'points.<i>' files are written before the rename.
 
 // SETTINGS KEY: the build and binary, the command line less the options that cannot change a grid (--resume, --ps-merge,
-// --no-overlap, --verbose, --max-concurrent, --run-mode, --scratch-dir, --particle-store, --tessellation-cache; --gpu-share has its own
-// line), the inputs' size and mtime, the resolved average, gradient route and device, the fixed-point units, the split,
-// the grid and the sample-point file. '--resume' refuses on any difference, naming the lines: it over-refuses.
+// --no-overlap, --verbose, --max-concurrent, --run-mode, --scratch-dir, --particle-store, --tessellation-cache, --flat-mesh;
+// --gpu-share has its own line), the inputs' size and mtime, the resolved average, gradient route and device, the
+// fixed-point units, the split, the grid and the sample-point file. '--resume' refuses on any difference, naming the
+// lines: it over-refuses.
 
 // MERGE ORDER: the merged partitions are a set, so a completion-order run can resume; the resume merges in index order,
 // byte-identical to an uninterrupted ordered run at the same --max-concurrent and thread count.
@@ -129,7 +130,8 @@ inline std::string commandKeyLines(std::vector<std::string> const &tokens)
     // '--max-concurrent' it changes no PS-DTFE single-precision byte but through the GPU share, and a run killed in
     // one mode must resume in another (a balanced run of the day overnight in performance). '--gpu-share': the key's
     // own 'gpu-share=' line carries the resolved share
-    static char const *const dropFlag[]  = { "--resume", "--no-overlap" };  // ('--no-overlap': both binaries' look-ahead)
+    // '--flat-mesh': rounding only too, and 'lamina run' gives it by the room on the disk, which changes between two runs
+    static char const *const dropFlag[]  = { "--resume", "--no-overlap", "--flat-mesh" };  // ('--no-overlap': both binaries' look-ahead)
     static char const *const dropValue[] = { "--verbose", "-v", "--max-concurrent", "--scratch-dir", "--particle-store", "--tessellation-cache",
                                              "--ps-merge", "--run-mode", "--gpu-share" };
     auto isOption = [](std::string const &t)
@@ -634,7 +636,8 @@ inline int beginLoop(User_options const &options, int const totalPartitions, Qua
         checkpoint.merged = m.merged;
         checkpoint.resumed = true;
         nDone = int( mergedCount( checkpoint.merged ) );
-        message << MESSAGE::cBold() << NAME << ":" << MESSAGE::cReset() << " --resume: " << MESSAGE::cMagenta()
+        MESSAGE::Message( MESSAGE::brief( verboseLevel ) )
+                << MESSAGE::cBold() << NAME << ":" << MESSAGE::cReset() << " --resume: " << MESSAGE::cMagenta()
                 << nDone << " of " << totalPartitions << MESSAGE::cReset() << " partitions are already in the "
                 << "checkpoint '" << dir << "'; computing the other " << ( totalPartitions - nDone )
 #ifdef PHASE_SPACE
@@ -649,7 +652,8 @@ inline int beginLoop(User_options const &options, int const totalPartitions, Qua
     // '--interlace' (psNoCheckpoint, user_options.cc): its two passes would share this folder and key
     checkpoint.on = program and not off and not pointsLost and not options.psNoCheckpoint;
     if ( exists and not options.psResume )
-        message << MESSAGE::cBold() << NAME << ":" << MESSAGE::cReset() << " an earlier run's checkpoint is in '"
+        MESSAGE::Message( MESSAGE::brief( verboseLevel ) )
+                << MESSAGE::cBold() << NAME << ":" << MESSAGE::cReset() << " an earlier run's checkpoint is in '"
                 << dir << "'; this run starts over" << ( checkpoint.on ? " and replaces it" : " (it writes none)" )
                 << " ('--resume' continues it).\n" << MESSAGE::Flush;
     if ( checkpoint.on )

@@ -15,6 +15,7 @@
 
 #include "util.h"
 #include "../posix_compat.h"
+#include "../gb_units.h"
 
 namespace fs = std::filesystem;
 
@@ -167,7 +168,7 @@ std::vector<double> pts_load(const std::string& root, const json::object& side, 
         in.clear();
         in.seekg(std::streamoff(p * per * item));
         in.read(buf.data(), std::streamsize(buf.size()));
-        if (in.gcount() != std::streamsize(buf.size())) throw std::runtime_error(file + " is shorter than its plane");
+        if (in.gcount() != std::streamsize(buf.size())) throw std::runtime_error(file + " is incomplete: run the hi-res slice again");
     };
     const bool slab = !central;
     const int64_t first = slab ? 0 : planes / 2, last = slab ? planes : planes / 2 + 1;
@@ -366,7 +367,7 @@ std::vector<PtsEntry> find_pts_planes(const OutputSet& o, bool python) {
             std::error_code e2, e3;
             const auto tb = fs::last_write_time(*pts, e2), td = fs::last_write_time(den, e3);
             e.stale = !e2 && !e3 && tb > td;
-            if (e.stale) e.label += ", older than its plane file";
+            if (e.stale) e.label += ", out of date";
             return {e};
         }
     }
@@ -389,9 +390,9 @@ HiresPlane pts_plane(const OutputSet& o, const std::string& sidecar, const std::
     const PtsSpec* s = pts_spec(field);
     std::error_code ec;
     if (!s || !fs::is_regular_file(o.root + s->ext, ec))
-        throw std::runtime_error("this hi-res slice has no " + o.field_label(field) +
+        throw std::runtime_error("no " + o.field_label(field) + " in this hi-res slice" +
                                  (field == "divergence" || field == "shear" || field == "vorticity"
-                                      ? " (it needs the velocity gradient points)"
+                                      ? ": tick Velocity gradient and run it again"
                                       : ""));
     const int64_t nu = int_at(side, "nu", 0), nv = int_at(side, "nv", 0), planes = int_at(side, "planes", 1);
     const bool use_central = python || central || planes <= 1;
@@ -537,7 +538,7 @@ std::shared_ptr<const PointStack> open_stack(const std::string& data) {
     const std::string path = stack_path(data);
     std::error_code ec;
     const auto t = fs::last_write_time(fs::path(path) / "stack.json", ec);
-    if (ec) throw std::runtime_error(path + ": no stack.json (" + ec.message() + ")");
+    if (ec) throw std::runtime_error(path + " is not a slice stack");
     const auto mt = static_cast<long long>(t.time_since_epoch().count());
     std::lock_guard<std::mutex> l(g_open_m);
     auto it = g_open.find(path);
@@ -711,7 +712,7 @@ HiresPlane stack_plane(const std::string& data, int64_t k, const std::string& fi
             if (st.has(sname)) held += (held.empty() ? "" : ", ") + field_label_base(f);
         std::string f = field;
         std::replace(f.begin(), f.end(), '_', ' ');
-        throw std::runtime_error("this " + stack_kind(st) + " has no " + f + "; it holds " + held);
+        throw std::runtime_error("no " + f + " in this stack: it has " + held);
     }
     const StackField* sf = stack_field(name);
     const auto done = st.done();
@@ -725,11 +726,8 @@ HiresPlane stack_plane(const std::string& data, int64_t k, const std::string& fi
     const int ua = axis_index(str_at(st.side, "u_axis")), va = axis_index(str_at(st.side, "v_axis"));
     if (a == own) {
         if (!done[size_t(k)])
-            throw std::runtime_error("slice " + std::to_string(k + 1) + " of this " + stack_kind(st) +
-                                     " is not written yet (" + std::to_string(written) + " of " +
-                                     std::to_string(st.slices) +
-                                     " are): its run is still going or was stopped; the same command goes on from "
-                                     "where it was");
+            throw std::runtime_error("slice " + std::to_string(k + 1) + " is not written yet (" + std::to_string(written) +
+                                     " of " + std::to_string(st.slices) + " are)");
         arr.rows = st.nv, arr.cols = st.nu;
         const int64_t f = std::max<int64_t>(1, int64_t(std::ceil(double(std::max(arr.rows, arr.cols)) /
                                                                  double(std::max<int64_t>(1, max_side)))));
@@ -744,20 +742,17 @@ HiresPlane stack_plane(const std::string& data, int64_t k, const std::string& fi
         }
     } else {
         if (written == 0)
-            throw std::runtime_error("no slice of this " + stack_kind(st) +
-                                     " is written yet: its run is still going or was stopped");
+            throw std::runtime_error("no slice of this stack is written yet");
         int other;
         std::vector<float> raw;
         if (a == ua) {                                       // fixed u: (slices, nv)
             const char* slow = std::getenv("LAMINA_SLOW_COLUMN");   // (tests: a lower limit)
             const int64_t limit = slow && std::atoll(slow) > 0 ? std::atoll(slow) : kSlowColumn;
             if (!st.columns_ready(name) && st.column_cost(name) > limit)
-                throw std::runtime_error(std::string(kAxes[a] == 'x' ? "an " : "a ") + kAxes[a] +
-                                         "-plane through this " + stack_kind(st) + " reads the whole " +
-                                         fmt("%.0f", double(st.column_cost(name)) / 1e9) + " GB " + name +
-                                         " file without its column copy: make the copy once (Make column copy, or  "
-                                         "lamina columns \"" + st.path + "\"), or look along " +
-                                         str_at(st.side, "v_axis") + " or " + st.axis);
+                throw NoColumnCopy(std::string(kAxes[a] == 'x' ? "an " : "a ") + kAxes[a] +
+                                   "-plane reads the whole " + gb::disk(double(st.column_cost(name))) +
+                                   " file without its column copy: make the copy, or look along " +
+                                   str_at(st.side, "v_axis") + " or " + st.axis);
             raw = st.column(name, k);
             other = va;
             arr.cols = st.nv;
@@ -822,29 +817,19 @@ std::optional<std::pair<double, double>> stack_range(const std::string& data, co
 std::string hires_where(const HiresGeom& g) {
     const std::string shown =
         g.factor > 1 ? " (shown " + std::to_string(g.factor) + "×" + std::to_string(g.factor) + "-averaged)" : "";
-    const std::string an(1, kAxes[g.axis]);
-    if (g.stack.empty()) {
-        std::string s = "hi-res slice: " + an + " = " + fmt("%.2f", g.center) + " Mpc, " + std::to_string(g.nu) + "×" +
-                        std::to_string(g.nv) + " points" + shown + ", point evaluation";
-        if (g.slab)
-            s += ", the mean of " + std::to_string(g.planes) + " planes across " + fmt("%.2f", g.thickness) + " Mpc";
-        return s;
-    }
+    const std::string at = std::string(1, kAxes[g.axis]) + " = " + fmt("%.2f", g.center) + " Mpc · ";
+    const std::string size = std::to_string(g.nu) + "×" + std::to_string(g.nv);
+    if (g.stack.empty())
+        return at + "hi-res slice, " + size + " pixels" + shown +
+               (g.slab ? " · mean over " + fmt("%.2f", g.thickness) + " Mpc" : "");
     const bool exact = g.stack == "exact";
-    const std::string what = exact ? "exact" : "point";
+    const std::string of = std::to_string(g.slice + 1) + " of " + std::to_string(g.slices) + " · " + size + (exact ? " cells" : " pixels");
     if (g.cut) {
-        const double d0 = g.cell[0] * 1000, d1 = g.cell[1] * 1000, d2 = g.cell[2] * 1000;
-        return what + " stack across its " + g.stack_axis + "-slices: " + an + " = " + fmt("%.2f", g.center) +
-               " Mpc (" + std::to_string(g.slice + 1) + " of " + std::to_string(g.slices) + "), " +
-               std::to_string(g.nu) + "×" + std::to_string(g.nv) + " " + (exact ? "cells" : "points") + shown + ", " +
-               (exact ? "exact averages over cells of " + fmt("%.0f", d0) + "×" + fmt("%.0f", d1) + " kpc, " +
-                            fmt("%.0f", d2) + " kpc thick"
-                      : fmt("%.0f", d0) + "×" + fmt("%.0f", d1) + " kpc apart, point evaluation");
+        const std::string sides = fmt("%.0f", g.cell[0] * 1000) + "×" + fmt("%.0f", g.cell[1] * 1000);
+        return at + g.stack + " stack, " + of +
+               (exact ? " of " + sides + "×" + fmt("%.0f", g.cell[2] * 1000) + " kpc" : ", " + sides + " kpc apart") + shown;
     }
-    return what + " stack: " + an + " = " + fmt("%.2f", g.center) + " Mpc (slice " + std::to_string(g.slice + 1) +
-           " of " + std::to_string(g.slices) + "), " + std::to_string(g.nu) + "×" + std::to_string(g.nv) + " " +
-           (exact ? "cells" : "points") + shown +
-           (exact ? ", exact averages over " + fmt("%.0f", g.spacing * 1000) + " kpc slabs" : ", point evaluation");
+    return at + g.stack + " stack, slice " + of + (exact ? ", " + fmt("%.0f", g.spacing * 1000) + " kpc slab" : "") + shown;
 }
 
 std::string hires_stem(const HiresGeom& g) {

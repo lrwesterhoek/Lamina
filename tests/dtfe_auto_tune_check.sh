@@ -252,9 +252,9 @@ env LAMINA_RAM_GB=64 "${BIN}" "${IR[@]}" --max-concurrent 1 > "${TMP}/da_i0.txt"
 env LAMINA_RAM_GB=64 LAMINA_AUTO_PTS_N=4194304 LAMINA_AUTO_PTS_VEL_GRAD=1 "${BIN}" "${IR[@]}" --max-concurrent 1 \
     --sample-points "${TMP}/da_i_plane.bin" > "${TMP}/da_i1.txt" 2>&1 || true
 p1="$(field pts_gb "${TMP}/da_i1.txt")"; f0="$(field fixed_gb "${TMP}/da_i0.txt")"; f1="$(field fixed_gb "${TMP}/da_i1.txt")"
-ok="$(awk -v p="${p1:-0}" -v a="${f0:-0}" -v b="${f1:-0}" 'BEGIN{print (p > 1.362 && p < 1.372 && b - a > p - 0.02 && b - a < p + 0.02) ? 1 : 0}')"
+ok="$(awk -v p="${p1:-0}" -v a="${f0:-0}" -v b="${f1:-0}" 'BEGIN{print (p > 1.268 && p < 1.278 && b - a > p - 0.02 && b - a < p + 0.02) ? 1 : 0}')"
 grep -q 'streams_budget=1.000 ' "${TMP}/da_i1.txt" || ok=0
-check_ok "I1 a 2048^2 plane with --pts-vel-grad: pts_gb ${p1:-?} (4194304 x 326 B = 1.367), in fixed_gb (${f0:-?} -> ${f1:-?}), one record per point" "${ok}"
+check_ok "I1 a 2048^2 plane with --pts-vel-grad: pts_gb ${p1:-?} (4194304 x 326 B = 1.273), in fixed_gb (${f0:-?} -> ${f1:-?}), one record per point" "${ok}"
 s0="$(field snapshot_gb "${TMP}/da_i0.txt")"; l0="$(field lookahead_gb "${TMP}/da_i0.txt")"
 check_ok "I2/I3 a CPU run counts no GPU snapshot and no look-ahead (${s0:-?}, ${l0:-?})" \
       "$([ "${s0}" = "0.000" ] && [ "${l0}" = "0.000" ] && echo 1 || echo 0)"
@@ -457,7 +457,7 @@ pn="$(field predicted_gb "${TMP}/da_n1.txt")"
 if precision_double; then npb=72; nrb=8; else npb=36; nrb=4; fi
 nexp="$(awk -v n="${N}" -v p="${npb}" -v r="${nrb}" 'BEGIN{heap = 0; big = 0; split("1 3 9", c, " ");
     for (i = 1; i <= 3; ++i) { b = 384^3 * c[i] * r; if (b < 1e9) heap += b; else if (b > big) big = b }
-    printf "%.4f", (n*n*n*p + heap + big)/1e9}')"
+    printf "%.4f", (n*n*n*p + heap + big)/1073741824}')"
 if [ "$(uname -s)" = Darwin ]; then
     check_ok "N1 --scratch-dir (macOS): predicted ${pn:-?} GB, the particles, the heap grids and the zero fill of the 384^3 gradient (${nexp} GB), said" \
           "$(grep -q 'the predicted peak is the start-up one' "${TMP}/da_n1.txt" \
@@ -475,7 +475,7 @@ check_ok "N2 without --scratch-dir: no start-up peak (the grids are in the plan'
 nf="$(field fixed_gb "${TMP}/da_n1.txt")"
 fexp="$(awk -v n="${N}" -v p="${npb}" -v r="${nrb}" 'BEGIN{heap = 0; split("1 3 9 1", c, " ");
     for (i = 1; i <= 4; ++i) { b = 384^3 * c[i] * r; if (b < 1e9) heap += b }
-    printf "%.4f", (n*n*n*p + heap)/1e9}')"
+    printf "%.4f", (n*n*n*p + heap)/1073741824}')"
 check_ok "N3 --scratch-dir: after the loop the derived divergence on the heap beside the heap grids: fixed ${nf:-?} GB (${fexp})" \
       "$(awk -v a="${nf:-0}" -v e="${fexp}" 'BEGIN{d = a - e; exit !(d > -0.011 && d < 0.011)}' && echo 1 || echo 0)"
 NA=("${SNAP}" "${TMP}/da_n" --grid 128 "${COMMON[@]}" --field density_a velocity_a gradient_a divergence_a shear_a
@@ -517,16 +517,16 @@ PYEOF
     done
     n1="$(on_top "${TMP}/da_n_plain.txt")"; n1s="$(on_top "${TMP}/da_n_plain_sampled.txt")"
     n2="$(on_top "${TMP}/da_n_approx.txt")"; n2s="$(on_top "${TMP}/da_n_approx_sampled.txt")"
-    # 256^3 cells x 8 B per component of words: density 1 + scalar 1 + its gradient 3 = 40 B (0.671 GB); the density
-    # alone 8 B (0.134 GB). The sampled average sums no words on the CPU.
+    # 256^3 cells x 8 B per component of words: density 1 + scalar 1 + its gradient 3 = 40 B (0.625 GB); the density
+    # alone 8 B (0.125 GB). The sampled average sums no words on the CPU.
     nd() {  # nd <exact> <sampled twin> <lo> <hi>: 1 when both are numbers and their difference lies in (lo, hi)
         awk -v a="${1:-x}" -v b="${2:-x}" -v lo="$3" -v hi="$4" \
             'BEGIN{d = a - b; print (a != "x" && b != "x" && d > lo && d < hi) ? 1 : 0}'
     }
-    check_ok "O1 the words of density_a, scalar_a and scalarGradient_a, 40 B per cell: ${n1:-?} - ${n1s:-?} GB = 0.671" \
-          "$(nd "${n1}" "${n1s}" 0.665 0.677)"
-    check_ok "O2 under --approx-phase-space-density the density's alone, 8 B per cell: ${n2:-?} - ${n2s:-?} GB = 0.134" \
-          "$(nd "${n2}" "${n2s}" 0.128 0.140)"
+    check_ok "O1 the words of density_a, scalar_a and scalarGradient_a, 40 B per cell: ${n1:-?} - ${n1s:-?} GB = 0.625" \
+          "$(nd "${n1}" "${n1s}" 0.619 0.631)"
+    check_ok "O2 under --approx-phase-space-density the density's alone, 8 B per cell: ${n2:-?} - ${n2s:-?} GB = 0.125" \
+          "$(nd "${n2}" "${n2s}" 0.119 0.131)"
     rm -f "${SNAPN}" "${TMP}"/da_n*
 fi
 

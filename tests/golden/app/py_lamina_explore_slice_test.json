@@ -1,0 +1,16 @@
+{
+ "no smoothing in 3D: beside the tick": [
+  "mean-field map   (20x)",
+  "fold map   (1x)",
+  "2D grid   (3x)"
+ ],
+ "no smoothing in 3D: why": [
+  "mean-field map   (20x)",
+  "fold map   (1x)",
+  "2D grid   (3x)"
+ ],
+ "smoothing in 3D refused: too little memory for the cubes kept, too little free": [
+  "Not smoothed in 3D: the cube is larger than the memory Explore may use. Untick 3D.",
+  "Not smoothed in 3D: needs 0.1 GB, 0 GB is free for it. Untick 3D."
+ ]
+}

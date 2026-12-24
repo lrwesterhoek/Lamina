@@ -134,7 +134,10 @@ void initializeGadget(std::string filename,
             numberTotalParticles[i] = 0;
         *noParticles += numberTotalParticles[i];
     }
-    message << "Reading " << *noParticles << " particle data from the input file. These particles are made from the particle species: " << numberTotalParticles[0] << " + "  << numberTotalParticles[1] << " + "  << numberTotalParticles[2] << " + "  << numberTotalParticles[3] << " + "  << numberTotalParticles[4] << " + "  << numberTotalParticles[5] << " .\n" << MESSAGE::Flush;
+    MESSAGE::Message( MESSAGE::brief( userOptions->verboseLevel ) )
+            << "Reading " << *noParticles << " particle data from the input file." << ( userOptions->verboseLevel==1 ? "\n" : "" )
+            << MESSAGE::Flush;
+    message << " These particles are made from the particle species: " << numberTotalParticles[0] << " + "  << numberTotalParticles[1] << " + "  << numberTotalParticles[2] << " + "  << numberTotalParticles[3] << " + "  << numberTotalParticles[4] << " + "  << numberTotalParticles[5] << " .\n" << MESSAGE::Flush;
 
 
 

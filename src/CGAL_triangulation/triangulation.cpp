@@ -73,6 +73,7 @@ void interpolateGrid_phaseSpace(DT &dt, User_options &userOptions, Quantities *q
 #include "../ps_point_eval.h"
 #include "tessellation_cache.h"
 #include "../env_knobs.h"
+#include "../engine_note.h"
 #ifdef PHASE_SPACE
 #include "ps_vertex_order.h"
 #endif
@@ -83,6 +84,10 @@ void interpolatePoints_standard(DT &dt, User_options &userOptions);    // ps_poi
 #endif
 [[noreturn]] void psServe(DT &dt, User_options &userOptions);          // ps_serve.cc (--serve)
 bool psOccupancyAfterBuild(DT &dt, User_options &partOpts);           // ps_serve.cc (partition maps, late window crop)
+#ifdef PHASE_SPACE
+bool psWriteFlatMesh(DT &dt, User_options &opts, std::string &why);   // ps_serve.cc ('--flat-mesh' in a grid run)
+bool psLoadFlatWindow(DT &dt, User_options const &opts, std::string &why);   // ... (a --grid-window partition from its flat mesh)
+#endif
 
 
 void delaunayTriangulation(DT *dt,
@@ -145,6 +150,22 @@ bool buildTessellation(vector<Particle_data> *p,
             vector<Particle_data>().swap(*p);
             // (PS-DTFE: the file holds the canonical vertex order -- the save below follows psVertexOrderPass)
         }
+#if defined(PHASE_SPACE) && NO_DIM==3
+        // ... or, where the cache keeps the partition as its flat mesh alone, that mesh's cells within the window's reach
+        std::string why;
+        if ( not tessellationLoaded and userOptions.psWindowOn and psLoadFlatWindow( dt, userOptions, why ) )
+        {
+            tessellationLoaded = true;
+            printComputationTime( &t, &userOptions, "window load (flat mesh of --tessellation-cache)" );
+            auto const w = TessellationCache::windowLoaded( dt );
+            MESSAGE::Message message( userOptions.verboseLevel );
+            message << "Reused the cached flat mesh: " << ( w ? w->nCellsLoaded - 1 : 0 ) << " of its " << ( w ? w->cellsInFile : 0 )
+                    << " cells are within reach of the window; the others were not read.\n" << MESSAGE::Flush;
+            engineNote::tessellation( "cached Delaunay" );
+            vector<Particle_data>().swap(*p);
+        }
+        if ( not why.empty() and userOptions.psCacheOnly ) throwError( why );
+#endif
     }
 
 #ifdef PHASE_SPACE
@@ -186,13 +207,34 @@ bool buildTessellation(vector<Particle_data> *p,
     vertexDensity( dt, userOptions );
     printComputationTime( &t, &userOptions, "vertex density computation" );
 
-    if ( not userOptions.tessellationCacheDir.empty() )
+#ifdef PHASE_SPACE
+    // (a grid run with '--flat-mesh' keeps its partitions that way and no tessellation file: below)
+    bool const flatOnly = userOptions.psServeFlat and not userOptions.psServe;
+    if ( flatOnly and not psKeepsFlatMesh( userOptions ) )
+    {
+        MESSAGE::Message message( userOptions.verboseLevel );
+        message << "PS-DTFE: this run is not in partitions: its tessellation is not kept ('--flat-mesh' keeps partitions).\n" << MESSAGE::Flush;
+    }
+#else
+    bool const flatOnly = false;
+#endif
+    if ( not userOptions.tessellationCacheDir.empty() and not flatOnly )
     {
         t.start();
         TessellationCache::save( dt, userOptions );
         printComputationTime( &t, &userOptions, "tessellation save (--tessellation-cache)" );
     }
     }
+#ifdef PHASE_SPACE
+    // '--flat-mesh': the partition's flat mesh instead (from a tessellation loaded from the cache too)
+    if ( psKeepsFlatMesh( userOptions ) and not psFlatMeshPresent( userOptions ) )
+    {
+        t.start();
+        std::string why;
+        psWriteFlatMesh( dt, userOptions, why );      // (what was not written is told after the loop: psFlatMeshesWritten)
+        printComputationTime( &t, &userOptions, "flat mesh (--flat-mesh)" );
+    }
+#endif
     return tessellationLoaded;
 }
 
@@ -220,7 +262,7 @@ void DTFE_interpolation(vector<Particle_data> *p,
     // a partition of a batch run: its occupancy map, once, left beside a cached tessellation that has none (a later
     // --grid-window run can skip it), and the --grid-window crop of a partition that had no map to plan it by
     // (ps_serve.cc psOccupancyAfterBuild)
-    if ( userOptions.psUseSubgrid and not userOptions.psServe
+    if ( userOptions.psUseSubgrid and not userOptions.psServe and not userOptions.psFlat   // (a flat partition: dt is empty)
          and ( not userOptions.tessellationCacheDir.empty() or userOptions.psWindowCropLate ) )
     {
         t.start();
@@ -260,7 +302,12 @@ void DTFE_interpolation(vector<Particle_data> *p,
     // contributions for every query point; results accumulate across the Lagrangian
     // partitions (PS; the standard binary always evaluates a single triangulation) and are
     // reduced once by psPointEvalFinalize() (called from DTFE()).
-    if ( psPointEvalActive() )
+#ifdef PHASE_SPACE
+    bool const pointsDone = userOptions.psFlat != nullptr;   // (a flat partition's: psPointEvalFlat, before its deposit)
+#else
+    bool const pointsDone = false;
+#endif
+    if ( psPointEvalActive() and not pointsDone )
     {
         engineNote::deposit( "points" );
         t.start();

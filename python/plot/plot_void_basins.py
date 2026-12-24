@@ -1,7 +1,7 @@
-"""What becomes of a snapshot's voids: how many merge into a neighbour or are crushed, which ones (by their size, and by how
-dense their surroundings are), and the same slab of the universe at every time. 'lamina basins' cuts each snapshot into
-basins and follows the voids' matter (src/analysis/tool_basins.cc); this script draws its table, one thing per figure, each
-as a PNG and a PDF, and keeps the table beside them.
+"""What becomes of a snapshot's voids: how many merge into a neighbour or are crushed, which ones (by their size, by how low
+their walls are, and by how dense their surroundings are), and the same slab of the universe at every time. 'lamina basins'
+cuts each snapshot into basins and follows the voids' matter (src/analysis/tool_basins.cc); this script draws its table, one
+thing per figure, each as a PNG and a PDF, and keeps the table beside them.
 
   plot_void_basins.py --sim twin300 --snaps 8 9 10 11 [--smooth-mpc 5.9] [--beside TNG300-3-Dark]
   plot_void_basins.py FOLDER/snapdir_008 FOLDER/snapdir_011 --out DIR
@@ -78,6 +78,17 @@ def by_size(tables, out):
     return style.finish(fig, ax, out / "voids_gone_by_size.png", "what becomes of the voids", _sim(tables))
 
 
+def by_wall(tables, out):
+    """The share that is gone at the last snapshot against how much denser than its centre the void's lowest wall is."""
+    fig, ax = style.line_figure()
+    _gone(ax, tables, lambda f: 100 * f.t["wall_bin_median"], lambda f: f.shares(f.later[-1], "wall", GONE))
+    f = tables[0]
+    ax.set_xscale("log")
+    style.log_ticks(ax.xaxis)
+    ax.set(xlabel=f"density of the wall above the centre's {f.when(f.ref)} [%]", ylabel=f"voids gone {f.when(f.later[-1], 'by')}")
+    return style.finish(fig, ax, out / "voids_gone_by_wall.png", "what becomes of the voids", _sim(tables))
+
+
 def by_surroundings(f, out):
     """Merged and crushed against how dense the wider surroundings of the void are."""
     fig, ax = style.line_figure()
@@ -123,24 +134,30 @@ def _sim(tables) -> str:
 def draw(tables, out) -> list:
     """Every figure the tables hold, into the folder 'out'; their names. tables[0] is the main one, a second goes beside it."""
     f = tables[0]
-    done = [fn(tables, out) for fn in (over_time, by_size)] + [by_surroundings(f, out)] if f.later and int(f.t["@n_voids"]) else []
+    done = []
+    if f.later and int(f.t["@n_voids"]):
+        done = [over_time(tables, out), by_size(tables, out), by_surroundings(f, out)]
+        if all("wall_bin_median" in g.t for g in tables) and any(np.any(g.t["wall_bin_median"] > 0) for g in tables):
+            done.insert(2, by_wall(tables, out))
+        else:                                         # one void in the box, or a table from before the walls were in it
+            style.remove_figure(out / "voids_gone_by_wall.png")
     return done + maps(f, out)
 
 
 def main(argv=None):
-    p = new_parser(description="What becomes of a snapshot's voids (lamina basins), one figure per question.")
+    p = new_parser(description="How many voids have merged or been crushed, by size and surroundings.")
     p.add_argument("outputs", nargs="*", type=Path, help="snapshot folders or grid sets of one simulation (instead of --sim)")
     p.add_argument("--data-root", type=Path, default=None, help="the folder that holds the simulations (default: LAMINA_DATA_ROOT)")
-    p.add_argument("--sim", default=None, help="the simulation whose snapshots are followed")
+    p.add_argument("--sim", default=None, help="the simulation")
     add_snaps_arg(p, nargs="+", help="its snapshots (default: every one with grids)")
     add_estimator_arg(p)
-    p.add_argument("--prefix", default=None, help="another grid set of the snapshot folders, such as ps_mw")
-    p.add_argument("--ref-snap", type=int, default=-1, help="the snapshot whose voids are followed (default: the first)")
-    p.add_argument("--smooth-mpc", type=float, default=0.0, metavar="MPC", help="the smoothing length (default: the void catalogue's)")
-    p.add_argument("--beside", default="", metavar="SIM", help="a second simulation, drawn beside it")
+    p.add_argument("--prefix", default=None, help="another output prefix of the grids, such as ps_mw")
+    p.add_argument("--ref-snap", type=int, default=-1, help="the snapshot the voids are of (default: the first)")
+    p.add_argument("--smooth-mpc", type=float, default=0.0, metavar="MPC", help="smoothing in Mpc (default: automatic)")
+    p.add_argument("--beside", default="", metavar="SIM", help="a second simulation, in the same figures")
     p.add_argument("--table", type=Path, help="draw this table instead of measuring")
     p.add_argument("--beside-table", type=Path, help="the second simulation's table")
-    p.add_argument("--labels", nargs=2, default=None, metavar=("A", "B"), help="the names of the two")
+    p.add_argument("--labels", nargs=2, default=None, metavar=("A", "B"), help="their names in the figures")
     add_out_arg(p, default_text="void_basins/<sim> under the figures folder")
     args = p.parse_args(argv)
     if not (args.table or args.outputs or args.sim):
@@ -162,7 +179,7 @@ def main(argv=None):
         try:
             lamina.run("basins", *outputs, "-o", path, *opts)
         except RuntimeError as e:
-            raise SystemExit(f"plot_void_basins: {e}")
+            raise SystemExit(str(e))
         return path
 
     table = args.table or measure(args.sim, args.outputs, "void_basins")
@@ -175,7 +192,7 @@ def main(argv=None):
     for i in f.later:
         s = f.t[f"snap{i}_share"][0]
         print(f"    {f.when(i)}: of {int(f.t['@n_voids'])} voids {100 * s[MERGED]:.1f}% merged, {100 * s[CRUSHED]:.1f}% crushed")
-    print(f"    {', '.join(done)} (.png and .pdf) under {out}")
+    print(f"    {len(done)} figure(s) under {out}")
 
 
 if __name__ == "__main__":

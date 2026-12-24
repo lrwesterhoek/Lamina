@@ -64,8 +64,11 @@ std::map<std::string, std::string> mean_field_files(const std::string& velocity,
 std::map<std::string, std::string> run_exact_extras(const std::string& velocity);
 // The default four 'lamina meanfield' writes for a PS-DTFE output, (name, components), in the stamp's order.
 const std::vector<std::pair<std::string, int>>& mean_field_defaults();
+// Those of the four among 'fields', a run's FIELDS words ("divergence_a") or their names, in their order.
+std::vector<std::string> mean_field_wanted(const std::vector<std::string>& fields);
+std::vector<std::string> mean_field_wanted();             // all four
 // What one 'lamina meanfield' pass writes and stages (tool_meanfield_write.cc; the disk plan asks it before the run,
-// disk_plan.h): the defaults when 'defaults' less those the run wrote itself ('run_wrote', a face-gradient run), the
+// disk_plan.h): those of the default four in 'wanted' less those the run wrote itself ('run_wrote', a face-gradient run), the
 // extras' fields ('extras': extra_fields' names), less those a stamp vouches for ('have'). Throws for an unknown extra.
 struct MeanFieldWork {
     std::vector<std::string> grad_names, helm_names, den_names;   // by pass: the gradient's, the Helmholtz split's, the density's
@@ -74,7 +77,7 @@ struct MeanFieldWork {
     bool empty() const { return grad_names.empty() && helm_names.empty() && den_names.empty(); }
     std::vector<std::string> names() const;   // the passes' order
 };
-MeanFieldWork mean_field_work(bool defaults, const std::vector<std::string>& run_wrote,
+MeanFieldWork mean_field_work(const std::vector<std::string>& wanted, const std::vector<std::string>& run_wrote,
                               const std::vector<std::string>& extras, const std::map<std::string, std::string>& have);
 
 // The coarse copies (io.COARSE_LEVELS, coarse_mode, coarse_dir, coarse_files).
@@ -113,6 +116,7 @@ struct SnapshotMeta {
 };
 // The header of a combined_*.hdf5 (FieldSet._read_meta): h-free Mpc and 1e10 Msun.
 SnapshotMeta read_snapshot_meta(const std::string& combined);
+std::optional<SnapshotMeta> own_file_meta(const std::string& root);     // the same of a file of one's own ('<root>.gui.json')
 std::string first_combined_in(const std::string& dir);       // sorted combined_*.hdf5, '' when none
 // A snapshot folder's grid set named '<base><size>' (ps_output1024.*, output512.*) when it has no plain '<base>.*' set:
 // the prefix whose density grid (.a_den, else .den) is the largest file (the finest grid; equal sizes: the first name),

@@ -373,10 +373,9 @@ int run_skeleton(int argc, char** argv) {
     InputOverrides ov;
     po::options_description opts(
         "lamina skeleton <output> -o <table.h5> [options]\n\n"
-        "The caustic skeleton of a --ps-caustics run (plot_caustic_skeleton): the collapse classes' and indicators' "
-        "volume and mass fractions, the periodic components of the sheet, line and node masks, the class and fold maps "
-        "of the middle z slice; --per-void: each distinct well-resolved void's shell fold and sheet fractions and its "
-        "distance to the nearest sheet, with the random-sphere null.\n\nOptions");
+        "The caustic skeleton of a --ps-caustics run: volume and mass of the collapse classes, the pieces of the sheets, lines "
+        "and nodes, and the class map of the middle slice; --per-void: the folds around each void.\n\n"
+        "Options");
     opts.add_options()
         ("help,h", "this help")
         ("out,o", po::value(&out), "the table to write (HDF5)")

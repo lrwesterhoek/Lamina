@@ -4,7 +4,8 @@
  *           no pass without a kernel but for the primes above 13
  *   forces: the plain way (cloud in cell, one 3D transform of the density, i k / k^2, one back for each axis) on random
  *           particles that have crossed the box, with and without the cut at the lattice's Nyquist cube, on even and
- *           odd meshes; a force put on in two kicks; the same bits on another number of threads. */
+ *           odd meshes; a force put on in two kicks, also into an array beside the momenta; the same bits on another number of
+ *           threads. */
 #include <algorithm>
 #include <cmath>
 #include <complex>
@@ -138,6 +139,19 @@ static void forces(int n, int factor, int threads) {
         std::snprintf(what, sizeof what, "%d^3 particles on %d^3 cells%s: the force within %.1e (rms), the same bits on %d and %d threads",
                       n, nm, cut ? ", the lattice's modes" : "", rel, threads, threads == 1 ? 3 : 1);
         check(rel < 3e-6 && p == p2, what);
+        // the momenta between the kicks and after them from one force, against a force for each kick
+        for (float kb : {0.5f, 0.f}) {
+            std::vector<float> one(len), after(len, NAN), two;
+            for (size_t i = 0; i < len; ++i) one[i] = float(gauss(rng));
+            two = one;
+            PmForce(n, nm, box).kick(s.data(), one.data(), off, 0.75f, kb, cut, after.data());
+            PmForce again(n, nm, box);
+            again.kick(s.data(), two.data(), off, 0.75f, 0.f, cut);
+            const bool between = one == two;
+            again.kick(s.data(), two.data(), off, kb, 0.f, cut);
+            std::snprintf(what, sizeof what, "... the momenta between two kicks and after the second (%g) from one force: the bits of two", kb);
+            check(between && after == two, what);
+        }
     }
 }
 

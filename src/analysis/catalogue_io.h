@@ -2,7 +2,8 @@
 //
 // Layout of '<output root>.voids[_s<sigma>].h5':
 //   /               attributes: format, the source grid and its (size, mtime_ns) stamp, the frame (dim, n, cell_mpc,
-//                   box_mpc, lo_mpc, periodic, coarsen), density_mean and every setting the catalogue depends on
+//                   box_mpc, lo_mpc, periodic, coarsen), density_mean, every setting the catalogue depends on and whether
+//                   the extrema were looked for (extrema_searched)
 //   /voids/         one row per minimum: the Python catalogue's keys (coords, eigenvalues, eigenvectors, axis_ratios,
 //                   bbks_params, delta_values, deep, well_resolved, semi_axes, orientations, fit_ellipticity,
 //                   fit_prolateness, positions_mpc, r_v_cells, r_v_delta08_cells, r_v_ridge_cells) plus edge,
@@ -25,6 +26,9 @@ struct CatalogueSource {
     int coarsen = 1;                  // block size the density was averaged over first (1: the grid itself)
     std::string sim, snap, method, prefix;   // the TNG layout's names ("" elsewhere)
     std::optional<Frame> frame;       // asked for (read_catalogue): the grid's box, where it is known
+    // whether the maxima of the potential and the other fields were looked for. Asked for, a file without them does not
+    // serve; not asked for, one with them does
+    bool extrema = true;
 };
 
 void write_catalogue(const std::string& path, const VoidCatalogue& cat, const CatalogueSource& src,

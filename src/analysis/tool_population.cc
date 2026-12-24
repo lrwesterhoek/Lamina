@@ -436,28 +436,27 @@ int run_population(int argc, char** argv) {
     po::options_description opts(
         "lamina population <output> -o <table.h5> [options]\n"
         "lamina population --fixed-r-combine <table.h5>... -o <table.h5> [--range LO HI]\n\n"
-        "The void population of one output: the counts of the catalogue's samples (all minima, BBKS-valid, "
-        "well-resolved, deep, distinct with an R_v), the 16/50/84% of R_eff, R_v, e, p and the central contrast, n(>R) "
-        "and dn/dlnR of the distinct voids' R_v and of the size function's radius with Poisson errors, and the "
-        "linear-theory size function (Vdn or SvdW) with the measured/model ratio at the median radius. --fixed-r adds "
-        "the raw -0.8 radii of the distinct voids (the size function at fixed R); --fixed-r-combine compares those "
-        "samples of one output at several smoothings: the common complete range, n(>R) and dn/dlnR with Poisson and "
-        "sub-cube bootstrap errors against the model, and the paired bootstrap test of the smoothings.\n\nOptions");
+        "The voids of one output counted and measured: samples, sizes, shapes, n(>R), dn/dlnR and a model of the size "
+        "function. --fixed-r adds the raw -0.8 radii; --fixed-r-combine compares those of several smoothings.\n\n"
+        "Options");
     opts.add_options()
         ("help,h", "this help")
         ("out,o", po::value(&out), "the table to write (HDF5)")
-        ("size-rv", po::value(&size_rv), "the size function's radius: delta08 (default; crossing when the catalogue lacks it), crossing, ridge or delta08raw (the raw density's -0.8 radius)")
+        ("size-rv", po::value(&size_rv), "the size function's radius: delta08 (default), crossing, ridge or delta08raw")
         ("keep-overlaps", po::bool_switch(&keep_overlaps), "count every resolved void with a radius, not only the distinct ones")
-        ("shape-boot", po::value(&shape_boot), "also the medians of e and p with their 16-84% bootstrap interval over this many resamples (e_med, p_med)")
+        ("shape-boot", po::value(&shape_boot), "also the medians of e and p, from this many bootstrap resamples")
         ("shape-seed", po::value(&shape_seed), "with --shape-boot: e's random seed (p's is one more; default 0)")
-        ("grf", po::bool_switch(&grf), "also the Gaussian-random-field expectation of the e, p percentiles at the minima's own heights and e's pdf there (the smoothing's gamma)")
+        ("grf", po::bool_switch(&grf), "also what a Gaussian random field gives for e and p")
         ("grf-redshift", po::value(&grf_z), "with --grf: the redshift of sigma_0 (default: the snapshot header's)")
-        ("model", po::value(&model), "the size function model: vdn (default, Jennings, Li & Hu 2013) or svdw (Sheth & van de Weygaert 2004)")
-        ("fixed-r", po::bool_switch(&fixed_r), "also the fixed-R sample: the raw -0.8 radii and centres of the distinct voids")
-        ("recentre", po::bool_switch(&recentre), "fixed R: about the re-centred centres (the raw density's minimum near each void)")
-        ("distinct", po::value(&distinct), "fixed R: catalogue (default; the deepest smoothed minimum of a region first) or raw (the largest raw -0.8 sphere first, none overlapping a kept one)")
-        ("fixed-r-combine", po::value(&combine_files)->multitoken(), "TABLES: compare the --fixed-r samples of one output at several smoothings (no grids read)")
-        ("range", po::value(&r_range)->multitoken(), "LO HI: with --fixed-r-combine, the radius range in Mpc instead of the common complete one")
+        ("model", po::value(&model), "the size function's model: vdn (default) or svdw")
+        ("fixed-r", po::bool_switch(&fixed_r), "also the fixed-R sample: raw -0.8 radii and centres of the distinct voids")
+        ("recentre", po::bool_switch(&recentre), "fixed R: centres at the raw density's minimum near each void")
+        ("distinct", po::value(&distinct), "fixed R: catalogue (default, the deepest void of a region) or raw (the largest "
+                                           "sphere)")
+        ("fixed-r-combine", po::value(&combine_files)->multitoken(), "TABLES: compare the --fixed-r samples of one output at "
+                                                                     "several smoothings")
+        ("range", po::value(&r_range)->multitoken(), "LO HI: --fixed-r-combine's radii in Mpc (default: the common complete "
+                                                     "range)")
         ("nsub", po::value(&nsub), "with --fixed-r-combine: the bootstrap's sub-cubes per side (default 3)")
         ("n-boot", po::value(&nboot), "with --fixed-r-combine: bootstrap draws (default 500)")
         ("seed", po::value(&seed), "with --fixed-r-combine: the bootstrap's random seed (default 20261011)")

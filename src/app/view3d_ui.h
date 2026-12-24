@@ -20,6 +20,7 @@
 #include <thread>
 #include <vector>
 
+#include "../analysis/scene3d.h"
 #include "../analysis/view3d.h"
 #include "../analysis/volume3d.h"
 
@@ -64,6 +65,7 @@ struct Transfer3D {                          // volume3d.transfer's inputs
     double gamma = explore::vol::kDefaultGamma;
     std::vector<explore::vol::Shell> shells;
     bool shade = false;                      // choice 47
+    std::vector<std::array<uint8_t, 3>> colours;     // a preset's (256), in place of cmap
     bool operator==(const Transfer3D& o) const;
 };
 
@@ -87,7 +89,8 @@ public:
     std::optional<int> selected, hover_row;
     bool focus = false;                      // a close-up: the other voids dim
     double plane_opacity = 0.9;
-    QString message = "Choose an output on the left.";
+    QString message = "Choose an output on the left";
+    QString unit = "Mpc";                    // of the lengths ("cells": an output without a box size)
     struct ShellKey {
         QString head;
         std::vector<std::pair<QColor, QString>> items;
@@ -102,6 +105,9 @@ public:
     // the contour shells' surfaces (choices 49-51; null: none); compared by their key
     void set_surfaces(std::shared_ptr<const explore::vol::Surfaces> s);
     const std::shared_ptr<const explore::vol::Surfaces>& surfaces() const { return surfaces_; }
+    // a preset's shapes, drawn in and around the volume (null: none)
+    void set_shapes(std::shared_ptr<const explore::scene::Scene> s);
+    const std::shared_ptr<const explore::scene::Scene>& shapes() const { return shapes_; }
     void set_scene(std::array<std::shared_ptr<Plane3D>, 3> planes, const v3::V3& lo, const v3::V3& hi);
     const std::array<std::shared_ptr<Plane3D>, 3>& planes() const { return planes_; }
     void set_voids(std::optional<Voids3D> v);
@@ -157,6 +163,7 @@ private:
     void stop_job();
     void upload_tick();
     void gpu_failed(const std::string& why);
+    void cpu_draws(const std::string& why);
     void draw_quad(QPainter& p, const v3::Quad& q, const std::array<QTransform, 3>& T,
                    const std::array<std::vector<Cut3D>, 3>& cuts);
     void draw_lines(QPainter& p, const Plane3D& pl, const QRectF& rect, const QTransform& T);
@@ -174,6 +181,7 @@ private:
     std::shared_ptr<const explore::vol::Prepared> prep_;
     std::optional<Transfer3D> tf_;
     std::shared_ptr<const explore::vol::Surfaces> surfaces_;
+    std::shared_ptr<const explore::scene::Scene> shapes_;
     explore::vol::MarchTable table_;
     int tf_serial_ = 0;
     std::array<std::shared_ptr<Plane3D>, 3> planes_;
@@ -202,6 +210,9 @@ private:
     QImage gpu_pic_;
     double turn_scale_ = 0.5;
     double last_volume_ms_ = 0, last_turn_ms_ = 0;
+    std::pair<std::shared_ptr<const explore::scene::Scene>, std::string> not_on_gpu_;       // shapes the GPU could not draw, and why
+    const void* timed_ = nullptr;                // the shapes whose frames are timed (not the first)
+    bool sharp_fits_ = false;                    // a preset's settled picture is quick at twice the screen's pixels
     std::string quick_key_;
     QImage quick_pic_;
     std::shared_ptr<const std::vector<uint8_t>> quick_occ_, fine_occ_;

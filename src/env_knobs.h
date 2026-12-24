@@ -86,6 +86,13 @@ inline std::string text(Name const n, std::string const &def = std::string())
     return v == nullptr ? def : std::string( v );
 }
 
+// LAMINA_VERBOSE: 1 (also for any other value: a saved run log needs its header and summary), 2 or 3
+inline int verboseLevel()
+{
+    long const level = integer( "LAMINA_VERBOSE", 1 );
+    return level == 2 or level == 3 ? int( level ) : 1;
+}
+
 }   // namespace Env
 
 #endif

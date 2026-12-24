@@ -34,7 +34,7 @@ public:
     std::string export_to(const std::vector<std::string>& figures, const std::string& to, bool one_file, bool replace);
     QComboBox* mode() const { return mode_; }
     QListWidget* list() const { return list_; }
-    QPushButton* refresh_button() const { return refresh_btn_; }
+    QLabel* preview() const { return preview_; }
     QPushButton* open_button() const { return open_btn_; }
     QPushButton* reveal_button() const { return reveal_btn_; }
     QPushButton* export_button() const { return export_btn_; }
@@ -44,17 +44,18 @@ public:
 
 protected:
     void resizeEvent(QResizeEvent* e) override;
+    void showEvent(QShowEvent* e) override;         // lists the figures there are
 
 private:
     void show_item(QListWidgetItem* item);
     void render_preview();
 
-    std::vector<std::string> roots_;
+    std::vector<std::string> extra_roots_;
     std::optional<double> since_;
     std::string current_;
     QComboBox* mode_;
     QLineEdit* filter_;
-    QPushButton *refresh_btn_, *open_btn_, *reveal_btn_, *export_btn_, *export_all_btn_;
+    QPushButton *open_btn_, *reveal_btn_, *export_btn_, *export_all_btn_;
     QComboBox* format_;
     QListWidget* list_;
     QLabel *preview_, *path_label_, *export_note_;

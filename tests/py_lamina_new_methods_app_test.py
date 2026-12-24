@@ -10,22 +10,26 @@ values (--ps-cell-streams) and their maps, flat tetrahedra (--ps-flat-tets), and
     written, agree with the records (past the cap too), 'lamina streams' makes them again, and 'lamina explore
     outputs' offers them as fields; the Explore tab draws them (lamina-app --explore-steps);
   * twin: 'lamina-app --dump-twin': the New simulation window's choices (even particle counts, the -3 run's ICs found under the
-    data root; the 1 Gpc boxes; a set of boxes with different seeds, 'lamina box-set'), typing in it, what it says of a folder with
+    data root; the 1 Gpc boxes; a box set, 'lamina box-set'), typing in it, what it says of a folder with
     a finished, a stopped or another run, the job its Run and Add to queue buttons hand over, and its Use button, which sets the
     Grids tab for curved cells on the twin's last snapshot; that job's program call then runs on a mock twin folder;
   * zoom: the Zoom window: the finished runs of the data root, the clusters of a mock twin found by './lamina zoom', what a zoom
     needs, the job its Run button hands over (going on with one that stopped), and its Use button: the Grids tab set
     for the window around the cluster, whose program call then runs.
-  * run panel: the lines of lamina's solvers and of a set of boxes on its bar, and these jobs in its queue.
+  * run panel: the lines of lamina's solvers and of a box set on its bar, and these jobs in its queue.
 Usage:  python3 tests/py_lamina_new_methods_app_test.py   (exit 0 = pass; needs ./lamina, ./PS-DTFE, ./lamina-app, h5py)"""
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
+import tempfile
 from pathlib import Path
 
+from _app_golden import AppGolden, outline, plain_env
 from _harness import REPO, Skip, check, setup, summary
+from _monofonic import stand_in
 
 TMP = Path(setup("lamina_newm_", paths=("tests",)))
 LAMINA = Path(os.environ.get("LAMINA_BIN") or REPO / "lamina")
@@ -35,6 +39,7 @@ PYTHON = os.environ.get("PYTHON") or sys.executable
 MAPS = ("cellStreams", "cellStreamsMajor", "stream1Den", "stream2Den", "stream1Share")
 FIELDS = ("cell_streams", "cell_streams_major", "stream1_density", "stream2_density", "stream1_share")
 N, BOX, G = 16, 100.0, 24
+words = AppGolden("py_lamina_new_methods_app_test", TMP)
 
 try:
     import h5py
@@ -77,10 +82,29 @@ def spec(**kw):
     return base
 
 
+def app_env(**more):
+    """The app's (and lamina job's) environment: this repository, the tests' Python, no monofonIC (Windows finds the app's
+    libraries through PATH)."""
+    return plain_env(TMP, **{"LAMINA_REPO": REPO, "PYTHON": PYTHON, **more})
+
+
+def bare_path(*first):
+    return os.environ["PATH"] if os.name == "nt" else os.pathsep.join([*map(str, first), str(TMP / "plain bin"), "/usr/bin", "/bin"])
+
+
+def notes():
+    """(lines, note): note('a case', d) keeps what a window says in lines, for the golden file, and gives it back."""
+    lines = []
+
+    def note(case, d, when="window", of="line"):
+        lines.append(f"{case}: {d[when][of]}")
+        return d[when][of]
+    return lines, note
+
+
 def lamina_job(specs):
     pr = subprocess.run([str(LAMINA), "job", "custom", "--python", PYTHON, "--now", "2026-01-02 03:04"],
-                        input=json.dumps(specs), capture_output=True, text=True, timeout=180,
-                        env={**os.environ, "LAMINA_REPO": str(REPO)})
+                        input=json.dumps(specs), capture_output=True, text=True, timeout=180, env=app_env())
     assert pr.returncode == 0, pr.stderr[-800:]
     return json.loads(pr.stdout)
 
@@ -119,40 +143,36 @@ def t_jobs():
     assert not any(a.startswith("--gpu") or a == "--partition" for a in c), c
     assert "--ps-subdivide" not in c and "--ps-lattice-tiles" not in c, c
     assert not levels(r[0], "error"), r[0]["problems"]
-    assert not any("check" in st["label"].lower() and "initial" in st["label"].lower() for st in r[0]["steps"]), \
-        [st["label"] for st in r[0]["steps"]]
+    # the program alone, then what follows a run
+    assert [[Path(st["argv"][0]).name, *st["argv"][1:3]] for st in r[0]["steps"][1:]] == [
+        ["PS-DTFE", *c[1:3]], ["lamina", "run", "after"]], r[0]["steps"]
     d = r[0]["dict"]
     assert d["elements"] == "quadratic" and d["lattice_sites"] == "ids" and d["cell_streams"] == 8, d
     assert "subdivide" not in d and "flat_tets" not in d, d
-    assert "curved cells" in r[0]["summary"] and "per-stream values" in r[0]["summary"], r[0]["summary"]
     # straight lattice cells at m = 1, tiles found from the initial positions
     c = cmd[1]
     assert flag_value(c, "--ps-elements") == "lattice-linear" and flag_value(c, "--ps-subdivide") == "1", c
     assert "--ps-lattice-ids" in c and flag_value(c, "--ps-lattice-tiles") == "auto", c
     assert r[1]["dict"]["subdivide"] == 1 and r[1]["dict"]["lattice_sites"] == "ids_auto", r[1]["dict"]
-    assert "straight lattice cells" in r[1]["summary"], r[1]["summary"]
     # the Delaunay path with per-stream values, a window and flat tetrahedra
     c = cmd[2]
     assert "--ps-elements" not in c and flag_value(c, "--ps-cell-streams") == "12" and "--ps-flat-tets" in c, c
     assert "--grid-window" in c and not any(a.startswith("--gpu") for a in c), c
     assert not levels(r[2], "error"), r[2]["problems"]
     # the lattice path's refusals, said by the checks
-    e = " | ".join(levels(r[3], "error"))
-    for words in ("periodic box", "untick", "1 to 16"):
-        assert words in e, (words, e)
-    assert any("PS-DTFE options" in t for t in levels(r[4], "info")), r[4]["problems"]
     assert "--ps-elements" not in cmd[4], cmd[4]
-    assert any("2 or more streams" in t for t in levels(r[5], "error")), r[5]["problems"]
-    assert any("1 TB" in t for t in levels(r[6], "warning")), r[6]["problems"]
-    assert any("flat tetrahedra" in t for t in levels(r[7], "info")), r[7]["problems"]
-    e = " | ".join(levels(r[8], "error"))
-    assert "unknown cells" in e and "unknown lattice sites" in e, e
+    for k, level, n in ((3, "error", 3), (5, "error", 1), (6, "warning", 1), (8, "error", 2), (10, "error", 1)):
+        assert len(levels(r[k], level)) >= n, (k, level, r[k]["problems"])
     # curved cells in a window with the zoom's fields and caustics: no route flag (each sub-tetrahedron's gradient)
     c = cmd[9]
     assert not levels(r[9], "error"), r[9]["problems"]
     assert "--grid-window" in c and "--ps-caustics" in c and flag_value(c, "--ps-elements") == "quadratic", c
     assert "--face-gradient" not in c and "--per-tet-gradient" not in c, c
-    assert any("cusps" in t for t in levels(r[10], "error")), r[10]["problems"]
+    words.say("a run of an own file in curved cells: its summary, what the checks say", [
+        line for x, case in zip(r, ("curved, sites from the IDs, 8 streams kept", "straight, one piece, tiles found", "Delaunay, 12 streams, flat tetrahedra",
+                                    "curved, an open box, a dispersion, 20 pieces", "curved, but standard DTFE", "one stream kept", "16 streams at 512", "curved, flat tetrahedra",
+                                    "cells and sites of no known name", "curved in a window, with caustics", "curved, with cusps"))
+        for line in (f"{case}: {x['summary']}", *(f"  {level}: {t}" for level, t in x["problems"]))])
     # read back: the kept settings give the same report
     again = lamina_job([x["dict"] for x in r[:3]])
     assert [x["command"] for x in again] == cmd[:3], "the kept settings do not give the same program call"
@@ -160,12 +180,11 @@ def t_jobs():
 
 # ---------------------------------------------------------------- tabs
 def rows(node, out=None):
-    """Every form row in a widget dump: {label text: field dump}."""
-    out = {} if out is None else out
+    """Every form row in a widget dump, in order."""
+    out = [] if out is None else out
     if isinstance(node, dict):
-        lab = node.get("label")
-        if isinstance(lab, dict) and "field" in node and lab.get("kind") == "label":
-            out.setdefault(lab.get("text", ""), []).append(node["field"])
+        if isinstance(node.get("label"), dict) and "field" in node:
+            out.append(node)
         for v in node.values():
             rows(v, out)
     elif isinstance(node, list):
@@ -192,45 +211,58 @@ def app_tabs(custom):
     req = TMP / "tabs.json"
     req.write_text(json.dumps({"jobs": {"custom": custom}, "tabs": [2]}))
     pr = subprocess.run([str(APP), "--dump-tabs", str(req)], capture_output=True, text=True, timeout=300,
-                        env={**os.environ, "LAMINA_REPO": str(REPO), "QT_QPA_PLATFORM": "offscreen", "PYTHON": PYTHON})
+                        env=app_env())
     assert pr.returncode == 0, pr.stderr[-800:]
     return json.loads(pr.stdout)
 
 
 def t_tabs():
     need(LAMINA, APP)
+    said = {}
     for c in (spec(elements="lattice-linear", subdivide=3, lattice_sites="ids_auto", cell_streams=24),
               spec(flat_tets=True),
               spec(elements="quadratic", lattice_sites="ids")):
         want = lamina_job([c])[0]["dict"]
         d = app_tabs(want)
         page = d["tabs"][0]["page"]
-        r = rows(page)
-        for label in ("Cells", "Lattice sites", "Per-stream values"):
-            assert label in r, (label, sorted(r))
-        cells = widgets(r["Cells"][0])
+        r = [x for x in rows(page) if x.get("visible", True)]
+
+        def row(value=None, name=None):
+            """The row with a list that has this value, or with the widget of this name."""
+            got = [x for x in r if any((value is not None and any(it[1] == value for it in w.get("items", []) if isinstance(it, list)))
+                                       or (name and w.get("id") == name) for w in widgets(x["field"]))]
+            assert len(got) == 1, (value, name, len(got))
+            return got[0]
+        lattice = want.get("elements", "delaunay") != "delaunay"
+        mine = [row("quadratic"), row(name="cell_streams"), *([row("ids_auto")] if lattice else [])]    # (the sites: hidden)
+        cells = widgets(mine[0]["field"])
         combo = [w for w in cells if w["kind"] == "combo"][0]
         spin = [w for w in cells if w["kind"] == "int"][0]
-        twin = [w for w in cells if w["kind"] == "button"][0]
         assert combo["items"][combo["current"]][1] == want.get("elements", "delaunay"), combo
-        lattice = want.get("elements", "delaunay") != "delaunay"
-        assert spin["value"] == want.get("subdivide", 2) and spin["enabled"] == lattice, spin
-        assert twin["text"] == "New simulation…", twin
-        sites = [w for w in widgets(r["Lattice sites"][0]) if w["kind"] == "combo"][0]
-        assert sites["items"][sites["current"]][1] == want.get("lattice_sites", "positions"), sites
-        assert sites["enabled"] == lattice, sites
-        st = widgets(r["Per-stream values"][0])
+        # (straight cells: the command line's, in the menu only for a job that has them)
+        assert ("lattice-linear" in [it[1] for it in combo["items"]]) == (want.get("elements") == "lattice-linear"), combo
+        assert spin["value"] == want.get("subdivide", 2) and spin["hidden"] != lattice, spin
+        assert lattice == any(it[1] == "ids_auto" for x in r for w in widgets(x["field"]) for it in w.get("items", []) if isinstance(it, list))
+        if lattice:
+            sites = [w for w in widgets(mine[2]["field"]) if w["kind"] == "combo"][0]
+            assert sites["items"][sites["current"]][1] == want["lattice_sites"] and sites["enabled"], sites
+        st = widgets(mine[1]["field"])
         tick = [w for w in st if w["kind"] == "check"][0]
         cap = [w for w in st if w["kind"] == "int"][0]
         assert tick["checked"] == bool(want.get("cell_streams", 0)), tick
         assert cap["enabled"] == bool(want.get("cell_streams", 0)), cap
         if want.get("cell_streams"):
             assert cap["value"] == want["cell_streams"], cap
-        flat = [w for w in widgets(page, "check") if w.get("text", "").lower().startswith("thicken flat")]
+        flat = [w for w in widgets(page, "check") if w.get("id") == "flat_tets"]
         assert len(flat) == 1 and flat[0]["checked"] == bool(want.get("flat_tets")), flat
         got = d["jobs"]["custom"]
         for k in ("elements", "subdivide", "lattice_sites", "cell_streams", "flat_tets"):
             assert got.get(k) == want.get(k), (k, got.get(k), want.get(k))
+        said[f"{want.get('elements', 'delaunay')} cells"] = [x for w in (*mine, flat[0]) for x in outline(w)]
+    first, *rest = said
+    words.say(f"Grids tab, {first}", said[first])
+    for k in rest:
+        words.say(f"Grids tab, {k}", said[k], beside=f"Grids tab, {first}")
 
 
 # ---------------------------------------------------------------- runs
@@ -312,8 +344,9 @@ def t_runs():
         missing = [f for f in FIELDS if f not in o["fields"]]
         assert not missing, (o.get("title"), missing, o["fields"])
         pf = o["per_field"]["stream1_density"]
-        assert pf["label"]["stored"].startswith("heaviest stream") and pf["log"], pf
+        assert pf["log"], pf
         assert not o["per_field"]["cell_streams"]["log"], o["per_field"]["cell_streams"]
+    words.say("Explore, the per-stream fields", [outs[0]["per_field"][x]["label"]["stored"] for x in FIELDS])
 
 
 def t_explore():
@@ -328,8 +361,7 @@ def t_explore():
                                        {"set": {"field": "stream1_share"}, "dump": True}]}))
     pr = subprocess.run([str(APP), "--root", str(TMP / "no-root"), "--dir", str(TMP / "out"), "--explore-steps", str(f)],
                         capture_output=True, text=True, timeout=600,
-                        env={**os.environ, "LAMINA_REPO": str(REPO), "QT_QPA_PLATFORM": "offscreen",
-                             "LAMINA_ANALYSIS_CACHE": str(TMP / "cache")})
+                        env=app_env(LAMINA_ANALYSIS_CACHE=TMP / "cache"))
     assert pr.returncode == 0, pr.stderr[-1500:]
     d = [x for x in json.loads(pr.stdout) if "map" in x]
     assert len(d) == 3 and all(x["output"] == str(root) for x in d), [(x.get("output"), x["map"]["field"]) for x in d]
@@ -351,9 +383,7 @@ def dump_twin(req, env=None):
     p = TMP / "twin.json"
     p.write_text(json.dumps(req))
     pr = subprocess.run([str(APP), "--dump-twin", str(p)], capture_output=True, text=True, timeout=300,
-                        env={**os.environ, "LAMINA_REPO": str(REPO), "QT_QPA_PLATFORM": "offscreen", "PYTHON": PYTHON,
-                             # (no monofonIC; Windows finds the app's libraries through PATH)
-                             "PATH": os.environ["PATH"] if os.name == "nt" else "/usr/bin:/bin", **(env or {})})
+                        env=app_env(**{"PATH": bare_path(), "LAMINA_VERBOSE": "1", **(env or {})}))
     assert pr.returncode == 0, pr.stderr[-800:]
     return json.loads(pr.stdout)
 
@@ -385,6 +415,15 @@ def button(d, name, when="window"):
     return "hidden" if b["hidden"] else "on" if b["enabled"] else "off"
 
 
+def codes(d):
+    return [it[1] for w in widgets(d["dialog"], "combo") if w.get("id") == "code" for it in w["items"]]
+
+
+def shown(d, name):
+    """Whether the row of this field is there."""
+    return any(w.get("id") == name and not w["hidden"] for w in widgets(d["dialog"]))
+
+
 def stand_in_programs():
     """A folder with programs named monofonIC, Gadget4 and mpirun: the window only looks whether they are there."""
     d = TMP / "programs"
@@ -392,12 +431,13 @@ def stand_in_programs():
     for n in ("monofonIC", "Gadget4", "mpirun"):
         (d / n).write_text("#!/bin/sh\nexit 1\n")
         (d / n).chmod(0o755)
-    return {"PATH": f"{d}:/usr/bin:/bin"}
+    return {"PATH": bare_path(d)}
 
 
 def t_twin():
     need(LAMINA, APP)
     have = stand_in_programs()
+    lines, note = notes()
     root = TMP / "data"
     ics = root / "TNG100" / "TNG100-3-Dark" / "TNG100-3-Dark_ics.hdf5"
     ics.parent.mkdir(parents=True)
@@ -410,24 +450,29 @@ def t_twin():
     assert a[a.index("--redshifts") + 1] == "0,1" and "--ics-only" in a, a
     assert a[a.index("--code") + 1] == "pm", a                                # the particle-mesh run by default
     assert a[a.index("--check") + 1] == str(ics), a
-    assert d["window"]["title"] == "New simulation" and button(d, "write") == "on", d["window"]
+    assert note("the window's title", d, of="title"), d["window"]
     assert button(d, "run") == "off" and button(d, "queue") == "off" and "job" not in d, d["window"]       # no monofonIC on this PATH
-    assert "monofonIC, the program that makes the initial conditions, was not found" in d["window"]["line"], d["window"]
+    assert note("no monofonIC", d) and shown(d, "monofonic"), d["window"]
     assert button(d, "use") == "hidden" and button(d, "zoom") == "hidden", d["window"]                     # no snapshots yet
     # with the programs there: the same job from Run and from Add to queue
     d = dump_twin({**want, "queue": True, "run": True}, env=have)
     j = d["job"]
-    assert d["window"]["line"] == "" and j == d["queued"] and not j["problems"], d["window"]
+    assert d["window"]["line"] == "" and j == d["queued"] and not j["problems"] and not shown(d, "monofonic"), d["window"]
+    # a path chosen while it was missing stays in sight until the window opens again
+    found = str(Path(have["PATH"].split(os.pathsep)[0]) / "monofonIC")
+    r = dump_twin({**want, "later": [{"monofonic": found}]})
+    assert button(r, "run") == "on" and shown(r, "monofonic") and flag_value(r["argv"], "--monofonic") == found, r["window"]
+    assert not shown(dump_twin({**want, "monofonic": "/nowhere/monofonIC", "later": [{"monofonic": found}], "grab": str(TMP / "window.png")}), "monofonic")
     assert j["kind"] == "twin" and [s["argv"][0] for s in j["steps"]] == ["mkdir", str(REPO / "lamina")], j
     assert j["steps"][1]["argv"][1:] == a[1:] and j["steps"][1]["tee"] == str(TMP / "twin" / "twin.runlog"), j
-    assert "Queued: Twin of TNG100, 122³ particles" in d["after"]["line"], d["after"]
+    assert note("queued", d, "after"), d["after"]
     assert not (TMP / "twin").exists()                                        # what it needs is asked without writing
     # while another job runs only the queue is offered; the same run is not started or queued twice
     d = dump_twin({**want, "busy": True}, env=have)
-    assert button(d, "run") == "off" and button(d, "queue") == "on" and "Another job is running" in d["window"]["line"], d["window"]
-    for going, words in (("running", "It is running now"), ("waiting", "It waits in the queue")):
+    assert button(d, "run") == "off" and button(d, "queue") == "on" and note("another job runs", d), d["window"]
+    for going in ("running", "waiting"):
         d = dump_twin({**want, "going": going}, env=have)
-        assert button(d, "run") == button(d, "queue") == "off" and words in d["window"]["line"], d["window"]
+        assert button(d, "run") == button(d, "queue") == "off" and note(f"this run {going}", d), d["window"]
     # typing: 910 is 910 and an odd number is made even once it is typed out; Return presses no button
     d = dump_twin({"make": "gpc", "type": {"particles": "910"}, "run": True}, env=have)            # (Run pressed while typing)
     a = d["job"]["steps"][1]["argv"]
@@ -437,21 +482,38 @@ def t_twin():
     assert d["argv"][2] == "/nowhere/run" and "job" not in d and "queued" not in d, d
     # what the run needs, in the window's words; a mistake is said, not run
     d = dump_twin({"sim": "TNG300", "folder": str(TMP / "needs")}, env=have)
-    assert d["window"]["needs"].startswith("Memory: about ") and "--" not in d["window"]["needs"], d["window"]
+    assert note("what a run needs", d, of="needs"), d["window"]
+    d = dump_twin({"sim": "TNG300", "folder": str(TMP / "needs")}, env={**have, "LAMINA_RAM_GB": "18", "LAMINA_FREE_GB": "10"})
+    assert note("... with less memory", d, of="needs") and button(d, "run") == "on", d["window"]
+    # the initial conditions alone: their memory, not that of a run
+    d = dump_twin({"sim": "TNG300", "folder": str(TMP / "needs"), "ics_only": True}, env=have)
+    assert "13.6" in note("... its initial conditions only", d, of="needs"), d["window"]
     d = dump_twin({"sim": "TNG300", "redshifts": "0; 1", "folder": str(TMP / "needs")}, env=have)
-    assert "'0;' is not a redshift" in d["window"]["line"] and button(d, "run") == "off", d["window"]
+    assert note("redshifts '0; 1'", d) and button(d, "run") == "off", d["window"]
+    # a redshift from before the start, for one box and for a set
+    for make in ({"make": "twin"}, {"make": "gpc"}, {"make": "set"}):
+        for z in ("0, 200", "127"):
+            d = dump_twin({**make, "redshifts": z, "folder": str(TMP / "needs")}, env=have)
+            assert z[-3:] in note(f"{make['make']}, redshifts {z}", d) and button(d, "run") == button(d, "queue") == "off", (make, d["window"])
+            assert d["window"]["needs"] == "", (make, d["window"])
+    assert button(dump_twin({"make": "set", "redshifts": "126", "folder": str(TMP / "needs")}, env=have), "run") == "on"
     assert not (TMP / "needs").exists()
-    # Gadget-4: said in the command (lamina twin's default is not the same for every box), its program asked for; the
-    # particle-mesh run does not need it
-    g = dump_twin({"data_root": str(root), "sim": "TNG100", "folder": str(TMP / "twin"), "code": "gadget4", "gadget": "/nowhere/Gadget4"}, env=have)
+    # Gadget-4 is offered for a folder that names it only, and goes again with the folder; its program is asked for then
+    waits = TMP / "twin-gadget4"
+    waits.mkdir()
+    (waits / "twin.json").write_text(json.dumps({"sim": "TNG100", "particles": 64, "seed": 5463, "code": "gadget4", "redshifts": [0], "rcut": 6.0}))
+    g = dump_twin({"folder": str(waits), "gadget": "/nowhere/Gadget4"}, env=have)
+    assert codes(g) == ["pm", "tree", "gadget4"] and shown(g, "gadget") and note("no Gadget-4", g) and button(g, "run") == "off", g["window"]
     assert flag_value(g["argv"], "--code") == "gadget4" and flag_value(g["argv"], "--gadget4") == "/nowhere/Gadget4", g["argv"]
-    assert g["would"]["spec"]["code"] == "gadget4" and "Gadget-4 was not found" in g["window"]["line"], g["window"]
-    g = dump_twin({"sim": "TNG100", "folder": str(TMP / "twin"), "code": "gadget4", "gadget": str(TMP)}, env=have)      # (its folder)
-    assert "Gadget-4 was not found" in g["window"]["line"], g["window"]
-    g = dump_twin({"sim": "TNG100", "folder": str(TMP / "twin"), "code": "gadget4", "run": True}, env=have)
-    assert g["job"]["spec"]["code"] == "gadget4" and "--gadget4" not in g["argv"], g
-    p = dump_twin({"data_root": str(root), "sim": "TNG100", "folder": str(TMP / "twin"), "gadget": "/nowhere/Gadget4"}, env=have)
-    assert "--gadget4" not in p["argv"] and p["would"]["spec"]["code"] == "pm" and p["window"]["line"] == "", p["argv"]
+    g = dump_twin({"folder": str(waits), "gadget": str(TMP)}, env=have)      # (its folder)
+    assert note("... a folder given for it", g), g["window"]
+    g = dump_twin({"folder": str(waits), "run": True}, env=have)
+    a = g["job"]["steps"][1]["argv"]
+    assert g["job"]["spec"]["code"] == flag_value(a, "--code") == "gadget4" and flag_value(a, "--rcut") == "6" and "--gadget4" not in a and not shown(g, "gadget"), g
+    for later in ([], [{"folder": str(waits)}, {"folder": str(TMP / "twin")}]):
+        p = dump_twin({"data_root": str(root), "sim": "TNG100", "code": "tree", "folder": str(TMP / "twin"), "gadget": "/nowhere/Gadget4", "later": later}, env=have)
+        assert codes(p) == ["pm", "tree"] and p["would"]["spec"]["code"] == "tree" and "--gadget4" not in p["argv"] and not shown(p, "gadget"), (later, p["argv"])
+        assert p["window"]["line"] == "", p["window"]
     # a run that stopped goes on with the settings it was started with, whatever the rows say, and needs no monofonIC
     stopped = TMP / "twin-stopped"
     (stopped / "pm").mkdir(parents=True)
@@ -459,20 +521,29 @@ def t_twin():
     (stopped / "twin.json").write_text(json.dumps({"sim": "TNG100", "particles": 64, "seed": 5463, "code": "pm", "redshifts": [1, 0]}))
     r = dump_twin({"sim": "TNG300", "folder": str(stopped), "run": True})
     assert r["job"]["steps"][1]["argv"][1:] == ["twin", str(stopped), "--sim", "TNG100", "--particles", "64", "--code", "pm", "--continue"], r["job"]
-    assert "A run stopped in this folder with 0 of its 2 snapshots written: Run goes on with it" in r["window"]["line"], r["window"]
+    assert note("a run that stopped", r) and not shown(r, "monofonic"), r["window"]
     assert flag_value(r["argv"], "--sim") == "TNG100" and flag_value(r["argv"], "--redshifts") == "1,0", r["argv"]       # (the rows show them)
-    assert button(r, "write") == "hidden", r["window"]                        # (it would write over them)
     r = dump_twin({"folder": str(stopped), "code": "tree"}, env=have)
-    assert "that stopped is in this folder" not in r["window"]["line"] and flag_value(r["argv"], "--code") == "pm", r["window"]
+    note("... under another code", r)
+    assert flag_value(r["argv"], "--code") == "pm", r["window"]
     # every choice's rows are there in full (Qt gives a row no height when hidden rows and a wrapped text share a form)
-    for more in ({"make": "twin"}, {"make": "gpc"}, {"make": "set"}, {"make": "set", "redshifts": "0; 1"}, {"code": "gadget4", "gadget": "/nowhere/Gadget4"},
+    for more in ({"make": "twin"}, {"make": "gpc"}, {"make": "set"}, {"make": "set", "redshifts": "0; 1"}, {"folder": str(waits), "gadget": "/nowhere/Gadget4"},
                  {"folder": str(stopped)}):
         d = dump_twin({"data_root": str(root), **more, "grab": str(TMP / "window.png")}, env=have)
         assert d["cut"] == [], (more, d["cut"])
     # the presets: the -3 run's count, even, per simulation
     for sim, n in (("TNG300", 624), ("TNG50", 540)):
         a = dump_twin({"sim": sim})["argv"]
-        assert a[a.index("--particles") + 1] == str(n) and a[2].endswith(f"DTFE-output/{sim}-twin-{n}"), a
+        assert a[a.index("--particles") + 1] == str(n) and a[2].endswith(f"Lamina/{sim}-twin-{n}"), a
+    # an earlier version's folder in the home folder: used where only that is there, and for the run that is in it
+    for there, want in ((("DTFE-output",), "DTFE-output"), (("DTFE-output/TNG300-twin-624", "Lamina"), "DTFE-output"),
+                        (("DTFE-output", "Lamina"), "Lamina"),
+                        (("Lamina/Makefile",), "Lamina-data")):         # (the program's own source folder is no place for data)
+        home = Path(tempfile.mkdtemp(dir=TMP))
+        for d in there:
+            (home / d).mkdir(parents=True)
+        a = dump_twin({"sim": "TNG300"}, env={"HOME": str(home)})["argv"]
+        assert a[2] == str(home / want / "TNG300-twin-624"), (there, a[2])
     # TNG300's initial conditions are found to check against, and go again with another box
     root300 = TMP / "data300"
     own = root300 / "TNG300" / "TNG300-3-Dark" / "TNG300-3-Dark_ics.hdf5"
@@ -481,11 +552,13 @@ def t_twin():
     a = dump_twin({"sim": "TNG300", "data_root": str(root300)})["argv"]
     assert flag_value(a, "--check") == str(own), a
     assert a[2] == str(root300 / "TNG300/TNG300-twin-624"), a      # beside the box it belongs to
-    a = dump_twin({"sim": "Gpc", "code": "gadget4"})["argv"]
-    assert flag_value(a, "--sim") == "Gpc" and flag_value(a, "--code") == "gadget4", a
+    own.rename(own.parent / "elsewhere")                                      # (or in the folder's ics folder)
+    (own.parent / "ics").mkdir()
+    (own.parent / "ics/ics.hdf5").write_bytes(b"")
+    assert flag_value(dump_twin({"sim": "TNG300", "data_root": str(root300)})["argv"], "--check") == str(own.parent / "ics/ics.hdf5")
     # the 1 Gpc box, also with its 910^3 particles; a seed of its own is lamina twin's to pick
-    for sim, n in (("Gpc", 624), ("Gpc-910", 910)):
-        g = dump_twin({"sim": sim, "data_root": str(root300)})
+    for n, more in ((624, {}), (910, {"particles": 910})):
+        g = dump_twin({"sim": "Gpc", "data_root": str(root300), **more})
         a = g["argv"]
         assert a[a.index("--sim") + 1] == "Gpc" and a[a.index("--particles") + 1] == str(n), a
         assert a[a.index("--code") + 1] == "pm" and "--check" not in a and a[2] == str(root300 / f"Gpc/Gpc-{n}"), a
@@ -495,21 +568,31 @@ def t_twin():
     assert a[:5] == ["lamina", "box-set", str(TMP / "a set"), "--boxes", "8"], a
     assert flag_value(a, "--sim") == "TNG300" and flag_value(a, "--keep") == "tables" and flag_value(a, "--redshifts") == "1,0", a
     assert "--check" not in a and "--reuse-ics" not in a and s["job"]["steps"][1]["argv"][1:] == a[1:], s["job"]
-    assert s["job"]["summary"] == "Set of 8 boxes of TNG300's size, 624³ particles each" and "8 to do" not in s["window"]["needs"], s["job"]
+    lines.append("a set's job: " + s["job"]["summary"])
+    note("what a set needs", s, of="needs")
     # a set that is there: its own settings, and what it kept unless another choice is made; a larger number adds boxes
     (TMP / "a set").mkdir()
     (TMP / "a set" / "set.json").write_text(json.dumps({**SET, "sim": "TNG100", "box_mpc_h": 75.0, "box_mpc": 75 / 0.6774, "particles": 128, "redshifts": [1, 0], "keep": "all"}))
     d = dump_twin({"make": "set", "folder": str(TMP / "a set"), "later": [{"boxes": 9}]}, env=have)
     a = d["argv"]
     assert "--keep" not in a and flag_value(a, "--boxes") == "9" and flag_value(a, "--sim") == "TNG100" and flag_value(a, "--particles") == "128", a
-    assert "A set of 3 boxes is in this folder, none of them done. Run adds 6 and makes the rest." in d["window"]["line"] and button(d, "run") == "on", d["window"]
-    assert any("everything, the initial conditions too" in str(w) for w in widgets(d["dialog"], "combo")), widgets(d["dialog"], "combo")
+    assert note("a set that is there, more boxes asked for", d) and button(d, "run") == "on", d["window"]
+    lines.append("what a set can keep: " + " | ".join(it[0] for w in widgets(d["dialog"], "combo") if w.get("id") == "keep" for it in w["items"]))
     a = dump_twin({"make": "set", "folder": str(TMP / "a set"), "later": [{"keep": "tables"}]})["argv"]
     assert flag_value(a, "--keep") == "tables", a
     d = dump_twin({"make": "set", "folder": str(TMP / "a set"), "type": {"particles": "64"}, "run": True}, env=have)      # (Run pressed while typing)
-    assert "was started with 128³ particles" in d["after"]["line"] and not d["after"]["buttons"]["run"]["enabled"] and "job" not in d, d["after"]
+    assert note("a set that is there, other particles", d, "after") and not d["after"]["buttons"]["run"]["enabled"] and "job" not in d, d["after"]
     d = dump_twin({"make": "twin", "folder": str(TMP / "a set")}, env=have)
-    assert "holds a set of boxes" in d["window"]["line"] and button(d, "run") == "off", d["window"]
+    assert note("a twin into a set's folder", d) and button(d, "run") == "off", d["window"]
+    # its density grid: as the particles need until another is chosen, which stays; what it takes is asked with it
+    many = {"make": "set", "folder": str(TMP / "a new set")}
+    for more, n in (({}, "1024"), ({"particles": 256}, "512"), ({"particles": 910}, "1024"), ({"grid": 256, "particles": 910}, "256"), ({"grid": 512, "later": [{"sim": "TNG50"}]}, "512"),
+                    ({"later": [{"particles": 128}]}, "256")):
+        d = dump_twin({**many, **more}, env=have)
+        assert flag_value(d["argv"], "--grid") == n and d["would"]["spec"]["grid"] == int(n), (more, d["argv"])
+    for grid, free in ((256, "60"), (1024, "60"), (1024, "20")):
+        d = dump_twin({**many, "keep": "grids", "particles": 256, "later": [{"wait": True}, {"grid": grid}]}, env={**have, "LAMINA_RAM_GB": "64", "LAMINA_FREE_GB": free})
+        assert button(d, "run") == "on" and note(f"what a set needs, a density grid of {grid}" + (", little memory" if free == "20" else ""), d, of="needs"), d["window"]
     # its choice does not carry over to a new folder
     a = dump_twin({"make": "set", "folder": str(TMP / "a set"), "later": [{"folder": str(TMP / "a new set")}]})["argv"]
     assert flag_value(a, "--keep") == "snapshots" and flag_value(a, "--redshifts") == "0", a
@@ -522,8 +605,8 @@ def t_twin():
     mock_twin(folder)
     (folder / "twin.json").write_text(json.dumps({"sim": "TNG300", "redshifts": [1, 0], "cosmology": {"h": 0.6774}}))
     d = dump_twin({"folder": str(folder), "use": True}, env=have)
-    assert "Finished: 2 snapshots (z = 1, 0)" in d["window"]["line"] and button(d, "run") == button(d, "queue") == "off", d["window"]
-    assert button(d, "use") == button(d, "zoom") == "on" and button(d, "write") == "hidden", d["window"]
+    assert note("a finished run", d) and button(d, "run") == button(d, "queue") == "off", d["window"]
+    assert button(d, "use") == button(d, "zoom") == "on", d["window"]
     # (nor from a terminal: a finished run is not written over)
     pr = subprocess.run([str(LAMINA), "twin", str(folder), "--sim", "TNG300", "--particles", "24", "--write-only"], capture_output=True, text=True, timeout=60)
     assert pr.returncode == 1 and "holds a twin's snapshots already" in pr.stderr, pr.stderr
@@ -545,6 +628,12 @@ def t_twin():
     out = run_command(rep, "twin")
     den = np.fromfile(f"{out}.a_den", dtype=np.float32)
     assert den.size == G ** 3 and abs(den.mean() - 1) < 1e-4, (den.size, den.mean())
+    # after a zoom's window: the whole box, at a size for the whole box; a size without a window stays the user's own
+    c = dump_twin({"folder": str(folder), "use": True, "custom": {"window": [1, 2, 1, 2, 1, 2], "grid": 8192}}, env=have)["use"]["custom"]
+    assert c["window"] == [] and c["grid"] == 512, c
+    c = dump_twin({"folder": str(folder), "use": True, "custom": {"grid": 640}}, env=have)["use"]["custom"]
+    assert c["window"] == [] and c["grid"] == 640, c
+    words.say("New simulation window", lines)
 
 
 def t_folders():
@@ -553,6 +642,7 @@ def t_folders():
     need(LAMINA, APP)
     have = stand_in_programs()
     top = TMP / "folders"
+    lines, note = notes()
 
     def run(name, *there, **settings):
         d = top / name
@@ -571,26 +661,28 @@ def t_folders():
     d = dump_twin({"sim": "TNG300", "particles": 910, "later": [{"folder": str(top / "run1")}, {"folder": str(top / "run10")}]}, env=have)
     a = d["argv"]
     assert (flag_value(a, "--sim"), flag_value(a, "--particles"), flag_value(a, "--code")) == ("TNG300", "910", "pm"), a
-    assert "Finished: 1 snapshot" in d["lines"][0] and d["lines"][1] == "", d["lines"]
+    lines.append("a finished run: " + d["lines"][0])
+    assert d["lines"][0] and d["lines"][1] == "", d["lines"]
     # a folder of the other choice: said, nothing taken from it, nothing written into it
     gpc = run("gpc", sim="Gpc", particles=910)
     tng = run("tng", sim="TNG100", particles=456)
-    d = dump_twin({"sim": "TNG300", "folder": gpc, "later": [{"click": "write"}, {"wait": True}, {"make": "gpc"}]}, env=have)
-    assert "holds a 1 Gpc box: choose 1 Gpc box at the top" in d["lines"][0] and flag_value(d["argv"], "--particles") == "910", d["lines"]
+    d = dump_twin({"sim": "TNG300", "folder": gpc, "later": [{"wait": True}, {"make": "gpc"}]}, env=have)
+    lines.append("a twin into a 1 Gpc box's folder: " + d["lines"][0])
+    assert d["lines"][0] and flag_value(d["argv"], "--particles") == "910", d["lines"]
     assert json.loads((top / "gpc/twin.json").read_text())["sim"] == "Gpc" and not (top / "gpc/ics").exists()
-    assert button(d, "run") == "on" and d["window"]["line"].startswith("The settings of this run are in this folder, not started yet"), d["window"]
+    assert button(d, "run") == "on" and note("... as a 1 Gpc box", d), d["window"]
     d = dump_twin({"make": "gpc", "folder": tng}, env=have)
-    assert "holds a twin of TNG100: choose Twin of a TNG box at the top" in d["window"]["line"] and button(d, "write") == button(d, "run") == "off", d["window"]
+    assert note("a 1 Gpc box into a twin's folder", d) and button(d, "run") == "off", d["window"]
     for marker in ("quijote.json", "zoom.json"):
         other = run("other " + marker, marker)
         d = dump_twin({"sim": "TNG300", "folder": other}, env=have)
-        assert "holds another simulation" in d["window"]["line"] and button(d, "write") == button(d, "run") == "off", d["window"]
+        assert note(f"a folder with {marker}", d) and button(d, "run") == "off", d["window"]
         assert button(d, "use") == "hidden" and d["window"]["needs"] == "", d["window"]
     # a finished or stopped zoom is no twin
     zoom = Path(run("a zoom", "output/snapshot_000.hdf5"))
     (zoom / "zoom.json").write_text(json.dumps({"redshifts": [0], "code": "tree"}))
     d = dump_twin({"folder": str(zoom)}, env=have)
-    assert "holds another simulation" in d["window"]["line"] and button(d, "use") == button(d, "zoom") == "hidden", d["window"]
+    assert note("a finished zoom's folder", d) and button(d, "use") == button(d, "zoom") == "hidden", d["window"]
     # 'Check against' follows the box that comes with a folder
     root = top / "root"
     for sim in ("TNG300", "TNG100"):
@@ -600,51 +692,59 @@ def t_folders():
     # a stopped run under rows of another box: neither run nor named as that box
     stopped = run("stopped", "pm/restart.hdf5", sim="TNG300", particles=624)
     d = dump_twin({"folder": stopped, "later": [{"sim": "TNG100"}]}, env=have)
-    assert "another one: Twin of TNG300, 624\u00b3 particles" in d["window"]["line"] and button(d, "queue") == "off", d["window"]
-    assert "goes on with it" not in d["window"]["line"], d["window"]
+    assert note("a stopped run of another box", d) and button(d, "queue") == "off", d["window"]
     # a count that is typed and leads to a stopped run's folder: shown first, run with a second click
     run("root/TNG300/TNG300-twin-512", "pm/restart.hdf5", sim="TNG300", particles=512, redshifts=[5, 2, 1], seed=4242)
     want = {"data_root": str(root), "sim": "TNG300", "particles": 456, "type": {"particles": "512"}}
     for name in ("run", "queue"):
         d = dump_twin({**want, name: True}, env=have)
-        assert "job" not in d and "queued" not in d and "A run stopped in this folder with 0 of its 3 snapshots" in d["after"]["line"], d["after"]
-    d = dump_twin({**want, "press": "write"}, env=have)
-    assert json.loads((root / "TNG300/TNG300-twin-512/twin.json").read_text())["seed"] == 4242
-    # the settings written: Run starts it with them
-    new = str(top / "written")
-    d = dump_twin({"sim": "TNG300", "particles": 32, "folder": new, "later": [{"click": "write"}, {"wait": True}]}, env=have)
-    assert "not started yet (80 steps): Run starts it with them." in d["window"]["line"] and "run_twin.sh there does the run by hand." in d["window"]["line"], d["window"]
-    assert (top / "written/run_twin.sh").exists() and button(d, "run") == "on", d["window"]
-    # settings with options that the window does not show (made in a terminal): Run keeps them all, and lamina twin takes them
+        assert "job" not in d and "queued" not in d and note(f"a count typed that leads to a stopped run, then {name}", d, "after"), d["after"]
+    # settings written in a terminal, also with options that the window does not show: Run keeps them all, and lamina twin takes them
     own = top / "own"
     subprocess.run([str(LAMINA), "twin", str(own), "--sim", "Gpc", "--seed", "4242", "--particles", "32", "--code", "pm", "--redshifts", "1,0.3333333", "--w0", "-0.7",
                     "--pm-steps", "40", "--pm-factor", "2", "--write-only"], check=True, capture_output=True)
     d = dump_twin({"make": "gpc", "folder": str(own), "run": True}, env=have)
     a = d["argv"]
-    assert "not started yet (seed 4242, w0 = -0.7, wa = 0, 40 steps): Run starts it with them." in d["window"]["line"], d["window"]
+    assert note("settings written in a terminal", d), d["window"]
     assert [flag_value(a, o) for o in ("--seed", "--w0", "--pm-steps", "--pm-factor", "--redshifts")] == ["4242", "-0.7", "40", "2", "1,0.3333333"], a
     was = json.loads((own / "twin.json").read_text())
     subprocess.run([str(LAMINA), *a[1:], "--write-only"], check=True, capture_output=True)
     assert json.loads((own / "twin.json").read_text()) == was, (was, a)
-    assert "Memory" in dump_twin({"make": "gpc", "folder": str(own), "later": [{"wait": True}]}, env=have)["window"]["needs"]
+    assert dump_twin({"make": "gpc", "folder": str(own), "later": [{"wait": True}]}, env=have)["window"]["needs"]
     d = dump_twin({"make": "gpc", "folder": str(own), "later": [{"particles": 64}]}, env=have)       # (not written over with other ones)
-    assert "of another run, not started yet: 1 Gpc box, 32\u00b3 particles (seed 4242" in d["window"]["line"] and button(d, "run") == button(d, "write") == "off", d["window"]
+    assert note("... and another count", d) and button(d, "run") == "off", d["window"]
     # how far a run got that kept nothing to go on from; the steps are the particle-mesh code's only
-    for made, says in ((["ics/ics.hdf5"], "The initial conditions of this run are in this folder (80 steps), its simulation has not run yet: Run makes both."),
-                       (["ics/ics.hdf5", "pm/run.log"], "A run stopped in this folder before anything of it was kept (80 steps): Run starts it again from the beginning.")):
+    for made in (["ics/ics.hdf5"], ["ics/ics.hdf5", "pm/run.log"]):
         begun = run(f"begun {len(made)}", *made, sim="TNG300", particles=32, pm_steps=80)
         d = dump_twin({"folder": begun, "later": [{"code": "tree"}, {"code": "pm"}]}, env=have)
-        assert says in d["window"]["line"] and "80 steps" not in d["lines"][0] and button(d, "run") == "on", (d["lines"], d["window"])
+        lines.append(f"{made[-1]} there, as another code's run: {d['lines'][0]}")
+        assert note(f"{made[-1]} there", d) and button(d, "run") == "on", (d["lines"], d["window"])
     d = dump_twin({"folder": begun, "later": [{"particles": 64}]}, env=have)                       # (the window's own settings again: with another count)
     assert button(d, "run") == "on", d["window"]
+    # initial conditions made here before, for these settings: Run starts from them, without monofonIC
+    if sys.platform != "win32":
+        ready = str(top / "ready")
+        subprocess.run([str(LAMINA), "twin", ready, "--sim", "TNG300", "--particles", "24", "--code", "pm", "--pm-steps", "5", "--ics-only", "--monofonic",
+                        str(stand_in(top / "monofonIC"))], check=True, capture_output=True)
+        d = dump_twin({"folder": ready, "ics_only": True})
+        assert note("initial conditions made, those only", d) and button(d, "run") == button(d, "queue") == "off" and d["window"]["needs"] == "" and not shown(d, "monofonic"), d["window"]
+        assert button(d, "use") == button(d, "zoom") == button(d, "plots") == "hidden", d["window"]
+        d = dump_twin({"folder": ready, "later": [{"code": "tree"}]})
+        assert note("... for another code", d) and button(d, "run") == "off" and shown(d, "monofonic"), d["window"]
+        d = dump_twin({"folder": ready, "later": [{"particles": 32}]})
+        assert button(d, "run") == "off" and "Initial" not in d["window"]["needs"], d["window"]
+        d = dump_twin({"folder": ready, "run": True})
+        assert note("... and the run", d) and note("... what it needs", d, of="needs") and not shown(d, "monofonic"), d["window"]
+        subprocess.run(d["job"]["steps"][1]["argv"], check=True, capture_output=True, env=app_env(PATH=bare_path()))
+        assert button(dump_twin({"folder": ready}), "use") == "on"
     more = run("more steps", sim="TNG300", particles=32, pm_steps=200)
     d = dump_twin({"folder": more, "later": [{"particles": 64}]}, env=have)
-    assert "of another run, not started yet: Twin of TNG300, 32\u00b3 particles (200 steps)" in d["window"]["line"] and button(d, "run") == "off", d["window"]
+    assert note("another run's settings", d) and button(d, "run") == "off", d["window"]
     d = dump_twin({"folder": run("swift", sim="TNG300", particles=32, code="swift")}, env=have)
-    assert "are for SWIFT: run_twin.sh there runs them" in d["window"]["line"] and button(d, "run") == button(d, "write") == "off", d["window"]
+    assert note("settings for SWIFT", d) and button(d, "run") == "off", d["window"]
     # a folder without its whole path would be another one for the run panel
-    d = dump_twin({"folder": "myrun", "later": [{"click": "write"}, {"wait": True}]}, env=have)
-    assert "Give the whole path of the folder" in d["window"]["line"] and button(d, "run") == button(d, "write") == "off" and not Path("myrun").exists(), d["window"]
+    d = dump_twin({"folder": "myrun", "later": [{"wait": True}]}, env=have)
+    assert note("a folder without its whole path", d) and button(d, "run") == "off" and not Path("myrun").exists(), d["window"]
     small = run("own size", sim="custom", particles=32, box_mpc_h=50, seed=7, zstart=127, lpt_order=2)
     a = dump_twin({"sim": "TNG300", "folder": small, "run": True}, env=have)["argv"]
     assert [flag_value(a, o) for o in ("--sim", "--box", "--seed")] == ["custom", "50", "7"], a
@@ -658,9 +758,9 @@ def t_folders():
             fcntl.flock(f, fcntl.LOCK_EX)
             for make in ("twin", "set"):
                 d = dump_twin({"make": make, "folder": str(live), "run": True}, env=have)
-                assert "is running in this folder now (lamina twin, process 4321)" in d["window"]["line"] and "job" not in d and button(d, "run") == button(d, "queue") == "off", d["window"]
+                assert "4321" in note(f"a run of a terminal's going there, {make}", d) and "job" not in d and button(d, "run") == button(d, "queue") == "off", d["window"]
         d = dump_twin({"folder": str(live)}, env=have)
-        assert "A run stopped in this folder with 1 of its 2 snapshots" in d["window"]["line"] and button(d, "run") == "on", d["window"]
+        assert note("... it has stopped", d) and button(d, "run") == "on", d["window"]
     # a stopped Gadget-4 run goes on with the Gadget-4 of the window
     g4 = run("g4", "output/restartfiles/restart.0", sim="TNG300", particles=16, code="gadget4")
     d = dump_twin({"folder": g4, "gadget": str(Path(have["PATH"].split(os.pathsep)[0]) / "Gadget4"), "run": True}, env=have)
@@ -678,17 +778,17 @@ def t_folders():
     asked = {"data_root": str(root), "make": "set", "folder": str(top / "set0"), "later": [
         {"files": {str(top / "set0/box-1001/output/other.hdf5"): ""}, "look": True}, {"wait": True}, {"files": {str(top / "set0/box-1001"): None}, "look": True}]}
     d = dump_twin({**asked, "later": asked["later"][:2]}, env=have)
-    assert "holds files of its own" in d["window"]["needs"] and button(d, "run") == button(d, "queue") == "off", d["window"]
+    assert note("a set's folder with other files in it", d, of="needs") and button(d, "run") == button(d, "queue") == "off", d["window"]
     d = dump_twin(asked, env=have)
-    assert d["window"]["needs"].startswith("Disk: ") and button(d, "run") == "on", d["window"]
-    # the queue: which button starts it, or that it starts by itself; the word goes when the job no longer waits
-    want = {"sim": "TNG300", "folder": new, "queue": True}
-    assert "Start queue, in the run panel's Queue tab, runs it" in dump_twin(want, env=have)["after"]["line"]
-    line = dump_twin({**want, "busy": True, "queue_running": True}, env=have)["after"]["line"]
-    assert "It starts by itself after the jobs before it" in line and "Start queue" not in line, line
-    # the note on 910 particles is on the particle-mesh code
-    note = [w for code in ("pm", "tree") for w in [str(dump_twin({"make": "gpc", "code": code}, env=have)["dialog"])]]
-    assert "910\u00b3 is the most" in note[0] and "910\u00b3 is the most" not in note[1]
+    assert note("... they are gone", d, of="needs") and button(d, "run") == "on", d["window"]
+    want = {"sim": "TNG300", "folder": str(top / "new"), "queue": True}
+    assert note("in the queue", dump_twin(want, env=have), "after")
+    words.say("New simulation window, a folder that holds something", lines)
+    for code in ("pm", "tree"):
+        words.say(f"New simulation window, 1 Gpc box, {code}", dump_twin({"make": "gpc", "code": code, "data_root": str(top / "root2")}, env=have)["dialog"],
+                  beside="New simulation window, 1 Gpc box, pm" if code == "tree" else None)
+    words.say("New simulation window, a set", dump_twin({"make": "set", "data_root": str(top / "root2")}, env=have)["dialog"])
+    words.say("New simulation window, a twin", dump_twin({"data_root": str(top / "root2")}, env=have)["dialog"])
 
 
 SET = {"made_by": "lamina box-set", "sim": "TNG300", "box_mpc_h": 205.0, "box_mpc": 205 / 0.6774, "particles": 64, "pm_steps": 80, "pm_factor": 0, "grid": 256,
@@ -714,9 +814,10 @@ def t_locale():
 
 
 def t_sets():
-    """A set of boxes that is there: how much of it is done, what a smaller choice deletes, a size of its own."""
+    """A box set that is there: how much of it is done, what a smaller choice deletes, a size of its own."""
     need(LAMINA, APP)
     have = stand_in_programs()
+    lines, note = notes()
 
     def a_set(name, done, **more):
         d = TMP / "sets" / name
@@ -733,32 +834,47 @@ def t_sets():
         return str(d)
     part, full, every, own = a_set("part", 2), a_set("full", 3), a_set("every", 3, keep="all"), a_set("own", 0, sim="custom", box_mpc_h=70.0, box_mpc=70 / 0.6774)
     d = dump_twin({"make": "set", "folder": part}, env=have)
-    assert "A set of 3 boxes is in this folder, 2 of them done. Run makes the rest." in d["window"]["line"] and button(d, "run") == "on", d["window"]
+    assert note("two of three done", d) and button(d, "run") == "on", d["window"]
     d = dump_twin({"make": "set", "folder": full}, env=have)
-    assert "Finished: all 3 boxes of this set are done." in d["window"]["line"] and button(d, "run") == button(d, "queue") == "off", d["window"]
+    assert note("all done", d) and button(d, "run") == button(d, "queue") == "off", d["window"]
     assert button(d, "plots") == "on" and button(d, "use") == button(d, "zoom") == "hidden", d["window"]
     d = dump_twin({"make": "set", "folder": full, "later": [{"boxes": 5}]}, env=have)
-    assert "Run adds 2." in d["window"]["line"] and button(d, "run") == "on" and "--keep" not in d["argv"], d
+    assert note("... two more asked for", d) and button(d, "run") == "on" and "--keep" not in d["argv"], d
     # a smaller choice deletes files of the boxes that are done: said, and the choice is the set's own until the user makes another,
-    # also when the folder came before 'Set of boxes' or the set was made meanwhile
+    # also when the folder came before 'Box set' or the set was made meanwhile
     d = dump_twin({"make": "set", "folder": full, "later": [{"keep": "tables"}]}, env=have)
-    assert "Run also deletes what is no longer to be kept (the particles and the grids) of the 3 boxes that are done" in d["window"]["line"], d["window"]
+    kept = note("... less to be kept", d)
     assert flag_value(d["argv"], "--keep") == "tables" and button(d, "run") == "on", d
-    for keep, gone in (("grids", "the initial conditions"), ("snapshots", "the initial conditions and the grids"), ("tables", "the initial conditions, the particles and the grids")):
+    for keep in ("grids", "snapshots", "tables"):
         d = dump_twin({"make": "set", "folder": every, "later": [{"keep": keep}]}, env=have)
-        assert f"no longer to be kept ({gone}) of the 3 boxes" in d["window"]["line"], (keep, d["window"])
+        note(f"everything kept, now {keep}", d)
     d = dump_twin({"make": "set", "folder": part, "later": [{"boxes": 2}], "queue": True}, env=have)            # (box-set makes all of the set's)
-    assert d["queued"]["summary"].startswith("Set of 3 boxes "), d["queued"]
+    lines.append("queued: " + d["queued"]["summary"])
     for steps in ([{"folder": full}, {"make": "set"}], [{"make": "set"}, {"folder": full}, {"files": {full + "/set.json": None}, "look": True},
                                                         {"files": {full + "/set.json": Path(full, "set.json").read_text()}, "look": True}]):
         d = dump_twin({"later": steps}, env=have)
-        assert "--keep" not in d["argv"] and flag_value(d["argv"], "--boxes") == "3" and "deletes" not in d["window"]["line"], d["argv"]
+        assert "--keep" not in d["argv"] and flag_value(d["argv"], "--boxes") == "3" and d["window"]["line"] != kept, d["argv"]
+        note("all done, the folder and the choice in another order", d)
+    # settings with a redshift that no box can start from do not keep the folder
+    early = a_set("early", 0, redshifts=[200])
+    d = dump_twin({"make": "set", "folder": early, "later": [{"redshifts": "0"}]}, env=have)
+    note("a redshift that no box can start from", d)
+    assert button(d, "run") == "on" and flag_value(d["argv"], "--redshifts") == "0", d["window"]
     # a set of a size of its own (lamina box-set --box) can grow here too
     d = dump_twin({"make": "set", "folder": own, "later": [{"boxes": 4}], "grab": str(TMP / "window.png"), "queue": True}, env=have)
-    assert "--sim" not in d["argv"] and button(d, "run") == "on" and d["window"]["needs"].startswith("Disk: "), d["window"]
-    assert d["queued"]["summary"] == "Set of 4 boxes of 103.3 Mpc, 64\u00b3 particles each" and "its own size, 103.3 Mpc a side" in str(d["dialog"]), d["queued"]
+    assert "--sim" not in d["argv"] and button(d, "run") == "on" and note("a size of its own", d, of="needs"), d["window"]
+    lines += ["queued: " + d["queued"]["summary"], *(f"its box: {w['text']}" for w in widgets(d["dialog"], "combo") if w.get("id") == "sim")]
+    # its density grid comes with its folder, also one that is not offered, and goes with it; another one is refused
+    coarse = a_set("coarse", 0, grid=96)
+    grids = [[it[0] for w in widgets(d["dialog"], "combo") if w.get("id") == "grid" for it in w["items"]] + [flag_value(d["argv"], "--grid")]
+             for d in (dump_twin({"make": "set", "later": later}, env=have) for later in ([{"folder": coarse}], [{"folder": coarse}, {"folder": full}], [{"folder": coarse}, {"folder": coarse + "1"}]))]
+    offered = ["256³", "512³", "1024³"]
+    assert grids == [[*offered, "96³", "96"], [*offered, "256"], [*offered, "1024"]], grids
+    d = dump_twin({"make": "set", "folder": coarse, "later": [{"grid": 512}]}, env=have)
+    assert note("... another density grid", d) and button(d, "run") == "off", d["window"]
     d = dump_twin({"make": "set", "folder": own, "later": [{"sim": "TNG100"}]}, env=have)
-    assert "was started with boxes of 103.3 Mpc" in d["window"]["line"] and button(d, "run") == "off", d["window"]
+    assert note("... another box chosen", d) and button(d, "run") == "off", d["window"]
+    words.say("New simulation window, a set that is there", lines)
 
 
 def panel(flag, req):
@@ -766,30 +882,34 @@ def panel(flag, req):
     p = TMP / "panel.json"
     p.write_text(json.dumps(req))
     pr = subprocess.run([str(APP), flag, str(p)], capture_output=True, text=True, timeout=300,
-                        env={**os.environ, "LAMINA_REPO": str(REPO), "QT_QPA_PLATFORM": "offscreen", "LAMINA_GUI_NO_NOTIFY": "1", "PYTHON": PYTHON,
-                             "PATH": "/usr/bin:/bin"})
+                        env=app_env(LAMINA_GUI_NO_NOTIFY="1", PATH=bare_path()))
     assert pr.returncode == 0, pr.stderr[-800:]
     return json.loads(pr.stdout.strip().splitlines()[-1])
 
 
 def t_run_panel():
-    """The simulations in the run panel: what the solvers and a set of boxes print moves the bar; the queue keeps their settings
+    """The simulations in the run panel: what the solvers and a box set print moves the bar; the queue keeps their settings
     and says why one cannot run."""
     need(LAMINA, APP)
 
-    def shown(*lines):
+    said = []
+
+    def shown(case, *lines):
         d = panel("--run-steps", {"steps": [{"label": "a run", "argv": ["sh", "-c", 'printf "%s\\n" "$@"; sleep 20', "sh", *lines, "stop here"], "env": {}, "tee": "", "after": ""}],
                                   "grids_sim": "", "total_snaps": 0, "total_known": False, "stop_when": "stop here", "then": True})["then"]
-        return d["snap_label"], d["eta"], d["bar"]
+        left = re.sub(r" \(done ~\d\d:\d\d\)$", "", d["clock"].partition(" · ")[2])
+        said.append(f"{case}: {d['snap_label']} | {left} | {d['bar'][4]}")
+        return d["bar"]
     pm = "  pm: step 12 of 80, a = 0.0183 (z = 53.7), 5 s so far, about 103 s left"
-    label, eta, bar = shown("lamina twin: ...", pm)
-    assert label == "z = 53.7" and eta == "~1m 43s left" and bar[:3] == [0, 80, 12] and bar[4] == "step 12/80", (label, eta, bar)
-    label, eta, bar = shown("  tree: step 140, z = 1.21, 3 of 9 levels, 45% of ln a")
-    assert label == "z = 1.21" and bar[:3] == [0, 100, 45], (label, eta, bar)
-    label, eta, bar = shown("lamina box-set: box 3 of 8 (seed 1003)", pm)
-    assert label == "box 3/8, z = 53.7" and eta.startswith("this run ~") and bar[1] == 80, (label, eta, bar)
-    label, eta, bar = shown("lamina box-set: box 3 of 8 (seed 1003)", pm, "lamina box-set: seed 1003, z = 0.50: the voids at 5.91 Mpc")
-    assert label == "box 3/8, z = 0.50: voids" and eta == "" and bar[1] == 0, (label, eta, bar)
+    bar = shown("the particle-mesh code", "lamina twin: ...", pm)
+    assert bar[:3] == [0, 80, 12], bar
+    bar = shown("the tree code", "  tree: step 140, z = 1.21, 3 of 9 levels, 45% of ln a")
+    assert bar[:3] == [0, 100, 45], bar
+    bar = shown("a box of a set", "lamina box-set: box 3 of 8 (seed 1003)", pm)
+    assert bar[1] == 80, bar
+    bar = shown("... its voids", "lamina box-set: box 3 of 8 (seed 1003)", pm, "lamina box-set: seed 1003, z = 0.50: the voids at 5.91 Mpc")
+    assert bar[1] == 0, bar
+    words.say("the run panel during a simulation: where it is, what is left, the bar", said)
     done = TMP / "queue-done"
     (done / "output").mkdir(parents=True)
     (done / "output/snapshot_000.hdf5").write_bytes(b"")
@@ -797,16 +917,19 @@ def t_run_panel():
     spec = {"sim": "TNG100", "particles": 32, "folder": str(done), "redshifts": "0", "code": "pm", "boxes": 1, "keep": "snapshots",
             "check": "", "ics_only": False, "monofonic": "monofonIC", "gadget": "Gadget4"}
     entry = {"kind": "twin", "spec": spec, "title": "Twin of TNG100, 32³ particles", "state": "waiting", "note": ""}
+    gadget = {**entry, "spec": {**spec, "folder": str(TMP / "queue-gadget4"), "code": "gadget4", "gadget": "/opt/Gadget4"}}      # (an earlier version's)
     zoom = {"kind": "zoom", "spec": {"twin": str(done), "halo": 2, "snapshot": 0, "refine": 2, "folder": str(TMP / "queue-zoom"), "redshifts": "0", "figures": False},
             "title": "a zoom", "state": "waiting", "note": ""}
-    pr = subprocess.run([str(LAMINA), "job", "queue"], input=json.dumps([entry, zoom, {**entry, "spec": {**spec, "particles": "32"}}]),
-                        capture_output=True, text=True, timeout=60, env={**os.environ, "LAMINA_REPO": str(REPO)})
+    pr = subprocess.run([str(LAMINA), "job", "queue"], input=json.dumps([entry, zoom, {**entry, "spec": {**spec, "particles": "32"}}, gadget]),
+                        capture_output=True, text=True, timeout=60, env=app_env())
     e = json.loads(pr.stdout)["entries"]
     assert all(x["ok"] for x in e) and e[0]["dict"]["spec"] == spec and e[1]["dict"]["spec"] == zoom["spec"], e
-    assert "lamina twin" in e[0]["detail"] and "is finished (1 snapshot)" in e[0]["detail"] and "--halo 2" in e[1]["detail"], e
-    assert "'particles' is not a whole number" in e[2]["detail"], e[2]
+    assert "--code gadget4 --gadget4 /opt/Gadget4" in e.pop()["detail"], e
+    assert "lamina twin" in e[0]["detail"] and "--halo 2" in e[1]["detail"], e
     d = panel("--run-queue", {"queue": [entry], "wait": False, "stop_on_fail": True})
-    assert "The run in this folder is finished" in d["after"]["rows"][0]["text"] and "could not start" in d["panel"]["status"], d
+    assert d["after"]["rows"][0]["text"] and d["panel"]["status"], d
+    words.say("simulations in the queue: a finished one, a zoom, a number that is none; the first run", [
+        *(x["detail"] for x in e), d["after"]["rows"][0]["text"], d["panel"]["status"]])
 
 
 def clump_twin(folder, n=24, box=60.0):
@@ -839,16 +962,18 @@ def t_zoom():
     need(LAMINA, APP)
     if LAMINA != REPO / "lamina":
         raise Skip("the dialog runs the repo's own lamina")
+    lines, note = notes()
     data = TMP / "zoom-data"
     twin = data / "TNG300" / "clump-twin"
     clump_twin(twin)
     (twin / "twin.json").write_text(json.dumps({"sim": "TNG300", "particles": 24, "box_mpc_h": 60.0, "redshifts": [0], "cosmology": {"h": 0.6774}}))
     # the data root's finished runs are there to choose; nothing is run before a cluster is chosen
     d = dump_twin({"zoom": {"data_root": str(data)}})
-    assert [t[1] for t in d["twins"]] == [str(twin)] and "24³ particles" in d["twins"][0][0], d["twins"]
-    assert d["clusters"] == [] and "Find the clusters, then choose one in the table" in d["window"]["line"] and button(d, "run") == button(d, "queue") == "off", d["window"]
+    assert [t[1] for t in d["twins"]] == [str(twin)], d["twins"]
+    lines.append("a run to choose: " + d["twins"][0][0])
+    assert d["clusters"] == [] and note("no clusters yet", d) and button(d, "run") == button(d, "queue") == "off", d["window"]
     d = dump_twin({"zoom": {"data_root": str(TMP / "nowhere")}})
-    assert d["twins"] == [] and "Choose the simulation to zoom in on" in d["window"]["line"] and button(d, "find") == "off", d
+    assert d["twins"] == [] and note("no runs", d) and button(d, "find") == "off", d
     d = dump_twin({"zoom": {"twin": str(twin), "find": True, "row": 1, "refine": 2, "redshifts": "0, 1", "estimate": True, "run": True, "queue": True, "grab": str(TMP / "window.png")}})
     rows = d["clusters"]
     assert d.get("cut", []) == [], d["cut"]
@@ -856,7 +981,7 @@ def t_zoom():
     m = [float(r[0]) for r in rows]
     x = [float(v) for v in rows[0][3].split(",")]                 # (in Mpc, as every length in the window)
     assert m[0] > 2 * m[1] > 0 and abs(x[0] * 0.6774 - 15) < 0.8 and rows[0][4] == "\u2013", rows
-    assert "Particles: " in d["window"]["needs"] and "\nMemory: about" in d["window"]["needs"] and "\nDisk: " in d["window"]["needs"], d["window"]
+    assert note("what a zoom needs", d, of="needs"), d["window"]
     assert "lamina" not in d["window"]["needs"], d["window"]
     assert button(d, "run") == "on" and button(d, "use") == "hidden", d["window"]
     folder = twin.with_name("clump-twin-zoom-halo2-2x")      # (beside its twin)
@@ -870,10 +995,26 @@ def t_zoom():
     # the clusters found once are there at once the next time
     d = dump_twin({"zoom": {"twin": str(twin)}})
     assert d["clusters"] == rows and d["searched"] == 0 and d["folder"].endswith("clump-twin-zoom-halo1-4x"), d
-    assert "2 clusters at z = 0, the most massive first" in d["note"], d["note"]
+    lines.append("beside the table: " + d["note"])
     # an answer of 'Work it out' for another choice than the one shown is dropped
     d = dump_twin({"zoom": {"twin": str(twin), "refine": 2, "later": [{"click": "estimate"}, {"refine": 4}, {"wait": True}]}})
     assert d["window"]["needs"] == "" and button(d, "estimate") == "on", d["window"]
+    # a zoom that is refused cannot be started, until its settings are others: the answer goes with them
+    # (this box starts at z = 49: from its initial conditions alone, the window learns it only then)
+    late = TMP / "late" / "late-twin"
+    shutil.copytree(twin, late)
+    with h5py.File(late / "ics/ics.hdf5", "a") as h:
+        h["Header"].attrs["Time"] = 1 / 50
+    asked = [{"click": "estimate"}, {"wait": True}]
+    for more, on in (([], "off"), ([{"redshifts": "0"}], "on"), ([{"folder": str(TMP / "elsewhere")}], "on"), ([{"refine": 4}], "on")):
+        d = dump_twin({"zoom": {"twin": str(late), "refine": 2, "redshifts": "60", "later": asked + more}})
+        assert button(d, "run") == button(d, "queue") == on, (more, d["window"])
+        if not more:
+            note("a zoom refused", d, of="needs")
+        assert (d["window"]["needs"] == "") == (on == "on"), (more, d["window"])
+    (late / "twin.json").write_text(json.dumps({**json.loads((late / "twin.json").read_text()), "zstart": 49}))
+    d = dump_twin({"zoom": {"twin": str(late), "redshifts": "60"}})
+    assert note("redshift 60", d) and button(d, "run") == "off", d["window"]
     # nor does it stay beside the folder of another zoom, or when the table starts at its first cluster again
     held = TMP / "a stopped zoom"
     (held / "tree").mkdir(parents=True)
@@ -902,25 +1043,26 @@ def t_zoom():
     d = dump_twin({"zoom": {"data_root": str(data)}})
     assert [t[1] for t in d["twins"]] == [str(twin)], d["twins"]
     d = dump_twin({"zoom": {"twin": str(half), "find": True}})
-    assert "is not a finished one (1 of its 2 snapshots)" in d["window"]["line"] and button(d, "run") == button(d, "find") == "off", d["window"]
+    assert note("a run that has not finished", d) and button(d, "run") == button(d, "find") == "off", d["window"]
     # a window that stays open: the run that finished meanwhile is there, and a table of another snapshot than the last is made again
     last = {str(half / "twin.json"): json.dumps({"sim": "TNG300", "particles": 24, "box_mpc_h": 60.0, "code": "pm", "redshifts": [0], "cosmology": {"h": 0.6774}})}
     d = dump_twin({"zoom": {"data_root": str(data), "later": [{"files": last, "ended": True}, {"wait": True}]}})
     assert [t[1] for t in d["twins"]] == [str(twin), str(half)] and d["clusters"] == rows, d["twins"]
     # why a search found nothing stays there for a user who was elsewhere
     d = dump_twin({"zoom": {"twin": str(half), "later": [{"files": {str(half / "output/snapshot_000.hdf5"): "no longer HDF5", str(half / "clusters_000.json"): None}}, {"click": "find"}, {"wait": True}, {"look": True}]}})
-    assert d["clusters"] == [] and "\u2716" in d["note"] and len(d["note"]) > 10, d["note"]
+    assert d["clusters"] == [] and len(d["note"]) > 10, d["note"]
     # another simulation's folder is no zoom's: nothing finished, nothing that goes on, nothing to draw
     d = dump_twin({"zoom": {"twin": str(twin), "folder": str(twin)}})
-    assert "holds another simulation" in d["window"]["line"] and button(d, "use") == button(d, "draw") == "hidden" and button(d, "run") == "off", d["window"]
+    assert note("another simulation's folder", d) and button(d, "use") == button(d, "draw") == "hidden" and button(d, "run") == "off", d["window"]
     # a run that stopped: Run goes on with it, no cluster needed, and it is named as what it is
     (folder / "tree").mkdir(parents=True)
     (folder / "tree/restart.hdf5").write_bytes(b"")
     (folder / "zoom.json").write_text(json.dumps({"parent": {"folder": str(twin)}, "target": {"halo": 2}, "refine": 2, "redshifts": [1, 0], "code": "tree"}))
     r = dump_twin({"zoom": {"twin": str(twin), "folder": str(folder), "run": True}})
     assert r["job"]["steps"][1]["argv"][1:] == ["zoom", str(folder), "--continue"], r
-    assert "A zoom on cluster 2 of clump-twin, 2\u00d7 the particles per axis, stopped in this folder with 0 of its 2 snapshots (z = 1, 0) written" in r["window"]["line"], r["window"]
-    assert r["job"]["summary"] == "clump-twin-zoom-halo2-2x, going on" and flag_value(r["job"]["steps"][1]["argv"], "--halo") is None, r["job"]
+    assert note("a zoom that stopped", r), r["window"]
+    lines.append("... its job: " + r["job"]["summary"])
+    assert flag_value(r["job"]["steps"][1]["argv"], "--halo") is None, r["job"]
     # its initial conditions only (stopped early): it goes on too. One made for Gadget-4 does not: run_zoom.sh is its own way
     z = json.loads((folder / "zoom.json").read_text())
     (folder / "tree/restart.hdf5").unlink()
@@ -931,7 +1073,7 @@ def t_zoom():
     (folder / "output/restartfiles").mkdir(parents=True)
     (folder / "zoom.json").write_text(json.dumps({**z, "code": "gadget4"}))
     r = dump_twin({"zoom": {"twin": str(twin), "folder": str(folder), "run": True}})
-    assert "was made for Gadget-4: run_zoom.sh there runs it" in r["window"]["line"] and "job" not in r and button(r, "run") == "off", r["window"]
+    assert "Gadget-4" in note("a zoom for Gadget-4", r) and "job" not in r and button(r, "run") == "off", r["window"]
     # a finished one: the Grids tab in the window around its cluster, run for real; finer than 4096 cells in a window only
     done = TMP / "zoom-done"
     mock_twin(done)
@@ -942,11 +1084,12 @@ def t_zoom():
         box = float(h["Header"].attrs["BoxSize"])
     (done / "zoom.json").write_text(json.dumps({"window": {"grid": 80, "mpc_h": window}, "box_mpc_h": box, "redshifts": [1, 0]}))
     d = dump_twin({"zoom": {"twin": str(twin), "folder": str(done), "use": True}})
-    assert "Finished: 2 snapshots" in d["window"]["line"] and button(d, "run") == "off" and button(d, "draw") == "on", d["window"]
+    assert note("a finished zoom", d) and button(d, "run") == "off" and button(d, "draw") == "on", d["window"]
     for busy, where in ((False, "job"), (True, "queued")):                    # its profile and map once more, now or behind another job
         f = dump_twin({"zoom": {"twin": str(twin), "folder": str(done), "busy": busy, "press": "draw"}})[where]
         assert [s["argv"][1:] for s in f["steps"]] == [[str(REPO / "python/plot/plot_zoom.py"), str(done), "--map"]], f
-        assert f["summary"] == "Figures of zoom-done" and f["spec"]["figures"] is True and not f["problems"], f
+        assert f["spec"]["figures"] is True and not f["problems"], f
+    lines.append("... its figures: " + f["summary"])
     c = d["use"]["custom"]
     assert c["input_file"] == str(done / "output/snapshot_001.hdf5") and c["grid"] == 80, c
     # (the window in Mpc, a cube of whole cells: here a cell's tenth inside each edge)
@@ -962,29 +1105,31 @@ def t_zoom():
     den = np.fromfile(f"{out}.a_den", dtype=np.float32)
     assert den.size == 24**3 and 0.05 < den.mean() < 20, (den.size, den.mean())
     fine, whole = (lamina_job([{**c, "grid": 20000, "window": w}])[0] for w in (c["window"], []))
-    assert not any("outside" in str(p) for p in fine["problems"]) and any("outside 8..4096" in str(p) for p in whole["problems"]), (fine, whole)
+    assert len(levels(whole, "error")) == len(levels(fine, "error")) + 1, (fine["problems"], whole["problems"])
+    words.say("Zoom window", lines)
+    words.say("Zoom window, its rows", dump_twin({"zoom": {"data_root": str(TMP / "nowhere")}})["dialog"])
 
 
 def main():
-    check("lamina job custom with curved cells, lattice sites, per-stream values, flat tetrahedra: program call, "
-          "checks, kept settings, summary", t_jobs, required=True)
-    check("the Grids tab's Cells, Lattice sites, Per-stream values and flat-tetrahedra rows: shown, enabled, read "
-          "back (lamina-app --dump-tabs)", t_tabs)
-    check("the job's program call run on a lattice: curved cells from the IDs and the Delaunay path with a window, "
-          "the five per-stream maps written and equal to the records, offered by lamina explore outputs", t_runs,
-          required=True)
-    check("the Explore tab draws the per-stream maps of the curved-cell run (count, heaviest stream's density on a log "
-          "scale, its share): the planes are the files' (lamina-app --explore-steps)", t_explore)
-    check("the New simulation window: its choices, typing, finished, stopped and other runs' folders, the jobs of Run and Add to queue, its Use "
-          "button's Grids job run on a mock twin (lamina-app --dump-twin)", t_twin)
-    check("the New simulation window and what its folder holds: a run's settings come and go with it, other simulations, stopped runs, "
-          "settings written, the data folder changed (lamina-app --dump-twin)", t_folders)
+    words.check("lamina job custom with curved cells, lattice sites, per-stream values, flat tetrahedra: program call, "
+                "checks, kept settings, summary", t_jobs, required=True, windows=None)
+    words.check("the Grids tab's Cells, Lattice sites, Per-stream values and flat-tetrahedra rows: shown, enabled, read "
+                "back (lamina-app --dump-tabs)", t_tabs, windows=None)
+    words.check("the job's program call run on a lattice: curved cells from the IDs and the Delaunay path with a window, "
+                "the five per-stream maps written and equal to the records, offered by lamina explore outputs", t_runs,
+                required=True, windows=None)
+    words.check("the Explore tab draws the per-stream maps of the curved-cell run (count, heaviest stream's density on a log "
+                "scale, its share): the planes are the files' (lamina-app --explore-steps)", t_explore, windows=None)
+    words.check("the New simulation window: its choices, typing, finished, stopped and other runs' folders, the jobs of Run and Add to queue, its Use "
+                "button's Grids job run on a mock twin (lamina-app --dump-twin)", t_twin, windows=None)
+    words.check("the New simulation window and what its folder holds: a run's settings come and go with it, other simulations, stopped runs, "
+                "settings written, the data folder changed (lamina-app --dump-twin)", t_folders, windows=None)
     check("the windows on a system whose numbers have a decimal comma", t_locale)
-    check("a set of boxes that is there: how much is done, what a smaller choice deletes, a size of its own (lamina-app --dump-twin)", t_sets)
-    check("simulations in the run panel: the solvers' steps on the bar, the queue's entries, a finished run is not run again (lamina-app "
-          "--run-steps, --run-queue)", t_run_panel)
-    check("the Zoom window: the runs to choose, a twin's clusters, what a zoom needs, the job, going on with one, and the Grids tab around "
-          "the cluster, run on a mock zoom (lamina-app --dump-twin)", t_zoom)
+    words.check("a box set that is there: how much is done, what a smaller choice deletes, a size of its own (lamina-app --dump-twin)", t_sets, windows=None)
+    words.check("simulations in the run panel: the solvers' steps on the bar, the queue's entries, a finished run is not run again (lamina-app "
+                "--run-steps, --run-queue)", t_run_panel, windows=None)
+    words.check("the Zoom window: the runs to choose, a twin's clusters, what a zoom needs, the job, going on with one, and the Grids tab around "
+                "the cluster, run on a mock zoom (lamina-app --dump-twin)", t_zoom, windows=None)
     return summary()
 
 

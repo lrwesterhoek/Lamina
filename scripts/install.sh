@@ -95,16 +95,16 @@ make deps-check
 # TBB=auto detects it)
 TBB_INC="$([ "$UNAME_S" = "Darwin" ] && echo "$(brew --prefix tbb 2>/dev/null)/include" || echo /usr/include)"
 if [ -f "$TBB_INC/tbb/task_arena.h" ] || [ -f "$TBB_INC/oneapi/tbb/task_arena.h" ]; then
-    info "tbb found: the 3D binaries will build large tessellations in parallel (TBB=0 disables)"
+    info "tbb found: the 3D programs build large tessellations in parallel (TBB=0: off)"
 else
-    warn "tbb not found: the binaries triangulate on one core (optional: brew install tbb / apt-get install libtbb-dev)"
+    warn "tbb not found: the programs tessellate on one core (optional: brew install tbb / apt-get install libtbb-dev)"
 fi
-# optional: libdeflate compresses/decompresses the tessellation cache faster than zlib (Makefile LIBDEFLATE=auto)
+# optional: libdeflate compresses/decompresses the tessellation files faster than zlib (Makefile LIBDEFLATE=auto)
 DEFL_INC="$([ "$UNAME_S" = "Darwin" ] && echo "$(brew --prefix libdeflate 2>/dev/null)/include" || echo /usr/include)"
 if [ -f "$DEFL_INC/libdeflate.h" ]; then
-    info "libdeflate found: the tessellation cache uses it (LIBDEFLATE=0 falls back to zlib)"
+    info "libdeflate found: used for the tessellation files"
 else
-    warn "libdeflate not found: the tessellation cache uses zlib (optional: brew install libdeflate / apt-get install libdeflate-dev)"
+    warn "libdeflate not found: the tessellation files are written slower (optional: brew install libdeflate / apt-get install libdeflate-dev)"
 fi
 # optional: c-blosc reads snapshots stored with HDF5's Blosc filter (Makefile BLOSC=auto)
 BLOSC_INC="$([ "$UNAME_S" = "Darwin" ] && echo "$(brew --prefix c-blosc 2>/dev/null)/include" || echo /usr/include)"
@@ -171,12 +171,12 @@ fi
 BUILD_LOG="$(mktemp -t dtfe-install-build.XXXXXX)"
 BACKUP_DIR="$(mktemp -d -t dtfe-install-backup.XXXXXX)"
 kept="$(backup_binaries "$BACKUP_DIR")"
-[ "$kept" -gt 0 ] && info "the $kept binar$([ "$kept" = 1 ] && echo y || echo ies) already built are kept aside until the new ones link"
+[ "$kept" -gt 0 ] && info "programs built before stay in place until the new ones are ready ($kept)"
 on_build_error() {
     warn "the build FAILED (log: ${BUILD_LOG})"
     build_failed_hint "$BUILD_LOG" 20
     if [ "$(restore_binaries "$BACKUP_DIR")" -gt 0 ]; then
-        warn "the previous binaries are back in place (nothing of yours was lost)"
+        warn "the previous programs are back in place (nothing of yours was lost)"
     fi
     exit 1
 }
@@ -208,7 +208,7 @@ if [ "$DO_PYTHON" -eq 1 ]; then
         good "dtfelib installed: 'from dtfelib import Estimator' works from any directory"
     else
         # e.g. PEP 668 'externally-managed-environment' on a Homebrew/system interpreter
-        warn "pip could not install dtfelib into '$PY' (see above). The binaries are built;"
+        warn "pip could not install dtfelib into '$PY' (see above). The programs are built;"
         warn "install dtfelib inside a virtual environment instead:"
         warn "    python3 -m venv .venv && . .venv/bin/activate && pip install -e python"
     fi
@@ -223,7 +223,7 @@ if [ "$DO_GUI" -eq 1 ]; then
     GUI_STATE="NOT built (see the warnings of step 5)"
     if ! make lamina-app -j"$JOBS"; then
         warn "could not build lamina-app: it needs Qt 6 (brew install qt / apt-get install qt6-base-dev"
-        warn "qt6-base-private-dev qt6-shadertools-dev for the 3D view on the GPU); the binaries are built"
+        warn "qt6-base-private-dev qt6-shadertools-dev for the 3D view on the GPU); the programs are built"
     elif ! QT_QPA_PLATFORM=offscreen ./lamina-app --help >/dev/null 2>&1; then
         warn "lamina-app is built but Qt's libraries do not load. On Debian/Ubuntu:"
         warn "    sudo apt-get install libegl1 libgl1 libxkbcommon0 libfontconfig1 libdbus-1-3 libxcb-cursor0"
@@ -251,11 +251,11 @@ if [ -n "$GPU_ARG" ]; then
 fi
 if [ -n "$PREC_ARG" ]; then
     info "double-precision pair: ./DTFE-double and ./PS-DTFE-double (objects in o_d/ and o_ps_d/);"
-    info "the run scripts pick it with LAMINA_PRECISION=double, the launcher with its precision setting"
+    info "the run scripts pick it with LAMINA_PRECISION=double, the app with its precision setting"
 fi
 info "verify with the fast checks:"
 info "    tests/ps_smoke_test.sh --no-build"
 info "    tests/ps_point_eval_check.sh --no-build"
 [ -n "$GPU_ARG" ] && info "    tests/dtfe_metal_check.sh   (CPU vs GPU parity)"
-case "$GUI_STATE" in ready*) info "    python3 tests/py_lamina_tabs_test.py   (the app's job tabs against the launcher's reference)" ;; esac
+case "$GUI_STATE" in ready*) info "    python3 tests/py_lamina_tabs_test.py   (the app's job tabs)" ;; esac
 exit 0

@@ -5,7 +5,7 @@
              (cpu.max, or cpu.cfs_quota_us / cpu.cfs_period_us), SLURM_CPUS_ON_NODE in a Slurm job
      memory: the physical memory (the caller's figure), the cgroup limit (memory.max, or memory.limit_in_bytes, the
              smallest on the way up the cgroup tree), SLURM_MEM_PER_NODE or SLURM_MEM_PER_CPU x SLURM_CPUS_ON_NODE
-   Free memory inside a cgroup limit: the limit less the cgroup's use (memory.current less its inactive file cache).
+   Free memory inside a cgroup limit: the limit less the cgroup's use (memory.current less its file cache).
    Tests point the readers elsewhere with LAMINA_CGROUP_ROOT (default /sys/fs/cgroup) and LAMINA_PROC_SELF_CGROUP
    (default /proc/self/cgroup). Plain C++17, header only (the DTFE programs and lamina both include it). */
 #ifndef LAMINA_MACHINE_LIMITS_H
@@ -242,21 +242,18 @@ inline double memory_limit_bytes(double physical) {
 }
 
 // free memory now inside the limit: the system's figure (system_available; < 0 = unknown) capped by the cgroup
-// limit less the cgroup's use (its inactive file cache counts as free, as MemAvailable counts it)
+// limit less the cgroup's use (its file cache counts as free, as in MemAvailable)
 inline double limited_available_bytes(double system_available) {
     static const Limits L = limits(int(std::thread::hardware_concurrency()));
     double avail = system_available;
     if (L.cgroup_memory > 0. && !L.cgroup_dir.empty()) {
-        double used = -1., inactive = 0.;
-        if (L.cgroup_version == 2) {
-            used = detail::read_number(L.cgroup_dir + "/memory.current");
-            inactive = std::max(0., detail::read_key(L.cgroup_dir + "/memory.stat", "inactive_file"));
-        } else {
-            used = detail::read_number(L.cgroup_dir + "/memory.usage_in_bytes");
-            inactive = std::max(0., detail::read_key(L.cgroup_dir + "/memory.stat", "total_inactive_file"));
-        }
+        const bool v2 = L.cgroup_version == 2;
+        const double used = detail::read_number(L.cgroup_dir + (v2 ? "/memory.current" : "/memory.usage_in_bytes"));
+        double cache = 0.;
+        for (const char* key : {"inactive_file", "active_file"})
+            cache += std::max(0., detail::read_key(L.cgroup_dir + "/memory.stat", (v2 ? "" : "total_") + std::string(key)));
         if (used >= 0.) {
-            const double in_limit = std::max(0., L.cgroup_memory - std::max(0., used - inactive));
+            const double in_limit = std::max(0., L.cgroup_memory - std::max(0., used - cache));
             avail = avail < 0. ? in_limit : std::min(avail, in_limit);
         }
     }

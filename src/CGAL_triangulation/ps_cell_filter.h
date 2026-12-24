@@ -24,6 +24,32 @@ struct PSCellGeometry
     bool   flatDropped = false;
 };
 
+// --ps-flat-tets: how far psThickenFlat may move a corner of the tetrahedron with these edges off its first corner, or a little more;
+// 0 for one that is not flat
+inline double psThickenReach(double const (&e)[NO_DIM][NO_DIM])
+{
+    double longest = 0., area = 0.;                       // (squared; twice the largest face's area, in 2D the longest edge)
+    for (int v = 0; v < NO_DIM; ++v)
+    {
+        double const *const p = e[v], *const q = e[( v + 1 ) % NO_DIM];
+        double own = 0., across = 0.;
+        for (int d = 0; d < NO_DIM; ++d) { own += p[d] * p[d]; across += ( p[d] - q[d] ) * ( p[d] - q[d] ); }
+        longest = std::max( longest, std::max( own, across ) );
+#if NO_DIM==3
+        double const n[3] = { p[1] * q[2] - p[2] * q[1], p[2] * q[0] - p[0] * q[2], p[0] * q[1] - p[1] * q[0] };
+        area = std::max( area, n[0] * n[0] + n[1] * n[1] + n[2] * n[2] );
+#endif
+    }
+#if NO_DIM!=3
+    area = longest;
+#endif
+    double const edge3 = longest * std::sqrt( longest );
+    double m[NO_DIM][NO_DIM];
+    for (int v = 0; v < NO_DIM; ++v) for (int d = 0; d < NO_DIM; ++d) m[v][d] = e[v][d];
+    if ( !( std::fabs( determinant( m ) ) < 1.1e-6 * edge3 ) || !( area > 0. ) ) return 0.;     // (psFilterCell's DEGENERATE_DET_TOL)
+    return 2.2e-6 * edge3 / std::sqrt( area );
+}
+
 // --ps-flat-tets: a tetrahedron flatter than the degeneracy tolerance is a piece of the sheet at a fold, squashed to (nearly)
 // zero thickness: dropping it moves its mass (to its neighbours through the vertex degrees under --ps-vertex-mass, else out
 // of the grid). Kept instead, it is stretched along its own normal about its centroid until |det| = target: the edge
@@ -85,6 +111,30 @@ inline bool psThickenFlat(PSCellGeometry &g, double const target)
     return g.cellAbsDet >= target * 0.5;
 }
 
+// Partition ownership: a cell is kept only if its Lagrangian centroid lies in the primary box, decided per edge as
+// sum_v (x_v - lo) >= 0 and sum_v (x_v - hi) < 0. Each x_v - edge is exact in double, and so is the sum where the
+// answer is close, in any vertex order: a tetrahedron and its periodic copy (exact shift by L) get complementary
+// answers bit for bit. (Summing the raw coordinates first can round: both or neither owned.)
+template <class CellT>
+inline bool psCellOwned(CellT &cell, User_options &userOptions)
+{
+    if ( userOptions.lagrangianRegion.isNullBox() ) return true;
+    for (int d = 0; d < NO_DIM; ++d)
+    {
+        double const lo = double(userOptions.lagrangianRegion[2*d]);
+        double const hi = double(userOptions.lagrangianRegion[2*d+1]);
+        double sLo = 0., sHi = 0.;
+        for (int v = 0; v <= NO_DIM; ++v)
+        {
+            double const x = double(cell->vertex(v)->point()[d]);
+            sLo += x - lo;
+            sHi += x - hi;
+        }
+        if ( sLo < 0. || sHi >= 0. ) return false;
+    }
+    return true;
+}
+
 // Runs the filter chain on one cell; false = skip it, else 'g' holds the wrapped geometry. checkSingularInverse also
 // drops a zero matrixInverse() (it reads as "inside" for the whole bbox; the Metal kernel mirrors it, keep the two in step).
 // skipOwnership keeps every chart-independent filter but not the ownership tiling (vertex degrees count globally).
@@ -114,28 +164,7 @@ inline bool psFilterCell(CellT &cell,
     }
 #endif
 
-    // Partition ownership: a cell is kept only if its Lagrangian centroid lies in the primary box, decided per edge as
-    // sum_v (x_v - lo) >= 0 and sum_v (x_v - hi) < 0. Each x_v - edge is exact in double, and so is the sum where the
-    // answer is close, in any vertex order: a tetrahedron and its periodic copy (exact shift by L) get complementary
-    // answers bit for bit. (Summing the raw coordinates first can round: both or neither owned.)
-    if ( !skipOwnership && !userOptions.lagrangianRegion.isNullBox() )
-    {
-        bool owned = true;
-        for (int d = 0; d < NO_DIM && owned; ++d)
-        {
-            double const lo = double(userOptions.lagrangianRegion[2*d]);
-            double const hi = double(userOptions.lagrangianRegion[2*d+1]);
-            double sLo = 0., sHi = 0.;
-            for (int v = 0; v <= NO_DIM; ++v)
-            {
-                double const x = double(cell->vertex(v)->point()[d]);
-                sLo += x - lo;
-                sHi += x - hi;
-            }
-            if ( sLo < 0. || sHi >= 0. ) owned = false;
-        }
-        if (!owned) { return false; }
-    }
+    if ( !skipOwnership && !psCellOwned( cell, userOptions ) ) { return false; }
 
     // Non-periodic clouds (--ps-alpha-shape): keep only tetrahedra whose Lagrangian circumradius is at most
     // psLagAlphaRadius, dropping hull slivers. A function of the four vertices only, and a tetrahedron within the cut

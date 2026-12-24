@@ -43,6 +43,14 @@ for amp in 0.6 2.0; do
     run "f$amp" "pan_$amp" OMP_NUM_THREADS=1 LAMINA_DEPOSIT_THREADS=1 -- --face-gradient
 done
 for amp in 0.6 2.0; do run "m$amp" "pan_$amp" LAMINA_MESH_DEPOSIT=1 -- --face-gradient; done
+# ... and the fields made of the density's and the momentum's face sums, both ways (P22)
+for amp in 0.6 2.0; do
+    for way in 0 1; do
+        LAMINA_MESH_DEPOSIT=$way "${PS_BIN}" "$TMP/pan_$amp.hdf5" "$TMP/rho$way$amp" --grid 32 --periodic --input-format 105 \
+            --mpc-unit 1 --field densityGradient_a divergenceRho_a shearRho_a vorticityRho_a momentum_a --exact --face-gradient \
+            > "$TMP/rho$way$amp.log" 2>&1 || { echo "FAIL: run rho$way$amp (see $TMP/rho$way$amp.log)"; exit 1; }
+    done
+done
 echo ">> determinism (10 threads, slab mode), --partition 2 2 2, a one-cell --grid-window"
 run t10  pan_2.0 OMP_NUM_THREADS=1 LAMINA_DEPOSIT_THREADS=10 -- --face-gradient
 run slab pan_2.0 OMP_NUM_THREADS=1 LAMINA_DEPOSIT_THREADS=6 LAMINA_DEPOSIT_SLABS=1 -- --face-gradient
@@ -174,6 +182,16 @@ for amp in ("0.6", "2.0"):
         worst = max(worst, d)
         if d > 2e-5: bad.append(f"{amp} {s} {d:.2g}")
 out(not bad, f"P21 the shared-face engine's grids against the cell-by-cell ones: at most {worst:.2g} of each one's rms {bad or ''}")
+# P22: the same of the density-weighted ones (a pancake's shear and vorticity on the divergence's scale)
+bad, worst = [], 0.0
+for amp in ("0.6", "2.0"):
+    for s in ("a_denGrad", "a_momentum", "a_velDivRho", "a_velShearRho", "a_velVortRho"):
+        a, c = rd(f"rho0{amp}.{s}"), rd(f"rho1{amp}.{s}")
+        scale = np.sqrt((rd(f"rho0{amp}.{'a_velDivRho' if s.endswith('Rho') else s}") ** 2).mean())
+        d = np.abs(a - c).max() / scale if a.size == c.size and a.size else 1.0
+        worst = max(worst, d)
+        if d > 2e-4: bad.append(f"{amp} {s} {d:.2g}")
+out(not bad, f"P22 ... and the fields of the density's and the momentum's face sums: at most {worst:.2g} {bad or ''}")
 # P5
 p = rd("part.a_velDiv")
 e, m = np.abs(p - f).max() / rmsf, abs(p.mean()) / rmsf

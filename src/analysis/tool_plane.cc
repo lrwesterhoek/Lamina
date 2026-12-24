@@ -30,6 +30,7 @@
 #include "numpy_ops.h"
 #include "tools.h"
 #include "util.h"
+#include "../gb_units.h"
 
 namespace lamina {
 
@@ -257,9 +258,7 @@ void write_plane(const std::string& combined, const Header& meta, char axis, con
     write_text(stem + ".json", py_json_dumps(side, 2));
 
     const int64_t n = a.planes * fv * fu;
-    char gb[32];
-    std::snprintf(gb, sizeof gb, "%.2f", double(n) * 24.0 / 1e9);
-    std::cout << "wrote " << bin << ": " << thousands(n) << " points (" << gb << " GB) = " << a.nu << " x " << nv
+    std::cout << "wrote " << bin << ": " << thousands(n) << " points (" << gb::disk(double(n) * 24.0) << ") = " << a.nu << " x " << nv
               << " pixels" << (k > 1 ? " x " + std::to_string(k) + "x" + std::to_string(k) + " sub-samples" : "")
               << " x " << a.planes << " planes  [axis " << axis << " -> " << axes[size_t(u_axis)]
               << axes[size_t(v_axis)] << " image]" << std::endl;
@@ -274,35 +273,26 @@ int run_plane(int argc, char** argv) {
     po::options_description opts(
         "lamina plane (--sim NAME --snap N | --combined FILE) -o STEM [options]\n"
         "lamina plane --same-as SIDECAR.json [geometry options]\n\n"
-        "The sample points of a slab image for a point-evaluation run ('--sample-points'): the pixel centres of an "
-        "nu x nv image on --planes planes across a slab of --thickness centred at --center along --axis, as float64 "
-        "N x 3 ('<stem>.bin'), plus the geometry ('<stem>.json'). Planes sit at the midpoints of equal layers of the "
-        "slab. Coordinates are in the binary's box system (header lengths / --mpc-unit).\n\nOptions");
+        "The sample points of an image for '--sample-points': the pixel centres on --planes planes across a slab, as "
+        "'<stem>.bin' (float64), with the geometry in '<stem>.json'. Lengths are in box units (the snapshot's / --mpc-unit).\n\n"
+        "Options");
     opts.add_options()("help,h", "this help")
         ("sim", po::value(&sim), "simulation name (under LAMINA_DATA_ROOT); needs --snap")
         ("snap", po::value<int>(), "snapshot number (with --sim)")
         ("combined", po::value(&combined), "explicit combined_*.hdf5 snapshot path")
-        ("mpc-unit", po::value(&a.mpc_unit), "input length units per box unit, the binary's --mpc-unit (default 1000)")
+        ("mpc-unit", po::value(&a.mpc_unit), "input length units per box unit, PS-DTFE's --mpc-unit (default 1000)")
         ("axis", po::value(&axis), "projection axis x, y or z (default z: the image is x-y)")
-        ("axes", po::value(&axes_arg),
-         "one plane file per axis, e.g. 'xyz' or 'x,y,z' -> <stem>_x.bin/.json etc. (overrides --axis); each axis is "
-         "a separate point-evaluation run")
+        ("axes", po::value(&axes_arg), "one plane file per axis, e.g. 'xyz' or 'x,y,z' (overrides --axis)")
         ("center", po::value<double>(), "slab centre along the axis (default box/2)")
         ("thickness", po::value(&a.thickness), "slab thickness, only used with --planes > 1 (default 2 box units)")
-        ("planes", po::value(&a.planes),
-         "sampling planes across the slab (default 1 = a single crisp cross-section). For a smooth projected look use "
-         ">= 16 with the plot's --project slab; a handful of planes ghosts every inclined structure")
+        ("planes", po::value(&a.planes), "planes across the slab (default 1; 16 or more for a smooth projection)")
         ("nu", po::value(&a.nu), "pixels along the horizontal image axis (default 4096)")
-        ("supersample", po::value(&a.supersample),
-         "K: evaluate K x K sub-samples per output pixel and average them (default 1 = the pixel centre); K > 1 "
-         "estimates the pixel-area average, as the deposit grid reports. Costs K^2 sample points")
-        ("plane-window", po::value<std::vector<double>>()->multitoken(),
-         "U0 U1 V0 V1: the image's extent in box units (default the whole box); the pipeline's PLANE_WINDOW")
+        ("supersample", po::value(&a.supersample), "K: average K x K samples per pixel (default 1, the pixel's centre)")
+        ("plane-window", po::value<std::vector<double>>()->multitoken(), "U0 U1 V0 V1: the image's extent in box units (default "
+                                                                         "the whole box)")
         ("out,o", po::value(&out), "output stem: writes <stem>.bin + <stem>.json")
-        ("same-as", po::value(&same_as),
-         "write nothing: compare the requested geometry (--center/--planes/--thickness/--supersample/--plane-window; "
-         "the centre only when given) with an existing plane's sidecar; exit 0 when it is the same, 3 when it differs "
-         "or cannot be read (other statuses: the tool failed, e.g. invalid input)");
+        ("same-as", po::value(&same_as), "write nothing: compare the geometry with this plane's sidecar; exit 0: the same, 3: "
+                                         "another");
     po::options_description all;
     all.add(opts);
     po::positional_options_description pos;

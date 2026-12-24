@@ -56,16 +56,25 @@ class ServerPanel;
 class ZoomPanel;
 struct ZoomShot;
 
+struct GridRequest;
+struct GridPanelSpec;
+using GridColours = std::optional<std::pair<double, double>>;
 // what the map shows now (ExploreControls fills it on asking)
 struct GridContext {
     std::shared_ptr<const explore::OutputSet> current;
     std::vector<std::shared_ptr<const explore::OutputSet>> outputs;   // every output listed, in the menus' order
-    std::string field, component, cmap, gradient = "stored", pref_prefix = "ps_output";
-    bool log = false, smooth3d = false, contours = false;
+    std::string field, component, gradient = "stored", pref_prefix = "ps_output";
+    bool smooth3d = false, contours = false;
     int axis = 0, detail = 0;
     int64_t index = 0;
     double clip = 0.0, smooth_mpc = 0;
     std::string position;              // the map's place as text ('x = 17.50 Mpc'; '' for a 2D output)
+    int64_t thickness = 1;             // the map's slab, in its cells
+    std::string slab;                  // ... as text ('x = 16.41–18.05 Mpc'; '' for one cell)
+    std::function<void(GridPanelSpec&)> look;      // a panel's colour map, scale and fixed range: those its field has on the map
+    // GridRequest's, in whole-cube colours
+    std::function<GridColours(const GridRequest&, const GridPanelSpec&, int64_t, bool)> cube_range;
+    std::function<bool(const GridRequest&)> cube_slow;
     // the map's hi-res slice stack ('' none) and the stack's cell shown; 'index' is then the grid's cell holding it
     std::string stack;
     int64_t stack_k = 0;
@@ -103,6 +112,8 @@ struct GridPanelSpec {
     std::shared_ptr<const GridEvaluated> evaluated;    // a nested zoom square's evaluation
     bool zoom_wait = false;                            // ... on its way
     std::string zoom_why;                              // why it is shown magnified instead ('' none)
+    int64_t thickness = 1;                             // the slab averaged along the axis, in its cells
+    GridColours fixed;                                 // its colours' fixed range
 };
 struct GridRequest {
     uint64_t serial = 0;
@@ -117,6 +128,10 @@ struct GridRequest {
     std::optional<GridZoom> zoom;       // the nested zoom (panels in step order)
     std::optional<double> at;           // the stack plane's place along the axis (Mpc) when the map shows a stack
     CanvasGeom geom;                    // the canvas it is for (empty: none, a saved figure)
+    // whole-cube colours: the range a panel's output has on the map (its plane's cell along the axis; true: that plane
+    // found in the same pass), nullopt where there is none. Unset: the colours are the shown values'
+    std::function<GridColours(const GridRequest&, const GridPanelSpec&, int64_t, bool)> cube_range;
+    std::function<bool(const GridRequest&)> cube_slow;   // a panel's range is to be found first, which takes long
 };
 struct GridPanelInfo {                  // per panel shown (tests, the readout)
     std::string root, field, component;
@@ -124,6 +139,7 @@ struct GridPanelInfo {                  // per panel shown (tests, the readout)
     double lo = 0, hi = 1;
     bool log = false;
     bool hires = false;                 // on the map's slice stack
+    int64_t thickness = 1;              // its slab's cells
     int64_t n0 = 0, n1 = 0;             // its plane's cells (after a zoom's crop)
     int voids = 0;                      // outlines drawn (circles, ellipses, dashed)
     int step = -1;                      // a nested zoom's step
@@ -166,13 +182,13 @@ struct GridResult {
     bool bar_log = false;
     int64_t bar_nodata = 0;
     std::vector<ContourLayer> contours;
-    std::vector<std::optional<GridSavePanel>> save;   // per panel, for Save figure
+    std::vector<std::optional<GridSavePanel>> save;   // per panel, for a saved picture
     std::string save_title;                         // the saved figure's title (grid_suptitle)
     VoidLayer voids;                                // every panel's voids over the picture, each clipped to its tile
     std::optional<explore::ZoomLinks> links;        // the nested zoom's squares and lines (and the tiles: drags)
     std::vector<explore::ZoomPair> pairs;           // ... the squares per pair of panels (the saved figure)
     std::string error;
-    bool lines_pending = false;                     // shown while its contour lines are made
+    bool lines_pending = false;                     // shown while its contour lines are made, or its colours found
     CanvasPrep prep;                                // what the canvas shows, made by the worker for its size
     int traced = 0, stroked = 0;                    // the panels whose contour lines were followed, drawn anew (tests)
 };
@@ -208,15 +224,16 @@ public:
     void zoom_cancel();                                 // Cancel
     void zoom_next();                                   // the map's exact zoom ended: a square waiting starts
     bool zoom_exact_running() const;                    // a square's exact run is going (the map's zoom waits)
+    double zoom_held() const;                           // the squares' evaluations in memory (bytes)
+    double zoom_let_go(double bytes);                   // of the ones not shown the oldest, until 'bytes' are free: bytes freed
     bool zoom_busy() const;                             // a square is being evaluated, or its tessellation loads
-    // what the squares' evaluations need: the tessellation, the map's zoom (one exact run at a time), the binaries
+    // what the squares' evaluations need: the tessellation, the map's zoom (one exact run at a time)
     ServerPanel* server = nullptr;
     ZoomPanel* zoom = nullptr;
-    std::string repo;
-    std::function<std::string()> data_root;
-    std::function<bool(const std::string&, const std::string&)> confirm_heavy;
-    std::function<bool(const std::string&)> confirm_long;
     std::function<void(const std::string&)> status;
+
+    boost::json::object state() const;                  // what is remembered: the layout, its ticks, the nested zoom's
+    void restore_state(const boost::json::object& d);   // (starts nothing: neither the grid nor a square's run)
 
     bool shown() const { return shown_; }
     void sync_rows();                                   // the outputs listed changed: every row's menus again
@@ -224,11 +241,13 @@ public:
     void leave();                                       // the map again
     bool busy() const { return busy_; }
     std::function<void(std::shared_ptr<GridResult>)> on_result;   // a picture to show
+    std::function<void()> opening;                      // about to take the map's place (the 3D view leaves)
     std::function<void()> on_leave;                     // the grid gave way: show the map
-    std::function<void()> on_save, on_options;          // Save figure…, Options… (the Save options)
     std::optional<GridRequest> save_request() const { return request(); }
     std::shared_ptr<GridResult> last() const { return last_; }
     void finish_lines();                                // the picture shown, when its contour lines are still to come
+    boost::json::array rows() const;                    // what is remembered of the table: each row's output, field, component
+    void restore_rows(const boost::json::array& d);     // ... each back once its row and output are there, unless filled by then
     boost::json::object dump() const;
     // grid_layout, grid_toggle, grid_shared, grid_merge, grid_fill_*, grid_zoom, grid_zoom_reset, grid_zoom_kind,
     // grid_zoom_res, grid_zoom_run, grid_zoom_cancel
@@ -297,6 +316,7 @@ private:
     std::shared_ptr<GzKept> gz_get(const std::string& key);
     void gz_put(const std::string& key, std::shared_ptr<GzKept> kept);
     void gz_trim();
+    bool gz_shown(const std::string& key) const { return shown_ && zoom_on() && gz_current_.count(key) > 0; }
     void gz_rearm();
     void gz_schedule(const GridRequest& q);
     void gz_next();
@@ -305,18 +325,20 @@ private:
     void gz_decline(const std::vector<GzJob>& jobs, const std::string& note);
     void gz_done(const std::string& key, std::shared_ptr<GzKept> kept, std::optional<double> seconds);
     void gz_failed(const std::string& kind, const std::string& why);
-    void gz_progress(const std::string& text);          // the exact run's progress line
+    void gz_progress(const explore::ExactStep& s);
     void gz_controls();
     void gz_update_state();
     void gz_join();
 
     QCheckBox* zoom_tick_ = nullptr;
+    QLabel* zoom_squares_ = nullptr;
     QPushButton *zoom_reset_ = nullptr, *zoom_run_ = nullptr, *zoom_cancel_ = nullptr;
     QComboBox* zoom_kind_ = nullptr;
     QSpinBox* zoom_res_ = nullptr;
     QProgressBar* zoom_bar_ = nullptr;
     QLabel* zoom_time_ = nullptr;
     QTimer* gz_tick_ = nullptr;
+    std::vector<std::optional<GridPanelSpec>> before_zoom_;   // the table's rows when the nested zoom was ticked
     std::map<int, explore::Square> zoom_rel_;
     int zoom_axis_ = -1;
     std::list<std::pair<std::string, std::shared_ptr<GzKept>>> gz_store_;   // least recently used first
@@ -324,7 +346,7 @@ private:
     std::vector<GzJob> gz_queue_;
     std::optional<GzRun> gz_running_;
     std::map<std::string, int> gz_whys_;
-    std::string gz_note_, gz_text_;
+    std::string gz_note_, gz_text_, gz_to_do_;         // to do: 'build' or 'load' the tessellation a square needs
     bool gz_armed_ = false;
     std::optional<std::pair<int, std::vector<double>>> gz_batch_;   // (done, seconds each)
     std::shared_ptr<explore::ExactRun> gz_exact_;
@@ -335,13 +357,13 @@ private:
     std::function<GridContext()> context_;
     QComboBox* layout_ = nullptr;
     QTableWidget* table_ = nullptr;
-    QPushButton *fill_z_ = nullptr, *fill_f_ = nullptr, *fill_t_ = nullptr, *toggle_ = nullptr, *save_ = nullptr,
-                *options_ = nullptr;
+    QPushButton *fill_z_ = nullptr, *fill_f_ = nullptr, *fill_t_ = nullptr, *toggle_ = nullptr;
     QCheckBox *shared_ = nullptr, *merge_ = nullptr;
     QLabel* state_ = nullptr;
     bool shown_ = false, hold_ = false, busy_ = false;
     std::optional<bool> shared_user_;
     std::vector<std::shared_ptr<const explore::OutputSet>> outputs_;
+    std::map<int, std::array<std::string, 3>> kept_;         // the rows remembered, not back yet: (root, field, component)
     std::map<int, std::array<std::string, 3>> type_pref_;    // a row's chosen type: (prefix, estimator, root)
     uint64_t serial_ = 0;
     uint64_t submitted_ = 0;                            // the serial of the last request submitted

@@ -7,6 +7,7 @@
 #include <stdexcept>
 
 #include "jobs_detail.h"
+#include "launcher_text.h"
 
 namespace lamina::jobqueue {
 
@@ -130,19 +131,19 @@ std::string snap3(int64_t n) {
 std::vector<jb::Step> VoidsJob::steps() const {
     std::vector<std::string> argv{jb::places().repo + "/lamina", "voids", density};
     if (!cache_dir.empty()) argv.insert(argv.end(), {"--cache-dir", cache_dir});
-    return {jb::Step{"Void catalogue " + sim + " snap " + snap3(snap), argv, jb::Env{}, "", ""}};
+    return {jb::Step{"Void catalogue " + sim + " snapshot " + snap3(snap), argv, jb::Env{}, "", ""}};
 }
 
 jb::Problems VoidsJob::problems() const {
     jb::Problems out;
-    if (!jb::detail::is_file(jb::places().repo + "/lamina")) out.emplace_back("error", "lamina is not built (make lamina)");
+    if (!jb::detail::is_file(jb::places().repo + "/lamina")) out.emplace_back("error", "lamina is not built: open Settings");
     if (density.empty() || !jb::detail::is_file(density))
         out.emplace_back("error", "the run's density grid is gone" + (density.empty() ? std::string() : ": " + density));
     return out;
 }
 
 std::string VoidsJob::summary() const {
-    return "Void catalogue: " + sim + " " + snap3(snap) + " (" + (method == "dtfe" ? "DTFE" : "PS-DTFE") +
+    return "Void catalogue: " + sim + " snapshot " + snap3(snap) + " (" + (method == "dtfe" ? "standard DTFE" : "PS-DTFE") +
            (prefix.empty() ? "" : ", " + prefix) + ")";
 }
 
@@ -182,7 +183,7 @@ std::vector<jb::Step> ColumnsJob::steps() const {
 
 jb::Problems ColumnsJob::problems() const {
     jb::Problems out;
-    if (!jb::detail::is_file(jb::places().repo + "/lamina")) out.emplace_back("error", "lamina is not built (make lamina)");
+    if (!jb::detail::is_file(jb::places().repo + "/lamina")) out.emplace_back("error", "lamina is not built: open Settings");
     if (path.empty() || !jb::detail::is_file(path + "/stack.json"))
         out.emplace_back("error", "the stack is gone" + (path.empty() ? std::string() : ": " + path));
     return out;
@@ -232,14 +233,16 @@ std::vector<jb::Step> MeanFieldJob::steps() const {
 
 jb::Problems MeanFieldJob::problems() const {
     jb::Problems out;
-    if (!jb::detail::is_file(jb::places().repo + "/lamina")) out.emplace_back("error", "lamina is not built (make lamina)");
+    if (!jb::detail::is_file(jb::places().repo + "/lamina")) out.emplace_back("error", "lamina is not built: open Settings");
     if (root.empty() || !(jb::detail::is_file(root + ".a_vel") || jb::detail::is_file(root + ".vel")))
         out.emplace_back("error", "the run's velocity grid is gone" + (root.empty() ? std::string() : ": " + root));
     return out;
 }
 
 std::string MeanFieldJob::summary() const {
-    return "Mean-field grids: " + (title.empty() ? root : title) + (extra.empty() ? "" : " (+ " + extra + ")");
+    std::string more;
+    for (const auto& option : jb::words(extra)) more += (more.empty() ? " (+ " : ", ") + texts::extra_label(option);
+    return "Mean-field grids: " + (title.empty() ? root : title) + more + (more.empty() ? "" : ")");
 }
 
 CopiesJob CopiesJob::from_dict(const json::object& d) {
@@ -265,20 +268,16 @@ std::vector<jb::Step> CopiesJob::steps() const {
     const std::string lam = jb::places().repo + "/lamina", name = title.empty() ? root : title;
     std::vector<jb::Step> out;
     if (coarse) out.push_back(jb::Step{"Coarse copies " + name, {lam, "coarse", root}, jb::Env{}, "", ""});
-    if (bricks) {
-        char gb[32];
-        std::snprintf(gb, sizeof gb, "%g", kCopiesKeepFreeGb);
-        out.push_back(jb::Step{"Fast-read copies " + name, {lam, "bricks", root, "--keep-free-gb", gb}, jb::Env{}, "", ""});
-    }
+    if (bricks) out.push_back(jb::Step{"Fast-read copies " + name, {lam, "bricks", root, "--keep-free-gb", keep_free_gb()}, jb::Env{}, "", ""});
     return out;
 }
 
 jb::Problems CopiesJob::problems() const {
     jb::Problems out;
-    if (!jb::detail::is_file(jb::places().repo + "/lamina")) out.emplace_back("error", "lamina is not built (make lamina)");
+    if (!jb::detail::is_file(jb::places().repo + "/lamina")) out.emplace_back("error", "lamina is not built: open Settings");
     if (root.empty() || !(jb::detail::is_file(root + ".a_den") || jb::detail::is_file(root + ".den")))
         out.emplace_back("error", "the run's density grid is gone" + (root.empty() ? std::string() : ": " + root));
-    if (!coarse && !bricks) out.emplace_back("error", "neither coarse nor fast-read copies chosen");
+    if (!coarse && !bricks) out.emplace_back("error", "Choose coarse or fast-read copies");
     return out;
 }
 
@@ -304,8 +303,12 @@ std::vector<std::string> fields_of(const std::string& kind) {
     for (const auto& kv : Built::of(kind, json::object{}).to_dict()) out.emplace_back(kv.key());
     if (run_kind(kind)) out.emplace_back("advanced");
     // the keys a dict holds only when set (left out at their defaults, so the default's dict is as before)
-    if (kind == "grids" || kind == "pipeline") out.insert(out.end(), {"keep_tess", "brick_grids", "mean_field_grids", "mean_field_extra", "stream_twins",
-                                                                     "density_weighted"});
+    if (kind == "grids" || kind == "pipeline") out.insert(out.end(), {"tess_folder", "brick_grids", "mean_field_grids", "mean_field_extra",
+                                                                     "stream_twins", "density_weighted"});
+    if (kind == "grids") out.emplace_back("plan_only");
+    if (kind == "pipeline") out.insert(out.end(), {"snapshots", "slice", "maps", "plan_nu"});
+    if (kind == "custom") out.insert(out.end(), {"elements", "lattice_sites", "subdivide", "cell_streams", "flat_tets", "tess_folder",
+                                                 "keep_tess", "brick_grids", "mean_field_extra", "stream_twins", "density_weighted", "start_over"});
     if (kind == "meanfield") out.insert(out.end(), {"extra", "defaults"});
     return out;
 }
@@ -329,6 +332,7 @@ QueuedJob QueuedJob::from_dict(const json::object& d) {
     j.kind = str_field(d, "kind", "");
     j.spec = d.at("spec");
     j.title = str_field(d, "title", "");
+    if (const size_t k = j.title.find(", Fast"); k != std::string::npos) j.title.replace(k, 6, ", Sampled");   // (as older versions wrote it)
     j.state = str_field(d, "state", "waiting");
     j.note = str_field(d, "note", "");
     if (!known_kind(j.kind)) throw std::invalid_argument("unknown job kind '" + j.kind + "'");
@@ -345,6 +349,10 @@ QueuedJob QueuedJob::from_dict(const json::object& d) {
             kept.erase("advanced");
             if (!ao.empty()) kept["advanced"] = ao;
         }
+        // (what a job queued before these keys meant: a grid run kept its tessellations, an own file's took no steps after
+        // it and wrote every stream average)
+        if ((j.kind == "grids" || j.kind == "pipeline") && !kept.contains("keep_tess")) kept["keep_tess"] = true;
+        if (j.kind == "custom" && !kept.contains("after_steps")) kept["after_steps"] = false, kept["stream_twins"] = "all";
         j.spec = kept;
     }
     if (j.state == "running") {          // the window closed during it: it was stopped
@@ -359,7 +367,7 @@ json::object QueuedJob::to_dict() const {
 }
 
 Built QueuedJob::build() const {
-    if (!spec.is_object()) throw std::invalid_argument("the settings are not a dict");
+    if (!spec.is_object()) throw std::invalid_argument("damaged");
     return Built::of(kind, spec.as_object());
 }
 
@@ -380,7 +388,7 @@ std::string state_icon(const std::string& state) {
 }
 
 std::string check_icon(const std::string& level) {
-    if (level == "error") return "\xE2\x9C\x96  ";
+    if (level == "error" || level == "later") return "\xE2\x9C\x96  ";
     if (level == "ok") return "\xE2\x9C\x94  ";
     if (level == "info") return "\xE2\x84\xB9  ";
     if (level == "hint") return "\xE2\x86\x92  ";
@@ -406,28 +414,25 @@ std::string queued_advanced(const QueuedJob& j) {
 }
 
 std::string queue_line(const QueuedJob& j, size_t k) {
-    const std::string adv = queued_advanced(j);
-    return state_icon(j.state) + "  " + std::to_string(k) + ". " + j.title + (adv.empty() ? "" : " \xC2\xB7 advanced") +
-           (j.note.empty() ? "" : "   (" + j.note + ")");
+    return state_icon(j.state) + "  " + std::to_string(k) + ". " + j.title + (j.note.empty() ? "" : "   (" + j.note + ")");
 }
 
 std::string queue_tip(const QueuedJob& j) {
-    const std::string adv = queued_advanced(j);
-    return j.title + (adv.empty() ? "" : "\nAdvanced: " + adv) + (j.note.empty() ? "" : "\n" + j.note);
+    return queued_advanced(j);
 }
 
 std::string queue_detail(const QueuedJob& j) {
-    std::vector<std::string> text{j.title, "state: " + j.state + (j.note.empty() ? "" : " (" + j.note + ")")};
+    std::vector<std::string> text{j.title, "State: " + j.state + (j.note.empty() ? "" : " (" + j.note + ")")};
     try {
         const Built b = j.build();
         const std::string script = jb::script_text(b.steps());
         text.emplace_back("");
-        text.emplace_back(j.state == "waiting" ? "Commands if it started now:" : "Commands (as of now):");
+        text.emplace_back("Commands:");
         text.push_back(script.empty() ? "(none: nothing left to do)" : script);
         const jb::Problems ps = b.problems();
         if (!ps.empty()) {
             text.emplace_back("");
-            text.emplace_back("Checks now:");
+            text.emplace_back("Checks:");
             for (const auto& [lv, m] : ps) {
                 std::string icon = check_icon(lv);
                 while (!icon.empty() && icon.back() == ' ') icon.pop_back();

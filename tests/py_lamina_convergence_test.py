@@ -177,7 +177,7 @@ def t_grid_levels():
     for L, f in ((1, 2), (2, 4)):
         pre = f"level{L}_"
         assert int(t[f"@{pre}factor"]) == f and int(t[f"@{pre}n_grid"]) == N // f
-        assert t[f"@{pre}catalogue"].endswith(f"_avg{f}_py.h5"), t[f"@{pre}catalogue"]
+        assert t[f"@{pre}catalogue"].endswith(f"_avg{f}_py_light.h5"), t[f"@{pre}catalogue"]
         cat = catalogue(t[f"@{pre}catalogue"])
         # the catalogue: convergence.build_catalog of the block mean at the same sigma in Mpc
         ref = cv.build_catalog(cv.block_average(RHO, f), BOX, SIGMA)
@@ -194,6 +194,48 @@ def t_grid_levels():
         assert s["n_matched"] > 0, s
         check_level_stack(t, pre, cat, rows, N // f, cv.block_average(RHO, f),
                           cv.block_average_velocity(vel, RHO, f, "volume"))
+
+
+def t_coarse_catalogues():
+    """The coarse grids' catalogues are built without the raw-density radii and the extrema, from the density in memory
+    where that is what the file's blocks give (factor 2 of a float32 grid, not 3, nor of a float64 grid): each has the
+    minima, eigenvalues and radii of the full catalogue 'lamina voids' builds from the file; a full one that is there
+    already is taken instead."""
+    import h5py
+    root = SNAP.parent / "coarse" / "ps_output"
+    root.parent.mkdir()
+    rng = np.random.default_rng(8)
+    wide = RHO.astype(np.float64) * (1.0 + 1e-7 * rng.random(RHO.shape))        # doubles that are not floats
+    args = ("--box-mpc", repr(BOX), "--smooth-mpc", repr(SIGMA), "--gate", "none")
+    for data, tag in ((RHO, "f4"), (wide, "f8")):
+        out = Path(f"{root}{tag}")
+        data.tofile(f"{out}.a_den")
+        table = TMP / f"coarse_{tag}.h5"
+        lamina(out, "-o", table, *args, "--no-velocity", "--factors", 2, 3, "--points", 20, "--n-boot", 5)
+        t = read_table(table)
+        same("factors", t["factors"], [1, 2, 3])
+        for L, f in ((1, 2), (2, 3)):
+            light = t[f"@level{L}_catalogue"]
+            assert light.endswith(f"_avg{f}_gatenone_light.h5"), light
+            full = TMP / f"full_{tag}_{f}.h5"
+            p = subprocess.run([str(LAMINA), "voids", str(out), *args, "--coarsen", str(f), "-o", str(full)],
+                               capture_output=True, text=True, timeout=600)
+            assert p.returncode == 0, p.stderr[-400:]
+            with h5py.File(light, "r") as a, h5py.File(full, "r") as b:
+                assert int(a.attrs["extrema_searched"]) == 0 and not a["voids/raw08_measured"][()].any(), dict(a.attrs)
+                assert int(b.attrs["extrema_searched"]) == 1 and b["voids/raw08_measured"][()].any(), dict(b.attrs)
+                assert len(b["voids/coords"]) > 20 and set(a["voids"]) == set(b["voids"]), sorted(a["voids"])
+                for k in a["voids"]:
+                    if not k.startswith("raw08"):
+                        same(f"{tag} x{f} {k}", a["voids"][k][()], b["voids"][k][()])
+    # with full ones there, no light one is made
+    for x in root.parent.glob("*.voids*"):
+        x.unlink()
+    p = subprocess.run([str(LAMINA), "voids", f"{root}f4", *args, "--coarsen", "2"], capture_output=True, text=True, timeout=600)
+    assert p.returncode == 0, p.stderr[-400:]
+    lamina(f"{root}f4", "-o", table, *args, "--no-velocity", "--factors", 2, "--points", 20, "--n-boot", 5)
+    assert read_table(table)["@level1_catalogue"].endswith("_avg2_gatenone.h5"), read_table(table)["@level1_catalogue"]
+    assert not list(root.parent.glob("*_light*")), sorted(x.name for x in root.parent.iterdir())
 
 
 def t_mass_weighted():
@@ -294,10 +336,10 @@ def figure_numbers(t, a, b, s_ref, s_pair):
         assert np.allclose(t[f"map_density_{tag}"], slab[rows, cols], rtol=1e-5), tag
         assert np.array_equal(t[f"map_multi_{tag}"] > 0, s[c[0]][rows, cols] >= 2), tag
     p = subprocess.run([sys.executable, str(REPO / "python/plot/plot_void_pairs.py"), "--table", str(TMP / "pair_streams.h5"),
-                        str(TMP / "pair_streams.h5"), "--labels", "one", "the other", "--out", str(TMP / "pairs")],
+                        str(TMP / "pair_streams.h5"), "--labels", "", "the other", "--out", str(TMP / "pairs")],
                        capture_output=True, text=True, env=dict(os.environ, MPLBACKEND="Agg"))
     drawn = sorted(f.name for f in (TMP / "pairs").glob("*.p*"))
-    assert p.returncode == 0 and {"multistream_by_distance.png", "what_changes.pdf", "void_the_other.png"} <= set(drawn), (p.stderr[-600:], drawn)
+    assert p.returncode == 0 and {"multistream_by_distance.png", "what_changes.pdf", "void_the_first_run.png", "void_the_other.png"} <= set(drawn), (p.stderr[-600:], drawn)
 
 
 def t_pair_streams():
@@ -440,6 +482,7 @@ def t_refusals():
 def main():
     print("lamina convergence against dtfelib/convergence.py")
     check("block-averaged grids: catalogues, rows, matches, stacks", t_grid_levels)
+    check("the coarse grids' light catalogues: the full ones' voids, never in their place", t_coarse_catalogues)
     check("the coarse velocity mass- or volume-weighted as the run log says", t_mass_weighted)
     check("--pair: PS-DTFE against DTFE void by void", t_pair)
     check("--pair: two PS-DTFE outputs' shapes and multi-stream shares", t_pair_streams)

@@ -11,14 +11,14 @@ from pathlib import Path
 
 import numpy as np
 
-from dtfelib.cli import make_parser
+from dtfelib.cli import add_series_arg, grids_read, make_parser, no_grids, use_snaps
 from dtfelib import config
 from dtfelib import figures as style
 from dtfelib import lamina
 
 style.apply()
 
-OUTPUT_DIR = config.figures_path('extrema')
+OUTPUT_DIR = config.figures_path('extrema', config.SIMULATION)
 
 # Grid geometry defaults (refreshed per snapshot from the lamina table's grid).
 FIELD_RESOLUTION = config.FIELD_RESOLUTION
@@ -149,32 +149,28 @@ def analyze_snapshot(snapshot, redshift, output_root, sim, method, prefix=None, 
             t = phi_voids_table(snapshot, sim, method, prefix, data_root, Path(work) / "phi_voids.h5")
         _set_geometry(t)
         n_phi, n_voids = int(t['@n_phi']), int(t['@n_voids'])
-        print(f"  phi maxima: {n_phi}, voids: {n_voids}")
+        print(f"  {n_phi} maxima of the potential, {n_voids} voids")
         if n_phi == 0 or n_voids == 0:
-            print("  Empty population; skipping")
             return None
 
         stats = {k: t[f'@{k}'] for k in ('match_fraction', 'completeness', 'median_sep_mpc')}
         null = {k: t[f'@{k}'] for k in ('frac_lo', 'frac_hi', 'med_lo', 'med_hi')}
-        print(f"  match fraction ({match_text(CELL_SIZE)}): {stats['match_fraction']:.3f} "
-              f"(null {null['frac_lo']:.3f}-{null['frac_hi']:.3f}); "
-              f"voids holding a maximum: {stats['completeness']:.3f}")
+        print(f"  maxima in a void ({match_text(CELL_SIZE)}): {stats['match_fraction']:.3f} "
+              f"(at random {null['frac_lo']:.3f}-{null['frac_hi']:.3f}); "
+              f"voids with a maximum: {stats['completeness']:.3f}")
         print(f"  median separation: {stats['median_sep_mpc']:.2f} Mpc "
-              f"(null {null['med_lo']:.2f}-{null['med_hi']:.2f})")
+              f"(at random {null['med_lo']:.2f}-{null['med_hi']:.2f})")
 
         delta_at_max = float(t['@delta_at_max_mean'])
         frac_neg = float(t['@frac_neg'])
         spear_r, spear_p = float(t['@spear_r']), float(t['@spear_p'])
-        print(f"  <delta> at maxima: {delta_at_max:+.3f} "
-              f"(fraction underdense: {frac_neg:.2f}; "
-              f"Spearman r = {spear_r:+.2f})")
+        print(f"  mean delta at the maxima: {delta_at_max:+.3f}, {frac_neg:.0%} underdense, "
+              f"Spearman r = {spear_r:+.2f}")
 
-        print(f"  Stacked profiles ({PROFILE_NBINS} shells to "
-              f"{PROFILE_RMAX_MPC:.0f} Mpc, {NULL_DRAWS} null stacks)")
         radii, profile, lo, hi = t['radii_mpc'], t['profile'], t['profile_lo'], t['profile_hi']
         r_sig = float(t['@r_sig'])
         print(f"  profile significant out to r = {r_sig:.1f} Mpc"
-              if np.isfinite(r_sig) else "  profile not significant at r->0")
+              if np.isfinite(r_sig) else "  profile not significant")
         plot_profile(radii, profile, lo, hi, redshift,
                      output_dir / f'phi_profile_snap{snapshot}'
                                   f'_z{redshift:.2f}.png')
@@ -188,24 +184,24 @@ def analyze_snapshot(snapshot, redshift, output_root, sim, method, prefix=None, 
                 'lo': lo, 'hi': hi, 'r_sig': r_sig,
                 'spear_r': spear_r, 'spear_p': spear_p}
     except FileNotFoundError:
-        print(f"  skipping snapshot {snapshot} (no {method} fields)")
+        print(f"  snapshot {snapshot}: {no_grids(method)}, left out")
         return None
     except Exception as e:
-        print(f"  Error analyzing snapshot {snapshot}: {e}")
+        print(f"  Error processing snapshot {snapshot}: {e}")
         import traceback
         traceback.print_exc()
         return None
 
 
 def main():
-    parser = make_parser("Potential maxima <-> void minima correspondence "
-                         "(full-box slices, stacked profiles, redshift trends).")
+    parser = make_parser("Maxima of the potential against the voids.")
     parser.set_defaults(snap=None)   # default: run every snapshot in config's table
+    add_series_arg(parser)
     args = parser.parse_args()
+    use_snaps(args)
+    global OUTPUT_DIR
+    OUTPUT_DIR = config.figures_path('extrema', args.sim, grids_read(args))
 
-    print("Potential maxima <-> void minima (full-box slices + profiles)")
-    print(f"  sim: {args.sim}; method: {args.method}")
-    print(f"  match: {match_text()}; null draws: {NULL_DRAWS}")
     output_root = Path(OUTPUT_DIR)
     output_root.mkdir(parents=True, exist_ok=True)
 
@@ -214,7 +210,7 @@ def main():
         want = f"{args.snap:03d}"
         items = [(s, z) for s, z in items if s == want]
         if not items:
-            print(f"snapshot {want} not in config.SNAPSHOT_TO_REDSHIFT; nothing to do")
+            print(f"snapshot {want} is not in the series")
             return
 
     rows = []
@@ -224,7 +220,7 @@ def main():
         if r is not None:
             rows.append(r)
     if not rows:
-        print("No results; aborting")
+        print("nothing to draw")
         return
 
     zs = [r['z'] for r in rows]
@@ -263,7 +259,6 @@ def main():
             f"{r['r_sig']:6.1f} {r['spear_r']:8.3f} {r['spear_p']:9.2e}")
     table = output_root / 'phi_delta_stats.txt'
     table.write_text('\n'.join(lines) + '\n')
-    print(f"\nTable written: {table}")
     print(f"Output saved to: {OUTPUT_DIR}/")
 
 

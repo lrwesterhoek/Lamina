@@ -6,7 +6,9 @@
 #include <stdexcept>
 #include <cstdio>
 #include <limits>
+#include <map>
 #include <memory>
+#include <mutex>
 
 #include "line_filter.h"
 #include "ndfilter.h"
@@ -41,9 +43,48 @@ const std::vector<std::string>& cmap_names() {
     return n;
 }
 
+const NamedColours* named_colours(const std::string& cmap) {
+    static const std::map<std::string, NamedColours> all = [] {
+        // the caustic skeleton's colours (python/plot/plot_caustic_skeleton.py), light to dark
+        auto magma = [](double x) {
+            const auto& t = lut("magma");
+            const size_t i = 3 * size_t(x * 256);
+            return std::array<uint8_t, 3>{t[i], t[i + 1], t[i + 2]};
+        };
+        const std::array<uint8_t, 3> c[4] = {magma(0.78), magma(0.56), magma(0.34), magma(0.12)};
+        std::map<std::string, NamedColours> m;
+        m["classes"] = {{"0", "1 (wall)", "2 (filament)", "3 (node)"}, {c[0], c[1], c[2], c[3]}};
+        m["classes2d"] = {{"0", "1 (filament)", "2 (node)"}, {c[0], c[2], c[3]}};
+        m["flag"] = {{"no", "yes"}, {{235, 235, 235}, c[2]}};
+        return m;
+    }();
+    const auto it = all.find(cmap);
+    return it == all.end() ? nullptr : &it->second;
+}
+
+std::array<uint8_t, 768> lut_over(const std::string& cmap, double lo, double hi) {
+    const NamedColours* c = named_colours(cmap);
+    if (!c) return lut(cmap);
+    std::array<uint8_t, 768> t{};
+    for (int i = 0; i < 256; i++) {
+        const double v = lo + (i + 0.5) / 256.0 * (hi - lo);
+        const auto& rgb = c->rgb[size_t(std::clamp<double>(std::floor(v + 0.5), 0, double(c->rgb.size()) - 1))];
+        std::copy(rgb.begin(), rgb.end(), t.begin() + 3 * i);
+    }
+    return t;
+}
+
 const std::array<uint8_t, 768>& lut(const std::string& cmap) {
     for (const auto& [name, t] : kLuts)
         if (name == cmap) return t;
+    if (const NamedColours* c = named_colours(cmap)) {
+        static std::mutex m;
+        static std::map<std::string, std::array<uint8_t, 768>> made;
+        std::lock_guard<std::mutex> l(m);
+        auto it = made.find(cmap);
+        if (it == made.end()) it = made.emplace(cmap, lut_over(cmap, c->range().first, c->range().second)).first;
+        return it->second;
+    }
     static const std::array<uint8_t, 768> grey = [] {
         std::array<uint8_t, 768> g{};
         for (int i = 0; i < 256; i++) {
@@ -350,7 +391,7 @@ Taps taps(int64_t n, int64_t tn) {
 
 std::vector<uint8_t> area_downscale(const std::vector<uint8_t>& rgb, int64_t w, int64_t h, int64_t tw, int64_t th) {
     if (rgb.size() != size_t(w * h * 3))
-        throw std::runtime_error("area_downscale: a picture of " + std::to_string(w) + " x " + std::to_string(h) +
+        throw std::runtime_error("a picture of " + std::to_string(w) + " x " + std::to_string(h) +
                                  " cannot shrink to " + std::to_string(tw) + " x " + std::to_string(th));
     return area_downscale(rgb.data(), 3 * w, 0, 0, w, h, tw, th);
 }
@@ -360,7 +401,7 @@ std::vector<uint8_t> area_downscale(const std::vector<uint8_t>& rgb, int64_t w, 
 std::vector<uint8_t> area_downscale(const uint8_t* rgb, int64_t stride, int64_t x0, int64_t y0, int64_t w, int64_t h,
                                     int64_t tw, int64_t th) {
     if (tw <= 0 || th <= 0 || w <= 0 || h <= 0 || tw > w || th > h)
-        throw std::runtime_error("area_downscale: a picture of " + std::to_string(w) + " x " + std::to_string(h) +
+        throw std::runtime_error("a picture of " + std::to_string(w) + " x " + std::to_string(h) +
                                  " cannot shrink to " + std::to_string(tw) + " x " + std::to_string(th));
     const Taps tx = taps(w, tw), ty = taps(h, th);
     std::vector<uint8_t> out(size_t(tw * th * 3));

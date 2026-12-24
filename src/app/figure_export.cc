@@ -2,6 +2,7 @@
 #include "figure_export.h"
 
 #include "../posix_compat.h"
+#include "../analysis/ascii.h"
 
 #include <algorithm>
 #include <cctype>
@@ -22,9 +23,7 @@ namespace fs = std::filesystem;
 namespace {
 
 std::string ending(const fs::path& p) {
-    std::string e = p.extension().generic_string();
-    std::transform(e.begin(), e.end(), e.begin(), [](unsigned char c) { return char(std::tolower(c)); });
-    return e;
+    return ascii::lower(p.extension().generic_string());
 }
 
 // the figure's own file with this ending, "" when it has none

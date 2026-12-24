@@ -126,6 +126,7 @@ case_ ps_unaveraged "${PS_BIN}" --field density velocity divergence density_a
 case_ ps_caustics "${PS_BIN}" --field density_a velocity_a --ps-caustics
 case_ ps_no_diagnostics "${PS_BIN}" --field density_a velocity_a --ps-caustics --exact --ps-no-diagnostics
 precision_double || case_ ps_map "${PS_BIN}" --field density_a --ps-map
+precision_double || case_ ps_annihilation "${PS_BIN}" --ps-annihilation
 case_ ps_tet_touch "${PS_BIN}" --field density_a velocity_a --exact --ps-tet-touch
 case_ ps_dispersion "${PS_BIN}" --field density_a dispersion_a dispersion
 case_ ps_scalar "${PS_BIN}" --field density_a scalar_a scalarGradient_a --scalar-dataset Potential
@@ -135,6 +136,16 @@ case_ ps_points_raw "${PS_BIN}" --field density --sample-points "${PTSBIN}"
 case_ ps_partitioned "${PS_BIN}" --field "${ALL_A[@]}" --ps-no-stream-average --partition 2 2 2
 case_ ps_header_format "${PS_BIN}" --field density_a velocity_a -o 100
 case_ ps_text_format "${PS_BIN}" --field density_a velocity_a -o 111
+
+# the points of a slice that does not exist yet (29, as in the raw file): the same files as with its file
+if [ -z "${ONLY:-}" ] || [[ " ${ONLY} " == *" ps_points_to_come "* ]]; then
+    come=("${SNAP}" "${TMP}/come" --grid "${GRID}" --input-format 105 --mpc-unit 1 --periodic --field density --ps-caustics --list-outputs)
+    there="$("${PS_BIN}" "${come[@]}" --sample-points "${PTSBIN}" --pts-vel-grad)"
+    if [ "$(grep -c ' \.pts_' <<< "${there}")" = 6 ] \
+       && [ "$(LAMINA_AUTO_PTS_N=29 LAMINA_AUTO_PTS_VEL_GRAD=1 "${PS_BIN}" "${come[@]}")" = "${there}" ]; then
+        echo "  PASS ps_points_to_come"; PASS=$((PASS+1))
+    else echo "  FAIL ps_points_to_come: a slice that does not exist yet has another plan than its file"; FAILS=$((FAILS+1)); fi
+fi
 
 echo ">> DTFE"
 case_ dtfe_all "${DTFE_BIN}" --field "${ALL_A[@]}"
@@ -236,7 +247,7 @@ PY
         set -e
         DPN="${DP}"   # (Windows: the program names the folder as 'D:/...')
         if command -v cygpath > /dev/null 2>&1; then DPN="$(cygpath -m "${DP}")"; fi
-        if [ "${rc}" = 1 ] && grep -Eq "^  Error: '${DPN}' has [0-9.]+ GB free; this run's grids need about [0-9.]+ GB \(the run [0-9.]+, the mean-field grids [0-9.]+, (the mean-field step's stage [0-9.]+, )?the coarse copies [0-9.]+; SPACE_CHECK=0 skips this check\)$" "${TMP}/logs/dp_refuse.log"; then
+        if [ "${rc}" = 1 ] && grep -Eq "^  Error: ${DPN} has [0-9.,]+ GB free; this run needs about [0-9.,]+ GB$" "${TMP}/logs/dp_refuse.log"; then
             echo "  PASS dp_refuse"; PASS=$((PASS+1))
         else
             echo "  FAIL dp_refuse (exit ${rc})"; sed 's/^/      | /' "${TMP}/logs/dp_refuse.log"; FAILS=$((FAILS+1))

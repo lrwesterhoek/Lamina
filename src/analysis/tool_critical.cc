@@ -14,10 +14,12 @@
 
 #include <omp.h>
 
+#include "../env_knobs.h"
 #include "cli.h"
 #include "critical.h"
 #include "grid_input.h"
 #include "ndfilter.h"
+#include "run_times.h"
 #include "smooth3d.h"
 #include "spectral.h"
 #include "tools.h"
@@ -52,33 +54,33 @@ void num(std::string& o, double v, int digits = 7) {
 }  // namespace
 
 int run_critical(int argc, char** argv) {
-    std::string path, field = "density", method = "morse", estimator, cache_dir;
+    std::string path, field = "density", grid, method = "morse", estimator, cache_dir;
     double smooth_mpc = 0, smooth_cells = 0, box_mpc = 0, grad_threshold = 0.1;
     int footprint = 0, threads = 0;
-    bool python = false, no_persistence = false, force = false;
+    bool python = false, no_persistence = false, force = false, status = false;
     po::options_description opts(
         "lamina critical <output> [options]\n\n"
-        "The critical points of one field of an output, smoothed with a Gaussian: minima, 1-saddles, 2-saddles and "
-        "maxima. The default rule (morse) finds all four from the grid's triangulation (each point against its 14 "
-        "neighbours), so on a periodic box N_min - N_1s + N_2s - N_max = 0 exactly, polishes each position with a "
-        "Newton step and ranks minima and maxima (and the saddles that close them) by persistence. --method thesis "
-        "is the thesis's rule (footprint-box extrema; saddles where the gradient is small). One JSON line on stdout.\n\n"
+        "The minima, saddles and maxima of one field, smoothed with a Gaussian. morse (the default) finds all of them, so on a "
+        "periodic box N_min - N_1s + N_2s - N_max = 0, and ranks them by persistence; --method thesis is the thesis's rule. "
+        "One line of JSON on stdout.\n\n"
         "Options");
     opts.add_options()
         ("help,h", "this help")
         ("field", po::value(&field), "density (the contrast), potential, divergence, dispersion, mass_flux_divergence "
                                      "or scalar (default density)")
+        ("grid", po::value(&grid), "the grid file of the field, when it is not the output's own")
         ("method", po::value(&method), "morse (default) or thesis")
-        ("smooth-mpc", po::value(&smooth_mpc), "the Gaussian's sigma in Mpc (default: 10 cells of a 512^3 grid of the box)")
+        ("smooth-mpc", po::value(&smooth_mpc), "the smoothing length in Mpc (default: 10 cells of a 512^3 grid of the box)")
         ("smooth-cells", po::value(&smooth_cells), "the Gaussian's sigma in cells of this grid")
         ("footprint", po::value(&footprint), "the box of the extrema rule (cells; default: the void catalogue's)")
         ("gradient-threshold", po::value(&grad_threshold), "thesis: a saddle's gradient, as a fraction of the largest")
         ("python", po::bool_switch(&python), "thesis: float32 spectral derivatives, as the Python pipeline")
         ("no-persistence", po::bool_switch(&no_persistence), "morse: skip the persistence")
         ("estimator", po::value(&estimator), "ps | dtfe for a snapshot folder (default: PS-DTFE when present)")
-        ("box", po::value(&box_mpc), "a cubic box from 0 to this many Mpc, when the output does not say")
-        ("cache-dir", po::value(&cache_dir), "keep the result here and reuse it while the grid and settings match")
+        ("box", po::value(&box_mpc), "a cubic box of this many Mpc, when the output does not say")
+        ("cache-dir", po::value(&cache_dir), "keep the result here and reuse it while it matches")
         ("force", po::bool_switch(&force), "find them again even when a kept result matches")
+        ("status", po::bool_switch(&status), "find nothing: print as JSON whether a kept result matches")
         ("threads", po::value(&threads), "threads (default: all cores)");
     po::options_description hidden;
     hidden.add_options()("path", po::value(&path));
@@ -99,6 +101,7 @@ int run_critical(int argc, char** argv) {
     for (const char* f : kFields) known = known || field == f;
     if (!known) return say("lamina critical: --field must be one of density, potential, divergence, dispersion, "
                            "mass_flux_divergence, scalar"), 2;
+    if (!grid.empty() && field == "density") return say("lamina critical: --grid is not for the density"), 2;
     if (threads > 0) omp_set_num_threads(threads);
     fftw_threads(omp_get_max_threads());
     InputOverrides ov;
@@ -108,15 +111,24 @@ int run_critical(int argc, char** argv) {
         const OutputInput in = find_output(path, ov);
         if (in.dim != 3) return say("lamina critical: " + in.root + ": critical points need a 3D output"), 1;
         const bool periodic = in.frame.periodic;
-        if (field == "potential" && !periodic)
-            return say("lamina critical: the potential needs a periodic box (this output is a region)"), 1;
-        const std::string src = field == "potential" ? in.density_path : in.field_path(field);
-        if (src.empty()) return say("lamina critical: " + in.root + " has no " + field + " grid"), 1;
+        if (!grid.empty() && !fs::is_regular_file(grid)) return say("lamina critical: cannot read " + grid), 1;
+        const bool from_density = field == "density" || (field == "potential" && grid.empty());
+        if (field == "potential" && from_density && !periodic)
+            return say("lamina critical: the potential needs a periodic box, not a region"), 1;
+        const std::string src = !grid.empty() ? grid : field == "potential" ? in.density_path : in.field_path(field);
+        if (src.empty()) return say("lamina critical: this output has no " + field + " grid"), 1;
         const double cell = in.frame.cell_mpc;
         const double sigma_mpc = smooth_cells > 0 ? smooth_cells * cell
                                : smooth_mpc > 0 ? smooth_mpc : 10.0 * (in.full_box_mpc / 512.0);
         const double sigma = sigma_mpc / cell;
         const int fp = footprint > 0 ? footprint : footprint_for(sigma);
+        // the JSON printed: "eig_mpc2" is in 1/Mpc^2 for the density's contrast alone, so another field's says its unit
+        auto print = [&](std::string text) {
+            if (field != "density")
+                if (const size_t at = text.find(",\"points\":{"); at != std::string::npos)
+                    text.insert(at, ",\"eig_unit\":\"unit of value per Mpc^2\"");
+            std::cout << text << std::flush;
+        };
         // a kept result
         const FileStamp st = file_stamp(src);
         std::ostringstream id;
@@ -132,12 +144,16 @@ int run_critical(int argc, char** argv) {
             if (!force && fs::is_regular_file(keep)) {
                 const std::string text = read_text(keep.generic_string());
                 if (text.find("\"id\":" + json_quote(id.str())) != std::string::npos) {
+                    if (status) return std::cout << "{\"state\":\"cached\"}" << std::endl, 0;
                     say("lamina critical: " + keep.generic_string() + " (kept)");
-                    std::cout << text << std::flush;
+                    print(text);
                     return 0;
                 }
             }
         }
+        if (status) return std::cout << "{\"state\":\"absent\"}" << std::endl, 0;
+        if (method == "morse" && in.n > critical::kMaxGrid)
+            return say("lamina critical: grids over " + std::to_string(critical::kMaxGrid) + "³ are not supported"), 1;
         say("lamina critical: " + in.root + ": " + field + ", " + std::to_string(in.n) + "^3 cells, sigma " +
             fmt_g(sigma, 4) + " cells = " + fmt_g(sigma_mpc, 4) + " Mpc, " + method);
         StageClock clock;
@@ -159,7 +175,7 @@ int run_critical(int argc, char** argv) {
             say(b);
         };
         Grid<float> g;
-        if (field == "density" || field == "potential") {
+        if (from_density) {
             g = read_density(in, 1);
             progress("read");
             const float rho_mean = density_contrast_inplace(g);
@@ -170,8 +186,8 @@ int run_critical(int argc, char** argv) {
                 g = potential(spec, cell, double(rho_mean), true);
             }
         } else {
-            g = read_field(in, field, 1);
-            if (g.n0 == 0) return say("lamina critical: " + in.root + " has no " + field + " grid"), 1;
+            g = read_field(in, field, 1, grid);
+            if (g.n0 == 0) return say("lamina critical: this output has no " + field + " grid"), 1;
             progress("read");
             gaussian_smooth(g, sigma, periodic ? Edge::wrap : Edge::reflect);
         }
@@ -311,7 +327,13 @@ int run_critical(int argc, char** argv) {
             put_in_place(tmp.string(), keep.string());
         }
         progress("write");
-        std::cout << o << std::flush;
+        print(o);
+        if (method == "morse" && !::Env::flag("LAMINA_BACKGROUND")) {
+            auto t = times::smoothed_search("critical points", in.n, sigma, field);
+            t.what = in.sim, t.engine = "CPU", t.peak_gb = times::own_peak_gb();
+            t.seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_start).count();
+            times::record(t);
+        }
         say("lamina critical: " + std::to_string(r.points[0].size()) + " minima, " + std::to_string(r.points[1].size()) +
             " 1-saddles, " + std::to_string(r.points[2].size()) + " 2-saddles, " + std::to_string(r.points[3].size()) +
             " maxima (Euler sum " + std::to_string(r.euler()) + ")");

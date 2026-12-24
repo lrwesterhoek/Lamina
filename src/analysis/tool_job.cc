@@ -9,7 +9,7 @@
 //   lamina job figure-sets                                        the Plots tab's figure table (figure_sets.json)
 //   lamina job progress < texts.json                              the run panel's reading of output lines (jobrun.h)
 //   lamina job queue < entries.json                               saved queue entries read back (jobqueue.h)
-//   lamina job texts < requests.json                              the run tabs' words: wrapping, help, presets
+//   lamina job presets < requests.json                            presets applied to jobs
 #include <ctime>
 #include <stdexcept>
 #include <iostream>
@@ -33,20 +33,18 @@ namespace json = boost::json;
 
 const char* kUsage =
     "usage: lamina job grids|pipeline|custom|data|plots [--python PY] [--now TEXT] < SPEC.json\n\n"
-    "A Grids, Pipeline, Custom, Data or Plots job as the launcher's tabs save it (one JSON object, or a list of them) read from stdin, and for\n"
-    "each what the launcher works out from it, printed as one JSON list: the settings as kept, the checks before it\n"
+    "A Grids, Pipeline, Custom, Data or Plots job as Lamina's tabs save it (one JSON object, or a list of them) read from stdin, and for\n"
+    "each what the app works out from it, printed as one JSON list: the settings as kept, the checks before it\n"
     "runs, its command and steps (as shell lines too), the memory key its checks are kept under, its queue line, the\n"
     "Advanced overrides as shown and, for a slice stack, the stack's plan, checks and estimate; for a pipeline, per\n"
-    "simulation its image plane on disk, the snapshots it would compute and its memory check; for a custom run, its\n"
+    "simulation its hi-res slice on disk, the snapshots it would compute and its memory check; for a custom run, its\n"
     "program call and environment, the steps (the demo snapshot first when it is due) and its settings sidecar; for\n"
     "a data job, what is on disk and the download and merge steps still to do; for a plots job, the figure scripts\n"
     "it runs, their checks and steps. 'lamina job figure-sets' prints the Plots tab's table of figure sets;\n"
     "'lamina job progress' reads a JSON list of output texts (and numbers of seconds) and prints how the run panel\n"
     "reads each: its progress, the line as the log keeps it (and the clock texts); 'lamina job queue' reads a JSON\n"
     "list of saved queue entries and prints each as the Queue tab shows it (its line, tooltip and details);\n"
-    "'lamina job texts' reads {wrap: [[text, width, hyphens]], shorten: [[text, width, lines]], first_sentence,\n"
-    "plain_help, parse_help, tip_lines: [texts], tooltip: [[key, binary]], presets: [{spec, settings, planes}]} and\n"
-    "prints the run tabs' words for each (launcher_text.h).\n\n"
+    "'lamina job presets' reads a JSON list of {spec, settings, planes} and prints each job with the preset in it.\n\n"
     "  --python PY   the analysis Python the commands name (default: python3 on PATH)\n"
     "  --now TEXT    the time an exported script says it was exported at (default: now)";
 
@@ -74,7 +72,6 @@ json::object grids_report(const json::object& d, const std::string& now) {
     r["dict"] = s.to_dict();
     r["memory_key"] = s.memory_key();
     r["problems"] = problems_json(s.problems());
-    r["grid_gb"] = s.grid_gb();
     const auto [argv, env] = s.command();
     r["command"] = json::object{{"argv", strs(argv)}, {"env", env.to_json()}};
     r["shell_line"] = s.shell_line();
@@ -83,7 +80,6 @@ json::object grids_report(const json::object& d, const std::string& now) {
     r["script"] = jb::export_script(steps, s.summary(), nullptr, now);
     r["summary"] = s.summary();
     r["precision"] = jb::job_precision(s);
-    r["favor"] = jb::job_favor(s);
     r["mixes"] = jb::job_mixes(s);
     r["partition"] = jb::job_partition(s);
     r["concurrency"] = jb::job_concurrency(s);
@@ -94,8 +90,6 @@ json::object grids_report(const json::object& d, const std::string& now) {
     r["advanced_rows"] = strs(jb::advanced_rows(s));
     r["advanced_text"] = jb::advanced_text(s);
     r["advanced_problems"] = problems_json(jb::advanced_problems(s));
-    r["runs_on_text"] = jb::runs_on_text(s);
-    r["runs_on_tip"] = jb::runs_on_tip(s);
     if (s.is_stack()) {
         json::array plan;
         for (const auto& row : s.stack_plan()) {
@@ -130,7 +124,6 @@ json::object pipeline_report(const json::object& d, const std::string& now) {
     r["adaptive_sizes"] = sizes;
     r["plane_points"] = s.plane_points();
     r["advanced_text"] = jb::advanced_text(s);
-    r["runs_on_text"] = jb::runs_on_text(s);
     // per simulation: the plane on disk, the snapshots the pipeline would compute, the memory check's step, the plan
     json::object per;
     for (const auto& sim : s.sims) {
@@ -180,8 +173,6 @@ json::object custom_report(const json::object& d, const std::string& now) {
     r["sidecar"] = s.settings_sidecar();
     r["advanced_rows"] = strs(jb::advanced_rows(s));
     r["advanced_text"] = jb::advanced_text(s);
-    r["runs_on_text"] = jb::runs_on_text(s);
-    r["runs_on_tip"] = jb::runs_on_tip(s);
     return r;
 }
 
@@ -250,7 +241,7 @@ int run_job(int argc, char** argv) {
     }
     if (kind != "grids" && kind != "pipeline" && kind != "custom" && kind != "data" &&
         kind != "plots" && kind != "figure-sets" && kind != "progress" && kind != "queue" &&
-        kind != "texts") {
+        kind != "presets") {
         std::cerr << "lamina job: unknown job kind '" << kind << "' (grids, pipeline, custom, data, plots)" << std::endl;
         return 2;
     }
@@ -297,66 +288,23 @@ int run_job(int argc, char** argv) {
         std::cout << py_json_dumps(out) << std::endl;
         return 0;
     }
-    if (kind == "texts") {
-        if (!in.is_object()) {
-            std::cerr << "lamina job texts: stdin must be a JSON object" << std::endl;
+    if (kind == "presets") {
+        if (!in.is_array()) {
+            std::cerr << "lamina job presets: stdin must be a JSON list" << std::endl;
             return 2;
         }
         namespace tx = texts;
-        const json::object& r = in.as_object();
-        auto list = [&](const char* key) -> json::array {
-            const json::value* v = r.if_contains(key);
-            return v && v->is_array() ? v->as_array() : json::array{};
-        };
-        auto str = [](const json::value& v) { return std::string(v.as_string()); };
-        auto strs_of = [](const std::vector<std::string>& v) {
-            json::array a;
-            for (const auto& s : v) a.emplace_back(s);
-            return a;
-        };
-        json::object o;
-        json::array a;
-        for (const auto& v : list("wrap"))
-            a.push_back(strs_of(tx::wrap(str(v.at(0)), int(v.at(1).to_number<int64_t>()), v.at(2).as_bool())));
-        o["wrap"] = a;
-        a = {};
-        for (const auto& v : list("shorten"))
-            a.emplace_back(tx::shorten(str(v.at(0)), int(v.at(1).to_number<int64_t>()), int(v.at(2).to_number<int64_t>())));
-        o["shorten"] = a;
-        a = {};
-        for (const auto& v : list("first_sentence")) a.emplace_back(tx::first_sentence(str(v)));
-        o["first_sentence"] = a;
-        a = {};
-        for (const auto& v : list("plain_help")) a.emplace_back(tx::plain_help(str(v)));
-        o["plain_help"] = a;
-        a = {};
-        for (const auto& v : list("parse_help")) {
-            json::object h;
-            for (const auto& [k, d] : tx::parse_help(str(v))) h[k] = d;
-            a.push_back(h);
-        }
-        o["parse_help"] = a;
-        a = {};
-        for (const auto& v : list("tip_lines")) a.emplace_back(int64_t(tx::tip_lines(str(v))));
-        o["tip_lines"] = a;
-        a = {};
-        for (const auto& v : list("tooltip"))
-            a.push_back(json::array{json::value(tx::tooltip(str(v.at(0)), str(v.at(1)))),
-                                    json::value(tx::short_tooltip(str(v.at(0)), str(v.at(1))))});
-        o["tooltip"] = a;
-        a = {};
-        for (const auto& v : list("presets")) {
+        for (const auto& v : in.as_array()) {
             const json::object& p = v.as_object();
             json::object spec = p.at("spec").as_object();
             std::vector<std::string> planes;
-            for (const auto& pl : p.at("planes").as_array()) planes.push_back(str(pl));
+            for (const auto& pl : p.at("planes").as_array()) planes.emplace_back(pl.as_string());
             const auto changed = tx::apply_preset(spec, p.at("settings").as_object(), planes);
-            a.push_back(json::object{{"spec", spec}, {"changed", strs_of(changed)},
-                                     {"capture", tx::capture(p.at("spec").as_object())},
-                                     {"names", strs_of(tx::preset_names(p.at("settings").as_object()))}});
+            out.push_back(json::object{{"spec", spec}, {"changed", strs(changed)},
+                                       {"capture", tx::capture(p.at("spec").as_object())},
+                                       {"names", strs(tx::preset_names(p.at("settings").as_object()))}});
         }
-        o["presets"] = a;
-        std::cout << py_json_dumps(o) << std::endl;
+        std::cout << py_json_dumps(out) << std::endl;
         return 0;
     }
     if (kind == "queue") {

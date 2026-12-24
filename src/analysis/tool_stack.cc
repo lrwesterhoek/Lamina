@@ -34,13 +34,16 @@
 #include <thread>
 
 #include "cli.h"
+#include "explore_zoom.h"
 #include "fieldset.h"
 #include "jobs.h"
 #include "numpy_ops.h"
 #include "pointstack.h"
+#include "run_times.h"
 #include "proc.h"
 #include "tess_cache.h"
 #include "query_client.h"
+#include "run_lines.h"
 #include "tools.h"
 #include "util.h"
 #include "../env_knobs.h"
@@ -59,27 +62,13 @@ constexpr int kRefused = 3;                     // exit status: the folder holds
 // --estimate: memory of a request per point (server records + finalize outputs + both sides' request and reply arrays)
 constexpr int64_t kRecBytes[2] = {46, 118};     // one stream's packed record, without / with the velocity gradient
 constexpr int64_t kPointBytes = 24 + 88 + 24 + 88;
-// --method exact: the program's peak memory per WINDOW cell for each stored field (density with the stream counts,
-// then what each other field adds), measured on 17 Dec 2026 from the peak RSS of CPU runs of 8 and 24 slices with
-// '--ps-no-diagnostics' (the window cropped per partition, 3 partitions in flight; the 10 Dec model booked 2-4x
-// more); the run books 25% more. A run's slices: as many as fit in kExactMemoryShare of the memory, and in
-// kExactAvailableShare of what the other programs leave free when the stack starts, at most kExactMaxSlicesPerRun
-// (bigger runs load each partition for more slices: 32 slices of 1024^2 took 1.56x less time than four runs of 8)
-const std::map<std::string, int64_t> kExactCellBytes{{"density", 24}, {"streams", 0}, {"caustic", 6},
-                                                     {"velocity", 46}, {"dispTrace", 115}, {"velDiv", 262}};
-constexpr double kExactMemoryShare = 0.45, kExactAvailableShare = 0.75;
-constexpr int64_t kExactMaxSlicesPerRun = 128;
 // --method exact: partitions in flight per run, what the program's memory gate books for each once they all come from
 // the cache (LAMINA_CACHED_PARTITION_GB), and the RAM where an early-finished partition waits for the ordered merge
 constexpr int kExactMaxConcurrent = 3;
 constexpr double kExactCachedPartitionGb = 6.0;
 constexpr double kExactMergeParkGb = 8.0;
-// --method exact in one sweep: the memory the program may take, of the machine's and of what is free when it starts
-constexpr double kSweepMemoryShare = 0.7, kSweepAvailableShare = 0.85;
-constexpr double kSweepParticleBytes = 76.;   // (PS-DTFE's particle and its place in the bins)
 const char* const kExactGpuSplit = "share";
 const char* const kExactGpuShare = "0.4";
-const char* const kFavorDefault = "accuracy";
 constexpr int64_t kNuDefault = 4096, kSlicesDefault = 512;
 constexpr double kExactGpuTetShare = 0.35;
 
@@ -254,10 +243,6 @@ bool is_file(const std::string& p) {
 #endif
     return stat(p.c_str(), &st) == 0 && S_ISREG(st.st_mode);
 }
-bool is_dir(const std::string& p) {
-    struct stat st {};
-    return stat(p.c_str(), &st) == 0 && S_ISDIR(st.st_mode);
-}
 bool exists(const std::string& p) {
     struct stat st {};
     return stat(p.c_str(), &st) == 0;
@@ -277,7 +262,7 @@ struct Exit : std::runtime_error {
 
 // ---------------------------------------------------------------------------------------------- the options
 struct Args {
-    std::string sim, combined, ics, axis = "z", out, cache, run_mode = "performance", favor, gpu_split, gpu_share, binary;
+    std::string sim, combined, ics, axis = "z", out, cache, run_mode = "performance", gpu_split, gpu_share, binary;
     std::string method = "point";
     std::optional<int> snap, grid, nu, slices;
     double mpc_unit = 1000.0, cached_partition_gb = kExactCachedPartitionGb, gpu_tet_share = kExactGpuTetShare,
@@ -287,6 +272,7 @@ struct Args {
     int partition = 0, slices_per_run = 0, max_concurrent = kExactMaxConcurrent, rows_per_request = 0, max_slices = 0;
     bool estimate = false, no_vertex_mass = false, no_caffeinate = false, no_voids = false, ics_given = false;
     bool no_flat_mesh = false, no_sweep = false;
+    bool gpu = false;               // --method exact: the GPU deposits part of each run (--gpu-split, --gpu-share)
 };
 
 // ---------------------------------------------------------------------------------------------- the log
@@ -298,16 +284,31 @@ public:
     ~Log() {
         if (f_) std::fclose(f_);
     }
-    void operator()(const std::string& msg = "") {
-        std::cout << msg << std::endl;
+    // 'line' on the screen (with --verbose 'full'), 'full' in the file
+    void operator()(const std::string& line, const std::string& full) {
+        const std::string& shown = verbose_output() ? full : line;
+        if (!shown.empty()) std::cout << (drawn_ ? "\n" : "") << shown << std::endl, drawn_ = false;
         if (f_) {
-            std::fprintf(f_, "%s  %s\n", now_text().c_str(), msg.c_str());
+            std::fprintf(f_, "%s  %s\n", now_text().c_str(), full.c_str());
             std::fflush(f_);
         }
+    }
+    void operator()(const std::string& msg) { (*this)(msg, msg); }
+    void detail(const std::string& full) { (*this)("", full); }
+    // one line drawn over on a terminal, else a line for each per cent
+    void progress(const std::string& line, const std::string& full, int percent) {
+        const bool terminal = isatty(STDOUT_FILENO);
+        (*this)(terminal || percent == percent_ ? "" : line, full);
+        percent_ = percent;
+        if (verbose_output() || !terminal) return;
+        std::cout << "\r\033[K" << line << std::flush;
+        drawn_ = true;
     }
 
 private:
     FILE* f_ = nullptr;
+    bool drawn_ = false;
+    int percent_ = -1;
 };
 
 // ---------------------------------------------------------------------------------------------- geometry
@@ -396,38 +397,8 @@ std::pair<std::array<int64_t, 3>, std::array<int64_t, 3>> exact_grid(const Geome
     return {n, c0};
 }
 
-int64_t exact_cell_bytes(const std::vector<std::string>& fields) {
-    int64_t b = kExactCellBytes.at("density");
-    for (const auto& n : fields)
-        if (n != "density") b += kExactCellBytes.at(n);
-    return b;
-}
-
-// What the stack tool itself holds per window cell while the next run computes: one field's slices at a time
-// (store_run), the velocity's 12 bytes or 4
-int64_t exact_driver_bytes(const std::vector<std::string>& fields) {
-    return std::find(fields.begin(), fields.end(), "velocity") != fields.end() ? 12 : 4;
-}
-
-// Python's float // float
-double py_floordiv(double a, double b) {
-    const double mod = std::fmod(a, b);
-    double div = (a - mod) / b;
-    if (mod != 0.0 && ((b < 0) != (mod < 0))) div -= 1.0;
-    double fl = std::floor(div);
-    if (div - fl > 0.5) fl += 1.0;
-    return fl;
-}
-
-int64_t exact_slices_per_run(const Args& a, const std::vector<std::string>& fields, int64_t nu, int64_t nv) {
-    if (a.slices_per_run > 0) return a.slices_per_run;
-    const double per_slice = double(nu * nv) * (double(exact_cell_bytes(fields)) * 1.25 + double(exact_driver_bytes(fields)));
-    double room = kExactMemoryShare * physical_memory_bytes();
-    const double avail = available_memory_bytes();
-    if (avail > 0) room = std::min(room, kExactAvailableShare * avail);
-    const int64_t fit = int64_t(py_floordiv(room, per_slice));
-    return std::max<int64_t>(1, std::min<int64_t>(kExactMaxSlicesPerRun, fit));
-}
+// (LAMINA_MEM_BUDGET_GB: the app's memory row)
+double memory_budget_gb() { return ::Env::real("LAMINA_MEM_BUDGET_GB", 0.0); }
 
 // The partition split already in the tessellation cache for this snapshot (the most complete set), as the launcher's
 // exact zoom picks it (tests/reference/gui/grids.py cached_partition_sets), or none.
@@ -447,16 +418,9 @@ std::vector<std::vector<int64_t>> runs_of(const std::vector<int64_t>& todo, int6
     return out;
 }
 
-std::string favor_text(const Args& a) {
-    if (a.favor == "accuracy") return "accuracy (every partition on the CPU, in double: the exact field to the output's rounding)";
-    return "speed (GPU split " + a.gpu_split + (a.gpu_split == "share" ? ", share " + a.gpu_share : "") +
-           "; --favor accuracy keeps the CPU alone)";
-}
-
-std::string default_cache(const std::string& near) {
-    if (is_dir(near) && canonical_path(near).find("Mobile Documents") == std::string::npos && access(near.c_str(), W_OK) == 0)
-        return path_join(near, ".dtfe-tessellation-cache");
-    return path_join(jobs::local_cache_dir(), "tessellations");     // the old ~/Library/Caches/DTFE while it exists
+std::string device_text(const Args& a) {
+    if (!a.gpu) return "the CPU";
+    return "the CPU and the GPU (split " + a.gpu_split + (a.gpu_split == "share" ? ", share " + a.gpu_share : "") + ")";
 }
 
 std::string revision() {
@@ -493,6 +457,7 @@ public:
         const std::string dp = path_join(out, "done.u8");
         done_fd_ = ::open(dp.c_str(), O_RDWR | O_CLOEXEC);
         if (done_fd_ < 0) throw std::runtime_error("[Errno " + std::to_string(errno) + "] " + std::strerror(errno) + ": '" + dp + "'");
+        before_ = n_done();
     }
     ~SliceWriter() { close(); }
 
@@ -578,9 +543,11 @@ private:
                            f("%.4f", geo_.coords[size_t(k)]) + "): " + f("%.1f", seconds) + " s" + note + ", mean density " +
                            f("%.3g", mean_den) + ", max streams " + std::to_string(max_streams);
         if (saturated) line += ", " + std::to_string(saturated) + " above " + std::to_string(cap_) + " (exact in the .over file)";
-        line += " | " + std::to_string(n_done()) + "/" + std::to_string(geo_.slices) + " written";
-        if (todo_left_) line += ", ETA " + duration_text(eta) + " (about " + hhmm_in(eta) + ")";
-        log_(line);
+        const int64_t written = before_ + int64_t(times_.size());
+        const std::string left = todo_left_ ? ", ETA " + duration_text(eta) + " (about " + hhmm_in(eta) + ")" : std::string();
+        line += " | " + std::to_string(written) + "/" + std::to_string(geo_.slices) + " written" + left;
+        log_.progress("slices " + std::to_string(written) + "/" + std::to_string(geo_.slices) + left, line,
+                      int(100 * times_.size() / (times_.size() + size_t(todo_left_))));
     }
 
 public:
@@ -594,14 +561,14 @@ public:
         done_fd_ = -1;
     }
 
-    void summary() {
+    void summary(const std::string& peak = "") {
         double total = 0;
         for (double t : times_) total += t;
         std::string line = "== " + std::to_string(n_done()) + "/" + std::to_string(geo_.slices) + " slices written in " + out_;
         if (!times_.empty())
             line += "; " + std::to_string(times_.size()) + " this run, " + duration_text(total) + " (" +
                     f("%.1f", total / double(times_.size())) + " s per slice)";
-        log_(line);
+        log_(line + (peak.empty() ? "" : ", peak memory " + peak), line);
     }
 
     int64_t n_done() const {
@@ -621,6 +588,7 @@ private:
     std::map<std::string, int> fds_;
     std::map<std::string, int64_t> row_bytes_;
     int done_fd_ = -1, over_fd_ = -1;
+    int64_t before_ = 0;                               // slices there at the start
     int64_t todo_left_;
     int64_t cap_;
     std::vector<double> times_;
@@ -648,7 +616,7 @@ int run_point(const Args& a, const std::string& combined, const std::string& ics
     const bool vel_grad = std::find(fields.begin(), fields.end(), "velDiv") != fields.end();
     auto has = [&](const char* n) { return std::find(fields.begin(), fields.end(), n) != fields.end(); };
     const int64_t rows = 0 < a.rows_per_request && a.rows_per_request < nv ? a.rows_per_request : nv;
-    log("   starting the query server on " + path_name(combined) + " (the first start builds every partition into " + cache +
+    log("   building or loading the tessellation ...", "   starting the query server on " + path_name(combined) + " (the first start builds every partition into " + cache +
         ") ...");
     const auto t0 = std::chrono::steady_clock::now();
     auto since = [](std::chrono::steady_clock::time_point t) {
@@ -693,7 +661,7 @@ int run_point(const Args& a, const std::string& combined, const std::string& ics
     const std::string parts = est->n_partitions > 1 ? ", " + std::to_string(est->n_partitions) + " partitions (" +
                                                           std::to_string(est->resident) + " held in memory at once)"
                                                     : "";
-    log("   server ready in " + duration_text(since(t0)) + ": " + commas(int64_t(est->n_vertices)) + " vertices" + parts);
+    log.detail("   server ready in " + duration_text(since(t0)) + ": " + commas(int64_t(est->n_vertices)) + " vertices" + parts);
 
     const auto ax = plane_axes(a.axis);
     const std::vector<double> u = centre_coords(geo.u0, geo.u1, nu), v = centre_coords(geo.v0, geo.v1, nv);
@@ -1093,34 +1061,32 @@ int binary_real_bytes(const std::string& binary) {
 bool sweep_wanted(const Args& a, const std::vector<std::string>& fields) {
     if (::Env::tristate("LAMINA_STACK_SWEEP") == 0) return false;
     // (options that name the window runs' own settings ask for the window runs)
-    if (a.favor != "accuracy" || a.partition || a.slices_per_run > 0 || a.no_sweep) return false;
+    if (a.gpu || a.partition || a.slices_per_run > 0 || a.no_sweep) return false;
     for (const auto& n : fields)
         if (n != "density" && n != "streams" && n != "caustic") return false;
     return true;
 }
 
-// (LAMINA_MEM_BUDGET_GB: the app's memory row)
-double sweep_room() {
-    const double gb = ::Env::real("LAMINA_MEM_BUDGET_GB", 0.0);
-    return gb > 0 ? gb * 1e9 : kSweepMemoryShare * physical_memory_bytes();
-}
+double sweep_room() { return jobs::stack_sweep_room(memory_budget_gb()); }
 
 std::optional<int> run_sweep(const Args& a, const std::string& combined, const std::string& ics, int64_t particles, const Geometry& geo,
                              const std::vector<std::string>& fields, const std::string& out, std::vector<int64_t>& todo, Log& log,
-                             const std::array<int64_t, 3>& vgrid, const std::array<int64_t, 3>& voff, int64_t cap) {
+                             const std::array<int64_t, 3>& vgrid, const std::array<int64_t, 3>& voff, int64_t cap,
+                             times::Summary& said) {
     const std::string binary = canonical_path(expanduser(a.binary.empty() ? path_join(repo_root(), "PS-DTFE") : a.binary));
     if (!is_file(binary)) return std::nullopt;                      // (run_exact says so)
     const auto ax = plane_axes(geo.axis);
     double room = sweep_room();
     const double avail = available_memory_bytes();
-    if (avail > 0) room = std::min(room, kSweepAvailableShare * avail);
-    if (double(particles) * kSweepParticleBytes > room) {           // (said here: the program would read them all first)
-        log("   the sweep cannot make this stack: it keeps all the particles in memory, " +
-            f("%.0f", double(particles) * kSweepParticleBytes / 1e9) + " GB of the " + f("%.0f", room / 1e9) + " GB it may take; runs of a few slices each instead");
+    if (avail > 0) room = std::min(room, jobs::kSweepAvailableShare * avail);
+    if (double(particles) * jobs::kSweepParticleBytes > room) {           // (said here: the program would read them all first)
+        log.detail("   the sweep cannot make this stack: it keeps all the particles in memory, " +
+            gb::memory(double(particles) * jobs::kSweepParticleBytes) + " of the " + gb::memory(room) + " it may take; runs of a few slices each instead");
         return std::nullopt;
     }
     if (a.max_concurrent != kExactMaxConcurrent || a.cached_partition_gb != kExactCachedPartitionGb)
-        log("   --max-concurrent and --cached-partition-gb are for the runs of a few slices each (--window-runs): one sweep does not use them");
+        log("   the stack is made in one run: --max-concurrent and --cached-partition-gb are not used",
+            "   --max-concurrent and --cached-partition-gb are for the runs of a few slices each (--window-runs): one sweep does not use them");
     const std::string scratch = path_join(out, ".exact_run");
     if (exists(scratch)) fs::remove_all(scratch);
     fs::create_directory(scratch);
@@ -1144,9 +1110,8 @@ std::optional<int> run_sweep(const Args& a, const std::string& combined, const s
     if (!a.no_vertex_mass) cmd.push_back("--ps-vertex-mass");
     if (!ics.empty()) cmd.insert(cmd.end(), {"--ps-lagrangian-input", ics});
     cmd.insert(cmd.end(), {"--run-mode", a.run_mode, "--ps-stack", request, "--verbose", "2"});
-    log("   one PS-DTFE run for " + std::to_string(todo.size()) + " slices of the virtual " + std::to_string(vgrid[0]) + " x " +
-        std::to_string(vgrid[1]) + " x " + std::to_string(vgrid[2]) + " grid: a sweep of the box along " + geo.axis +
-        " (LAMINA_STACK_SWEEP=0 or --window-runs: the runs of a few slices each)");
+    log.detail("   one PS-DTFE run for " + std::to_string(todo.size()) + " slices of the virtual " + std::to_string(vgrid[0]) + " x " +
+        std::to_string(vgrid[1]) + " x " + std::to_string(vgrid[2]) + " grid: a sweep of the box along " + geo.axis);
     FILE* plog = std::fopen(path_join(out, "exact.log").c_str(), "a");
     if (!plog) throw std::runtime_error("cannot open " + path_join(out, "exact.log"));
     std::string joined;
@@ -1184,6 +1149,7 @@ std::optional<int> run_sweep(const Args& a, const std::string& combined, const s
         std::string line;
         while (proc->read_line(line)) {
             std::fwrite(line.data(), 1, line.size(), plog);
+            said.read(line);
             long long k, over;
             unsigned long long top;
             double mean;
@@ -1207,8 +1173,8 @@ std::optional<int> run_sweep(const Args& a, const std::string& combined, const s
         flush(true);
         if (rc_run != 0 && refused.empty())
             throw std::runtime_error("PS-DTFE failed (" + std::to_string(rc_run) + "); its log: " + path_join(out, "exact.log"));
-        if (!refused.empty()) log("   the sweep cannot make this stack: " + refused + "; runs of a few slices each instead");
-        else if (!rss.empty()) log("   the sweep's peak memory: " + rss);
+        if (!refused.empty()) log.detail("   the sweep cannot make this stack: " + refused + "; runs of a few slices each instead");
+        else if (!rss.empty()) log.detail("   the sweep's peak memory: " + rss);
     } catch (const Interrupted&) {
         log("stopped (Ctrl-C): the finished slices are kept; the same command goes on from the next one");
         rc = 130;
@@ -1230,14 +1196,14 @@ std::optional<int> run_sweep(const Args& a, const std::string& combined, const s
     fs::remove_all(scratch, ec);
     todo.erase(std::remove_if(todo.begin(), todo.end(), [&](int64_t k) { return made.count(k) > 0; }), todo.end());
     if (rc == 0 && !refused.empty()) return std::nullopt;
-    if (rc == 0) wr.summary();
+    if (rc == 0) wr.summary(rss);
     return rc;
 }
 
 int run_exact(const Args& a, const std::string& combined, const std::string& ics, const Header& head, const Geometry& geo,
               const std::vector<std::string>& fields, const std::string& out, const std::string& cache,
               const std::vector<int64_t>& todo, Log& log, const std::array<int64_t, 3>& vgrid,
-              const std::array<int64_t, 3>& voff, int64_t k_run, int64_t cap) {
+              const std::array<int64_t, 3>& voff, int64_t k_run, int64_t cap, times::Summary& said) {
     const std::string binary = canonical_path(expanduser(a.binary.empty() ? path_join(repo_root(), "PS-DTFE") : a.binary));
     if (!is_file(binary)) {
         log("!! " + binary + " is not built (make PS-DTFE)");
@@ -1251,7 +1217,7 @@ int run_exact(const Args& a, const std::string& combined, const std::string& ics
     // two scratch folders: a run writes into one while the stack tool stores the run before it from the other
     const std::string scratches[2] = {path_join(out, ".exact_run"), path_join(out, ".exact_run2")};
     const auto runs = runs_of(todo, k_run);
-    log("   " + std::to_string(runs.size()) + " PS-DTFE run(s) of up to " + std::to_string(k_run) + " slices on the virtual " +
+    log.detail("   " + std::to_string(runs.size()) + " PS-DTFE run(s) of up to " + std::to_string(k_run) + " slices on the virtual " +
         std::to_string(vgrid[0]) + " x " + std::to_string(vgrid[1]) + " x " + std::to_string(vgrid[2]) + " grid, " +
         (split ? "partitions " + std::to_string((*split)[0]) + " x " + std::to_string((*split)[1]) + " x " +
                      std::to_string((*split)[2]) + " from " + cache
@@ -1275,7 +1241,7 @@ int run_exact(const Args& a, const std::string& combined, const std::string& ics
         }
     };
     if (a.cached_partition_gb > 0) setdefault("LAMINA_CACHED_PARTITION_GB", g(a.cached_partition_gb));
-    log("Favor: " + favor_text(a));
+    log.detail("Device: " + device_text(a));
     if (a.max_concurrent != 1) {
         setdefault("LAMINA_MERGE_STAGE_GB", g(kExactMergeParkGb));
         setdefault("LAMINA_MERGE_SPILL", "0");
@@ -1291,6 +1257,7 @@ int run_exact(const Args& a, const std::string& combined, const std::string& ics
         if (v && v->is_object()) splits = v->as_object();
     }
     int rc = 0;
+    double peak_gb = 0;
     std::unique_ptr<Child> proc;
     // the run before this one, stored by 'storer' while this one's PS-DTFE works (store_run)
     std::optional<ExactRunOut> pending;
@@ -1329,9 +1296,9 @@ int run_exact(const Args& a, const std::string& combined, const std::string& ics
                     }
                 }
             }
-            // Speed with no share of its own (a 'plan' split's first run, '--gpu-share auto'): 'auto' named, since the
+            // a split with no share of its own (a 'plan' split's first run, '--gpu-share auto'): 'auto' named, since the
             // program keeps an exact deposit on the CPU unless a '--gpu-share' (or '--gpu') asks for the GPU
-            if (gpu_share.empty() && a.favor != "accuracy") gpu_share = "auto";
+            if (gpu_share.empty() && a.gpu) gpu_share = "auto";
             // the window, its edges inside the cells (the program snaps them outward to the cell edges)
             std::array<std::array<double, 2>, 3> window{};
             std::array<int64_t, 3> count{};
@@ -1378,6 +1345,7 @@ int run_exact(const Args& a, const std::string& combined, const std::string& ics
             std::string line;
             while (proc->read_line(line)) {
                 std::fwrite(line.data(), 1, line.size(), plog);
+                said.read(line);
                 std::string ls = line;
                 ls.erase(0, ls.find_first_not_of(" \t\r\n\f\v"));
                 const size_t e = ls.find_last_not_of(" \t\r\n\f\v");
@@ -1410,8 +1378,8 @@ int run_exact(const Args& a, const std::string& combined, const std::string& ics
             std::string msg = "   run of slices " + std::to_string(k0 + 1) + ".." + std::to_string(k1) + ": " + f("%.1f", run_s) + " s";
             for (const char* k : {"parts", "build"})
                 if (notes.count(k)) msg += ", " + notes[k];
-            if (notes.count("rss")) msg += ", peak memory " + notes["rss"];
-            log(msg);
+            if (notes.count("rss")) msg += ", peak memory " + notes["rss"], peak_gb = std::max(peak_gb, std::atof(notes["rss"].c_str()));
+            log.detail(msg);
             if (parts_split && !parts_split->empty()) {
                 const auto& ps = *parts_split;
                 std::map<int64_t, int64_t> tets;
@@ -1452,7 +1420,7 @@ int run_exact(const Args& a, const std::string& combined, const std::string& ics
                                  std::to_string(on_gpu) + " of " + std::to_string(ps.size()) + " partitions on the GPU";
                 if (n_all) gl += ", " + f("%.2f", double(n_g) / double(n_all)) + " of the window's tetrahedra";
                 gl += "; deposits " + f("%.0f", s_g) + " s GPU, " + f("%.0f", s_c) + " s CPU";
-                log(gl);
+                log.detail(gl);
             }
             pending = ExactRunOut{k0, k1, root, scratch, count, run_s};
         }
@@ -1492,7 +1460,7 @@ int run_exact(const Args& a, const std::string& combined, const std::string& ics
             std::error_code ec;
             fs::remove_all(sdir, ec);
         }
-    if (rc == 0) wr.summary();
+    if (rc == 0) wr.summary(peak_gb > 0 ? f("%.4g", peak_gb) + " GB" : "");
     return rc;
 }
 
@@ -1516,7 +1484,7 @@ void stack_voids(const std::string& out, const Geometry& geo, const std::vector<
         log("!! no void catalogue: this program cannot find itself; run 'lamina voids " + out + "'");
         return;
     }
-    log("== the void catalogue of the finished stack (lamina voids " + out + ")");
+    log.detail("== the void catalogue of the finished stack (lamina voids " + out + ")");
     const auto t = std::chrono::steady_clock::now();
     int rc;
     try {
@@ -1531,77 +1499,65 @@ void stack_voids(const std::string& out, const Geometry& geo, const std::vector<
         return;
     }
     const double secs = std::chrono::duration<double>(std::chrono::steady_clock::now() - t).count();
-    if (rc == 0) log("   void catalogue ready (" + duration_text(secs) + ")");
+    if (rc == 0) log.detail("   void catalogue ready (" + duration_text(secs) + ")");
     else log("!! no void catalogue (lamina voids exited " + std::to_string(rc) + "); the stack is complete: 'lamina voids " +
              out + "' builds it");
 }
 
 // ---------------------------------------------------------------------------------------------- main
 bool parse_args(int argc, char** argv, Args& a, int& rc) {
+    const std::string slices_help = "exact: slices per run (default: as many as fit in " + g(100 * jobs::kStackMemoryShare) +
+                                    "% of the memory, at most " + std::to_string(jobs::kStackMaxSlicesPerRun) + ")";
     po::options_description opts(
         "lamina stack [options]\n\n"
-        "Evaluate a STACK of image planes through the whole box (or a slab or window of it), written as raw arrays with "
-        "stack.json and done.u8 (python/dtfelib/pointstack.py and Explore read them). --method point: the fields AT every "
-        "pixel centre, through the query server; --method exact: the exact AVERAGE over every pixel's cell, by windowed "
-        "PS-DTFE runs. Resumable: the same command goes on at the first unfinished slice. A folder holding another stack is "
-        "never overwritten (exit 3). A finished stack's void catalogue is built at the end.\n\n"
-        "  LAMINA_SIM=TNG100-3-Dark lamina stack --snap 99 --nu 4096 --slices 512 --estimate\n"
-        "  LAMINA_SIM=TNG100-3-Dark lamina stack --snap 99 --method exact --grid 2048\n\nOptions");
+        "Slices through the whole box, a slab or a window, kept as a folder that Explore opens: the fields at the pixel "
+        "centres (--method point) or their averages over the pixels' cells (--method exact). The same command goes on with a "
+        "stopped stack; a folder with another stack is left alone (exit 3). A finished stack gets its void catalogue.\n\n"
+        "  LAMINA_SIM=TNG100-3-Dark lamina stack --snap 99 --method exact --grid 2048 --estimate\n\n"
+        "Options");
     std::string grid_s;
     opts.add_options()("help,h", "this help")
         ("sim", po::value(&a.sim), "simulation under LAMINA_DATA_ROOT (default LAMINA_SIM); needs --snap")
         ("combined", po::value(&a.combined), "an explicit combined_*.hdf5 snapshot instead of --sim/--snap")
         ("snap", po::value<int>(), "snapshot number (with --sim)")
-        ("method", po::value(&a.method), "point (the default): the fields AT every pixel centre, through the query server; "
-                                         "exact: the exact AVERAGE over every pixel's cell")
-        ("ics", po::value(&a.ics), "the initial positions (--ps-lagrangian-input): default the simulation's "
-                                   "combined_ics.hdf5 when it exists, else the snapshot's own InitialCoordinates; 'none' "
-                                   "for the latter")
+        ("method", po::value(&a.method), "point (default): the fields at the pixel centres; exact: the averages over the "
+                                         "pixels' cells")
+        ("ics", po::value(&a.ics), "the initial positions (default: the simulation's combined_ics.hdf5; 'none': the snapshot's "
+                                   "own)")
         ("mpc-unit", po::value(&a.mpc_unit), "input length units per box unit (default 1000, kpc)")
-        ("axis", po::value(&a.axis), "the stack's axis, perpendicular to the slices: x, y or z (default z)")
-        ("grid", po::value<int>(), "the whole box as an N^3 grid (N pixels across, one slice per cell along --axis; with "
-                                   "--window / --range the pixels and slices inside them). Instead of --nu and --slices")
+        ("axis", po::value(&a.axis), "the axis across the slices: x, y or z (default z)")
+        ("grid", po::value<int>(), "N pixels across and one slice per cell of an N^3 grid, instead of --nu and --slices")
         ("nu", po::value<int>(), "pixels across a slice (default 4096); square pixels")
         ("slices", po::value<int>(), "slices across --range (default 512)")
-        ("range", po::value(&a.range)->multitoken(), "W0 W1: the stack's extent along --axis in box units (default the box)")
-        ("window", po::value(&a.window)->multitoken(), "U0 U1 V0 V1: each slice's extent in box units (default the box)")
-        ("fields", po::value(&a.fields)->multitoken(), "fields to store (default: density streams caustic; also velocity, "
-                                                       "dispTrace, velDiv). Bytes per point: density 4, streams 2 (+12 for "
-                                                       "a count above 65535), caustic 1, velocity 12, dispTrace 4, velDiv 4")
-        ("out,o", po::value(&a.out), "the stack folder (default <snapdir>/pointeval_stack_<axis><nu>x<slices>, or "
-                                     "exact_stack_..., '_sub' added for a --range or --window)")
-        ("cache", po::value(&a.cache), "the tessellation cache, a local disk with room (~0.15 KB per vertex; default "
-                                       "<snapshot folder>/.dtfe-tessellation-cache, where Explore's Point values and "
-                                       "exact zooms look)")
-        ("partition", po::value(&a.partition), "partitions per axis (default: the server's choice for the memory; exact: "
-                                               "the split already in the cache, else the program's)")
+        ("range", po::value(&a.range)->multitoken(), "W0 W1: the extent along --axis in box units (default the box)")
+        ("window", po::value(&a.window)->multitoken(), "U0 U1 V0 V1: a slice's extent in box units (default the box)")
+        ("fields", po::value(&a.fields)->multitoken(), "density streams caustic (the default), velocity, dispTrace, velDiv")
+        ("out,o", po::value(&a.out), "the stack's folder (default: in the snapshot's folder)")
+        ("cache", po::value(&a.cache), "the tessellation folder, on a local disk (default: <snapshot "
+                                       "folder>/.lamina-tessellation-cache)")
+        ("partition", po::value(&a.partition), "partitions per axis (default: chosen for the memory)")
         ("run-mode", po::value(&a.run_mode), "the program's thread budget: gentle, balanced or performance (default)")
-        ("slices-per-run", po::value(&a.slices_per_run), "--method exact: slices per PS-DTFE run (default: as many as fit "
-                                                         "in 30% of the memory, at most 64)")
-        ("max-concurrent", po::value(&a.max_concurrent), "--method exact: partitions in flight per run (default 3; 0 = "
-                                                         "the program's own choice)")
-        ("cached-partition-gb", po::value(&a.cached_partition_gb), "--method exact: memory booked per cached partition "
-                                                                   "in flight (default 6; 0 = the program's own)")
-        ("favor", po::value(&a.favor), "--method exact: accuracy (the default: the CPU alone, in double) or speed (the "
-                                       "GPU deposits part of each run)")
-        ("gpu-split", po::value(&a.gpu_split), "--method exact: share (default), live or plan")
-        ("gpu-share", po::value(&a.gpu_share), "--gpu-split share: the program's --gpu-share (default 0.4; 'auto')")
+        ("slices-per-run", po::value(&a.slices_per_run), slices_help.c_str())
+        ("max-concurrent", po::value(&a.max_concurrent), "exact, runs of a few slices: partitions at a time (default 3; "
+                                                         "0: the program's choice)")
+        ("cached-partition-gb", po::value(&a.cached_partition_gb), "exact, runs of a few slices: memory booked per cached "
+                                                                   "partition (default 6; 0: the program's)")
+        ("favor", po::value<std::string>(), "no effect (older scripts may give it)")
+        ("gpu-split", po::value(&a.gpu_split), "exact: the GPU does a part of each run: share, live or plan (default: the CPU alone)")
+        ("gpu-share", po::value(&a.gpu_share), "the same, with the program's --gpu-share (0.4 with --gpu-split share; 'auto')")
         ("gpu-tet-share", po::value(&a.gpu_tet_share), "--gpu-split plan: the GPU's share of a window's tetrahedra "
                                                        "(default 0.35)")
         ("padding", po::value(&a.padding), "particles copied around each partition, in mean spacings (default 50)")
-        ("rows-per-request", po::value(&a.rows_per_request), "split each slice into requests of R rows (default 0: one "
-                                                             "request per slice)")
-        ("max-slices", po::value(&a.max_slices), "stop after K more slices (a timing test; the next run goes on)")
+        ("rows-per-request", po::value(&a.rows_per_request), "split each slice into requests of this many rows (default 0: one)")
+        ("max-slices", po::value(&a.max_slices), "stop after this many more slices; the next run goes on")
         ("estimate", po::bool_switch(&a.estimate), "print the pixels, disk and memory this stack needs, then stop")
         ("no-vertex-mass", po::bool_switch(&a.no_vertex_mass), "leave out --ps-vertex-mass")
-        ("no-flat-mesh", po::bool_switch(&a.no_flat_mesh), "--method point: reload the partitions' tessellations instead of "
-                                                           "mapping their flat meshes (the same values, slower)")
+        ("no-flat-mesh", po::bool_switch(&a.no_flat_mesh), "point: load the tessellations whole (the same values, slower)")
         ("no-caffeinate", po::bool_switch(&a.no_caffeinate), "macOS: let the computer sleep while the run works")
-        ("window-runs", po::bool_switch(&a.no_sweep), "--method exact: runs of a few slices each on the tessellation cache, not one "
-                                                      "sweep of the box (the default for density, streams and caustic with "
-                                                      "--favor accuracy; --partition or --slices-per-run ask for them too)")
+        ("window-runs", po::bool_switch(&a.no_sweep), "exact: runs of a few slices each, not one sweep of the box")
         ("no-voids", po::bool_switch(&a.no_voids), "do not build the finished stack's void catalogue")
-        ("binary", po::value(&a.binary), "the PS-DTFE binary (default the repository's)");
+        ("verbose", kVerboseHelp)
+        ("binary", po::value(&a.binary), "the PS-DTFE program (default: Lamina's own)");
     po::positional_options_description pos;
     po::variables_map vm;
     if (!cli_parse("stack", argc, argv, opts, pos, vm)) {
@@ -1618,6 +1574,7 @@ bool parse_args(int argc, char** argv, Args& a, int& rc) {
         rc = 2;
         return false;
     };
+    if (vm.count("verbose")) verbose_output() = true;
     if (vm.count("snap")) a.snap = vm["snap"].as<int>();
     if (vm.count("grid")) a.grid = vm["grid"].as<int>();
     if (vm.count("nu")) a.nu = vm["nu"].as<int>();
@@ -1628,8 +1585,6 @@ bool parse_args(int argc, char** argv, Args& a, int& rc) {
     if (a.axis != "x" && a.axis != "y" && a.axis != "z") return error("argument --axis: invalid choice: '" + a.axis + "' (choose from 'x', 'y', 'z')");
     if (a.run_mode != "gentle" && a.run_mode != "balanced" && a.run_mode != "performance")
         return error("argument --run-mode: invalid choice: '" + a.run_mode + "' (choose from 'gentle', 'balanced', 'performance')");
-    if (!a.favor.empty() && a.favor != "speed" && a.favor != "accuracy")
-        return error("argument --favor: invalid choice: '" + a.favor + "' (choose from 'speed', 'accuracy')");
     if (!a.gpu_split.empty() && a.gpu_split != "share" && a.gpu_split != "live" && a.gpu_split != "plan")
         return error("argument --gpu-split: invalid choice: '" + a.gpu_split + "' (choose from 'share', 'live', 'plan')");
     if (vm.count("range") && a.range.size() != 2) return error("argument --range: expected 2 arguments");
@@ -1640,10 +1595,9 @@ bool parse_args(int argc, char** argv, Args& a, int& rc) {
                          "'velocity', 'dispTrace', 'velDiv')");
     if (a.grid && (a.nu || a.slices)) return error("--grid sets the pixels and the slices: give it instead of --nu and --slices");
     if (a.grid && *a.grid < 2) return error("--grid must be at least 2");
-    const bool split_asked = (!a.gpu_split.empty() && a.gpu_split != "share") || (!a.gpu_share.empty() && a.gpu_share != "0");
-    if (a.favor.empty()) a.favor = split_asked ? "speed" : kFavorDefault;
-    if (a.favor == "accuracy") {
-        if (split_asked) return error("--favor accuracy runs every partition on the CPU: leave out --gpu-split and --gpu-share");
+    if (a.gpu_split.empty() || a.gpu_split == "share") a.gpu = a.gpu_share != "0" && !(a.gpu_split.empty() && a.gpu_share.empty());
+    else a.gpu = true;
+    if (!a.gpu) {
         a.gpu_split = "share";
         a.gpu_share = "0";
     } else {
@@ -1702,7 +1656,12 @@ int stack_main(Args& a) {
     const std::string out = py_path(expanduser(!a.out.empty() ? a.out
                                                               : path_join(snapdir, kind + "_" + a.axis + std::to_string(nu) + "x" +
                                                                                        std::to_string(ns) + (sub ? "_sub" : ""))));
-    const std::string cache = py_path(expanduser(!a.cache.empty() ? a.cache : default_cache(near)));
+    // (one kept in another folder that Explore looks in is taken, not made again)
+    TessRun tess;
+    tess.snapshot = combined, tess.lagrangian = ics, tess.mpc_unit = a.mpc_unit, tess.real_bytes = binary_real_bytes(a.binary);
+    const explore::TessFolders folders{a.cache, ""};
+    const std::string cache = py_path(a.partition ? explore::default_cache_dir(near, folders)
+                                                  : explore::kept_cache_dir(tess, near, folders, explore::ic_search_roots(path_parent(sim_root))));
     const bool vel_grad = std::find(fields.begin(), fields.end(), "velDiv") != fields.end();
     auto has = [&](const char* n) { return std::find(fields.begin(), fields.end(), n) != fields.end(); };
     json::array server_options{"--periodic", "--padding", g(a.padding)};
@@ -1711,7 +1670,8 @@ int stack_main(Args& a) {
     int64_t k_run = 0;
     if (exact) {
         std::tie(vgrid, voff) = exact_grid(geo, head.box);
-        k_run = std::min(ns, exact_slices_per_run(a, fields, nu, nv));
+        k_run = std::min(ns, a.slices_per_run > 0 ? int64_t(a.slices_per_run)
+                                                  : jobs::stack_slices_per_run(fields, nu, nv, memory_budget_gb()));
     }
     const int64_t pts_slice = nv * nu;
     std::vector<std::pair<std::string, int64_t>> disk;
@@ -1723,58 +1683,58 @@ int stack_main(Args& a) {
     const std::string out_parent = path_parent(out);
     const double free = disk_free_bytes(exists(out_parent) ? out_parent : snapdir);
 
+    const bool all = verbose_output() || a.estimate;
+    std::cout << version_line() << "\n";
     std::cout << "Stack: " << ns << " slices of " << nu << " x " << nv << " pixels along " << a.axis << " (" << geo.u_axis
               << geo.v_axis << " slices), " << a.axis << " " << g(geo.w0) << ".." << g(geo.w1) << ", slice spacing "
               << f("%.4g", (geo.w1 - geo.w0) / double(ns)) << ", pixel " << f("%.4g", (geo.u1 - geo.u0) / double(nu))
               << " box units\n";
-    std::cout << "Method: " << (exact ? "exact cell averages (the pixel x pixel x slice-spacing cell)" : "point evaluation at pixel centres") << "\n";
-    if (exact) std::cout << "Favor:  " << favor_text(a) << "\n";
+    std::cout << "Method: " << (exact ? "exact cell averages" : "values at the pixel centres") << "\n";
+    if (exact) std::cout << "Device: " << device_text(a) << "\n";
     std::cout << "Snapshot: " << combined << " (z = " << f("%.3f", head.redshift) << ", " << commas(head.particles)
               << " particles, box " << g(head.box) << ")\n";
-    std::cout << "Pixels: " << commas(pts_slice) << " per slice, " << commas(pts_slice * ns) << " in all\n";
+    if (all) std::cout << "Pixels: " << commas(pts_slice) << " per slice, " << commas(pts_slice * ns) << " in all\n";
     std::string dl;
-    for (size_t i = 0; i < disk.size(); i++) dl += (i ? ", " : "") + disk[i].first + " " + gb_text(double(disk[i].second));
-    std::cout << "Disk:   " << dl << "  = " << gb_text(double(total)) << " in " << out << " (free there: " << gb_text(free) << ")\n";
+    for (size_t i = 0; i < disk.size(); i++) dl += (i ? ", " : "") + disk[i].first + " " + gb::disk(double(disk[i].second));
+    std::cout << "Disk:   " << dl << "  = " << gb::disk(double(total)) << " in " << out << " (free there: " << gb::disk(free) << ")\n";
     const bool one_sweep = exact && sweep_wanted(a, fields);
-    if (one_sweep) {
+    if (!all) {
+    } else if (one_sweep) {
         // (ps_stack_run.cc: 18 bytes per pixel for each of the planes it holds, 96 where they fit, 32 at least)
         const double plane = 18.0 * double(pts_slice), room = sweep_room();
         const double beside = double(head.particles) * 170.0;
-        std::cout << "Runs:   one PS-DTFE run that sweeps the box along " << a.axis << " and writes each slice once, on the virtual "
-                  << vgrid[0] << " x " << vgrid[1] << " x " << vgrid[2] << " grid: about " << gb_text(beside)
-                  << " for the particles and their tessellations and " << gb_text(plane * 32) << " to " << gb_text(plane * 96)
-                  << " for the planes at hand (it may take " << gb_text(room) << " of the memory of " << gb_text(physical_memory_bytes())
-                  << "; with too little it makes runs of " << k_run << " slices each on the tessellation cache)\n";
+        std::cout << "Runs:   one PS-DTFE run along " << a.axis << " on the virtual "
+                  << vgrid[0] << " x " << vgrid[1] << " x " << vgrid[2] << " grid: about " << gb::memory(beside)
+                  << " for the particles and their tessellations and " << gb::memory(plane * 32) << " to " << gb::memory(plane * 96)
+                  << " for the planes at hand (of the " << gb::memory(room) << " it may take)\n";
     } else if (exact) {
-        const double win = double(k_run * pts_slice * exact_cell_bytes(fields));
+        const double win = double(k_run * pts_slice * jobs::stack_cell_bytes(fields));
         const int64_t per_cell = 2 + has("caustic") + 3 * has("velocity") + 7 * has("dispTrace") + 9 * vel_grad;
         std::cout << "Runs:   " << k_run << " slices per PS-DTFE run (" << (ns + k_run - 1) / k_run
                   << " runs for the whole stack) on the virtual " << vgrid[0] << " x " << vgrid[1] << " x " << vgrid[2]
-                  << " grid; a run's window holds about " << gb_text(win) << " beside the partitions' tessellations (memory "
-                  << gb_text(physical_memory_bytes()) << "); each run also writes about "
-                  << gb_text(double(k_run * pts_slice * 4 * per_cell)) << " of grids into the stack folder, copied in while "
-                  << "the next run computes\n";
+                  << " grid: about " << gb::memory(win) << " a run beside the tessellations, and "
+                  << gb::disk(double(k_run * pts_slice * 4 * per_cell)) << " of grids in the stack folder\n";
         const auto split = a.partition ? std::optional<std::array<int, 3>>(std::array<int, 3>{a.partition, a.partition, a.partition})
                                        : cached_split(cache, combined, ics, binary_real_bytes(a.binary));
-        std::cout << "Cache:  " << cache << ": "
+        std::cout << "Tessellation folder: " << cache << ": "
                   << (split && !a.partition ? "partitions " + std::to_string((*split)[0]) + " x " + std::to_string((*split)[1]) +
                                                   " x " + std::to_string((*split)[2]) + " found"
                       : a.partition ? "partitions " + std::to_string(a.partition) + " per axis (--partition)"
                                     : "no partitions of this snapshot yet: the first run builds them (about " +
-                                          gb_text(double(head.particles) * 1.3 * 150) + " once)")
+                                          gb::disk(double(head.particles) * 1.3 * 150) + " once)")
                   << "\n";
     } else {
         const int64_t rows = 0 < a.rows_per_request && a.rows_per_request < nv ? a.rows_per_request : nv;
         const int64_t req_pts = rows * nu;
         const int64_t req_mem = req_pts * (kPointBytes + (vel_grad ? 72 + 72 : 0) + 4 * kRecBytes[vel_grad]);
-        std::cout << "Server: one request of " << commas(req_pts) << " points holds about " << gb_text(double(req_mem))
-                  << " beside the resident tessellations (about 4 streams per point; at z = 0 halos raise it); tessellation "
-                  << "cache in " << cache << " (about " << gb_text(double(head.particles) * 1.3 * 150) << " once)\n";
+        std::cout << "Server: one request of " << commas(req_pts) << " points holds about " << gb::memory(double(req_mem))
+                  << " beside the tessellations\nTessellation folder: " << cache << " (about "
+                  << gb::disk(double(head.particles) * 1.3 * 150) << ")\n";
     }
     std::cout.flush();
     if (a.estimate) {
         std::cout << "Time: start with '--max-slices " << (one_sweep ? std::min<int64_t>(ns, 64) : exact ? std::min(ns, k_run * 2) : 3)
-                  << "': the log gives the time per slice and the ETA for the rest." << std::endl;
+                  << "': the log gives the time per slice" << std::endl;
         return 0;
     }
 
@@ -1840,8 +1800,8 @@ int stack_main(Args& a) {
     } else {
         fs::create_directories(out);
         if (free < double(total) + 2e9)
-            die("not enough free disk in " + out_parent + ": the stack needs " + gb_text(double(total)) + " (+2 GB), " +
-                gb_text(free) + " is free");
+            die("not enough free disk in " + out_parent + ": the stack needs " + gb::disk(double(total)) + " (+2 GB), " +
+                gb::disk(free) + " is free");
         for (const auto& [n, bytes] : disk) {
             const std::string p = path_join(out, stack_field(n)->file);
             const int fd = ::open(p.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
@@ -1922,11 +1882,15 @@ int stack_main(Args& a) {
     else
         log("== " + name + ": " + std::to_string(todo.size()) + " of " + std::to_string(ns) + " slices to compute");
     int rc;
+    const auto t0 = std::chrono::steady_clock::now();
+    const double slices = double(todo.size());
+    const bool kept = !exact && tessellation_state(cache, combined, ics).complete;
+    times::Summary said;
     try {
         std::optional<int> swept;
-        if (exact && sweep_wanted(a, fields)) swept = run_sweep(a, combined, ics, head.particles, geo, fields, out, todo, log, vgrid, voff, cap);
+        if (exact && sweep_wanted(a, fields)) swept = run_sweep(a, combined, ics, head.particles, geo, fields, out, todo, log, vgrid, voff, cap, said);
         rc = swept ? *swept
-             : exact ? run_exact(a, combined, ics, head, geo, fields, out, cache, todo, log, vgrid, voff, k_run, cap)
+             : exact ? run_exact(a, combined, ics, head, geo, fields, out, cache, todo, log, vgrid, voff, k_run, cap, said)
                      : run_point(a, combined, ics, head, geo, fields, out, cache, todo, log, cap);
         if (rc == 0 && !a.no_voids) {
             int64_t written = 0;
@@ -1934,6 +1898,16 @@ int stack_main(Args& a) {
             char c;
             while (in.get(c)) written += c ? 1 : 0;
             if (written == ns) stack_voids(out, geo, fields, log);
+        }
+        // (one that found its tessellations built says nothing of a whole stack's time)
+        if (rc == 0 && !kept && said.engine.find("cached") == std::string::npos) {
+            times::Timing t;
+            t.kind = "stack", t.what = path_name(sim_root), t.fields = fields;
+            t.like = times::stack_route(exact, swept.has_value(), a.gpu, a.run_mode);
+            t.engine = exact ? said.engine : "point values, CPU";
+            t.particles = double(head.particles), t.cells = slices * double(pts_slice);
+            t.seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count(), t.peak_gb = said.peak_gb;
+            times::record(t);
         }
     } catch (const Interrupted&) {
         log("stopped (Ctrl-C): the finished slices are kept; the same command goes on from the next one");

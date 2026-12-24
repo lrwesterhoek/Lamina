@@ -5,11 +5,14 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdlib>
+#include <filesystem>
 #include <fstream>
 #include <map>
+#include <set>
 #include <sstream>
 #include <stdexcept>
 
+#include "explore_server.h"
 #include "jobs.h"
 #include "jobs_detail.h"
 #include "proc.h"
@@ -48,35 +51,15 @@ Env plot_env(const std::string& data_root, const std::string& sim) {
     return e;
 }
 
-std::string py_repr(const std::string& s) {
-    const bool dq = s.find('\'') != std::string::npos && s.find('"') == std::string::npos;
-    const char quote = dq ? '"' : '\'';
-    std::string out(1, quote);
-    for (unsigned char c : s) {
-        if (c == '\\') out += "\\\\";
-        else if (c == static_cast<unsigned char>(quote)) out += std::string("\\") + char(quote);
-        else if (c == '\n') out += "\\n";
-        else if (c == '\r') out += "\\r";
-        else if (c == '\t') out += "\\t";
-        else if (c < 0x20 || c == 0x7f) {
-            char b[8];
-            std::snprintf(b, sizeof b, "\\x%02x", c);
-            out += b;
-        }
-        else out += char(c);
-    }
-    return out + quote;
-}
-
 std::optional<std::vector<double>> window_values(const std::string& text) {
     const auto parts = words(text);
     if (parts.empty()) return std::nullopt;
     if (parts.size() != 4)
-        throw std::invalid_argument("the window needs four numbers: u0 u1 v0 v1 (Mpc; blank = the whole box)");
+        throw std::invalid_argument("Plane window: four numbers, u0 u1 v0 v1");
     std::vector<double> vals;
     for (const auto& p : parts) {
         const auto v = runlog::py_float_text(p);
-        if (!v) throw std::invalid_argument("could not convert string to float: " + py_repr(p));
+        if (!v) throw std::invalid_argument("Plane window: '" + p + "' is not a number");
         vals.push_back(*v);
     }
     // min(vals) < 0 as Python's min sees it (a NaN first stays the minimum; later ones never compare smaller)
@@ -84,7 +67,7 @@ std::optional<std::vector<double>> window_values(const std::string& text) {
     for (size_t k = 1; k < 4; k++)
         if (vals[k] < lo) lo = vals[k];
     if (lo < 0 || !(vals[1] > vals[0] && vals[3] > vals[2]))
-        throw std::invalid_argument("the window needs u1 > u0 and v1 > v0, all >= 0 (Mpc)");
+        throw std::invalid_argument("Plane window: u1 above u0, v1 above v0, none negative");
     return vals;
 }
 
@@ -214,10 +197,50 @@ std::string joined(const std::vector<std::string>& v, const std::string& sep) {
     return out;
 }
 
+// the '--sample-points' file of a run's command: the unquoted path up to the next option
+std::string points_file(const std::string& command) {
+    const std::string option = "--sample-points ";
+    const size_t k = command.find(option);
+    if (k == std::string::npos) return "";
+    const size_t a = k + option.size();
+    return py_strip(command.substr(a, command.find(" --", a) - a));
+}
+
+std::string numbers_text(std::vector<int64_t> v) {                            // "33 99"
+    std::sort(v.begin(), v.end());
+    std::string out;
+    for (const auto n : v) out += (out.empty() ? "" : " ") + std::to_string(n);
+    return out;
+}
+
 // float(text) as Python reads a typed centre: nullopt where it raises
 std::optional<double> centre_value(const std::string& text) { return runlog::py_float_text(text); }
 
+// the snapshots whose run logs have the job's settings, as the pipeline's own dry run compares them. 'state': the times of
+// the files that depends on
+UpToDate made_with_settings(const PipelineSpec& s, const std::string& sim, int64_t n, const std::vector<int64_t>& snaps,
+                            const std::string& state) {
+    auto [argv, env] = s.command();
+    env.set("SIMS", sim);
+    env.set("NU", std::to_string(n));
+    env.set("SNAPS", numbers_text(snaps));
+    return ask_up_to_date("pipeline\n" + sim_dir(sim, s.data_root) + '\n' + std::to_string(n), argv, env, state);
+}
+
 }  // namespace
+
+std::string plane_shape(const std::string& path) {
+    const int64_t points = plane_points(path);
+    if (const auto side = read_json(with_suffix(path, ".json")); side && side->is_object()) {
+        const auto& o = side->as_object();
+        const auto nu = side_int(o, "nu", 0), nv = side_int(o, "nv", 0), planes = side_int(o, "planes", 1), k = side_int(o, "supersample", 1);
+        if (points > 0 && nu && nv && planes && k && *nu * *nv * *planes * *k * *k == points)
+            return std::to_string(*nu) + (*nu == *nv ? "²" : " × " + std::to_string(*nv)) + " pixels" +
+                   (*planes > 1 ? ", " + std::to_string(*planes) + " planes" : "") +
+                   (*k > 1 ? ", " + std::to_string(*k) + " × " + std::to_string(*k) + " sub-samples" : "");
+    }
+    return explore::commas_text(points) + " pixels";
+}
 
 // ------------------------------------------------------------------------------------------------ the Pipeline job
 PipelineSpec::PipelineSpec() {
@@ -229,7 +252,6 @@ PipelineSpec::PipelineSpec() {
 
 void PipelineSpec::normalise() {
     if (quality.empty()) quality = kQualityDefault;
-    favor = job_favor(*this);
     advanced = advanced_object(clean_advanced(advanced, advanced_keys()));
 }
 
@@ -257,6 +279,10 @@ PipelineSpec PipelineSpec::from_dict(const json::object& d) {
     };
     str("data_root", s.data_root);
     strs("sims", s.sims);
+    if (const json::value* v = d.if_contains("snapshots"); v && v->is_array())
+        for (const auto& x : v->as_array())
+            if (const auto i = runlog::py_int(x)) s.snapshots.push_back(*i);
+    boolean("slice", s.slice);
     integer("nu", s.nu);
     str("axis", s.axis);
     str("center", s.center);
@@ -268,11 +294,11 @@ PipelineSpec PipelineSpec::from_dict(const json::object& d) {
     integer("grid", s.grid);
     strs("fields", s.fields);
     str("quality", s.quality);
-    str("favor", s.favor);
     str("run_mode", s.run_mode);
     boolean("caustics", s.caustics);
     boolean("caustic_cusps", s.caustic_cusps);
     str("tess_cache", s.tess_cache);
+    str("tess_folder", s.tess_folder);
     boolean("keep_tess", s.keep_tess);
     boolean("brick_grids", s.brick_grids);
     boolean("mean_field_grids", s.mean_field_grids);
@@ -291,6 +317,7 @@ PipelineSpec PipelineSpec::from_dict(const json::object& d) {
     real("render_smooth_derivatives", s.render_smooth_derivatives);
     boolean("render_fixed_range", s.render_fixed_range);
     boolean("render_force", s.render_force);
+    if (const json::value* v = d.if_contains("maps"); v && v->is_object()) s.maps = *v;
     // a saved figures folder that is the old default (python/figures, saved verbatim) reads as today's default
     str("figures_root", s.figures_root_);
     if (!s.figures_root_.empty() && py_path(s.figures_root_) == py_path(places().repo + "/python/figures"))
@@ -298,9 +325,34 @@ PipelineSpec PipelineSpec::from_dict(const json::object& d) {
     boolean("adaptive", s.adaptive);
     if (const json::value* v = d.if_contains("plan")) s.plan = *v;
     str("plan_key", s.plan_key);
+    // (a key saved while jobs still had a 'favor': the runs are those of its default)
+    boost::system::error_code ec;
+    if (json::value key = parse_json(s.plan_key, ec); !ec && key.is_object())
+        if (json::object& o = key.as_object(); o.contains("favor") && py_equal(o["favor"], json::value("accuracy"))) {
+            o.erase("favor");
+            if (s.keep_tess) o["keep_tess"] = true;          // (the keys of that time named it only where it was off)
+            else o.erase("keep_tess");
+            s.plan_key = py_json_dumps(sorted(key));
+        }
+    integer("plan_nu", s.plan_nu);
     if (const json::value* v = d.if_contains("advanced")) s.advanced = *v;
     s.normalise();
     return s;
+}
+
+std::vector<std::pair<int64_t, std::string>> values_of_slice(const std::string& sim_path, const std::string& bin) {
+    std::vector<std::pair<int64_t, std::string>> out;
+    const std::string values = ".pts_den";
+    for (const auto& [d, f] : combined_files(sim_path))
+        for (const auto& name : list_dir(join(sim_path, d))) {
+            if (name.size() <= values.size() || with_suffix(name, values) != name) continue;
+            const std::string root = join(join(sim_path, d), name.substr(0, name.size() - values.size()));
+            const std::string file = points_file(runlog::parse_runlog(root + ".runlog").command);
+            std::error_code ec;                            // (a folder that was moved: its name alone)
+            if (name_of(file) == name_of(bin) && (!is_file(file) || !is_file(bin) || std::filesystem::equivalent(file, bin, ec)))
+                out.emplace_back(std::stoll(f.substr(9, 3)), root);
+        }
+    return out;
 }
 
 json::object PipelineSpec::to_dict() const {
@@ -309,6 +361,8 @@ json::object PipelineSpec::to_dict() const {
     json::object d;
     d["data_root"] = data_root;
     d["sims"] = sv;
+    if (!snapshots.empty()) d["snapshots"] = json::array(snapshots.begin(), snapshots.end());   // (written only when set)
+    if (!slice) d["slice"] = false;                                            // (written only when off)
     d["nu"] = nu;
     d["axis"] = axis;
     d["center"] = center;
@@ -320,12 +374,12 @@ json::object PipelineSpec::to_dict() const {
     d["grid"] = grid;
     d["fields"] = str_array(fields);
     d["quality"] = quality;
-    d["favor"] = favor;
     d["run_mode"] = run_mode;
     d["caustics"] = caustics;
     d["caustic_cusps"] = caustic_cusps;
     d["tess_cache"] = tess_cache;
-    if (!keep_tess) d["keep_tess"] = false;     // (written only when off)
+    if (!tess_folder.empty()) d["tess_folder"] = tess_folder;
+    d["keep_tess"] = keep_tess;
     if (!brick_grids) d["brick_grids"] = false;
     if (!mean_field_grids) d["mean_field_grids"] = false;
     if (!mean_field_extra.empty()) d["mean_field_extra"] = mean_field_extra;   // (written only when set)
@@ -343,19 +397,21 @@ json::object PipelineSpec::to_dict() const {
     d["render_smooth_derivatives"] = render_smooth_derivatives;
     d["render_fixed_range"] = render_fixed_range;
     d["render_force"] = render_force;
+    if (maps.is_object()) d["maps"] = maps;                                    // (written only when set)
     d["figures_root"] = figures_root_;
     d["adaptive"] = adaptive;
     d["plan"] = plan;
     d["plan_key"] = plan_key;
+    if (plan_nu) d["plan_nu"] = plan_nu;                                       // (written only when set)
     const Advanced adv = job_advanced(*this);
     if (!adv.empty()) d["advanced"] = advanced_object(adv);
     return d;
 }
 
 std::string PipelineSpec::memory_key() const {
-    std::vector<std::string> ignore = {"sims",         "nu",     "force",  "plan_only", "adaptive",  "plan",
-                                       "plan_key",     "figures_root", "center", "thickness",
-                                       "start_over",   "keep_tess", "brick_grids", "mean_field_grids", "mean_field_extra"};
+    std::vector<std::string> ignore = {"sims",         "snapshots", "maps", "nu", "force",  "plan_only", "adaptive",  "plan",
+                                       "plan_key",     "plan_nu", "figures_root", "center", "thickness",
+                                       "start_over",   "tess_folder", "brick_grids", "mean_field_grids", "mean_field_extra"};
     for (const char* k : kPipelineRenderKeys) ignore.push_back(k);
     return memory_key_of(*this, ignore);
 }
@@ -378,6 +434,10 @@ std::optional<int64_t> PipelineSpec::planned_nu(const std::string& sim, int64_t 
     const json::value* v = p->as_object().if_contains(snap3(snap));
     if (!v || !truthy(*v)) return std::nullopt;
     return runlog::py_int(*v);
+}
+
+bool PipelineSpec::planned() const {
+    return adaptive && slice && (!plan_nu || plan_nu == nu) && plan_key == memory_key();
 }
 
 int64_t PipelineSpec::plane_points(int64_t n) const {
@@ -425,6 +485,7 @@ Step PipelineSpec::check_step(const std::string& sim, const std::vector<int64_t>
         if (!only) env.set(k, v);
     }
     env.set("AUTO_TUNE_REPORT", "1");
+    if (!slice) return Step{sim + ": memory check", argv, env, "", ""};
     const std::string pj = plane_json(sim, n), bin = with_suffix(pj, ".bin");
     const auto match = is_file(bin) && is_file(pj) ? plane_matches(sim, n) : std::optional<bool>(false);
     if (is_file(bin) && is_file(pj) && match != std::optional<bool>(false)) {
@@ -433,11 +494,60 @@ Step PipelineSpec::check_step(const std::string& sim, const std::vector<int64_t>
         env.set("LAMINA_AUTO_PTS_N", std::to_string(plane_points(n)));
         env.set("LAMINA_AUTO_PTS_VEL_GRAD", vel_grad ? "1" : "0");
     }
-    return Step{"memory check " + sim + " " + std::to_string(n) + "^2", argv, env, "", ""};
+    return Step{sim + ": memory check, slice of " + std::to_string(n) + kSquare, argv, env, "", ""};
 }
 
 std::pair<std::vector<int64_t>, int64_t> PipelineSpec::stale(const std::string& sim, int64_t n) const {
+    const ToCompute c = to_compute(sim, n);
+    return {c.todo, c.total};
+}
+
+bool PipelineSpec::counting() const {
+    return std::any_of(sims.begin(), sims.end(), [this](const std::string& sim) { return to_compute(sim).asking; });
+}
+
+std::vector<int64_t> PipelineSpec::snaps_of(const std::string& sim) const {
+    std::vector<int64_t> out;
+    for (const auto& [d, f] : combined_files(sim_dir(sim, data_root)))
+        if (const int64_t n = std::stoll(f.substr(9, 3)); snapshots.empty() || std::find(snapshots.begin(), snapshots.end(), n) != snapshots.end())
+            out.push_back(n);
+    return out;
+}
+
+RunSpec PipelineSpec::grids_of(const std::string& sim) const {
+    RunSpec g;
+    static_cast<JobSpec&>(g) = *this;
+    g.data_root = data_root, g.sim = sim, g.snapshots = snaps_of(sim);
+    g.grid = grid, g.output_prefix = output_prefix, g.scratch_dir = scratch_dir;
+    g.start_over = start_over || force, g.plan_only = plan_only;
+    return g;
+}
+
+ToCompute PipelineSpec::to_compute(const std::string& sim, int64_t n) const {
+    if (!slice) return grids_of(sim).to_compute();
     const std::string sp = sim_dir(sim, data_root);
+    const std::vector<int64_t> chosen = snaps_of(sim);
+    const auto left_out = [&](int64_t snap) { return std::find(chosen.begin(), chosen.end(), snap) == chosen.end(); };
+    ToCompute out;
+    if (!n && planned()) {
+        // each snapshot at the size the plan gives it, the job's own without one
+        std::map<int64_t, ToCompute> at_size;
+        for (const auto& [d, f] : combined_files(sp)) {
+            const int64_t snap = std::stoll(f.substr(9, 3)), at = planned_nu(sim, snap).value_or(nu);
+            if (left_out(snap)) continue;
+            out.total++;
+            if (!at_size.count(at)) at_size[at] = to_compute(sim, at);
+            const ToCompute& c = at_size[at];
+            if (std::find(c.todo.begin(), c.todo.end(), snap) == c.todo.end()) continue;
+            out.todo.push_back(snap);
+            if (c.unsure.count(snap)) {
+                out.unsure.insert(snap);
+                out.asking = out.asking || c.asking;
+            }
+        }
+        return out;
+    }
+    n = n ? n : nu;
     const std::string pj = plane_json(sim, n), bin = with_suffix(pj, ".bin");
     const bool plane_ok = is_file(bin) && is_file(pj) && plane_matches(sim, n) != std::optional<bool>(false);
     std::optional<int64_t> want_pts;
@@ -464,14 +574,15 @@ std::pair<std::vector<int64_t>, int64_t> PipelineSpec::stale(const std::string& 
         }
         if (!ok) want_pts = jobs::plane_points(bin);
     }
-    std::vector<int64_t> todo;
-    int64_t total = 0;
+    std::vector<int64_t> all, kept;
+    std::string state;
     for (const auto& [d, f] : combined_files(sp)) {
         const std::string dir = join(sp, d), comb = join(dir, f);
         const int64_t snap = std::stoll(f.substr(9, 3));
-        total++;
+        if (left_out(snap)) continue;
+        all.push_back(snap);
         const std::string den = join(dir, output_prefix + ".pts_den");
-        bool fresh = !force && plane_ok && is_file(den);
+        bool fresh = !force && !start_over && plane_ok && is_file(den);
         if (fresh) {
             const auto td = mtime_of(den), tc = mtime_of(comb), tb = mtime_of(bin);
             fresh = td && tc && tb && *td > std::max(*tc, *tb);
@@ -481,95 +592,151 @@ std::pair<std::vector<int64_t>, int64_t> PipelineSpec::stale(const std::string& 
             fresh = sz && want_pts && *sz / 8 == *want_pts;
         }
         if (fresh && vel_grad) fresh = is_file(join(dir, output_prefix + ".pts_velGrad"));
-        if (fresh) fresh = !runlog::older_log(join(dir, output_prefix + ".runlog"));
-        if (!fresh) todo.push_back(snap);
+        const std::string log = join(dir, output_prefix + ".runlog");
+        if (fresh) fresh = !runlog::older_log(log);
+        if (!fresh) continue;
+        kept.push_back(snap);
+        state += file_stamp(den) + ' ' + file_stamp(log) + ' ';
     }
-    return {todo, total};
+    UpToDate said;
+    if (!kept.empty()) {
+        const std::string& repo = places().repo;
+        for (const auto& p : {bin, pj, join(sp, "combined_ics.hdf5"), join(repo, "lamina"), join(repo, "PS-DTFE")})
+            state += file_stamp(p) + ' ';
+        said = made_with_settings(*this, sim, n, kept, state);
+        if (!said.known) out.unsure.insert(kept.begin(), kept.end());
+        out.asking = said.asking;
+    }
+    for (const auto snap : all)
+        if (!said.same.count(snap)) out.todo.push_back(snap);
+    out.total = int64_t(all.size());
+    return out;
 }
 
-Problems PipelineSpec::problems() const {
-    Problems out = root_problems(data_root);
-    for (auto& p : run_option_problems(*this)) out.push_back(p);
-    for (auto& p : advanced_problems(*this)) out.push_back(p);
-    if (root_problems(data_root).empty()) {
-        if (sims.empty()) out.emplace_back("error", "no simulations selected");
-        for (const auto& sim : sims)
-            if (!is_dir(sim_dir(sim, data_root))) out.emplace_back("error", sim + " not found under " + data_root);
-    }
+// the options of the slice's maps, as the Plots tab keeps those of its set of hi-res slice maps
+json::object PipelineSpec::map_options() const {
+    json::object o = maps.is_object() ? maps.as_object()
+                                      : json::object{{"fields", render_fields}, {"project", render_project}, {"smooth_px", render_smooth},
+                                                     {"smooth_deriv", render_smooth_derivatives}, {"fixed_range", render_fixed_range},
+                                                     {"force", render_force}};
+    if (planes <= 1) o.erase("project");                   // (one plane: nothing to average over)
+    return o;
+}
+
+// what of the new slice and its maps cannot be made
+Problems PipelineSpec::slice_problems() const {
+    Problems out;
     if (!(16 <= nu && nu <= 65536))
-        out.emplace_back("error", "image plane of " + std::to_string(nu) + " px is outside 16..65536");
+        out.emplace_back("error", "Pixels per side: 16 to 65536");
     if (axis != "x" && axis != "y" && axis != "z")
-        out.emplace_back("error", "axis must be x, y or z (got " + py_repr(axis) + ")");
+        out.emplace_back("error", "Axis: choose x, y or z");
     if (!py_strip(center).empty()) {
         if (!centre_value(center))
-            out.emplace_back("error", "plane centre must be a number in Mpc (got " + py_repr(center) + ")");
-        else
-            out.emplace_back("warning", "a centre differing from an existing plane regenerates it, "
-                                        "which makes EVERY snapshot of that simulation stale");
+            out.emplace_back("error", "Position: a number in Mpc");
     }
     if (!(1 <= planes && planes <= 256)) {
-        out.emplace_back("error", "planes across the slab must be 1..256 (got " + std::to_string(planes) + ")");
+        out.emplace_back("error", "Slab: 1 to 256 planes");
     } else if (planes > 1 && thickness <= 0) {
-        out.emplace_back("error", "a slab of several planes needs a positive thickness (Mpc)");
+        out.emplace_back("error", "Slab: give a thickness");
     } else if (1 < planes && planes < kPlaneGhostingMin) {
         out.emplace_back("warning", std::to_string(planes) +
-                                        " planes across the slab: a handful of planes ghosts every inclined "
-                                        "structure (one displaced copy per plane); use 1 for a crisp cross-section, "
-                                        ">= " + std::to_string(kPlaneGhostingMin) + " for a smooth projection");
+                                        " planes show structures several times: use 1, or at least " +
+                                        std::to_string(kPlaneGhostingMin));
     }
     if (!(1 <= supersample && supersample <= 8))
-        out.emplace_back("error", "sub-samples per pixel must be 1..8 (got " + std::to_string(supersample) + ")");
+        out.emplace_back("error", "Sub-samples per axis: 1 to 8");
     try {
         (void)window();
     } catch (const std::invalid_argument& e) {
         out.emplace_back("error", e.what());
     }
+    if (render) {
+        std::vector<std::string> bad;
+        const json::object opts = map_options();
+        bool below = false;
+        for (const auto& kv : opts) {
+            if (kv.key() == "fields")
+                for (const auto& f : words(machine::py_str(kv.value())))
+                    if (!one_of(kPointevalFields, f)) bad.push_back(f);
+            below = below || (kv.value().is_number() && kv.value().to_number<double>() < 0);
+        }
+        if (!bad.empty()) out.emplace_back("error", "Maps: unknown field " + joined(bad, ", "));
+        if (below) out.emplace_back("error", "Smoothing: 0 pixels or more");
+    }
+    return out;
+}
+
+Problems PipelineSpec::problems() const {
+    Problems out = root_problems(data_root);
+    if (!out.empty()) return out;
+    if (sims.empty()) return {{"hint", simulations(data_root).empty() ? "No simulation in the data folder: get one on the Data tab" : "Tick the simulations to run"}};
+    for (const auto& sim : sims)
+        if (!is_dir(sim_dir(sim, data_root))) out.push_back(no_sim_problem(sim));
+    if (!out.empty()) return out;
+    for (auto& p : run_option_problems(*this)) out.push_back(p);
+    for (auto& p : advanced_problems(*this)) out.push_back(p);
+    if (slice) for (auto& p : slice_problems()) out.push_back(p);
     for (auto& p : ps_option_problems(*this)) out.push_back(p);
     bool bad_prefix = py_strip(output_prefix).empty();
     for (char c : output_prefix) bad_prefix = bad_prefix || c == '/' || py_space(c);
-    if (bad_prefix) out.emplace_back("error", "output prefix must be a single word (no spaces or '/')");
-    if (render) {
-        std::vector<std::string> bad;
-        for (const auto& f : words(render_fields))
-            if (!one_of(kPointevalFields, f)) bad.push_back(f);
-        if (!bad.empty()) {
-            std::vector<std::string> all(std::begin(kPointevalFields), std::end(kPointevalFields));
-            out.emplace_back("error", "unknown point-evaluated field(s) " + joined(bad, ", ") + "; choose from " +
-                                          joined(all, ", "));
-        }
-        if (render_smooth < 0 || render_smooth_derivatives < 0)
-            out.emplace_back("error", "smoothing widths must be >= 0 pixels");
-    }
+    if (bad_prefix) out.emplace_back("error", "The output prefix must be one word, without /");
     for (auto& p : scratch_problems(scratch_dir)) out.push_back(p);
-    const int64_t pts = plane_points();
-    const double pts_gb = double(pts) * 545e-9;
-    const double grids = grids_gb(grid, fields, job_precision(*this), 3, face_route_on(*this), stream_twins,
-                                  density_weighted);
-    if (scratch_dir.empty() && grids + pts_gb > 40) {
-        std::string shape = std::to_string(nu) + "^2 image plane";
-        if (pts != nu * nu) shape += " (" + fmt("%.0f", double(pts) / 1e6) + "M points)";
-        out.emplace_back("warning", "~" + fmt("%.0f", grids) + " GB of grids + ~" + fmt("%.0f", pts_gb) +
-                                        " GB for the " + shape +
-                                        " will not fit next to the triangulation on 64 GB: set a scratch directory "
-                                        "(bit-identical results)");
-    }
-    if (force) out.emplace_back("warning", "FORCE recomputes every snapshot, including up-to-date ones");
-    if (adaptive) {
-        std::vector<std::string> unplanned;
-        for (const auto& sim : sims) {
-            if (!is_dir(sim_dir(sim, data_root))) continue;
-            const json::value* p = plan.is_object() ? plan.as_object().if_contains(sim) : nullptr;
-            if (!p || !truthy(*p)) unplanned.push_back(sim);
+    std::vector<std::string> unplanned, replaced, empty, without, unknown, unknown_size;
+    std::map<std::string, std::set<int64_t>> set_aside;    // the snapshots that keep values of a slice that is replaced
+    const bool plan_holds = planned();
+    bool computes = false, waits = false;
+    for (const auto& sim : sims) {
+        const std::string sp = sim_dir(sim, data_root);
+        if (!is_dir(sp)) continue;
+        if (combined_files(sp).empty()) empty.push_back(sim);
+        else if (snaps_of(sim).empty()) without.push_back(sim);
+        // the planes this job uses: one of another geometry is made anew, for every snapshot
+        std::set<int64_t> sizes;
+        const ToCompute c = to_compute(sim);
+        bool sized = true;
+        for (const auto snap : c.todo) {
+            const auto size = planned_nu(sim, snap);
+            const bool unsure = c.unsure.count(snap);
+            sizes.insert(plan_holds ? size.value_or(nu) : nu);
+            if (unsure && c.asking) {
+                waits = waits || (adaptive && !(plan_holds && size));
+                continue;
+            }
+            computes = true;
+            if (!adaptive || !slice || size) continue;
+            if (unsure && plan_holds) sized = false;
+            else if (unplanned.empty() || unplanned.back() != sim) unplanned.push_back(sim);
         }
-        if (!unplanned.empty())
-            out.emplace_back("error", "adaptive plane size: run 'Check memory' first (" + joined(unplanned, ", ") +
-                                          " not planned yet)");
-        else if (plan_key != memory_key())
-            out.emplace_back("error", "adaptive plane size: the settings changed since the memory check; "
-                                      "run 'Check memory' again");
+        if (!c.unsure.empty() && !c.asking) (sized ? unknown : unknown_size).push_back(sim);
+        for (const auto n : slice ? sizes : std::set<int64_t>())
+            if (read_json(plane_json(sim, n)) && plane_matches(sim, n) == std::optional<bool>(false)) {
+                if (replaced.empty() || replaced.back() != sim) replaced.push_back(sim);
+                for (const auto& [snap, root] : values_of_slice(sp, with_suffix(plane_json(sim, n), ".bin")))
+                    if (std::find(c.todo.begin(), c.todo.end(), snap) == c.todo.end()) set_aside[sim].insert(snap);
+            }
+        for (auto& p : initial_position_problems(sp, c.todo)) out.push_back(p);
     }
-    if (!plan_only)
-        for (auto& p : busy_problems()) out.push_back(p);
+    if (!empty.empty())
+        out.emplace_back("warning", "No merged snapshots: " + joined(empty, ", ") + (empty.size() > 1 ? " are" : " is") + " left out");
+    if (!without.empty())
+        out.emplace_back("warning", joined(without, ", ") + (without.size() > 1 ? " have" : " has") + " none of these snapshots: left out");
+    if (!unknown.empty())
+        out.emplace_back("info", "Unknown which snapshots of " + joined(unknown, ", ") + " are up to date: the run checks them");
+    if (!unknown_size.empty())
+        out.emplace_back("warning", "Unknown which snapshots of " + joined(unknown_size, ", ") +
+                                        " are up to date: run Check memory to include them all");
+    if (!replaced.empty())
+        out.emplace_back("warning", "Replaces the slice of " + joined(replaced, ", ") + ": " + (snapshots.empty() ? "all " : "the ticked ") +
+                                        (!snapshots.empty() ? "" : replaced.size() > 1 ? "their " : "its ") + "snapshots run again");
+    for (const auto& [sim, snaps] : set_aside)
+        out.emplace_back("warning", "The old slice's point values of " + sim + " " + snaps_text({snaps.begin(), snaps.end()}) + " move to .superseded");
+    if (!unplanned.empty())
+        out.emplace_back("error", "Run Check memory first: no size yet for " + joined(unplanned, ", "));
+    else if (adaptive && slice && computes && !plan_holds)
+        out.emplace_back("error", "Settings changed: run Check memory again");
+    else if (waits)
+        out.emplace_back("hint", "Counting the snapshots to compute…");
+    for (auto& p : binary_problems("ps", job_precision(*this))) out.push_back(p);
     return out;
 }
 
@@ -578,12 +745,15 @@ std::pair<std::vector<std::string>, Env> PipelineSpec::command() const {
     Env env;
     env.set("LAMINA_DATA_ROOT", data_root);
     env.set("SIMS", joined(sims, " "));
-    env.set("NU", std::to_string(nu));
-    env.set("AXIS", axis);
+    if (!snapshots.empty()) env.set("SNAPS", numbers_text(snapshots));
+    env.set("NU", slice ? std::to_string(nu) : "0");
+    if (slice) env.set("AXIS", axis);
     env.set("GRID_SIZE", std::to_string(grid));
-    env.set("PTS_VEL_GRAD", vel_grad ? "1" : "0");
-    env.set("PLANES", std::to_string(planes));
-    env.set("SUPERSAMPLE", std::to_string(supersample));
+    if (slice) {
+        env.set("PTS_VEL_GRAD", vel_grad ? "1" : "0");
+        env.set("PLANES", std::to_string(planes));
+        env.set("SUPERSAMPLE", std::to_string(supersample));
+    }
     env.set("SUBSAMPLES", m.deposit != "exact" ? std::to_string(m.nsub) : "");
     env.set("PS_VERTEX_MASS", m.vertex_mass ? "1" : "0");
     env.set("PS_CAUSTICS", caustics ? "1" : "0");
@@ -593,19 +763,19 @@ std::pair<std::vector<std::string>, Env> PipelineSpec::command() const {
     env.set("SCALAR_DATASET", "");
     env.update(ps_exact_env(m.deposit == "exact"));
     env.update(ps_run_env(*this));
-    if (planes > 1) env.set("THICKNESS", num(thickness));
+    if (slice && planes > 1) env.set("THICKNESS", num(thickness));
     std::optional<std::vector<double>> w;
     try {
         w = window();
     } catch (const std::invalid_argument&) {
         w.reset();
     }
-    if (w) {
+    if (slice && w) {
         std::vector<std::string> t;
         for (const double v : *w) t.push_back(num(v));
         env.set("PLANE_WINDOW", joined(t, " "));
     }
-    if (!py_strip(center).empty()) env.set("CENTER", py_strip(center));
+    if (slice && !py_strip(center).empty()) env.set("CENTER", py_strip(center));
     env.update(run_option_env(*this));
     if (fields != kDefaultFields) env.set("FIELDS", joined(fields, " "));
     if (output_prefix != "ps_output") env.set("OUTPUT_PREFIX", output_prefix);
@@ -623,8 +793,8 @@ std::pair<std::vector<std::string>, Env> PipelineSpec::command() const {
 Step PipelineSpec::render_step(const std::string& sim, int64_t n, const std::vector<int64_t>* snaps) const {
     std::vector<std::string> a = {analysis_python(), places().repo + "/python/plot/plot_pointeval.py", "--sims", sim,
                                   "--plane", plane_json(sim, n)};
-    if (snaps && !snaps->empty()) {
-        std::vector<int64_t> sn = *snaps;
+    std::vector<int64_t> sn = snaps ? *snaps : snapshots.empty() || !is_dir(sim_dir(sim, data_root)) ? snapshots : snaps_of(sim);
+    if (!sn.empty()) {
         std::sort(sn.begin(), sn.end());
         a.push_back("--snaps");
         for (const auto x : sn) a.push_back(std::to_string(x));
@@ -633,31 +803,13 @@ Step PipelineSpec::render_step(const std::string& sim, int64_t n, const std::vec
         a.push_back("--prefix");
         a.push_back(output_prefix);
     }
-    const auto maps = words(render_fields);
-    if (!maps.empty()) {
-        a.push_back("--maps");
-        a.insert(a.end(), maps.begin(), maps.end());
-    }
-    if (render_project == "slab" && planes > 1) {
-        a.push_back("--project");
-        a.push_back("slab");
-    }
-    if (render_smooth > 0) {
-        a.push_back("--smooth-px");
-        a.push_back(g_text(render_smooth));
-    }
-    if (render_smooth_derivatives != kPointevalDerivativeSmooth) {
-        a.push_back("--smooth-derivatives-px");
-        a.push_back(g_text(render_smooth_derivatives));
-    }
-    if (render_fixed_range) a.push_back("--fixed-range");
-    if (render_force) a.push_back("--force");
+    const auto of_maps = slice_map_args(map_options());
+    a.insert(a.end(), of_maps.begin(), of_maps.end());
     if (py_path(figures_root_) != figures_root()) {
         a.push_back("--figures-root");
         a.push_back(figures_root_);
     }
-    const bool has_snaps = snaps && !snaps->empty();
-    return Step{"plot_pointeval.py " + sim + (has_snaps ? " " + std::to_string(n) + "^2" : ""), a,
+    return Step{sim + ": maps of the " + std::to_string(n) + kSquare + " slice", a,
                 plot_env(data_root, sim), "", ""};
 }
 
@@ -670,32 +822,38 @@ std::vector<std::pair<int64_t, std::vector<int64_t>>> PipelineSpec::adaptive_gro
     for (const auto& [snap, n] : items) {
         const auto ni = runlog::py_int(n);
         const auto si = runlog::py_int_text(snap);
+        if (si && !snapshots.empty() && std::find(snapshots.begin(), snapshots.end(), *si) == snapshots.end()) continue;
         if (ni && si) groups[*ni].push_back(*si);
     }
     return {groups.begin(), groups.end()};
 }
 
 std::vector<Step> PipelineSpec::steps() const {
+    const bool draws = render && slice && !plan_only;
+    // (a simulation that is not on this computer is one of the computer the script goes to)
+    const auto merged = [this](const std::string& sim) {
+        const std::string sp = sim_dir(sim, data_root);
+        return !is_dir(sp) || !snaps_of(sim).empty();
+    };
     bool any_plan = false;
     for (const auto& sim : sims)
         if (plan.is_object())
             if (const json::value* p = plan.as_object().if_contains(sim); p && truthy(*p)) any_plan = true;
-    if (adaptive && plan_key == memory_key() && any_plan) {
-        // one pipeline call per (simulation, plane size), each on its own snapshots, each rendering its own plane
+    if (planned() && any_plan) {
+        // one pipeline call per (simulation, plane size), each on its own snapshots, each rendering its own plane; a
+        // simulation without a plan has nothing to compute, and its figures of the job's own size
         std::vector<Step> steps;
         for (const auto& sim : sims) {
-            for (const auto& [n, snaps] : adaptive_groups(sim)) {
+            const auto groups = adaptive_groups(sim);
+            if (groups.empty() && draws && merged(sim)) steps.push_back(render_step(sim, nu, nullptr));
+            for (const auto& [n, snaps] : groups) {
                 auto [argv, env] = command();
-                std::vector<std::string> st;
-                for (const auto x : snaps) st.push_back(std::to_string(x));
                 env.set("SIMS", sim);
                 env.set("NU", std::to_string(n));
-                env.set("SNAPS", joined(st, " "));
-                Step compute{"run_ps_pipeline.sh " + sim + " " + std::to_string(n) + "^2 (" +
-                                 std::to_string(snaps.size()) + " snapshots)",
-                             argv, env, "", ""};
+                env.set("SNAPS", numbers_text(snaps));
+                Step compute{sim + ": slice of " + std::to_string(n) + kSquare + " and grids, " + snapshots_text(snaps), argv, env, "", ""};
                 steps.push_back(compute);
-                if (render && !plan_only) {
+                if (draws) {
                     Step r = render_step(sim, n, &snaps);
                     r.after = compute.label;
                     steps.push_back(r);
@@ -705,10 +863,12 @@ std::vector<Step> PipelineSpec::steps() const {
         return steps;
     }
     const auto [argv, env] = command();
-    Step compute{"run_ps_pipeline.sh " + joined(sims, " "), argv, env, "", ""};
+    Step compute{joined(sims, ", ") + ": " + (slice ? "slice of " + std::to_string(nu) + kSquare + " and grids" : "grids") +
+                     (snapshots.empty() ? "" : ", " + snapshots_text(snapshots)), argv, env, "", ""};
     std::vector<Step> steps = {compute};
-    if (render && !plan_only)
+    if (draws)
         for (const auto& sim : sims) {
+            if (!merged(sim)) continue;
             Step r = render_step(sim, nu, nullptr);
             r.after = compute.label;
             steps.push_back(r);
@@ -719,12 +879,10 @@ std::vector<Step> PipelineSpec::steps() const {
 std::string PipelineSpec::summary() const {
     const std::string mode_text = run_mode == "balanced" ? "" : ", " + run_mode;
     std::string quality_text = ", " + quality_name(one_of(kQualities, quality) ? quality : kQualityDefault);
-    const std::string fav = mode().favor;
-    if (!fav.empty()) quality_text += " (" + favor_name(fav) + ")";
     const std::string sep = " \xC2\xB7 ";
-    return "Pipeline" + sep + joined(sims, ", ") + sep + "plane " + std::to_string(nu) + kSquare + sep + "grid " +
-           std::to_string(grid) + kCube + quality_text + mode_text +
-           (plan_only ? sep + "plan only" : render ? sep + "+ figures" : "");
+    return (slice ? "Grids and hi-res slice" : "Grids") + sep + joined(sims, ", ") + (snapshots.empty() ? "" : sep + snaps_text(snapshots)) + sep +
+           (slice ? std::to_string(nu) + kSquare + sep : "") + "PS-DTFE " + std::to_string(grid) + kCube + quality_text + mode_text +
+           (plan_only ? sep + "show only" : render && slice ? sep + "+ maps" : "");
 }
 
 }  // namespace lamina::jobs

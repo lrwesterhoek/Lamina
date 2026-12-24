@@ -542,16 +542,10 @@ int run_convergence(int argc, char** argv) {
     po::options_description opts(
         "lamina convergence <output> -o <table.h5> [options]\n"
         "lamina convergence <output> --pair <other output> -o <table.h5> [--match-sigma K]\n\n"
-        "The void catalogue of one output against the catalogues of its density averaged over f^3 blocks (--factors) at "
-        "the same smoothing in Mpc, matched void by void: each distinct void of the full grid to the nearest distinct "
-        "void of the coarser one within --match-sigma smoothing lengths (periodic; mutual when that one's nearest is it "
-        "back), the R_v ratio and centre offset of the matched voids, the unmatched fractions both ways, the distinct "
-        "voids' R_v at every grid and the stacked rho/rho_bar (and radial velocity, block-averaged as the run deposited "
-        "it) of the voids with R_v in --rv-range. --pair matches the output's catalogue to another output's at the same "
-        "grid (PS-DTFE against DTFE, or two PS-DTFE runs, such as Delaunay against curved cells) instead: also the matched "
-        "voids' axis ratios, e, p and R_eff side by side with their mean differences, how much the same voids differ (the "
-        "median change of every measure), one void's map in both and, where an output has a stream count, the multi-stream "
-        "share of the box, of each reference void (inside R_v) and against the distance from their centres.\n\nOptions");
+        "The void catalogue against those of the density averaged over blocks of cells (--factors), at one smoothing in Mpc "
+        "and matched void by void: radii, centres, profiles and what has no match. --pair compares with another output of the "
+        "same grid instead (PS-DTFE with DTFE, or curved cells with Delaunay).\n\n"
+        "Options");
     opts.add_options()
         ("help,h", "this help")
         ("out,o", po::value(&out), "the table to write (HDF5)")
@@ -702,12 +696,18 @@ int run_convergence(int argc, char** argv) {
             const int f = int(used[L]);
             const std::string pre = "level" + std::to_string(L) + "_";
             CatalogueResult cr;
+            // the density at this grid, for its stacked profile and for its catalogue where that would read the same values:
+            // blocks of 2, 4, 8 .. cells of a stored float32 grid (the means' division is then exact)
+            const Grid<float> rho_l = f > 1 ? block_average(rho, f) : Grid<float>{};
+            const bool same = in.n == n && in.bytes == 4 && (f & (f - 1)) == 0;
             if (f == 1) cr = ref;
             else {
                 // the block-averaged grid's catalogue at the same sigma in Mpc, its footprint for the sigma in ITS cells
                 CatalogueOptions oc = o;
                 oc.coarsen = int(in.n / n) * f;
                 oc.footprint = 0;
+                oc.light = true;             // (the match takes the voids' cells and crossing radii)
+                oc.density = same ? &rho_l : nullptr;
                 if (oc.smooth_cells > 0) {
                     oc.smooth_mpc = oc.smooth_cells * (in.frame.cell_mpc * double(in.n / n));
                     oc.smooth_cells = 0;
@@ -745,12 +745,8 @@ int run_convergence(int argc, char** argv) {
                 write_match(tw, pre + "match_", m, s);
             }
             // the stacked profile at this grid (convergence.stacked_profile)
-            Grid<float> rho_l;
             VecGrid vel_l;
-            if (f > 1) {
-                rho_l = block_average(rho, f);
-                if (has_vel) vel_l = block_average_velocity(vel, rho, f, weighting);
-            }
+            if (f > 1 && has_vel) vel_l = block_average_velocity(vel, rho, f, weighting);
             const Grid<float>& rg = f > 1 ? rho_l : rho;
             const VecGrid* vg = has_vel ? (f > 1 ? &vel_l : &vel) : nullptr;
             ProfileGrids pg;

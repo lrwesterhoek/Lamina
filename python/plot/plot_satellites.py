@@ -360,8 +360,7 @@ def draw(t, base, sim) -> list:
 # ---------------------------------------------------------------------------------------------------------- main
 
 def main(argv=None):
-    parser = make_parser("The satellites' orbits from the merger trees: infall, pericentres, backsplash, mass loss, "
-                         "pre-processing and merging times (lamina satellites).")
+    parser = make_parser("Infall, pericentres, backsplash, mass loss and merging times of satellites.")
     add_snaps_arg(parser, help="snapshots (default: --snap)")
     g = parser.add_argument_group("hosts and satellites")
     g.add_argument("--radius", choices=("m200m", "m200c"), default=DEFAULTS["radius"])

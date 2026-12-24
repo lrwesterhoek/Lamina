@@ -280,23 +280,17 @@ int run_track(int argc, char** argv) {
     InputOverrides ov;
     po::options_description opts(
         "lamina track <output> [<output> ...] -o <table.h5> [options]\n\n"
-        "Follow the deepest voids of the last output back in time and read them from the void catalogue of every "
-        "output (snapshot folders or grid roots of one simulation, in time order; the last is the reference): R_v, the "
-        "ellipsoid fit's semi-axes, R_eff, ellipticity and prolateness, BBKS e and p, the central contrast and the major "
-        "axis' alignment with the reference's. The tracked voids are the deepest of the distinct, deep, well-resolved "
-        "voids with an R_v, for either link. --link trees follows them along the merger-tree subhalos around them "
-        "(SubLink main branches; the centre moves by their median displacement); --link particles by their member "
-        "particles ('lamina fate's links, cached: each earlier void is the one that gave its successor most of its "
-        "members). One HDF5 table: the tracks and the 16/50/84 percentile "
-        "bands over them.\n\nOptions");
+        "The deepest voids of the last output followed back through the others: size, shape, depth and alignment at each. "
+        "--link trees follows the subhalos around them, --link particles their particles. The outputs are in time order.\n\n"
+        "Options");
     opts.add_options()
         ("help,h", "this help")
         ("out,o", po::value(&out), "the table to write (HDF5)")
         ("link", po::value(&link), "trees (default): along merger-tree tracers; particles: by member particles")
         ("n-voids", po::value(&n_voids), "voids to track, the deepest first (default 5)")
         ("sel-factor", po::value(&sel_factor), "trees: tracers within this x the void's largest semi-axis (default 1.5)")
-        ("match-factor", po::value(&match_factor),
-         "trees: the catalogue void nearest the centre, within this x the reference R_eff (default 0.75)")
+        ("match-factor", po::value(&match_factor), "trees: match the nearest void within this many reference R_eff (default "
+                                                   "0.75)")
         ("min-mass", po::value(&min_mass), "trees: tracer subhalos of at least this SubhaloMass [1e10 Msun/h] (default 0)")
         ("max-tracers", po::value(&max_tracers), "trees: at most this many tracers per void, nearest first (default 200)")
         ("min-tracers", po::value(&min_tracers), "trees: freeze the centre where fewer branches reach (default 3)")

@@ -1,6 +1,42 @@
 // Part of ps_interpolation.cc (included in order inside its #ifdef PHASE_SPACE, never compiled alone). The pass's close:
 // fixed-point words to Real, messages, moment normalization, mass audit line, stream statistics and export, phase report.
 
+// The dispersion's second moments, sum m v v, become the ones about each cell's own mean velocity u = sum m v / sum m:
+// sum m v v - (sum m) u u. In double and from the words where the pass has them: a flow of 1000 km/s with 1 km/s of dispersion is
+// the millionth part of the sums, which the Real grids no longer hold. A cell without mass keeps what it has (none).
+static inline void psCentralMoments(PSPassCtx const &passCtx, PSGridsCtx const &gridsCtx, PSFxState &fx)
+{
+    if ( !passCtx.field.velocity_dispersion ) return;
+    Quantities *quantities = passCtx.quantities;
+    size_t const totalGrid = gridsCtx.totalGrid;
+    PSFxWords &second = fx.fxg[PS_FX_M2];
+    PSFxWords const &mean = fx.fxg[PS_FX_DV], &weight = gridsCtx.massFxOn ? gridsCtx.massFx : fx.fxg[PS_FX_DW];
+    std::vector<Real> const &dispWeight = gridsCtx.dispWeight;
+    std::vector< Pvector<Real,noVelComp> > const &dispVel = gridsCtx.dispVel;
+    bool const words = !second.w.empty();
+    std::vector< Pvector<Real,noDispComp> > &grid = quantities->velocity_dispersion;
+    if ( words ) grid.resize( totalGrid );
+    float const massScale = gridsCtx.massFxOn ? gridsCtx.massFxScale : weight.scale;
+    psCellRanges( totalGrid, [&](size_t const lo, size_t const hi)
+    {
+        for (size_t i = lo; i < hi; ++i)
+        {
+            double const m = !weight.w.empty() ? psMassFixedMass( weight.w[i], massScale ) : double( dispWeight[i] );
+            double p[noVelComp];
+            for (size_t j = 0; j < noVelComp; ++j)
+                p[j] = !mean.w.empty() ? psMassFixedMass( mean.w[i*noVelComp + j], mean.scale ) : double( dispVel[i][j] );
+            size_t c = 0;
+            for (int a = 0; a < NO_DIM; ++a)
+                for (int b = a; b < NO_DIM; ++b, ++c)
+                {
+                    double const s = words ? psMassFixedMass( second.w[i*noDispComp + c], second.scale ) : double( grid[i][c] );
+                    grid[i][c] = Real( m > 0. ? s - p[a] / m * p[b] : s );
+                }
+        }
+    } );
+    second.release();
+}
+
 // The fixed-point words become their Real grids, each cell rounded once: the moment grids', then the density.
 static inline void psFixedToReal(PSPassCtx const &passCtx, PSGridsCtx const &gridsCtx, PSFxState &fx)
 {
@@ -13,6 +49,7 @@ static inline void psFixedToReal(PSPassCtx const &passCtx, PSGridsCtx const &gri
     std::vector<Real> &dispWeight = gridsCtx.dispWeight;
     // Grid by grid (fxg), each grid's words freed before the next is converted; the mass words last, into the float density
     // (see massFx) that the rho/rho_bar conversion reads. The 4 B float grid and the 8 B words briefly coexist.
+    psCentralMoments( passCtx, gridsCtx, fx );   // (from all three sums' words)
     for (int g = 0; g < PS_FX_CPU_N; ++g) fx.toReal( g );
     if ( fx.face )   // --face-gradient: the face sums, the same way (normalizePhaseSpace turns them into the gradient)
     {
@@ -133,25 +170,14 @@ static inline void psNormalizeMoments(PSPassCtx const &passCtx, PSGridsCtx const
             if ( face ) quantities->psFaceGradientEnd();
         }
 
-        // serial path: close out the MASS-weighted dispersion against its own mean/normalizer (the loop above
-        // normalized 'velocity' by the VOLUME weight, so it is not the right mean here). Mirrors
-        // normalizePhaseSpace's second pass.
+        // serial path: the MASS-weighted dispersion, already about its own mean (psCentralMoments), by its own
+        // normalizer. Mirrors normalizePhaseSpace's second pass.
         if ( !deferNorm && dispNeedsOwnWeight && field.velocity_dispersion )   // (the own weight may be momentum_a's alone)
             for (size_t i = 0; i < totalGrid; ++i)
             {
                 Real const wm = dispWeight[i];
                 if ( wm <= Real(0.) ) continue;
-                Real const invm = Real(1.) / wm;
-                Pvector<Real,noVelComp> const vbar = dispVel[i] * invm;   // <v>_mass
-                size_t c = 0;
-                for (int a = 0; a < NO_DIM; ++a)
-                    for (int b = a; b < NO_DIM; ++b)
-                    {
-                        Real s = quantities->velocity_dispersion[i][c] * invm - vbar[a]*vbar[b];
-                        if (a == b and s < Real(0.)) s = Real(0.);   // variance: clamp FP-noise negatives
-                        quantities->velocity_dispersion[i][c] = s;
-                        ++c;
-                    }
+                psCloseDispersion( quantities->velocity_dispersion[i], Real(1.) / wm );
             }
     }
 }
@@ -244,7 +270,8 @@ static inline void psStreamStats(PSPassCtx const &passCtx, PSGridsCtx const &gri
                 << MESSAGE::cMagenta() << maxStreams << MESSAGE::cReset()
                 << ", grid points with multi-stream: " << MESSAGE::cMagenta() << multiStreamCells
                 << " (" << (100.*multiStreamCells/totalGrid) << "\%)" << MESSAGE::cReset() << "\n" << MESSAGE::Flush;
-        message << MESSAGE::cBold() << "PS-DTFE:" << MESSAGE::cReset() << " grid coverage: "
+        MESSAGE::Message coverage( coveredCells < totalGrid ? MESSAGE::brief( userOptions.verboseLevel ) : userOptions.verboseLevel );
+        coverage << MESSAGE::cBold() << "PS-DTFE:" << MESSAGE::cReset() << " grid coverage: "
                 << MESSAGE::cMagenta() << coveredCells << "/" << totalGrid
                 << " (" << (100.*coveredCells/totalGrid) << "\%)" << MESSAGE::cReset()
                 << ( coveredCells < totalGrid ?

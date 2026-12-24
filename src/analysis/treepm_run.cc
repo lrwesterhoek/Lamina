@@ -25,6 +25,7 @@
 #include "spectral.h"
 #include "treepm_gpu_tree.h"
 #include "util.h"
+#include "../gb_units.h"
 
 namespace fs = std::filesystem;
 
@@ -88,7 +89,7 @@ double treepm_memory_gb(double n, int mesh) {
     const double nm = mesh;
     // particles 70 bytes, the sort's keys and copies 40, the tree about 20; the GPU's particles, tree, forces and re-sorting 80;
     // the mesh and one force component
-    return ((gravity_gpu_built() && Env::tristate("LAMINA_GPU") != 0 ? 210. : 130.) * n + 4. * nm * nm * (2. * (std::floor(nm / 2.) + 1.) + nm)) / 1e9;
+    return ((gravity_gpu_built() && Env::tristate("LAMINA_GPU") != 0 ? 210. : 130.) * n + 4. * nm * nm * (2. * (std::floor(nm / 2.) + 1.) + nm)) / gb::kMemory;
 }
 
 TreeRestart read_tree_restart(const fs::path& file) {
@@ -127,7 +128,7 @@ void TreePm::push(int first_bin, const float* kick, double dr) {
     stats.t_move += seconds() - t0;
 }
 
-bool run_treepm(const TreeRun& r, const std::function<void(const std::string&)>& say) {
+bool run_treepm(const TreeRun& r, const RunLines& say) {
     const int threads = r.threads > 0 ? r.threads : usable_threads();
     omp_set_num_threads(threads);
     fftw_threads(threads);
@@ -233,10 +234,11 @@ bool run_treepm(const TreeRun& r, const std::function<void(const std::string&)>&
     // the softening goes with the particle's size at the mean density: its spacing on the initial lattice
 #pragma omp parallel for schedule(static)
     for (int64_t i = 0; i < int64_t(np); ++i) s.h[size_t(i)] = float(kSplineH * r.softening * std::cbrt(double(s.m[size_t(i)])));
+    if (r.on_gpu) *r.on_gpu = s.gpu() != nullptr;
     std::string kinds;
     for (const TypeBlock& b : blocks) kinds += (kinds.empty() ? "" : ", ") + std::to_string(b.count) + " of type " + std::to_string(b.type);
     const float h_min = *std::min_element(s.h.begin(), s.h.end());
-    say("  tree: " + std::to_string(np) + " particles from z = " + fmt("%.4g", std::exp(-lna) - 1.) + ": " + kinds + "; softening " +
+    say.detail("  tree: " + std::to_string(np) + " particles from z = " + fmt("%.4g", std::exp(-lna) - 1.) + ": " + kinds + "; softening " +
         fmt("%.3g", 1e3 * h_min / kSplineH) + " kpc/h (comoving, the smallest); box " +
         fmt("%.6g", box) + " Mpc/h, mesh " + std::to_string(fp.mesh) + "^3 (tree force within " + fmt("%.3g", fp.rcut * s.r_s()) +
         " Mpc/h), " + std::to_string(threads) + " threads" + (s.gpu() ? ", tree forces on the GPU (" + s.gpu()->name() + ")" : std::string()) + "; read in " + fmt("%.1f", seconds() - began) + " s");
@@ -365,8 +367,8 @@ bool run_treepm(const TreeRun& r, const std::function<void(const std::string&)>&
         }
         try {
             if (!ec && double(room.available) < need)
-                throw std::runtime_error("no room for the restart file (" + fmt("%.3g", need / 1e9) + " GB, " +
-                                         fmt("%.3g", double(room.available) / 1e9) + " GB free)");
+                throw std::runtime_error("no room for the restart file (" + gb::disk(need) + ", " +
+                                         gb::disk(double(room.available)) + " free)");
             h5::Id f = h5::create_file(tmp.string());
             h5::Id g = h5::create_group(f, "Run");
             const std::pair<const char*, int64_t> ints[] = {{"Version", kVersion}, {"TreeSolver", 1}, {"Particles", int64_t(np)}, {"Mesh", fp.mesh},
@@ -394,7 +396,7 @@ bool run_treepm(const TreeRun& r, const std::function<void(const std::string&)>&
         sync_file(tmp);
         put_in_place(tmp.string(), fs::path(r.restart_file).string());
         write_s = seconds() - t;
-        say("  tree: restart file at z = " + fmt("%.4g", std::exp(-lna) - 1.) + " (" + fmt("%.1f", write_s) + " s)");
+        say.detail("  tree: restart file at z = " + fmt("%.4g", std::exp(-lna) - 1.) + " (" + fmt("%.1f", write_s) + " s)");
     };
 
     // ---- the run
@@ -500,11 +502,12 @@ bool run_treepm(const TreeRun& r, const std::function<void(const std::string&)>&
         const bool out = steps == 1.;
         if (out || t - said > 20. || base_steps == 1) {
             said = t;
-            say("  tree: step " + std::to_string(base_steps) + ", z = " + fmt("%.4g", std::exp(-lna) - 1.) + ", " +
+            const std::string step = "  tree: step " + std::to_string(base_steps) + ", z = " + fmt("%.4g", std::exp(-lna) - 1.) + ", ",
+                              way = fmt("%.0f", 100. * (lna - lna0) / (lna_end - lna0)) + "% of ln a";
+            say(step + secs(t - loop) + " so far, " + way, step +
                 std::to_string(sub_steps) + " substeps, shortest 1/" + std::to_string(1 << bin_top) + "; " + secs(t - loop) + ", " +
                 fmt("%.3g", s.stats.targets / double(np)) + " forces a particle (" + fmt("%.0f", s.stats.pp / std::max(1., s.stats.targets)) + " + " +
-                fmt("%.0f", s.stats.pc / std::max(1., s.stats.targets)) + " interactions), " +
-                fmt("%.0f", 100. * (lna - lna0) / (lna_end - lna0)) + "% of ln a");
+                fmt("%.0f", s.stats.pc / std::max(1., s.stats.targets)) + " interactions), " + way);
             bin_top = 0;
         }
         if (out) {
@@ -536,13 +539,14 @@ bool run_treepm(const TreeRun& r, const std::function<void(const std::string&)>&
     }
     const TreePm::Stats& c = s.stats;
     if (finished && s.gpu())
-        say("  tree: the GPU's groups had " + fmt("%.1f", c.targets / std::max(1., c.groups)) + " of 32 particles, " + fmt("%.3g", c.mended) +
+        say.detail("  tree: the GPU's groups had " + fmt("%.1f", c.targets / std::max(1., c.groups)) + " of 32 particles, " + fmt("%.3g", c.mended) +
             " trees' worth of particles were sorted again between the mesh steps; it was busy for " + secs(s.gpu()->busy - busy0));
-    if (finished)
-        say("  tree: done in " + secs(seconds() - began) + (base0 ? " since the restart: " : ": ") + std::to_string(base_steps - base0) + " mesh steps, " +
-            std::to_string(sub_steps - sub0) + " substeps, " + fmt("%.3g", c.targets / double(np)) + " forces a particle; tree " + secs(c.t_sort) + " (" +
+    if (finished) {
+        const std::string done = "  tree: done in " + secs(seconds() - began) + (base0 ? " since the restart: " : ": ") + std::to_string(base_steps - base0) + " mesh steps";
+        say(done, done + ", " + std::to_string(sub_steps - sub0) + " substeps, " + fmt("%.3g", c.targets / double(np)) + " forces a particle; tree " + secs(c.t_sort) + " (" +
             std::to_string(c.builds) + " built), moments " + secs(c.t_moments) + ", short-range forces " + secs(c.t_walk) +
             ", mesh " + secs(c.t_mesh) + ", moving the particles " + secs(c.t_move));
+    }
     return finished;
 }
 

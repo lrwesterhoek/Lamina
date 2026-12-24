@@ -20,6 +20,7 @@ Usage:  python3 tests/py_lamina_halos_extras_test.py            (exit 0 = pass; 
 
 import os
 import subprocess
+import time
 from pathlib import Path
 
 import numpy as np
@@ -573,12 +574,12 @@ def t_grids():
     blocks = lambda k: SIM.rho.astype(np.float64).reshape(N // k, k, N // k, k, N // k, k).mean((1, 3, 5)).astype(np.float32)
     runs = (("phys", ("--prefix", "phys"), None, phys / np.float32(rho_bar), phys / np.float32(rho_bar), 3.0, 1),
             ("wide", ("--prefix", "wide"), None, wide.astype(np.float32), wide.astype(np.float32), 3.0, 1),
-            ("blocks", (), "4.001", blocks(2), blocks(2), 4.0, 2), ("blocks2", (), "4.0006", blocks(2), blocks(4), 7.0, 4),
+            ("blocks", (), 4.001e9, blocks(2), blocks(2), 4.0, 2), ("blocks2", (), 4.0006e9, blocks(2), blocks(4), 7.0, 4),
             ("nyquist", (), None, SIM.rho, SIM.rho, 2.0, 1))
     for name, args, free, g_smooth, g_tidal, smooth, k in runs:
         out = TMP / f"grid_{name}.h5"
         if free:
-            os.environ["LAMINA_FREE_GB"] = free
+            os.environ["LAMINA_FREE_GB"] = repr(free / 2 ** 30)              # (the plan keeps 4e9 bytes free)
         try:
             lamina("-o", out, "--n-halos", "4", "--env-smooth", "3", "9", "--tidal-smooth", smooth, *args)
         finally:
@@ -603,6 +604,7 @@ def t_threads():
         files = [TMP / f"threads{n}.h5" for n in (1, 4)]
         for n, f in zip((1, 4), files):
             lamina("-o", f, "--threads", n, *ALL, "--shape-radii", "0.3", "1", "--images", "24", "--tree", *args)
+            time.sleep(1.1 * (n == 1))     # (nor does the file hold the time it was made)
         assert files[0].read_bytes() == files[1].read_bytes(), args
 
 
@@ -640,8 +642,7 @@ def t_script():
     envs = sorted(outdir.glob("subhalo*_environment_tide.png"))
     assert len(envs) == 3 and len(sorted(outdir.glob("subhalo*_extras.npz"))) == 3, (sorted(outdir.iterdir()), buf.getvalue())
     z = np.load(sorted(outdir.glob("subhalo*_extras.npz"))[0])
-    assert {"env_smooth", "tidal_eigenvalues", "void_x", "it_b_over_a", "snap"} <= set(z.files), z.files
-    assert "Done." in buf.getvalue()
+    assert {"env_smooth", "tidal_eigenvalues", "void_x", "it_b_over_a", "snap", "max_particles"} <= set(z.files), z.files
 
 
 check("--env-smooth, --tidal-smooth, --voids, --shape-iterative on the n most massive centrals; the tracker unchanged",

@@ -9,10 +9,11 @@
 // the Spearman rank correlation with the potential's height), and the stacked shell profile of the contrast around the
 // maxima (top-hat filtered in Fourier space at each radius, shells by differencing the spheres) with the band of the
 // same stack over random cells. The random draws are numpy's default_rng(seed), draw for draw: first the uniform
-// positions, then the cells. The transforms of the profile are float32 (Python's forward transform is float32, its
-// inverse float64), so the profile agrees with Python's to about 1e-7 of the contrast's spread; everything else is
-// numpy's arithmetic. With --slices, the contrast and the potential on the plane of each maximum (what the script
-// draws). One HDF5 table.
+// positions, then the cells. The potential and the spheres come from one transform of the contrast in double
+// (spectrum3d.h), the spheres without the modes that have nothing left at their radius; Python's forward transform is
+// float32, so the profile agrees with Python's to about 1e-7 of the contrast's spread. Everything else is numpy's
+// arithmetic. With --slices, the contrast and the potential on the plane of each maximum (what the script draws). One
+// HDF5 table.
 #include <algorithm>
 #include <array>
 #include <cmath>
@@ -28,10 +29,11 @@
 
 #include "cli.h"
 #include "grid_input.h"
-#include "ndfilter.h"
 #include "npstats.h"
 #include "numpy_ops.h"
+#include "smooth3d.h"
 #include "spectral.h"
+#include "spectrum3d.h"
 #include "table_io.h"
 #include "tools.h"
 #include "util.h"
@@ -248,6 +250,43 @@ inline double tophat(double x) {
     return 3.0 * (std::sin(x) - x * std::cos(x)) / std::pow(x, 3.0);
 }
 
+// The largest index along an axis that a sphere of R cells needs of the contrast's modes ('square': its mean square by the
+// modes' largest index). The smoothing empties the high modes and a wide sphere leaves little of them: |W(x)| is at most
+// 3 (1 + x) / x^3. The modes beyond hold less than 3e-8 of the contrast's rms after the window, which also at a dense
+// core, where they add up, is about a float32's rounding; and less than 1e-6 of what the window leaves of the whole
+// contrast (at least about 1 / (2 x^4) of a mode's square), which for a sphere wider than the box is far below that rms.
+int64_t reach_of(const std::vector<double>& square, int64_t n, double R) {
+    const auto x_of = [&](size_t m) { return 2.0 * M_PI * double(m) / double(n) * R; };
+    double all = 0, left = 0;
+    for (size_t m = 0; m < square.size(); m++) {
+        all += square[m];
+        left += square[m] * std::min(1.0, 0.5 / std::pow(x_of(m), 4.0));
+    }
+    const double most = std::min(1e-15 * all, 1e-12 * left);
+    int64_t reach = int64_t(square.size()) - 1;
+    for (double out = 0; reach > 0; reach--) {
+        const double x = x_of(size_t(reach)), w = std::min(1.0, 3.0 * (1.0 + x) / (x * x * x));
+        out += w * w * square[size_t(reach)];
+        if (!(out <= most)) break;
+    }
+    return reach;
+}
+
+// The catalogue's maxima of the potential, where it was built on this very field (the grid itself, scipy's smoothing, the
+// same sigma and footprint) and lists them; nullptr otherwise
+const std::vector<Cell>* maxima_of(const CatalogueResult& cr, int64_t n, double sigma, int footprint) {
+    const VoidSettings& s = cr.cat.settings;
+    if (cr.k != 1 || cr.cat.frame.n != n || s.smoothing != "real" || s.sigma_cells != sigma || s.footprint != footprint) return nullptr;
+    for (const Extrema& x : cr.extrema) {
+        if (x.field != "potential" || x.kind != "maxima" || x.coords.empty()) continue;
+        for (const Cell& c : x.coords)
+            for (const int64_t i : c)
+                if (i < 0 || i >= n) return nullptr;
+        return &x.coords;
+    }
+    return nullptr;
+}
+
 }  // namespace
 
 int run_phi_voids(int argc, char** argv) {
@@ -261,19 +300,15 @@ int run_phi_voids(int argc, char** argv) {
     InputOverrides ov;
     po::options_description opts(
         "lamina phi-voids <output> -o <table.h5> [options]\n\n"
-        "How the potential's maxima (as 'lamina fields' finds them) sit among the catalogue's voids (plot_phi_delta): "
-        "the fraction of maxima with a void centre within the match radius and the median separation, each with its "
-        "band over uniformly random positions; the contrast at the maxima (mean, fraction below zero, Spearman rank "
-        "correlation with the potential's height); the stacked shell profile of the contrast around the maxima with "
-        "its band over random cells.\n\nOptions");
+        "How the potential's maxima sit among the voids: how many lie in one, how far away the nearest is and the density "
+        "around them, each beside random positions.\n\n"
+        "Options");
     opts.add_options()
         ("help,h", "this help")
         ("out,o", po::value(&out), "the table to write (HDF5)")
         ("seed", po::value(&seed), "the random draws' seed (default 42; the script adds the snapshot number)")
-        ("match-rv", po::value(&match_rv),
-         "a maximum is in a void within this x the void's R_v of its centre (default 1)")
-        ("match-cells", po::value(&match_cells),
-         "instead: the Python's rule, the nearest void centre within this many cells (11 before)")
+        ("match-rv", po::value(&match_rv), "a maximum is in a void within this many R_v of its centre (default 1)")
+        ("match-cells", po::value(&match_cells), "instead: the nearest void centre within this many cells")
         ("null-draws", po::value(&null_draws), "random samples for the bands (default 1000)")
         ("rmax-mpc", po::value(&rmax_mpc), "the profile's outer radius, Mpc (default 20)")
         ("shells", po::value(&shells), "the profile's shells (default 30)")
@@ -316,6 +351,7 @@ int run_phi_voids(int argc, char** argv) {
         CatalogueOptions co = o;
         co.out.clear();
         co.force = false;
+        co.coarsen = 1;          // the voids in the cells of the potential, also where memory would ask for a block average
         CatalogueResult cr;
         try {
             cr = catalogue_for(in, co, "lamina phi-voids, catalogue", say);
@@ -330,18 +366,28 @@ int run_phi_voids(int argc, char** argv) {
                                : o.smooth_mpc > 0 ? o.smooth_mpc : 10.0 * (in.full_box_mpc / 512.0);
         const double sigma = sigma_cells_at(in, o, sigma_mpc, 1);
         const int fp = o.footprint > 0 ? o.footprint : (o.smooth_cells > 0 ? 11 : footprint_for(sigma));
+        StageClock clock;
         Grid<float> delta = read_density(in, 1);
+        clock.mark("read");
         const float rho_mean = density_contrast_inplace(delta);
-        gaussian_filter(delta, sigma, Edge::wrap);
+        gaussian_smooth(delta, sigma, Edge::wrap);
+        clock.mark("smooth");
+        // one transform for the potential and for the profile below (the Python rules' potential has a float32 one)
         Grid<float> phi;
         if (o.python) {
             Spectrum spec(delta);
             phi = potential(spec, in.frame.cell_mpc, double(rho_mean));
-        } else {
-            SpectrumD spec(delta);
-            phi = potential(spec, in.frame.cell_mpc, double(rho_mean));
         }
-        const std::vector<Cell> pmax = local_extrema(phi, fp, true, true);
+        Fourier3D modes(delta);
+        clock.mark("transform");
+        if (!o.python) {
+            phi = large_grid<float>(3, n, n, n);
+            potential_of(modes, n, n, n, in.frame.cell_mpc, double(rho_mean), phi.v.data(), false);
+        }
+        clock.mark("potential");
+        const std::vector<Cell>* const known = maxima_of(cr, n, sigma, fp);
+        const std::vector<Cell> pmax = known ? *known : local_extrema(phi, fp, true, true);
+        clock.mark("maxima");
         const int64_t n_phi = int64_t(pmax.size()), n_voids = int64_t(cr.cat.size());
         say("lamina phi-voids: " + std::to_string(n_phi) + " potential maxima, " + std::to_string(n_voids) + " voids");
         TableWriter t(out);
@@ -487,10 +533,17 @@ int run_phi_voids(int argc, char** argv) {
         const double frac_neg = double(n_neg) / double(n_phi);
         double spear_r = kNaN, spear_p = kNaN;
         if (n_phi >= 3) std::tie(spear_r, spear_p) = spearman(phi_values, dmax_d);
-        // the stacked profile (stacked_profiles): the contrast top-hat filtered at each radius, sampled at the maxima
-        // and at null_draws x n_phi random cells
-        std::vector<int64_t> cells_null;
-        rng.below(n, m * 3, cells_null);
+        delta.release();
+        clock.mark("match");
+        // the stacked profile (stacked_profiles): the contrast top-hat filtered at each radius, worked at the maxima and at
+        // null_draws x n_phi random cells only
+        std::vector<Cell> cells = pmax;
+        {
+            std::vector<int64_t> drawn;
+            rng.below(n, m * 3, drawn);
+            cells.resize(size_t(n_phi + m));
+            for (int64_t i = 0; i < m; i++) std::copy_n(&drawn[size_t(i * 3)], 3, cells[size_t(n_phi + i)].begin());
+        }
         std::vector<double> radii_mpc(static_cast<size_t>(shells)), radii_cells(radii_mpc.size());
         {
             const double lo = rmax_mpc / double(shells), step = (rmax_mpc - lo) / double(shells - 1);
@@ -498,29 +551,30 @@ int run_phi_voids(int argc, char** argv) {
             radii_mpc.back() = rmax_mpc;
             for (int64_t j = 0; j < shells; j++) radii_cells[size_t(j)] = radii_mpc[size_t(j)] / cell;
         }
-        Spectrum prof(delta);
-        delta.release();
+        // the window of a radius depends on |k| alone: a table over the integer |k|^2 of the modes taken
+        const std::vector<double> square_of = modes.square_by_reach();
+        std::vector<double> window;
+        std::vector<int64_t> square(static_cast<size_t>(n));
+        for (int64_t i = 0; i < n; i++) square[size_t(i)] = std::min(i, n - i) * std::min(i, n - i);
+        const Fourier3D::RowFactor of_window = [&](int64_t i, int64_t j, int64_t l, int64_t count, double* f) {
+            const int64_t at = square[size_t(i)] + square[size_t(j)];
+            for (int64_t q = 0; q < count; q++) f[q] = window[size_t(at + (l + q) * (l + q))];
+        };
         std::vector<double> sphere(static_cast<size_t>(shells));
         std::vector<std::vector<double>> sphere_null(static_cast<size_t>(shells), std::vector<double>(static_cast<size_t>(null_draws)));
         for (int64_t j = 0; j < shells; j++) {
             const double R = radii_cells[size_t(j)];
-            const Grid<float> f = prof.filtered([R](float kx, float ky, float kz) {
-                const float km = std::sqrt(kx * kx + ky * ky + kz * kz);
-                return float(tophat(double(km) * R));
-            });
-            std::vector<double> at(static_cast<size_t>(n_phi));
-            for (int64_t i = 0; i < n_phi; i++) at[size_t(i)] = double(f(pmax[size_t(i)][0], pmax[size_t(i)][1], pmax[size_t(i)][2]));
+            const int64_t reach = reach_of(square_of, n, R);
+            window.resize(size_t(3 * reach * reach + 1));
+#pragma omp parallel for schedule(static)
+            for (int64_t k = 0; k < int64_t(window.size()); k++)
+                window[size_t(k)] = tophat(2.0 * M_PI / double(n) * std::sqrt(double(k)) * R);
+            const std::vector<double> at = modes.at_cells(of_window, cells, reach);
             sphere[size_t(j)] = np_mean(at.data(), n_phi);
 #pragma omp parallel for schedule(static)
-            for (int64_t b = 0; b < null_draws; b++) {
-                std::vector<double> v(static_cast<size_t>(n_phi));
-                for (int64_t i = 0; i < n_phi; i++) {
-                    const int64_t* c = &cells_null[size_t((b * n_phi + i) * 3)];
-                    v[size_t(i)] = double(f(c[0], c[1], c[2]));
-                }
-                sphere_null[size_t(j)][size_t(b)] = np_mean(v.data(), n_phi);
-            }
+            for (int64_t b = 0; b < null_draws; b++) sphere_null[size_t(j)][size_t(b)] = np_mean(&at[size_t((b + 1) * n_phi)], n_phi);
         }
+        clock.mark("spheres");
         // shells by differencing the spheres (volumes as radius cubed); the band of the null shells
         std::vector<double> vol(static_cast<size_t>(shells));
         for (int64_t j = 0; j < shells; j++) vol[size_t(j)] = std::pow(radii_cells[size_t(j)], 3.0);

@@ -2,8 +2,9 @@
 tests/reference/gui/grids.py, which it replaces: the field tables, and for a data root and custom output folders full of
 made-up runs (TNG layouts with and without a group folder, standard and phase-space prefixes, a- and plain grids,
 float32 and float64, 2D planes, sizes that read as a plane and as a cube, an interrupted file, settings sidecars with
-a box, a window, no periodicity, a dimension, a scalar dataset) every run found, its title, files, dimension, cells,
-precision, box, redshift, fields, derived fields, estimator, labels, components and velocity-derivative families.
+a box, a window, no periodicity, a dimension, a scalar dataset) every run found, its files, dimension, cells, precision,
+box, redshift, fields, derived fields, components and velocity-derivative families. The titles, labels, help and units are
+in tests/golden/app/py_lamina_explore_data_test.json.
 Usage:  python3 tests/py_lamina_explore_data_test.py      (exit 0 = pass; needs ./lamina)"""
 import json
 import os
@@ -12,11 +13,14 @@ from pathlib import Path
 
 import numpy as np
 
+from _app_golden import AppGolden
 from _harness import REPO, Skip, check, setup, summary
 
 TMP = Path(setup("lamina_explore_data_", paths=("python", "tests/reference/gui", "tests"), mpl_agg=True))
 LAMINA = Path(os.environ.get("LAMINA_BIN") or REPO / "lamina")
 os.environ.pop("LAMINA_DATA_ROOT", None)
+words = AppGolden("py_lamina_explore_data_test", TMP)
+TEXTS = ("title", "otitle", "label", "estimator", "type_label", "help", "unit", "colourbar", "scalar_unit")
 
 import grids as G  # noqa: E402
 
@@ -169,6 +173,13 @@ def lamina(*args):
     return json.loads(pr.stdout)
 
 
+def bare(x):
+    """The answer without its texts (a reason that there is one)."""
+    if isinstance(x, dict):
+        return {k: bool(v) if k == "mean_field_reason" else bare(v) for k, v in x.items() if k not in TEXTS}
+    return [bare(v) for v in x] if isinstance(x, list) else x
+
+
 def close(a, b):
     if isinstance(a, dict) and isinstance(b, dict):
         return a.keys() == b.keys() and all(close(a[k], b[k]) for k in a)
@@ -179,46 +190,71 @@ def close(a, b):
     return a == b
 
 
+NEWER = {"annihilation": "annihilation", "annihilation_same": "annihilationSame", "fold_class": "foldClass"}   # (made since: grids.py has none of them)
+
+
 def t_fields():
     got = lamina("fields")
+    new = {g["name"]: g for g in got if g["name"] in NEWER}
+    assert {k: g["suffix"] for k, g in new.items()} == NEWER and all(g["label"] and g["help"] and g["ncomp3"] == 1 for g in new.values()), new
+    got = bare([g for g in got if g["name"] not in NEWER])
     want = []
-    for nm, lab in G.FIELD_LABELS.items():
-        want.append({"name": nm, "label": lab, "help": G.FIELD_HELP.get(nm, ""), "unit": G.field_unit(nm),
-                     "suffix": G.FIELDS[nm][0], "ncomp3": G.ncomp_of(nm, 3), "ncomp2": G.ncomp_of(nm, 2),
+    for nm in G.FIELD_LABELS:
+        want.append({"name": nm, "suffix": G.FIELDS[nm][0], "ncomp3": G.ncomp_of(nm, 3), "ncomp2": G.ncomp_of(nm, 2),
                      "components3": G.components(nm, G.ncomp_of(nm, 3), 3),
                      "components2": G.components(nm, G.ncomp_of(nm, 2), 2),
-                     "diverging": nm in G.DIVERGING, "log": nm in G.LOG_DEFAULT,
-                     "colourbar": G.colourbar_label(lab, {"field": nm, "log": True, "component": "x"})})
+                     "diverging": nm in G.DIVERGING, "log": nm in G.LOG_DEFAULT})
     bad = [(w["name"], {k: (g.get(k), w[k]) for k in w if g.get(k) != w[k]}) for g, w in zip(got, want) if g != w]
     assert len(got) == len(want) and not bad, bad[:3]
     return f"{len(want)} fields"
+
+
+def t_words(tmp):
+    """The fields' labels, units, help and colour bar text; each run's title, estimator and the names of its fields."""
+    words.say("fields", [ln for f in lamina("fields") for ln in (f"{f['name']}: {f['label']}   [{f['unit']}]   colour bar: {f['colourbar']}",
+                                                                 f"  help: {f['help']}")])
+    root, dirs = build(tmp)
+    lines, named = [], set()
+    for o in lamina("outputs", "--root", str(root), *sum((["--dir", d] for d in dirs), [])):
+        lines += [f"{o['title']}   ({Path(o['root']).name}): {o['otitle']} / {o['type_label']} / {o['estimator']}"]
+        lines += [f"  no mean-field maps: {o['mean_field_reason']}"] if o["mean_field_reason"] else []
+        lines += [f"  its scalar in {o['scalar_unit']}"] if o["scalar_unit"] else []
+        for name, f in o["per_field"].items():
+            says = tuple(f["label"].values())
+            if (name, says) not in named:
+                lines.append(f"  {name}: " + " / ".join(dict.fromkeys(says)))
+                named.add((name, says))
+    words.say("runs found", lines)
 
 
 def t_outputs(tmp):
     root, dirs = build(tmp)
     got, want = lamina("outputs", "--root", str(root), *sum((["--dir", d] for d in dirs), [])), \
         python_outputs(root, dirs)
-    assert [g["title"] for g in got] == [w["title"] for w in want], ([g["title"] for g in got], [w["title"] for w in want])
+    assert [g["root"] for g in got] == [w["root"] for w in want], ([g["title"] for g in got], [w["title"] for w in want])
+    names = [w["title"] for w in want]
+    got, want = bare(got), bare(json.loads(json.dumps(want)))
     bad = []
-    for g, w in zip(got, want):
+    for name, g, w in zip(names, got, want):
         if not close(g, w):
-            bad.append((w["title"], {k: (g.get(k), w[k]) for k in w if not close(g.get(k), w[k])}))
+            bad.append((name, {k: (g.get(k), w[k]) for k in w if not close(g.get(k), w[k])}))
     assert not bad, json.dumps(bad, indent=1, ensure_ascii=False, default=str)[:4000]
     face = {Path(w["root"]).name: w["face_gradient"] for w in want if Path(w["root"]).parent.name == "snapdir_004"}
     assert face.get("ps_output") and face.get("ps_flux") and face.get("ps_log") and not face.get("ps_mw"), face
     # an empty data root names none (not the working directory)
     assert lamina("outputs", "--root", "") == [] == G.find_outputs("", [])
-    return f"{len(got)} runs: " + ", ".join(sorted({f"{g['dim']}D {g['estimator']}" for g in got}))
+    return f"{len(got)} runs: " + ", ".join(sorted({f"{g['dim']}D" for g in got}))
 
 
 def main():
     if not LAMINA.is_file():
         raise Skip("./lamina is not built (make lamina)")
-    check("the field tables: labels, help, units, suffixes, components in 3D and 2D, diverging and log defaults, the "
-          "colour bar text (lamina explore fields == grids.py)", t_fields, required=True)
-    check("every run under a made-up data root and two custom folders: titles, files, dimension, cells, precision, box, "
-          "redshift, fields, derived fields, estimator, labels, components, families, factors (lamina explore outputs "
-          "== grids.find_outputs)", lambda: t_outputs(TMP), required=True)
+    check("the field tables: suffixes, components in 3D and 2D, diverging and log defaults (lamina explore fields == "
+          "grids.py)", t_fields, required=True)
+    check("every run under a made-up data root and two custom folders: files, dimension, cells, precision, box, redshift, "
+          "fields, derived fields, components, families, factors (lamina explore outputs == grids.find_outputs)",
+          lambda: t_outputs(TMP), required=True)
+    words.check("what the fields and the runs are called", lambda: t_words(TMP), required=True)
     return summary()
 
 

@@ -38,11 +38,21 @@ def values(folder: Path, p: dict) -> np.ndarray:
     return data
 
 
-def cmap_of(name: str):
-    """The colour map; NaN cells (no value: a log map's <= 0) in the screen's grey (choice 13)."""
-    cm = matplotlib.colormaps[name].copy()
+def cmap_of(p: dict):
+    """The panel's colour map, a class map's own colours; NaN cells (no value: a log map's <= 0) in the screen's grey
+    (choice 13)."""
+    if p.get("classes"):
+        cm = matplotlib.colors.ListedColormap([[c / 255 for c in rgb] for _, rgb in p["classes"]])
+    else:
+        cm = matplotlib.colormaps[p["cmap"]].copy()
     cm.set_bad((0.5, 0.5, 0.5, 1.0))
     return cm
+
+
+def name_classes(cb, p: dict) -> None:
+    """A class map's bar: a name at each colour."""
+    if p.get("classes"):
+        cb.set_ticks(range(len(p["classes"])), labels=[name for name, _ in p["classes"]])
 
 
 def draw_contours(ax, contours, um) -> None:
@@ -126,7 +136,7 @@ def prune_labels(fig, dpi: float) -> None:
 
 
 def draw_arrows(ax, a, um, size: float) -> None:
-    """The velocity arrows as on screen (each block's arrow centred on it, the lengths drawn there) and the key."""
+    """The arrows as on screen (each block's arrow centred on it, the lengths drawn there) and the key."""
     if not a or not a.get("x"):
         return
     k0, k1 = um.k
@@ -355,10 +365,10 @@ def map_file(folder: Path, b: dict, out: str, fmt: str, opts: dict) -> str:
             fig, ax = plt.subplots(figsize=(7, 6))
         try:
             data = values(folder, p)
-            kw = {"interpolation": "nearest"} if opts["match_data"] else {}
+            kw = {"interpolation": "nearest"} if opts["match_data"] or p.get("classes") else {}
             if bare:
                 kw["aspect"] = "auto"
-            im = ax.imshow(data, origin="lower", extent=ext, cmap=cmap_of(p["cmap"]), vmin=p["lo"], vmax=p["hi"], **kw)
+            im = ax.imshow(data, origin="lower", extent=ext, cmap=cmap_of(p), vmin=p["lo"], vmax=p["hi"], **kw)
             if not bare:
                 FS.style_axes(ax, opts, p["names"], um.name)
                 if opts["title"]:
@@ -371,6 +381,7 @@ def map_file(folder: Path, b: dict, out: str, fmt: str, opts: dict) -> str:
                 if opts["colorbar"]:
                     cb = fig.colorbar(im, ax=ax, label=p["bar_label"]) if opts["colorbar_label"] else \
                         fig.colorbar(im, ax=ax)
+                    name_classes(cb, p)
                     mark_levels(cb, (p.get("overlay") or {}).get("contours"), p["lo"], p["hi"])
             ax.set_xlim(vext[0], vext[1])
             ax.set_ylim(vext[2], vext[3])
@@ -486,7 +497,7 @@ def grid_file(folder: Path, b: dict, out: str, fmt: str, opts: dict) -> str:
     note = ""
     if opts["unit"] == "mpc_h" and not all(p.get("hubble") for p in live):    # grid_unit: one unit in every panel
         opts = dict(opts, unit="mpc")
-        note = "the h of a panel's box is not known: the axes are in Mpc"
+        note = "h not known for a panel: axes in Mpc"
     rows, cols, merged = int(b["rows"]), int(b["cols"]), bool(b["merged"])
     zoom = b.get("zoom") is not None and not merged
     fs = float(opts["font_scale"])
@@ -530,7 +541,7 @@ def grid_file(folder: Path, b: dict, out: str, fmt: str, opts: dict) -> str:
             data = values(folder, p)
             px.append((ax, data.shape[1]))
             hi = p["hi"] if p["hi"] > p["lo"] else p["lo"] + 1.0
-            im = ax.imshow(data, origin="lower", extent=e, cmap=cmap_of(p["cmap"]), vmin=p["lo"], vmax=hi,
+            im = ax.imshow(data, origin="lower", extent=e, cmap=cmap_of(p), vmin=p["lo"], vmax=hi,
                            aspect="equal", interpolation="nearest")
             draw_contours(ax, (p.get("overlay") or {}).get("contours"), um)
             draw_labels(ax, (p.get("overlay") or {}).get("labels"), um, 5.0 * fs)     # choice 30
@@ -556,6 +567,7 @@ def grid_file(folder: Path, b: dict, out: str, fmt: str, opts: dict) -> str:
                     ax.set_title(p["title"], fontsize=9 * fs)
                 if bars_on:
                     cb = fig.colorbar(im, ax=ax, fraction=0.046, pad=0.03)
+                    name_classes(cb, p)
                     if opts["colorbar_label"]:
                         cb.set_label(p["bar_label"], fontsize=8 * fs)
                     cb.ax.tick_params(labelsize=7 * fs)
@@ -594,6 +606,7 @@ def grid_file(folder: Path, b: dict, out: str, fmt: str, opts: dict) -> str:
             for i, (_key, (im, p)) in enumerate(bars.items()):
                 cax = fig.add_axes([cb_x, top - (i + 1) * hh - i * gap, cb_w, hh])
                 cb = fig.colorbar(im, cax=cax)
+                name_classes(cb, p)
                 mark_levels(cb, (p.get("overlay") or {}).get("contours"), p["lo"], p["hi"])
                 size = 8 * fs * float(np.clip(hh * H / 1.6, 0.6, 1.0))
                 if opts["colorbar_label"]:

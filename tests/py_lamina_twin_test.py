@@ -22,6 +22,7 @@ seed check, without either program (they are separate installs).
 Usage:  python3 tests/py_lamina_twin_test.py      (exit 0 = pass; needs ./lamina, h5py, numpy)"""
 import json
 import os
+import re
 import shutil
 import subprocess
 import time
@@ -110,14 +111,33 @@ for sim, n, seed in (("TNG100", "456", "5463"), ("TNG50", "540", "8458657")):
     rc, log = twin(TMP / sim, "--sim", sim, "--write-only")
     mc = conf(TMP / sim / "ics/monofonic.conf")
     check(f"{sim} preset: {n}^3, seed {seed}", rc == 0 and mc.get("GridRes") == n and mc.get("seed") == seed, str(mc))
-rc, log = twin(TMP / "gpc", "--sim", "Gpc", "--particles", "910", "--redshifts", "1,0", "--memory-gb", "68.7", "--threads", "8",
+rc, log = twin(TMP / "gpc", "--sim", "Gpc", "--particles", "910", "--redshifts", "1,0", "--memory-gb", "64", "--threads", "8",
                "--write-only")
 mc = conf(TMP / "gpc/ics/monofonic.conf")
 js = json.loads((TMP / "gpc/twin.json").read_text()) if rc == 0 else {}
-check("Gpc: a box of 680 Mpc/h with a seed of its own, by --code pm; 910^3 in 64 GiB: 42.7 GB (2x mesh, 24 bytes "
-      "a particle) and 9.4 GB a snapshot", rc == 0 and mc.get("GridRes") == "910" and mc.get("seed") == "680910"
+check("Gpc: a box of 680 Mpc/h with a seed of its own, by --code pm; 910^3 in 64 GB: a 2x mesh, 42.1 GB for its "
+      "initial conditions and 9.4 GB a snapshot", rc == 0 and mc.get("GridRes") == "910" and mc.get("seed") == "680910"
       and float(mc.get("BoxLength", 0)) == 680 and js.get("code") == "pm" and js.get("pm_mesh") == 1820
-      and "about 42.7 GB" in log and "9.42 GB a snapshot" in log, log[-600:])
+      and "memory: 42.1 GB of the 64 GB" in log and "9.42 GB a snapshot" in log and "WARNING: more than" not in log, log[-600:])
+# (its initial conditions take more than its run on a 2x mesh, and less than one on a 3x mesh)
+plan = ("--sim", "Gpc", "--particles", "910", "--threads", "8", "--plan")
+rc, log = twin(TMP / "gpc4", *plan, "--memory-gb", "45")
+check("the memory of the initial conditions counts, and is warned of", rc == 0 and "memory: 42.1 GB of the 45 GB" in log
+      and "WARNING: more than the memory: lower --particles" in log and "--pm-factor" not in log.split("WARNING")[1], log[-600:])
+rc, log = twin(TMP / "gpc4", *plan, "--memory-gb", "51", "--pm-factor", "3")
+rc2, log2 = twin(TMP / "gpc4", *plan, "--memory-gb", "51", "--pm-factor", "3", "--ics-only")
+rc3, log3 = twin(TMP / "gpc4", "--sim", "Gpc", "--particles", "9000", "--plan")
+check("a disk without room for it is said", rc3 == 0 and " GB free on that disk: fewer --redshifts or another folder" in log3, log3[-600:])
+check("--ics-only: the memory is that of the initial conditions, not of a run that does not come", rc == rc2 == 0
+      and "lower --particles or --pm-factor" in log and "memory: 42.1 GB of the 51 GB; disk: 30.5 GB in all\n" in log2 and "WARNING: more than" not in log2,
+      log[-600:] + log2[-600:])
+said = [twin(TMP / "mesh", "--sim", "TNG300", "--code", code, "--plan", *more, env={"LAMINA_RAM_GB": ram, "LAMINA_FREE_GB": free, "LAMINA_FREE_DISK_GB": "2000", "LAMINA_GPU": "0"})[1]
+        for code, ram, free, *more in (("pm", "64", "60", "--w0", "-0.9"), ("tree", "64", "60"), ("pm", "18", "10"), ("pm", "18", "17", "--ics-only"))]
+check("--plan: memory, disk, the force mesh, the dark energy; a mesh of one cell a particle spacing and too little free memory are warned of",
+      re.search(r"  memory: .*; disk: .*\n  force mesh: 1872\^3 \(3 cells per particle spacing\)\n  dark energy: ", said[0]) and "  force mesh: 1248^3 (2 cells" in said[1]
+      and said[2].endswith("  force mesh: 624^3 (1 cell per particle spacing)\n  WARNING: only 10 GB of memory is free now: quit other programs first\n"
+                           "  WARNING: coarse forces: lower --particles\n")
+      and "WARNING" not in said[0] + said[1] + said[3] and "force mesh" not in said[3], "".join(said))
 rc, log = twin(TMP / "gpc2", "--sim", "Gpc", "--seed", "7", "--code", "gadget4", "--write-only")
 mc = conf(TMP / "gpc2/ics/monofonic.conf")
 check("Gpc: 624^3 unless given, --seed another realisation, --code another code", rc == 0 and mc.get("GridRes") == "624"
@@ -178,7 +198,7 @@ check("a twin folder with a space: every Gadget-4 value is one word; run_twin.sh
 rc, log = twin(TMP / "lowfree", *small, env={"LAMINA_FREE_GB": "0.1"})
 rc2, log2 = twin(TMP / "highfree", *small, env={"LAMINA_FREE_GB": "100"})
 check("a warning when open programs leave less memory free than the run needs, none when enough is free",
-      rc == 0 and "only about 0.1 GB is free now" in log and rc2 == 0 and "is free now" not in log2, log[-300:] + log2[-200:])
+      rc == 0 and "only 0.1 GB of memory is free now" in log and rc2 == 0 and "is free now" not in log2, log[-300:] + log2[-200:])
 rc, log = twin(TMP / "z49", *small, "--zstart", "49")
 mc = conf(TMP / "z49/ics/monofonic.conf")
 check("--zstart 49: LPT 3 by default", rc == 0 and float(mc.get("zstart", 0)) == 49 and mc.get("LPTorder") == "3",
@@ -267,7 +287,7 @@ def growth(a, om=0.3089, ol=0.6911):
     u = np.linspace(0., a**2.5, 200001)
     xx = np.maximum(u, 1e-30)**0.4
     f = np.where(u > 0, 0.4 * np.maximum(u, 1e-30)**-0.6 / (xx * e(xx))**3, 0.4 * om**-1.5)
-    integral = np.trapezoid(f, u)
+    integral = (getattr(np, "trapezoid", None) or np.trapz)(f, u)
     d = 2.5 * om * e(a) * integral
     dd = 2.5 * om * (-1.5 * om / a**4 / e(a) * integral + e(a) / (a * e(a))**3)
     return d, a**3 * e(a) * dd
@@ -356,6 +376,9 @@ if one[0] == full[0] == 0:
           a_file.stat().st_size < 0.55 * b_file.stat().st_size)
 else:
     check("--code pm: the compact and the full run", False, one[1][-300:] + full[1][-300:])
+wave = ("--sim", "custom", "--box", str(L), "--seed", "1", "--particles", str(n), "--zstart", "49", "--redshifts", "0", "--code", "pm", "--plan")
+said = [twin(TMP / "timed", *wave, *a)[1] for a in ((), ("--pm-steps", "40"))]
+check("--plan says the time of the runs like it, and none where no such run was", "  time: about " in said[0] and "time:" not in said[1], said[0][-400:] + said[1][-400:])
 check("--reuse-ics leaves the ICs as they are", (TMP / "pmw/ics/ics.hdf5").read_bytes() == ics_own)
 
 # from the seed, with a stand-in for monofonIC: its ICs made compact in their place, and run_twin.sh by hand
@@ -381,6 +404,53 @@ if sys.platform != "win32":
         check("... with nothing left beside them", not list((TMP / "icc/ics").glob("*.part")))
     else:
         check("the ICs from a stand-in for monofonIC", False, one[1][-300:] + full[1][-300:])
+    # initial conditions made earlier: the next run of the folder starts from them, to the bit as from its own, and only for
+    # the settings and in the form that made them
+    earlier, made = "  initial conditions: made earlier\n", TMP / "icc/ics/ics.hdf5"
+
+    def same_particles(a, b):
+        with h5py.File(TMP / a) as fa, h5py.File(TMP / b) as fb:
+            return all(np.array_equal(fa["PartType1"][k][...], fb["PartType1"][k][...]) for k in ("Coordinates", "Velocities", "ParticleIDs"))
+
+    def but(*other):
+        return (*(w for o, v in zip(seed[::2], seed[1::2]) if o not in other for w in (o, v)), *other)
+    fresh, stamp = twin("fresh", *seed, cwd=TMP), made.stat().st_mtime_ns
+    rc, log = twin("icc", *seed, "--ics-only", cwd=TMP)
+    check("--ics-only once more has nothing to do", rc == 0 and earlier in log and "running" not in log and "memory:" not in log and made.stat().st_mtime_ns == stamp, log[-400:])
+    plans = {" ".join(a): earlier in twin("icc", *but(*a), "--plan", cwd=TMP)[1] for a in (
+        (), ("--pm-steps", "9"), ("--redshifts", "1"), ("--w0", "-0.8"), ("--pm-factor", "1"), ("--particles", "22"), ("--seed", "4"), ("--box", "71"), ("--zstart", "100"),
+        ("--lpt", "1"), ("--transfer", "eisenstein"), ("--invert",), ("--code", "tree"), ("--full-snapshots",))}
+    check("  they serve other steps, outputs, dark energy or force mesh, and no other field or form", list(plans.values()) == 5 * [True] + 9 * [False], str(plans))
+    rc, log = twin("icc", *but("--monofonic", "/nowhere/monofonIC"), cwd=TMP)
+    same = same_particles("icc/output/snapshot_000.hdf5", "fresh/output/snapshot_000.hdf5")
+    check("  a run starts from them without monofonIC, and ends as one that made its own", rc == fresh[0] == 0 and earlier in log and same and made.stat().st_mtime_ns == stamp, log[-400:])
+    # as monofonIC writes them they serve every code; --code pm makes them compact first
+    plain = [a if a != "pm" else "tree" for a in seed if a not in ("--pm-steps", "5")]
+    twin("plain", *plain, "--ics-only", cwd=TMP)
+    served = [earlier in twin("plain", *a, "--plan", cwd=TMP)[1] for a in (plain, (*seed, "--full-snapshots"), seed)]
+    rc, log = twin("plain", *seed, "--ics-only", cwd=TMP)
+    check("  those of another code too", served == 3 * [True] and rc == 0 and earlier in log and same_particles("plain/ics/ics.hdf5", "icc/ics/ics.hdf5"), str(served) + log[-300:])
+    # not when the file is another one since, nor after a monofonIC that failed
+    os.utime(made, (1, 1))
+    changed = twin("icc", *seed, "--plan", cwd=TMP)[1]
+    (TMP / "fails").write_text(f"#!/bin/sh\n'{TMP / 'monofonIC'}' \"$@\"\nexit 1\n")
+    (TMP / "fails").chmod(0o755)
+    failed = twin("fails here", *but("--monofonic", str(TMP / "fails")), "--ics-only", cwd=TMP)[0]
+    after = twin("fails here", *seed, "--plan", cwd=TMP)[1]
+    check("  a file changed since, or left by a monofonIC that failed, is made again", earlier not in changed + after and failed != 0 and (TMP / "fails here/ics/ics.hdf5").exists(), changed + after)
+    # what the run takes: neither monofonIC's memory nor the disk of initial conditions
+    big = TMP / "big/ics"
+    big.mkdir(parents=True)
+    (big / "ics.hdf5").write_bytes(b"x")
+    m = json.loads((TMP / "plain/ics/made.json").read_text())
+    m["settings"].update(box_mpc_h=205, seed=2695896, particles=624)
+    m["stamp"] = f"1:{int((big / 'ics.hdf5').stat().st_mtime)}"
+    says = []
+    for d in (TMP / "nothing", big.parent):
+        (big / "made.json").write_text(json.dumps(m))
+        says.append(twin(d, "--sim", "TNG300", "--code", "pm", "--plan", env={"LAMINA_RAM_GB": "24", "LAMINA_FREE_GB": "20"})[1])
+    took = [[float(re.search(k + r": ([\d.]+) GB", w)[1]) for k in ("memory", "disk")] for w in says]
+    check("  --plan leaves out what making them takes", earlier in says[1] and took[1][0] < took[0][0] and took[1][1] < took[0][1], "".join(says))
     # its redshifts from another run's folder; twice, as the first time writes the script anew
     of = ("sims/X/snapdir_004", "sims/X/snapdir_099")
     for d, z in zip(of, (1.0, 0.0)):
@@ -564,6 +634,30 @@ for tag in ("pmr1", "pmr"):
 rc1, log1 = twin(TMP / "pmr1", *pmc, "--reuse-ics", "--restart-minutes", "0.000001")
 check("--code pm --restart-minutes: a restart file after every step here, none left when the run is done",
       rc1 == 0 and log1.count("restart file after step") >= 10 and not (TMP / "pmr1/pm/restart.hdf5").exists(), log1[-500:])
+
+# where the momenta fit in memory twice, a restart file or an output costs no second force: the same snapshots to the bit
+def contents(tag, i):
+    with h5py.File(TMP / tag / f"output/snapshot_{i:03d}.hdf5") as f:
+        return [f[f"PartType1/{k}"][...].tobytes() for k in ("Coordinates", "Velocities", "ParticleIDs")] + [
+            np.asarray(v).tobytes() for _, v in sorted(f["Header"].attrs.items())]
+
+
+full = [*pmc, "--pm-factor", "3", "--reuse-ics", "--restart-minutes", "0.000001", "--full-snapshots"]
+steps = {}
+for tag, env in (("pmroom", {"LAMINA_FREE_GB": "8"}), ("pmtight", {"LAMINA_FREE_GB": "0.000001"}), ("pmplan", {"LAMINA_FREE_GB": "8"}),
+                 ("pmbare", {"LAMINA_FREE_GB": "8"})):
+    (TMP / tag / "ics").mkdir(parents=True, exist_ok=True)
+    (TMP / tag / "ics/ics.hdf5").write_bytes((TMP / "pmw/ics/ics.hdf5").read_bytes())
+    rc, log = twin(TMP / tag, *(full if tag != "pmbare" else [a for a in full if a not in ("--restart-minutes", "0.000001")]),
+                   *(("--memory-gb", "0.05") if tag == "pmplan" else ()), env=env)
+    found = re.search(r"(\d+) steps in .*\((\d+) forces", log)
+    steps[tag] = tuple(map(int, found.groups())) if rc == 0 and found else log[-400:]
+m = steps["pmroom"][0]
+check(f"--code pm: a restart file after each of {m} steps takes no force of its own where the momenta fit twice, one where not "
+      "(little memory free, or little to plan with)", steps["pmroom"] == (m, m + 1) == steps["pmbare"]
+      and steps["pmtight"] == steps["pmplan"] == (m, 2 * m), str(steps))
+check("... and the snapshots are the same to the bit, as those of a run without restart files",
+      all(contents("pmroom", i) == contents(tag, i) for tag in ("pmtight", "pmplan", "pmbare") for i in range(3)))
 short = {"LAMINA_JOB_SECONDS_LEFT": "300"}
 rc, log = twin(TMP / "pmr", *pmc, "--reuse-ics", env=short)
 check("--code pm at a time limit: exit 75, a restart file, how to go on", rc == 75 and "--continue" in log

@@ -29,6 +29,7 @@ LINUX = sys.platform.startswith("linux")   # (cgroups, the affinity mask and EBR
 
 HW = os.cpu_count() or 1
 AFF = len(os.sched_getaffinity(0)) if hasattr(os, "sched_getaffinity") else HW
+FREE = next((int(line.split()[1]) * 1024 for line in open("/proc/meminfo") if line.startswith("MemAvailable:")), 0) if LINUX else 0
 EMPTY = TMP / "no_cgroups"
 EMPTY.mkdir()
 (TMP / "no_proc_cgroup").write_text("")
@@ -66,7 +67,7 @@ if LINUX:
     write(v2 / "cgroup.controllers", "cpu memory\n")
     write(v2 / "system.slice/slurmstepd.scope/job_5/memory.max", f"{8 * GiB}\n")
     write(v2 / "system.slice/slurmstepd.scope/job_5/memory.current", f"{3 * GiB}\n")
-    write(v2 / "system.slice/slurmstepd.scope/job_5/memory.stat", f"anon {2 * GiB}\ninactive_file {1 * GiB}\nactive_file 5\n")
+    write(v2 / "system.slice/slurmstepd.scope/job_5/memory.stat", f"anon {1 * GiB}\ninactive_file {1 * GiB}\nactive_file {1 * GiB}\n")
     write(v2 / "system.slice/slurmstepd.scope/job_5/cpu.max", "200000 100000\n")
     write(v2 / (job.lstrip("/") + "/memory.max"), "max\n")
     write(v2 / (job.lstrip("/") + "/cpu.max"), "max 100000\n")
@@ -81,7 +82,7 @@ if LINUX:
     check("cgroup v2: OMP_NUM_THREADS is kept", r.get("openmp_threads") == 3, str(r))
     r = resources(env2)
     avail = r.get("available_bytes", 0)
-    check("cgroup v2: free memory = limit - (current - inactive file) = 6 GiB at most", 0 < avail <= 6 * GiB, str(r))
+    check("cgroup v2: free memory = limit - (current - file cache) = 7 GiB at most", 0 < avail <= 7 * GiB and (FREE < 8 * GiB or avail == 7 * GiB), str(r))
 
     # ---- cgroup v1: memory and cpu,cpuacct controllers ----
     v1 = TMP / "cg1"
@@ -139,8 +140,8 @@ if PS.exists() and gen.returncode == 0:
     line = next((l.strip() for l in out2.splitlines() if "run mode" in l), "")
     check("PS-DTFE in a 1-CPU job: 1 thread, the log names the job's limit",
           rc2 == 0 and "1 of 1 threads" in line and (HW == 1 or f"limited: this job's 1 of {AFF} CPUs" in line), line)
-    check("PS-DTFE in a 1 GiB job: the auto-tuner's budget under 1.07 GB (without the job: "
-          f"{free_budget:.2f} GB)", rc == 0 and 0 < job_budget < 1.074 and job_budget < free_budget, f"{job_budget}")
+    check("PS-DTFE in a 1 GiB job: the auto-tuner's budget under 1 GB (without the job: "
+          f"{free_budget:.2f} GB)", rc == 0 and 0 < job_budget < 1. and job_budget < free_budget, f"{job_budget}")
 else:
     print(f"   SKIP  PS-DTFE in a job ({'no ' + str(PS) if not PS.exists() else gen.stderr[-200:]})")
 
@@ -201,7 +202,7 @@ check("twin in a job: exit 75 when Gadget-4 stopped at the time limit, with the 
 check("twin in a job: the ranks recorded for the restart", (tw / "gadget4/ranks").read_text().strip() == "6")
 sh = (tw / "run_twin.sh").read_text()
 check("run_twin.sh: srun -n 6 and how to continue (flag 1)", "srun -n 6 " in sh and "gadget4/param.txt 1\n" in sh, sh)
-check("twin in a job: memory planned from the job ('of this job's 4.29 GB')", "of this job's 4.29 GB" in out, out)
+check("twin in a job: memory planned from the job ('of this job's 4 GB')", "of this job's 4 GB" in out, out)
 check("Open MPI's shared-memory names free: Gadget-4 with OMPI_MCA_shmem=posix", "shmem=posix\n" in fl, fl)
 param_before = (tw / "gadget4/param.txt").read_text()
 cfg_before = (tw / "gadget4/Config.sh").read_text()
@@ -239,7 +240,7 @@ rc, out = twin(TMP / "n2", "--write-only", env=many)
 cfg = (TMP / "n2/gadget4/Config.sh").read_text() if rc == 0 else out
 check("2 nodes x 128 ranks: NUMBER_OF_MPI_LISTENERS_PER_NODE=2 (islands of 64)",
       "NUMBER_OF_MPI_LISTENERS_PER_NODE=2\n" in cfg and "256 MPI ranks on 2 nodes" in out, cfg + out[-500:])
-check("2 nodes: memory planned from both nodes (8.59 GB)", "of this job's nodes' 8.59 GB" in out, out[-500:])
+check("2 nodes: memory planned from both nodes (8 GB)", "of this job's nodes' 8 GB" in out, out[-500:])
 rc, out = twin(TMP / "n1", "--write-only", env={**many, "SLURM_NTASKS": "128", "SLURM_JOB_NUM_NODES": "1"})
 cfg = (TMP / "n1/gadget4/Config.sh").read_text() if rc == 0 else out
 check("1 node x 128 ranks: no listener ranks (one shared-memory island)", rc == 0 and "LISTENERS" not in cfg, cfg)
@@ -258,7 +259,7 @@ rc, out = run(["twin", str(TMP / "small"), "--sim", "TNG300", "--memory-gb", "40
               {**NO_CG})
 js = json.loads((TMP / "small/twin.json").read_text()) if rc == 0 else {}
 check("--memory-gb 40: 1x mesh and the 'more than ... memory' warning", js.get("pm_mesh") == 624
-      and "WARNING: that is more than the memory" in out, out[-500:])
+      and "WARNING: more than the memory" in out, out[-500:])
 
 # --launcher
 rc, out = twin(TMP / "l1", "--write-only", "--launcher", "mpiexec --bind-to core")

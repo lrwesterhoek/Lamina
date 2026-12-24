@@ -12,12 +12,12 @@ from pathlib import Path
 from dtfelib import config
 from dtfelib import figures as style
 from dtfelib import lamina
-from dtfelib.cli import make_parser
+from dtfelib.cli import add_series_arg, grids_read, make_parser, no_grids, use_snaps
 from dtfelib.cli import snapshot_series, run_series, report_series
 
 style.apply()
 
-OUTPUT_DIR = config.figures_path('void_shapes')
+OUTPUT_DIR = config.figures_path('void_shapes', config.SIMULATION)
 
 
 def _scatter(t, x, y, name, redshift, **axes):
@@ -32,7 +32,7 @@ def _scatter(t, x, y, name, redshift, **axes):
 
 def plot_axis_ratios(t, redshift, save_path):
     if not t['@n_voids']:
-        print("  No data to plot for axis ratios")
+        print("  no axis ratios to draw")
         return
     fig, ax = _scatter(t, t['ba'], t['ca'], "axis ratios of the voids", redshift, xlim=(0, 1), ylim=(0, 1),
                        xlabel="middle to longest axis b/a", ylabel="shortest to longest axis c/a")
@@ -42,7 +42,7 @@ def plot_axis_ratios(t, redshift, save_path):
 
 def plot_bbks_parameters(t, redshift, save_path):
     if not t['@n_voids']:
-        print("  No data to plot for BBKS parameters")
+        print("  no ellipticities to draw")
         return
     fig, ax = _scatter(t, t['e'], t['p'], "shapes of the voids", redshift, xlim=(0, 0.55), ylim=(-0.55, 0.55),
                        xlabel="ellipticity e", ylabel="prolateness p")
@@ -63,7 +63,7 @@ def _plot_histogram(edges, counts, mean_v, name, save_path, redshift=None):
 
 def plot_bbks_histograms(t, redshift=None, save_path=None):
     if not t['@n_bbks']:
-        print("  No data to plot for BBKS histograms")
+        print("  no ellipticities for the histograms")
         return
     stem = Path(save_path)
     for k, name in (('e', 'ellipticity e'), ('p', 'prolateness p')):
@@ -118,45 +118,43 @@ def process_snapshot(snapshot, redshift, sim=None, method=None, prefix=None, dat
     try:
         t = lamina.shapes_of(sim, snapshot, method or 'auto', prefix, data_root, say=print)
         if not t['@n_voids']:
-            print("No valid minima found")
+            print("  no voids")
             return
-        print(f"Found {t['@n_voids']} valid minima")
+        print(f"  {t['@n_voids']} voids")
         if t['@n_axis'] and t['@n_bbks']:
             for line in _stats_lines(t):
                 print(f"  Mean {line}")
             print(f"  BBKS p: prolate {t['@prolate_p']:.1f}%, oblate {t['@oblate_p']:.1f}%")
             print(f"  Triaxiality T: prolate {t['@prolate_T']:.1f}%, oblate {t['@oblate_T']:.1f}% "
                   f"(mean T {t['@mean_T']:.3f})")
-        print("Creating visualizations")
         plot_axis_ratios(t, redshift, output_path / f'void_axis_ratios_z{redshift:.2f}.png')
         plot_bbks_parameters(t, redshift=redshift,
                              save_path=output_path / f'void_bbks_params_z{redshift:.2f}.png')
         plot_bbks_histograms(t, redshift=redshift, save_path=output_path / f'void_bbks_histograms_z{redshift:.2f}.png')
         write_summary(t, snapshot, redshift, output_path / f'void_shape_analysis_summary_z{redshift:.2f}.txt')
-        print(f"Completed snapshot {snapshot}")
     except FileNotFoundError:
-        print(f"skipping snapshot {snapshot} (no {method or 'auto'} fields)")
+        print(f"  snapshot {snapshot}: {no_grids(method)}, left out")
     except Exception as e:
-        print(f"Error processing snapshot {snapshot}: {str(e)}")
+        print(f"  Error processing snapshot {snapshot}: {e}")
         import traceback
         traceback.print_exc()
 
 
 def main():
-    parser = make_parser("Void ellipsoid shape analysis (axis ratios, BBKS e/p) per snapshot. "
-                         "By default iterates ALL snapshots in config.SNAPSHOT_TO_REDSHIFT; "
-                         "pass --snap to restrict to one.",
+    parser = make_parser("Void shapes per snapshot.",
                          snap_default=None,      # series script: default = all snapshots, not just 099
-                         snap_help="process only this snapshot (default: all snapshots in config)")
+                         snap_help="only this snapshot (default: all)")
+    add_series_arg(parser)
     args = parser.parse_args()
+    use_snaps(args)
+    global OUTPUT_DIR
+    OUTPUT_DIR = config.figures_path('void_shapes', args.sim, grids_read(args))
 
     items = snapshot_series(args)
     if args.snap is not None and items[0][1] is None:
-        print(f"Unknown snapshot {items[0][0]} (not in config.SNAPSHOT_TO_REDSHIFT)")
+        print(f"snapshot {items[0][0]} is not in the series")
         return
 
-    print("Starting void shape analysis")
-    print(f"Processing {len(items)} snapshots")
 
     _, failed_snapshots = run_series(
         items, lambda snapshot, redshift: process_snapshot(snapshot, redshift, sim=args.sim, method=args.method,

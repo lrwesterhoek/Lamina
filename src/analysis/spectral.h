@@ -20,6 +20,20 @@ void fftw_threads(int n);
 // 'make' (which plans FFTW transforms) run with the planner at one thread, then back at fftw_threads' count: plans run
 // side by side on threads of their own (each a plane's transform), not each on many
 void plan_one_threaded(const std::function<void()>& make);
+// for a program that plans transforms on several of its threads: FFTW's planner made to take them one at a time; call
+// once before the first transform
+void fftw_shared();
+// plans made while this lives run on n threads, then again on fftw_threads' count
+class PlannerThreads {
+public:
+    explicit PlannerThreads(int n);
+    ~PlannerThreads();
+    PlannerThreads(const PlannerThreads&) = delete;
+    PlannerThreads& operator=(const PlannerThreads&) = delete;
+
+private:
+    int was_;
+};
 
 // The real-to-complex transform of one grid, kept while quantities are derived from it. Memory: the spectrum, about
 // half the grid's cells as complex R (sizeof(R) bytes per cell), and from the first whole-grid inverse transform on
@@ -110,7 +124,9 @@ using SpectrumD = SpectrumT<double>;
 // 512^3: 3.3 s against the passes' 4.1 s at sigma 20 cells, 2.7 against 1.9 at 10). Memory: the spectrum, ~8 bytes a
 // cell, beside the grid while it is transformed, then beside the smoothed grid (the grid's own memory goes in between).
 // sigma <= 0: unchanged.
-void gaussian_filter_fourier(Grid<float>& g, double sigma);
+// wide: also g smoothed over wide_sigma cells, from the same transform (its own call's values; a second array of the
+// spectrum's size while both are made).
+void gaussian_filter_fourier(Grid<float>& g, double sigma, double wide_sigma = 0, Grid<float>* wide = nullptr);
 
 // The potential of the density contrast 'delta' of a periodic box of side box_mpc: nabla^2 phi = 4 pi G rho_bar delta
 // with G = 1 and the k = 0 mode zero (pipeline.potential_from_delta).

@@ -237,7 +237,8 @@ with Estimator(snap, mpc_unit=1, per_stream=True, per_stream_ids=True, density_g
 
 # V6: a request of image points is answered through the cell index whatever its size (ps_serve.cc requestShare: its points
 # fill a thin layer of the box); the answers equal --sample-points on the same plane, one tessellation and the composite's
-# split (whose partitions earn their index after 8 walks: the 9th and 10th requests go through it, the log says so)
+# split, whose partitions are flat meshes in memory (single precision), or with LAMINA_FLAT_PARTITION=0 CGAL's tessellations
+# (they earn their index after 8 walks: the 9th and 10th requests go through it, the log says so)
 PL = np.fromfile(sys.argv[9]).reshape(-1, 3)
 def same_plane(f, root):
     return (np.array_equal(f.density, pts(root, "den")) and np.array_equal(f.streams, pts(root, "streams", np.int32))
@@ -247,13 +248,22 @@ def same_plane(f, root):
 with Estimator(snap, mpc_unit=1, velocity_gradient=True) as est:
     ok1 = est.n_vertices > 0 and len(PL) * 64 >= 6 * est.n_vertices and same_plane(est(PL), "pxs_ps_plane")
 plane_log = f"{tmp}/pxs_plane_server.log"
-with Estimator(snap, mpc_unit=1, velocity_gradient=True, partition=2, progress=True, log_path=plane_log) as est:
-    answers = [est(PL) for _ in range(10)]
-ok2 = all(same_plane(a, "pxs_ps_plane_P2") for a in answers)
-indexed = "building its cell index" in open(plane_log).read()
-check("V6", ok1 and ok2 and indexed,
-      f"PS --serve, a {len(PL)}-point image plane: == --sample-points, one tessellation ({ok1}) and the composite "
-      f"2x2x2 over 10 requests ({ok2}), its partitions answering through their cell indices ({indexed})")
+def plane_session(flat):
+    if not flat:
+        _os.environ["LAMINA_FLAT_PARTITION"] = "0"
+    try:
+        with Estimator(snap, mpc_unit=1, velocity_gradient=True, partition=2, progress=True, log_path=plane_log) as est:
+            answers = [est(PL) for _ in range(10)]
+    finally:
+        _os.environ.pop("LAMINA_FLAT_PARTITION", None)
+    return all(same_plane(a, "pxs_ps_plane_P2") for a in answers), open(plane_log).read()
+ok2, log2 = plane_session(False)
+ok3, log3 = plane_session(True)
+indexed = "building its cell index" in log2
+meshes = log3.count("built as a flat mesh")
+check("V6", ok1 and ok2 and indexed and ok3 and meshes == (0 if PREC == "double" else 8),
+      f"PS --serve, a {len(PL)}-point image plane: == --sample-points, one tessellation ({ok1}) and the composite 2x2x2 over 10 "
+      f"requests, its partitions CGAL's ({ok2}), answering through their cell indices ({indexed}), and {meshes} flat meshes in memory ({ok3})")
 
 with Estimator(snap, mpc_unit=1, phase_space=False) as est:
     a = est(C)
@@ -395,7 +405,7 @@ def loaded_per_request(text):
     return [int(v) for v in re.findall(r"\[request done\] \d+ points, \d+ of \d+ partitions, (\d+) loaded", text)]
 _, _, text = budget_session(1000., [P[:5]], "c5_probe")
 nv = sorted(int(v) for v in re.findall(r"\[partitions \d+/\d+\] partition \d+: [^,]+, (\d+) vertices", text))
-TB, IB = 666e-9, 192e-9                       # GB per vertex: tessellation, index estimate (ps_point_eval.cc)
+TB, IB = 666 / 2 ** 30, 192 / 2 ** 30         # GB per vertex: tessellation, index estimate (ps_point_eval.cc)
 small = [P[i:i + 5] for i in range(0, 50, 5)]  # few points: the cell-index path once a partition earned it
 ok5, msg5 = len(nv) == 8, [f"{len(nv)} partitions"]
 if ok5:
@@ -411,7 +421,7 @@ if ok5:
     gb_c = TB * sum(nv[-3:]) * 1.0001
     (rc, rc2), nres_c, tc = budget_session(gb_c, [P, P], "c5_three")
     # the handshake reports how many of the LARGEST partition fit
-    fits = lambda gb: max(1, min(8, int(gb * 1e9 // (666. * nv[-1]))))
+    fits = lambda gb: max(1, min(8, int(gb * 2 ** 30 // (666. * nv[-1]))))
     lc = loaded_per_request(tc)
     ok5 = (nres_a == 8 and la[1] == 0 and built_a >= 1
            and nres_b == fits(gb_b) and lb[1] == 0 and tb.count("building its cell index") == 0

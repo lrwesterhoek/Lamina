@@ -6,12 +6,14 @@
 
 #if NO_DIM==3
 #include "../cell_stream_maps.h"
+#include "../output_staging.h"
 
 #include <chrono>
 
 static void psCellStreamMaps(User_options const &userOptions)
 {
     if ( userOptions.psCellStreams <= 0 ) return;
+    for (char const *const records : { ".a_stream_n", ".a_stream_rec" }) outputStageDirect( userOptions.outputFilename + records );
     auto const t0 = std::chrono::steady_clock::now();
     double const floor = cellstreammaps::kFloor;
     cellstreammaps::Result const r = cellstreammaps::write<Real>( userOptions.outputFilename, uint64_t( userOptions.psCellStreams ), floor );
@@ -23,6 +25,7 @@ static void psCellStreamMaps(User_options const &userOptions)
                 << MESSAGE::EndWarning;
         return;
     }
+    for (char const *const map : cellstreammaps::kSuffixes) outputStageDirect( userOptions.outputFilename + ".a_" + map );
     double const secs = std::chrono::duration<double>( std::chrono::steady_clock::now() - t0 ).count();
     MESSAGE::Message message( userOptions.verboseLevel );
     message << "PS-DTFE per-stream maps: " << r.multi << " of " << r.cells << " cells hold 2 or more streams, "

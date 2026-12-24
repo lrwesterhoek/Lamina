@@ -1,5 +1,7 @@
 // The mean-field velocity derivatives in memory (meanfield.h): what Explore computes for an output whose mean-field
 // grids are not written. 'lamina meanfield' (tool_meanfield_write.cc) writes them as grids.
+#include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <cstdio>
 #include <functional>
@@ -18,15 +20,21 @@ using namespace mfdetail;
 
 namespace {
 
-// The (n, n, n, 3) velocity grid file
+bool stopped(const std::atomic<bool>* cancel) { return cancel && cancel->load(std::memory_order_relaxed); }
+
+// The (n, n, n, 3) velocity grid file, whole unless 'cancel' was set meanwhile
 template <class R>
-AlignedArray<R> read_velocity(const std::string& path, size_t n) {
-    const size_t layer = n * n * 3;
-    AlignedArray<R> v(n * layer);
+AlignedArray<R> read_velocity(const std::string& path, size_t n, const std::atomic<bool>* cancel = nullptr) {
+    const size_t layer = n * n * 3 * sizeof(R), piece = cancel ? size_t(1) << 22 : layer;
+    AlignedArray<R> v(n * n * n * 3);
+    char* const to = reinterpret_cast<char*>(v.data());
     const GridFile f(path, false);
     ForEach each;
 #pragma omp parallel
-    each.run(int64_t(n), [&](int64_t i) { f.read(v.data() + size_t(i) * layer, layer * sizeof(R), size_t(i) * layer * sizeof(R)); });
+    each.run(int64_t(n), [&](int64_t i) {
+        const size_t begin = size_t(i) * layer, end = begin + layer;
+        for (size_t at = begin; at < end && !stopped(cancel); at += piece) f.read(to + at, std::min(piece, end - at), at);
+    });
     each.check();
     return v;
 }
@@ -41,13 +49,14 @@ std::vector<R> divergence_in_memory(const std::string& vel_path, size_t n, doubl
 
 template <class R>
 void components_in_memory(const std::string& vel_path, size_t n, double box, const std::string& name,
-                          const std::function<void(int, const void*)>& sink) {
-    AlignedArray<R> v = read_velocity<R>(vel_path, n);
+                          const std::function<void(int, const void*)>& sink, const std::atomic<bool>* cancel) {
+    AlignedArray<R> v = read_velocity<R>(vel_path, n, cancel);
     const GradientLines<R> lines(int64_t(n), box);
-    std::vector<R> out(n * n * n);
+    AlignedArray<R> out(n * n * n);
     const auto terms = velgrad_terms(name);
     for (size_t c = 0; c < terms.size(); c++) {
-        lines.component(v.data(), terms[c], out.data());
+        if (!stopped(cancel)) lines.component(v.data(), terms[c], out.data(), cancel);
+        if (stopped(cancel)) return;
         sink(int(c), out.data());
     }
 }
@@ -55,18 +64,18 @@ void components_in_memory(const std::string& vel_path, size_t n, double box, con
 }  // namespace
 
 void mean_field_components(const std::string& vel_path, int64_t n, double box_mpc, int bytes, const std::string& name,
-                           const std::function<void(int, const void*)>& sink) {
+                           const std::function<void(int, const void*)>& sink, const std::atomic<bool>* cancel) {
     const double cube = double(n) * double(n) * double(n);
     const double need = 4.0 * cube * double(bytes) + double(kSlabBytes);
     const double avail = available_memory_bytes();
     if (avail > 0 && need > avail) {
         char b[256];
         std::snprintf(b, sizeof b, "the mean-field %s of a %lld^3 grid needs about %.1f GB of memory and %.1f GB is "
-                      "available", name.c_str(), static_cast<long long>(n), need / 1e9, avail / 1e9);
+                      "available", name.c_str(), static_cast<long long>(n), need / gb::kMemory, avail / gb::kMemory);
         throw std::runtime_error(b);
     }
-    if (bytes == 8) return components_in_memory<double>(vel_path, size_t(n), box_mpc, name, sink);
-    components_in_memory<float>(vel_path, size_t(n), box_mpc, name, sink);
+    if (bytes == 8) return components_in_memory<double>(vel_path, size_t(n), box_mpc, name, sink, cancel);
+    components_in_memory<float>(vel_path, size_t(n), box_mpc, name, sink, cancel);
 }
 
 std::vector<double> mean_field_divergence(const std::string& vel_path, int64_t n, double box_mpc, int bytes) {

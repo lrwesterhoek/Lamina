@@ -1,6 +1,7 @@
 #include "running_tab.h"
 
 #include "../posix_compat.h"
+#include "run_panel.h"
 
 #include <cerrno>
 #include <cstring>
@@ -32,16 +33,15 @@ bool same_entry(const mc::RunningEntry& a, const mc::RunningEntry& b) {
 
 }  // namespace
 
-MachineReading read_machine(const std::string& data_root, const std::vector<std::string>& extra_dirs) {
+MachineReading read_machine() {
     MachineReading r;
     r.mem = mc::memory_status();
     r.procs = mc::dtfe_processes(0.0);
-    r.running = mc::running_now(mc::progress_files(data_root, extra_dirs), r.procs);
+    r.running = mc::running_now({}, r.procs);
     return r;
 }
 
-RunningTab::RunningTab(std::function<std::string()> data_root, Folders extra_dirs, QWidget* parent)
-    : QWidget(parent), data_root_(std::move(data_root)), extra_dirs_(std::move(extra_dirs)) {
+RunningTab::RunningTab(QWidget* parent) : QWidget(parent) {
     auto* v = new QVBoxLayout(this);
     const int ncol = int(std::size(mc::kRunningColumns));
     table_ = new QTableWidget(0, ncol);
@@ -54,12 +54,11 @@ RunningTab::RunningTab(std::function<std::string()> data_root, Folders extra_dir
     table_->setSelectionMode(QAbstractItemView::SingleSelection);
     table_->horizontalHeader()->setSectionResizeMode(QHeaderView::ResizeToContents);
     table_->horizontalHeader()->setStretchLastSection(true);
+    table_->setColumnHidden(ncol - 1, true);         // (until a row says more than 'running': show_entries)
     connect(table_, &QTableWidget::itemSelectionChanged, this, [this] { sync(); });
     v->addWidget(table_, 1);
     auto* row = new QHBoxLayout;
     b_stop_ = new QPushButton("Stop\xE2\x80\xA6");
-    b_stop_->setToolTip("End the selected run (SIGTERM to the program; its run script keeps the log of the attempt as "
-                        "a failed one)");
     connect(b_stop_, &QPushButton::clicked, this, [this] { stop(); });
     row->addWidget(b_stop_);
     note_ = new QLabel(q(mc::running_note({})));
@@ -77,13 +76,11 @@ RunningTab::RunningTab(std::function<std::string()> data_root, Folders extra_dir
 void RunningTab::poll() {
     if (busy_) return;
     busy_ = true;
-    const std::string root = data_root_();
-    const auto dirs = extra_dirs_();
     QPointer<RunningTab> self(this);
-    std::thread([self, root, dirs] {
+    std::thread([self] {
         MachineReading res;
         try {
-            res = read_machine(root, dirs);
+            res = read_machine();
         } catch (const std::exception&) {     // a reading that fails shows as unknown, never ends the polling
         }
         QMetaObject::invokeMethod(
@@ -95,11 +92,11 @@ void RunningTab::poll() {
     }).detach();
 }
 
-void RunningTab::poll_now() { known(read_machine(data_root_(), extra_dirs_())); }
+void RunningTab::poll_now() { known(read_machine()); }
 
 void RunningTab::known(MachineReading res) {
     busy_ = false;
-    if (on_memory) on_memory(res.memory_text());
+    if (on_memory) on_memory(res);
     show_entries(std::move(res.running));
 }
 
@@ -109,17 +106,19 @@ void RunningTab::show_entries(std::vector<mc::RunningEntry> entries) {
     entries_ = std::move(entries);
     table_->setRowCount(0);
     const int last = int(std::size(mc::kRunningColumns)) - 1;
+    bool more = false;                               // (the State of all of them is 'running', but for GPU retries)
     for (int k = 0; k < int(entries_.size()); k++) {
         const auto& e = entries_[size_t(k)];
         table_->insertRow(k);
         const auto cells = mc::running_cells(e);
         for (int c = 0; c < int(cells.size()); c++) {
             auto* it = new QTableWidgetItem(q(cells[size_t(c)]));
-            if (c == last) it->setForeground(e.state == "died" ? QColor("#c62828") : QColor("#2e7d32"));
+            if (c == last) more |= cells[size_t(c)] != e.state;
             if (!e.output.empty()) it->setToolTip(q(e.output));
             table_->setItem(k, c, it);
         }
     }
+    table_->setColumnHidden(last, !more);
     note_->setText(q(mc::running_note(entries_)));
     if (keep)
         for (int k = 0; k < int(entries_.size()); k++)
@@ -149,13 +148,16 @@ void RunningTab::stop() {
         std::snprintf(b, sizeof b, "%03lld", static_cast<long long>(*e->snap));
         what += " on " + e->sim + " snapshot " + b;
     }
-    if (QMessageBox::question(this, "Stop run", q("Stop " + what + "?\n\nIts outputs so far are not kept as a finished "
-                                                   "run.")) != QMessageBox::Yes)
+    const bool run = e->name.find("DTFE") != std::string::npos || e->name == "lamina run";
+    if (QMessageBox::question(this, run ? "Stop run" : "Stop", q("Stop " + what + "?" + (run ? "\n\nIts outputs so far are not kept as a finished run."
+                                                                                           : ""))) != QMessageBox::Yes)
         return;
+    const auto tree = process_tree(pid);                       // (deepest first: a batch waits for the run it started)
+    for (size_t k = tree.size(); k-- > 1;) ::kill(pid_t(tree[k]), SIGTERM);
     if (::kill(pid_t(pid), SIGTERM) == 0) {
-        if (on_message) on_message("sent stop to " + what);
+        if (on_message) on_message("Stopping " + what);
     } else if (on_message) {
-        on_message("could not stop " + what + ": [Errno " + std::to_string(errno) + "] " + std::strerror(errno));
+        on_message("Could not stop " + what + ": " + std::strerror(errno));
     }
 }
 

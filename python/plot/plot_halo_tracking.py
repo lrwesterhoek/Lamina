@@ -150,7 +150,12 @@ def _figures(t: dict, sim: str, path: Path):
     return draw
 
 
-def plot_one(t: dict, sim: str, subfind0: int, outdir: Path, tag: str = ""):
+def recorded(attrs) -> dict:
+    """What an .npz says of its run: the most particles a shape was measured from."""
+    return {"max_particles": attrs["max_particles"]} if attrs and "max_particles" in attrs else {}
+
+
+def plot_one(t: dict, sim: str, subfind0: int, outdir: Path, tag: str = "", attrs=None):
     """subhalo<ID>_evolution<tag>_<mass|radius|shape|orientation|density>.png and the branch as an .npz."""
     draw = _figures(t, sim, outdir / f"subhalo{subfind0}_evolution{tag}.png")
     heading = f"subhalo {subfind0}"
@@ -167,13 +172,13 @@ def plot_one(t: dict, sim: str, subfind0: int, outdir: Path, tag: str = ""):
          log=True, heading=heading)
     if not draw("shape", [(t["b_over_a"], "b/a"), (t["c_over_a"], "c/a"), (t["triaxiality"], "triaxiality T")], "shape",
                 ylim=(0, 1.05), heading=heading):
-        print("    no particle data on disk for the shape (download groupcats -c and snapshot chunks)")
+        print("    no shape: snapshot and group catalogue missing, see the Data tab")
     draw("orientation", [(t["major_axis_cos"], "long axis"), (t["spin_cos"], "spin")], "|cos| of the angle to the last one",
          ylim=(0, 1.05), heading=heading)
     if "env_density" in t:
         draw("density", [(t["env_density"], None)], style.MAP_LABELS["density"] + " at the halo", level=1, log=True, heading=heading)
     outdir.mkdir(parents=True, exist_ok=True)
-    np.savez_compressed(outdir / f"subhalo{subfind0}_branch{tag}.npz",
+    np.savez_compressed(outdir / f"subhalo{subfind0}_branch{tag}.npz", **recorded(attrs),
                         **{k: v for k, v in t.items() if isinstance(v, np.ndarray)})
 
 
@@ -224,7 +229,7 @@ def plot_environment(t: dict, sim: str, subfind0: int, outdir: Path, tag: str = 
     if not drawn:
         return False
     keep = {k: v for k, v in e.items() if isinstance(v, np.ndarray)}
-    keep.update(snap=t["snap"], redshift=t["redshift"])
+    keep.update(snap=t["snap"], redshift=t["redshift"], **recorded(attrs))
     np.savez_compressed(outdir / f"subhalo{subfind0}_extras{tag}.npz", **keep)
     return True
 
@@ -243,44 +248,41 @@ def draw_evolution(t, sim, sid, outdir, tag="", attrs=None, animate="none") -> l
 def main(argv=None):
     def extra(p):
         p.add_argument("--subhalos", dest="subhalo", type=int, nargs="+", metavar="ID",
-                       help="SubfindID(s) at --start-snap to track (default: the --n-halos most massive centrals)")
+                       help="SubfindIDs to track (default: the most massive centrals)")
         p.add_argument("--n-halos", dest="top", type=int, default=5, metavar="N",
-                       help="if --subhalos is not given: track the N most massive centrals (default 5)")
+                       help="number of most massive centrals (default 5)")
         p.add_argument("--min-ratio", type=float, default=0.1,
-                       help="minimum secondary/main mass ratio for a merger tick (default 0.1)")
+                       help="mark mergers above this mass ratio (default 0.1)")
         p.add_argument("--no-environment", action="store_true",
-                       help="skip sampling the DTFE/PS-DTFE field environment")
+                       help="without the fields around the halo")
         p.add_argument("--max-particles", type=int, default=2_000_000,
-                       help="a shape from every k-th particle above this many (default 2000000)")
-        g = p.add_argument_group("additions (each off unless given)")
+                       help="most particles per shape; larger halos are sampled down (default 2000000)")
+        g = p.add_argument_group("additions")
         add_list_arg(g, "--env-smooth", kind=float, default=None, metavar="MPC",
-                     help="the density smoothed on these radii (Mpc) at the halo along the branch")
+                     help="density around the halo, smoothed on these lengths")
         g.add_argument("--tidal-smooth", type=float, default=0.0, metavar="MPC",
-                       help="the tidal tensor on this smoothing (Mpc): eigenvalues, web class, spin/shape alignment")
-        g.add_argument("--lambda-th", type=float, default=0.0, help="the web class's threshold (default 0)")
-        g.add_argument("--voids", action="store_true", help="the nearest void of each snapshot in its radius")
+                       help="tidal field smoothed on this length: eigenvalues, web class, alignment")
+        g.add_argument("--lambda-th", type=float, default=0.0, help="eigenvalue threshold of the web class (default 0)")
+        g.add_argument("--voids", action="store_true", help="the nearest void")
         g.add_argument("--shape-iterative", action="store_true",
-                       help="the shape by the iterative shape tensor within the R200c ellipsoid as well")
+                       help="also the iterative shape within R200c")
         add_list_arg(g, "--shape-radii", kind=float, default=None, metavar="F",
-                     help="the iterative shape at these fractions of R200c at every snapshot (shape against radius)")
+                     help="iterative shapes at these radii, in R200c")
         g.add_argument("--shape-region", choices=("shell", "enclosed"), default="shell",
-                       help="--shape-radii: the local shape in ellipsoidal shells (default, Zemp et al. 2011) or the "
-                            "whole ellipsoid")
+                       help="those shapes in shells (default), or of the whole ellipsoid")
         g.add_argument("--shape-weight", choices=("unweighted", "reduced"), default="unweighted",
-                       help="the iterative tensor: unweighted (default, Zemp et al. 2011) or reduced (Allgood et al. "
-                            "2006; rounder)")
+                       help="shape tensor: unweighted (default), or reduced (1/r^2)")
         g.add_argument("--images", type=int, default=0, metavar="PIXELS",
-                       help="a filmstrip of the particles in the frame of the latest shape, this many pixels a side")
+                       help="a filmstrip of the particles, this many pixels a side")
         g.add_argument("--image-scale", choices=("r200c", "fixed"), default="r200c",
-                       help="each image at its own R200c (default) or all at the latest R200c (comoving)")
-        g.add_argument("--tree", action="store_true", help="the whole merger tree, coloured by the environment")
+                       help="each image at its own R200c (default), or all at the latest")
+        g.add_argument("--tree", action="store_true", help="the merger tree, coloured by environment")
         g.add_argument("--tree-min-ratio", type=float, default=1e-3,
-                       help="leave out progenitors below this fraction of the halo's mass (default 0.001)")
+                       help="leave out progenitors below this share of the halo's mass (default 0.001)")
         g.add_argument("--animate", choices=("none", "gif", "mp4"), default="none",
-                       help="with --images: the filmstrip as an animation (mp4 needs ffmpeg, else gif)")
-    parser = make_parser("Track subhalo size/shape/orientation/mergers/environment along "
-                         "SubLink main-progenitor branches.", snap_option="--start-snap",
-                         snap_help="the snapshot the subhalos are chosen at and followed back from (default 99)")
+                       help="the filmstrip as an animation (mp4 needs ffmpeg)")
+    parser = make_parser("Mass, shape, orientation, mergers and surroundings of halos along their main branch.", snap_option="--start-snap",
+                         snap_help="the snapshot to follow back from (default 99)")
     extra(parser)
     args = parser.parse_args(argv)
     style.apply()
@@ -299,13 +301,12 @@ def main(argv=None):
     # another grid set's environment gets its own files (the default ones keep their names)
     tag = "" if args.no_environment else (f"_{args.prefix.rstrip('.')}" if args.prefix else "") + ("_raw" if args.raw else "")
     for sid, t in tracks.items():
-        plot_one(t, args.sim, sid, outdir, tag)
+        plot_one(t, args.sim, sid, outdir, tag, attrs)
         print(f"    -> {outdir / f'subhalo{sid}_evolution{tag}_*.png'}")
         if plot_environment(t, args.sim, sid, outdir, tag, attrs):
             print(f"    -> {outdir / f'subhalo{sid}_environment{tag}_*.png'}")
         for path in draw_evolution(t, args.sim, sid, outdir, tag, attrs, args.animate):
             print(f"    -> {path}")
-    print("Done.")
 
 
 if __name__ == "__main__":

@@ -192,8 +192,8 @@ static inline void psLazyDegrees(DT const &dt, User_options &userOptions, Box &b
 
 // --grid-window: a tetrahedron whose Eulerian footprint misses the window on some axis deposits
 // nothing: skipped before extraction / sampling. The one-cell ring kept here for nSub > 1 is only
-// generous (the deposits have no sample margin: no sample lies in it)
-static inline bool psWindowTouched(PSPassCtx const &passCtx, PosReal const (&ep)[NO_DIM+1][NO_DIM])
+// generous (the deposits have no sample margin: no sample lies in it). 'margin': so many cells wider
+static inline bool psWindowTouched(PSPassCtx const &passCtx, PosReal const (&ep)[NO_DIM+1][NO_DIM], long const margin = 0)
 {
     User_options &userOptions = passCtx.userOptions;
     Box &boxCoordinates = passCtx.boxCoordinates;
@@ -209,7 +209,7 @@ static inline bool psWindowTouched(PSPassCtx const &passCtx, PosReal const (&ep)
         long lo = long(std::floor(double(eLo - boxCoordinates[2*d]) / double(dx[d])));
         long hi = long(std::floor(double(eHi - boxCoordinates[2*d]) / double(dx[d]))) + 1;
         if ( nSub > 1 && !userOptions.psExactDeposit ) { lo -= 1; hi += 1; }
-        if ( !psSpanTouches(lo, hi, long(nGrid[d]), userOptions.periodic, long(subOrigin[d]), long(subDims[d])) )
+        if ( !psSpanTouches(lo - margin, hi + margin, long(nGrid[d]), userOptions.periodic, long(subOrigin[d]), long(subDims[d])) )
             return false;
     }
     return true;

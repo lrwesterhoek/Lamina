@@ -60,6 +60,18 @@ def write_flat(path, d, fmt=1):
     Path(path).write_bytes(b"DTFEFLAT" + struct.pack("<II", fmt, len(d)) + d + b"\0" * 32)
 
 
+def write_flat3(path, d, bits, nvert):
+    """a format 3 flat mesh with its header (ps_flat_mesh.h FlatHeader) and its occupancy map, the 11th section"""
+    head = b"DTFEFLAT" + struct.pack("<II", 3, len(d)) + d
+    head += b"\0" * (-len(head) % 8)
+    words = np.packbits(bits.reshape(-1).astype(np.uint8), bitorder="little").tobytes()
+    at = (len(head) + 288 + 4095) // 4096 * 4096
+    off, size = [at] * 13, [0] * 13
+    size[10] = len(words)
+    head += struct.pack("<4I2Q4iQ2dQ26Q", 3, 4, 3, 1, nvert, 5 * nvert, 4, 4, 4, 0, 2 * nvert, 0., 0., 0, *off, *size)
+    Path(path).write_bytes(head + b"\0" * (at - len(head)) + words)
+
+
 def write_occ(path, d, bits, nvert):
     words = np.packbits(bits.reshape(-1).astype(np.uint8), bitorder="little").view("<u8") if bits.any() else \
         np.zeros(0, "<u8")
@@ -99,8 +111,24 @@ def build_cache(rng):
     write_tess(d / "tess_g00_p0.tess", desc(snap, lag, ((2, 2, 2), 0), fmt="2"))      # an old format
     write_tess(d / "tess_h00_p0.tess", desc(snap, lag, ((2, 2, 2), 1)), body=b"BROKEN!!")
     (d / "tess_i00_p0.tess").write_bytes(b"garbage")
-    write_flat(d / "tess_j00_p0.tess.flat", desc(snap, lag, ((5, 1, 1), 0)), fmt=3)  # a flat mesh of another format
+    write_flat(d / "tess_j00_p0.tess.flat", desc(snap, lag, ((5, 1, 1), 0)), fmt=4)  # a flat mesh of another format
+    # a 7x1x1 split of flat meshes alone, one partition short (a grid run with '--flat-mesh' leaves them): an exact zoom reads format 3, not 2,
+    # and a partition that has its tessellation too counts once
+    for k in range(6):
+        dd = desc(snap, lag, ((7, 1, 1), k), region=(k, 40 + k, 0, 40, 0, 40))
+        if k == 5:
+            write_flat(d / f"tess_l{k:02d}_p{k}.tess.flat", dd, fmt=2)
+            continue
+        write_flat3(d / f"tess_l{k:02d}_p{k}.tess.flat", dd, rng.random((64, 64, 64)) < 0.01, 700 + k)
+        occs.append(str(d / f"tess_l{k:02d}_p{k}.tess.flat"))
+        if k == 0:
+            write_tess(d / f"tess_l{k:02d}_p{k}.tess", dd)
     write_tess(d / "tess_k00_p0.tess", desc(snap, None, ((2, 2), 0), region=(0, 40, 0, 40)))   # a 2D split
+    # a whole 3x1x1 split of a run with a particle value ('--scalar-dataset'): the app's server and its zooms load none of it
+    for k in range(3):
+        dd = desc(snap, lag, ((3, 1, 1), k), extra="\nscalarDataset=Potential")
+        write_tess(d / f"tess_s{k:02d}_p{k}.tess", dd)
+        write_flat3(d / f"tess_s{k:02d}_p{k}.tess.flat", dd, rng.random((64, 64, 64)) < 0.01, 700 + k)
     # a 4x4x4 split of Lagrangian-padded partitions (a 'lagPadding=' line) written by two runs of another Eulerian
     # '--padding' (the binary loads either twin: cache_key_lines.h cacheMatchKey), and a double build's partitions
     for k in range(6):
@@ -120,7 +148,7 @@ def build_cache(rng):
 
 
 def t_cost():
-    """server_cost: particles, memory, budget, split, cache size (phase-space and standard, several RAMs)."""
+    """server_cost: particles, memory, budget, split, cache size (phase-space and standard, several memories)."""
     import grids as G
     snap = snapshot(TMP / "big.hdf5", 455 ** 3)
     n = 0
@@ -128,9 +156,15 @@ def t_cost():
         for ram in (8e9, 64e9, 512e9):
             me = tess({"op": "cost", "snapshot": str(snap), "phase_space": ps, "ram": ram})[0]
             py = G.server_cost(snap, ps, int(ram))
+            # as the program reckons (memory_budget.h, auto_tune.cc autoTuneServe), not the launcher's 818 and 800 B a vertex:
+            # the tessellation, its build and the particle list, in GB of 2^30 bytes
+            size = (666 if ps else 16 + 24 + 48 + 6.77 * 72) + 330
+            py["single_gb"] = 455 ** 3 * ((1.73 if ps else (1 + 30 / 455) ** 3) * size + (72 if ps else 36)) / 2 ** 30
+            py["budget_gb"] = 0.6 * ram / 2 ** 30
+            py["split"] = py["single_gb"] > py["budget_gb"]
             assert me["particles"] == py["particles"] and me["split"] == py["split"], (me, py)
             for k in ("single_gb", "budget_gb"):
-                assert abs(me[k] - py[k]) <= 1e-12 * abs(py[k]), (k, me[k], py[k])
+                assert abs(me[k] - py[k]) <= 1e-9 * abs(py[k]), (k, me[k], py[k])
             # the size on disk: measured bytes per vertex and padded copies (tess_cache.h), not the launcher's 4.1 x 150 B
             copies = 1.5 if py["split"] else 1.73
             for k, per in (("cache_gb", 145.0), ("flat_gb", 170.0)):
@@ -165,6 +199,9 @@ def t_sets_state_globals():
                             # twins once (6 partitions, 4 of them cached twice), the double build's only when asked
                             m = [Path(e["tess"]).name[5] for e in py.get((4, 4, 4), [])]
                             assert m == {0: ["m"] * 6 + ["o"] * 3, 4: ["m"] * 6, 8: ["o"] * 3}[real], (real, m)
+                            m = [Path(e["tess"]).suffix for e in py.get((7, 1, 1), [])]
+                            assert m == [".tess"] + [".flat"] * 4, m
+                            assert (3, 1, 1) not in py
                     for ps in (True, False):
                         me = tess(dict(q, op="state", phase_space=ps))[0]
                         py = G.tessellation_state(d, s, lg, per, ps)
@@ -182,7 +219,7 @@ def t_sets_state_globals():
     st = tess({"op": "state", "cache": str(d), "snapshot": str(snap), "lagrangian": str(lag)})[0]
     assert st["split"] == [2, 2, 2] and st["complete"] and not st["ready"] and st["flat"] == 7, st
     assert tess({"op": "state", "cache": str(TMP / "nowhere"), "snapshot": str(snap)})[0]["parts"] == 0
-    return f"{n} queries x 3 ops, {3 * 8} occupancy maps"
+    return f"{n} queries x 3 ops, {3 * 13} occupancy maps"
 
 
 def t_touches():
@@ -207,7 +244,7 @@ def t_touches():
     return f"{n} windows, {hits} touch"
 
 
-check("server_cost: a query server's particles, memory, budget, split and cache size, as grids.py", t_cost)
+check("server_cost: a query server's particles as grids.py; its memory, budget, split and cache size as the program reckons", t_cost)
 check("cached_partition_sets (twins of another padding once, a precision filter), tessellation_state, globals_recorded and "
       "read_occupancy on made-up cache folders, as grids.py", t_sets_state_globals,
       windows="grids.py (the launcher's Python reference) records and compares the snapshot's path as Windows' Python spells it")

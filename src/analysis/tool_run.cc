@@ -21,6 +21,7 @@
 // files, which this does not.
 #include <algorithm>
 #include <cerrno>
+#include <chrono>
 #include <climits>
 #include <cmath>
 #include <csignal>
@@ -35,8 +36,10 @@
 #include <filesystem>
 #include <fstream>
 #include <iostream>
+#include <map>
 #include <optional>
 #include <regex>
+#include <set>
 #include <sstream>
 #include <string>
 #include <vector>
@@ -55,14 +58,20 @@ extern char** environ;   // (Windows: the C runtime's, a macro)
 
 #include <hdf5.h>
 
+#include "ascii.h"
 #include "proc.h"
 #include "tools.h"
 #include "disk_plan.h"
+#include "jobs.h"
 #include "manifest.h"
+#include "run_times.h"
 #include "runlog.h"
+#include "explore_zoom.h"
 #include "fieldset.h"
+#include "tess_cache.h"
 #include "util.h"
 #include "../env_knobs.h"
+#include "../field_table.h"
 
 namespace lamina {
 
@@ -98,15 +107,10 @@ bool is_exec(const std::string& p) { return !p.empty() && !spawn_resolve(p, fals
 bool is_exec(const std::string& p) { return !p.empty() && access(p.c_str(), X_OK) == 0; }
 #endif
 
-std::string lower(std::string s) {
-    for (auto& c : s) c = char(std::tolower(static_cast<unsigned char>(c)));
-    return s;
-}
-
 // knob_on / knob_bool: the switch rule (the binaries' own, src/env_knobs.h)
 bool knob_on(const std::string& v) {
     if (v.empty() || v == "0") return false;
-    const std::string l = lower(v);
+    const std::string l = ascii::lower(v);
     return !(l == "false" || l == "no" || l == "off");
 }
 void knob_bool(std::string& v) {
@@ -264,20 +268,6 @@ std::string cwd_physical() {
     char r[PATH_MAX];
     return realpath(b, r) ? std::string(r) : std::string(b);
 }
-
-// where a partitioned run keeps its checkpoint (src/partition_checkpoint.h directoryFor; tests/lib.sh ps_checkpoint_dir)
-std::string checkpoint_dir(std::string out, std::string scratch) {
-    if (scratch.empty()) return out + ".runlog.checkpoint";
-    out = lamina_slashes(out);
-    if (!lamina_is_abs(out)) out = cwd_physical() + "/" + out;
-    uint64_t h = 14695981039346656037ull;
-    for (unsigned char c : out) h = (h ^ c) * 1099511628211ull;
-    while (scratch != "/" && !scratch.empty() && scratch.back() == '/') scratch.pop_back();
-    char hex[20];
-    std::snprintf(hex, sizeof hex, "%016llx", static_cast<unsigned long long>(h));
-    return scratch + "/" + after_last_slash(out) + "." + hex + ".runlog.checkpoint";
-}
-
 
 // ---------------------------------------------------------------- a real run's steps
 
@@ -484,7 +474,7 @@ std::string peak_memory_text(const std::string& log) {
     bool have_peak = false, have_fp = false;
     double peak_bytes = 0, fp_bytes = 0;
     while (std::getline(in, line)) {
-        const std::string l = lower(line);
+        const std::string l = ascii::lower(line);
         if (!have_peak && l.find("maximum resident set size") != std::string::npos) {
             const auto w = words(line);
             if (l.find("kbytes") != std::string::npos) {
@@ -539,7 +529,7 @@ struct Driver {
     // the drivers'
     std::string PARTITION, MAX_CONCURRENT, SUBSAMPLES, THREADS, SCRATCH_DIR, SAMPLE_POINTS, PTS_VEL_GRAD, GPU_SHARE,
         PARTICLE_STORE, PS_MERGE, LAMINA_RESUME, AUTO_TUNE_REPORT, PS_VERTEX_MASS, PS_CAUSTICS, PS_CAUSTIC_CUSPS, PS_MASS_FLUX,
-        PS_STREAM_AVERAGE, PS_STREAM_TWINS, PS_DENSITY_WEIGHTED, MEAN_FIELD_GRIDS, MEAN_FIELD_EXTRA, COARSE_GRIDS, BRICK_GRIDS, VOIDS, KEEP_TESSELLATION, TESSELLATION_CACHE, caller_exact, LAMINA_EXACT_AVERAGE, FACE_GRADIENT,
+        PS_STREAM_AVERAGE, PS_STREAM_TWINS, PS_DENSITY_WEIGHTED, MEAN_FIELD_GRIDS, MEAN_FIELD_EXTRA, COARSE_GRIDS, BRICK_GRIDS, VOIDS, KEEP_TESSELLATION, TESSELLATION_FOLDER, TESSELLATION_CACHE, caller_exact, LAMINA_EXACT_AVERAGE, FACE_GRADIENT,
         DATA_DIR, PARALLEL_TRIANGULATION, PS_LAGRANGIAN_PADDING, OUTPUT_PREFIX, DRY_RUN, FIELDS, SCALAR_DATASET,
         LAMINA_PRECISION, PS_LAGRANGIAN_INPUT, BIN, DTFE_GPU, OMP, FORCE;
     std::string MPC_UNIT = "1000";
@@ -724,7 +714,7 @@ struct Driver {
             }
         }
         if (DATA_DIR.empty() && DATA_ROOT.empty()) {
-            err("Error: no data root: set LAMINA_DATA_ROOT to the folder that holds the simulations (e.g. "
+            err("Error: no data folder: set LAMINA_DATA_ROOT to the folder that holds the simulations (e.g. "
                 "LAMINA_DATA_ROOT=~/IllustrisTNG).");
             throw Stop{2};
         }
@@ -737,7 +727,7 @@ struct Driver {
 
     // average_resolve
     void average_resolve(const std::string& what) {
-        if (lower(caller_exact) == "auto") caller_exact.clear();
+        if (ascii::lower(caller_exact) == "auto") caller_exact.clear();
         if (avg_flag == "both") {
             err("Error: '-e' ('--exact') and '--sampled' exclude each other: the '_a' cell averages are integrated "
                 "exactly or sampled.");
@@ -756,9 +746,7 @@ struct Driver {
             average_src = "the default";
         }
         if (!what.empty() && LAMINA_EXACT_AVERAGE == "1" && !SUBSAMPLES.empty())
-            out("Note: SUBSAMPLES=" + SUBSAMPLES + " is ignored: " + average_src + " asks for the exact " + what +
-                ", which the driver runs without a count (--sampled or LAMINA_EXACT_AVERAGE=0 runs the sampled one with "
-                "it)");
+            out("Note: SUBSAMPLES=" + SUBSAMPLES + " is ignored: " + average_src + " asks for the exact " + what);
     }
 
     // scalar_dataset_resolve
@@ -837,10 +825,9 @@ struct Driver {
         }
         if (!is_exec(BIN)) {
             if (LAMINA_PRECISION == "double")
-                err("Error: " + BIN + " not found. Build the double-precision pair with 'make DTFE PS-DTFE DOUBLE=1' "
-                    "(add METAL=1 on Apple Silicon), or let the launcher's Setup do it.");
+                err("Error: " + BIN + " is not built: use Lamina's Settings, or 'make DTFE PS-DTFE DOUBLE=1'.");
             else
-                err("Error: " + BIN + " not found or not executable. Build it with 'make " + name + "'.");
+                err("Error: " + BIN + " is not built: use Lamina's Settings, or 'make " + name + "'.");
             throw Stop{1};
         }
     }
@@ -857,15 +844,26 @@ struct Driver {
         return "the program's default";
     }
 
+    // AUTO_TUNE_REPORT=1: the memory a run needs, from the particles it would read; plan: from the file's header alone,
+    // with the bytes the run writes
+    bool reporting() const { return AUTO_TUNE_REPORT != "0"; }
+    void auto_tune_report_check() {
+        if (ascii::lower(AUTO_TUNE_REPORT) == "plan") AUTO_TUNE_REPORT = "plan";
+        else knob_bool(AUTO_TUNE_REPORT);
+    }
+    std::vector<std::string> report_args() const {
+        if (!reporting()) return {};
+        if (AUTO_TUNE_REPORT == "plan") return {"--auto-tune-report", "--auto-tune-plan"};
+        return {"--auto-tune-report"};
+    }
+
     std::vector<std::string> resume_args_for(const std::string& root) const {
         const std::string ck = checkpoint_dir(root, SCRATCH_DIR);
-        if (AUTO_TUNE_REPORT != "1" && is_file(ck + "/checkpoint")) {
+        if (!reporting() && is_file(ck + "/checkpoint")) {
             if (LAMINA_RESUME == "0") {
-                out("  Note: a killed run's checkpoint is in " + ck +
-                    "; LAMINA_RESUME=0, so this run starts over and replaces it.");
+                out("  Starting over: this run replaces a killed run's checkpoint in " + ck);
             } else {
-                out("  Resuming: a killed run's checkpoint is in " + ck +
-                    "; passing --resume, only the missing partitions are computed (LAMINA_RESUME=0 starts over).");
+                out("  Resuming: a killed run's checkpoint is in " + ck);
                 return {"--resume"};
             }
         }
@@ -889,7 +887,7 @@ struct Driver {
     bool up_to_date(const std::vector<std::string>& cmd, const std::string& input, const std::string& root,
                     const std::string& log) const {
         std::string why;
-        if (FORCE == "1" || AUTO_TUNE_REPORT == "1" || is_file(checkpoint_dir(root, SCRATCH_DIR) + "/checkpoint"))
+        if (FORCE == "1" || reporting() || is_file(checkpoint_dir(root, SCRATCH_DIR) + "/checkpoint"))
             return false;
         // the run recorded without the MEAN_FIELD_EXTRA fields exact_extras_resolve adds (or with them, now not asked
         // for) serves too: the mean-field step makes what it did not deposit (run_record_holds_but_extras)
@@ -899,14 +897,10 @@ struct Driver {
             if (!run_record_holds_but_extras(cmd, why, record_had)) return false;
             plain = !exact_extras_added.empty() && !record_had;
         }
-        out("  Up to date: " + after_last_slash(root) + ".manifest.json records this run (the same build, options "
-            "and inputs; every file as it left them). FORCE=1 runs it again.");
-        if (plain)
-            out("    (that run did not deposit " + join_words(exact_extras_added) + ": the mean-field step makes " +
-                (exact_extras_added.size() > 1 ? "them" : "it") + " from its grids; FORCE=1 deposits " +
-                (exact_extras_added.size() > 1 ? "them" : "it") + " exactly)");
+        out("  Up to date: " + after_last_slash(root) + ".*");
+        if (plain) out("    (that run did not deposit " + join_words(exact_extras_added) + ")");
         if (DRY_RUN == "1") {
-            out("  DRY RUN -- would run: nothing for this snapshot (FORCE=1 would run:)");
+            out("  DRY RUN -- would run: nothing; again with FORCE=1:");
             std::string line;
             for (const auto& a : cmd) line += "    " + shell_q(a);
             out(line);
@@ -917,7 +911,7 @@ struct Driver {
     }
 
     static std::string up_to_date_count(int current) {
-        return current > 0 ? ", " + std::to_string(current) + " up to date (not run again)" : std::string();
+        return current > 0 ? ", " + std::to_string(current) + " up to date" : std::string();
     }
 
     int dry_run_exit(int planned, int skipped, int current = 0) const {
@@ -1043,7 +1037,7 @@ struct Driver {
                 cmd.find("lamina run") != std::string::npos) {
                 err("  Error: another driver (pid " + pid + ") is running this snapshot into the same output:");
                 err("         " + lock);
-                err("         Two runs of one snapshot do not fit in memory together; wait for it, or stop it.");
+                err("         Wait for it, or stop it");
                 return false;
             }
             if (root != lock) {
@@ -1053,8 +1047,7 @@ struct Driver {
                     err("  Error: the driver that locked this snapshot (pid " + (pid.empty() ? "unknown" : pid) +
                         ") is gone, but a process still");
                     err("         works on it (pid " + live.substr(0, sp) + "): " + live.substr(sp + 1));
-                    err("         Two runs of one snapshot do not fit in memory together; wait for it, or stop it");
-                    err("         (kill " + live.substr(0, sp) + "). The lock stays: " + lock);
+                    err("         Wait for it, or stop it (kill " + live.substr(0, sp) + "). The lock stays: " + lock);
                     return false;
                 }
             }
@@ -1075,11 +1068,9 @@ struct Driver {
         if (SPACE_CHECK == "0") return true;
         struct statvfs v {};
         if (statvfs(dir.c_str(), &v) != 0) return true;
-        const long double avail_kb = (long double)v.f_bavail * (long double)v.f_frsize / 1024.0L;
-        const long long kb = (long long)avail_kb;
-        if ((long double)kb * 1024.0L < (long double)need) {
-            err("  Error: '" + dir + "' has " + gb1(double(kb) / 1048576.0) + " GB free; this run's grids need about " +
-                gb1(double(need) / 1073741824.0) + " GB (SPACE_CHECK=0 skips this check)");
+        const double avail = double(v.f_bavail) * double(v.f_frsize);
+        if (avail < double(need)) {
+            err("  Error: " + dir + " has " + gb::disk(avail) + " free; this run needs about " + gb::disk(double(need)));
             return false;
         }
         return true;
@@ -1116,8 +1107,14 @@ struct Driver {
         return true;
     }
 
-    // supersede_snapshot: '<inode> <name>' of each file '<root>.*' an earlier run left (not its logs, its GUI state or
-    // a write in progress), in the shell's glob order
+    // the settings beside an earlier run on a file of one's own (the app's, 'lamina runs grids'): they name its input
+    static bool run_settings_file(const std::string& path) {
+        const auto j = read_json_file(path);
+        const json::value* f = j && j->is_object() ? j->as_object().if_contains("input_file") : nullptr;
+        return f && f->is_string() && !f->as_string().empty();
+    }
+    // supersede_snapshot: '<inode> <name>' of each file '<root>.*' an earlier run left (not its logs, another GUI state
+    // or a write in progress), in the shell's glob order
     static std::string supersede_snapshot(const std::string& root) {
         const size_t k = root.rfind('/');
         const std::string dir = k == std::string::npos ? "." : (k == 0 ? "/" : root.substr(0, k));
@@ -1142,7 +1139,8 @@ struct Driver {
             if (stat(f.c_str(), &st) != 0 || !S_ISREG(st.st_mode)) continue;
             if (lstat(f.c_str(), &lst) == 0 && S_ISLNK(lst.st_mode)) continue;
             const std::string suf = n.substr(base.size());
-            if (suf == ".runlog" || suf.rfind(".runlog.", 0) == 0 || suf == ".gui.json" || std::regex_match(suf, part_n))
+            if (suf == ".runlog" || suf.rfind(".runlog.", 0) == 0 || (suf == ".gui.json" && !run_settings_file(f)) ||
+                std::regex_match(suf, part_n))
                 continue;
             list += std::to_string((unsigned long long)st.st_ino) + " " + n + "\n";
         }
@@ -1151,10 +1149,10 @@ struct Driver {
     // sup_record: before a run, what an earlier one left, the start marker and a copy of the old run log
     void sup_record(const std::string& root, const std::string& run_log) {
         sup_clean();
-        sup_marker = temp_file("dtfe-run-start");
+        sup_marker = temp_file("lamina-run-start");
         sup_list = supersede_snapshot(root);
         if (!sup_list.empty() && is_file(run_log)) {
-            sup_oldlog = temp_file("dtfe-old-runlog");
+            sup_oldlog = temp_file("lamina-old-runlog");
             if (!sup_oldlog.empty() && !copy_preserving(run_log, sup_oldlog)) sup_oldlog.clear();
         }
     }
@@ -1193,7 +1191,7 @@ struct Driver {
                 std::filesystem::create_directories(dest, ec);
                 if (!is_dir(dest)) {
                     err("  Warning: cannot create '" + dest +
-                        "': the earlier run's files this run did not write stay beside the new grids");
+                        "': an earlier run's files stay beside the new grids");
                     return;
                 }
             }
@@ -1203,19 +1201,58 @@ struct Driver {
                 err("  Warning: could not move '" + n + "' into " + dest + " (left in place)");
                 continue;
             }
-            out("  Superseded: " + n + " (an earlier run's; this run did not write it)");
+            out("  Superseded: " + n);
             moved++;
         }
         struct stat tst {};
         if (moved > 0 && !oldlog.empty() && is_file(oldlog) && lstat((dest + "/" + pfx + ".runlog").c_str(), &tst) != 0)
             copy_preserving(oldlog, dest + "/" + pfx + ".runlog");
         if (moved > 0)
-            out("  " + std::to_string(moved) + " file(s) of an earlier run with this prefix moved to " + dest +
-                " (nothing deleted; its run log copied there)");
+            out("  " + std::to_string(moved) + " file(s) of an earlier run moved to " + dest);
         if (!dest.empty() && moved == 0) {
             ::rmdir(dest.c_str());
             ::rmdir((root + ".superseded").c_str());
         }
+    }
+    // supersede_earlier: a run of the program itself recorded nothing before it, so of the files a run or a step after it
+    // makes, those that this one did not write and that are older than all it wrote are an earlier run's
+    void supersede_earlier(const std::string& root) const {
+        const std::string log = read_file(root + ".runlog"), name = root.substr(root.rfind('/') + 1);
+        size_t a = log.rfind("   files written ");
+        if (a == std::string::npos) return;
+        const std::string line = log.substr(a, log.find('\n', a) - a);
+        a = line.rfind(name + ".");
+        if (a == std::string::npos) return;
+        std::set<std::string> written;                     // ('<root>.a_den, .a_vel')
+        for (auto w : words(line.substr(a + name.size()))) {
+            if (w.back() == ',') w.pop_back();
+            written.insert(w);
+        }
+        auto age = [&](const std::string& sfx) -> std::optional<std::pair<int64_t, int64_t>> {
+            struct stat st {};
+            if (stat((root + sfx).c_str(), &st) != 0) return std::nullopt;
+            const timespec t = mtime_of(st);
+            return std::make_pair(int64_t(t.tv_sec), int64_t(t.tv_nsec));
+        };
+        std::optional<std::pair<int64_t, int64_t>> first;
+        for (const auto& w : written)
+            if (const auto t = age(w); t && (!first || *t < *first)) first = t;
+        if (!first) return;
+        auto made = [](const std::string& sfx) {
+            if (sfx == ".manifest.json") return true;
+            for (const char* p : {".pts_", ".a_stream_", ".voids_"})
+                if (sfx.rfind(p, 0) == 0) return true;
+            for (const auto& r : fieldtable::kRows)
+                if (sfx == std::string(".") + r.suffix || sfx == std::string(".a_") + r.suffix) return true;
+            return false;
+        };
+        std::string earlier;
+        std::istringstream in(supersede_snapshot(root));
+        for (std::string l; std::getline(in, l);) {
+            const std::string sfx = l.substr(l.find(' ') + 1 + name.size());
+            if (made(sfx) && !written.count(sfx) && age(sfx) < first) earlier += l + "\n";
+        }
+        supersede_extras(root, earlier, "", "");
     }
     // record_run: after a run that exited 0, the "run" section of '<prefix>.manifest.json' (its files as
     // the run left them, checked against the binary's own list); quiet when the binary lists none (an older build)
@@ -1233,8 +1270,32 @@ struct Driver {
         lock_release(live_lock);
         live_lock.clear();
     }
+    // ' run_b=... meanfield_b=...': the bytes the run and each after-step would write (disk_plan.h), every step planned
+    // whether it is switched on or not; '' without a plan
+    std::string planned_bytes(std::vector<std::string> cmd, bool ps) const {
+        for (const auto& a : report_args()) cmd.erase(std::remove(cmd.begin(), cmd.end(), a), cmd.end());
+        AfterSteps after;
+        if (ps) after.meanfield = mean_field_wanted(words(FIELDS));
+        after.meanfield_extra = MEAN_FIELD_EXTRA;
+        after.coarse = ps && integer_ge(GRID_SIZE, 512);
+        after.bricks = after.bricks_all = integer_ge(GRID_SIZE, 512);
+        after.tessellation = true;
+        after.tessellation_dir = env("TESSELLATION_FOLDER").empty() ? env("TESSELLATION_CACHE") : env("TESSELLATION_FOLDER");
+        const DiskPlan plan = disk_plan(cmd, after);
+        if (!plan.error.empty()) return "";
+        std::map<std::string, int64_t> sum{{"run", 0}, {"meanfield", 0}, {"meanfield-extra", 0}, {"meanfield-stage", 0},
+                                           {"coarse", 0}, {"bricks", 0}, {"bricks-extra", 0}, {"tessellation", 0}};
+        for (const auto& f : plan.files) sum[f.step] += f.bytes;
+        std::string text;
+        for (const auto& [step, bytes] : sum) {
+            std::string key = step;
+            std::replace(key.begin(), key.end(), '-', '_');
+            text += " " + key + "_b=" + std::to_string(bytes);
+        }
+        return text;
+    }
     // auto_tune_report_line: the report's line from the temp log (removed); false when there is none
-    bool report_line(const std::string& log, int rc) const {
+    bool report_line(const std::string& log, int rc, const std::vector<std::string>& cmd, bool ps) const {
         std::istringstream in(read_file(log));
         std::remove(log.c_str());
         std::string line, report;
@@ -1245,14 +1306,14 @@ struct Driver {
             }
         if (rc == 0 && !report.empty()) {
             const std::string rest = report.rfind("AUTO-TUNE-REPORT ", 0) == 0 ? report.substr(17) : report;
-            out("  AUTO-TUNE-REPORT snap=" + cur_n + " " + rest);
+            out("  AUTO-TUNE-REPORT snap=" + cur_n + " " + rest + (AUTO_TUNE_REPORT == "plan" ? planned_bytes(cmd, ps) : ""));
             return true;
         }
         out("  Error: no auto-tune report for snapshot " + cur_n + " (exit " + std::to_string(rc) + ")");
         return false;
     }
-    std::string report_temp() const {  // mktemp -t dtfe-auto-tune-report.XXXXXX
-        return temp_file("dtfe-auto-tune-report");
+    std::string report_temp() const {  // mktemp -t lamina-auto-tune-report.XXXXXX
+        return temp_file("lamina-auto-tune-report");
     }
     // mean_field_extra_check: MEAN_FIELD_EXTRA's words are lamina meanfield --extra options, or 'all'
     // stream_twins_check: PS_STREAM_TWINS's words are twins, or 'all' or 'none' alone
@@ -1383,7 +1444,7 @@ struct Driver {
     AfterSteps ps_after_steps() const {
         AfterSteps a;
         if (!is_exec(repo + "/lamina")) return a;
-        a.meanfield_defaults = MEAN_FIELD_GRIDS == "1";
+        if (MEAN_FIELD_GRIDS == "1") a.meanfield = mean_field_wanted(words(FIELDS));
         a.meanfield_extra = MEAN_FIELD_EXTRA;
         a.coarse = COARSE_GRIDS == "1" && integer_ge(GRID_SIZE, 512);
         return a;
@@ -1394,102 +1455,155 @@ struct Driver {
         a.meanfield_extra = MEAN_FIELD_EXTRA;
         return a;
     }
-    // mean_field_grids (both drivers): after a run, './lamina meanfield <root>' for the default four when
-    // 'defaults' (MEAN_FIELD_GRIDS, PS-DTFE) and the optional fields MEAN_FIELD_EXTRA names
-    void mean_field_grids(const std::string& root, bool defaults) const {
-        if (!defaults && MEAN_FIELD_EXTRA.empty()) return;
+    // mean_field_grids (both drivers): after a run, './lamina meanfield <root>' for the velocity derivatives FIELDS
+    // names when 'derivatives' (MEAN_FIELD_GRIDS, PS-DTFE) and the optional fields MEAN_FIELD_EXTRA names
+    void mean_field_grids(const std::string& root, bool derivatives) const {
+        const std::vector<std::string> wanted = derivatives ? mean_field_wanted(words(FIELDS)) : std::vector<std::string>{};
+        if (wanted.empty() && MEAN_FIELD_EXTRA.empty()) return;
         std::vector<std::string> a{root};
         if (!MEAN_FIELD_EXTRA.empty()) a.insert(a.end(), {"--extra", MEAN_FIELD_EXTRA});
-        if (!defaults) a.push_back("--no-defaults");
+        if (wanted.empty()) a.push_back("--no-defaults");
+        else if (wanted.size() < mean_field_defaults().size()) a.insert(a.end(), {"--fields", join_words(wanted)});
         const std::string lam = repo + "/lamina";
         if (!is_exec(lam)) {
-            out("  Note: no mean-field grids: ./lamina is not built (make lamina; MEAN_FIELD_GRIDS=0 and an empty "
-                "MEAN_FIELD_EXTRA leave this out)");
+            out("  Note: no mean-field grids: lamina is not built");
             return;
         }
         std::vector<std::string> cmd{lam, "meanfield"};
         cmd.insert(cmd.end(), a.begin(), a.end());
-        if (wait_rc(spawn(cmd, -1)) != 0) {
-            std::string shown;
-            for (const auto& x : a) shown += (shown.empty() ? "" : " ") + x;
-            out("  WARNING: the mean-field grids were not written ('./lamina meanfield " + shown + "' retries)");
-        }
+        if (wait_rc(spawn(cmd, -1)) != 0) out("  WARNING: the mean-field grids were not written");
     }
     // void_catalogue: './lamina voids <root>' after a run that wrote the density
     void void_catalogue(const std::string& root) const {
         if (VOIDS != "1" || !is_file(root + ".a_den")) return;
         const std::string lam = repo + "/lamina";
         if (!is_exec(lam)) {
-            out("  Note: no void catalogue: ./lamina is not built (make lamina; VOIDS=0 leaves this out)");
+            out("  Note: no void catalogue: lamina is not built");
             return;
         }
-        out("  Void catalogue: ./lamina voids " + root);
+        out("  Void catalogue of " + root);
         if (run_piped({lam, "voids", root}, "", "    ") != 0)
-            out("  WARNING: no void catalogue was written ('./lamina voids " + root + "' retries)");
+            out("  WARNING: the void catalogue was not written");
     }
     // keep_tessellation (both drivers; Luuk's choice 16 Dec): after a run, the tessellation Explore's zoom
-    // and point values load, built where the app looks for it ('./lamina explore keep-tessellation': not when it is
-    // there already or would leave less than 100 GB of its disk free), so the app never waits for it
+    // and point values load, built where the app looks for it, in TESSELLATION_FOLDER or in the run's own TESSELLATION_CACHE
+    // ('./lamina explore keep-tessellation': not when it is there already or would leave less than kKeepFreeBytes of its disk), so the app never waits for it
     void keep_tessellation(const std::string& root) const {
         if (KEEP_TESSELLATION != "1") return;
         const std::string lam = repo + "/lamina";
         if (!is_exec(lam)) {
-            out("  Note: the tessellation is not kept for Explore: ./lamina is not built (make lamina; "
-                "KEEP_TESSELLATION=0 leaves this out)");
+            out("  Note: the tessellation is not kept: lamina is not built");
             return;
         }
+        std::vector<std::string> cmd{lam, "explore", "keep-tessellation", root, "--root", data_root()};
+        const std::string& chosen = TESSELLATION_FOLDER.empty() ? TESSELLATION_CACHE : TESSELLATION_FOLDER;
+        if (!chosen.empty()) cmd.insert(cmd.end(), {"--cache", chosen});
+        if (run_piped(cmd, "") != 0) out("  WARNING: the tessellation was not kept");
+    }
+    std::string data_root() const {
         const char* dr = std::getenv("LAMINA_DATA_ROOT");
-        const std::string data_root = dr && *dr ? std::string(dr) : std::filesystem::path(DATA_DIR).parent_path().generic_string();
-        if (run_piped({lam, "explore", "keep-tessellation", root, "--root", data_root}, "") != 0)
-            out("  WARNING: the tessellation was not kept ('./lamina explore keep-tessellation " + root + "' retries)");
+        return dr && *dr ? std::string(dr) : std::filesystem::path(DATA_DIR).parent_path().generic_string();
+    }
+    // keep_flat_args: a PS-DTFE run whose tessellation is to be kept (KEEP_TESSELLATION) keeps it itself, each partition as a
+    // compact copy ('--flat-mesh') in TESSELLATION_FOLDER or where the app looks, so the keep step after it only finds it there and nothing is
+    // tessellated twice. {} (the keep step then does it as it always could) where one is ready, in a folder of the user's
+    // own (TESSELLATION_CACHE), with a padding the app's server does not use, with a SCALAR_DATASET (part of a cache file's
+    // identity, and that server reads none: it would tessellate again), or where the grids, the steps after them, the
+    // fast-read copies and the tessellation would leave less than kKeepFreeBytes of that disk. cmd: the run's command without it.
+    // A memory check has these options too: they take memory, and the run goes in partitions with them
+    std::vector<std::string> keep_flat_args(const std::string& input_dir, const std::string& input_file,
+                                            const std::string& lagrangian, std::vector<std::string> cmd) const {
+        if (KEEP_TESSELLATION != "1" || !TESSELLATION_CACHE.empty() || LAMINA_PRECISION != "single" ||
+            !SCALAR_DATASET.empty() || !(PS_LAGRANGIAN_PADDING.empty() || PS_LAGRANGIAN_PADDING == "8") ||
+            env("LAMINA_FLAT_MESH") == "0" || !is_exec(repo + "/lamina"))
+            return {};
+        const std::string cache = TESSELLATION_FOLDER.empty() ? lamina::explore::default_cache_dir(input_dir) : TESSELLATION_FOLDER;
+        if (cache.find("Mobile Documents") != std::string::npos || cache.find("com~apple~CloudDocs") != std::string::npos) return {};
+        TessRun run;
+        run.snapshot = input_file, run.lagrangian = lagrangian;
+        const std::string kept = explore::kept_cache_dir(run, input_dir, {TESSELLATION_FOLDER, SCRATCH_DIR}, explore::ic_search_roots(data_root()));
+        if (tessellation_state(kept, input_file, lagrangian, true).ready) return {};
+        const auto cost = server_cost(input_file);
+        for (const auto& a : report_args()) cmd.erase(std::remove(cmd.begin(), cmd.end(), a), cmd.end());
+        const DiskPlan plan = disk_plan(cmd, ps_after_steps());
+        if (!cost || !plan.error.empty()) return {};
+        double need = cost->flat_gb * gb::kDisk;
+        const std::string at = nearest_folder(cache);
+        struct stat here {}, there {};
+        if (stat(at.c_str(), &here) != 0) return {};
+        for (const auto& n : plan.needs())
+            if (stat(n.dir.c_str(), &there) == 0 && there.st_dev == here.st_dev) need += double(n.bytes);
+        if (BRICK_GRIDS != "0" && integer_ge(GRID_SIZE, 512))
+            for (const auto& f : plan.files) {
+                const auto dot = f.path.rfind('.');
+                const std::string sfx = dot == std::string::npos ? "" : f.path.substr(dot);
+                if (BRICK_GRIDS == "all" || ((sfx == ".a_den" || sfx == ".a_vel" || sfx == ".den" || sfx == ".vel") && f.step == "run"))
+                    need += double(f.bytes);
+            }
+        if (disk_free_bytes(at) - need < keep_free_bytes(at)) return {};
+        return {"--tessellation-cache", cache, "--flat-mesh"};
     }
     // brick_grids_check: BRICK_GRIDS is a switch (src/env_knobs.h's words) or 'all'
     void brick_grids_check() {
-        if (lower(BRICK_GRIDS) == "all") BRICK_GRIDS = "all";
+        if (ascii::lower(BRICK_GRIDS) == "all") BRICK_GRIDS = "all";
         else knob_bool(BRICK_GRIDS);
     }
     // fast_read_copies (both drivers; Luuk 17 Dec): after a run of 512^3 or more, './lamina bricks <root>': the density
     // and velocity grids as 32^3 bricks, from which Explore reads any x, y or z plane in a fraction of a second
-    // (BRICK_GRIDS=all: every grid; 0: none). Not where they would leave less than 100 GB of their disk free (a fixed
-    // floor: a share of a 4 TB disk would refuse long before it is full; the step says so and the run goes on), so the
-    // disk preflight does not count them.
+    // (BRICK_GRIDS=all: every grid; 0: none). Not where they would leave less than kKeepFreeBytes of their disk (the step
+    // says so and the run goes on), so the disk preflight does not count them.
     void fast_read_copies(const std::string& root) const {
         if (BRICK_GRIDS == "0" || !integer_ge(GRID_SIZE, 512)) return;
         const std::string lam = repo + "/lamina";
         if (!is_exec(lam)) {
-            out("  Note: no fast-read copies: ./lamina is not built (make lamina; BRICK_GRIDS=0 leaves this out)");
+            out("  Note: no fast-read copies: lamina is not built");
             return;
         }
-        std::vector<std::string> cmd{lam, "bricks", root, "--keep-free-gb", "100"};
+        std::vector<std::string> cmd{lam, "bricks", root, "--keep-free-gb", keep_free_gb()};
         if (BRICK_GRIDS == "all") cmd.push_back("--all");
         if (wait_rc(spawn(cmd, -1)) != 0)
-            out("  WARNING: the fast-read copies were not written ('./lamina bricks " + root + "' retries)");
+            out("  WARNING: the fast-read copies were not written");
     }
     // the steps after a good PS-DTFE run, in order: the mean-field grids (MEAN_FIELD_GRIDS, MEAN_FIELD_EXTRA), the coarse
     // copies Explore previews (COARSE_GRIDS, a grid of 512 and up), the fast-read copies (BRICK_GRIDS, 512 and up), the
     // void catalogue and the kept tessellation. Each makes only what is not up to date, so they also run after a
-    // snapshot that was up to date.
-    void ps_after(const std::string& root) const {
+    // snapshot that was up to date ('timed': after a run, so all of them are made: run_times.h keeps their time).
+    void ps_after(const std::string& root, bool timed = false) const {
+        const auto t0 = std::chrono::steady_clock::now();
         mean_field_grids(root, MEAN_FIELD_GRIDS == "1");
         if (COARSE_GRIDS == "1" && integer_ge(GRID_SIZE, 512)) {
             const std::string lam = repo + "/lamina";
             if (is_exec(lam)) {
                 if (wait_rc(spawn({lam, "coarse", root}, -1)) != 0)
-                    out("  WARNING: the coarse copies were not written ('./lamina coarse " + root + "' retries)");
+                    out("  WARNING: the coarse copies were not written");
             } else {
-                out("  Note: no coarse copies: ./lamina is not built (make lamina; COARSE_GRIDS=0 leaves this out)");
+                out("  Note: no coarse copies: lamina is not built");
             }
         }
         fast_read_copies(root);
         void_catalogue(root);
+        const bool large = integer_ge(GRID_SIZE, 512);
+        if (timed)
+            keep_time("ps: " + times::steps_after(MEAN_FIELD_GRIDS == "1", MEAN_FIELD_EXTRA, COARSE_GRIDS == "1" && large,
+                                                  large ? BRICK_GRIDS : "0", VOIDS == "1"), t0);
         keep_tessellation(root);
+    }
+    void keep_time(const std::string& steps, std::chrono::steady_clock::time_point t0) const {
+        times::Timing t;
+        t.kind = "after grids", t.like = steps, t.what = std::filesystem::path(DATA_DIR).filename().generic_string(), t.engine = "CPU";
+        t.cells = std::pow(std::atof(GRID_SIZE.c_str()), 3);
+        t.seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count(), t.peak_gb = times::own_peak_gb(true);
+        times::record(t);
     }
     // the same after a good standard DTFE run: its optional mean-field fields, the fast-read copies, the void catalogue,
     // the tessellation
-    void dtfe_after(const std::string& root) const {
+    void dtfe_after(const std::string& root, bool timed = false) const {
+        const auto t0 = std::chrono::steady_clock::now();
         mean_field_grids(root, false);
         fast_read_copies(root);
         void_catalogue(root);
+        if (timed)
+            keep_time("dtfe: " + times::steps_after(false, MEAN_FIELD_EXTRA, false, integer_ge(GRID_SIZE, 512) ? BRICK_GRIDS : "0", VOIDS == "1"), t0);
         keep_tessellation(root);
     }
     // snapshot_outcome: the wall time and the snapshot's line; true when it was processed
@@ -1502,7 +1616,7 @@ struct Driver {
         }
         out("  Error processing snapshot " + cur_n + " (its log: " + log + ")");
         if (rc == 3)
-            out("  The grids were computed and saved to the rescue folder: see the OUTPUT RESCUE line in " + log);
+            out("  The grids are in the rescue folder: see OUTPUT RESCUE in " + log);
         return false;
     }
     static std::vector<std::string> joined(const std::vector<std::string>& a, const std::vector<std::string>& b) {
@@ -1537,7 +1651,8 @@ struct Driver {
         COARSE_GRIDS = envd("COARSE_GRIDS", "1");
         BRICK_GRIDS = envd("BRICK_GRIDS", "1");
         VOIDS = envd("VOIDS", "1");
-        KEEP_TESSELLATION = envd("KEEP_TESSELLATION", "1");
+        KEEP_TESSELLATION = envd("KEEP_TESSELLATION", "0");
+        TESSELLATION_FOLDER = env("TESSELLATION_FOLDER");
         TESSELLATION_CACHE = env("TESSELLATION_CACHE");
         caller_exact = env("LAMINA_EXACT_AVERAGE");
         LAMINA_EXACT_AVERAGE = envd("LAMINA_EXACT_AVERAGE", "1");
@@ -1550,10 +1665,11 @@ struct Driver {
         help_version(args.empty() ? "" : args[0]);
 
         DRY_RUN = envd("DRY_RUN", "0");
-        for (std::string* k : {&DRY_RUN, &AUTO_TUNE_REPORT, &PTS_VEL_GRAD, &LAMINA_RESUME, &PS_VERTEX_MASS, &PS_CAUSTICS,
+        for (std::string* k : {&DRY_RUN, &PTS_VEL_GRAD, &LAMINA_RESUME, &PS_VERTEX_MASS, &PS_CAUSTICS,
                                &PS_CAUSTIC_CUSPS, &PS_MASS_FLUX, &PS_STREAM_AVERAGE, &MEAN_FIELD_GRIDS, &COARSE_GRIDS, &VOIDS, &KEEP_TESSELLATION,
                                &LAMINA_EXACT_AVERAGE, &FACE_GRADIENT, &PARALLEL_TRIANGULATION, &FORCE})
             knob_bool(*k);
+        auto_tune_report_check();
         mean_field_extra_check();
         stream_twins_check();
         density_weighted_check();
@@ -1589,20 +1705,19 @@ struct Driver {
         contract_start();
 
         out("Starting PS-DTFE processing...");
-        out("Data directory: " + DATA_DIR);
+        out("Data folder: " + DATA_DIR);
         out("Grid size: " + GRID_SIZE + "   Partition: [" + (PARTITION.empty() ? "auto" : PARTITION) +
             "]   Fields: " + FIELDS);
         if (!SCALAR_DATASET.empty())
-            out("Particle value gridded as the scalar: " + SCALAR_DATASET + " (--scalar-dataset)");
+            out("Particle value: " + SCALAR_DATASET);
         if (LAMINA_EXACT_AVERAGE == "1")
-            out("Cell averages: exact deposit (--exact; " + average_src + ")");
+            out("Cell averages: exact");
         else
-            out("Cell averages: sampled deposit, nSub^3 sub-points per cell (--sampled" +
-                (SUBSAMPLES.empty() ? "" : " --subsamples " + SUBSAMPLES) + "; " + average_src + ")");
+            out("Cell averages: sampled" + (SUBSAMPLES.empty() ? "" : ", " + SUBSAMPLES + "^3 points per cell"));
         out("Deposit: " + device_given() + "   caustics: " + PS_CAUSTICS + "   face gradient: " +
             (FACE_GRADIENT.empty() ? "default" : FACE_GRADIENT) + "   prefix: " + OUTPUT_PREFIX);
         out("Run mode: " + run_mode_given() +
-            (OMP.empty() ? "" : " (OMP_NUM_THREADS=" + OMP + " keeps its thread count)"));
+            (OMP.empty() ? "" : " (OMP_NUM_THREADS=" + OMP + ")"));
         out("");
 
         int planned = 0, skipped = 0, ok = 0, failed = 0, current = 0;
@@ -1648,28 +1763,22 @@ struct Driver {
             } else {
                 const std::string has = has_initial_coords(input_file);
                 if (has == "yes") {
-                    out("  Lagrangian positions: the snapshot's own 'InitialCoordinates'");
-                    if (!PS_LAGRANGIAN_INPUT.empty())
-                        out("    (no " + after_last_slash(PS_LAGRANGIAN_INPUT) + " needed)");
+                    out("  Initial positions: the snapshot's own");
                 } else if (has == "no") {
-                    out("  Warning: snapshot " + n + " has NO Lagrangian positions:");
-                    if (!PS_LAGRANGIAN_INPUT.empty()) out("           '" + PS_LAGRANGIAN_INPUT + "' does not exist, and");
-                    out("           the snapshot carries no 'InitialCoordinates' dataset either.");
-                    out("           Convert an IC snapshot with './lamina ics' (it must");
-                    out("           be in the snapshot's units: h-removed ckpc for combined_*.hdf5).");
+                    out("  Warning: snapshot " + n + " has no initial positions: no 'InitialCoordinates' in it" +
+                        (PS_LAGRANGIAN_INPUT.empty() ? "" : ", and no " + PS_LAGRANGIAN_INPUT));
                     out("  Skipping snapshot " + n);
                     skipped++;
                     continue;
                 } else {
-                    out("  Note: cannot check for 'InitialCoordinates' (no usable h5py); running without");
-                    out("        --ps-lagrangian-input. PS-DTFE reports precisely if the dataset is missing.");
+                    out("  Note: cannot check the snapshot's initial positions (no h5py)");
                 }
             }
             if (isatty(1)) setenv("CLICOLOR_FORCE", "1", 1);
             std::string run_log = input_dir + "/" + OUTPUT_PREFIX + ".runlog";
-            if (AUTO_TUNE_REPORT == "1" && DRY_RUN != "1") run_log = report_temp();  // a report writes nothing beside the data
+            if (reporting() && DRY_RUN != "1") run_log = report_temp();  // a report writes nothing beside the data
             seconds0 = std::time(nullptr);
-            if (AUTO_TUNE_REPORT == "1") report = {"--auto-tune-report"};
+            report = report_args();
             if (!PARTITION.empty()) {
                 part.push_back("--partition");
                 add(part, words(PARTITION));
@@ -1696,14 +1805,17 @@ struct Driver {
                 return cmd;
             };
             const bool current_run = up_to_date(command({}), input_file, root, run_log);
-            std::vector<std::string> cmd;
+            // (keep: the options with which the run keeps its tessellation for Explore. They change no grid, so the record of
+            // the run is without them: another answer of the disk rule is no reason to run again)
+            std::vector<std::string> cmd, keep;
             if (!current_run) {
                 out("  Running PS-DTFE on " + input_file + "...");
                 cmd = command(resume_args_for(root));
+                keep = keep_flat_args(input_dir, input_file, lagr.empty() ? "" : lagr[1], cmd);
             }
             if (DRY_RUN == "1") {
                 if (current_run) current++;
-                else dry_run_print(input_file, root, run_log, cmd);
+                else dry_run_print(input_file, root, run_log, joined(cmd, keep));
                 planned++;
                 out("");
                 continue;
@@ -1716,14 +1828,14 @@ struct Driver {
                 continue;
             }
             // a real run: room and the lock (a report takes neither), the run log, the earlier run's files recorded
-            if (AUTO_TUNE_REPORT != "1" && !preflight(input_dir, run_log, cmd, ps_after_steps())) {
+            if (!reporting() && !preflight(input_dir, run_log, cmd, ps_after_steps())) {
                 failed++;
                 out("");
                 continue;
             }
             sup_list.clear();
             std::string tee_log;
-            if (AUTO_TUNE_REPORT == "1") {
+            if (reporting()) {
                 tee_log = run_log;
             } else {
                 tee_log = run_log + ".partial";
@@ -1731,18 +1843,24 @@ struct Driver {
                 live_rc.clear();
                 sup_record(root, run_log);
             }
-            const int rc = run_piped(joined(TIME_WRAP, cmd), tee_log);
+            if (!keep.empty() && !reporting()) {
+                std::error_code ec;
+                std::filesystem::create_directories(keep[1], ec);
+                if (!is_dir(keep[1])) keep.clear();
+                else out("  Tessellation: kept in " + keep[1] + ", a run in partitions writes it as it goes");
+            }
+            const int rc = run_piped(joined(TIME_WRAP, joined(cmd, keep)), tee_log);
             check_stop();
             live_rc = std::to_string(rc);
-            if (AUTO_TUNE_REPORT == "1") {
-                if (report_line(run_log, rc)) ok++;
+            if (reporting()) {
+                if (report_line(run_log, rc, cmd, true)) ok++;
                 else failed++;
                 continue;
             }
             run_finish(rc, root);
             if (rc == 0) record_run_after(cmd);
             const std::string log = rc == 0 ? run_log : run_log + ".failed";
-            if (rc == 0) ps_after(root);
+            if (rc == 0) ps_after(root, true);
             std::string peak = peak_memory_text(log);
             if (!peak.empty()) {
                 peak += ";";
@@ -1757,10 +1875,9 @@ struct Driver {
                         break;
                     }
                 if (!budget.empty())
-                    out("  Peak memory: " + peak + " auto-tune budget " + budget +
-                        " GB (LAMINA_MEM_BUDGET_GB or MAX_CONCURRENT=1 caps it further)");
+                    out("  Peak memory: " + peak + " auto-tune budget " + budget + " GB");
                 else
-                    out("  Peak memory: " + peak + " partition and concurrency set by hand, so no auto-tune budget applied");
+                    out("  Peak memory: " + peak + " partitions set by hand");
             }
             if (outcome(rc, log)) ok++;
             else failed++;
@@ -1776,10 +1893,7 @@ struct Driver {
             return 1;
         }
         if (ok == 0 && current == 0) {
-            err("ERROR: no snapshot was processed. " + std::to_string(skipped) + " were skipped for missing inputs -- check");
-            err("       DATA_ROOT/SIMULATION (looked under '" + DATA_DIR + "'), and that each snapshot has");
-            err("       Lagrangian positions: either a combined_ics.hdf5 beside it or its own");
-            err("       'InitialCoordinates' dataset (the per-snapshot warnings above say which).");
+            err("ERROR: no snapshot was processed: " + std::to_string(skipped) + " skipped for missing inputs under '" + DATA_DIR + "'.");
             return 1;
         }
         return 0;
@@ -1806,7 +1920,7 @@ struct Driver {
         OUTPUT_PREFIX = envd("OUTPUT_PREFIX", "output");
         FIELDS = envd("FIELDS", "density_a velocity_a gradient_a divergence_a shear_a vorticity_a");
         if ((" " + FIELDS + " ").find(" dispersion") != std::string::npos) {
-            out("Note: the velocity dispersion is a PS-DTFE field; standard DTFE leaves it out");
+            out("Note: no velocity dispersion: PS-DTFE only");
             std::string kept;
             for (const auto& w : words(FIELDS))
                 if (w.rfind("dispersion", 0) != 0) kept += w + " ";
@@ -1823,11 +1937,13 @@ struct Driver {
         MEAN_FIELD_EXTRA = env("MEAN_FIELD_EXTRA");
         BRICK_GRIDS = envd("BRICK_GRIDS", "1");
         VOIDS = envd("VOIDS", "1");
-        KEEP_TESSELLATION = envd("KEEP_TESSELLATION", "1");
+        KEEP_TESSELLATION = envd("KEEP_TESSELLATION", "0");
+        TESSELLATION_FOLDER = env("TESSELLATION_FOLDER");
         FORCE = envd("FORCE", "0");
-        for (std::string* k : {&LAMINA_EXACT_AVERAGE, &FACE_GRADIENT, &DRY_RUN, &AUTO_TUNE_REPORT, &PTS_VEL_GRAD,
+        for (std::string* k : {&LAMINA_EXACT_AVERAGE, &FACE_GRADIENT, &DRY_RUN, &PTS_VEL_GRAD,
                                &LAMINA_RESUME, &VOIDS, &KEEP_TESSELLATION, &FORCE})
             knob_bool(*k);
+        auto_tune_report_check();
         mean_field_extra_check();
         brick_grids_check();
 
@@ -1841,9 +1957,7 @@ struct Driver {
         }
         if (OUTPUT_PREFIX.rfind("ps_", 0) == 0) {
             err("Error: OUTPUT_PREFIX='" + OUTPUT_PREFIX +
-                "' is PS-DTFE's naming (an OUTPUT_PREFIX exported for run_ps_dtfe.sh?):");
-            err("       standard DTFE would write its grids over the phase-space ones. Use another prefix (default "
-                "'output').");
+                "' is PS-DTFE's naming: use another prefix (default 'output').");
             throw Stop{2};
         }
         const size_t first = options(args);
@@ -1860,19 +1974,18 @@ struct Driver {
         contract_start();
 
         out("Starting DTFE processing...");
-        out("Data directory: " + DATA_DIR);
+        out("Data folder: " + DATA_DIR);
         out("Grid size: " + GRID_SIZE + "   Fields: " + FIELDS + "   Output prefix: " + OUTPUT_PREFIX);
         if (!SCALAR_DATASET.empty())
-            out("Particle value gridded as the scalar: " + SCALAR_DATASET + " (--scalar-dataset)");
+            out("Particle value: " + SCALAR_DATASET);
         if (LAMINA_EXACT_AVERAGE == "1")
-            out("Cell averages: exact (--exact; " + average_src + ")");
+            out("Cell averages: exact");
         else
-            out("Cell averages: sampled, Monte-Carlo sample means (--sampled" +
-                (SUBSAMPLES.empty() ? "" : " --subsamples " + SUBSAMPLES) + "; " + average_src + ")");
+            out("Cell averages: sampled" + (SUBSAMPLES.empty() ? "" : ", " + SUBSAMPLES + "^3 points per cell"));
         out("'_a' interpolation: " + device_given());
         out("Run mode: " + run_mode_given() +
-            (OMP.empty() ? "" : " (OMP_NUM_THREADS=" + OMP + " keeps its thread count)"));
-        if (!SCRATCH_DIR.empty()) out("Scratch directory: " + SCRATCH_DIR + " (grids out of core)");
+            (OMP.empty() ? "" : " (OMP_NUM_THREADS=" + OMP + ")"));
+        if (!SCRATCH_DIR.empty()) out("Scratch folder: " + SCRATCH_DIR);
         out("");
 
         int planned = 0, skipped = 0, ok = 0, failed = 0, current = 0;
@@ -1915,8 +2028,8 @@ struct Driver {
             }
             if (isatty(1)) setenv("CLICOLOR_FORCE", "1", 1);
             std::string run_log = root + ".runlog";
-            if (AUTO_TUNE_REPORT == "1" && DRY_RUN != "1") run_log = report_temp();  // a report writes nothing beside the data
-            if (AUTO_TUNE_REPORT == "1") report = {"--auto-tune-report"};
+            if (reporting() && DRY_RUN != "1") run_log = report_temp();  // a report writes nothing beside the data
+            report = report_args();
             seconds0 = std::time(nullptr);
             auto command = [&](const std::vector<std::string>& resume) {
                 std::vector<std::string> cmd{BIN, input_file, root, "--grid"};
@@ -1950,10 +2063,10 @@ struct Driver {
                 out("");
                 continue;
             }
-            if (AUTO_TUNE_REPORT == "1") {  // the binary's one line, from a temp log: no lock, no run-log contract
+            if (reporting()) {  // the binary's one line, from a temp log: no lock, no run-log contract
                 const int rc = run_piped(cmd, run_log);
                 check_stop();
-                if (report_line(run_log, rc)) ok++;
+                if (report_line(run_log, rc, cmd, false)) ok++;
                 else failed++;
                 out("");
                 continue;
@@ -1972,7 +2085,7 @@ struct Driver {
             run_finish(rc, root);
             if (rc == 0) record_run_after(cmd);
             const std::string log = rc == 0 ? run_log : run_log + ".failed";
-            if (rc == 0) dtfe_after(root);
+            if (rc == 0) dtfe_after(root, true);
             const std::string peak = peak_memory_text(log);
             if (!peak.empty()) out("  Peak memory: " + peak);
             if (outcome(rc, log)) ok++;
@@ -1989,8 +2102,7 @@ struct Driver {
             return 1;
         }
         if (ok == 0 && current == 0) {
-            err("ERROR: no snapshot was processed (" + std::to_string(skipped) +
-                " skipped for missing inputs) -- check DATA_ROOT/SIMULATION (looked under '" + DATA_DIR + "').");
+            err("ERROR: no snapshot was processed: " + std::to_string(skipped) + " skipped for missing inputs under '" + DATA_DIR + "'.");
             return 1;
         }
         return 0;
@@ -2000,9 +2112,8 @@ struct Driver {
 // ---- lamina run pipeline: scripts/run_ps_pipeline.sh ------------------------------------------------------------
 
 const char* kHeaderPipeline =
-    "COMPUTE ONLY: for every snapshot of every simulation in SIMS, run run_ps_dtfe.sh and point-evaluate a full-box\n"
-    "image plane of the phase-space fields in the same run (one triangulation); the knobs are docs/tng.md's pipeline\n"
-    "table.\n";
+    "COMPUTE ONLY: for every snapshot of every simulation in SIMS, run run_ps_dtfe.sh with a hi-res slice across the\n"
+    "box. The variables it takes are in docs/tng.md's pipeline table.\n";
 
 // bash's SIGINT rule for a script without a trap: while a child runs, wait for it and die of SIGINT only when it did
 // (it may have handled the signal, as the drivers do); with none running, die at once. TERM and HUP: the default.
@@ -2404,6 +2515,35 @@ struct Pipeline {
         return pipeline_run(argv, search);
     }
 
+    int pipeline_run_said(std::vector<std::string> argv, const std::vector<std::string>& more) const {
+        argv.insert(argv.end(), more.begin(), more.end());
+        say("+ " + join_words(argv));
+        return pipeline_run(argv, true);                     // (a dry run too: it says what it would do)
+    }
+
+    // set_aside: the slice was made anew, so the point values that its earlier file gave and that this run does not make
+    // again move to '<root>.superseded/<stamp>/'; false when another run holds them
+    bool set_aside(const std::string& simdir, const std::string& bin, const std::vector<long long>& snaps, const std::string& prefix) const {
+        bool ok = true;
+        for (const auto& [n, root] : jobs::values_of_slice(simdir, bin)) {
+            const std::string name = base_name(root);
+            if (name == prefix && std::find(snaps.begin(), snaps.end(), n) != snaps.end()) continue;
+            say("-- snap " + std::to_string(n) + ": " + name + ".pts_* are of the earlier slice, moving them to " + name + ".superseded");
+            if (d.DRY_RUN == "1") continue;
+            const std::string lock = root + ".runlog.lock";
+            if (!d.lock_take(lock)) {
+                ok = false;
+                continue;
+            }
+            std::string values;
+            for (const auto& l : split_lines(Driver::supersede_snapshot(root)))
+                if (l.find(" " + name + ".pts_") != std::string::npos) values += l + "\n";
+            d.supersede_extras(root, values, "", root + ".runlog");
+            d.lock_release(lock);
+        }
+        return ok;
+    }
+
     int main(const std::vector<std::string>& a) {
         const std::string first = a.empty() ? "" : a[0];
         if (first == "-h" || first == "--help") {
@@ -2441,7 +2581,7 @@ struct Pipeline {
         // the data root (require_data_root)
         d.DATA_ROOT = env("LAMINA_DATA_ROOT");
         if (d.DATA_ROOT.empty()) {
-            err("Error: no data root: set LAMINA_DATA_ROOT to the folder that holds the simulations (e.g. "
+            err("Error: no data folder: set LAMINA_DATA_ROOT to the folder that holds the simulations (e.g. "
                 "LAMINA_DATA_ROOT=~/IllustrisTNG).");
             return 2;
         }
@@ -2480,7 +2620,7 @@ struct Pipeline {
         d.average_resolve("");
         const std::string lamina_bin = d.repo + "/lamina";
         if (!is_exec(lamina_bin)) {
-            err("Error: ./lamina is not built: it makes the image planes ('make lamina', or scripts/install.sh).");
+            err("Error: ./lamina is not built: use Lamina's Settings, or 'make lamina'.");
             return 2;
         }
         std::string SIMS = env("SIMS");
@@ -2505,12 +2645,15 @@ struct Pipeline {
             }
         }
         say("Simulations:" + SIMS);
-        say("Slice: axis " + AXIS + ", " + NU + " px, centre " + (CENTER.empty() ? "box/2" : CENTER) + ", planes " +
+        const bool slice = NU != "0";
+        if (!slice) say("Slice: none   Grid: " + GRID_SIZE + "^3   GPU: " + d.device_given() + "   deposit: " +
+                        (d.LAMINA_EXACT_AVERAGE == "1" ? "exact" : "sampled") + "   force: " + FORCE);
+        else say("Slice: axis " + AXIS + ", " + NU + " px, centre " + (CENTER.empty() ? "box/2" : CENTER) + ", planes " +
             PLANES + (PLANES != "1" ? chomp(" over " + THICKNESS + " Mpc") : "") + ", " + SUPERSAMPLE + "x" +
             SUPERSAMPLE + " sub-samples" + (PLANE_WINDOW.empty() ? "" : ", window " + PLANE_WINDOW) + "   Grid: " +
             GRID_SIZE + "^3   GPU: " + d.device_given() +
-            "   deposit: " + (d.LAMINA_EXACT_AVERAGE == "1" ? "exact" : "sampled") + " (" + d.average_src +
-            ")   vel-grad: " + PTS_VEL_GRAD + "   force: " + FORCE);
+            "   deposit: " + (d.LAMINA_EXACT_AVERAGE == "1" ? "exact" : "sampled") +
+            "   vel-grad: " + PTS_VEL_GRAD + "   force: " + FORCE);
         say("Run mode: " + d.run_mode_given());
 
         const std::string run_ps = script_dir + "/run_ps_dtfe.sh";
@@ -2543,6 +2686,14 @@ struct Pipeline {
             say("");
             say("== " + sim + ": snapshots " + join_words(snap_words));
 
+            if (!slice) {                                    // the driver leaves out what is up to date itself
+                if (pipeline_run_said({"env", "LAMINA_EXACT_AVERAGE=" + d.LAMINA_EXACT_AVERAGE, run_ps, "-s", sim, "-g", GRID_SIZE}, snap_words) != 0) {
+                    say("!! " + sim + ": the run failed (see above)");
+                    overall_rc = 1;
+                }
+                continue;
+            }
+
             // ---- one plane file per simulation
             const std::string plane = simdir + "/hires_plane_" + AXIS + NU;
             bool plane_new = false;
@@ -2552,13 +2703,12 @@ struct Pipeline {
                 int same_rc = 0;
                 const std::string same_err = pipeline_capture(same, 2, same_rc);
                 if (same_rc == 3) {
-                    say("-- " + sim + ": the existing plane's geometry (centre, planes, thickness, sub-samples or "
-                        "window) differs; regenerating");
+                    say("-- " + sim + ": the existing slice has other settings, making it again");
                     run({"rm", "-f", plane + ".bin", plane + ".json"}, true);
                     plane_new = true;
                 } else if (same_rc != 0) {
-                    say("!! " + sim + ": could not compare the plane's geometry ('lamina plane --same-as' exited " +
-                        std::to_string(same_rc) + "); the plane is kept, the simulation skipped");
+                    say("!! " + sim + ": the existing slice cannot be read (exit code " + std::to_string(same_rc) +
+                        "), skipping the simulation");
                     if (!same_err.empty())
                         for (const auto& l : split_lines(same_err)) say("   " + l);
                     overall_rc = 1;
@@ -2572,11 +2722,12 @@ struct Pipeline {
                 gen.insert(gen.end(), plane_args.begin(), plane_args.end());
                 gen.insert(gen.end(), {"-o", plane});
                 if (run(gen) != 0) {
-                    say("!! " + sim + ": plane generation failed");
+                    say("!! " + sim + ": the slice was not made");
                     overall_rc = 1;
                     continue;
                 }
                 plane_new = true;
+                if (!set_aside(simdir, plane + ".bin", snaps, PREFIX)) overall_rc = 1;
             } else {
                 say("-- reusing " + plane + ".bin");
             }
@@ -2645,8 +2796,8 @@ struct Pipeline {
                 }
                 const std::string have_pts = std::to_string(file_bytes(den) / 8);
                 if (have_pts != plane_pts) {
-                    say("-- snap " + ns + ": " + PREFIX + ".pts_den holds " + have_pts + " points, the plane " +
-                        plane_pts + ": a slice of another plane, recomputing");
+                    say("-- snap " + ns + ": " + PREFIX + ".pts_den holds " + have_pts + " points, the slice " +
+                        plane_pts + ": recomputing");
                     compute.push_back(ns);
                     continue;
                 }
@@ -2654,14 +2805,13 @@ struct Pipeline {
                 const std::string want = planned_for(pad3(n));
                 if (!is_file(rl)) {
                     say("-- snap " + ns + ": " + PREFIX + ".pts_den up to date by file times (no " + PREFIX +
-                        ".runlog to compare the settings with), skipping compute");
+                        ".runlog), skipping compute");
                 } else if (older_log(rl)) {
-                    say("-- snap " + ns + ": " + PREFIX +
-                        ".runlog was written by an older version of the programs, recomputing");
+                    say("-- snap " + ns + ": " + PREFIX + ".runlog is of an older version, recomputing");
                     compute.push_back(ns);
                 } else if (want.empty()) {
-                    say("-- snap " + ns + ": " + PREFIX + ".pts_den up to date by file times (this run's settings "
-                        "could not be worked out: run_ps_dtfe.sh's dry run failed), skipping compute");
+                    say("-- snap " + ns + ": " + PREFIX + ".pts_den up to date by file times (settings not compared), "
+                        "skipping compute");
                 } else {
                     std::string log = read_file(rl);
 #ifdef _WIN32
@@ -2687,7 +2837,7 @@ struct Pipeline {
                 cmd.insert(cmd.end(), {run_ps, "-s", sim, "-g", GRID_SIZE});
                 cmd.insert(cmd.end(), compute.begin(), compute.end());
                 if (run(cmd, true) != 0) {
-                    say("!! " + sim + ": run_ps_dtfe.sh reported failure (continuing with the next simulation)");
+                    say("!! " + sim + ": the run failed (see above)");
                     overall_rc = 1;
                 }
             } else {
@@ -2705,10 +2855,10 @@ struct Pipeline {
                 (!no_space.empty() ? join_words(words(SIMS)) : std::string("any simulation")) + " under '" +
                 d.DATA_ROOT + "'");
             if (!is_dir(d.DATA_ROOT)) say("   That folder does not exist: is the data drive mounted?");
-            else say("   Check SIMS and SNAPS, and the data root (LAMINA_DATA_ROOT).");
+            else say("   Check SIMS, SNAPS and the data folder (LAMINA_DATA_ROOT).");
             overall_rc = 1;
         }
-        say(overall_rc == 0 ? "ALL DONE (compute). Render figures with: python3 python/plot/plot_pointeval.py"
+        say(overall_rc == 0 ? "ALL DONE"
                             : "DONE WITH FAILURES (see !! lines above)");
         return overall_rc;
     }
@@ -2716,12 +2866,114 @@ struct Pipeline {
 
 }  // namespace
 
+// '<root>.gui.json' of a run of the program itself, from its run log, unless the one there names the same particles: the
+// steps after it (and Explore, Load settings) read the snapshot and the box there. The app writes its own, with more
+void describe_own_run(const std::string& root) {
+    const runlog::RunRecord rec = runlog::parse_runlog(root + ".runlog");
+    if (rec.command.empty()) return;
+    const std::string log = read_file(root + ".runlog");
+    std::string input;
+    for (const auto& l : split_lines(log)) {
+        const size_t c = l.find(" : ");
+        const std::string name = c == std::string::npos ? "" : runlog::py_strip(l.substr(0, c));
+        if (name != "input" && name != "input data file") continue;          // (the second: with LAMINA_VERBOSE)
+        input = runlog::py_strip(l.substr(c + 3));
+        break;
+    }
+    if (input.empty()) return;
+    const std::vector<std::string> w = words(rec.command);
+    auto after = [&](const std::string& option) {                    // the option's words
+        std::vector<std::string> v;
+        const auto it = std::find(w.begin(), w.end(), option);
+        if (it == w.end()) return v;
+        for (auto k = it + 1; k != w.end() && k->rfind("--", 0) != 0; ++k) v.push_back(*k);
+        return v;
+    };
+    auto numbers = [&](const std::string& option) {
+        json::array v;
+        for (const auto& t : after(option)) v.emplace_back(std::strtod(t.c_str(), nullptr));
+        return v;
+    };
+    json::object d = rec.settings();
+    const std::filesystem::path out = std::filesystem::absolute(root);
+    d["input_file"] = std::filesystem::absolute(input).generic_string();
+    d["output_dir"] = out.parent_path().generic_string();
+    d["output_name"] = out.filename().generic_string();
+    if (const auto v = after("--ps-lagrangian-input"); !v.empty()) {
+        std::string file;                                            // (a path with blanks)
+        for (const auto& t : v) file += (file.empty() ? "" : " ") + t;
+        d["lagrangian"] = "separate";
+        d["lagrangian_file"] = std::filesystem::absolute(file).generic_string();
+    }
+    std::string twins;
+    for (const auto& t : after("--ps-stream-twins")) twins += (twins.empty() ? "" : " ") + t;
+    d["stream_twins"] = !twins.empty() ? twins : rec.has("--ps-no-stream-average") ? "" : "all";
+    d["dim"] = rec.dim();
+    d["periodic"] = std::find(w.begin(), w.end(), "--periodic") != w.end();
+    if (const auto v = numbers("--input-format"); v.size() == 1) d["input_type"] = int64_t(v[0].as_double());
+    if (const auto v = numbers("--mpc-unit"); v.size() == 1) d["mpc_unit"] = v[0];
+    for (const auto& [option, key] : {std::pair<const char*, const char*>{"--box", "box"}, {"--grid-window", "window"}})
+        if (const auto v = numbers(option); !v.empty()) d[key] = v;
+    if (const auto v = after("--ps-elements"); v.size() == 1) d["elements"] = v[0];
+    if (std::find(w.begin(), w.end(), "--ps-lattice-ids") != w.end()) d["lattice_sites"] = "ids";
+    for (const auto& [option, key] : {std::pair<const char*, const char*>{"--ps-lattice-tiles", "lattice_tiles"}, {"--ps-subdivide", "subdivide"}})
+        if (const auto v = numbers(option); v.size() == 1) d[key] = int64_t(v[0].as_double());
+    try {
+        const json::object now = jobs::CustomSpec::from_dict(d).settings_sidecar();
+        const auto there = runlog::custom_settings(rec);
+        bool same = bool(there);
+        for (const char* k : {"input_file", "mpc_unit", "box_mpc", "window", "dim"}) {
+            const json::value *a = now.if_contains(k), *b = there ? there->if_contains(k) : nullptr;
+            same = same && a && b && *a == *b;
+        }
+        if (!same) write_text_atomic(root + ".gui.json", py_json_dumps(now, 1) + "\n");
+    } catch (const std::exception& e) {
+        std::cerr << "Warning: " << root << ".gui.json not written: " << e.what() << std::endl;
+    }
+}
+
+// the steps after a good run of the program itself (an own file: CustomSpec::steps), with the drivers' knobs
+int run_after(const std::string& repo, const std::vector<std::string>& a) {
+    if (a.size() != 2 || (a[0] != "ps" && a[0] != "dtfe")) {
+        std::cerr << "usage: lamina run after ps|dtfe OUTPUT_ROOT\n";
+        return 2;
+    }
+    Driver d;
+    d.repo = repo;
+    d.ps = a[0] == "ps";
+    d.DATA_DIR = dir_name(a[1]);
+    d.GRID_SIZE = envd("GRID_SIZE", "512");
+    d.FIELDS = env("FIELDS");
+    d.MEAN_FIELD_GRIDS = envd("MEAN_FIELD_GRIDS", "1");
+    d.MEAN_FIELD_EXTRA = env("MEAN_FIELD_EXTRA");
+    d.COARSE_GRIDS = envd("COARSE_GRIDS", "1");
+    d.BRICK_GRIDS = envd("BRICK_GRIDS", "1");
+    d.VOIDS = envd("VOIDS", "1");
+    d.KEEP_TESSELLATION = envd("KEEP_TESSELLATION", "0");
+    d.TESSELLATION_FOLDER = env("TESSELLATION_FOLDER");
+    for (std::string* k : {&d.MEAN_FIELD_GRIDS, &d.COARSE_GRIDS, &d.VOIDS, &d.KEEP_TESSELLATION}) knob_bool(*k);
+    try {
+        d.mean_field_extra_check();
+        d.brick_grids_check();
+        const bool timed = integer_ge(d.GRID_SIZE, 1);
+        describe_own_run(a[1]);
+        d.supersede_earlier(a[1]);
+        if (d.ps) d.ps_after(a[1], timed);
+        else d.dtfe_after(a[1], timed);
+    } catch (const Stop& s) {
+        return s.code;
+    }
+    return 0;
+}
+
 int run_run(int argc, char** argv) {
     lamina_setlocale_env(LC_CTYPE);
     lamina_setlocale_env(LC_COLLATE);
     const std::string help =
         "lamina run ps|dtfe [--as NAME] [--dry-run] [--] [driver options] [snapshot ...]\n"
         "lamina run pipeline [--as NAME] [--dry-run]\n"
+        "lamina run after ps|dtfe OUTPUT_ROOT   (the steps after a run, for a run of the program itself; knobs: GRID_SIZE,\n"
+        "                                       FIELDS and those of the steps)\n"
         "lamina run settings CMD | same-settings HAVE WANT   (the pipeline's settings test, for the checks)\n\n"
         "The batch drivers scripts/run_ps_dtfe.sh (ps) and scripts/run_dtfe.sh (dtfe), with their options and knobs\n"
         "('lamina run ps --help' lists the options), and scripts/run_ps_pipeline.sh (pipeline; its knobs are\n"
@@ -2743,12 +2995,15 @@ int run_run(int argc, char** argv) {
         return 0;
     }
     if (a[0] == "same-settings" && a.size() == 3) return same_settings(a[1], a[2]) ? 0 : 1;
+    const std::string self = self_exe_path();
+    const std::string repo = env("LAMINA_REPO").empty() ? (self.empty() ? std::string(".") : dir_name(self)) : env("LAMINA_REPO");
+    if (a[0] == "after") return run_after(repo, {a.begin() + 1, a.end()});
     Driver d;
     const bool pipeline = a[0] == "pipeline";
     if (a[0] == "ps") d.ps = true;
     else if (a[0] == "dtfe") d.ps = false;
     else if (!pipeline) {
-        std::cerr << "lamina run: unknown driver '" << a[0] << "' (ps, dtfe or pipeline)\n" << help << std::endl;
+        std::cerr << "lamina run: unknown driver '" << a[0] << "' (ps, dtfe, pipeline or after)\n" << help << std::endl;
         return 2;
     }
     size_t i = 1;
@@ -2767,8 +3022,7 @@ int run_run(int argc, char** argv) {
             break;
         }
     }
-    const std::string self = self_exe_path();
-    d.repo = env("LAMINA_REPO").empty() ? (self.empty() ? std::string(".") : dir_name(self)) : env("LAMINA_REPO");
+    d.repo = repo;
     d.DATA_ROOT = env("LAMINA_DATA_ROOT");
     d.SIMULATION = env("LAMINA_SIM");
     d.CALLER_PADDING = env("PADDING");

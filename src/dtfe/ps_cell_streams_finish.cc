@@ -50,8 +50,8 @@ static void psCellStreamsBegin(DTFE_State &state, User_options &userOptions)
         S.wlo[d] = win ? userOptions.psWindowLo[d] : 0;
     }
     double gb = Env::real( "LAMINA_CELL_STREAMS_GB", 0. );
-    if ( !( gb > 0. ) ) gb = 0.25 * autoTunePhysicalRAM() / 1e9;
-    S.budget = size_t( gb * 1e9 / double( sizeof(psCellStreams::Rec) ) );
+    if ( !( gb > 0. ) ) gb = 0.25 * autoTunePhysicalRAM() / gb::kMemory;
+    S.budget = size_t( gb * gb::kMemory / double( sizeof(psCellStreams::Rec) ) );
     // a slab: as many x layers as hold the budget at ~16 records a cell (the reduction reads one slab at a time)
     size_t const plane = S.G[1] * S.G[2];
     S.layers = std::max<size_t>( 1, std::min( S.G[0], S.budget / std::max<size_t>( 1, plane * 16 ) ) );
@@ -294,9 +294,9 @@ static void psCellStreamsFinish(User_options &userOptions, Quantities *aQuantiti
     std::string const joinText = S.faces ? ( S.vertices ? "joined by shared vertices" : "joined by shared faces" )
                                          : "joined by neighbouring cubes of " + std::to_string( nc ) + "^3";
     message << "PS-DTFE per-stream records: " << pieces << " pieces as " << total << " (cell, "
-            << ( S.faces ? "tetrahedron" : "Lagrangian cube" ) << ") records (" << total * sizeof(Rec) / 1e9 << " GB; "
+            << ( S.faces ? "tetrahedron" : "Lagrangian cube" ) << ") records (" << total * sizeof(Rec) / gb::kMemory << " GB; "
             << joinText << "; " << S.nSlabs << " x slab(s) of "
-            << S.layers << " layers, reduced in " << nGroups << " group(s), the largest " << slabMax * sizeof(Rec) / 1e9 << " GB"
+            << S.layers << " layers, reduced in " << nGroups << " group(s), the largest " << slabMax * sizeof(Rec) / gb::kMemory << " GB"
             << ( spilled ? ", spilled to '" + S.spillRoot + ".slab*'" : "" ) << "), " << nRecords
             << " streams kept (" << double( nRecords ) / double( cells ) << " a cell, at most " << maxStreams << ", "
             << nCapped << " cells over the cap of " << cap << "), " << secs << " s -> '" << cntName << "' and '"

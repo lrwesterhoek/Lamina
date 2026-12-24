@@ -1,6 +1,8 @@
 """The void profiles across cosmic time on ONE figure, and the universal-profile fits per R_v bin and redshift.
 'lamina profiles' measures each snapshot (its table, kept under per_snapshot/, holds the per-void profiles) and
-re-derives the overlay stack and the fits from those tables (--restack); this script draws them."""
+re-derives the overlay stack and the fits from those tables (--restack); this script draws them. A table that was measured
+from the very grids there are now, with the same catalogue settings, sample, radius and points, is not measured again
+(lamina profiles --reuse decides that; --measure does anyway)."""
 
 import _bootstrap  # noqa: F401  (puts python/ on sys.path)
 import json
@@ -224,41 +226,40 @@ def _floats(vals, what: str) -> list:
     """The numbers of a list option (add_list_arg made them floats), refused unless at least two, increasing."""
     vals = [float(v) for v in vals]
     if len(vals) < 2 or any(b <= a for a, b in zip(vals, vals[1:])):
-        raise SystemExit(f"{what} must be at least two increasing numbers, got {' '.join(f'{v:g}' for v in vals)}")
+        raise SystemExit(f"{what}: two or more rising numbers, not {' '.join(f'{v:g}' for v in vals)}")
     return vals
 
 
 def main(argv=None):
-    parser = make_parser("Void profiles across cosmic time on one figure (density, v_r against linear theory, "
-                         "interior single-stream fraction) and Hamaus-Sutter-Wandelt fits per R_v bin and redshift.")
-    add_snaps_arg(parser, help="snapshots (default: every snapdir on disk)")
+    parser = make_parser("Density, outflow and single-stream share around the voids against redshift, with profile fits.")
+    add_snaps_arg(parser, help="snapshots (default: all)")
     parser.add_argument("--sample", choices=("resolved", "deep"), default="resolved",
-                        help="well-resolved voids, or those also deeper than config.DEEP_VOID_THRESHOLD")
+                        help="the resolved voids (default), or the deep ones among them")
     parser.add_argument("--keep-overlaps", action="store_true",
-                        help="every resolved void, not only the distinct ones")
+                        help="also voids whose centre lies inside a deeper void")
     add_rv_definition_arg(parser, DEFINITIONS,
-                          "the void radius: crossing (first up-crossing of the mean, default), delta08 (enclosed "
-                          "contrast reaches -0.8) or ridge (the compensation ridge); one the catalogue lacks falls "
-                          "back to crossing")
+                          "where the density is back at the mean (crossing, default), at a contrast of -0.8 (delta08), or the ridge")
     add_list_arg(parser, "--rv-range", kind=float, default=list(DEFAULT_RV_RANGE), metavar=("LO", "HI"), count=2,
-                 help="the overlay's R_v bin in smoothing lengths, lo hi (default 2.5 5)")
+                 help="void radii to stack, in smoothing lengths (default 2.5 5)")
     add_list_arg(parser, "--edges", kind=float, default=None, metavar="MPC",
-                 help="R_v bin edges of the fits in Mpc, space-separated (default 0, 2.5, 3.5, 5 sigma and L/6)")
-    parser.add_argument("--points", type=int, default=names.DEFAULT_M, help="points per shell")
-    parser.add_argument("--n-boot", type=int, default=200, help="bootstrap resamples for the bands")
-    parser.add_argument("--min-count", type=int, default=5, help="fewest voids a stack or a fit needs")
+                 help="edges of the void radius bins of the fits in Mpc (default: automatic)")
+    parser.add_argument("--points", type=int, default=names.DEFAULT_M, help="points per profile shell")
+    parser.add_argument("--n-boot", type=int, default=200, help="bootstrap resamples (default 200)")
+    parser.add_argument("--min-count", type=int, default=5, help="least voids in a stack or fit (default 5)")
     parser.add_argument("--replot", action="store_true",
-                        help="redraw from the per-snapshot caches of an earlier run, no grid read")
+                        help="redraw the saved results")
+    parser.add_argument("--measure", action="store_true",
+                        help="measure again also what is saved from the same grids and settings")
     add_out_arg(parser, f"{OUTPUT_DIR}/<sim>")
     settings.add_smoothing_mpc_arg(parser)
     args = parser.parse_args(argv)
     style.apply()
-    settings.apply_smoothing_args(args, "void-profile-evolution")
+    settings.apply_smoothing_args(args)
     use_data_root(args.data_root)
     sigma = settings.smoothing_length_mpc()
-    rv_sig = _floats(args.rv_range, "--rv-range")[:2]
+    rv_sig = _floats(args.rv_range, "void radii to stack")[:2]
     rv_mpc = (rv_sig[0] * sigma, rv_sig[1] * sigma)
-    edges = _floats(args.edges, "--edges") if args.edges else None     # None: lamina's default bins
+    edges = _floats(args.edges, "void radius bins") if args.edges else None     # None: lamina's default bins
     out_dir = Path(args.out).expanduser() if args.out else OUTPUT_DIR / args.sim / settings.smoothing_tag()
     cache_dir = out_dir / "per_snapshot"
     tag = grids_tag(args.method, args.prefix) + options_tag(args)
@@ -269,7 +270,7 @@ def main(argv=None):
         ladder = snapshot_ladder(args.sim)
         snaps = args.snaps if args.snaps else ladder
         if not snaps:
-            raise SystemExit(f"no snapdir_* of {args.sim} under {require_data_root(args.data_root)}")
+            raise SystemExit(f"no snapshots of {args.sim} in {require_data_root(args.data_root)}")
         cache_dir.mkdir(parents=True, exist_ok=True)
         for snap in snaps:
             tmp = cache_dir / f".profiles_{snap:03d}.h5"
@@ -279,8 +280,13 @@ def main(argv=None):
                    *(["--edges", *map(repr, edges)] if args.edges else []), *lamina.catalogue_args()]
             if args.keep_overlaps:
                 cmd.append("--keep-overlaps")
+            # the table of an earlier run, taken by lamina where it still holds (auto: also one of standard DTFE's grids)
+            tags = [tag] + (["_dtfe" + options_tag(args)] if args.method == "auto" and not args.prefix else [])
+            stored = next((p for p in (cache_dir / f"profiles_{snap:03d}{g}.h5" for g in tags) if p.is_file()), None)
+            if stored and not args.measure:
+                cmd += ["--reuse", stored]
             try:
-                lamina.run("profiles", *cmd, say=None)
+                kept = "its profiles are taken" in lamina.run("profiles", *cmd, say=None)
                 t = lamina.read_table(tmp)
             except (FileNotFoundError, RuntimeError, OSError) as e:
                 print(f"  snapshot {snap:03d}: {e}")
@@ -297,8 +303,8 @@ def main(argv=None):
                 (f", f_ss(<0.5 R_v) {float(si[0]):.3f}, f_ss(<R_v) {float(si[1]):.3f} "
                  f"(box {float(t['@single_box']):.3f})")
             print(f"  snapshot {snap:03d} (z={float(t['@redshift']):.2f}, {method}): {len(t['index'])} voids profiled "
-                  f"({t['@n_no_radius']} without R_v, {t['@n_overlapping']} overlapping, {t['@dropped']} dropped "
-                  f"by the wrap rule), {t['@overlay_count']} in the overlay bin{fss}")
+                  f"({t['@n_no_radius']} without R_v, {t['@n_overlapping']} overlapping, {t['@dropped']} too "
+                  f"large for the box), {t['@overlay_count']} stacked{fss}" + (" (saved results)" if kept else ""))
     found = find_snapshots(cache_dir, tag)
     if not found and args.replot and args.method == "auto" and not args.prefix:
         dtfe_found = find_snapshots(cache_dir, "_dtfe" + options_tag(args))      # auto that found standard DTFE only
@@ -307,18 +313,17 @@ def main(argv=None):
     if args.snaps:
         found = {s: q for s, q in found.items() if s in set(args.snaps)}
     if not found:
-        raise SystemExit(f"no per-snapshot profiles under {cache_dir} (tag '{tag}')"
-                         + ("; run without --replot first" if args.replot else ""))
+        raise SystemExit(f"no saved results in {cache_dir}: measure first" if args.replot else "nothing to draw")
     per = {}
     for s, q in found.items():
         try:
             per[s] = restack(q, Path(work.name) / q.name, rv_mpc, edges, args.n_boot, args.min_count)
         except (RuntimeError, OSError) as e:
-            raise SystemExit(f"{q}: {e}; rerun without --replot")
+            raise SystemExit(f"{q}: {e}; measure again")
     edges = [float(e) for e in next(iter(per.values()))["edges"]]
     stale = sorted(s for s, d in per.items() if abs(float(d["@sigma_mpc"]) - sigma) > 1e-6 * sigma)
     if stale:
-        raise SystemExit(f"snapshot(s) {stale} were profiled at another smoothing; rerun without --replot")
+        raise SystemExit(f"saved at another smoothing (snapshot {', '.join(f'{s:03d}' for s in stale)}): measure again")
     method = str(next(iter(per.values()))["@method"])
     what = ("" if args.keep_overlaps else "distinct ") + args.sample
     rv_label = f"$R_v$ {rv_sig[0]:g}-{rv_sig[1]:g}$\\sigma$ ({rv_mpc[0]:.3g}-{rv_mpc[1]:.3g} Mpc)"

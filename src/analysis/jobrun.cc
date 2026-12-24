@@ -9,6 +9,8 @@
 #include <filesystem>
 
 #include "proc.h"
+#include "run_times.h"
+#include "../gb_units.h"
 
 namespace lamina::jobrun {
 
@@ -193,18 +195,19 @@ std::optional<int64_t> plan_of(std::string_view line) {
     return std::nullopt;
 }
 
-// _STACK searched in a line
+// 'lamina stack': 'slices N/M', a line of its own, or (--verbose) '| N/M written' somewhere in one; after both
+// ', ETA 3 h 05 min (about 05:07)' while slices are left
 bool stack_of(std::string_view line, Progress& out) {
-    for (size_t p = line.find("| "); p != std::string_view::npos; p = line.find("| ", p + 1)) {
-        size_t a = p + 2, b = digits_end(line, a);
-        if (b == a || !starts_at(line, b, "/")) continue;
-        size_t c = b + 1, e = digits_end(line, c);
-        if (e == c || !starts_at(line, e, " written")) continue;
-        const size_t w = e + 8;
-        auto rest_blank = [&](size_t z) {
-            while (z < line.size() && is_space(line[z])) z++;
-            return z == line.size();
-        };
+    const auto rest_blank = [&](size_t z) {
+        while (z < line.size() && is_space(line[z])) z++;
+        return z == line.size();
+    };
+    const auto count_at = [&](size_t a, std::string_view word) {
+        const size_t b = digits_end(line, a);
+        if (b == a || !starts_at(line, b, "/")) return false;
+        const size_t c = b + 1, e = digits_end(line, c);
+        if (e == c || !starts_at(line, e, word)) return false;
+        const size_t w = e + word.size();
         std::string eta;
         bool with = false;
         if (starts_at(line, w, ", ETA ")) {
@@ -220,25 +223,18 @@ bool stack_of(std::string_view line, Progress& out) {
                 }
             }
         }
-        if (!with && !rest_blank(w)) continue;
+        if (!with && !rest_blank(w)) return false;
         out.slices = std::make_pair(to_int(line.substr(a, b - a)), to_int(line.substr(c, e - c)));
         out.slices_eta = with ? eta : "";
         out.has_slices_eta = true;
         return true;
-    }
+    };
+    if (starts_at(line, 0, "slices ") && count_at(7, "")) return out.only_slices = true;
+    for (size_t p = line.find("| "); p != std::string_view::npos; p = line.find("| ", p + 1))
+        if (count_at(p + 2, " written")) return true;
     return false;
 }
 
-std::string os_error(int err, const std::string& path) {
-    // Python's OSError text: '[Errno N] <strerror>: '<path>''
-    return "[Errno " + std::to_string(err) + "] " + std::strerror(err) + ": '" + path + "'";
-}
-
-std::string fmt2(double v) {
-    char b[64];
-    std::snprintf(b, sizeof b, "%.2f", v);
-    return b;
-}
 std::string plural(int64_t n) { return n != 1 ? "s" : ""; }
 
 }  // namespace
@@ -363,14 +359,7 @@ std::string clock_text(double sec) {
     return b;
 }
 
-std::string took_text(double sec) {
-    const int64_t t = static_cast<int64_t>(std::nearbyint(std::max(0.0, sec)));
-    char b[64];
-    if (t < 60) std::snprintf(b, sizeof b, "%lld s", (long long)t);
-    else if (t < 3600) std::snprintf(b, sizeof b, "%lldm %02llds", (long long)(t / 60), (long long)(t % 60));
-    else std::snprintf(b, sizeof b, "%lldh %02lldm", (long long)(t / 3600), (long long)(t % 3600 / 60));
-    return b;
-}
+std::string took_text(double sec) { return runlog::format_duration(std::max(0.0, sec)); }
 
 std::string hhmm_in(double seconds_from_now) {
     const std::time_t t = static_cast<std::time_t>(std::floor(static_cast<double>(std::time(nullptr)) + seconds_from_now));
@@ -425,10 +414,9 @@ Run::~Run() {
 }
 
 void Run::begin() {
-    const double t = now();
-    job_t0_ = step_t0_ = t;
+    job_t0_ = now();
     panel_.snap_label.clear();
-    panel_.eta.clear();
+    set_step_left();
     tick();
 }
 
@@ -443,14 +431,13 @@ Next Run::next() {
                 if (lbl == st.after && code != 0) skip = true;
         if (skip) {
             // a merge after a failed download, a render after a pipeline that computed nothing
-            append_log("\n!! " + st.label + ": skipped, '" + st.after + "' failed (run the job again)");
+            append_log("\n!! " + st.label + ": skipped, '" + st.after + "' failed");
             results_.emplace_back(st.label, 1);
             continue;
         }
         const int n = static_cast<int>(steps_.size());
         panel_.status = n > 1 ? "Step " + std::to_string(step_i_ + 1) + "/" + std::to_string(n) + ": " + st.label
                               : "Running " + st.label;
-        step_t0_ = now();
         append_log(std::string(step_i_ ? "\n" : "") + "$ " + st.line() + "\n");
         if (!st.tee.empty()) {
             const std::string part = st.tee + ".partial";
@@ -466,11 +453,12 @@ Next Run::next() {
                 last_log_path_ = part;
                 if (log_path_changed) log_path_changed();
             } else {
-                append_log("!! cannot write the run log " + part + ": " + os_error(errno, part));
+                append_log("!! cannot write the run log " + part + ": " + std::strerror(errno));
             }
         }
         bar_range(0, 0);
-        panel_.eta.clear();
+        panel_.snap_label.clear();
+        set_step_left();
         return {false, step_i_};
     }
 }
@@ -479,8 +467,7 @@ void Run::output(std::string_view raw) {
     const std::string text = jobs::strip_ansi(std::string(raw));
     if (tee_) {
         if (std::fwrite(text.data(), 1, text.size(), tee_) != text.size()) {
-            append_log("!! the run log cannot be written any more (" + os_error(errno, tee_path_ + ".partial") +
-                       "); continuing without it");
+            append_log(std::string("!! cannot write the run log any more: ") + std::strerror(errno));
             close_tee(std::nullopt);
         }
     }
@@ -495,6 +482,7 @@ void Run::output(std::string_view raw) {
     }
     buffer_.erase(0, start);
     consume(lines);
+    tick();
 }
 
 // The lines of lamina's own N-body runs (twin_pm.cc, treepm_run.cc) and of a set of boxes (tool_box_set.cc):
@@ -511,24 +499,24 @@ void Run::simulation_progress(const std::string& line) {
         bar_range(0, of);
         bar_value(at);
         panel_.snap_label = box + "z = " + z;
-        panel_.eta = at < of ? (boxes_ ? "this run ~" : "~") + took_text(left) + " left" : "";
+        set_step_left(at < of ? std::optional(left) : std::nullopt);
     } else if (std::sscanf(line.c_str(), "  tree: step %lld, z = %23[^,],", &at, z) == 2) {
         const size_t e = line.rfind("% of ln a"), b = e == std::string::npos ? e : line.rfind(' ', e);
         if (b == std::string::npos) return;
-        bar_format("%p% of the way (in ln a)");      // (the later steps take longer: no time left is said)
+        bar_format("%p%");
         bar_range(0, 100);
         bar_value(std::atoll(line.c_str() + b));
         panel_.snap_label = box + "z = " + z;
-        panel_.eta.clear();
+        set_step_left();
     } else if (std::sscanf(line.c_str(), "lamina box-set: box %lld of %lld (", &at, &of) == 2) {
         box_ = at, boxes_ = of;
         panel_.snap_label = "box " + std::to_string(at) + "/" + std::to_string(of);
         bar_range(0, 0);
-        panel_.eta.clear();
+        set_step_left();
     } else if (boxes_ && std::sscanf(line.c_str(), "lamina box-set: seed %lld, z = %23[^:]:", &at, z) == 2) {
         panel_.snap_label = box + "z = " + z + (line.find(": the voids") != std::string::npos ? ": voids" : ": density");
         bar_range(0, 0);
-        panel_.eta.clear();
+        set_step_left();
     }
 }
 
@@ -550,25 +538,25 @@ void Run::consume(const std::vector<std::string>& lines) {
             std::snprintf(b, sizeof b, "%03lld", static_cast<long long>(*info.snapshot));
             panel_.status = "Running " + (grids_sim_.empty() ? "" : grids_sim_ + " ") + "snapshot " + b;
             bar_range(0, 0);
-            panel_.eta.clear();
+            set_step_left();
         }
         if (info.total) {
             bar_format("partitions %v/%m");
             bar_range(0, *info.total);
             bar_value(*info.done);
-            panel_.eta = info.elapsed + " elapsed" + (info.eta == "done" ? "" : ", ETA ~" + info.eta);
+            set_step_left(info.eta == "done" ? std::nullopt : runlog::parse_duration(info.eta));
         }
         for (const auto& d : info.downloaded) {
             dl_files_++;
             dl_bytes_ += d.second;
             panel_.snap_label = std::to_string(dl_files_) + " file" + plural(dl_files_) + ", " +
-                                fmt2(static_cast<double>(dl_bytes_) / 1e9) + " GB downloaded";
+                                gb::disk(static_cast<double>(dl_bytes_)) + " downloaded";
         }
         if (info.slices) {
             bar_format("slices %v/%m");
             bar_range(0, info.slices->second);
             bar_value(info.slices->first);
-            panel_.eta = !info.slices_eta.empty() ? "ETA ~" + info.slices_eta : "";
+            set_step_left(runlog::parse_duration(info.slices_eta));
         }
         if (info.chunk) {
             bar_format("chunks %v/%m");
@@ -578,9 +566,16 @@ void Run::consume(const std::vector<std::string>& lines) {
         simulation_progress(line_in);
         problems_ += info.problem;
         if (info.snapshot_finished) snaps_ok_++;
+        if (!snap_t0s_.empty() && (line_in.rfind("  Skipping snapshot ", 0) == 0 ||
+                                   (line_in.rfind("  Snapshot ", 0) == 0 && py_strip(line_in).ends_with(" up to date"))))
+            snaps_skipped_.insert(snap_t0s_.size() - 1);
         const size_t pc = line_in.find("processing complete:");
-        if (pc != std::string::npos) summary_ = py_strip(std::string_view(line_in).substr(line_in.find(':') + 1));
-        std::string line = strip_progress(line_in);
+        if (pc != std::string::npos) {
+            summary_ = py_strip(std::string_view(line_in).substr(line_in.find(':') + 1));
+            if (summary_.ends_with('.')) summary_.pop_back();
+            sum_counts();
+        }
+        std::string line = info.only_slices ? std::string() : strip_progress(line_in);
         if (!py_strip(line).empty()) keep.push_back(std::move(line));
     }
     if (!keep.empty()) {
@@ -588,6 +583,27 @@ void Run::consume(const std::vector<std::string>& lines) {
         for (size_t i = 0; i < keep.size(); i++) all += (i ? "\n" : "") + keep[i];
         append_log(all);
     }
+}
+
+// summary_ ("2 processed, 0 skipped, 1 failed") with those of the job's earlier batches added: a job of several simulations,
+// or of several slice sizes, has a batch for each
+void Run::sum_counts() {
+    auto all = counts_;
+    std::string text;
+    for (size_t at = 0; at <= summary_.size();) {
+        const size_t end = std::min(summary_.find(", ", at), summary_.size());
+        const std::string part = summary_.substr(at, end - at);
+        const size_t digits = part.find_first_not_of("0123456789");
+        if (digits == 0 || digits > 12 || part[digits] != ' ' || part.compare(digits, 4, " of ") == 0) return;
+        const std::string what = part.substr(digits);
+        auto it = std::find_if(all.begin(), all.end(), [&what](const auto& c) { return c.first == what; });
+        if (it == all.end()) it = all.insert(it, {what, 0});
+        it->second += std::stoll(part.substr(0, digits));
+        at = end + 2;
+    }
+    counts_ = std::move(all);
+    for (const auto& [what, n] : counts_) text += (text.empty() ? "" : ", ") + std::to_string(n) + what;
+    summary_ = text;
 }
 
 void Run::failed_to_start(const std::string& error_string) {
@@ -601,7 +617,8 @@ void Run::finished(int64_t code, bool normal_exit) {
     if (!py_strip(buffer_).empty()) consume({buffer_});
     buffer_.clear();
     const jobs::Step& st = steps_[step_i_];
-    if (!normal_exit) code = -1;
+    // (a stopped script may still end with 0: its last program has gone before it)
+    if (!normal_exit || (stopping_ && code == 0)) code = -1;
     close_tee(code);
     results_.emplace_back(st.label, code);
     if (code != 0 && !stopping_) append_log("!! " + st.label + ": exit " + std::to_string(code));
@@ -611,7 +628,7 @@ void Run::close_tee(std::optional<int64_t> code) {
     std::FILE* tee = tee_;
     tee_ = nullptr;
     if (tee && std::fclose(tee) != 0)
-        append_log("!! the run log could not be closed (" + os_error(errno, tee_path_ + ".partial") + ")");
+        append_log(std::string("!! the run log could not be closed (") + std::strerror(errno) + ")");
     if (!code || tee_path_.empty()) return;
     const std::string final_path = tee_path_;
     tee_path_.clear();
@@ -622,7 +639,7 @@ void Run::close_tee(std::optional<int64_t> code) {
         last_log_path_ = dest;
     } else {
         append_log("!! the run log could not be renamed to " + fs::path(dest).filename().generic_string() + " (" +
-                   os_error(errno, final_path + ".partial") + ")");
+                   std::strerror(errno) + ")");
     }
     if (log_path_changed) log_path_changed();
 }
@@ -633,24 +650,49 @@ void Run::stop() {
 }
 
 std::optional<double> Run::job_left(double t) const {
-    const int64_t total = total_snaps_, started = static_cast<int64_t>(snap_t0s_.size());
-    if (!total || !started) return std::nullopt;
-    std::optional<double> per;
-    if (started >= 2) per = (snap_t0s_.back() - snap_t0s_.front()) / static_cast<double>(started - 1);
-    else per = per_snap_prior_;
-    if (!per) return std::nullopt;
-    return *per * static_cast<double>(std::max<int64_t>(0, total - started)) +
-           std::max(0.0, *per - (t - snap_t0s_.back()));
+    const size_t started = snap_t0s_.size();
+    if (!total_snaps_ || !started) return std::nullopt;
+    const double waiting = double(std::max<int64_t>(0, total_snaps_ - int64_t(started)));
+    // the pace of the snapshots computed so far, before one is done that of earlier runs
+    double sum = 0, n = 0;
+    for (size_t k = 0; k + 1 < started; k++)
+        if (!snaps_skipped_.count(k)) sum += snap_t0s_[k + 1] - snap_t0s_[k], n++;
+    if (!n && per_snap_prior_) sum = *per_snap_prior_, n = 1;
+    if (!n && waiting) return std::nullopt;
+    const double pace = n ? sum / n : 0, spent = t - snap_t0s_.back();
+    double left = step_eta_ ? step_eta_->first - (t - step_eta_->second) : 0;
+    if (left <= 0) left = pace - spent;
+    if (snaps_skipped_.count(started - 1)) left = 0;
+    if (left > 0) return left + waiting * pace;
+    if (!waiting) return std::nullopt;                       // it takes longer than the others did
+    return waiting * (left < 0 ? (sum + spent) / (n + 1) : pace);
+}
+
+void Run::set_step_left(std::optional<double> seconds) {
+    step_eta_.reset();
+    if (seconds) step_eta_ = std::make_pair(*seconds, now());
+}
+
+std::string Run::left_text(double t) const {
+    auto left = job_left(t);
+    const char* const part = left ? "" : boxes_ ? "this box " : total_snaps_ > 1 ? "this snapshot " : steps_.size() > 1 ? "this step " : "";
+    if (!left && step_eta_) left = step_eta_->first - (t - step_eta_->second);
+    if (!left || *left <= 0) return "";
+    return part + ("~" + times::duration(*left)) + " left" + (*part ? "" : " (done ~" + hhmm_in(*left) + ")");
+}
+
+std::string Run::time_left() const {
+    if (!job_t0_) return "";
+    const double t = now();
+    const std::string left = left_text(t);
+    return left.empty() ? clock_text(t - *job_t0_) + " elapsed" : left.substr(0, left.find(" ("));
 }
 
 void Run::tick() {
     if (!job_t0_) return;
     const double t = now();
-    std::string text = clock_text(t - *job_t0_) + " elapsed";
-    if (steps_.size() > 1 && step_t0_ && step_i_ >= 0 && step_i_ < static_cast<int>(steps_.size()))
-        text += " (step " + std::to_string(step_i_ + 1) + ": " + clock_text(t - *step_t0_) + ")";
-    if (auto left = job_left(t)) text += " · ~" + took_text(*left) + " left (done ~" + hhmm_in(*left) + ")";
-    panel_.clock = text;
+    const std::string left = left_text(t);
+    panel_.clock = clock_text(t - *job_t0_) + (left.empty() ? "" : " · " + left);
 }
 
 Finish Run::finish() {
@@ -664,33 +706,23 @@ Finish Run::finish() {
     f.stopped = stopping_;
     f.took = job_t0_ ? took_text(now() - *job_t0_) : "";
     job_t0_.reset();
-    step_t0_.reset();
     panel_.clock = f.took.empty() ? "" : "took " + f.took;
-    if (py_strip(panel_.eta).ends_with(" left")) panel_.eta.clear();     // (a simulation's: none is left)
+    const std::string wrong = ok < n     ? n > 1 ? std::to_string(n - ok) + " of " + std::to_string(n) + " steps failed" : ""
+                              : problems_ ? std::to_string(problems_) + " problem line" + plural(problems_) + " in the log"
+                                          : "";
     if (stopping_) panel_.status = "Stopped";
-    else if (ok == n && problems_)
-        panel_.status = "Finished, but " + std::to_string(problems_) + " line" + plural(problems_) +
-                        " in the log report a problem";
-    else if (ok == n) panel_.status = "Finished";
-    else panel_.status = "Finished: " + std::to_string(n - ok) + " of " + std::to_string(n) + " steps failed";
-    panel_.snap_label = !summary_.empty() ? summary_
-                        : n > 1          ? std::to_string(ok) + "/" + std::to_string(n) + " steps OK"
-                                         : "";
+    else if (ok == n) panel_.status = "Finished" + (wrong.empty() ? "" : " with " + wrong);
+    else panel_.status = wrong.empty() ? "Failed" : wrong;
+    panel_.snap_label = summary_;
     bar_range(0, std::max(n, 1));
     bar_value(ok);
-    bar_format(n > 1 ? "%v/%m steps OK" : "partitions %v/%m");
-    if (n == 1 && ok == 1) {
-        bar_range(0, 1);
-        bar_value(1);
-        bar_format("done");
-    }
+    bar_format(n > 1 ? "%v/%m steps OK" : ok == n ? "done" : stopping_ ? "stopped" : "failed");
     for (const auto& r : results_)
         if (r.second != 0) f.failed_codes.push_back(r.second);
     if (!f.failed_codes.empty() && !stopping_) f.diagnoses = runlog::diagnose(job_text_, f.failed_codes);
     if (!stopping_) {
         f.notify_title = ok == n ? "Finished" : "Failed";
-        f.notify_text = panel_.status + (steps_.empty() ? "" : ": " + steps_[0].label) +
-                        (f.took.empty() ? "" : " (took " + f.took + ")");
+        f.notify_text = (wrong.empty() ? "" : ": " + wrong) + (f.took.empty() ? "" : ", took " + f.took);
     }
     return f;
 }

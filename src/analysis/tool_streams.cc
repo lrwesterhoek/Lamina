@@ -35,15 +35,12 @@ int run_streams(int argc, char** argv) {
     int cap = 0;
     po::options_description opts(
         "lamina streams <root> [--precision auto|single|double] [--cap K]\n\n"
-        "The per-stream maps of a PS-DTFE output made with '--ps-cell-streams', from its '<root>.a_stream_n' and "
-        "'<root>.a_stream_rec': '<root>.a_cellStreams' (the streams in each cell), '.a_cellStreamsMajor' (those "
-        "covering at least 5% of the cell), '.a_stream1Den' and '.a_stream2Den' (the heaviest and second-heaviest "
-        "stream's own density, its mass over the volume it covers, / rho_bar) and '.a_stream1Share' (the heaviest "
-        "stream's share of the cell's mass). A run with '--ps-cell-streams' writes them itself; this makes them for "
-        "an output written before, or again. Explore shows them as fields.\n\nOptions");
+        "The per-stream maps of an output made with '--ps-cell-streams', which such a run writes itself: this makes them "
+        "again. '.a_cellStreams' and '.a_cellStreamsMajor': the streams in a cell, all and those over 5% of it; "
+        "'.a_stream1Den', '.a_stream2Den' and '.a_stream1Share': the two heaviest streams' densities and the heaviest's share.\n\n"
+        "Options");
     opts.add_options()("help,h", "this help")
-        ("precision", po::value(&precision), "the maps' values: float32 (single), float64 (double), or 'auto' (default): "
-                                              "as the output's density grid")
+        ("precision", po::value(&precision), "the maps' values: float32, float64 or auto (default: as the density grid)")
         ("cap", po::value(&cap), "the run's --ps-cell-streams K, checked against the files (default: found from them)");
     po::options_description hidden;
     hidden.add_options()("path", po::value(&root));

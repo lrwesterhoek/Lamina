@@ -81,6 +81,15 @@ void plan_one_threaded(const std::function<void()>& make) {
     if (g_threads_done) fftw_plan_with_nthreads(planner_threads);
 }
 
+void fftw_shared() {
+    fftw_threads(planner_threads);
+    fftwf_make_planner_thread_safe();
+    fftw_make_planner_thread_safe();
+}
+
+PlannerThreads::PlannerThreads(int n) : was_(planner_threads) { fftw_threads(n); }
+PlannerThreads::~PlannerThreads() { fftw_threads(was_); }
+
 template <class R>
 SpectrumT<R>::SpectrumT(const Grid<float>& g, double d) : dim_(g.dim) {
     if (dim_ == 3) {
@@ -345,14 +354,18 @@ Grid<float> potential_from_delta(const Grid<float>& delta, double box_mpc, doubl
 template class SpectrumT<float>;
 template class SpectrumT<double>;
 
-void gaussian_filter_fourier(Grid<float>& g, double sigma) {
+void gaussian_filter_fourier(Grid<float>& g, double sigma, double wide_sigma, Grid<float>* wide) {
     if (g.dim != 3) throw std::invalid_argument("gaussian_filter_fourier takes a 3D grid");
+    if (wide && (!(sigma > 1e-15) || !(wide_sigma > 1e-15))) {
+        *wide = g;
+        gaussian_filter_fourier(*wide, wide_sigma);
+        wide = nullptr;
+    }
     if (!(sigma > 1e-15)) return;                         // (scipy smooths no axis whose sigma is below 1e-15)
-    const std::vector<double> w = gaussian_weights(sigma);
-    const int64_t r = int64_t(w.size()) / 2;
     // the kernel's DFT on an axis of n cells at frequency index m: sum_t w_t cos(2 pi m t / n), t = -r .. r (the weights
     // are symmetric, so it is real), each phase reduced exactly (m t mod n) before the cosine
-    auto transfer = [&](int64_t n, int64_t count) {
+    auto transfer = [](const std::vector<double>& w, int64_t n, int64_t count) {
+        const int64_t r = int64_t(w.size()) / 2;
         std::vector<double> h(static_cast<size_t>(count));
 #pragma omp parallel for schedule(static)
         for (int64_t m = 0; m < count; m++) {
@@ -365,12 +378,17 @@ void gaussian_filter_fourier(Grid<float>& g, double sigma) {
         }
         return h;
     };
-    const std::vector<double> h0 = transfer(g.n0, g.n0), h1 = transfer(g.n1, g.n1), h2 = transfer(g.n2, g.n2 / 2 + 1);
     SpectrumD spec(g);
     const int64_t n0 = g.n0, n1 = g.n1, n2 = g.n2;
     g.release();                                          // the spectrum holds it now
-    g = spec.filtered_at([&](int64_t i, int64_t j, int64_t l) { return (h0[size_t(i)] * h1[size_t(j)]) * h2[size_t(l)]; },
-                         true);
+    auto smoothed = [&](double over, bool last) {
+        const std::vector<double> w = gaussian_weights(over);
+        const std::vector<double> h0 = transfer(w, n0, n0), h1 = transfer(w, n1, n1), h2 = transfer(w, n2, n2 / 2 + 1);
+        return spec.filtered_at([&](int64_t i, int64_t j, int64_t l) { return (h0[size_t(i)] * h1[size_t(j)]) * h2[size_t(l)]; },
+                                last);
+    };
+    g = smoothed(sigma, !wide);
+    if (wide) *wide = smoothed(wide_sigma, true);
     if (g.n0 != n0 || g.n1 != n1 || g.n2 != n2) throw std::logic_error("gaussian_filter_fourier: the grid's shape changed");
 }
 template Grid<float> potential<float>(SpectrumT<float>&, double, double, bool);

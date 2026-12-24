@@ -5,11 +5,11 @@
 #include <algorithm>
 #include <cstdio>
 #include <filesystem>
+#include <limits>
 #include <map>
 #include <mutex>
+#include <set>
 #include <thread>
-
-#include <iterator>
 
 #include <QAbstractItemView>
 #include <QApplication>
@@ -18,6 +18,7 @@
 #include <QFile>
 #include <QHBoxLayout>
 #include <QHeaderView>
+#include <QItemSelection>
 #include <QLabel>
 #include <QLineEdit>
 #include <QMessageBox>
@@ -25,6 +26,8 @@
 #include <QPointer>
 #include <QProcess>
 #include <QPushButton>
+#include <QScreen>
+#include <QScrollBar>
 #include <QShowEvent>
 #include <QSplitter>
 #include <QTableWidget>
@@ -32,133 +35,249 @@
 #include <QUrl>
 #include <QVBoxLayout>
 
+#include "../analysis/ascii.h"
 #include "../analysis/jobs.h"
 #include "../analysis/proc.h"
+#include "../analysis/run_layout.h"
+#include "../analysis/run_plan.h"
 #include "../analysis/util.h"
+#include "missing_files.h"
+#include "wrap_row.h"
 
 namespace lamina::app {
 
 namespace rl = lamina::runlog;
 namespace jobs = lamina::jobs;
 namespace fs = std::filesystem;
+namespace ex = lamina::explore;
+namespace runs = lamina::runs;
 
 namespace {
 
-std::string gb(std::optional<double> x) {
-    if (!x) return "\xE2\x80\x94";
-    char b[48];
-    std::snprintf(b, sizeof b, "%.1f GB", *x);
-    return b;
-}
+std::string dash() { return "\xE2\x80\x94"; }
 
-std::string snap3(const std::optional<int64_t>& s) {
-    if (!s) return "";
+std::string peak_text(std::optional<double> x) { return x ? gb::memory(*x * gb::kMemory) : dash(); }
+
+std::optional<double> peak_gb(const rl::RunRecord& r) { return r.footprint_gb && *r.footprint_gb != 0.0 ? r.footprint_gb : r.peak_rss_gb; }
+
+std::string snap3(int64_t s) {
     char b[32];
-    std::snprintf(b, sizeof b, "%03lld", (long long)*s);
+    std::snprintf(b, sizeof b, "%03lld", (long long)s);
     return b;
 }
 
-std::string lower(std::string s) {
-    for (auto& c : s) c = char(std::tolower(static_cast<unsigned char>(c)));
-    return s;
-}
+std::string cube(int64_t n, int dim) { return std::to_string(n) + (dim == 2 ? "\xC2\xB2" : "\xC2\xB3"); }
 
-const char* cube(int dim) { return dim == 2 ? "\xC2\xB2" : "\xC2\xB3"; }
-
-std::string worst_level(const std::vector<rl::Note>& stale) {
-    for (const char* lv : {"warning", "info"})
-        for (const auto& n : stale)
-            if (n.first == lv) return lv;
-    return "";
-}
+std::string parent_of(const std::string& p) { return fs::path(p).parent_path().generic_string(); }
 
 QString q(const std::string& s) { return QString::fromStdString(s); }
 
-QColor level_color(const std::string& level) {
-    if (level == "error") return QColor("#c62828");
-    if (level == "warning") return QColor("#b26a00");
-    if (level == "info") return QColor("gray");
-    return QColor("#2e7d32");
-}
-
 }  // namespace
 
-std::vector<std::string> runs_row(const rl::RunRecord& r, std::string* level) {
-    const auto stale = rl::stale_reasons(r);
-    const std::string worst = worst_level(stale);
-    std::string status = !r.ok ? "\xE2\x9C\x96 failed"
-                         : worst == "warning" ? "\xE2\x9A\xA0 stale"
-                         : worst == "info"    ? "\xE2\x84\xB9 note"
-                                              : "\xE2\x9C\x94 ok";
-    if (r.attempt == "running" && r.progress && !r.progress->empty()) {
-        const std::string p = rl::progress_text(&*r.progress);
-        status = "\xE2\x96\xB6 " + (p.empty() ? std::string("running") : p);
-    } else if (r.attempt == "resumable") {
-        status = "\xE2\x8F\xB8 resumable";
-    } else if (r.gpu_retries) {
-        rl::json::object by;
-        for (const auto& [k, v] : r.gpu_retries_by_cause) by[k] = v;
-        const rl::json::value bv(by);
-        status += ", " + rl::retries_text(r.gpu_retries, &bv);
-    }
-    if (level) *level = r.attempt == "resumable" ? "warning" : !r.ok ? "error" : worst.empty() ? "ok" : worst;
-    const auto g = r.grid();
-    char size[48];
-    std::snprintf(size, sizeof size, "%.1f GB", double(r.size_bytes()) / 1e9);
-    const std::optional<double> peak = (r.footprint_gb && *r.footprint_gb != 0.0) ? r.footprint_gb : r.peak_rss_gb;
-    return {r.sim.empty() ? "custom" : r.sim,
-            snap3(r.snap),
-            r.prefix,
-            g && *g ? std::to_string(*g) + cube(r.dim()) : "\xE2\x80\x94",
-            r.options_text(),
-            r.finished ? rl::local_time_text(*r.finished) : "\xE2\x80\x94",
-            rl::format_duration(r.wall_seconds),
-            gb(peak),
-            size,
-            status};
+RunState run_state(const rl::RunRecord& r) {
+    if (r.attempt == "running") return RunState::running;
+    if (r.attempt == "resumable") return RunState::resumable;
+    if (!r.ok) return RunState::failed;
+    for (const auto& [level, text] : rl::stale_reasons(r))
+        if (level == "warning") return RunState::out_of_date;
+    return RunState::ok;
 }
 
-std::string runs_detail(const rl::RunRecord& r) {
-    std::vector<std::string> lines{r.path, ""};
-    const auto stale = rl::stale_reasons(r);
-    if (!r.ok) lines.push_back("\xE2\x9C\x96 this run did not finish (no summary, or an ERROR block in its log)");
-    for (const auto& [lv, m] : stale) lines.push_back((lv == "warning" ? "\xE2\x9A\xA0 " : "\xE2\x84\xB9 ") + m);
-    if (!stale.empty() || !r.ok) lines.push_back("");
-    std::string build;
-    if (r.build_time) {
-        std::string t = r.build_time->substr(0, 16);
-        if (t.size() > 10) t[10] = ' ';
-        build = r.binary + " " + r.build_rev + ", built " + t;
+namespace {
+struct StateLook {
+    const char *text, *colour;
+};
+constexpr StateLook kStates[] = {{"✔ ok", "#2e7d32"}, {"⚠ out of date", "#b26a00"}, {"✖ failed", "#c62828"}, {"⏸ resumable", "#b26a00"},
+                                 {"▶ running", "#2e7d32"}};       // (in the order of RunState)
+
+// 'PS-DTFE Exact, curved cells, per-stream, window, slice, caustics, GPU, double': from the command of its log, else as far as
+// the settings file beside the grids tells
+std::string method_of(const rl::RunRecord* r, const ex::OutputSet& o) {
+    const bool logged = r && !r->command.empty();
+    const std::string est = logged ? r->estimator() : o.is_ps() ? "ps" : "dtfe";
+    const std::string name = est == "dtfe" ? "Standard DTFE" : "PS-DTFE";
+    if (logged && r->older()) return name + ", older version";
+    const rl::json::object side = logged ? rl::json::object{} : o.sidecar().value_or(rl::json::object{});
+    auto text = [&side](const char* k) {
+        const rl::json::value* v = side.if_contains(k);
+        return v && v->is_string() ? std::string(v->as_string()) : std::string();
+    };
+    auto number = [&side](const char* k) {
+        const rl::json::value* v = side.if_contains(k);
+        return v && v->is_bool() ? double(v->as_bool()) : v && v->is_number() ? v->to_number<double>() : 0.0;
+    };
+    const std::string quality = !logged ? text("quality") : r->exact() ? "exact" : "fast";
+    std::vector<std::string> bits{name + (quality.empty() ? "" : " " + jobs::quality_name(quality))};
+    if (est != "dtfe") {
+        std::string elements = text("elements");
+        if (logged) {
+            const auto w = rl::py_split(r->command);
+            for (size_t i = 0; i + 1 < w.size(); i++)
+                if (w[i] == "--ps-elements") elements = w[i + 1];
+            const auto n = r->nsub();
+            if (!r->exact() && n && *n) bits.push_back(std::to_string(*n) + " sample" + (*n != 1 ? "s" : "") + " per cell axis");
+        }
+        if (elements == "quadratic") bits.emplace_back("curved cells");
+        else if (elements == "lattice-linear") bits.emplace_back("straight cells");
+        if (logged ? r->has("--ps-cell-streams") || r->has("--ps-per-stream") : number("cell_streams") > 0 || number("per_stream") > 0)
+            bits.emplace_back("per-stream");
+    }
+    const rl::json::value* window = side.if_contains("window");
+    if (logged ? r->has("--grid-window") : window && window->is_array() && !window->as_array().empty()) bits.emplace_back("window");
+    if (logged && r->sliced()) bits.emplace_back("slice");
+    if (est != "dtfe") {
+        if (logged && r->has("--ps-vertex-mass")) bits.emplace_back("own tetrahedron masses");
+        if (logged && r->volume_weighted()) bits.emplace_back("volume-weighted");
+        if (logged ? r->has("--ps-caustics") : number("caustics") > 0) bits.emplace_back("caustics");
+    }
+    if (logged && r->gpu()) bits.emplace_back("GPU");
+    if (logged ? r->precision() == "double" : text("precision") == "double") bits.emplace_back("double");
+    std::string out;
+    for (const auto& b : bits) out += (out.empty() ? "" : ", ") + b;
+    return out;
+}
+
+// what the run's folder tells of an output without grids that can be shown
+std::shared_ptr<ex::OutputSet> place_of(const rl::RunRecord& r, const std::string& root) {
+    const std::string dir = parent_of(root);
+    auto o = std::make_shared<ex::OutputSet>(root, std::nullopt, std::nullopt, "", r.dim(), r.sim, r.snap);
+    o->files.clear();
+    if (r.sim.empty()) return o;
+    const std::string marked = runs::marked_folder(dir);
+    const auto run = runs::read_run(marked.empty() ? parent_of(dir) : marked);
+    o->run = run;
+    double box = run->box;
+    if (r.snap) {
+        const std::string file = dir + "/combined_" + snap3(*r.snap) + ".hdf5";
+        o->redshift = ex::header_value(file, "Redshift");
+        if (const auto b = box > 0 ? std::nullopt : ex::header_value(file, "BoxSize")) box = *b / 1000;
+    }
+    if (box > 0) o->box = ex::Box{{0, 0, 0}, {box, box, box}};
+    return o;
+}
+
+const char* kind_of(const RunRow& r) { return runs::kind_name(ex::output_kind(*r.set)); }
+}  // namespace
+
+std::string RunRow::log_path() const {
+    if (log) return log->path;
+    std::error_code ec;
+    const std::string p = root + ".runlog";
+    return fs::is_regular_file(p, ec) ? p : "";
+}
+
+std::vector<RunRow> run_rows(std::vector<rl::RunRecord> logs, const std::vector<std::shared_ptr<ex::OutputSet>>& sets) {
+    auto clean = [](const std::string& p) { return fs::path(p).lexically_normal().generic_string(); };
+    std::map<std::string, std::shared_ptr<ex::OutputSet>> grids;
+    for (const auto& o : sets) grids.emplace(clean(o->root), o);
+    std::vector<RunRow> rows;
+    std::vector<std::shared_ptr<ex::OutputSet>> places;            // (rows' sets, still to be completed)
+    for (auto& l : logs) {
+        const std::string root = clean(rl::output_root(l));
+        const auto it = grids.find(root);
+        places.push_back(it != grids.end() ? it->second : place_of(l, root));
+        if (it != grids.end()) grids.erase(it);
+        rows.push_back({places.back()->root, std::move(l), places.back(), {}, {}, {}, ""});
+    }
+    for (const auto& o : sets)
+        if (grids.count(clean(o->root))) {
+            places.push_back(o);
+            rows.push_back({o->root, std::nullopt, o, {}, {}, {}, ""});
+        }
+    // a run without grids has its box and redshift from the others of the simulation
+    std::map<std::string, double> particles;
+    for (const auto& o : places)
+        if (o->run && o->run->particles > 0) particles.emplace(ex::output_group(*o), double(o->run->particles));
+    for (const auto& o : places)
+        for (const auto& x : places) {
+            if (o->sim.empty() || (o->box && o->redshift) || ex::output_group(*o) != ex::output_group(*x)) continue;
+            if (!o->box) o->box = x->box;
+            if (!o->redshift && o->snap && o->snap == x->snap) o->redshift = x->redshift;
+        }
+    std::vector<size_t> order(rows.size());
+    for (size_t k = 0; k < order.size(); k++) order[k] = k;
+    std::stable_sort(order.begin(), order.end(), [&](size_t a, size_t b) { return ex::output_less(*rows[a].set, *rows[b].set); });
+    for (size_t k = 0; k < order.size(); k++) rows[order[k]].key[C_SIM] = double(k);      // (as Explore's menus list them)
+
+    for (auto& row : rows) {
+        const ex::OutputSet& o = *row.set;
+        const rl::RunRecord* r = row.log ? &*row.log : nullptr;
+        auto put = [&row](RunsColumn c, std::optional<double> key, const std::string& text) {
+            row.key[c] = key;
+            row.text[c] = key ? text : dash();
+        };
+        row.text[C_SIM] = o.sim.empty() ? "Own file \xC2\xB7 " + fs::path(o.dir).filename().generic_string() : ex::output_group(o);
+        const double box = o.box ? o.length()[0] : 0;
+        put(C_BOX, box > 0 ? std::optional(box) : std::nullopt, QString::number(box, 'f', 1).toStdString());
+        const auto p = particles.find(ex::output_group(o));
+        put(C_PARTICLES, o.run && p != particles.end() ? std::optional(p->second) : std::nullopt, p != particles.end() ? cube(int64_t(p->second), 3) : "");
+        put(C_Z, o.redshift, QString::number(o.redshift.value_or(0), 'f', 2).toStdString());
+        put(C_SNAP, o.snap ? std::optional(double(*o.snap)) : std::nullopt, snap3(o.snap.value_or(0)));
+        row.text[C_OUTPUT] = o.prefix;
+        const int64_t n = r && r->grid().value_or(0) ? *r->grid() : o.n;
+        put(C_GRID, n ? std::optional(double(n)) : std::nullopt, cube(n, r && !r->command.empty() ? r->dim() : o.dim));
+        row.text[C_METHOD] = method_of(r, o);
+        const double written = r ? 0 : ex::output_date(o);
+        const auto finished = r ? r->finished : written > 0 ? std::optional(written) : std::nullopt;
+        put(C_FINISHED, finished, finished ? rl::local_time_text(*finished) : "");
+        put(C_TIME, r ? r->wall_seconds : std::nullopt, r ? rl::format_duration(r->wall_seconds) : "");
+        put(C_MEMORY, r ? peak_gb(*r) : std::nullopt, r ? peak_text(peak_gb(*r)) : "");
+        const double bytes = r ? double(r->size_bytes()) : double(ex::output_bytes(o));
+        put(C_SIZE, bytes, gb::disk(bytes));
+        if (r) row.state = run_state(*r);
+        row.text[C_STATUS] = row.state ? kStates[int(*row.state)].text : dash();
+        if (r && *row.state != RunState::ok)
+            for (const auto& note : rl::stale_reasons(*r)) row.notes += (row.notes.empty() ? "" : "\n") + note.second;
+    }
+    return rows;
+}
+
+std::string runs_detail(const RunRow& row, const std::pair<std::string, std::string>& voids) {
+    std::vector<std::string> lines;
+    auto add = [&lines](const char* name, const std::string& text) { lines.push_back(std::string(name) + "\t" + text); };
+    const std::string void_line = voids.first.empty() ? "" : void_text(voids.first) + (voids.first == "cached" || voids.second.empty() ? "" : " (" + voids.second + ")");
+    if (!row.log) {
+        const ex::OutputSet& o = *row.set;
+        lines = {row.root + ".*", ""};
+        if (row.log_path().empty()) lines.insert(lines.end(), {"ℹ No run log", ""});
+        add("Kind", kind_of(row));
+        add("Written", row.text[C_FINISHED]);
+        add("Outputs", std::to_string(o.files.size()) + (o.files.size() == 1 ? " file, " : " files, ") + row.text[C_SIZE]);
+        add("Settings", row.text[C_METHOD]);
     } else {
-        build = (r.binary.empty() ? std::string("binary") : r.binary) + " (build not recorded)";
+        const rl::RunRecord& r = *row.log;
+        lines = {r.path, ""};
+        const auto notes = rl::stale_reasons(r);
+        const bool failed = row.state == RunState::failed;
+        if (failed) lines.push_back("✖ This run did not finish");
+        for (const auto& [lv, m] : notes) lines.push_back((lv == "warning" ? "⚠ " : "ℹ ") + m);
+        if (!notes.empty() || failed) lines.push_back("");
+        std::string build = r.binary.empty() ? "not recorded" : r.binary + " (build not recorded)";
+        if (r.build_time) {
+            std::string t = r.build_time->substr(0, 16);
+            if (t.size() > 10) t[10] = ' ';
+            build = r.binary + " " + r.build_rev + ", built " + t;
+        }
+        add("Kind", kind_of(row));
+        add("Build", build);
+        add(r.ok ? "Finished" : "Stopped", row.text[C_FINISHED]);
+        add("Time", rl::format_duration(r.wall_seconds));
+        add("Memory", peak_text(peak_gb(r)) + (r.planned_gb ? " (" + peak_text(r.planned_gb) + " planned)" : ""));
+        add("Outputs", std::to_string(r.outputs.size()) + (r.outputs.size() == 1 ? " file, " : " files, ") + gb::disk(double(r.size_bytes())));
+        const std::string opts = r.options_text();
+        const auto g = r.grid();
+        add("Settings", (opts.empty() ? dash() : opts) + (g && *g && !r.older() ? ", " + cube(*g, r.dim()) + " grid" : ""));
+        if (r.gpu_retries) add("GPU retries", std::to_string(r.gpu_retries));
+        if (r.progress && !r.progress->empty()) add("Progress", rl::progress_text(&*r.progress));
     }
-    lines.push_back("build     " + build);
-    lines.push_back(r.finished ? "finished  " + rl::local_time_text(*r.finished) : "finished  \xE2\x80\x94");
-    lines.push_back("wall      " + rl::format_duration(r.wall_seconds) + "    peak memory " + gb(r.footprint_gb) +
-                    " footprint, " + gb(r.peak_rss_gb) + " resident");
-    char out[96];
-    std::snprintf(out, sizeof out, "outputs   %zu files, %.2f GB", r.outputs.size(), double(r.size_bytes()) / 1e9);
-    lines.push_back(out);
-    const std::string opts = r.options_text();
-    const auto g = r.grid();
-    lines.push_back("settings  " + (opts.empty() ? std::string("\xE2\x80\x94") : opts) +
-                    (g && *g && !r.older() ? ", " + std::to_string(*g) + cube(r.dim()) + " grid" : ""));
-    if (r.gpu_retries) {
-        rl::json::object by;
-        for (const auto& [k, v] : r.gpu_retries_by_cause) by[k] = v;
-        const rl::json::value bv(by);
-        lines.push_back("retries   " + rl::retries_text(r.gpu_retries, &bv) + " of the deposit");
-    }
-    if (r.progress && !r.progress->empty()) lines.push_back("progress  " + rl::progress_text(&*r.progress));
+    if (!void_line.empty()) add("Voids", void_line);
     std::string text;
     for (size_t k = 0; k < lines.size(); k++) text += (k ? "\n" : "") + lines[k];
     return text;
 }
 
 std::string void_text(const std::string& state) {
-    if (state == "cached" || state == "stale" || state == "absent") return state;
-    if (state == "error") return "\xE2\x80\x94";
-    return "";
+    return state == "cached" ? "made" : state == "stale" ? "out of date" : state == "absent" ? "none" : state == "error" ? "—" : "";
 }
 
 std::pair<std::string, std::string> void_state_of(const std::string& density, const std::string& cache_dir) {
@@ -174,7 +293,7 @@ std::pair<std::string, std::string> void_state_of(const std::string& density, co
         } catch (const std::exception&) {
         }
     }
-    return {"error", "the status helper failed"};
+    return {"error", "Could not be read"};
 }
 
 // the state again only when the grid, the folder beside it or the catalogue cache changed: the rescan otherwise starts
@@ -207,42 +326,81 @@ std::pair<std::string, std::string> void_state_memo(const std::string& density, 
     return st;
 }
 
-bool runs_match(const rl::RunRecord& r, const std::string& filter, const std::string& void_state) {
-    const auto stale = rl::stale_reasons(r);
-    const std::string hay = lower(r.sim + " " + snap3(r.snap) + " " + r.prefix + " " + r.path + " " +
-                                  (stale.empty() ? "" : "stale") + " " + (r.ok ? "" : "failed") + " " + r.attempt +
-                                  " " + r.options_text() + " voids " + void_state);
-    for (const auto& w : rl::py_split(lower(filter)))
-        if (hay.find(w) == std::string::npos) return false;
+bool runs_match(const RunRow& r, const std::string& filter, const std::string& void_state, const std::string& top) {
+    const bool below = !top.empty() && r.root.rfind(top, 0) == 0;
+    std::string hay = r.root.substr(below ? top.size() : 0) + " " + kind_of(r) + " voids " + void_text(void_state);
+    for (const std::string& cell : r.text) hay += " " + cell;
+    auto plain = [](const std::string& s) {
+        return q(ascii::lower(s)).replace(QString::fromUtf8("³"), "^3").replace(QString::fromUtf8("²"), "^2");
+    };
+    const QString all = plain(hay);
+    for (const auto& w : rl::py_split(filter))
+        if (!all.contains(plain(w))) return false;
     return true;
 }
 
-RunsTab::RunsTab(std::function<std::string()> data_root, Folders extra_dirs, QWidget* parent)
-    : QWidget(parent), data_root_(std::move(data_root)), extra_dirs_(std::move(extra_dirs)) {
+namespace {
+constexpr int kKey = Qt::UserRole, kOrder = Qt::UserRole + 1, kRow = Qt::UserRole + 2;     // (kRow: into rows_)
+
+// a cell sorted by its number (or its text), equal ones as Explore's menus list them
+class Cell : public QTableWidgetItem {
+public:
+    using QTableWidgetItem::QTableWidgetItem;
+    bool operator<(const QTableWidgetItem& o) const override {
+        const QVariant a = data(kKey), b = o.data(kKey);
+        if (a.isValid() && b.isValid() && a.toDouble() != b.toDouble()) return a.toDouble() < b.toDouble();
+        if (a.isValid() != b.isValid()) return !a.isValid();            // (an unknown number before the known)
+        if (!a.isValid())
+            if (const int c = QString::localeAwareCompare(text(), o.text()); c != 0) return c < 0;
+        return data(kOrder).toInt() < o.data(kOrder).toInt();
+    }
+};
+
+// the logs and the outputs of the folders; HDF5 files are read only on the main thread (missed: one not read yet)
+std::vector<RunRow> find_rows(const std::string& root, const std::vector<std::string>& dirs, const std::vector<std::string>& opened) {
+    std::vector<std::shared_ptr<ex::OutputSet>> sets;
+    try {
+        for (auto& [title, o] : ex::find_outputs(root, dirs)) sets.push_back(o);
+    } catch (const std::exception&) {          // (a folder that cannot be read: its logs only)
+    }
+    for (const auto& p : opened) {
+        if (std::any_of(sets.begin(), sets.end(), [&p](const auto& o) { return o->root == p; })) continue;
+        try {
+            if (auto o = ex::opened_output(p); o && *o) sets.push_back(o);
+        } catch (const std::exception&) {
+        }
+    }
+    return run_rows(rl::scan_runs(root, dirs), sets);
+}
+}  // namespace
+
+RunsTab::RunsTab(std::function<std::string()> data_root, Folders extra_dirs, Folders opened, QWidget* parent)
+    : QWidget(parent), data_root_(std::move(data_root)), extra_dirs_(std::move(extra_dirs)), opened_(std::move(opened)) {
     auto* v = new QVBoxLayout(this);
     auto* top = new QHBoxLayout;
     filter_ = new QLineEdit;
-    filter_->setPlaceholderText("filter: simulation, snapshot, output name, 'stale', 'failed'");
+    filter_->setPlaceholderText("Filter, e.g. twin 1024 curved");
+    filter_->setClearButtonEnabled(true);
     connect(filter_, &QLineEdit::textChanged, this, [this] { fill(); });
     top->addWidget(filter_, 1);
-    b_refresh_ = new QPushButton("Refresh");
-    connect(b_refresh_, &QPushButton::clicked, this, [this] { reload(); });
-    top->addWidget(b_refresh_);
     v->addLayout(top);
 
-    table_ = new QTableWidget(0, int(std::size(kRunsColumns)));
+    table_ = new QTableWidget(0, C_N);
     QStringList heads;
     for (const char* c : kRunsColumns) heads << c;
     table_->setHorizontalHeaderLabels(heads);
     table_->verticalHeader()->setVisible(false);
     table_->setEditTriggers(QAbstractItemView::NoEditTriggers);
     table_->setSelectionBehavior(QAbstractItemView::SelectRows);
-    table_->setSelectionMode(QAbstractItemView::SingleSelection);
+    table_->setSelectionMode(QAbstractItemView::ExtendedSelection);
     table_->horizontalHeader()->setSectionResizeMode(QHeaderView::ResizeToContents);
     table_->horizontalHeader()->setStretchLastSection(true);
     connect(table_, &QTableWidget::itemSelectionChanged, this, [this] { show_detail(); });
-    connect(table_, &QTableWidget::cellDoubleClicked, this, [this] { open_log(); });
+    connect(table_, &QTableWidget::cellDoubleClicked, this, [this] { b_explore_->isEnabled() ? open_in_explore() : open_log(); });
+    table_->horizontalHeader()->setSortIndicator(C_FINISHED, Qt::DescendingOrder);
+    table_->setWordWrap(false);
     detail_ = new QPlainTextEdit;
+    detail_->setTabStopDistance(detail_->fontMetrics().horizontalAdvance("GPU retries   "));
     detail_->setReadOnly(true);
     auto* split = new QSplitter(Qt::Vertical);
     split->addWidget(table_);
@@ -251,7 +409,7 @@ RunsTab::RunsTab(std::function<std::string()> data_root, Folders extra_dirs, QWi
     split->setStretchFactor(1, 2);
     v->addWidget(split, 1);
 
-    auto* btns = new QHBoxLayout;
+    auto* btns = new WrapRow;
     b_log_ = new QPushButton("Open log");
     connect(b_log_, &QPushButton::clicked, this, [this] { open_log(); });
 #ifdef __APPLE__
@@ -263,53 +421,26 @@ RunsTab::RunsTab(std::function<std::string()> data_root, Folders extra_dirs, QWi
     b_trash_ = new QPushButton("Move to Trash\xE2\x80\xA6");
     connect(b_trash_, &QPushButton::clicked, this, [this] { trash(); });
     b_load_ = new QPushButton("Load settings");
-    b_load_->setToolTip("Put this run's settings into the Grids tab (a custom-snapshot run: the Custom tab), to run it "
-                        "again");
+    b_load_->setToolTip("Puts this run's settings on the Grids tab");
     connect(b_load_, &QPushButton::clicked, this, [this] {
-        if (const auto* r = selected(); r && on_load_settings) on_load_settings(*r);
+        if (const auto* r = selected(); r && r->log && on_load_settings) on_load_settings(*r->log);
     });
-    b_explore_ = new QPushButton("Explore");
-    connect(b_explore_, &QPushButton::clicked, this, [this] {
-        if (const auto* r = selected(); r && on_explore) on_explore((std::filesystem::path(r->path).parent_path() / r->prefix).generic_string());
-    });
-    b_voids_ = new QPushButton("Build void catalogue");
-    b_voids_->setToolTip("Queue a job that builds this run's void catalogue (lamina voids) into lamina's cache, for "
-                         "the void figures and the Explore outlines");
-    connect(b_voids_, &QPushButton::clicked, this, [this] {
-        if (const auto* r = selected(); r && on_build_voids) on_build_voids(*r);
-    });
-    b_meanfield_ = new QPushButton("Write mean-field grids");
-    b_meanfield_->setToolTip("Queue a job that writes this run's mean-field grids beside its velocity: a PS-DTFE run's "
-                             "divergence, shear, vorticity and gradient, and any of the optional fields (potential, "
-                             "Q-criterion, helicity, Helmholtz split, tidal tensor, acceleration, linear velocity, "
-                             "momentum, density gradient), chosen when queued (lamina meanfield; a run writes them "
-                             "itself: MEAN_FIELD_GRIDS, MEAN_FIELD_EXTRA), so Explore reads them");
-    connect(b_meanfield_, &QPushButton::clicked, this, [this] {
-        if (const auto* r = selected(); r && on_build_meanfield) on_build_meanfield(*r);
-    });
-    b_copies_ = new QPushButton("Make fast-read copies");
-    b_copies_->setToolTip("Queue a job that writes this run's coarse copies (512³ and 256³: Explore's quick preview, the 3D "
-                          "view and flow lines) and fast-read copies of its density and velocity (32³ bricks: a z-slice "
-                          "without reading the whole file), only those missing (lamina coarse, lamina bricks; a run "
-                          "makes them itself: COARSE_GRIDS, BRICK_GRIDS). The fast-read copies keep 100 GB of the disk "
-                          "free; about 17 GB at 1024³");
-    connect(b_copies_, &QPushButton::clicked, this, [this] {
-        if (const auto* r = selected(); r && on_build_copies) on_build_copies(*r);
-    });
-    for (auto* b : {b_log_, b_load_, b_explore_, b_voids_, b_meanfield_, b_copies_, b_reveal_, b_trash_}) btns->addWidget(b);
-    btns->addStretch(1);
+    b_explore_ = new QPushButton("Open in Explore");
+    connect(b_explore_, &QPushButton::clicked, this, [this] { open_in_explore(); });
+    b_missing_ = new QPushButton("Make missing files…");
+    connect(b_missing_, &QPushButton::clicked, this, [this] { make_missing(); });
+    for (auto* b : {b_log_, b_load_, b_explore_, b_missing_, b_reveal_, b_trash_}) b->setAutoDefault(false);
+    for (auto* b : {b_log_, b_load_, b_explore_, b_missing_, b_reveal_, b_trash_}) btns->addWidget(b);
     summary_ = new QLabel;
     summary_->setStyleSheet("color: gray");
     btns->addWidget(summary_);
     v->addLayout(btns);
 
-    // the launcher rescans every 30 s; the scan runs off this thread. Not while the tab is hidden: it rescans when it
-    // is shown again (a job's end and Refresh still rescan at once)
+    // a rescan, off this thread, every 30 s while the table is shown, when it is shown and at a job's end
     timer_ = new QTimer(this);
     timer_->setInterval(30000);
     connect(timer_, &QTimer::timeout, this, [this] {
         if (isVisible()) reload();
-        else stale_ = true;
     });
     timer_->start();
     show_detail();
@@ -317,15 +448,19 @@ RunsTab::RunsTab(std::function<std::string()> data_root, Folders extra_dirs, QWi
 
 void RunsTab::showEvent(QShowEvent* e) {
     QWidget::showEvent(e);
-    if (stale_) {
-        stale_ = false;
-        reload();
-    }
+    reload();
+}
+
+void RunsTab::root_changed() {
+    if (data_root_() == root_) return;
+    set_rows({});
+    ++generation_;                      // (a scan of the folder before is dropped)
+    if (isVisible()) reload();
 }
 
 void RunsTab::reload_now() {
-    records_ = rl::scan_runs(data_root_(), extra_dirs_());
-    fill();
+    root_ = data_root_();
+    set_rows(find_rows(root_, extra_dirs_(), opened_()));
     start_void_status();
     if (on_rescanned) on_rescanned();
 }
@@ -335,8 +470,8 @@ void RunsTab::start_void_status() {
     if (!void_status) return;
     const int gen = ++void_gen_;
     std::vector<std::pair<std::string, std::string>> todo;     // (record path, density grid)
-    for (const auto& r : records_)
-        if (rl::void_candidate(r)) todo.emplace_back(r.path, rl::density_output(r));
+    for (const auto& r : rows_)
+        if (r.log && rl::void_candidate(*r.log)) todo.emplace_back(r.log->path, rl::density_output(*r.log));
     if (todo.empty()) return;
     const std::string cache = jobs::void_cache_dir();
     QPointer<RunsTab> self(this);
@@ -354,8 +489,8 @@ void RunsTab::start_void_status() {
     }).detach();
 }
 
-std::pair<std::string, std::string> RunsTab::void_state(const rl::RunRecord& r) const {
-    const auto it = void_states_.find(r.path);
+std::pair<std::string, std::string> RunsTab::void_state(const RunRow& r) const {
+    const auto it = r.log ? void_states_.find(r.log->path) : void_states_.end();
     return it == void_states_.end() ? std::pair<std::string, std::string>{} : it->second;
 }
 
@@ -363,24 +498,30 @@ void RunsTab::void_status_now() {
     ++void_gen_;
     void_states_.clear();
     const std::string cache = jobs::void_cache_dir();
-    for (const auto& r : records_)
-        if (rl::void_candidate(r)) void_states_[r.path] = void_state_of(rl::density_output(r), cache);
+    for (const auto& r : rows_)
+        if (r.log && rl::void_candidate(*r.log)) void_states_[r.log->path] = void_state_of(rl::density_output(*r.log), cache);
     fill();
 }
 
 void RunsTab::reload() {
     const int gen = ++generation_;
-    const std::string root = data_root_();
-    const auto dirs = extra_dirs_();
+    const std::string root = root_ = data_root_();
+    const auto dirs = extra_dirs_(), opened = opened_();
     QPointer<RunsTab> self(this);
-    std::thread([self, gen, root, dirs] {
-        auto recs = rl::scan_runs(root, dirs);
+    std::thread([self, gen, root, dirs, opened] {
+        std::vector<RunRow> rows;
+        bool missed = false;
+        {
+            const RememberedOnly known;
+            rows = find_rows(root, dirs, opened);
+            missed = known.missed();
+        }
         QMetaObject::invokeMethod(
             qApp,
-            [self, gen, recs = std::move(recs)]() mutable {
+            [self, gen, missed, rows = std::move(rows)]() mutable {
                 if (!self || gen != self->generation_) return;     // a newer scan's answer wins
-                self->records_ = std::move(recs);
-                self->fill();
+                if (missed) return self->reload_now();             // (a new snapshot: its header is read once, here)
+                self->set_rows(std::move(rows));
                 self->start_void_status();
                 if (self->on_rescanned) self->on_rescanned();
             },
@@ -388,100 +529,206 @@ void RunsTab::reload() {
     }).detach();
 }
 
-const rl::RunRecord* RunsTab::selected() const {
-    const auto rows = table_->selectionModel() ? table_->selectionModel()->selectedRows() : QModelIndexList{};
-    if (rows.isEmpty()) return nullptr;
-    const int k = rows.first().row();
-    return (k >= 0 && size_t(k) < rows_.size()) ? &records_[rows_[size_t(k)]] : nullptr;
+std::vector<const RunRow*> RunsTab::chosen() const {
+    std::vector<const RunRow*> out;
+    if (!table_->selectionModel()) return out;
+    for (int row = 0; row < table_->rowCount(); row++) {
+        const auto* it = table_->item(row, 0);
+        const size_t k = it ? size_t(it->data(kRow).toInt()) : rows_.size();
+        if (k < rows_.size() && table_->selectionModel()->isRowSelected(row)) out.push_back(&rows_[k]);
+    }
+    return out;
+}
+
+const RunRow* RunsTab::selected() const {
+    const auto rows = chosen();
+    return rows.size() == 1 ? rows.front() : nullptr;
+}
+
+std::vector<std::string> RunsTab::chosen_roots() const {
+    std::vector<std::string> out;
+    for (const RunRow* r : chosen()) out.push_back(r->root);
+    return out;
+}
+
+void RunsTab::set_rows(std::vector<RunRow> rows) {
+    const auto keep = chosen_roots();
+    const int at = table_->verticalScrollBar()->value();
+    table_->setRowCount(0);
+    rows_ = std::move(rows);
+    fill();
+    select(keep);
+    table_->verticalScrollBar()->setValue(at);
+}
+
+void RunsTab::show_rows_of(const RunsTab& other) {
+    void_states_ = other.void_states_;
+    root_ = other.root_;
+    set_rows(other.rows_);
+}
+
+void RunsTab::select(const std::vector<std::string>& roots) {
+    QItemSelection rows;
+    const QTableWidgetItem* first = nullptr;
+    for (int row = 0; row < table_->rowCount(); row++) {
+        const QTableWidgetItem* it = table_->item(row, 0);
+        if (std::find(roots.begin(), roots.end(), rows_[size_t(it->data(kRow).toInt())].root) == roots.end()) continue;
+        rows.select(table_->model()->index(row, 0), table_->model()->index(row, C_N - 1));
+        if (!first) first = it;
+    }
+    if (!first) return;
+    if (roots.size() == 1) table_->setCurrentCell(first->row(), 0);
+    table_->selectionModel()->select(rows, QItemSelectionModel::ClearAndSelect);
+    table_->scrollToItem(first);
 }
 
 void RunsTab::fill() {
-    const rl::RunRecord* keep = selected();
-    const std::string keep_path = keep ? keep->path : "";
+    const auto keep = chosen_roots();
     const std::string words = filter_->text().toStdString();
-    rows_.clear();
-    for (size_t k = 0; k < records_.size(); k++)
-        if (runs_match(records_[k], words, void_state(records_[k]).first)) rows_.push_back(k);
+    std::vector<size_t> shown;
+    for (size_t k = 0; k < rows_.size(); k++)
+        if (runs_match(rows_[k], words, void_state(rows_[k]).first, root_)) shown.push_back(k);
     table_->blockSignals(true);
+    table_->setSortingEnabled(false);
     table_->setRowCount(0);
-    int n_stale = 0;
-    table_->setRowCount(int(rows_.size()));
-    for (size_t row = 0; row < rows_.size(); row++) {
-        const auto& r = records_[rows_[row]];
-        const auto stale = rl::stale_reasons(r);
-        n_stale += !stale.empty();
-        std::string level;
-        auto cells = runs_row(r, &level);
+    table_->setRowCount(int(shown.size()));
+    int n_old = 0;
+    double bytes = 0;
+    std::set<std::string> sims;
+    for (size_t row = 0; row < shown.size(); row++) {
+        const RunRow& r = rows_[shown[row]];
+        n_old += r.state == RunState::out_of_date;
+        bytes += r.bytes();
+        sims.insert(r.text[C_SIM]);
         const auto [vstate, vwhy] = void_state(r);
-        cells.insert(cells.begin() + kVoidsColumn,
-                     !vstate.empty() ? void_text(vstate) : rl::void_candidate(r) && void_gen_ ? "\xE2\x80\xA6" : "");
-        for (size_t c = 0; c < cells.size(); c++) {
-            auto* it = new QTableWidgetItem(q(cells[c]));
-            if (int(c) == kVoidsColumn && !vstate.empty()) {
+        for (int c = 0; c < C_N; c++) {
+            auto* it = new Cell(q(c != C_VOIDS ? r.text[size_t(c)] : !vstate.empty() ? void_text(vstate)
+                                  : r.log && rl::void_candidate(*r.log) && void_gen_ ? "\xE2\x80\xA6" : ""));
+            if (r.key[size_t(c)]) it->setData(kKey, *r.key[size_t(c)]);
+            it->setData(kOrder, *r.key[C_SIM]);
+            it->setData(kRow, int(shown[row]));
+            if (c == C_BOX || c == C_PARTICLES || c == C_Z || c == C_SNAP || c == C_GRID || c == C_TIME || c == C_MEMORY || c == C_SIZE)
+                it->setTextAlignment(Qt::AlignRight | Qt::AlignVCenter);
+            if (c == C_VOIDS && !vstate.empty()) {
                 it->setForeground(QColor(vstate == "cached" ? "#2e7d32" : vstate == "stale" ? "#b26a00" : "gray"));
                 it->setToolTip(q(vwhy));
             }
-            if (c + 1 == cells.size()) {
-                it->setForeground(level_color(level));
-                if (!stale.empty()) {
-                    std::string tip;
-                    for (const auto& n : stale) tip += (tip.empty() ? "" : "\n") + n.second;
-                    it->setToolTip(q(tip));
-                }
+            if (c == C_STATUS && r.state) {
+                it->setForeground(QColor(kStates[int(*r.state)].colour));
+                it->setToolTip(q(r.notes));
             }
-            table_->setItem(int(row), int(c), it);
+            table_->setItem(int(row), c, it);
         }
     }
+    table_->setSortingEnabled(true);
     table_->blockSignals(false);
-    const size_t n = rows_.size();
-    summary_->setText(q(std::to_string(n) + " run" + (n != 1 ? "s" : "") +
-                        (n_stale ? " \xC2\xB7 " + std::to_string(n_stale) + " with outdated outputs" : "")));
-    for (size_t row = 0; row < rows_.size() && !keep_path.empty(); row++)
-        if (records_[rows_[row]].path == keep_path) table_->selectRow(int(row));
+    auto count = [](size_t n, const char* what) { return std::to_string(n) + " " + what + (n != 1 ? "s" : ""); };
+    summary_->setText(q(count(shown.size(), "run") + (shown.empty() ? "" : " \xC2\xB7 " + count(sims.size(), "simulation") + " \xC2\xB7 " + gb::disk(bytes)) +
+                        (n_old ? " \xC2\xB7 " + std::to_string(n_old) + " out of date" : "")));
+    select(keep);
     show_detail();
 }
 
 void RunsTab::show_detail() {
-    const rl::RunRecord* r = selected();
-    for (auto* b : {b_log_, b_load_, b_explore_, b_reveal_, b_trash_}) b->setEnabled(r != nullptr);
-    if (r) {        // (a run with a density grid: the map Explore opens on)
-        bool den = false;
-        for (const auto& p : r->outputs) {
-            const std::string n = std::filesystem::path(p).filename().generic_string();
-            den = den || (n.size() >= 6 && n.compare(n.size() - 6, 6, ".a_den") == 0) ||
-                  (n.size() >= 4 && n.compare(n.size() - 4, 4, ".den") == 0);
+    const RunRow* row = selected();
+    const rl::RunRecord* r = row && row->log ? &*row->log : nullptr;
+    b_log_->setEnabled(row && !row->log_path().empty());
+    b_load_->setEnabled(r);
+    b_trash_->setEnabled(r);
+    b_reveal_->setEnabled(row);
+    b_explore_->setEnabled(row && row->grids());
+    const auto rows = chosen();
+    b_missing_->setEnabled(std::any_of(rows.begin(), rows.end(), [this](const RunRow* x) {
+        return x->log && !missing_files(*x->log, void_state(*x).first).empty();
+    }));
+    detail_->setPlainText(row            ? q(runs_detail(*row, void_state(*row)))
+                          : rows.empty() ? QString("Select a run for its details")
+                                         : QString::number(rows.size()) + " runs selected");
+}
+
+void RunsTab::make_missing() {
+    struct Run {
+        rl::RunRecord record;
+        std::string title, root;
+        std::vector<MissingFile> missing;
+    };
+    std::vector<Run> todo;
+    std::vector<std::vector<MissingFile>> lists;
+    double free = std::numeric_limits<double>::infinity();
+    for (const RunRow* row : chosen()) {
+        if (!row->log) continue;
+        const rl::RunRecord& r = *row->log;
+        auto missing = missing_files(r, void_state(*row).first);
+        if (missing.empty()) continue;
+        std::string title = r.sim.empty() ? r.prefix : r.sim;
+        if (r.snap) title += " snapshot " + snap3(*r.snap);
+        if (!r.sim.empty()) title += " (" + r.prefix + ")";
+        const std::string root = rl::output_root(r);
+        free = std::min(free, disk_free_bytes(nearest_folder(root)));
+        lists.push_back(missing);
+        todo.push_back({r, title, root, std::move(missing)});
+    }
+    if (todo.empty() || !queue_job) return;
+    MissingFilesDialog dlg(todo.size() == 1 ? todo.front().title : std::to_string(todo.size()) + " runs", missing_files(lists), free, this);
+    if (dlg.exec() != QDialog::Accepted) return;
+    const auto ticked = dlg.ticked();
+    for (const Run& run : todo) {
+        const rl::RunRecord& r = run.record;
+        bool fields = false, coarse = false, bricks = false;
+        std::string extra;
+        for (const auto& m : run.missing) {
+            if (std::none_of(ticked.begin(), ticked.end(), [&m](const MissingFile& t) { return t.place() == m.place(); })) continue;
+            if (m.what == MissingFile::voids)
+                queue_job("voids", {{"data_root", root_},
+                                    {"sim", r.sim},
+                                    {"snap", *r.snap},
+                                    {"method", r.estimator()},
+                                    {"prefix", r.prefix},
+                                    {"density", rl::density_output(r)},
+                                    {"cache_dir", jobs::void_cache_dir()}});
+            fields |= m.what == MissingFile::mean_field;
+            if (m.what == MissingFile::extra_field) extra += (extra.empty() ? "" : " ") + m.option;
+            coarse |= m.what == MissingFile::coarse;
+            bricks |= m.what == MissingFile::bricks;
         }
-        b_explore_->setEnabled(den);
+        if (fields || !extra.empty()) {
+            rl::json::object spec{{"root", run.root}, {"title", run.title}};
+            if (!extra.empty()) spec["extra"] = extra;
+            if (!fields) spec["defaults"] = false;
+            queue_job("meanfield", spec);
+        }
+        if (coarse || bricks) {
+            rl::json::object spec{{"root", run.root}, {"title", run.title}};
+            if (!coarse) spec["coarse"] = false;
+            if (!bricks) spec["bricks"] = false;
+            queue_job("copies", spec);
+        }
     }
-    b_voids_->setEnabled(r != nullptr && rl::void_candidate(*r));
-    b_meanfield_->setEnabled(r != nullptr && rl::meanfield_candidate(*r));
-    b_copies_->setEnabled(r != nullptr && rl::copies_candidate(*r));
-    if (!r) {
-        detail_->setPlainText("Every run with a log on disk: TNG runs under the data root and custom-snapshot runs in "
-                              "their output folders. Select one for its details.");
-        return;
-    }
-    detail_->setPlainText(q(runs_detail(*r)));
+}
+
+void RunsTab::open_in_explore() {
+    if (const auto* r = selected(); r && r->grids() && on_explore) on_explore(r->root);
 }
 
 void RunsTab::open_log() {
-    if (const auto* r = selected()) QDesktopServices::openUrl(QUrl::fromLocalFile(q(r->path)));
+    if (const auto* r = selected(); r && !r->log_path().empty()) QDesktopServices::openUrl(QUrl::fromLocalFile(q(r->log_path())));
 }
 
 void RunsTab::reveal() {
     const auto* r = selected();
     if (!r) return;
 #ifdef __APPLE__
-    QProcess::startDetached("open", {"-R", q(r->path)});
+    const std::string file = r->grids() ? r->set->files.front().path : r->log_path();
+    QProcess::startDetached("open", {"-R", q(file)});
 #else
-    const auto k = r->path.rfind('/');
-    QDesktopServices::openUrl(QUrl::fromLocalFile(q(k == std::string::npos ? "." : r->path.substr(0, k))));
+    QDesktopServices::openUrl(QUrl::fromLocalFile(q(parent_of(r->root))));
 #endif
 }
 
 void RunsTab::trash() {
-    const auto* r = selected();
-    if (!r) return;
+    const RunRow* row = selected();
+    if (!row || !row->log) return;
+    const rl::RunRecord* r = &*row->log;
     // every log of the set, or a left-behind attempt log shows up as a failed run once the outputs are gone
     std::vector<std::string> files;
     struct stat st;
@@ -501,19 +748,28 @@ void RunsTab::trash() {
     }
     if (files.size() > 14) names += "\n\xE2\x80\xA6";
     char head[64];
-    std::snprintf(head, sizeof head, "%zu files (%.1f GB)", files.size(), total / 1e9);
+    std::snprintf(head, sizeof head, "%zu file%s (%s)", files.size(), files.size() == 1 ? "" : "s", gb::disk(total).c_str());
     const std::string dir = k == std::string::npos ? "." : r->path.substr(0, k);
     if (QMessageBox::question(this, "Move to Trash",
-                              q("Move these " + std::string(head) + " of " + r->prefix + " in\n" + dir +
+                              q("Move " + std::string(head) + " of " + r->prefix + " in\n" + dir +
                                 "\nto the Trash?\n\n" + names)) != QMessageBox::Yes)
         return;
     size_t failed = 0;
     for (const auto& f : files)
         if (QFile::exists(q(f)) && !QFile::moveToTrash(q(f))) failed++;
     if (on_message)
-        on_message("moved " + std::to_string(files.size() - failed) + " files to the Trash" +
+        on_message("Moved " + std::to_string(files.size() - failed) + (files.size() - failed == 1 ? " file" : " files") + " to the Trash" +
                    (failed ? "; " + std::to_string(failed) + " could not be moved" : ""));
     reload();
+}
+
+RunsWindow::RunsWindow(RunsTab* table, QWidget* parent) : QDialog(parent), table_(table) {
+    setWindowTitle("All runs");
+    auto* v = new QVBoxLayout(this);
+    v->setContentsMargins(0, 0, 0, 0);
+    v->addWidget(table);
+    const int room = screen() ? screen()->availableGeometry().width() * 95 / 100 : 1400;
+    resize(std::min(1400, room), 640);
 }
 
 }  // namespace lamina::app

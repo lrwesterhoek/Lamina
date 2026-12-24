@@ -6,7 +6,7 @@ import tempfile
 
 import numpy as np
 
-from dtfelib.cli import make_parser
+from dtfelib.cli import add_series_arg, grids_read, make_parser, no_grids, use_snaps
 from dtfelib.cli import snapshot_series
 from dtfelib import config
 from dtfelib import figures as style
@@ -14,7 +14,7 @@ from dtfelib import lamina
 
 style.apply()
 
-OUTPUT_DIR = config.figures_path('correlation')
+OUTPUT_DIR = config.figures_path('correlation', config.SIMULATION)
 
 N_EVAL = config.CORRELATION_N_EVAL
 MIN_PAIRS = config.CORRELATION_MIN_PAIRS
@@ -80,11 +80,11 @@ def process_snapshot(snapshot, redshift, args):
                 t = correlation_table(snapshot, args, str(Path(work) / "correlation.h5"))
             except RuntimeError as e:
                 if "valid shape marks" in str(e):
-                    print(f"\nsnapshot {snapshot}: Warning: {e}; skipping")
+                    print(f"\n  snapshot {snapshot}: left out: {e}")
                     return False
                 raise
     except FileNotFoundError:
-        print(f"  skipping snapshot {snapshot} (no {args.method} fields)")
+        print(f"  snapshot {snapshot}: {no_grids(args.method)}, left out")
         return None
     except Exception as e:
         print(f"  Error processing snapshot {snapshot}: {e}")
@@ -94,7 +94,7 @@ def process_snapshot(snapshot, redshift, args):
     z = t.get('@redshift')
     redshift = float(z) if z is not None and np.isfinite(z) else redshift
     if redshift is None:
-        print(f"\nskipping snapshot {snapshot} (unknown redshift)")
+        print(f"\n  snapshot {snapshot}: redshift not known, left out")
         return None
     print(f"\nProcessing snapshot {snapshot} (z={redshift:.2f})")
     output_dir = Path(OUTPUT_DIR) / f"snapshot_{snapshot}_z{redshift:.2f}"
@@ -103,9 +103,7 @@ def process_snapshot(snapshot, redshift, args):
     try:
         n, n_pairs, n_masked = t['@n_voids'], t['@n_pairs'], t['@n_masked']
         r_eval = t['r']
-        print(f"  Sample: {n} voids (full catalog, BBKS validity cuts)")
-        print(f"  Pairs: {n_pairs}; windows: {len(r_eval)} "
-              f"({n_masked} masked, < {t['@min_pairs']} pairs)")
+        print(f"  {n} voids, {n_pairs} pairs, {n_masked} of {len(r_eval)} separations left out (< {t['@min_pairs']} pairs)")
 
         ylim_sym = (-config.CORRELATION_YLIM, config.CORRELATION_YLIM)
         ylim_m = (1.0 - config.CORRELATION_M_YLIM,
@@ -145,7 +143,6 @@ def process_snapshot(snapshot, redshift, args):
         (output_dir / f'analysis_summary_snap{snapshot}_z{redshift:.2f}.txt'
          ).write_text('\n'.join(lines) + '\n')
 
-        print(f"  Output saved to: {output_dir}")
         return True
 
     except Exception as e:
@@ -157,17 +154,16 @@ def process_snapshot(snapshot, redshift, args):
 
 def main():
     parser = make_parser(
-        "Marked correlation analysis (BBKS marks, permutation null bands).", snap_default=None,
-        snap_help=("process only this snapshot "
-                   "(default: all snapshots in the config table)"))
+        "Correlation of the void shapes with their distance.", snap_default=None,
+        snap_help="only this snapshot (default: all)")
+    add_series_arg(parser)
     args = parser.parse_args()
+    use_snaps(args)
+    global OUTPUT_DIR
+    OUTPUT_DIR = config.figures_path('correlation', args.sim, grids_read(args))
 
     items = snapshot_series(args) if args.snap is not None else config.snapshot_items()
 
-    print("Marked correlation analysis (BBKS marks, permutation null bands)")
-    print(f"Output directory: {OUTPUT_DIR}")
-    print(f"Processing {len(items)} snapshots "
-          f"(sim {args.sim}, method {args.method})")
     Path(OUTPUT_DIR).mkdir(parents=True, exist_ok=True)
 
     processed, skipped, failed = 0, 0, []
@@ -180,9 +176,7 @@ def main():
         else:
             failed.append((snapshot, redshift))
 
-    print(f"\n{'=' * 60}")
-    print(f"Successfully processed: {processed}/"
-          f"{len(items)} snapshots ({skipped} skipped)")
+    print(f"\nCompleted: {processed}/{len(items)} snapshots processed" + (f", {skipped} left out" if skipped else ""))
     for snapshot, redshift in failed:
         print(f"  FAILED: snapshot {snapshot} (z={redshift:.2f})")
     print(f"Output saved to: {OUTPUT_DIR}/")

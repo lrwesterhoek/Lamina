@@ -1,0 +1,169 @@
+/* A run's binary output files, written plane by plane (x slowest) while it computes, so that no grid is ever in memory whole: the sweep of
+   standard DTFE (dtfe/std_sweep_run.cc) and the lattice run of PS-DTFE (dtfe/ps_lattice_run.cc). Included after define.h, message.h and
+   user_options.h. */
+
+#ifndef OUTPUT_PLANES_HEADER
+#define OUTPUT_PLANES_HEADER
+
+#include <algorithm>
+#include <atomic>
+#include <cerrno>
+#include <cstdio>
+#include <cstring>
+#include <fcntl.h>
+#include <mutex>
+#include <string>
+#include <vector>
+
+#include "env_knobs.h"
+#include "output_staging.h"
+
+// Whether a run writes its files so: where the caller wants the files and not the grids (main.cpp), and their folder is there (a run
+// whose folder is not waits for it at its end: output_staging.h). LAMINA_SWEEP_WRITE=0: never
+inline bool outputPlanesWanted(User_options const &u)
+{
+    if ( not u.outputsAsMade or u.outputFileType != 101 or u.outputFilename.empty() or Env::integer( "LAMINA_SWEEP_WRITE", 1 ) == 0 ) return false;
+    static bool const there = outputStageDirWritable( outputStageDirOf( u.outputFilename ) );      // (one answer for the plan and the run)
+    return there;
+}
+
+// The run's output files in the making: '<file>.unfinished.<pid>', made whole by writes of planes in any order
+struct OutputPlanes
+{
+    struct File { std::string name, what, path; int fd = -1; size_t bytes = 0; };   // (bytes: of a cell)
+    std::vector<File> file;
+    std::mutex m;
+    std::string error;                    // the first write that failed
+    std::atomic<bool> failed{ false };
+    size_t plane = 0, planes = 0;         // cells of a plane, and their number
+
+    ~OutputPlanes() { drop(); }
+    void add(std::string const &name, std::string const &what, size_t const bytes)
+    {
+        File f;
+        f.name = name; f.what = what; f.bytes = bytes;
+        file.push_back( f );
+    }
+    bool open()
+    {
+        for (File &f : file)
+        {
+            f.path = outputStageUnfinished( f.name );
+            f.fd = ::open( f.path.c_str(), O_RDWR | O_CREAT | O_TRUNC, 0644 );
+            if ( f.fd < 0 ) { drop(); return false; }
+        }
+        return true;
+    }
+    // file k is not wanted after all
+    void leaveOut(size_t const k)
+    {
+        if ( file[k].fd >= 0 ) { ::close( file[k].fd ); std::remove( file[k].path.c_str() ); }
+        file.erase( file.begin() + long( k ) );
+    }
+    void drop()
+    {
+        for (File &f : file)
+            if ( f.fd >= 0 ) { ::close( f.fd ); std::remove( f.path.c_str() ); f.fd = -1; }
+    }
+    void stopOnError()          // (throwError ends the program without another word: no half files stay behind)
+    {
+        if ( error.empty() ) return;
+        for (File &f : file) { if ( f.fd >= 0 ) ::close( f.fd ); f.fd = -1; std::remove( f.path.c_str() ); }
+        throwError( error, "." );
+    }
+    void fail(File const &f)
+    {
+        std::lock_guard<std::mutex> const lock( m );
+        failed = true;
+        if ( error.empty() ) error = "the output file '" + f.path + "' could not be written: " + std::strerror( errno );
+    }
+    // the row of plane u that starts at cell 'from' of it: 'n' cells
+    void write(size_t const k, size_t const u, size_t const from, size_t const n, void const *const data)
+    {
+        File &f = file[k];
+        char const *p = static_cast<char const*>( data );
+        size_t left = n * f.bytes, at = ( u * plane + from ) * f.bytes;
+        while ( left )
+        {
+            ssize_t const w = ::pwrite( f.fd, p, std::min( left, size_t( 1 ) << 26 ), off_t( at ) );
+            if ( w < 0 and errno == EINTR ) continue;
+            if ( w <= 0 ) { fail( f ); return; }
+            p += w; at += size_t( w ); left -= size_t( w );
+        }
+    }
+    void addTo(size_t const k, size_t const u, size_t const from, size_t const n, float const *const data)
+    {
+        File &f = file[k];
+        std::vector<float> there( n * f.bytes / sizeof( float ) );
+        char *p = reinterpret_cast<char*>( there.data() );
+        size_t left = n * f.bytes, at = ( u * plane + from ) * f.bytes;
+        while ( left )
+        {
+            ssize_t const got = ::pread( f.fd, p, left, off_t( at ) );
+            if ( got < 0 and errno == EINTR ) continue;
+            if ( got <= 0 ) { fail( f ); return; }
+            p += got; at += size_t( got ); left -= size_t( got );
+        }
+        for (size_t i = 0; i < there.size(); ++i) there[i] += data[i];
+        write( k, u, from, n, there.data() );
+    }
+    // whole: each under the name that the run's outputs are put in place from (output_staging.h). An output folder that went away
+    // in the meantime gets them back from the open files, in the rescue folder
+    void finish(User_options const &u)
+    {
+        stopOnError();
+#ifdef _WIN32
+        for (File &f : file) { if ( ::close( f.fd ) != 0 ) fail( f ); f.fd = -1; }       // (an open file has a name for good there)
+        stopOnError();
+#endif
+        std::vector<char> named( file.size(), 0 );
+        for (size_t k = 0; k < file.size(); ++k)      // (from here on a run that is killed leaves files that nobody removes)
+            named[k] = lamina_rename( file[k].path.c_str(), outputStagePartOf( file[k].name ).c_str() ) == 0;
+        outputStageBegin( u.outputFilename );
+        MESSAGE::Message message( u.verboseLevel );
+        for (size_t k = 0; k < file.size(); ++k)
+        {
+            File &f = file[k];
+            message << "Writing the " << f.what << " to the binary file '" << f.name << "' ...  ";
+            std::string const from = named[k] ? outputStagePartOf( f.name ) : f.path, to = outputStagePath( f.name );
+            if ( from != to and lamina_rename( from.c_str(), to.c_str() ) != 0 and not copy( f, from, to ) )
+                throwError( "The finished output '" + from + "' could not be put into '" + to + "': " + std::strerror( errno )
+                            + ". It is whole: once its folder is back, and before another run of this name, move it to '" + f.name + "'." );
+            if ( f.fd >= 0 and ::close( f.fd ) != 0 ) { f.fd = -1; fail( f ); throwError( error, "." ); }
+            f.fd = -1;
+            message << "Done.\n";
+        }
+        message << MESSAGE::Flush;
+    }
+    // the file's bytes, from its open descriptor where there is one, to another disk
+    bool copy(File const &f, std::string const &from, std::string const &to)
+    {
+        int const in = f.fd >= 0 ? f.fd : ::open( from.c_str(), O_RDONLY ), out = in < 0 ? -1 : ::open( to.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0644 );
+        std::vector<char> part( out < 0 ? 0 : size_t( 1 ) << 24 );
+        size_t const all = planes * plane * f.bytes;
+        size_t at = 0;
+        bool good = out >= 0;
+        while ( good and at < all )
+        {
+            ssize_t const got = ::pread( in, part.data(), std::min( part.size(), all - at ), off_t( at ) );
+            if ( got < 0 and errno == EINTR ) continue;
+            if ( got == 0 ) errno = EIO;
+            good = got > 0;
+            for (ssize_t done = 0; good and done < got; )
+            {
+                ssize_t const w = ::pwrite( out, part.data() + done, size_t( got - done ), off_t( at ) + off_t( done ) );
+                if ( w < 0 and errno == EINTR ) continue;
+                good = w > 0;
+                done += good ? w : 0;
+            }
+            at += good ? size_t( got ) : 0;
+        }
+        int const why = errno;
+        if ( out >= 0 ) { good = ::close( out ) == 0 and good; if ( not good ) std::remove( to.c_str() ); }
+        if ( f.fd < 0 and in >= 0 ) ::close( in );
+        if ( not good ) errno = why;
+        return good;
+    }
+};
+
+#endif

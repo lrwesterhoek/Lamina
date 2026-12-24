@@ -37,7 +37,14 @@ bool is_curl_field(const std::string& name);
 bool is_vector_field(const std::string& name);
 bool log_default_name(const std::string& name);           // LOG_DEFAULT
 bool diverging_name(const std::string& name);             // DIVERGING
+std::string component_text(const std::string& component);     // as the menus say it
 std::string component_suffix(const std::string& component);
+// A map of 'caustic_class' shows one part of a cell's flags (src/CGAL_triangulation/ps_caustic_class.h): "class", how many
+// axes have collapsed at most; "umbilic", "cusp", "swallowtail", 1 where flagged, else 0. NaN: a cell without a class
+bool is_class_part(const std::string& component);
+double class_part(double flags, const std::string& component);
+std::string class_cmap(const std::string& component, int dim);   // its colours (named_colours); "" for any other component
+std::string class_words(double value, const std::string& component, int dim);   // "axes collapsed: 2 (filament)"
 std::string colourbar_label(const std::string& label, const std::string& field, const std::string& component, bool log);
 inline constexpr const char* kPsPrefix = "ps_output";
 inline constexpr const char* kDtfePrefix = "output";
@@ -86,6 +93,7 @@ public:
     int ncomp(const std::string& name) const;
     std::vector<double> lo() const;                       // three entries
     std::vector<double> length() const;                   // three entries (a 2D grid's z: 0; no box: cell units)
+    bool is_ps() const;                                   // PS-DTFE's grids (else standard DTFE's)
     std::string estimator_label() const;                  // 'PS-DTFE' | 'DTFE'
     std::string type_label() const;
     std::string mean_field_reason() const;                // '' when the mean field can be computed
@@ -114,7 +122,8 @@ public:
     std::optional<json::object> sidecar() const;
 
 private:
-    mutable std::optional<std::string> estimator_, mf_reason_, scalar_ds_;
+    mutable std::optional<bool> ps_;
+    mutable std::optional<std::string> mf_reason_, scalar_ds_;
     mutable std::optional<std::pair<double, std::string>> scalar_units_;
     mutable std::optional<std::optional<double>> hubble_, header_h_;
     mutable std::optional<std::vector<std::pair<std::string, int>>> derived_;
@@ -127,9 +136,11 @@ std::optional<double> header_value(const std::string& file, const std::string& a
 std::optional<Box> custom_box(const json::object& settings);
 std::optional<double> custom_redshift(const json::object& settings);
 // the first menu's entries of outputs without a simulation (explore.py GROUP_CUSTOM, GROUP_OPENED)
-inline constexpr const char* kGroupCustom = "Custom snapshots";
+inline constexpr const char* kGroupCustom = "Own files";
 inline constexpr const char* kGroupOpened = "Opened files";
-inline constexpr const char* kCustomFolder = "Custom";      // in the data root: the grids of the user's own snapshots
+inline constexpr const char* kLog10 = "log₁₀ ";              // before the label of values drawn as their logarithm
+inline constexpr const char* kCancelled = "cancelled";      // what a job that was cancelled throws
+inline constexpr const char* kKilled = "stopped by the system: most likely out of memory";      // a program ended by SIGKILL
 // the first menu's entry an output belongs to: its simulation, else its group (opened by hand), else the custom snapshots
 std::string output_group(const OutputSet& o);
 // Open Output (explore._open_other, extended: Luuk's choice of 16 Dec): the output a file belongs to -- any of its grid
@@ -140,7 +151,7 @@ std::vector<std::string> output_roots_in(const std::string& folder);
 // an output opened by hand: its sidecar's box, redshift and dimension (titled 'opened · <dir>/<prefix>'); falsy when no
 // grid next to it can be read
 std::shared_ptr<OutputSet> opened_output(const std::string& root);
-// "PS-DTFE", "PS-DTFE, curved cells", "DTFE": how the grids were made, for the table of all runs
+// "PS-DTFE", "PS-DTFE, curved cells", "Standard DTFE": how the grids were made, for the table of all runs
 std::string method_label(const OutputSet& o);
 int64_t output_bytes(const OutputSet& o);                 // of its grid files
 double output_date(const OutputSet& o);                   // when the first one was written, seconds since 1970 (0: gone)

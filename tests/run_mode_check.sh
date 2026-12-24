@@ -552,8 +552,8 @@ else
         check "G8 an all-GPU run: its GPU snapshot once (once ${Oa:-?} B of the partition's ${Pa:-?} B, below the mixed run's ${O8:-?} B, which holds the lock holder's grids too) (exit $r3)" $?
         if [ "${O8:-0}" -gt 0 ] 2>/dev/null; then
             # the budget the start check compares: own + reserve + (floor + 1) lanes + the once part once
-            B_IN="$(awk -v p="$P8" -v o="$O8" -v r="$R8" -v own="$OWN8" 'BEGIN { printf "%.6f", ( own*1e9 + r + 2*(p-o) + 1.5*o ) / 1e9 }')"
-            B_OUT="$(awk -v p="$P8" -v o="$O8" -v r="$R8" -v own="$OWN8" 'BEGIN { printf "%.6f", ( own*1e9 + r + 2*(p-o) + 0.5*o ) / 1e9 }')"
+            B_IN="$(awk -v p="$P8" -v o="$O8" -v r="$R8" -v own="$OWN8" 'BEGIN { printf "%.6f", ( own*1073741824 + r + 2*(p-o) + 1.5*o ) / 1073741824 }')"
+            B_OUT="$(awk -v p="$P8" -v o="$O8" -v r="$R8" -v own="$OWN8" 'BEGIN { printf "%.6f", ( own*1073741824 + r + 2*(p-o) + 0.5*o ) / 1073741824 }')"
             RUN_ENV=("${E8[@]}" LAMINA_MEM_BUDGET_GB="$B_IN")
             go "$TMP/G8_in" "$PS" "${A8[@]}" "${G8[@]}" --gpu-share 0.5; r4=$?
             RUN_ENV=("${E8[@]}" LAMINA_MEM_BUDGET_GB="$B_OUT")
@@ -565,7 +565,7 @@ else
             awk -v p="${Pi:-x}" -v o="${Oi:-x}" -v r="${Ri:-x}" -v own="${OWNi:-x}" -v b="$B_IN" \
                 -v p2="${Po:-x}" -v o2="${Oo:-x}" -v r2="${Ro:-x}" -v own2="${OWNo:-x}" -v b2="$B_OUT" 'BEGIN {
                     if ( ( p o r own p2 o2 r2 own2 ) !~ /^[0-9.]+$/ ) exit 1
-                    exit ( own*1e9 + r + 2*(p-o) + o <= b*1e9 && own2*1e9 + r2 + 2*(p2-o2) + o2 > b2*1e9 ) ? 0 : 1 }'
+                    exit ( own*1073741824 + r + 2*(p-o) + o <= b*1073741824 && own2*1073741824 + r2 + 2*(p2-o2) + o2 > b2*1073741824 ) ? 0 : 1 }'
             check "G8 each budget on its side of that run's own start total (own ${OWNi:-?} and ${OWNo:-?} GB, the first run's ${OWN8:-?}; the two checks below rest on this)" $?
             MOi="$(most_of "$TMP/G8_in.log")"
             [ "$r4" = 0 ] && has "$TMP/G8_in.log" "$STARTED" && ! has "$TMP/G8_in.log" "$NOT_STARTED" && same "$TMP/G8_ref" "$TMP/G8_in" \
@@ -577,7 +577,7 @@ else
             PRi="$(pred_of "$TMP/G8_in.log")"; PRo="$(pred_of "$TMP/G8_out.log")"
             awk -v a="${PRi:-x}" -v b="${PRo:-x}" -v m="${MOi:-x}" -v p="$P8" -v o="$O8" 'BEGIN {
                     if ( ( a b m ) !~ /^[0-9.]+$/ || m < 2 ) exit 1
-                    d = ( a - b ) - ( m - 1 ) * ( p - o ) / 1e9
+                    d = ( a - b ) - ( m - 1 ) * ( p - o ) / 1073741824
                     exit ( d < 0.015 && d > -0.015 ) ? 0 : 1 }'
             check "G8 the summary predicts ${PRi:-?} GB with ${MOi:-?} in flight against ${PRo:-?} GB at the plan's 1: a lane for each partition beyond the plan's" $?
         else

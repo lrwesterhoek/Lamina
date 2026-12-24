@@ -1,6 +1,6 @@
 // lamina meanfield: the mean-field velocity derivatives of PS-DTFE outputs, each field written once for the whole grid
 // as its own file, so the launcher's Explore and the analysis tools read them as any grid and never compute them from
-// the velocity. A PS-DTFE run writes them after its grids (MEAN_FIELD_GRIDS=1, the default); this command writes them
+// the velocity. A PS-DTFE run writes them after its grids, those its FIELDS name (MEAN_FIELD_GRIDS=1, the default); this command writes them
 // for older outputs.
 //
 // Each argument is an output '<snapshot dir>/<prefix>'. Beside its '<prefix>.a_vel' it writes, in the velocity grid's
@@ -43,6 +43,7 @@
 #include <iostream>
 #include <map>
 #include <memory>
+#include <sstream>
 #include <string>
 #include <utility>
 #include <vector>
@@ -60,6 +61,7 @@
 #include "theory.h"
 #include "tools.h"
 #include "util.h"
+#include "../gb_units.h"
 
 namespace lamina {
 
@@ -582,8 +584,8 @@ std::string run_gradient_grid(const FieldSet& fset, const std::string& est, int 
 }
 
 // One output's grids (or why not); one line of what was done. Throws (exit 1) when memory or disk do not suffice.
-// 'extras': the optional fields wanted (extra_fields' names); 'defaults': the default four for a PS-DTFE run.
-std::string write_output(const std::string& root_in, const std::string& stage_dir, bool force, bool defaults,
+// 'wanted': those of the default four, for a PS-DTFE run; 'extras': the optional fields wanted (extra_fields' names).
+std::string write_output(const std::string& root_in, const std::string& stage_dir, bool force, const std::vector<std::string>& wanted,
                          const std::vector<std::string>& extras) {
     const std::string root = py_path(root_in);
     const std::string est = output_estimator(root);
@@ -594,18 +596,18 @@ std::string write_output(const std::string& root_in, const std::string& stage_di
     // output from before FIELDS asked for the vorticity and gradient), so Explore never computes one
     std::string skip;
     std::vector<std::string> run_wrote;
-    if (defaults) {
+    if (!wanted.empty()) {
         if (est != "ps") {
             skip = "standard DTFE stores the mean field itself";
         } else if (fset.face_gradient()) {
-            for (const auto& [nm, _] : written_fields())
+            for (const auto& nm : wanted)
                 if (fset.has(nm)) run_wrote.push_back(nm);
-            if (run_wrote.size() == written_fields().size())
+            if (run_wrote.size() == wanted.size())
                 skip = "this run stored the mean field itself (the face gradient)";
         }
     }
-    const bool want_defaults = defaults && skip.empty();
-    if (!want_defaults && extras.empty()) return root + ": " + (skip.empty() ? "no fields asked for" : skip) + ": nothing to do";
+    const std::vector<std::string> now = skip.empty() ? wanted : std::vector<std::string>{};
+    if (now.empty() && extras.empty()) return root + ": " + (skip.empty() ? "no fields asked for" : skip) + ": nothing to do";
     if (!fset.has("velocity")) return root + ": no velocity grid";
     const std::string vel = fset.field_path("velocity");
     const size_t n = size_t(fset.grid_n());
@@ -639,9 +641,7 @@ std::string write_output(const std::string& root_in, const std::string& stage_di
         for (auto it = have.begin(); it != have.end();) {
             const std::string& nm = it->first;
             const bool wanted = listed_in(extras, nm) ||
-                                (want_defaults && !listed_in(run_wrote, nm) &&
-                                 std::any_of(mean_field_defaults().begin(), mean_field_defaults().end(),
-                                             [&](const auto& d) { return d.first == nm; }));
+                                (listed_in(now, nm) && !listed_in(run_wrote, nm));
             if (wanted && gradient_family(nm) && !listed_in(made_from_grad, nm)) {
                 remade.push_back(nm);
                 it = have.erase(it);
@@ -649,7 +649,7 @@ std::string write_output(const std::string& root_in, const std::string& stage_di
                 ++it;
             }
         }
-    const MeanFieldWork work = mean_field_work(want_defaults, run_wrote, extras, have);
+    const MeanFieldWork work = mean_field_work(now, run_wrote, extras, have);
     const std::vector<std::string>&grad_names = work.grad_names, &helm_names = work.helm_names,
                                   &den_names = work.den_names;
     const int comps = work.comps;
@@ -685,8 +685,8 @@ std::string write_output(const std::string& root_in, const std::string& stage_di
     if (avail <= 0) avail = physical_memory_bytes();
     char b[256];
     if (peak > avail) {
-        std::snprintf(b, sizeof b, ": needs about %.1f GB of memory and %.1f GB is available (close the launcher's "
-                      "Explore, or other programs)", peak / 1e9, avail / 1e9);
+        std::snprintf(b, sizeof b, ": needs about %.1f GB of memory and %.1f GB is available (close Lamina's "
+                      "Explore, or other programs)", peak / gb::kMemory, avail / gb::kMemory);
         throw std::runtime_error(root + b);
     }
     // the stage: one output's components (mean_field_work)
@@ -694,14 +694,12 @@ std::string write_output(const std::string& root_in, const std::string& stage_di
     const std::string stage = stage_dir.empty() ? fs::temp_directory_path().generic_string() : stage_dir;
     const double staged = double(staged_cubes) * cube;
     if (staged > 0 && disk_free_bytes(stage) < staged + 1e9) {
-        std::snprintf(b, sizeof b, " needs %.1f GB free (--stage-dir)", staged / 1e9);
-        throw std::runtime_error(root + ": the stage folder " + stage + b);
+        throw std::runtime_error(root + ": the stage folder " + stage + " needs " + gb::disk(staged) + " free (--stage-dir)");
     }
     const double written = double(comps) * cube;
     const std::string dir = fs::path(vel).parent_path().generic_string();
     if (disk_free_bytes(dir) < written + 1e9) {
-        std::snprintf(b, sizeof b, " needs %.1f GB free", written / 1e9);
-        throw std::runtime_error(root + ": " + dir + b);
+        throw std::runtime_error(root + ": " + dir + " needs " + gb::disk(written) + " free");
     }
     MeanFieldCosmo cosmo{};
     if (!den_names.empty()) {
@@ -769,7 +767,7 @@ std::string write_output(const std::string& root_in, const std::string& stage_di
         total += double(fs::file_size(paths.at(nm)));
         list += (list.empty() ? "" : ", ") + fs::path(paths.at(nm)).filename().generic_string();
     }
-    std::snprintf(b, sizeof b, " (%.1f GB) in %.0f s", total / 1e9, now_s() - t0);
+    std::snprintf(b, sizeof b, " (%s) in %.0f s", gb::disk(total).c_str(), now_s() - t0);
     std::string from;
     if (!run_grad.empty() && !grad_names.empty()) {
         from = "the gradient family from the run's own " + fs::path(run_grad).filename().generic_string();
@@ -788,28 +786,19 @@ std::string write_output(const std::string& root_in, const std::string& stage_di
 
 int run_meanfield(int argc, char** argv) {
     std::vector<std::string> outputs;
-    std::string stage_dir, extra;
+    std::string stage_dir, extra, fields;
     bool force = false, no_defaults = false;
     po::options_description opts(
         "lamina meanfield <output>... [options]\n\n"
-        "The mean-field velocity divergence, shear, vorticity and gradient of PS-DTFE outputs, each written once for "
-        "the whole grid in the velocity grid's precision beside it ('<prefix>.a_velDivMean', '.a_velShearMean', "
-        "'.a_velVortMean', '.a_velGradMean', then their record in '<prefix>.manifest.json'); a PS-DTFE run writes them itself "
-        "(MEAN_FIELD_GRIDS). With --extra also the optional fields (any output, standard DTFE too; MEAN_FIELD_EXTRA): "
-        "potential ('.a_phi', (km/s)^2), qcriterion ('.a_velQ'), helicity ('.a_velHelicity'), helmholtz (the "
-        "velocity's curl-free and rotational parts '.a_velCurlFree', '.a_velRot'), tidal ('.a_tidal', xx xy xz yy yz "
-        "zz), acceleration ('.a_accel', -grad phi), velocity_linear ('.a_velLin', -a H f grad nabla^-2 delta, km/s), "
-        "momentum ('.a_momentum', rho/rho_bar v) and density_gradient ('.a_denGrad', 1/Mpc). The gradient's fields "
-        "(the four, qcriterion, helicity) come from the run's own '.a_velGrad' where the output holds one of the mean "
-        "flow (standard DTFE, a face-gradient PS run), else from the velocity's spectral derivative. The momentum and the "
-        "density gradient a run deposited itself (exact cell averages: 'momentum_a', 'densityGradient_a', which lamina "
-        "run adds for MEAN_FIELD_EXTRA where the deposit is exact and on the CPU) are kept as it wrote them. Each output is "
-        "'<snapshot dir>/<prefix>', e.g. .../snapdir_099/ps_output1024.\n\nOptions");
+        "The divergence, shear, vorticity and gradient of a PS-DTFE output's mean velocity, written beside its grids. With "
+        "--extra also the potential, qcriterion, helicity, helmholtz, tidal, acceleration, velocity_linear, momentum and "
+        "density_gradient fields, of standard DTFE too. <output> is '<folder>/<prefix>'.\n\n"
+        "Options");
     opts.add_options()("help,h", "this help")
         ("extra", po::value(&extra), "the optional fields to write too, space- or comma-separated (or all)")
+        ("fields", po::value(&fields), "write only these of the default four, space- or comma-separated")
         ("no-defaults", po::bool_switch(&no_defaults), "write only the --extra fields, not the default four")
-        ("stage-dir", po::value(&stage_dir), "where an optional field's components wait while it is written (default: "
-                                              "the temporary folder)")
+        ("stage-dir", po::value(&stage_dir), "where a field waits while it is written (default: the temporary folder)")
         ("force", po::bool_switch(&force), "write grids that are up to date again");
     po::options_description hidden;
     hidden.add_options()("outputs", po::value(&outputs)->multitoken());
@@ -823,9 +812,19 @@ int run_meanfield(int argc, char** argv) {
         std::cout << opts << std::endl;
         return vm.count("help") ? 0 : 2;
     }
-    std::vector<std::string> extras;
+    std::vector<std::string> extras, wanted = mean_field_wanted();
     try {
         extras = extra_fields_of(extra);
+        if (vm.count("fields")) {
+            std::replace(fields.begin(), fields.end(), ',', ' ');
+            std::istringstream in(fields);
+            std::vector<std::string> names;
+            for (std::string f; in >> f;) names.push_back(f);
+            wanted = mean_field_wanted(names);
+            for (const auto& f : names)
+                if (mean_field_wanted({f}).empty()) throw std::runtime_error("unknown field '" + f + "' (divergence, shear, vorticity, gradient)");
+        }
+        if (no_defaults) wanted.clear();
     } catch (const std::exception& e) {
         std::cerr << "lamina meanfield: " << e.what() << std::endl;
         return 2;
@@ -833,7 +832,7 @@ int run_meanfield(int argc, char** argv) {
     fftw_threads(omp_get_max_threads());
     for (const auto& root : outputs) {
         try {
-            std::cout << write_output(root, stage_dir, force, !no_defaults, extras) << std::endl;
+            std::cout << write_output(root, stage_dir, force, wanted, extras) << std::endl;
         } catch (const std::exception& e) {
             std::cerr << e.what() << std::endl;
             return 1;

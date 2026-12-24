@@ -60,13 +60,11 @@ static bool readSnapshotStraight(std::vector<Particle_data> *p, User_options *us
 #ifdef PHASE_SPACE
     c.id = c.add( { "ParticleIDs" }, 0, H5T_NATIVE_UINT64 );
     InitialPositions initial;
-    if ( snapshotHas( segs, "InitialCoordinates" ) )
+    bool const own = snapshotHas( segs, "InitialCoordinates" );
+    u.sayInitialPositions( own );
+    if ( own )
     {
         c.lag = c.add( { "InitialCoordinates" }, NO_DIM, h5Real() );
-        // the snapshot's dataset was used although an IC file was named (the header names it): say that the file was not read
-        if ( not u.lagrangianInputFilename.empty() )
-            message << "\t Lagrangian positions: the snapshot's 'InitialCoordinates'; '" << u.lagrangianInputFilename
-                    << "' (--ps-lagrangian-input) was not read\n" << MESSAGE::Flush;
     }
     else
     {

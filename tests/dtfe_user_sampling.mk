@@ -14,5 +14,5 @@ ifeq ($(UNAME_S),Darwin)
         USER_SAMPLING_SYSROOT := -isysroot $(USER_SAMPLING_SDK)
     endif
 endif
-$(USER_SAMPLING_BIN): $(ROOT)/tests/dtfe_user_sampling.cpp
+$(USER_SAMPLING_BIN): $(ROOT)/tests/dtfe_user_sampling.cpp $(LIBRARY_HEADERS)
 	$(CC) $(COMPILE_FLAGS) $(USER_SAMPLING_SYSROOT) $(INCLUDES) $< $(LIBS) -Wl,-rpath,$(abspath $(ROOT)) -o $@

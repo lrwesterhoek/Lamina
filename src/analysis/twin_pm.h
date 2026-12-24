@@ -5,11 +5,11 @@
 #pragma once
 
 #include <filesystem>
-#include <functional>
 #include <string>
 #include <vector>
 
 #include "expansion.h"
+#include "run_lines.h"
 
 namespace lamina {
 
@@ -32,6 +32,7 @@ struct PmRun {
     double a_lin = 0.1;             // steps uniform in log a before this scale factor, uniform in a after it
     std::vector<double> out_a;      // output scale factors (past 1: the future)
     int threads = 0;                // 0: the hardware threads
+    double memory_gb = 0.;          // the memory to plan with (0: this computer's)
     // the state (24 bytes a particle) in one file, replaced as the run goes on and removed when it finishes. On a disk
     // without room for two, the old one stays until the run stops at stop_after, and then makes room for the new
     std::filesystem::path restart_file;   // empty: none
@@ -56,8 +57,11 @@ PmRestart read_pm_restart(const std::filesystem::path& file);
 // the mesh: a whole number of cells (the factor, rounded) per particle spacing
 int pm_mesh_size(double factor, int particles);
 // GB: the mesh and the force's buffers (pm_force.h; they grow with the threads), 24 bytes a particle (displacement,
-// momentum), 0.15 GB whatever the size
+// momentum), 0.15 GB whatever the size. Where 12 bytes a particle more leave it within 65% of the memory, a run holds the
+// momenta twice while it writes an output or a restart file (run_pm).
 double pm_memory_gb(double n3, int mesh, int threads);
+// GB: monofonIC, which makes the initial conditions of a twin of n3 particles (its peak at 910^3 was 45 GB)
+double monofonic_memory_gb(double n3);
 // lamina twin's own mesh factor: 3 cells a particle spacing if they fit in 65% of the memory (with one thread's buffers:
 // the same mesh on any number of CPUs), else 2, else 1. (On a 64 GB Mac: 624^3 particles 3x and 910^3 2x, 33 and 43 GB.)
 // No memory known (0): everything fits.
@@ -69,9 +73,9 @@ std::vector<double> pm_steps(double a0, int steps, double a_lin, const std::vect
 inline double pm_snapshot_bytes(bool compact) { return compact ? 12.5 : 28.; }
 // monofonIC's ICs written again compact, in their own place: positions to the float32 step at the far side of the box
 // (what they hold there already), velocities to 1/64 km/s
-void compact_ics(const std::filesystem::path& ics, const std::function<void(const std::string&)>& say);
+void compact_ics(const std::filesystem::path& ics, const RunLines& say);
 
 // true: ran to the last output; false: stopped at stop_after, with restart_file to go on from
-bool run_pm(const PmRun& run, const std::function<void(const std::string&)>& say);
+bool run_pm(const PmRun& run, const RunLines& say);
 
 }  // namespace lamina

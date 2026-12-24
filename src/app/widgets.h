@@ -4,7 +4,6 @@
 #pragma once
 #include <functional>
 #include <map>
-#include <optional>
 #include <string>
 #include <utility>
 #include <vector>
@@ -48,9 +47,7 @@ std::string ss(const QString& s);
 QLayout* flush(QLayout* layout);
 QGroupBox* group(const QString& title);                 // a titled group with a form (form_of)
 QFormLayout* form_of(QWidget* w);
-void set_tip(QWidget* w, const std::string& short_text, const std::string& more = "");          // tip()
-void option_tip(QWidget* w, const std::string& key, const std::string& binary = "PS-DTFE", const std::string& more = "");
-void tip_auto(QWidget* w, const std::string& text);
+void set_tip(QWidget* w, const std::string& text);
 
 struct FieldGrid {
     QGridLayout* grid;
@@ -59,10 +56,9 @@ struct FieldGrid {
 FieldGrid field_grid(const std::vector<std::pair<std::string, std::string>>& names_labels, int columns,
                      const std::function<void()>& changed);
 
-QComboBox* grid_combo(QWidget* parent);
 struct GridRow {
     WrapRow* row;
-    QComboBox* combo;
+    QLineEdit* size;
     QLabel* label;
     std::vector<QToolButton*> presets;
 };
@@ -87,7 +83,7 @@ void grow_fields(QWidget* root);
 void forget_sizes(QWidget* root);
 QListWidget* checkable(QListWidget* view);
 void checkable_view(QWidget* view);                     // a list or table: CheckDelegate
-std::string state_text(int64_t chunks, bool merged);
+std::string state_text(int64_t chunks, bool merged, int64_t of = 0);      // of: how many chunks there are to be
 int64_t to_int(const QString& text);                    // _int: 0 when not a number
 
 // One choice among a few, as radio buttons in a row (or a column); the first ticked at the start.
@@ -114,8 +110,9 @@ private:
 // tooltip); a click is on_clicked.
 class ElidedLabel : public QLabel {
 public:
-    explicit ElidedLabel(const QString& text = QString());
+    explicit ElidedLabel(const QString& text = QString(), Qt::TextElideMode where = Qt::ElideRight);
     void set_full_text(const QString& text);
+    const QString& full_text() const { return full_; }
     Callbacks on_clicked;
 
 protected:
@@ -125,6 +122,7 @@ protected:
 private:
     void elide();
     QString full_;
+    Qt::TextElideMode where_;
 };
 
 // A group that folds to one line: its title, an arrow and a summary of what it holds.
@@ -168,25 +166,20 @@ private:
     int width_ = -1;
 };
 
-// One row of the opt-in Advanced group: its control, whose first choice is Automatic (a spin box's special value, or
-// a drop-down's first item), and beside it a grey note (what Automatic gives the job now, or why the value is not
-// passed). Values are json (null: Automatic), as the job's overrides hold them.
+// A number whose lowest setting is Automatic, and beside it a grey note (what Automatic gives the job now, or why the
+// value is not passed). Values are json (null: Automatic), as the job's overrides hold them.
 class AutoRow : public QWidget {
 public:
-    explicit AutoRow(std::optional<std::pair<int, int>> number = std::nullopt);
-    bool is_number() const { return spin_ != nullptr; }
-    QWidget* control() const;
+    AutoRow(int least, int most);
+    QSpinBox* control() const { return spin_; }
     boost::json::value value() const;
     void set_value(const boost::json::value& v);    // the value shown already leaves the box alone
-    void set_choices(const std::vector<std::pair<boost::json::value, std::string>>& choices);
     void set_note(const QString& text);
     Callbacks on_changed;
 
 private:
-    QSpinBox* spin_ = nullptr;
-    QComboBox* combo_ = nullptr;
+    QSpinBox* spin_;
     FormNote* note_;
-    std::vector<boost::json::value> values_{nullptr};
 };
 
 // Draws the tick boxes of a checkable list or table itself (the native macOS style paints the current row's only).

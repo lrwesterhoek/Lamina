@@ -2429,23 +2429,33 @@ def cached_partition_sets(cache_dir, snapshot, lagrangian=None, periodic: bool |
     """This snapshot's partition tessellations in a tessellation cache, by partition triple (nx, ny, nz)
     (a pair for a 2D run): a list of {'tess', 'occ' (Path or None), 'bytes', 'region' (6 floats),
     'periodic'} per cached partition. A partition cached twice (twins, cache_match_key) is listed once, the first by
-    name; real_bytes 4 or 8 keeps only that build precision's tessellations (0 = any)."""
+    name; real_bytes 4 or 8 keeps only that build precision's tessellations (0 = any). 'tess' is the partition's flat
+    mesh where only that is there."""
     sets: dict = {}
     seen: set = set()
     d = Path(cache_dir).expanduser() if cache_dir else None
     if d is None or not d.is_dir():
         return sets
     want_input = f"{_canonical(snapshot)} {_file_stamp(snapshot)}"
-    for tess in sorted(d.glob("tess_*.tess")):
+    # the tessellations first, then the flat meshes an exact run can deposit from (format 3; a grid run with '--flat-mesh'
+    # leaves only those)
+    for tess in sorted(d.glob("tess_*.tess")) + sorted(d.glob("tess_*.tess.flat")):
+        flat = tess.suffix == ".flat"
         try:
             with open(tess, "rb") as f:
-                desc = _read_descriptor(f, _TESS_MAGIC)
-                marker = f.read(8) if desc else b""
+                if flat:
+                    desc = _read_flat_descriptor(f, (3,))
+                else:
+                    desc = _read_descriptor(f, _TESS_MAGIC)
+                    if desc and f.read(8) != b"DTFECHK1":   # (the body's marker: the binary's headerMatches tests it too)
+                        desc = None
         except OSError:
             continue
-        if not desc or marker != b"DTFECHK1":       # (the body's marker: the binary's headerMatches tests it too)
+        if not desc:
             continue
         fl = _descriptor_fields(desc)
+        if "scalarDataset" in fl:       # (a run's with a particle value: the app's server and its zooms read none, so never this)
+            continue
         if fl.get("format") not in _TESS_FORMATS or fl.get("input") != want_input:
             continue
         if _rebuilt_format(desc):
@@ -2471,17 +2481,17 @@ def cached_partition_sets(cache_dir, snapshot, lagrangian=None, periodic: bool |
             region = [float(v) for v in fl.get("region", "").split(" ", 1)[1].strip(",").split(",")]
         except (IndexError, ValueError):
             region = []
-        occ = Path(str(tess) + ".occ")
+        occ = tess if flat else Path(str(tess) + ".occ")     # (a flat mesh holds its map itself)
         sets.setdefault(nums, []).append({"tess": tess, "occ": occ if occ.is_file() else None,
                                           "bytes": tess.stat().st_size, "region": region, "periodic": per})
     return sets
 
 
 _FLAT_MAGIC = b"DTFEFLAT"
-_FLAT_FORMATS = (1, 2)      # ps_flat_mesh.h FORMAT (2: double Eulerian positions, 17 Dec; the descriptor alike)
+_FLAT_FORMATS = (1, 2, 3)   # ps_flat_mesh.h FORMAT (2: double Eulerian positions; 3: what an exact zoom needs besides)
 
 
-def _read_flat_descriptor(f) -> str | None:
+def _read_flat_descriptor(f, formats=_FLAT_FORMATS) -> str | None:
     """A flat mesh's descriptor (ps_flat_mesh.h: MAGIC, uint32 FORMAT, uint32 length, the cache descriptor), or None."""
     import struct
     if f.read(8) != _FLAT_MAGIC:
@@ -2490,7 +2500,7 @@ def _read_flat_descriptor(f) -> str | None:
     if len(raw) != 8:
         return None
     fmt, n = struct.unpack("<II", raw)
-    if fmt not in _FLAT_FORMATS or not 0 < n < (1 << 20):
+    if fmt not in formats or not 0 < n < (1 << 20):
         return None
     return f.read(n).decode("utf-8", errors="replace")
 
@@ -2527,6 +2537,8 @@ def tessellation_state(cache_dir, snapshot, lagrangian=None, periodic: bool | No
         if not desc:
             continue
         fl = _descriptor_fields(desc)
+        if "scalarDataset" in fl:       # (a run's with a particle value: the app's server and its zooms read none, so never this)
+            continue
         if fl.get("format") not in _TESS_FORMATS or fl.get("input") != want_input:
             continue
         if _rebuilt_format(desc):
@@ -2579,13 +2591,21 @@ def globals_recorded(cache_dir, snapshot, lagrangian=None) -> bool:
 
 
 def read_occupancy(path):
-    """(n vertices, the 64^3 occupancy bits as a bool array [i, j, k]) of a '.occ' map, or None."""
+    """(n vertices, the 64^3 occupancy bits as a bool array [i, j, k]) of a '.occ' map or a format 3 flat mesh, or None."""
     import struct
     try:
         with open(path, "rb") as f:
-            if _read_descriptor(f, _OCC_MAGIC) is None:
+            if str(path).endswith(".flat"):
+                if _read_flat_descriptor(f, (3,)) is None:
+                    return None
+                f.seek((f.tell() + 7) // 8 * 8)             # FlatHeader: 13 sections, the 11th the map
+                h = struct.unpack("<4I2Q4iQ2dQ26Q", f.read(288))
+                n, nvert, words = OCC_N, h[4], h[14 + 13 + 10] // 8
+                f.seek(h[14 + 10])
+            elif _read_descriptor(f, _OCC_MAGIC) is None:
                 return None
-            n, nvert, words = struct.unpack("<IQQ", f.read(20))
+            else:
+                n, nvert, words = struct.unpack("<IQQ", f.read(20))
             if n != OCC_N or words not in (0, OCC_N ** 3 // 64):
                 return None
             raw = np.frombuffer(f.read(8 * words), dtype="<u8")

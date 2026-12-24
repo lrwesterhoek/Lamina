@@ -183,6 +183,19 @@ def t_another_smoothing():
     assert abs(t2["@sigma_cells"] - 3.5) < 1e-12 and t2["@n_voids"] < table()["@n_voids"], (t2["@sigma_cells"], t2["@n_voids"])
 
 
+def t_light_catalogue():
+    """--light-catalogue: the same numbers from a catalogue without raw-density radii and extrema, in a file of its
+    own; a full one that is there is taken instead."""
+    light, full = shapes("--light-catalogue", smooth=3.1), shapes(smooth=3.1)
+    assert light["@catalogue"].endswith("_light.h5") and not full["@catalogue"].endswith("_light.h5"), \
+        (light["@catalogue"], full["@catalogue"])
+    assert set(light) == set(full) and full["@n_voids"] > 5, sorted(set(light) ^ set(full))
+    for k in full:
+        if k not in ("@catalogue", "@created"):
+            assert np.array_equal(light[k], full[k], equal_nan=np.asarray(full[k]).dtype.kind == "f"), k
+    assert shapes("--light-catalogue", smooth=3.1)["@catalogue"] == full["@catalogue"], "the full catalogue was not taken"
+
+
 def t_scripts():
     """plot_contour_filter draws the tables: its figures, their legend (one entry per redshift) and the summary table."""
     import matplotlib.pyplot as plt
@@ -263,11 +276,10 @@ def t_smoothing_script():
     import sys
     import matplotlib.pyplot as plt
     import plot_smoothing_comparison as M
-    from dtfelib import lamina
+    from dtfelib import config, lamina
     undo = _box_config()
     argv = sys.argv
     try:
-        M.OUTPUT_DIR = str(TMP / "smoothing")
         M.SIGMAS = [2.5, 3.5]
         sys.argv = ["plot_smoothing_comparison.py", "--sim", "SIM", "--snap", "50", "--estimator", "ps",
                     "--data-root", str(TMP)]
@@ -277,7 +289,7 @@ def t_smoothing_script():
         sys.argv = argv
         undo()
         plt.close("all")
-    out = TMP / "smoothing"
+    out = Path(config.figures_path("smoothing_comparison", "SIM", "ps"))
     for name in ("smoothing_n_voids.png", "smoothing_mean_e.png", "smoothing_mean_p.png", "smoothing_prolate_fraction.png",
                  "smoothing_prolate_fraction_T.png", "smoothing_mean_ca.png"):
         assert (out / name).is_file(), name
@@ -290,7 +302,8 @@ def t_smoothing_script():
 
 for name, fn in [("columns, counts, means, fractions", t_columns_and_stats), ("e and p histograms", t_histograms),
                  ("KDEs and their levels", t_kdes), ("BBKS's theory pdf and levels", t_theory),
-                 ("another smoothing", t_another_smoothing), ("plot_contour_filter draws the tables", t_scripts),
+                 ("another smoothing", t_another_smoothing),
+                 ("a light catalogue gives the same table", t_light_catalogue), ("plot_contour_filter draws the tables", t_scripts),
                  ("plot_shape_filter draws the table", t_shape_filter_script),
                  ("plot_smoothing_comparison draws the tables", t_smoothing_script)]:
     check(name, fn)

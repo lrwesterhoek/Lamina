@@ -19,6 +19,8 @@
 
 #include "explore_data.h"
 #include "explore_view.h"
+#include "run_times.h"
+#include "tess_cache.h"
 
 namespace lamina::explore {
 
@@ -31,6 +33,10 @@ struct ServerSettings {
     std::vector<std::string> options;        // a custom snapshot's own --box (and --ps-alpha-shape)
 };
 inline constexpr const char* kIcFile = "combined_ics.hdf5";
+// why a zoom or a tessellation cannot be made
+inline constexpr const char* kNoSnapshotText = "Snapshot not found: choose it with Snapshot…";
+inline constexpr const char* kNoBoxText = "Box size unknown: no zoom";
+inline constexpr const char* kNoRegionText = "Drag a larger region";
 // the folders besides a simulation's own where its converted ICs may be: 'extra' (the runs' scratch disks) and, on a
 // Mac, a folder of the data root's name on each mounted volume
 std::vector<std::string> ic_search_roots(const std::string& data_root, const std::vector<std::string>& extra = {});
@@ -38,15 +44,26 @@ std::vector<std::string> ic_search_roots(const std::string& data_root, const std
 std::string find_ics(const std::string& sim_dir, const std::vector<std::string>& roots = {});
 // a snapshot's particles carry their Lagrangian positions ('InitialCoordinates'); nullopt when it cannot tell
 std::optional<bool> has_initial_coordinates(const std::string& snapshot);
+// the tessellation a query server or an exact zoom with these settings builds, of one that is there the one it loads
+TessRun tess_run(const ServerSettings& kw, int real_bytes = 4);
 std::optional<ServerSettings> server_settings(const OutputSet& o, const std::string& snapshot = "",
                                               const std::string& ics = "", const std::vector<std::string>& ic_roots = {});
 // why a phase-space server or exact zoom cannot start for want of Lagrangian positions ('' when it can)
-std::string ics_problem(const std::optional<ServerSettings>& kw, const std::string& sim = "");
+std::string ics_problem(const std::optional<ServerSettings>& kw);
 // an exact zoom computes the mean flow's derivatives ('--face-gradient') as the map shows them (grids.zoom_mean_field)
 bool zoom_mean_field(const OutputSet& o);
-// where an output's tessellations are kept (explore.default_cache_dir): a scratch disk, else beside the data, else
-// the user cache
-std::string default_cache_dir(const std::string& near, const std::vector<std::string>& scratch = {});
+// where new tessellations go: the Tessellation folder of the settings, else (left empty there) the scratch folder's, else
+// beside the data ('near'), else the user cache
+struct TessFolders {
+    std::string chosen, scratch;
+};
+std::string default_cache_dir(const std::string& near, const TessFolders& folders = {});
+// those of them, and of the ones on 'roots' (ic_search_roots), where a tessellation may be kept: both names of each
+std::vector<std::string> kept_cache_dirs(const std::string& near, const TessFolders& folders = {},
+                                         const std::vector<std::string>& roots = {});
+// default_cache_dir for a run, but one of kept_cache_dirs that has all of its tessellation where there is one
+std::string kept_cache_dir(const TessRun& run, const std::string& near, const TessFolders& folders = {},
+                           const std::vector<std::string>& roots = {});
 
 // ---- the region
 struct ZoomRegion {
@@ -63,7 +80,7 @@ std::array<int64_t, 2> zoom_cells(const ZoomRegion& z);
 int64_t slab_start(const OutputSet& o, const ZoomRegion& z);
 
 inline constexpr int64_t kWindowGridMax = int64_t(1) << 20;     // explore.WINDOW_GRID_MAX
-inline constexpr const char* kZoomDirPrefix = "dtfe-zoom-";    // runspec.ZOOM_DIR_PREFIX (lamina runs tells it apart)
+inline constexpr const char* kZoomDirPrefix = "lamina-zoom-";  // (lamina runs tells it apart, machine.cc)
 
 struct ExactPlan {
     std::vector<std::string> cmd;            // empty, with 'note', when it cannot be built
@@ -73,10 +90,11 @@ struct ExactPlan {
     std::array<double, 2> e0{0, 0}, e1{0, 0};    // the region as gridded along rest[0], rest[1] (Mpc)
     int64_t i0 = 0, k = 1;                   // the slab's cells along the axis: i0 .. i0+k-1
     std::optional<std::array<int, 3>> partition;
+    uint64_t whole_bytes = 0;                // the size of the kept tessellation it takes, one that is not split (0: none)
     std::vector<std::string> env;            // NAME=value: this program's environment, the device pinned
     std::array<std::array<double, 2>, 3> window{};   // a phase-space run's deposit window (Mpc, per axis)
     bool periodic = true;
-    int real_bytes = 4;                      // the binary's float size: the cached tessellations it can load
+    TessRun tess;                            // the tessellation it takes (not on lattice cells)
     // a run on lattice cells ('--ps-elements', the run's sidecar): cut again in the window, no tessellation
     std::string elements;                    // '' = the Delaunay tessellation
     int subdivide = 2;
@@ -85,43 +103,66 @@ struct ExactPlan {
 };
 struct PlanOptions {
     std::string repo;                        // where the DTFE binaries are
-    std::string snapshot, ics, cache_dir;    // chosen by hand ('' = found)
-    std::vector<std::string> ic_roots, scratch;
+    std::string snapshot, ics;               // chosen by hand ('' = found)
+    std::string cache_dir;                   // this folder ('' = kept_cache_dir)
+    std::vector<std::string> ic_roots;
+    TessFolders folders;
     int server_partitions = 0;               // the running query server's split (its cache is reused)
     bool make_dir = true;                    // the output folder created (mkdtemp); tests of the command: false
 };
 ExactPlan exact_zoom_plan(const OutputSet& o, const ZoomRegion& z, const PlanOptions& p);
 
-// ---- the run: its output lines become a status ('phase'), a cancel kills it
-// How long an exact zoom of a phase-space run will take (explore_zoom.exact_zoom_estimate; nullopt for standard DTFE,
-// which triangulates only the region, a 2D run, or an unreadable snapshot): the partitions skipped, loaded from the
-// cache and built, the cache it adds, and the seconds (the binary working on kEstConcurrency partitions at a time)
-inline constexpr double kExactConfirmSeconds = 60;   // ask first when an exact zoom will take longer
-inline constexpr int kEstConcurrency = 3;
+// ---- the run: its output lines become its steps, a cancel kills it
+// What an exact zoom takes (nullopt: the snapshot cannot be read): the partitions skipped, loaded from the cache and
+// built, the cache it adds, and the time of earlier zooms that went the same way (none yet: no time). 'work' is what
+// run_exact records of it: as its particles the vertices (a lattice's particles) the run works on
 struct ZoomEstimate {
-    double seconds = 0, new_gb = 0;
+    std::optional<times::Expected> time;
+    times::Timing work;
+    double new_gb = 0;
     int64_t n_total = 1, n_skip = 0, n_load = 0, n_build = 0, particles = 0;
     std::string cache_dir;
-    bool split = false, read_skipped = false;
+    bool split = false, read_skipped = false, whole = false;   // whole: one tessellation, kept already
     bool lattice = false;                    // lattice cells: no tessellation to build or load
     bool lattice_cached = false;             // ... and the placed lattice is in the cache folder: no snapshot read
-    double lattice_gb = 0;                   // the placed lattice's size (kept there by this run when not cached)
 };
 std::optional<ZoomEstimate> exact_zoom_estimate(const ExactPlan& plan, double ram_bytes = 0);
-// the question before a long one (explore_zoom._confirm_exact); count > 1: a nested zoom's squares
-std::string exact_confirm_text(const ZoomEstimate& e, int count = 1);
-std::string fmt_duration(double seconds);        // explore_zoom._fmt_duration
+// What a run on lattice cells made its cells of ('quadratic': curved, 'lattice-linear': straight; '' any other run). Point
+// values, streams and flow lines come from the Delaunay tessellation, also on these
+std::string lattice_elements(const OutputSet& o);
+
+// the memory its program plans with, from the snapshot's header alone (GB; nullopt: it gave none)
+std::optional<double> exact_zoom_memory_gb(const ExactPlan& plan);
+
+// What a zoom or the build of a tessellation takes, for the one window before a long one (start_ok, explore_zoom_ui.h):
+// over a minute, much added to the tessellation folder, or as much read by a zoom of a kind not measured yet
+struct Takes {
+    std::optional<times::Expected> time;
+    bool unmeasured = false;                 // no time known, for much work
+    int panels = 1;                          // a nested zoom's, each that long
+    double disk_bytes = 0;                   // to write in 'folder'
+    std::string folder;
+    std::optional<double> memory_gb;
+    bool is_long() const;
+};
+Takes exact_zoom_takes(const ZoomEstimate& e, int panels = 1);
+// a line each for the time, the disk and the memory known
+std::string takes_text(const Takes& t, std::optional<double> free_memory_gb = std::nullopt);
 
 struct ExactRun {
     std::atomic<bool> cancel{false};
     std::atomic<int> pid{-1};
     void kill();                             // from any thread
 };
-// (the status for one line of the program's output, or '' for none; 'skipped' the skipped-partitions note)
-std::string exact_phase(const std::string& line, std::string& skipped);
-// run the plan's command; 'progress(status)' per new status; throws runtime_error (its last lines) on a failure and
+struct ExactStep {
+    std::string text;                        // what the run does ('' for a line of its output that says no such thing)
+    int done = 0, total = 0;                 // its partitions (total 0: not said)
+    std::optional<double> left;              // the seconds the program still expects
+};
+ExactStep exact_step(const std::string& line);
+// run the plan's command; 'progress' per new step; throws runtime_error (its last lines) on a failure and
 // "cancelled" on a cancel. The output folder is left for load_exact_fields (remove it after).
-void run_exact(const ExactPlan& plan, ExactRun& run, const std::function<void(const std::string&)>& progress);
+void run_exact(const ExactPlan& plan, ExactRun& run, const std::function<void(const ExactStep&)>& progress);
 
 // ---- the fields it wrote
 struct ZoomFields {

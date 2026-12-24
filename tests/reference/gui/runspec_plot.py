@@ -314,6 +314,18 @@ class PlotSpec:
                 out.append(_rs.Step(name, a, env))      # its per-box workers get their own DTFE_SIM
             elif key in ("voidevol", "voidenv", "voidfate", "voidconv"):
                 out.append(_rs.Step(name, base + ["--sim", self.sim] + self._common() + self._script_args(key), env))
+            elif key == "voidtree":
+                for n in snaps:
+                    a = base + ["--sim", self.sim, "--snap", str(n)]
+                    if Path(self.figures_root) != FIGURES_ROOT:
+                        a += ["--out", str(Path(self.figures_root) / "void_tree" / self.sim / f"snap{n:03d}")]
+                    if self.method != "auto":
+                        a += ["--estimator", self.method]
+                    if self.prefix:
+                        a += ["--prefix", self.prefix]
+                    if float(self.opt(key, "smooth_mpc")) > 0:
+                        a += ["--smooth-mpc", f"{float(self.opt(key, 'smooth_mpc')):g}"]
+                    out.append(_rs.Step(f"{name} snap {n:03d}", a, env))
             elif key in ("voidbasins", "voidpairs", "antihalos", "boxset"):
                 n = "" if key in ("antihalos", "boxset") or self._redraws(key) else f" {len(snaps)} snapshots"
                 out.append(_rs.Step(name + n, base + self._clean_args(key, snaps), env))

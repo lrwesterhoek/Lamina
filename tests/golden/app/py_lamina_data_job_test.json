@@ -1,0 +1,54 @@
+{
+ "data: checks": [
+  "error: No data folder: choose one in Settings   (47x)",
+  "error: No TNG API key: enter it in Settings   (111x)",
+  "warning: Downloads the gas and stars too, but merges only the dark matter   (24x)",
+  "warning: No group catalogue chunks to merge for 033 050 067 200   (26x)",
+  "error: Not enough disk: ~7,250 GB needed, 2,000 GB free   (10x)",
+  "error: Data folder not found: <TMP>/missing. Is its disk connected?   (35x)",
+  "error: Not a simulation name: x/y   (21x)",
+  "warning: Deleting the chunks loses the gas, the stars and the double-precision positions   (15x)",
+  "error: Not a simulation name: bad name   (15x)",
+  "warning: Already merged, left out: snapshot 033   (24x)",
+  "warning: A stopped merge left 0.3 GB: the merge removes it first   (17x)",
+  "hint: Name the simulation to download   (33x)",
+  "warning: Deleting the chunks loses the double-precision positions   (23x)",
+  "warning: Already merged, left out: groups 099   (7x)",
+  "hint: Tick the snapshots to get   (8x)",
+  "warning: Already merged, left out: snapshot 099, merger trees   (3x)",
+  "error: Everything ticked is there already   (7x)",
+  "warning: No chunks to merge for snapshot 050 067   (19x)",
+  "warning: mysim is not a TNG run: the download may fail   (10x)",
+  "warning: Already merged, left out: initial conditions   (3x)",
+  "warning: A stopped merge left < 0.1 GB: the merge removes it first   (5x)",
+  "warning: Already merged, left out: snapshot 033, groups 099   (3x)",
+  "warning: Already merged, left out: snapshot 099, initial conditions   (1x)",
+  "warning: ~1,625 GB needed, 2,000 GB free   (1x)",
+  "hint: Tick what to get   (1x)",
+  "warning: Already merged, left out: merger trees   (2x)",
+  "warning: Already merged, left out: merger trees, initial conditions   (1x)",
+  "warning: Already merged, left out: snapshot 099, merger trees, initial conditions   (1x)"
+ ],
+ "data: steps": [
+  "download snapshots 33 50   (150x)",
+  "download group catalogues 33 50   (65x)",
+  "download initial conditions   (94x)",
+  "merge snapshots 33 50   (157x)",
+  "download merger trees   (84x)",
+  "merge group catalogues 33 50 67 200   (76x)",
+  "merge initial conditions   (93x)",
+  "merge merger trees   (73x)"
+ ],
+ "data: queue lines": [
+  "Data · TNG50-3 · 033 050 · download + merge",
+  "Data · x/y ·  · download + merge",
+  "Data · bad name ·  · download + merge",
+  "Data ·  ·  · nothing",
+  "Data · TNG50-3-Dark · 033 050 · download",
+  "Data · TNG50-3-Dark ·  · merge"
+ ],
+ "data: checks, with an API key": [
+  "as data: checks, but:",
+  "- error: No TNG API key: enter it in Settings   (111x)"
+ ]
+}

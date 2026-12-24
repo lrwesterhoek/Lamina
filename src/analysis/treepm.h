@@ -18,6 +18,7 @@
 #include <vector>
 
 #include "expansion.h"
+#include "run_lines.h"
 #include "treepm_gpu.h"
 
 namespace lamina {
@@ -139,6 +140,7 @@ struct TreeRun {
     double restart_every = 1800.;
     bool resume = false;
     double stop_after = 0.;
+    bool* on_gpu = nullptr;         // set to whether the tree forces run on a GPU
 };
 
 // what a restart file holds of its run's settings
@@ -156,6 +158,6 @@ TreeRestart read_tree_restart(const std::filesystem::path& file);
 double treepm_memory_gb(double n, int mesh);
 
 // true: ran to the last output; false: stopped at stop_after, with restart_file to go on from
-bool run_treepm(const TreeRun& run, const std::function<void(const std::string&)>& say);
+bool run_treepm(const TreeRun& run, const RunLines& say);
 
 }  // namespace lamina

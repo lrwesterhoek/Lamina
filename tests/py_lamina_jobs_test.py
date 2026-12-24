@@ -2,30 +2,38 @@
 replaces: the same Grids job worked out from the same saved settings.
   * random: a few hundred random Grids jobs (every field of the Grids tab, Advanced overrides in and out of range,
     unknown keys, missing folders, paths with spaces and '~') under a temp data root: the settings as kept, the memory
-    key, the checks, the command and its environment in order, the steps and their shell lines, the exported script,
-    the queue line, the Advanced rows and text, the device lines;
+    key, whether it may start, the command and its environment in order, the steps and their shell lines, the exported
+    script, the Advanced settings not taken;
   * stacks: slice-stack jobs over stack folders in every state (none, half written, complete with and without its
-    column copy, other fields, other size, unreadable stack.json): the plan, the bytes, the checks, the estimate.
+    column copy, other fields, other size, unreadable stack.json): the plan, the bytes, whether it may start;
+  * words: what the app says of these jobs, as in tests/golden/app/py_lamina_jobs_test.json (_app_golden.py).
 Usage:  python3 tests/py_lamina_jobs_test.py      (exit 0 = pass; needs ./lamina)"""
 import json
-import math
 import os
 import random
 import re
 import subprocess
 from pathlib import Path
 
-from _harness import REPO, Skip, check, plain_machine_env, setup, summary
+from _app_golden import AppGolden, plain_env
+from _harness import REPO, Skip, check, hide_dtfe_runs, plain_machine_env, setup, summary
 
 TMP = Path(setup("lamina_jobs_", paths=("python", "tests/reference/gui", "tests"), mpl_agg=True))
+hide_dtfe_runs(TMP)                      # a run of the machine's own is not part of these checks
 LAMINA = Path(os.environ.get("LAMINA_BIN") or REPO / "lamina")
 os.environ.pop("LAMINA_DATA_ROOT", None)        # a job without a data_root key keeps '' on both sides
 NOW = "2026-01-02 03:04"
 
 import runspec as rs  # noqa: E402
+import _job_reports  # noqa: E402
 import _reference_patches  # noqa: E402
 
 _reference_patches.apply_force()       # (Start over: FORCE=1 as well)
+_reference_patches.apply_stack_memory()
+_reference_patches.apply_input_problems()
+_reference_patches.apply_quality()
+_reference_patches.apply_names()
+os.environ["LAMINA_FREE_GB"] = "1000"   # (what is free now is no part of these checks)
 
 ROOT = TMP / "data root"
 GRID = 64
@@ -36,6 +44,8 @@ def make_root():
     for sim in ("TNG50/TNG50-3-Dark", "flatsim", "TNG100/TNG100-3-Dark"):
         for snap in (4, 33, 99):
             (ROOT / sim / f"snapdir_{snap:03d}").mkdir(parents=True, exist_ok=True)
+    (ROOT / "merged" / "snapdir_099").mkdir(parents=True, exist_ok=True)
+    (ROOT / "merged" / "snapdir_099" / "combined_099.hdf5").touch()             # (a simulation to choose)
     snap = ROOT / "TNG50/TNG50-3-Dark"
 
     def stack(snapn, kind, n, fields, written, method="exact", raw=None, cols=False):
@@ -59,12 +69,12 @@ def make_root():
     (TMP / "plane.f64").write_bytes(b"\0" * 24 * 1000)
 
 
-def lamina_job(specs):
+def lamina_job(specs, repo=REPO, env=None):
     if not LAMINA.is_file():
         raise Skip(f"{LAMINA} is not built")
     pr = subprocess.run([str(LAMINA), "job", "grids", "--python", rs.PYTHON, "--now", NOW],
                         input=json.dumps(specs), capture_output=True, text=True, timeout=120,
-                        env={**plain_machine_env(), "LAMINA_REPO": str(REPO)})
+                        env=env or {**plain_machine_env(), "LAMINA_REPO": str(repo)})
     assert pr.returncode == 0, pr.stderr
     return json.loads(pr.stdout)
 
@@ -76,16 +86,14 @@ def py_report(d):
     script = re.sub(r"(# exported by Lamina on )\d{4}-\d\d-\d\d \d\d:\d\d", r"\g<1>" + NOW,
                     rs.export_script(steps, rs.job_summary("grids", s)))
     r = {"dict": s.to_dict(), "memory_key": s.memory_key(), "problems": [list(p) for p in s.problems()],
-         "grid_gb": s.grid_gb(), "command": {"argv": argv, "env": env}, "shell_line": s.shell_line(),
-         "steps": [{"label": st.label, "argv": st.argv, "env": st.env, "tee": st.tee, "after": st.after,
-                    "line": st.line()} for st in steps],
+         "command": {"argv": argv, "env": env}, "shell_line": s.shell_line(),
+         "steps": [_job_reports.step_json(st) for st in steps],
          "script": script, "summary": rs.job_summary("grids", s), "precision": rs.job_precision(s),
-         "favor": rs.job_favor(s), "mixes": rs.job_mixes(s), "partition": rs.job_partition(s),
+         "mixes": rs.job_mixes(s), "partition": rs.job_partition(s),
          "concurrency": rs.job_concurrency(s), "memory_budget": rs.job_memory_budget(s),
          "advanced_refused": [list(kv) for kv in rs.advanced_refused(s).items()],
          "advanced_rows": list(rs.advanced_rows(s)), "advanced_text": rs.advanced_text(s),
-         "advanced_problems": [list(p) for p in rs.advanced_problems(s)],
-         "runs_on_text": rs.runs_on_text(s), "runs_on_tip": rs.runs_on_tip(s)}
+         "advanced_problems": [list(p) for p in rs.advanced_problems(s)]}
     if s.is_stack():
         r["stack_plan"] = [{"snap": row["snap"], "dir": str(row["dir"]), "status": row["status"], "left": row["left"],
                             "columns": row["columns"]} for row in s.stack_plan()]
@@ -97,47 +105,8 @@ def py_report(d):
     return r
 
 
-def same(a, b, path="", tol=1e-9):
-    """Equal JSON values: numbers within tol (relative), the rest exactly; the path of the first difference."""
-    if isinstance(a, bool) or isinstance(b, bool):
-        assert a is b or a == b, (path, a, b)
-    elif isinstance(a, (int, float)) and isinstance(b, (int, float)):
-        assert math.isclose(a, b, rel_tol=tol, abs_tol=tol), (path, a, b)
-    elif isinstance(a, dict) and isinstance(b, dict):
-        assert list(a) == list(b), (path, "keys", list(a), list(b))
-        for k in a:
-            same(a[k], b[k], f"{path}.{k}", tol)
-    elif isinstance(a, list) and isinstance(b, list):
-        assert len(a) == len(b), (path, "length", a, b)
-        for i, (x, y) in enumerate(zip(a, b)):
-            same(x, y, f"{path}[{i}]", tol)
-    else:
-        assert a == b, (path, a, b)
-
-
-_UNREADABLE = re.compile(r"(stack\.json cannot be read \().*?(\); move the folder away)")
-
-
-def unreadable_words(r):
-    """An unreadable stack.json's reason is the JSON parser's own words (Python's json and Boost.JSON say it
-    differently): left out of both sides."""
-    r["problems"] = [[lvl, _UNREADABLE.sub(r"\1...\2", msg)] for lvl, msg in r["problems"]]
-    if "stack_problems" in r:
-        r["stack_problems"] = [[lvl, _UNREADABLE.sub(r"\1...\2", msg)] for lvl, msg in r["stack_problems"]]
-    return r
-
-
 def compare(specs):
-    got = [unreadable_words(r) for r in lamina_job(specs)]
-    assert len(got) == len(specs)
-    for d, g in zip(specs, got):
-        want = unreadable_words(py_report(d))
-        try:
-            assert list(g) == list(want), ("report keys", list(g), list(want))
-            for k in want:
-                same(g[k], want[k], k)
-        except AssertionError as e:
-            raise AssertionError(f"spec {json.dumps(d)}: {e}") from None
+    _job_reports.compare("grids", specs, lamina_job(specs), py_report)
 
 
 # ------------------------------------------------------------------------------------------------ random jobs
@@ -180,7 +149,7 @@ def random_spec(rng, stack=False):
     if rng.random() < 0.5:
         d["slice_plane"] = pick(["", str(TMP / "plane.f64"), str(TMP / "no plane.f64")])
     if rng.random() < 0.5:
-        d["scratch_dir"] = pick(["", str(TMP / "scratch"), str(TMP / "no scratch"), "~/x"])
+        d["scratch_dir"] = pick(["", str(TMP / "scratch"), str(TMP / "no scratch"), "~/no-such-scratch"])
     if rng.random() < 0.6:
         d["output_prefix"] = pick(["ps_output", "output", "my out", "a/b", "", " ", "run2"])
     if rng.random() < 0.4:
@@ -204,9 +173,13 @@ def random_spec(rng, stack=False):
     return d
 
 
+def random_jobs(seed, n, stack=False):
+    rng = random.Random(seed)
+    return [random_spec(rng, stack) for _ in range(n)]
+
+
 def t_random():
-    rng = random.Random(20261215)
-    compare([random_spec(rng) for _ in range(300)])
+    compare(random_jobs(20261215, 300))
 
 
 def t_defaults():
@@ -219,8 +192,7 @@ def t_defaults():
 
 
 def t_stacks():
-    rng = random.Random(4096)
-    specs = [random_spec(rng, stack=True) for _ in range(150)]
+    specs = random_jobs(4096, 150, stack=True)
     specs += [{"data_root": str(ROOT), "sim": "TNG50-3-Dark", "snapshots": [4, 33, 99], "grid": GRID,
                "output": "stack", "stack_columns": cols, "stack_method": m, "stack_fields": f}
               for cols in (False, True) for m in ("exact", "point")
@@ -228,9 +200,79 @@ def t_stacks():
     compare(specs)
 
 
+def t_stack_memory():
+    """The slices a stack takes at once: 'lamina stack' and the app's line agree, and the memory budget limits them."""
+    sim = ROOT / "MINI" / "snapdir_099"
+    sim.mkdir(parents=True)
+    subprocess.run([str(LAMINA), "demo-snapshot", "--n", "8", "--out", str(sim / "combined_099.hdf5")], check=True,
+                   capture_output=True)
+    got = {}
+    for budget in (0, 1, 2, 1000):
+        env = {**plain_machine_env(), "LAMINA_REPO": str(REPO), "LAMINA_DATA_ROOT": str(ROOT)}
+        spec = {"data_root": str(ROOT), "sim": "MINI", "snapshots": [99], "output": "stack", "stack_method": "exact",
+                "grid": 2048, "stack_fields": ["density", "streams", "velocity"],
+                "advanced": {"mem_budget_gb": budget} if budget else {}}
+        job = lamina_job([spec])[0]
+        env.update(job["steps"][0]["env"])
+        said = subprocess.run([*job["steps"][0]["argv"], "--estimate"], capture_output=True, text=True, env=env)
+        assert said.returncode == 0, said.stderr
+        got[budget] = int(re.search(r"Runs: +(\d+) slices per", said.stdout).group(1))
+        assert job["stack_slices_per_run"] == got[budget], (budget, job["stack_slices_per_run"], said.stdout)
+    assert got[1] < got[2] < got[1000] == got[0], got
+    text = " ".join(subprocess.run([str(LAMINA), "stack", "--help"], capture_output=True, text=True).stdout.split())
+    assert "as many as fit in 45% of the memory" in text and "at most 128)" in text, text
+
+
+def make_inputs():
+    """A simulation whose snapshots 98 and 99 have no initial positions."""
+    import h5py
+    sp = ROOT / "own"
+    for n, own in ((50, True), (98, False), (99, False)):
+        (sp / f"snapdir_{n:03d}").mkdir(parents=True, exist_ok=True)
+        with h5py.File(sp / f"snapdir_{n:03d}" / f"combined_{n:03d}.hdf5", "w") as h:
+            h["PartType1/Coordinates"] = [[0.0, 0.0, 0.0]]
+            if own:
+                h["PartType1/InitialCoordinates"] = [[0.0, 0.0, 0.0]]
+    return sp
+
+
+def t_inputs():
+    """What a run would stop at, known beforehand: a program that is not built, a snapshot without initial positions."""
+    sp = make_inputs()
+
+    def stops(repo=REPO, **change):
+        return _job_reports.blocked(lamina_job([input_job(**change)], repo)[0]["problems"])
+    assert stops() and stops(output="stack")
+    assert not stops(estimator="dtfe") and not stops(snapshots=[50])
+    (TMP / "no programs").mkdir()
+    assert stops(TMP / "no programs", snapshots=[50]) and stops(TMP / "no programs", estimator="dtfe")
+    (sp / "combined_ics.hdf5").write_bytes(b"")
+    assert not stops()
+    (sp / "combined_ics.hdf5").unlink()
+
+
+def input_job(**change):
+    return {"data_root": str(ROOT), "sim": "own", "snapshots": [50, 98, 99], **change}
+
+
+def t_words():
+    env = plain_env(TMP)
+    _job_reports.say_jobs(words, "grids", lamina_job(random_jobs(20261215, 300), env=env))
+    _job_reports.say_jobs(words, "slice stacks", lamina_job(random_jobs(4096, 150, stack=True), env=env))
+    make_inputs()
+    (TMP / "nothing built").mkdir()
+    for name, repo in (("initial positions missing", None), ("no program built", TMP / "nothing built")):
+        said = lamina_job([input_job(), input_job(output="stack"), input_job(estimator="dtfe")], env={**env, "LAMINA_REPO": str(repo or env["LAMINA_REPO"])})
+        words.say(name, [f"{level}: {text}" for r in said for level, text in r["problems"]])
+
+
 if __name__ == "__main__":
     make_root()
+    words = AppGolden("py_lamina_jobs_test", TMP)
     check("defaults and a few hand-made jobs: lamina job grids == runspec.RunSpec", t_defaults)
-    check("300 random Grids jobs: settings, checks, commands, steps, script, Advanced rows", t_random)
-    check("slice-stack jobs over stacks in every state: plan, bytes, checks, estimate", t_stacks)
+    check("300 random Grids jobs: settings, whether it may start, commands, steps, script", t_random)
+    check("slice-stack jobs over stacks in every state: plan, bytes, whether it may start", t_stacks)
+    check("a stack's slices per run: lamina stack --estimate and the app, under a memory budget", t_stack_memory)
+    check("a program that is not built and missing initial positions are errors of the job", t_inputs, required=True)
+    words.check("what the app says of the random jobs, and of a program or initial positions that are missing", t_words)
     raise SystemExit(summary())

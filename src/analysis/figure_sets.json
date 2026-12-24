@@ -21,22 +21,84 @@
  "sets": [
   {
    "key": "fields",
-   "title": "Field slice maps",
+   "group": "Maps",
+   "title": "Field maps",
    "script": "plot/plot_PS_DTFE.py",
    "per": "snapshot",
-   "about": "Slices through every field grid of a snapshot: density, streams, velocity and dispersion, plus the point-evaluated maps when a hi-res slice exists.",
-   "output": "fields/<sim>/snapNNN",
+   "about": "The middle slice across each axis, one map per field",
+   "output": "<sim>/<grids>/slices",
    "common": true,
+   "needs": [
+    {
+     "what": "grids",
+     "when": {
+      "pointeval_only": false
+     }
+    },
+    {
+     "what": "hires",
+     "when": {
+      "pointeval_only": true
+     }
+    }
+   ],
+   "uses": [
+    "snapshots",
+    "estimator",
+    "prefix",
+    {
+     "what": "smoothing",
+     "when": {
+      "maps": [
+       "",
+       "density",
+       "streams",
+       "speed",
+       "dispersion",
+       "dispersion_tensor"
+      ]
+     }
+    },
+    "redraw"
+   ],
    "opts": [
     {
+     "key": "maps",
+     "label": "Fields",
+     "kind": "multi",
+     "default": "density,streams,speed,dispersion,dispersion_tensor",
+     "choices": [
+      "density",
+      "streams",
+      "speed",
+      "velocity",
+      "divergence",
+      "shear",
+      "dispersion",
+      "dispersion_tensor"
+     ],
+     "names": {
+      "streams": "stream count",
+      "velocity": "velocity arrows",
+      "divergence": "velocity divergence",
+      "shear": "velocity shear",
+      "dispersion": "velocity dispersion",
+      "dispersion_tensor": "dispersion tensor"
+     },
+     "help": "None ticked: all; arrows, divergence and shear are never smoothed",
+     "limits": [],
+     "row": ""
+    },
+    {
      "key": "pointeval_only",
-     "label": "Only the point-evaluated maps",
+     "label": "Only the hi-res slice maps",
      "kind": "bool",
      "default": false,
      "choices": [],
-     "help": "Skips every grid load",
+     "help": "",
      "limits": [],
-     "row": ""
+     "row": "",
+     "old": true
     },
     {
      "key": "raw",
@@ -44,50 +106,91 @@
      "kind": "bool",
      "default": false,
      "choices": [],
-     "help": "The raw fields instead of the volume-averaged ones",
+     "help": "",
      "limits": [],
-     "row": ""
+     "row": "",
+     "old": true
     }
    ]
   },
   {
    "key": "series",
-   "title": "Standard-DTFE field series",
+   "group": "Maps",
+   "title": "Field maps, standard DTFE",
    "script": "plot/plot_DTFE.py",
    "per": "series",
-   "about": "Density, velocity, divergence and shear slices across the selected snapshots (standard DTFE unless the estimator says otherwise).",
-   "output": "dtfe",
+   "about": "Slice maps of density, velocity, divergence and shear",
+   "output": "<sim>/<grids>/slices",
    "common": true,
+   "needs": [
+    "grids"
+   ],
+   "uses": [
+    "snapshots",
+    "estimator",
+    "prefix",
+    "smoothing"
+   ],
+   "old": true,
    "opts": []
   },
   {
    "key": "pointeval",
-   "title": "Point-evaluated hi-res maps",
+   "group": "Maps",
+   "title": "Hi-res slice maps",
    "script": "plot/plot_pointeval.py",
    "per": "series",
-   "about": "Every point-evaluated field of the hi-res slices (density, streams, speed, dispersion and, with the velocity gradient, divergence, shear and vorticity) as a zero-thickness cross-section. Skips figures newer than their data.",
+   "about": "Maps of the hi-res slice, one per field",
    "output": "fields/<sim>/snapNNN/<plane>",
    "common": false,
+   "needs": [
+    "hires"
+   ],
+   "uses": [
+    "snapshots",
+    "estimator",
+    "prefix",
+    "redraw"
+   ],
    "opts": [
     {
      "key": "plane",
-     "label": "Image plane",
+     "label": "Hi-res slice",
      "kind": "plane",
      "default": "",
      "choices": [],
-     "help": "the plane sidecar (.json) the .pts_* files were evaluated on",
+     "help": "",
      "limits": [],
      "row": ""
     },
     {
      "key": "fields",
      "label": "Fields",
-     "kind": "text",
+     "kind": "multi",
      "default": "",
-     "choices": [],
-     "help": "the maps to draw, separated by spaces or commas; blank = all available",
+     "choices": [
+      "density",
+      "streams",
+      "speed",
+      "dispTrace",
+      "dispMag",
+      "velDiv",
+      "velShear",
+      "velVort",
+      "denGradMag"
+     ],
+     "help": "None ticked: all",
      "limits": [],
-     "row": ""
+     "row": "",
+     "names": {
+      "streams": "stream count",
+      "dispTrace": "velocity dispersion",
+      "dispMag": "dispersion tensor",
+      "velDiv": "velocity divergence",
+      "velShear": "velocity shear",
+      "velVort": "vorticity",
+      "denGradMag": "density gradient"
+     }
     },
     {
      "key": "project",
@@ -98,13 +201,17 @@
       "plane",
       "slab"
      ],
-     "help": "'slab' averages every plane in the file",
+     "names": {
+      "plane": "central plane",
+      "slab": "mean over the slab"
+     },
+     "help": "",
      "limits": [],
      "row": ""
     },
     {
      "key": "smooth_px",
-     "label": "Smoothing (output pixels)",
+     "label": "Smoothing (px)",
      "kind": "float",
      "default": 0.0,
      "choices": [],
@@ -114,17 +221,17 @@
     },
     {
      "key": "smooth_deriv",
-     "label": "Gradient maps also smoothed at (output pixels)",
+     "label": "Smoothed gradient maps (px)",
      "kind": "float",
      "default": 10.0,
      "choices": [],
-     "help": "the smoothed variant of the divergence, shear and vorticity maps (0 = none)",
+     "help": "0: none",
      "limits": [],
      "row": ""
     },
     {
      "key": "fixed_range",
-     "label": "Fixed density range of the grid maps",
+     "label": "Same density scale as the grid maps",
      "kind": "bool",
      "default": false,
      "choices": [],
@@ -134,42 +241,60 @@
     },
     {
      "key": "force",
-     "label": "Re-render up-to-date figures",
+     "label": "Redraw all",
      "kind": "bool",
      "default": false,
      "choices": [],
      "help": "",
      "limits": [],
-     "row": ""
+     "row": "",
+     "old": true
     }
    ]
   },
   {
    "key": "panels",
-   "title": "Publication panels",
+   "group": "Maps",
+   "title": "Hi-res slice for publication",
    "script": "plot/plot_pointeval_panels.py",
    "per": "snapshot",
-   "about": "Projected density, the inverted 'sheet' view and the pointwise stream count of a hi-res slice, each a figure at publication resolution.",
+   "about": "Density and stream count of the hi-res slice, at full resolution",
    "output": "pointeval_panels/<sim>",
    "common": false,
+   "needs": [
+    "hires"
+   ],
+   "uses": [
+    "snapshots",
+    "estimator",
+    "prefix"
+   ],
    "opts": [
     {
      "key": "plane",
-     "label": "Image plane",
+     "label": "Hi-res slice",
      "kind": "plane",
      "default": "",
      "choices": [],
-     "help": "the plane sidecar (.json) the .pts_* files were evaluated on",
+     "help": "",
      "limits": [],
      "row": ""
     },
     {
      "key": "panels",
      "label": "Panels",
-     "kind": "text",
+     "kind": "multi",
      "default": "density,sheet,streams",
-     "choices": [],
-     "help": "",
+     "choices": [
+      "density",
+      "sheet",
+      "streams"
+     ],
+     "names": {
+      "sheet": "density, dark on white",
+      "streams": "stream count"
+     },
+     "help": "None ticked: all; dark on white needs one PNG per panel",
      "limits": [],
      "row": ""
     },
@@ -182,51 +307,58 @@
       "plane",
       "slab"
      ],
-     "help": "'slab' averages every plane in the file",
+     "names": {
+      "plane": "central plane",
+      "slab": "mean over the slab"
+     },
+     "help": "",
      "limits": [],
      "row": ""
     },
     {
      "key": "vmin",
-     "label": "Density scale minimum (0 = auto)",
+     "label": "Lowest ρ/ρ̄ (0: automatic)",
      "kind": "float",
      "default": 0.0,
      "choices": [],
-     "help": "rho/rho_bar; auto = the 0.1th percentile, which adapts to each snapshot's contrast",
+     "help": "Automatic: the 0.1th percentile of each snapshot",
      "limits": [
       0.0,
       10000000.0,
       4
      ],
-     "row": ""
+     "row": "",
+     "more": true
     },
     {
      "key": "vmax",
-     "label": "Density scale maximum (0 = auto)",
+     "label": "Highest ρ/ρ̄ (0: automatic)",
      "kind": "float",
      "default": 0.0,
      "choices": [],
-     "help": "rho/rho_bar; auto = the 99.99th percentile",
+     "help": "Automatic: the 99.99th percentile of each snapshot",
      "limits": [
       0.0,
       10000000.0,
       4
      ],
-     "row": ""
+     "row": "",
+     "more": true
     },
     {
      "key": "dpi",
-     "label": "Output dpi (0 = native)",
+     "label": "Resolution (dpi, 0: native)",
      "kind": "int",
      "default": 0,
      "choices": [],
-     "help": "0 = native: one image pixel per sample",
+     "help": "",
      "limits": [],
-     "row": ""
+     "row": "",
+     "more": true
     },
     {
      "key": "image",
-     "label": "Pixel-exact PNGs, one per panel (no axes; for zooming and posters)",
+     "label": "One PNG per panel, without axes",
      "kind": "bool",
      "default": false,
      "choices": [],
@@ -238,20 +370,35 @@
   },
   {
    "key": "voidpop",
+   "group": "Voids",
    "title": "Void population",
    "script": "plot/plot_void_population.py",
    "per": "sim",
-   "about": "Counts, sizes, shapes and depths of all voids at every snapshot with grids.",
+   "about": "Number, size, shape and depth of the voids at every snapshot",
    "output": "void_population/<sim>",
    "common": true,
+   "needs": [
+    "grids"
+   ],
+   "uses": [
+    {
+     "what": "snapshots",
+     "when": {
+      "panel_selected": true
+     }
+    },
+    "estimator",
+    "prefix",
+    "smoothing"
+   ],
    "opts": [
     {
      "key": "panel_selected",
-     "label": "Distribution panels at the selected snapshots",
+     "label": "Distributions at the ticked snapshots",
      "kind": "bool",
      "default": false,
      "choices": [],
-     "help": "default: config.PANEL_SNAPSHOTS",
+     "help": "Otherwise at snapshots spread over redshift",
      "limits": [],
      "row": ""
     },
@@ -261,7 +408,7 @@
      "kind": "bool",
      "default": false,
      "choices": [],
-     "help": "also the voids whose centre lies inside the region of a deeper void",
+     "help": "Also voids whose centre lies inside a deeper void",
      "limits": [],
      "row": "Void options"
     },
@@ -271,17 +418,18 @@
      "kind": "float",
      "default": 0.0,
      "choices": [],
-     "help": "0 = the default, 10 cells. E.g. 2.1625, TNG100's 10 cells: TNG50, TNG100 and TNG300 then find the same voids; the outputs get their own names",
+     "help": "0: automatic, 10 cells of a 512³ grid",
      "limits": [
       0.0,
       100.0,
       4
      ],
-     "row": "Void options"
+     "row": "Void options",
+     "old": true
     },
     {
      "key": "size_rv",
-     "label": "R_v",
+     "label": "void radius",
      "kind": "choice",
      "default": "delta08",
      "choices": [
@@ -290,7 +438,12 @@
       "ridge",
       "delta08raw"
      ],
-     "help": "the void radius of the size function figure: crossing: where the smoothed density first rises back to the mean; delta08: where the enclosed contrast reaches -0.8; ridge: the compensation ridge (the default, the theory's radius; crossing while a catalogue lacks it); delta08raw: the same -0.8 radius on the unsmoothed density",
+     "names": {
+      "delta08": "δ = −0.8",
+      "crossing": "mean density",
+      "delta08raw": "δ = −0.8, unsmoothed"
+     },
+     "help": "",
      "limits": [],
      "row": "Size function"
     },
@@ -300,7 +453,7 @@
      "kind": "float",
      "default": 5.0,
      "choices": [],
-     "help": "the size function's own catalogue smoothing in grid cells (default 5: at the production 10 cells the delta08 radius is mostly below the smoothing and undefined); 0 = the catalogue of the other figures",
+     "help": "0: the same voids as the other figures",
      "limits": [
       0.0,
       100.0,
@@ -314,7 +467,7 @@
      "kind": "bool",
      "default": false,
      "choices": [],
-     "help": "also the size function at fixed radius: the raw -0.8 radius of the distinct voids from catalogues at the smoothings beside, against the Vdn model over the radii where every smoothing is complete, at z = 0, 0.5, 1 and 2 (void_population/<sim>). Its own step, with voids of every size (LAMINA_VOID_GATE=none, shown in the command)",
+     "help": "By the unsmoothed δ = −0.8 radius, against the Vdn model",
      "limits": [],
      "row": "Fixed R"
     },
@@ -324,9 +477,12 @@
      "kind": "text",
      "default": "10 5 3",
      "choices": [],
-     "help": "the fixed-R catalogues' smoothings in grid cells, space-separated (default 10 5 3); together with the Mpc ones the run uses exactly the smoothings in both boxes (clear this one for the Mpc ones alone)",
+     "help": "",
      "limits": [],
-     "row": "Fixed R"
+     "row": "Fixed R",
+     "when": {
+      "size_fixed_r": true
+     }
     },
     {
      "key": "fixed_r_smooth_mpc",
@@ -334,51 +490,75 @@
      "kind": "text",
      "default": "",
      "choices": [],
-     "help": "fixed-R smoothings in Mpc, the same scale in every box (e.g. 2.1625, the cross-box smoothing); TNG300-3-Dark has no common range at 10 5 3 cells: use 2.1625 Mpc with 3 2 cells there",
+     "help": "",
      "limits": [],
-     "row": "Fixed R"
+     "row": "Fixed R",
+     "when": {
+      "size_fixed_r": true
+     }
     }
    ]
   },
   {
-   "key": "voidtrack",
-   "title": "Void tracking",
-   "script": "plot/plot_void_tracking.py",
-   "per": "sim",
-   "about": "Size, BBKS shape and orientation of the deepest voids followed back in time through the merger trees.",
-   "output": "void_tracking/<sim>",
+   "key": "voidprof",
+   "group": "Voids",
+   "title": "Void profiles",
+   "script": "plot/plot_void_profiles.py",
+   "per": "series",
+   "about": "Stacked density, radial velocity and single-stream fraction around the voids, per size",
+   "output": "void_profiles/<sim>",
    "common": true,
+   "needs": [
+    "grids"
+   ],
+   "uses": [
+    "snapshots",
+    "estimator",
+    "prefix",
+    "smoothing"
+   ],
    "opts": [
     {
-     "key": "ref",
-     "label": "Reference snapshot",
-     "kind": "int",
-     "default": 99,
-     "choices": [],
-     "help": "The snapshot the tracking starts from",
-     "limits": [],
-     "row": ""
-    },
-    {
-     "key": "n_voids",
-     "label": "Voids",
-     "kind": "int",
-     "default": 5,
-     "choices": [],
-     "help": "",
-     "limits": [],
-     "row": ""
-    },
-    {
      "key": "radius",
-     "label": "radius",
+     "label": "void radius",
      "kind": "choice",
      "default": "r_v",
      "choices": [
       "r_v",
       "r_eff"
      ],
-     "help": "r_v: the measured radius, where the smoothed density around the void rises back to the mean; r_eff: the ellipsoid fit's curvature length, about 1.75 r_v",
+     "names": {
+      "r_v": "mean density",
+      "r_eff": "ellipsoid"
+     },
+     "help": "",
+     "limits": [],
+     "row": "Void options"
+    },
+    {
+     "key": "sample",
+     "label": "Voids",
+     "kind": "choice",
+     "default": "resolved",
+     "choices": [
+      "resolved",
+      "deep"
+     ],
+     "names": {
+      "resolved": "all resolved",
+      "deep": "deep only"
+     },
+     "help": "",
+     "limits": [],
+     "row": ""
+    },
+    {
+     "key": "keep_overlaps",
+     "label": "keep overlapping voids",
+     "kind": "bool",
+     "default": false,
+     "choices": [],
+     "help": "Also voids whose centre lies inside a deeper void",
      "limits": [],
      "row": "Void options"
     },
@@ -388,112 +568,34 @@
      "kind": "float",
      "default": 0.0,
      "choices": [],
-     "help": "0 = the default, 10 cells. E.g. 2.1625, TNG100's 10 cells: TNG50, TNG100 and TNG300 then find the same voids; the outputs get their own names",
+     "help": "0: automatic, 10 cells of a 512³ grid",
      "limits": [
       0.0,
       100.0,
       4
      ],
-     "row": "Void options"
-    },
-    {
-     "key": "link",
-     "label": "link",
-     "kind": "choice",
-     "default": "trees",
-     "choices": [
-      "trees",
-      "particles"
-     ],
-     "help": "how a void is followed back in time: trees, along the merger-tree tracers; particles, by its member particles (the earlier void that gave it most of them; reads the combined snapshots once, the links are then cached)",
-     "limits": [],
-     "row": "Followed by"
-    },
-    {
-     "key": "exclusive",
-     "label": "each particle in one void",
-     "kind": "bool",
-     "default": false,
-     "choices": [],
-     "help": "with the particle link only: a particle inside several voids' spheres belongs to the one whose centre is nearest in units of its R_v (the fate figure's partitioned links); at z of 1 and more the spheres overlap",
-     "limits": [],
-     "row": "Followed by"
-    }
-   ]
-  },
-  {
-   "key": "crossbox",
-   "title": "Void statistics across boxes",
-   "script": "plot/plot_void_crossbox.py",
-   "per": "sim",
-   "about": "Resolved fraction, distinct-void density, R_v and stacked profiles of several boxes side by side at one smoothing length in Mpc. Builds each box's void catalogues first (a minute and about 10 GB per 512 cubed snapshot) unless only redrawn.",
-   "output": "void_crossbox",
-   "common": false,
-   "opts": [
-    {
-     "key": "sims",
-     "label": "Boxes",
-     "kind": "text",
-     "default": "TNG50-3-Dark TNG100-3-Dark TNG300-3-Dark",
-     "choices": [],
-     "help": "space-separated simulation names",
-     "limits": [],
-     "row": ""
-    },
-    {
-     "key": "smooth_mpc",
-     "label": "Common smoothing in Mpc",
-     "kind": "float",
-     "default": 2.1625,
-     "choices": [],
-     "help": "2.1625 = config.CROSSBOX_SMOOTHING_MPC (2.1625 = 10.0002 TNG100-3-Dark cells)",
-     "limits": [
-      0.0,
-      100.0,
-      4
-     ],
-     "row": ""
-    },
-    {
-     "key": "z",
-     "label": "Redshifts of the bottom row",
-     "kind": "text",
-     "default": "0 0.5 1",
-     "choices": [],
-     "help": "space-separated, one figure each",
-     "limits": [],
-     "row": ""
-    },
-    {
-     "key": "n_boot",
-     "label": "Bootstrap resamples (0 = the script's default)",
-     "kind": "int",
-     "default": 0,
-     "choices": [],
-     "help": "",
-     "limits": [],
-     "row": ""
-    },
-    {
-     "key": "replot",
-     "label": "Only redraw from the saved results",
-     "kind": "bool",
-     "default": false,
-     "choices": [],
-     "help": "",
-     "limits": [],
-     "row": ""
+     "row": "Void options",
+     "old": true
     }
    ]
   },
   {
    "key": "voidevol",
+   "group": "Voids",
    "title": "Void profile evolution",
    "script": "plot/plot_void_profile_evolution.py",
    "per": "sim",
-   "about": "The stacked void density profiles across redshift, with the Hamaus, Sutter and Wandelt (2014) fit.",
+   "about": "Stacked void density profiles against redshift, with the Hamaus et al. (2014) fit",
    "output": "void_profile_evolution/<sim>",
    "common": true,
+   "needs": [
+    "grids"
+   ],
+   "uses": [
+    "estimator",
+    "prefix",
+    "smoothing"
+   ],
    "opts": [
     {
      "key": "rv_definition",
@@ -505,20 +607,147 @@
       "delta08",
       "ridge"
      ],
-     "help": "the void radius the profiles are scaled by: crossing: where the smoothed density first rises back to the mean; delta08: where the enclosed contrast reaches -0.8; ridge: the compensation ridge; one the catalogue lacks falls back to crossing",
+     "names": {
+      "crossing": "mean density",
+      "delta08": "δ = −0.8"
+     },
+     "help": "",
      "limits": [],
      "row": ""
     }
    ]
   },
   {
+   "key": "voidtrack",
+   "group": "Voids",
+   "title": "Void tracking",
+   "script": "plot/plot_void_tracking.py",
+   "per": "sim",
+   "about": "Size, shape and orientation of the deepest voids, followed back in time",
+   "output": "void_tracking/<sim>",
+   "common": true,
+   "needs": [
+    "grids",
+    {
+     "what": "trees",
+     "when": {
+      "link": "trees"
+     }
+    },
+    {
+     "what": "particles",
+     "when": {
+      "link": "particles"
+     }
+    }
+   ],
+   "uses": [
+    "estimator",
+    "prefix",
+    "smoothing"
+   ],
+   "opts": [
+    {
+     "key": "ref",
+     "label": "Follow back from snapshot",
+     "kind": "snapshot",
+     "default": 99,
+     "choices": [],
+     "help": "",
+     "limits": [],
+     "row": ""
+    },
+    {
+     "key": "n_voids",
+     "label": "Number of voids",
+     "kind": "int",
+     "default": 5,
+     "choices": [],
+     "help": "",
+     "limits": [],
+     "row": ""
+    },
+    {
+     "key": "radius",
+     "label": "void radius",
+     "kind": "choice",
+     "default": "r_v",
+     "choices": [
+      "r_v",
+      "r_eff"
+     ],
+     "names": {
+      "r_v": "mean density",
+      "r_eff": "ellipsoid"
+     },
+     "help": "",
+     "limits": [],
+     "row": "Void options"
+    },
+    {
+     "key": "smooth_mpc",
+     "label": "smoothing (Mpc)",
+     "kind": "float",
+     "default": 0.0,
+     "choices": [],
+     "help": "0: automatic, 10 cells of a 512³ grid",
+     "limits": [
+      0.0,
+      100.0,
+      4
+     ],
+     "row": "Void options",
+     "old": true
+    },
+    {
+     "key": "link",
+     "label": "",
+     "kind": "choice",
+     "default": "trees",
+     "choices": [
+      "trees",
+      "particles"
+     ],
+     "names": {
+      "trees": "merger trees",
+      "particles": "member particles"
+     },
+     "help": "",
+     "limits": [],
+     "row": "Followed by"
+    },
+    {
+     "key": "exclusive",
+     "label": "each particle in one void",
+     "kind": "bool",
+     "default": false,
+     "choices": [],
+     "help": "A particle in several voids counts for the nearest one",
+     "limits": [],
+     "row": "Followed by",
+     "when": {
+      "link": "particles"
+     }
+    }
+   ]
+  },
+  {
    "key": "voidenv",
+   "group": "Voids",
    "title": "Void environment",
    "script": "plot/plot_void_environment.py",
    "per": "sim",
-   "about": "Voids in clouds against voids in voids: by default the infall of the shell between 2 and 3 void radii (the density within two radii, Ceccarelli et al. 2013, as a choice), and how the two kinds evolve.",
+   "about": "Voids in clouds against voids in voids, and how both kinds evolve",
    "output": "void_environment/<sim>",
    "common": true,
+   "needs": [
+    "grids"
+   ],
+   "uses": [
+    "estimator",
+    "prefix",
+    "smoothing"
+   ],
    "opts": [
     {
      "key": "criterion",
@@ -530,7 +759,12 @@
       "density-smoothed",
       "density-raw"
      ],
-     "help": "what makes a void void-in-cloud: velocity (default): net infall of the shell between 2 and 3 R_v; density-smoothed: the smoothed density enclosed within 3 R_v above the mean; density-raw: the raw density enclosed within the factor below",
+     "names": {
+      "velocity": "infall",
+      "density-smoothed": "smoothed density",
+      "density-raw": "unsmoothed density"
+     },
+     "help": "",
      "limits": [],
      "row": "Void type"
     },
@@ -540,17 +774,20 @@
      "kind": "float",
      "default": 2.0,
      "choices": [],
-     "help": "density-raw only: its raw density contrast is taken within this many R_v (default 2, Ceccarelli et al. 2013); the default criterion is the infall of the shell between 2 and 3 R_v, which this does not change",
+     "help": "",
      "limits": [
       0.0,
       100.0,
       2
      ],
-     "row": "Void type"
+     "row": "Void type",
+     "when": {
+      "criterion": "density-raw"
+     }
     },
     {
      "key": "r_v_definition",
-     "label": "R_v",
+     "label": "void radius",
      "kind": "choice",
      "default": "crossing",
      "choices": [
@@ -558,7 +795,11 @@
       "delta08",
       "ridge"
      ],
-     "help": "which void radius: crossing: where the smoothed density first rises back to the mean; delta08: where the enclosed contrast reaches -0.8; ridge: the compensation ridge; a catalogue without it is rebuilt by the pipeline",
+     "names": {
+      "crossing": "mean density",
+      "delta08": "δ = −0.8"
+     },
+     "help": "",
      "limits": [],
      "row": "Void type"
     }
@@ -566,20 +807,30 @@
   },
   {
    "key": "voidfate",
-   "title": "Void fate",
+   "group": "Voids",
+   "title": "Void merging, snapshot to snapshot",
    "script": "plot/plot_void_fate.py",
    "per": "sim",
-   "about": "What becomes of each void between snapshots, linked by its member particles: survives, merges, splits or vanishes.",
+   "about": "Which voids survive, merge, split or vanish between snapshots",
    "output": "void_fate/<sim>",
    "common": true,
+   "needs": [
+    "grids",
+    "particles"
+   ],
+   "uses": [
+    "estimator",
+    "prefix",
+    "smoothing"
+   ],
    "opts": [
     {
      "key": "ref_snap",
-     "label": "direct link from snap",
-     "kind": "int",
+     "label": "direct link from snapshot",
+     "kind": "snapshot",
      "default": 33,
      "choices": [],
-     "help": "also link this snapshot directly to the last one (default 33, z = 2); one not among the linked snapshots adds no direct link",
+     "help": "Also linked directly to the last snapshot",
      "limits": [],
      "row": "Links"
     },
@@ -589,7 +840,7 @@
      "kind": "bool",
      "default": false,
      "choices": [],
-     "help": "a particle inside several voids' spheres goes to the one whose centre is nearest in units of its R_v (a partition of the matter: overlapping high-z voids cannot both pass half their matter to one descendant); its files are tagged '_exclusive'",
+     "help": "A particle in several voids counts for the nearest one",
      "limits": [],
      "row": "Links"
     }
@@ -597,22 +848,66 @@
   },
   {
    "key": "voidbasins",
-   "title": "What becomes of the voids",
+   "group": "Voids",
+   "title": "Voids merged or crushed since a snapshot",
    "script": "plot/plot_void_basins.py",
    "per": "series",
-   "about": "How many voids of the first snapshot have merged or been crushed by the later ones, by their size and their surroundings, and the same slab of the universe at each time. One figure per question, each as a PNG and a PDF. Needs two or more snapshots with their particles.",
+   "about": "How many voids have merged or been crushed, by size, walls and surroundings",
    "output": "void_basins/<sim>",
    "common": true,
+   "needs": [
+    {
+     "what": "grids",
+     "when": {
+      "table": "-"
+     }
+    },
+    {
+     "what": "particles",
+     "when": {
+      "table": "-"
+     }
+    }
+   ],
+   "uses": [
+    {
+     "what": "snapshots",
+     "when": {
+      "table": "-"
+     }
+    },
+    {
+     "what": "estimator",
+     "when": {
+      "table": "-"
+     }
+    },
+    {
+     "what": "prefix",
+     "when": {
+      "table": "-"
+     }
+    },
+    {
+     "what": "smoothing",
+     "when": {
+      "table": "-"
+     }
+    }
+   ],
    "opts": [
     {
      "key": "ref_snap",
      "label": "voids of snapshot",
-     "kind": "int",
+     "kind": "snapshot",
      "default": 0,
      "choices": [],
-     "help": "the snapshot whose voids are followed (0: the first of the selected ones)",
+     "help": "the first ticked one",
      "limits": [],
-     "row": "Voids"
+     "row": "Voids",
+     "when": {
+      "table": "-"
+     }
     },
     {
      "key": "smooth_mpc",
@@ -620,72 +915,122 @@
      "kind": "float",
      "default": 0.0,
      "choices": [],
-     "help": "the smoothing length that makes the voids (0: the void catalogue's)",
+     "help": "0: automatic, 10 cells of a 512³ grid",
      "limits": [
       0.0,
       100.0,
       4
      ],
-     "row": "Voids"
+     "row": "Voids",
+     "old": true
     },
     {
      "key": "beside",
-     "label": "Beside it",
-     "kind": "text",
+     "label": "Second simulation",
+     "kind": "simulation",
      "default": "",
      "choices": [],
-     "help": "a second simulation, drawn in the same figures (blank: none)",
+     "help": "none",
      "limits": [],
-     "row": ""
+     "row": "",
+     "when": {
+      "table": "-"
+     }
     },
     {
      "key": "table",
-     "label": "Redraw a table",
-     "kind": "text",
+     "label": "Redraw from table",
+     "kind": "file",
      "default": "",
      "choices": [],
-     "help": "a table these figures were drawn from (.h5): drawn again without measuring",
+     "help": ".h5 file",
      "limits": [],
      "row": ""
     }
    ]
   },
   {
+   "key": "voidtree",
+   "group": "Voids",
+   "title": "Voids inside voids",
+   "script": "plot/plot_void_tree.py",
+   "per": "snapshot",
+   "about": "Which void lies inside which, and how dense the walls between them are",
+   "output": "void_tree/<sim>/snapNNN",
+   "common": true,
+   "needs": [
+    "grids"
+   ],
+   "uses": [
+    "snapshots",
+    "estimator",
+    "prefix",
+    "smoothing"
+   ],
+   "opts": [
+    {
+     "key": "smooth_mpc",
+     "label": "smoothing (Mpc)",
+     "kind": "float",
+     "default": 0.0,
+     "choices": [],
+     "help": "0: automatic, 10 cells of a 512³ grid",
+     "limits": [
+      0.0,
+      100.0,
+      4
+     ],
+     "row": "Voids",
+     "old": true
+    }
+   ]
+  },
+  {
    "key": "voidpairs",
+   "group": "Voids",
    "title": "The same voids in two runs",
    "script": "plot/plot_void_pairs.py",
    "per": "series",
-   "about": "Two sets of grids of one box, such as curved against standard cells, or a universe without dark energy against one with it: the multi-stream volume in the voids, their shape, and how much each measure of the same void differs. One figure per question, each as a PNG and a PDF.",
+   "about": "How the voids of one box differ between two runs",
    "output": "void_pairs/<sim>",
    "common": true,
+   "needs": [
+    "grids"
+   ],
+   "uses": [
+    "snapshots",
+    "estimator",
+    "prefix",
+    "smoothing"
+   ],
    "opts": [
     {
      "key": "other",
      "label": "Second run",
-     "kind": "text",
+     "kind": "simulation",
      "default": "",
      "choices": [],
-     "help": "its simulation (blank: the selected one, with the grid prefix below)",
+     "help": "this simulation",
      "limits": [],
      "row": ""
     },
     {
      "key": "other_prefix",
-     "label": "Its grid prefix",
+     "label": "Its output prefix",
      "kind": "text",
      "default": "",
      "choices": [],
-     "help": "such as ps_curved (blank: the usual grids)",
+     "help": "the usual grids",
      "limits": [],
      "row": ""
     },
     {
      "key": "other_snaps",
      "label": "Its snapshots",
-     "kind": "text",
+     "kind": "snapshots",
      "default": "",
      "choices": [],
-     "help": "one for each selected snapshot (blank: the same numbers)",
+     "help": "None ticked: the same numbers",
      "limits": [],
      "row": ""
     },
@@ -695,17 +1040,17 @@
      "kind": "text",
      "default": "",
      "choices": [],
-     "help": "what the figures call the selected run, such as standard cells",
+     "help": "",
      "limits": [],
      "row": "Names"
     },
     {
      "key": "label_b",
-     "label": "second",
+     "label": "second run",
      "kind": "text",
      "default": "",
      "choices": [],
-     "help": "what the figures call the second run, such as curved cells",
+     "help": "",
      "limits": [],
      "row": "Names"
     },
@@ -715,72 +1060,160 @@
      "kind": "float",
      "default": 0.0,
      "choices": [],
-     "help": "the smoothing length that makes the voids (0: the void catalogue's)",
+     "help": "0: automatic, 10 cells of a 512³ grid",
      "limits": [
       0.0,
       100.0,
       4
      ],
-     "row": "Voids"
+     "row": "Voids",
+     "old": true
     }
    ]
   },
   {
    "key": "antihalos",
+   "group": "Voids",
    "title": "Voids as inverted halos",
    "script": "plot/plot_anti_halos.py",
    "per": "sim",
-   "about": "A lattice twin beside its inverted universe, in which the matter of every void forms a halo: both maps, and the voids' density, size, shape and growth against the mass of that halo. One figure per question, each as a PNG and a PDF.",
+   "about": "The voids of a twin beside the halos of its inverted universe",
    "output": "anti_halos/<sim>",
    "common": false,
    "opts": [
     {
      "key": "twin",
      "label": "Twin",
-     "kind": "text",
+     "kind": "run",
      "default": "",
      "choices": [],
-     "help": "the folder of a lattice twin (blank: the selected simulation)",
+     "help": "the simulation above",
      "limits": [],
-     "row": ""
+     "row": "",
+     "when": {
+      "table": "-"
+     }
     },
     {
      "key": "mirror",
      "label": "Inverted twin",
-     "kind": "text",
+     "kind": "run",
      "default": "",
      "choices": [],
-     "help": "the folder of its mirror, made with lamina twin --invert",
+     "help": "choose a run",
      "limits": [],
-     "row": ""
+     "row": "",
+     "when": {
+      "table": "-"
+     }
     },
     {
      "key": "voids",
      "label": "Void catalogue",
-     "kind": "text",
+     "kind": "file",
      "default": "",
      "choices": [],
-     "help": "the twin's, its .voids_gatenone.h5 file, to match with the halos (blank: none)",
+     "help": ".h5 file of the twin",
      "limits": [],
-     "row": ""
+     "row": "",
+     "when": {
+      "table": "-"
+     }
     },
     {
      "key": "min_particles",
-     "label": "Particles per halo",
+     "label": "Least particles per halo",
      "kind": "int",
      "default": 100,
      "choices": [],
-     "help": "halos of at least this many particles",
+     "help": "",
+     "limits": [],
+     "row": "",
+     "when": {
+      "table": "-"
+     }
+    },
+    {
+     "key": "table",
+     "label": "Redraw from table",
+     "kind": "file",
+     "default": "",
+     "choices": [],
+     "help": ".h5 file",
+     "limits": [],
+     "row": ""
+    }
+   ]
+  },
+  {
+   "key": "crossbox",
+   "group": "Voids",
+   "title": "Voids of several simulations",
+   "script": "plot/plot_void_crossbox.py",
+   "per": "sim",
+   "about": "Void numbers, radii and stacked profiles of several simulations at one smoothing",
+   "output": "void_crossbox",
+   "common": false,
+   "uses": [
+    "estimator",
+    "prefix",
+    "smoothing",
+    "bootstrap"
+   ],
+   "opts": [
+    {
+     "key": "sims",
+     "label": "Simulations",
+     "kind": "sims",
+     "default": "TNG50-3-Dark TNG100-3-Dark TNG300-3-Dark",
+     "choices": [],
+     "help": "",
      "limits": [],
      "row": ""
     },
     {
-     "key": "table",
-     "label": "Redraw a table",
-     "kind": "text",
-     "default": "",
+     "key": "smooth_mpc",
+     "label": "Common smoothing (Mpc)",
+     "kind": "float",
+     "default": 2.1625,
      "choices": [],
-     "help": "a table these figures were drawn from (.h5): drawn again without measuring",
+     "help": "",
+     "limits": [
+      0.0,
+      100.0,
+      4
+     ],
+     "row": "",
+     "old": true
+    },
+    {
+     "key": "z",
+     "label": "Redshifts of the bottom row",
+     "kind": "text",
+     "default": "0 0.5 1",
+     "choices": [],
+     "help": "",
+     "limits": [],
+     "row": ""
+    },
+    {
+     "key": "n_boot",
+     "label": "Bootstrap resamples (0: automatic)",
+     "kind": "int",
+     "default": 0,
+     "choices": [],
+     "help": "",
+     "limits": [],
+     "row": "",
+     "old": true
+    },
+    {
+     "key": "replot",
+     "label": "Redraw the saved results",
+     "kind": "bool",
+     "default": false,
+     "choices": [],
+     "help": "",
      "limits": [],
      "row": ""
     }
@@ -788,20 +1221,21 @@
   },
   {
    "key": "boxset",
+   "group": "Voids",
    "title": "Voids of a box set",
    "script": "plot/plot_box_set.py",
    "per": "sim",
-   "about": "The voids of many boxes with different seeds together (lamina box-set, or a set of boxes from the New simulation window): how many there are of each size, how far one box alone is off, and the density and the outflow around them, with errors from the scatter between the boxes. One figure per question, each as a PNG and a PDF.",
+   "about": "Void numbers and profiles over many seeds, with the scatter between boxes",
    "output": "box_set/<set>",
    "common": false,
    "opts": [
     {
      "key": "folder",
      "label": "Box set",
-     "kind": "text",
+     "kind": "box_set",
      "default": "",
      "choices": [],
-     "help": "the folder of the set (it holds set.json)",
+     "help": "choose a box set",
      "limits": [],
      "row": ""
     }
@@ -809,12 +1243,21 @@
   },
   {
    "key": "voidconv",
+   "group": "Voids",
    "title": "Void convergence",
    "script": "plot/plot_void_convergence.py",
    "per": "sim",
-   "about": "Resolution and estimator convergence of the void statistics: abundance, R_v and stacked profiles at different grid resolutions, and PS-DTFE against standard DTFE on the same voids.",
+   "about": "How the void statistics change with grid resolution and estimator",
    "output": "void_convergence/<sim>",
    "common": true,
+   "needs": [
+    "grids"
+   ],
+   "uses": [
+    "estimator",
+    "prefix",
+    "smoothing"
+   ],
    "opts": [
     {
      "key": "factors",
@@ -822,17 +1265,17 @@
      "kind": "text",
      "default": "2 4",
      "choices": [],
-     "help": "block-averaging factors of the grid, space-separated whole numbers (default 2 4: 512 to 256 and 128 cells)",
+     "help": "",
      "limits": [],
      "row": "Convergence"
     },
     {
      "key": "match_sigma",
-     "label": "match (σ)",
+     "label": "match within (σ)",
      "kind": "float",
      "default": 1.0,
      "choices": [],
-     "help": "the radius two voids match within, in smoothing lengths (default 1)",
+     "help": "σ: the smoothing length",
      "limits": [
       0.0,
       100.0,
@@ -846,7 +1289,7 @@
      "kind": "text",
      "default": "2.5 5",
      "choices": [],
-     "help": "the stacks' R_v range in smoothing lengths, two numbers lo hi (default 2.5 5)",
+     "help": "Lowest and highest",
      "limits": [],
      "row": "Convergence"
     }
@@ -854,305 +1297,63 @@
   },
   {
    "key": "voidcat",
-   "title": "Void catalogue build",
+   "group": "Voids",
+   "title": "Build void catalogues",
    "script": "lamina voids",
    "per": "snapshot",
-   "about": "Builds the void catalogue of each selected snapshot's grids with lamina voids into lamina's cache, where the command line finds it too (block-averaged first when the memory is not free), as the Runs tab's Build void catalogue, so Explore's outlines need not wait for it. The estimator and grid prefix are this tab's.",
+   "about": "Finds the voids of the ticked snapshots; draws nothing",
    "output": "(no figures)",
    "common": false,
+   "needs": [
+    "grids"
+   ],
+   "uses": [
+    "snapshots",
+    "estimator",
+    "prefix"
+   ],
+   "old": true,
    "opts": []
   },
   {
-   "key": "halotrack",
-   "title": "Halo tracking",
-   "script": "plot/plot_halo_tracking.py",
-   "per": "sim",
-   "about": "Mass, shape, orientation, mergers and field environment of subhalos along their main progenitor branch, and their evolution: a filmstrip of the particles with the ellipsoids and tidal axes, the shape against radius, the merger tree coloured by environment, an animation. Needs the merger trees (shapes and images also the group catalogues and snapshots).",
-   "output": "halo_tracking/<sim>",
-   "common": true,
-   "opts": [
-    {
-     "key": "ref",
-     "label": "Reference snapshot",
-     "kind": "int",
-     "default": 99,
-     "choices": [],
-     "help": "The snapshot the tracking starts from",
-     "limits": [],
-     "row": ""
-    },
-    {
-     "key": "top",
-     "label": "Most massive centrals",
-     "kind": "int",
-     "default": 5,
-     "choices": [],
-     "help": "",
-     "limits": [],
-     "row": ""
-    },
-    {
-     "key": "subhalos",
-     "label": "Subhalo IDs",
-     "kind": "text",
-     "default": "",
-     "choices": [],
-     "help": "SubfindIDs at the reference snapshot, space-separated (replaces the top N)",
-     "limits": [],
-     "row": ""
-    },
-    {
-     "key": "environment",
-     "label": "Field environment",
-     "kind": "bool",
-     "default": true,
-     "choices": [],
-     "help": "",
-     "limits": [],
-     "row": ""
-    },
-    {
-     "key": "min_ratio",
-     "label": "Merger ratio to mark",
-     "kind": "float",
-     "default": 0.1,
-     "choices": [],
-     "help": "",
-     "limits": [],
-     "row": ""
-    },
-    {
-     "key": "max_particles",
-     "label": "Shape particles (at most)",
-     "kind": "int",
-     "default": 2000000,
-     "choices": [],
-     "help": "a halo with more particles is measured from every k-th one",
-     "limits": [],
-     "row": ""
-    },
-    {
-     "key": "raw",
-     "label": "Unaveraged fields",
-     "kind": "bool",
-     "default": false,
-     "choices": [],
-     "help": "The raw fields instead of the volume-averaged ones",
-     "limits": [],
-     "row": ""
-    },
-    {
-     "key": "env_smooth",
-     "label": "smoothed density (Mpc)",
-     "kind": "text",
-     "default": "2 5",
-     "choices": [],
-     "help": "the density smoothed on these radii at the halo along the branch; empty: none",
-     "limits": [],
-     "row": "Additions"
-    },
-    {
-     "key": "tidal_smooth",
-     "label": "tidal frame (Mpc)",
-     "kind": "float",
-     "default": 3.0,
-     "choices": [],
-     "help": "the tidal tensor on this smoothing at the halo: eigenvalues, web class, the spin and shape axes against its axes; 0: none",
-     "limits": [
-      0.0,
-      50.0,
-      2
-     ],
-     "row": "Additions"
-    },
-    {
-     "key": "voids",
-     "label": "nearest void",
-     "kind": "bool",
-     "default": true,
-     "choices": [],
-     "help": "the nearest void of each snapshot in its radius (builds a catalogue where none is cached: about a minute and 10 GB at 512 cubed)",
-     "limits": [],
-     "row": "Additions"
-    },
-    {
-     "key": "shape_iterative",
-     "label": "iterative shape",
-     "kind": "bool",
-     "default": true,
-     "choices": [],
-     "help": "the shape by the iterative shape tensor within the R200c ellipsoid beside the mass tensor's",
-     "limits": [],
-     "row": "Additions"
-    },
-    {
-     "key": "shape_weight",
-     "label": "shape tensor",
-     "kind": "choice",
-     "default": "unweighted",
-     "choices": [
-      "unweighted",
-      "reduced"
-     ],
-     "help": "unweighted (Zemp et al. 2011); reduced: weighted by 1 / r^2 (Allgood et al. 2006), which makes shapes rounder",
-     "limits": [],
-     "row": "Additions"
-    },
-    {
-     "key": "shape_radii",
-     "label": "shape radii (R200c)",
-     "kind": "text",
-     "default": "0.1 0.25 0.5 1",
-     "choices": [],
-     "help": "the iterative shape within these fractions of R200c at every snapshot: shape against radius, the twist from inside out, the ellipsoids on the filmstrip; empty: none",
-     "limits": [],
-     "row": "Evolution"
-    },
-    {
-     "key": "shape_region",
-     "label": "shape at radius",
-     "kind": "choice",
-     "default": "shell",
-     "choices": [
-      "shell",
-      "enclosed"
-     ],
-     "help": "shell: the local shape in an ellipsoidal shell about each radius (Zemp et al. 2011); enclosed: within the whole ellipsoid (mixes in every smaller radius)",
-     "limits": [],
-     "row": "Evolution"
-    },
-    {
-     "key": "images",
-     "label": "filmstrip pixels",
-     "kind": "int",
-     "default": 128,
-     "choices": [],
-     "help": "the particles in a frame fixed at the latest shape's axes, three projections of this many pixels a side, at every snapshot with particles; 0: none",
-     "limits": [],
-     "row": "Evolution"
-    },
-    {
-     "key": "image_scale",
-     "label": "filmstrip scale",
-     "kind": "choice",
-     "default": "r200c",
-     "choices": [
-      "r200c",
-      "fixed"
-     ],
-     "help": "r200c: each snapshot in its own R200c (the shape fills every panel); fixed: all at the latest R200c (the growth shows)",
-     "limits": [],
-     "row": "Evolution"
-    },
-    {
-     "key": "tree",
-     "label": "merger tree",
-     "kind": "bool",
-     "default": true,
-     "choices": [],
-     "help": "the whole merger tree as a diagram, its nodes coloured by the environment additions",
-     "limits": [],
-     "row": "Evolution"
-    },
-    {
-     "key": "tree_min_ratio",
-     "label": "tree mass cut",
-     "kind": "float",
-     "default": 0.001,
-     "choices": [],
-     "help": "progenitors below this fraction of the halo's mass are left out with theirs",
-     "limits": [
-      0.0,
-      1.0,
-      4
-     ],
-     "row": "Evolution"
-    },
-    {
-     "key": "animate",
-     "label": "animation",
-     "kind": "choice",
-     "default": "gif",
-     "choices": [
-      "none",
-      "gif",
-      "mp4"
-     ],
-     "help": "the filmstrip as an animation, cross-faded between snapshots (mp4 needs ffmpeg, else gif)",
-     "limits": [],
-     "row": "Evolution"
-    }
-   ]
-  },
-  {
-   "key": "voidprof",
-   "title": "Void profiles",
-   "script": "plot/plot_void_profiles.py",
-   "per": "series",
-   "about": "Stacked density, radial velocity and single-stream fraction around the voids, in units of each void's radius, per size bin, at the selected snapshots.",
-   "output": "void_profiles/<sim>",
-   "common": true,
-   "opts": [
-    {
-     "key": "radius",
-     "label": "radius",
-     "kind": "choice",
-     "default": "r_v",
-     "choices": [
-      "r_v",
-      "r_eff"
-     ],
-     "help": "r_v: the measured radius, where the smoothed density around the void rises back to the mean; r_eff: the ellipsoid fit's curvature length, about 1.75 r_v",
-     "limits": [],
-     "row": "Void options"
-    },
-    {
-     "key": "sample",
-     "label": "Voids",
-     "kind": "choice",
-     "default": "resolved",
-     "choices": [
-      "resolved",
-      "deep"
-     ],
-     "help": "deep: only the voids whose centre is below the deep-void threshold",
-     "limits": [],
-     "row": ""
-    },
-    {
-     "key": "keep_overlaps",
-     "label": "keep overlapping voids",
-     "kind": "bool",
-     "default": false,
-     "choices": [],
-     "help": "also the voids whose centre lies inside the region of a deeper void",
-     "limits": [],
-     "row": "Void options"
-    },
-    {
-     "key": "smooth_mpc",
-     "label": "smoothing (Mpc)",
-     "kind": "float",
-     "default": 0.0,
-     "choices": [],
-     "help": "0 = the default, 10 cells. E.g. 2.1625, TNG100's 10 cells: TNG50, TNG100 and TNG300 then find the same voids; the outputs get their own names",
-     "limits": [
-      0.0,
-      100.0,
-      4
-     ],
-     "row": "Void options"
-    }
-   ]
-  },
-  {
    "key": "voidhalos",
+   "group": "Halos",
    "title": "Halos around voids",
    "script": "plot/plot_void_halos.py",
    "per": "series",
-   "about": "Halo number profiles and halo bias around the voids per halo-mass bin beside the matter profile, the halo mass function inside the voids against the box, and a census of the halos near each void against random spheres. Needs the group catalogue of each snapshot, or the merger trees.",
+   "about": "Halo numbers, bias and mass function in and around the voids",
    "output": "void_halos/<sim>",
    "common": true,
+   "needs": [
+    "grids",
+    {
+     "what": "halos",
+     "when": {
+      "halo_source": "auto"
+     }
+    },
+    {
+     "what": "groups",
+     "when": {
+      "halo_source": "catalogue"
+     }
+    },
+    {
+     "what": "trees",
+     "when": {
+      "halo_source": "trees"
+     }
+    }
+   ],
+   "uses": [
+    "snapshots",
+    "estimator",
+    "prefix",
+    "smoothing",
+    "bootstrap",
+    "least",
+    "seed"
+   ],
    "opts": [
     {
      "key": "halos",
@@ -1164,7 +1365,12 @@
       "centrals",
       "subhalos"
      ],
-     "help": "groups: FoF groups; centrals: each group's central subhalo; subhalos: every subhalo",
+     "names": {
+      "groups": "FoF groups",
+      "centrals": "central subhalos",
+      "subhalos": "all subhalos"
+     },
+     "help": "",
      "limits": [],
      "row": "Halos"
     },
@@ -1180,7 +1386,14 @@
       "fof",
       "subhalo"
      ],
-     "help": "default: M200c for groups, the subhalo mass otherwise; subhalos have only their own mass",
+     "names": {
+      "default": "automatic",
+      "m200c": "M200c",
+      "m200m": "M200m",
+      "fof": "FoF mass",
+      "subhalo": "subhalo mass"
+     },
+     "help": "Automatic: M200c for groups, else the subhalo mass",
      "limits": [],
      "row": "Halos"
     },
@@ -1194,17 +1407,23 @@
       "catalogue",
       "trees"
      ],
-     "help": "auto: the snapshot's group catalogue when it has one, else the merger trees",
+     "names": {
+      "auto": "catalogue, else trees",
+      "catalogue": "group catalogue",
+      "trees": "merger trees"
+     },
+     "help": "",
      "limits": [],
-     "row": "Halos"
+     "row": "Halos",
+     "more": true
     },
     {
      "key": "min_particles",
-     "label": "min particles",
+     "label": "least particles",
      "kind": "int",
      "default": 100,
      "choices": [],
-     "help": "halos with fewer particles are left out",
+     "help": "",
      "limits": [],
      "row": "Halo cut"
     },
@@ -1214,17 +1433,17 @@
      "kind": "text",
      "default": "",
      "choices": [],
-     "help": "lower edges, space-separated, the last bin open; empty: 1, 10 and 100 times the smallest halo",
+     "help": "Lower edges; blank: automatic",
      "limits": [],
      "row": "Halo cut"
     },
     {
      "key": "x_max",
-     "label": "out to R",
+     "label": "out to (R)",
      "kind": "float",
      "default": 3.0,
      "choices": [],
-     "help": "the outermost shell, in void radii",
+     "help": "",
      "limits": [
       0.5,
       20.0,
@@ -1240,25 +1459,27 @@
      "choices": [],
      "help": "",
      "limits": [],
-     "row": "Shells"
+     "row": "Shells",
+     "more": true
     },
     {
      "key": "hmf_x",
-     "label": "mass function within R",
+     "label": "mass function within (R)",
      "kind": "float",
      "default": 0.5,
      "choices": [],
-     "help": "the void mass function counts the halos within this many void radii (of the radius picked beside)",
+     "help": "",
      "limits": [
       0.1,
       10.0,
       2
      ],
-     "row": "Shells"
+     "row": "Shells",
+     "more": true
     },
     {
      "key": "hmf_radius",
-     "label": "R",
+     "label": "its void radius",
      "kind": "choice",
      "default": "crossing",
      "choices": [
@@ -1267,37 +1488,45 @@
       "ridge",
       "r_eff"
      ],
-     "help": "crossing: R_v, where the mean density inside reaches the cosmic mean (half of it holds about half the mean halo density); delta08: where it reaches 0.2 of the mean (the deep interior: few voids, few halos)",
+     "names": {
+      "crossing": "mean density",
+      "delta08": "δ = −0.8",
+      "r_eff": "ellipsoid"
+     },
+     "help": "",
      "limits": [],
-     "row": "Shells"
+     "row": "Shells",
+     "more": true
     },
     {
      "key": "fit_x",
-     "label": "fit to R",
+     "label": "fit out to (R)",
      "kind": "float",
      "default": 0.0,
      "choices": [],
-     "help": "the linear bias fit uses the shells out to here; 0: all",
+     "help": "0: all shells",
      "limits": [
       0.0,
       20.0,
       2
      ],
-     "row": "Bias"
+     "row": "Bias",
+     "more": true
     },
     {
      "key": "bias_min_delta",
-     "label": "min |delta_m|",
+     "label": "least |δ_m|",
      "kind": "float",
      "default": 0.1,
      "choices": [],
-     "help": "the per-shell bias only where the matter contrast is at least this far from 0",
+     "help": "Shells with a smaller matter contrast are left out",
      "limits": [
       0.0,
       1.0,
       3
      ],
-     "row": "Bias"
+     "row": "Bias",
+     "more": true
     },
     {
      "key": "census",
@@ -1305,29 +1534,32 @@
      "kind": "text",
      "default": "0.5 1 2",
      "choices": [],
-     "help": "the census counts the halos within these radii",
+     "help": "",
      "limits": [],
-     "row": "Census"
+     "row": "Census",
+     "more": true
     },
     {
      "key": "randoms",
-     "label": "randoms",
+     "label": "random spheres",
      "kind": "int",
      "default": 10,
      "choices": [],
-     "help": "random spheres per void for the census; 0: none",
+     "help": "Per void; 0: none",
      "limits": [],
-     "row": "Census"
+     "row": "Census",
+     "more": true
     },
     {
      "key": "massive",
-     "label": "massive (Msun)",
+     "label": "nearest halo above (Msun)",
      "kind": "text",
      "default": "1e13 1e14",
      "choices": [],
-     "help": "each void records how far the nearest halo above each of these masses lies",
+     "help": "",
      "limits": [],
-     "row": "Census"
+     "row": "Census",
+     "more": true
     },
     {
      "key": "sample",
@@ -1338,22 +1570,31 @@
       "resolved",
       "deep"
      ],
-     "help": "deep: only the voids whose centre is below the deep-void threshold",
+     "names": {
+      "resolved": "all resolved",
+      "deep": "deep only"
+     },
+     "help": "",
      "limits": [],
      "row": ""
     },
     {
      "key": "radius",
-     "label": "radius",
+     "label": "void radius",
      "kind": "choice",
      "default": "r_v",
      "choices": [
       "r_v",
       "r_eff"
      ],
-     "help": "r_v: the measured radius, where the smoothed density around the void rises back to the mean; r_eff: the ellipsoid fit's curvature length, about 1.75 r_v",
+     "names": {
+      "r_v": "mean density",
+      "r_eff": "ellipsoid"
+     },
+     "help": "",
      "limits": [],
-     "row": "Void options"
+     "row": "Void options",
+     "more": true
     },
     {
      "key": "keep_overlaps",
@@ -1361,9 +1602,10 @@
      "kind": "bool",
      "default": false,
      "choices": [],
-     "help": "also the voids whose centre lies inside the region of a deeper void",
+     "help": "Also voids whose centre lies inside a deeper void",
      "limits": [],
-     "row": "Void options"
+     "row": "Void options",
+     "more": true
     },
     {
      "key": "smooth_mpc",
@@ -1371,13 +1613,14 @@
      "kind": "float",
      "default": 0.0,
      "choices": [],
-     "help": "0 = the default, 10 cells. E.g. 2.1625, TNG100's 10 cells: TNG50, TNG100 and TNG300 then find the same voids; the outputs get their own names",
+     "help": "0: automatic, 10 cells of a 512³ grid",
      "limits": [
       0.0,
       100.0,
       4
      ],
-     "row": "Void options"
+     "row": "Void options",
+     "old": true
     },
     {
      "key": "n_boot",
@@ -1385,19 +1628,21 @@
      "kind": "int",
      "default": 200,
      "choices": [],
-     "help": "bootstrap resamples over the voids",
+     "help": "",
      "limits": [],
-     "row": "Statistics"
+     "row": "Statistics",
+     "old": true
     },
     {
      "key": "min_count",
-     "label": "min voids",
+     "label": "least voids per bin",
      "kind": "int",
      "default": 5,
      "choices": [],
-     "help": "voids a size bin needs to be stacked",
+     "help": "",
      "limits": [],
-     "row": "Statistics"
+     "row": "Statistics",
+     "old": true
     },
     {
      "key": "seed",
@@ -1405,20 +1650,335 @@
      "kind": "int",
      "default": 0,
      "choices": [],
-     "help": "seed of the bootstrap and the random spheres",
+     "help": "",
      "limits": [],
-     "row": "Statistics"
+     "row": "Statistics",
+     "old": true
+    }
+   ]
+  },
+  {
+   "key": "halotrack",
+   "group": "Halos",
+   "title": "Halo tracking",
+   "script": "plot/plot_halo_tracking.py",
+   "per": "sim",
+   "about": "Mass, shape, orientation, mergers and surroundings of halos along their main branch",
+   "output": "halo_tracking/<sim>",
+   "common": true,
+   "needs": [
+    "trees"
+   ],
+   "uses": [
+    {
+     "what": "estimator",
+     "when": {
+      "environment": true
+     }
+    },
+    {
+     "what": "prefix",
+     "when": {
+      "environment": true
+     }
+    }
+   ],
+   "opts": [
+    {
+     "key": "ref",
+     "label": "Follow back from snapshot",
+     "kind": "snapshot",
+     "default": 99,
+     "choices": [],
+     "help": "",
+     "limits": [],
+     "row": ""
+    },
+    {
+     "key": "subhalos",
+     "label": "Subhalo IDs",
+     "kind": "text",
+     "default": "",
+     "choices": [],
+     "help": "the most massive centrals",
+     "limits": [],
+     "row": ""
+    },
+    {
+     "key": "top",
+     "label": "Most massive centrals",
+     "kind": "int",
+     "default": 5,
+     "choices": [],
+     "help": "",
+     "limits": [],
+     "row": "",
+     "when": {
+      "subhalos": "-"
+     }
+    },
+    {
+     "key": "environment",
+     "label": "Field environment",
+     "kind": "bool",
+     "default": true,
+     "choices": [],
+     "help": "",
+     "limits": [],
+     "row": ""
+    },
+    {
+     "key": "min_ratio",
+     "label": "Mark mergers above ratio",
+     "kind": "float",
+     "default": 0.1,
+     "choices": [],
+     "help": "",
+     "limits": [],
+     "row": "",
+     "more": true
+    },
+    {
+     "key": "max_particles",
+     "label": "Shape particles (at most)",
+     "kind": "int",
+     "default": 2000000,
+     "choices": [],
+     "help": "",
+     "limits": [
+      1,
+      2000000000
+     ],
+     "row": "",
+     "more": true
+    },
+    {
+     "key": "raw",
+     "label": "Unaveraged fields",
+     "kind": "bool",
+     "default": false,
+     "choices": [],
+     "help": "",
+     "limits": [],
+     "row": "",
+     "old": true
+    },
+    {
+     "key": "env_smooth",
+     "label": "smoothed density (Mpc)",
+     "kind": "text",
+     "default": "2 5",
+     "choices": [],
+     "help": "Blank: none",
+     "limits": [],
+     "row": "Additions",
+     "more": true
+    },
+    {
+     "key": "tidal_smooth",
+     "label": "tidal frame (Mpc)",
+     "kind": "float",
+     "default": 3.0,
+     "choices": [],
+     "help": "0: none",
+     "limits": [
+      0.0,
+      50.0,
+      2
+     ],
+     "row": "Additions",
+     "more": true
+    },
+    {
+     "key": "voids",
+     "label": "nearest void",
+     "kind": "bool",
+     "default": true,
+     "choices": [],
+     "help": "",
+     "limits": [],
+     "row": "Additions",
+     "more": true
+    },
+    {
+     "key": "shape_iterative",
+     "label": "iterative shape",
+     "kind": "bool",
+     "default": true,
+     "choices": [],
+     "help": "",
+     "limits": [],
+     "row": "Additions",
+     "more": true
+    },
+    {
+     "key": "shape_weight",
+     "label": "shape tensor",
+     "kind": "choice",
+     "default": "unweighted",
+     "choices": [
+      "unweighted",
+      "reduced"
+     ],
+     "names": {
+      "reduced": "reduced (1/r²)"
+     },
+     "help": "Reduced makes shapes rounder",
+     "limits": [],
+     "row": "Additions",
+     "when": {
+      "shape_iterative|shape_radii": "+"
+     },
+     "more": true
+    },
+    {
+     "key": "shape_radii",
+     "label": "shape radii (R200c)",
+     "kind": "text",
+     "default": "0.1 0.25 0.5 1",
+     "choices": [],
+     "help": "Blank: none",
+     "limits": [],
+     "row": "Evolution",
+     "more": true
+    },
+    {
+     "key": "shape_region",
+     "label": "shape at radius",
+     "kind": "choice",
+     "default": "shell",
+     "choices": [
+      "shell",
+      "enclosed"
+     ],
+     "names": {
+      "enclosed": "whole ellipsoid"
+     },
+     "help": "",
+     "limits": [],
+     "row": "Evolution",
+     "when": {
+      "shape_radii": "+"
+     },
+     "more": true
+    },
+    {
+     "key": "images",
+     "label": "filmstrip pixels",
+     "kind": "int",
+     "default": 128,
+     "choices": [],
+     "help": "Per side; 0: none",
+     "limits": [],
+     "row": "Evolution"
+    },
+    {
+     "key": "image_scale",
+     "label": "filmstrip scale",
+     "kind": "choice",
+     "default": "r200c",
+     "choices": [
+      "r200c",
+      "fixed"
+     ],
+     "names": {
+      "r200c": "each snapshot's R200c",
+      "fixed": "the latest R200c"
+     },
+     "help": "",
+     "limits": [],
+     "row": "Evolution",
+     "when": {
+      "images": "+"
+     },
+     "more": true
+    },
+    {
+     "key": "tree",
+     "label": "merger tree",
+     "kind": "bool",
+     "default": true,
+     "choices": [],
+     "help": "",
+     "limits": [],
+     "row": "Evolution"
+    },
+    {
+     "key": "tree_min_ratio",
+     "label": "tree mass cut",
+     "kind": "float",
+     "default": 0.001,
+     "choices": [],
+     "help": "Progenitors below this fraction of the halo's mass are left out",
+     "limits": [
+      0.0,
+      1.0,
+      4
+     ],
+     "row": "Evolution",
+     "when": {
+      "tree": true
+     },
+     "more": true
+    },
+    {
+     "key": "animate",
+     "label": "animation",
+     "kind": "choice",
+     "default": "gif",
+     "choices": [
+      "none",
+      "gif",
+      "mp4"
+     ],
+     "names": {
+      "gif": "GIF",
+      "mp4": "MP4"
+     },
+     "help": "MP4 needs ffmpeg",
+     "limits": [],
+     "row": "Evolution",
+     "when": {
+      "images": "+"
+     },
+     "more": true
     }
    ]
   },
   {
    "key": "haloassembly",
+   "group": "Halos",
    "title": "Halo assembly and environment",
    "script": "plot/plot_halo_assembly.py",
    "per": "series",
-   "about": "Formation redshift, accretion rate and major-merger rate of the halos per mass bin against the distance to the nearest void and the cosmic-web class, also ranked at fixed mass (assembly bias), and the median mass histories. Needs the merger trees and the group catalogue (or the trees) of each snapshot.",
+   "about": "Formation, accretion and mergers of halos, by nearest void and web class",
    "output": "halo_assembly/<sim>",
    "common": true,
+   "needs": [
+    "grids",
+    "trees",
+    {
+     "what": "groups",
+     "when": {
+      "halo_source": "catalogue"
+     }
+    },
+    {
+     "what": "caustics",
+     "when": {
+      "web": "caustic"
+     }
+    }
+   ],
+   "uses": [
+    "snapshots",
+    "estimator",
+    "prefix",
+    "smoothing",
+    "bootstrap",
+    "least",
+    "seed"
+   ],
    "opts": [
     {
      "key": "halos",
@@ -1430,7 +1990,12 @@
       "groups",
       "subhalos"
      ],
-     "help": "groups: FoF groups; centrals: each group's central subhalo; subhalos: every subhalo",
+     "names": {
+      "centrals": "central subhalos",
+      "groups": "FoF groups",
+      "subhalos": "all subhalos"
+     },
+     "help": "",
      "limits": [],
      "row": "Halos"
     },
@@ -1446,7 +2011,14 @@
       "fof",
       "subhalo"
      ],
-     "help": "default: M200c for groups, the subhalo mass otherwise; subhalos have only their own mass",
+     "names": {
+      "default": "automatic",
+      "m200c": "M200c",
+      "m200m": "M200m",
+      "fof": "FoF mass",
+      "subhalo": "subhalo mass"
+     },
+     "help": "Automatic: M200c for groups, else the subhalo mass",
      "limits": [],
      "row": "Halos"
     },
@@ -1460,17 +2032,23 @@
       "catalogue",
       "trees"
      ],
-     "help": "auto: the snapshot's group catalogue when it has one, else the merger trees",
+     "names": {
+      "auto": "catalogue, else trees",
+      "catalogue": "group catalogue",
+      "trees": "merger trees"
+     },
+     "help": "",
      "limits": [],
-     "row": "Halos"
+     "row": "Halos",
+     "more": true
     },
     {
      "key": "min_particles",
-     "label": "min particles",
+     "label": "least particles",
      "kind": "int",
      "default": 100,
      "choices": [],
-     "help": "halos with fewer particles are left out",
+     "help": "",
      "limits": [],
      "row": "Halo cut"
     },
@@ -1480,65 +2058,69 @@
      "kind": "text",
      "default": "",
      "choices": [],
-     "help": "lower edges, space-separated, the last bin open; empty: 1, 10 and 100 times the smallest halo",
+     "help": "Lower edges; blank: automatic",
      "limits": [],
      "row": "Halo cut"
     },
     {
      "key": "formation_fraction",
-     "label": "formation at M/M0",
+     "label": "formed at M/M₀",
      "kind": "float",
      "default": 0.5,
      "choices": [],
-     "help": "z_f: where the main branch first falls below this fraction of today's mass",
+     "help": "",
      "limits": [
       0.05,
       0.95,
       2
      ],
-     "row": "Assembly"
+     "row": "Assembly",
+     "more": true
     },
     {
      "key": "accretion_dlna",
-     "label": "accretion over dln a",
+     "label": "accretion over Δln a",
      "kind": "float",
      "default": 0.405465,
      "choices": [],
-     "help": "Gamma = dlnM/dlna over this step back in ln a (default ln 1.5)",
+     "help": "0.405 = ln 1.5",
      "limits": [
       0.01,
       3.0,
       6
      ],
-     "row": "Assembly"
+     "row": "Assembly",
+     "more": true
     },
     {
      "key": "major_ratio",
-     "label": "major merger",
+     "label": "major merger ratio",
      "kind": "float",
      "default": 0.25,
      "choices": [],
-     "help": "the smallest maxpast mass ratio of a major merger",
+     "help": "",
      "limits": [
       0.01,
       1.0,
       3
      ],
-     "row": "Assembly"
+     "row": "Assembly",
+     "more": true
     },
     {
      "key": "minor_ratio",
-     "label": "minor merger",
+     "label": "minor merger ratio",
      "kind": "float",
      "default": 0.1,
      "choices": [],
-     "help": "the smallest of a minor one",
+     "help": "",
      "limits": [
       0.001,
       1.0,
       3
      ],
-     "row": "Assembly"
+     "row": "Assembly",
+     "more": true
     },
     {
      "key": "merger_z",
@@ -1546,13 +2128,14 @@
      "kind": "float",
      "default": 2.0,
      "choices": [],
-     "help": "mergers are counted since this redshift",
+     "help": "",
      "limits": [
       0.0,
       20.0,
       2
      ],
-     "row": "Assembly"
+     "row": "Assembly",
+     "more": true
     },
     {
      "key": "web",
@@ -1564,7 +2147,11 @@
       "caustic",
       "none"
      ],
-     "help": "tidal: the eigenvalues of the tidal tensor at the halo (Hahn et al. 2007); caustic: the collapse class of a run with caustics; none",
+     "names": {
+      "tidal": "tidal tensor",
+      "caustic": "caustics"
+     },
+     "help": "Caustics: needs a run with caustics",
      "limits": [],
      "row": "Environment"
     },
@@ -1580,21 +2167,29 @@
       50.0,
       2
      ],
-     "row": "Environment"
+     "row": "Environment",
+     "when": {
+      "web": "tidal"
+     },
+     "more": true
     },
     {
      "key": "lambda_th",
-     "label": "lambda_th",
+     "label": "eigenvalue threshold",
      "kind": "float",
      "default": 0.0,
      "choices": [],
-     "help": "the web class's eigenvalue threshold",
+     "help": "",
      "limits": [
       -5.0,
       5.0,
       3
      ],
-     "row": "Environment"
+     "row": "Environment",
+     "when": {
+      "web": "tidal"
+     },
+     "more": true
     },
     {
      "key": "x_edges",
@@ -1602,9 +2197,10 @@
      "kind": "text",
      "default": "0 0.5 1 1.5 2 3 5",
      "choices": [],
-     "help": "edges of the nearest-void distance bins, in void radii, the last bin open",
+     "help": "Distance to the nearest void, in its radii",
      "limits": [],
-     "row": "Environment"
+     "row": "Environment",
+     "more": true
     },
     {
      "key": "sample",
@@ -1615,22 +2211,31 @@
       "resolved",
       "deep"
      ],
-     "help": "deep: only the voids whose centre is below the deep-void threshold",
+     "names": {
+      "resolved": "all resolved",
+      "deep": "deep only"
+     },
+     "help": "",
      "limits": [],
      "row": ""
     },
     {
      "key": "radius",
-     "label": "radius",
+     "label": "void radius",
      "kind": "choice",
      "default": "r_v",
      "choices": [
       "r_v",
       "r_eff"
      ],
-     "help": "r_v: the measured radius, where the smoothed density around the void rises back to the mean; r_eff: the ellipsoid fit's curvature length, about 1.75 r_v",
+     "names": {
+      "r_v": "mean density",
+      "r_eff": "ellipsoid"
+     },
+     "help": "",
      "limits": [],
-     "row": "Void options"
+     "row": "Void options",
+     "more": true
     },
     {
      "key": "keep_overlaps",
@@ -1638,9 +2243,10 @@
      "kind": "bool",
      "default": false,
      "choices": [],
-     "help": "also the voids whose centre lies inside the region of a deeper void",
+     "help": "Also voids whose centre lies inside a deeper void",
      "limits": [],
-     "row": "Void options"
+     "row": "Void options",
+     "more": true
     },
     {
      "key": "smooth_mpc",
@@ -1648,13 +2254,14 @@
      "kind": "float",
      "default": 0.0,
      "choices": [],
-     "help": "0 = the default, 10 cells. E.g. 2.1625, TNG100's 10 cells: TNG50, TNG100 and TNG300 then find the same voids; the outputs get their own names",
+     "help": "0: automatic, 10 cells of a 512³ grid",
      "limits": [
       0.0,
       100.0,
       4
      ],
-     "row": "Void options"
+     "row": "Void options",
+     "old": true
     },
     {
      "key": "rank_dex",
@@ -1662,13 +2269,14 @@
      "kind": "float",
      "default": 0.2,
      "choices": [],
-     "help": "z_f and Gamma ranked among the halos within mass bins this wide",
+     "help": "Halos are ranked within mass bins this wide",
      "limits": [
       0.01,
       2.0,
       3
      ],
-     "row": "Statistics"
+     "row": "Statistics",
+     "more": true
     },
     {
      "key": "n_boot",
@@ -1676,19 +2284,21 @@
      "kind": "int",
      "default": 200,
      "choices": [],
-     "help": "bootstrap resamples over the halos",
+     "help": "",
      "limits": [],
-     "row": "Statistics"
+     "row": "Statistics",
+     "old": true
     },
     {
      "key": "min_count",
-     "label": "min halos",
+     "label": "least halos per bin",
      "kind": "int",
      "default": 10,
      "choices": [],
-     "help": "halos a bin needs to be stacked",
+     "help": "",
      "limits": [],
-     "row": "Statistics"
+     "row": "Statistics",
+     "old": true
     },
     {
      "key": "seed",
@@ -1698,18 +2308,55 @@
      "choices": [],
      "help": "",
      "limits": [],
-     "row": "Statistics"
+     "row": "Statistics",
+     "old": true
     }
    ]
   },
   {
    "key": "phasehalos",
+   "group": "Halos",
    "title": "Halos in phase space",
    "script": "plot/plot_phase_halos.py",
    "per": "series",
-   "about": "Volume and mass by stream count and collapse class, where the halos sit in them, the stream count around halos in r / R200 with their phase-space boundary, and the single-stream mass against the mass outside FoF groups. Needs PS-DTFE grids and the group catalogue (the particles for the split).",
+   "about": "Halos against stream count and collapse class, and their splashback boundary",
    "output": "phase_halos/<sim>",
    "common": true,
+   "needs": [
+    "ps",
+    {
+     "what": "halos",
+     "when": {
+      "halo_source": "auto"
+     }
+    },
+    {
+     "what": "groups",
+     "when": {
+      "halo_source": "catalogue"
+     }
+    },
+    {
+     "what": "trees",
+     "when": {
+      "halo_source": "trees"
+     }
+    },
+    {
+     "what": "trees",
+     "when": {
+      "accretion": true
+     }
+    }
+   ],
+   "uses": [
+    "snapshots",
+    "estimator",
+    "prefix",
+    "bootstrap",
+    "least",
+    "seed"
+   ],
    "opts": [
     {
      "key": "halos",
@@ -1721,7 +2368,12 @@
       "centrals",
       "subhalos"
      ],
-     "help": "groups: FoF groups; centrals: each group's central subhalo; subhalos: every subhalo",
+     "names": {
+      "groups": "FoF groups",
+      "centrals": "central subhalos",
+      "subhalos": "all subhalos"
+     },
+     "help": "",
      "limits": [],
      "row": "Halos"
     },
@@ -1737,7 +2389,14 @@
       "fof",
       "subhalo"
      ],
-     "help": "default: M200c for groups, the subhalo mass otherwise; subhalos have only their own mass",
+     "names": {
+      "default": "automatic",
+      "m200c": "M200c",
+      "m200m": "M200m",
+      "fof": "FoF mass",
+      "subhalo": "subhalo mass"
+     },
+     "help": "Automatic: M200c for groups, else the subhalo mass",
      "limits": [],
      "row": "Halos"
     },
@@ -1751,17 +2410,23 @@
       "catalogue",
       "trees"
      ],
-     "help": "auto: the snapshot's group catalogue when it has one, else the merger trees",
+     "names": {
+      "auto": "catalogue, else trees",
+      "catalogue": "group catalogue",
+      "trees": "merger trees"
+     },
+     "help": "",
      "limits": [],
-     "row": "Halos"
+     "row": "Halos",
+     "more": true
     },
     {
      "key": "min_particles",
-     "label": "min particles",
+     "label": "least particles",
      "kind": "int",
      "default": 100,
      "choices": [],
-     "help": "halos with fewer particles are left out",
+     "help": "",
      "limits": [],
      "row": "Halo cut"
     },
@@ -1771,7 +2436,7 @@
      "kind": "text",
      "default": "",
      "choices": [],
-     "help": "lower edges, space-separated, the last bin open; empty: 1, 10 and 100 times the smallest halo",
+     "help": "Lower edges; blank: automatic",
      "limits": [],
      "row": "Halo cut"
     },
@@ -1784,9 +2449,13 @@
       "streams",
       "cell_streams"
      ],
-     "help": "streams: the run's volume-averaged stream count; cell_streams: the streams found per cell (--ps-cell-streams or lamina streams)",
+     "names": {
+      "streams": "mean stream count",
+      "cell_streams": "streams per cell"
+     },
+     "help": "Streams per cell: needs a run with per-stream values",
      "limits": [],
-     "row": "Phase space"
+     "row": "Streams"
     },
     {
      "key": "stream_edges",
@@ -1794,13 +2463,14 @@
      "kind": "text",
      "default": "3 10 30 100",
      "choices": [],
-     "help": "edges of the multi-stream bins after the single-stream one, the last open",
+     "help": "",
      "limits": [],
-     "row": "Phase space"
+     "row": "Streams",
+     "more": true
     },
     {
      "key": "particles",
-     "label": "particles",
+     "label": "split particles by FoF",
      "kind": "choice",
      "default": "auto",
      "choices": [
@@ -1808,23 +2478,28 @@
       "yes",
       "no"
      ],
-     "help": "every particle in its cell for the FoF / non-FoF split (auto: when the chunks are on disk)",
+     "names": {
+      "auto": "automatic"
+     },
+     "help": "Automatic: when the particle files are on disk",
      "limits": [],
-     "row": "Phase space"
+     "row": "Streams",
+     "more": true
     },
     {
      "key": "x_max",
-     "label": "out to R200",
+     "label": "out to (R200)",
      "kind": "float",
      "default": 3.0,
      "choices": [],
-     "help": "the outermost profile shell",
+     "help": "",
      "limits": [
       0.5,
       20.0,
       2
      ],
-     "row": "Profiles"
+     "row": "Profiles",
+     "more": true
     },
     {
      "key": "x_bins",
@@ -1834,21 +2509,23 @@
      "choices": [],
      "help": "",
      "limits": [],
-     "row": "Profiles"
+     "row": "Profiles",
+     "more": true
     },
     {
      "key": "profile_min_cells",
-     "label": "min R200 (cells)",
+     "label": "least R200 (cells)",
      "kind": "float",
      "default": 2.0,
      "choices": [],
-     "help": "profiles only for halos whose R200 spans at least this many grid cells",
+     "help": "Smaller halos get no profile",
      "limits": [
       0.0,
       50.0,
       2
      ],
-     "row": "Profiles"
+     "row": "Profiles",
+     "more": true
     },
     {
      "key": "n_boot",
@@ -1856,19 +2533,21 @@
      "kind": "int",
      "default": 200,
      "choices": [],
-     "help": "bootstrap resamples over the halos",
+     "help": "",
      "limits": [],
-     "row": "Statistics"
+     "row": "Statistics",
+     "old": true
     },
     {
      "key": "min_count",
-     "label": "min halos",
+     "label": "least halos per bin",
      "kind": "int",
      "default": 5,
      "choices": [],
-     "help": "halos a mass bin needs for its stacked profile",
+     "help": "",
      "limits": [],
-     "row": "Statistics"
+     "row": "Statistics",
+     "old": true
     },
     {
      "key": "seed",
@@ -1878,7 +2557,8 @@
      "choices": [],
      "help": "",
      "limits": [],
-     "row": "Statistics"
+     "row": "Statistics",
+     "old": true
     },
     {
      "key": "boundary",
@@ -1889,7 +2569,11 @@
       "steepest",
       "fraction"
      ],
-     "help": "the phase-space boundary: steepest (where the stream count falls most steeply, the outermost caustic, found as the density's splashback radius is) or fraction (where the multi-stream fraction falls below the level)",
+     "names": {
+      "steepest": "steepest fall",
+      "fraction": "multi-stream fraction"
+     },
+     "help": "",
      "limits": [],
      "row": "Splashback"
     },
@@ -1899,27 +2583,32 @@
      "kind": "float",
      "default": 0.5,
      "choices": [],
-     "help": "the multi-stream fraction of the fraction boundary",
+     "help": "",
      "limits": [
       0.05,
       0.95,
       2
      ],
-     "row": "Splashback"
+     "row": "Splashback",
+     "when": {
+      "boundary": "fraction"
+     },
+     "more": true
     },
     {
      "key": "log_x_max",
-     "label": "log profiles to R200",
+     "label": "log profiles out to (R200)",
      "kind": "float",
      "default": 6.0,
      "choices": [],
-     "help": "the log-spaced profiles (stream count, grid and particle density) from 0.1 R200 out to this",
+     "help": "",
      "limits": [
       1.5,
       20.0,
       1
      ],
-     "row": "Splashback"
+     "row": "Splashback",
+     "more": true
     },
     {
      "key": "log_bins",
@@ -1927,33 +2616,36 @@
      "kind": "int",
      "default": 60,
      "choices": [],
-     "help": "log-spaced bins of those profiles (60: about Diemer & Kravtsov 2014's spacing)",
+     "help": "",
      "limits": [],
-     "row": "Splashback"
+     "row": "Splashback",
+     "more": true
     },
     {
      "key": "sg_window",
-     "label": "slope window",
+     "label": "slope window (bins)",
      "kind": "int",
      "default": 15,
      "choices": [],
-     "help": "the Savitzky-Golay window of the log slopes, in bins (odd; 15 as More et al. 2015)",
+     "help": "An odd number",
      "limits": [],
-     "row": "Splashback"
+     "row": "Splashback",
+     "more": true
     },
     {
      "key": "rho_min_particles",
-     "label": "min particles (density)",
+     "label": "least particles (density)",
      "kind": "int",
      "default": 1000,
      "choices": [],
-     "help": "the particles' density profile only for halos with this many particles",
+     "help": "",
      "limits": [],
-     "row": "Splashback"
+     "row": "Splashback",
+     "more": true
     },
     {
      "key": "dk14",
-     "label": "DK14 fit",
+     "label": "Diemer & Kravtsov (2014) fit",
      "kind": "choice",
      "default": "fixed",
      "choices": [
@@ -1961,9 +2653,14 @@
       "free",
       "none"
      ],
-     "help": "fit Diemer & Kravtsov's (2014) profile to the stacked densities and take R_sp where it is steepest (O'Neil et al. 2021): fixed (beta and gamma as Diemer & Kravtsov, alpha from the peak height), free (all eight parameters) or none",
+     "names": {
+      "fixed": "slopes fixed",
+      "free": "all free"
+     },
+     "help": "Fixed: β and γ held, α from the peak height",
      "limits": [],
-     "row": "Splashback"
+     "row": "Splashback",
+     "more": true
     },
     {
      "key": "rho_satellites",
@@ -1974,66 +2671,100 @@
       "keep",
       "remove"
      ],
-     "help": "the particles' density profiles with the satellite subhalos' particles (keep, as the stacked profiles of Diemer & Kravtsov and More et al.) or without them (the smooth matter, as Mansfield et al. 2017)",
+     "help": "",
      "limits": [],
-     "row": "Splashback"
+     "row": "Splashback",
+     "more": true
     },
     {
      "key": "accretion",
-     "label": "splashback test",
+     "label": "by accretion rate",
      "kind": "bool",
      "default": false,
      "choices": [],
-     "help": "each halo's accretion rate Gamma from the merger trees; the slopes, the splashback radius and the phase-space boundary per Gamma bin beside the fits of More, Diemer & Kravtsov (2015) and Diemer (2020)",
+     "help": "Needs the merger trees",
      "limits": [],
-     "row": "Splashback"
+     "row": "Splashback",
+     "more": true
     },
     {
      "key": "gamma",
-     "label": "Gamma",
+     "label": "Γ",
      "kind": "choice",
      "default": "dyn",
      "choices": [
       "dyn",
       "dlna"
      ],
-     "help": "dyn: over one crossing time (Diemer 2017's Gamma_dyn, what the Diemer 2020 fit takes); dlna: over ln a = ln 1.5 (More et al. 2015)",
+     "names": {
+      "dyn": "over a crossing time",
+      "dlna": "over Δln a = ln 1.5"
+     },
+     "help": "",
      "limits": [],
-     "row": "Splashback"
+     "row": "Splashback",
+     "when": {
+      "accretion": true
+     },
+     "more": true
     },
     {
      "key": "gamma_mass",
-     "label": "Gamma from",
+     "label": "Γ from",
      "kind": "choice",
      "default": "m200m",
      "choices": [
       "m200m",
       "subhalo"
      ],
-     "help": "the mass along the main branch: the group's M200m where the subhalo is its central, or SubhaloMass",
+     "names": {
+      "m200m": "M200m",
+      "subhalo": "subhalo mass"
+     },
+     "help": "",
      "limits": [],
-     "row": "Splashback"
+     "row": "Splashback",
+     "when": {
+      "accretion": true
+     },
+     "more": true
     },
     {
      "key": "gamma_edges",
-     "label": "Gamma bins",
+     "label": "Γ bins",
      "kind": "text",
      "default": "0.5 1.5 3",
      "choices": [],
-     "help": "edges of the accretion-rate bins, the first and last open",
+     "help": "",
      "limits": [],
-     "row": "Splashback"
+     "row": "Splashback",
+     "when": {
+      "accretion": true
+     },
+     "more": true
     }
    ]
   },
   {
    "key": "tidaltorque",
+   "group": "Halos",
    "title": "Spin from tidal torques",
    "script": "plot/plot_tidal_torque.py",
    "per": "series",
-   "about": "Tidal-torque theory halo by halo (Porciani, Dekel & Hoffman 2002): each halo's spin predicted from its Lagrangian patch in the initial conditions (the inertia tensor and the tidal tensor at the Lagrangian radius) against the patch's initial spin and the halo's spin at the snapshot, the time linear growth must run, the scan over smoothing radii and the inertia axes against the tidal axes. Needs the group catalogue, the snapshot's particle IDs and velocities and the initial conditions.",
+   "about": "Halo spins predicted from the initial tidal field against the measured ones",
    "output": "tidal_torque/<sim>",
    "common": false,
+   "needs": [
+    "groups",
+    "particles",
+    "ics"
+   ],
+   "uses": [
+    "snapshots",
+    "bootstrap",
+    "least",
+    "seed"
+   ],
    "opts": [
     {
      "key": "halos",
@@ -2044,7 +2775,11 @@
       "groups",
       "centrals"
      ],
-     "help": "groups: every dark matter particle of each FoF group (as Porciani et al. 2002); centrals: each group's central subhalo, its bound particles",
+     "names": {
+      "groups": "FoF groups",
+      "centrals": "central subhalos"
+     },
+     "help": "",
      "limits": [],
      "row": "Halos"
     },
@@ -2060,17 +2795,24 @@
       "m200m",
       "subhalo"
      ],
-     "help": "the mass of the mass bins; default: the FoF mass for groups, the subhalo mass for centrals (the Lagrangian radius always takes the particles' own mass)",
+     "names": {
+      "default": "automatic",
+      "fof": "FoF mass",
+      "m200c": "M200c",
+      "m200m": "M200m",
+      "subhalo": "subhalo mass"
+     },
+     "help": "Automatic: the FoF mass for groups, else the subhalo mass",
      "limits": [],
      "row": "Halos"
     },
     {
      "key": "min_particles",
-     "label": "min particles",
+     "label": "least particles",
      "kind": "int",
      "default": 300,
      "choices": [],
-     "help": "halos with fewer particles are left out (below about 300 the spin's direction is mostly noise)",
+     "help": "Below about 300 the spin direction is mostly noise",
      "limits": [],
      "row": "Halo cut"
     },
@@ -2080,7 +2822,7 @@
      "kind": "text",
      "default": "",
      "choices": [],
-     "help": "lower edges, space-separated, the last bin open; empty: 1, 10 and 100 times the smallest halo",
+     "help": "Lower edges; blank: automatic",
      "limits": [],
      "row": "Halo cut"
     },
@@ -2093,7 +2835,7 @@
       "velocity",
       "density"
      ],
-     "help": "the initial contrast the tidal tensor comes from: velocity (-div v / (a H f), free of the glass's sampling noise) or density (the particles' own, cloud in cell)",
+     "help": "",
      "limits": [],
      "row": "Initial conditions"
     },
@@ -2103,9 +2845,10 @@
      "kind": "int",
      "default": 0,
      "choices": [],
-     "help": "cells per side of the initial fields; 0: the largest fast FFT size up to the particles' cube root, at most 512",
+     "help": "0: automatic, at most 512",
      "limits": [],
-     "row": "Initial conditions"
+     "row": "Initial conditions",
+     "more": true
     },
     {
      "key": "smooth_factor",
@@ -2113,7 +2856,7 @@
      "kind": "float",
      "default": 1.0,
      "choices": [],
-     "help": "the tidal tensor's top-hat radius in Lagrangian radii (1: Porciani et al.)",
+     "help": "",
      "limits": [
       0.05,
       10.0,
@@ -2127,9 +2870,10 @@
      "kind": "text",
      "default": "0.5 0.71 1 1.41 2",
      "choices": [],
-     "help": "the comparisons also at these top-hat radii, in Lagrangian radii",
+     "help": "",
      "limits": [],
-     "row": "Tidal torques"
+     "row": "Tidal torques",
+     "more": true
     },
     {
      "key": "cos_bins",
@@ -2137,9 +2881,10 @@
      "kind": "int",
      "default": 20,
      "choices": [],
-     "help": "bins of the cosine distributions",
+     "help": "",
      "limits": [],
-     "row": "Statistics"
+     "row": "Statistics",
+     "more": true
     },
     {
      "key": "n_boot",
@@ -2147,19 +2892,21 @@
      "kind": "int",
      "default": 200,
      "choices": [],
-     "help": "bootstrap resamples over the halos",
+     "help": "",
      "limits": [],
-     "row": "Statistics"
+     "row": "Statistics",
+     "old": true
     },
     {
      "key": "min_count",
-     "label": "min halos",
+     "label": "least halos per bin",
      "kind": "int",
      "default": 10,
      "choices": [],
-     "help": "halos a mass bin needs for its statistics",
+     "help": "",
      "limits": [],
-     "row": "Statistics"
+     "row": "Statistics",
+     "old": true
     },
     {
      "key": "seed",
@@ -2169,18 +2916,29 @@
      "choices": [],
      "help": "",
      "limits": [],
-     "row": "Statistics"
+     "row": "Statistics",
+     "old": true
     }
    ]
   },
   {
    "key": "satellites",
+   "group": "Halos",
    "title": "Satellite orbits",
    "script": "plot/plot_satellites.py",
    "per": "series",
-   "about": "The satellites' orbits about their hosts from the merger trees: first infall through R200, pericentres and apocentres, the class today (infalling, first approach, orbiting, backsplash) in the phase-space diagram with the time since infall, mass loss, pre-processing in other groups, the first apocentres (the splashback radius from orbits), the merging times against Boylan-Kolchin et al. (2008) and the infall directions against the tidal axes. Needs the merger trees (a density grid for the tidal axes).",
+   "about": "Infall, pericentres, backsplash, mass loss and merging times of satellites",
    "output": "satellites/<sim>",
    "common": false,
+   "needs": [
+    "trees"
+   ],
+   "uses": [
+    "snapshots",
+    "bootstrap",
+    "least",
+    "seed"
+   ],
    "opts": [
     {
      "key": "radius",
@@ -2191,42 +2949,51 @@
       "m200m",
       "m200c"
      ],
-     "help": "the hosts' R200 and M200: mean density (R200m, where the splashback radius is measured) or critical",
+     "names": {
+      "m200m": "R200m",
+      "m200c": "R200c"
+     },
+     "help": "",
      "limits": [],
      "row": "Halos"
     },
     {
      "key": "host_min_particles",
-     "label": "min particles (host)",
+     "label": "least particles (host)",
      "kind": "int",
      "default": 1000,
      "choices": [],
-     "help": "hosts: FoF centrals whose M200 is at least this many particles",
+     "help": "",
      "limits": [],
      "row": "Halo cut"
     },
     {
      "key": "min_particles",
-     "label": "min particles (satellite)",
+     "label": "least particles (satellite)",
      "kind": "int",
      "default": 100,
      "choices": [],
-     "help": "satellites: at least this many particles, at their peak or now",
+     "help": "",
      "limits": [],
      "row": "Halo cut"
     },
     {
      "key": "select",
-     "label": "cut on",
+     "label": "least particles at",
      "kind": "choice",
      "default": "peak",
      "choices": [
       "peak",
       "now"
      ],
-     "help": "the satellites' particle cut on their peak mass (the stripped ones stay in) or their mass now",
+     "names": {
+      "peak": "peak mass",
+      "now": "mass now"
+     },
+     "help": "",
      "limits": [],
-     "row": "Halo cut"
+     "row": "Halo cut",
+     "more": true
     },
     {
      "key": "mass_edges",
@@ -2234,7 +3001,7 @@
      "kind": "text",
      "default": "",
      "choices": [],
-     "help": "lower edges, space-separated, the last bin open; empty: 1, 10 and 100 times the smallest host",
+     "help": "Lower edges; blank: automatic",
      "limits": [],
      "row": "Halo cut"
     },
@@ -2244,7 +3011,7 @@
      "kind": "float",
      "default": 3.0,
      "choices": [],
-     "help": "distinct halos within this many R200 of a more massive host are its satellites too (FoF members always are): the backsplash halos",
+     "help": "Halos within this distance count as satellites too",
      "limits": [
       1.0,
       10.0,
@@ -2258,7 +3025,7 @@
      "kind": "bool",
      "default": false,
      "choices": [],
-     "help": "leave out the satellites that merged into the hosts (their measured merging times against Boylan-Kolchin et al. 2008)",
+     "help": "",
      "limits": [],
      "row": "Satellites"
     },
@@ -2272,9 +3039,14 @@
       "tidal",
       "none"
      ],
-     "help": "the infall directions against the tidal axes at the host (Libeskind et al. 2014); auto: when the snapshot has a density grid",
+     "names": {
+      "auto": "automatic",
+      "tidal": "tidal tensor"
+     },
+     "help": "Automatic: when the snapshot has a density grid",
      "limits": [],
-     "row": "Satellites"
+     "row": "Satellites",
+     "more": true
     },
     {
      "key": "web_smooth_mpc",
@@ -2282,13 +3054,20 @@
      "kind": "float",
      "default": 3.0,
      "choices": [],
-     "help": "the tidal tensor's Gaussian smoothing",
+     "help": "",
      "limits": [
       0.0,
       50.0,
       1
      ],
-     "row": "Satellites"
+     "row": "Satellites",
+     "when": {
+      "web": [
+       "auto",
+       "tidal"
+      ]
+     },
+     "more": true
     },
     {
      "key": "x_edges",
@@ -2296,9 +3075,10 @@
      "kind": "text",
      "default": "0 0.25 0.5 0.75 1 1.25 1.5 2 2.5 3",
      "choices": [],
-     "help": "edges of the r / R200 bins of the fractions today",
+     "help": "",
      "limits": [],
-     "row": "Orbits"
+     "row": "Orbits",
+     "more": true
     },
     {
      "key": "t_edges",
@@ -2306,9 +3086,10 @@
      "kind": "text",
      "default": "0 1 2 3 4 6 8 10 14",
      "choices": [],
-     "help": "edges of the time-since-infall bins of the mass loss",
+     "help": "",
      "limits": [],
-     "row": "Orbits"
+     "row": "Orbits",
+     "more": true
     },
     {
      "key": "mu_edges",
@@ -2316,9 +3097,10 @@
      "kind": "text",
      "default": "0.003 0.01 0.03 0.1 0.3 1",
      "choices": [],
-     "help": "edges of the infall mass-ratio bins of the merging times",
+     "help": "",
      "limits": [],
-     "row": "Orbits"
+     "row": "Orbits",
+     "more": true
     },
     {
      "key": "splash_mu_max",
@@ -2326,13 +3108,14 @@
      "kind": "float",
      "default": 0.03,
      "choices": [],
-     "help": "the first apocentres' percentiles take satellites below this infall mass ratio (little dynamical friction)",
+     "help": "Satellites below this infall mass ratio",
      "limits": [
       0.0001,
       1.0,
       4
      ],
-     "row": "Orbits"
+     "row": "Orbits",
+     "more": true
     },
     {
      "key": "n_examples",
@@ -2340,9 +3123,10 @@
      "kind": "int",
      "default": 8,
      "choices": [],
-     "help": "example orbits about the most massive host",
+     "help": "",
      "limits": [],
-     "row": "Orbits"
+     "row": "Orbits",
+     "more": true
     },
     {
      "key": "n_boot",
@@ -2350,19 +3134,21 @@
      "kind": "int",
      "default": 200,
      "choices": [],
-     "help": "bootstrap resamples over the hosts",
+     "help": "",
      "limits": [],
-     "row": "Statistics"
+     "row": "Statistics",
+     "old": true
     },
     {
      "key": "min_count",
-     "label": "min satellites",
+     "label": "least satellites per bin",
      "kind": "int",
      "default": 10,
      "choices": [],
-     "help": "satellites a statistic needs",
+     "help": "",
      "limits": [],
-     "row": "Statistics"
+     "row": "Statistics",
+     "old": true
     },
     {
      "key": "seed",
@@ -2372,22 +3158,32 @@
      "choices": [],
      "help": "",
      "limits": [],
-     "row": "Statistics"
+     "row": "Statistics",
+     "old": true
     }
    ]
   },
   {
    "key": "pk",
+   "group": "Statistics",
    "title": "Power spectrum",
    "script": "plot/plot_pk_compare.py",
    "per": "series",
-   "about": "P(k) of the density grids against linear theory, with the cosmic-variance band, and divided by the same box's early spectrum grown linearly (its random fluctuations cancel there).",
+   "about": "P(k) against linear theory and against the same box's early spectrum",
    "output": "power_spectrum/<sim>",
    "common": true,
+   "needs": [
+    "grids"
+   ],
+   "uses": [
+    "snapshots",
+    "estimator",
+    "prefix"
+   ],
    "opts": [
     {
      "key": "nbins",
-     "label": "k bins (0 = one per fundamental mode)",
+     "label": "k bins (0: one per fundamental mode)",
      "kind": "int",
      "default": 40,
      "choices": [],
@@ -2397,7 +3193,7 @@
     },
     {
      "key": "ref",
-     "label": "Same-box panel (from the first snapshot)",
+     "label": "Also divided by an earlier snapshot",
      "kind": "bool",
      "default": true,
      "choices": [],
@@ -2409,12 +3205,32 @@
   },
   {
    "key": "skeleton",
+   "group": "Statistics",
    "title": "Caustic skeleton",
    "script": "plot/plot_caustic_skeleton.py",
    "per": "series",
-   "about": "Walls, filaments and nodes from the collapse classes of a run with caustics on, and per void the fold fraction around its wall and the distance to the nearest wall.",
+   "about": "Walls, filaments and nodes, and each void's distance to the nearest wall",
    "output": "caustic_skeleton/<sim>",
    "common": true,
+   "needs": [
+    "caustics"
+   ],
+   "uses": [
+    {
+     "what": "snapshots",
+     "when": {
+      "all_caustic": false
+     }
+    },
+    "estimator",
+    "prefix",
+    {
+     "what": "smoothing",
+     "when": {
+      "voids": true
+     }
+    }
+   ],
    "opts": [
     {
      "key": "voids",
@@ -2428,16 +3244,23 @@
     },
     {
      "key": "radius",
-     "label": "radius",
+     "label": "void radius",
      "kind": "choice",
      "default": "r_v",
      "choices": [
       "r_v",
       "r_eff"
      ],
-     "help": "r_v: the measured radius, where the smoothed density around the void rises back to the mean; r_eff: the ellipsoid fit's curvature length, about 1.75 r_v",
+     "names": {
+      "r_v": "mean density",
+      "r_eff": "ellipsoid"
+     },
+     "help": "",
      "limits": [],
-     "row": "Void options"
+     "row": "Void options",
+     "when": {
+      "voids": true
+     }
     },
     {
      "key": "keep_overlaps",
@@ -2445,9 +3268,12 @@
      "kind": "bool",
      "default": false,
      "choices": [],
-     "help": "also the voids whose centre lies inside the region of a deeper void",
+     "help": "Also voids whose centre lies inside a deeper void",
      "limits": [],
-     "row": "Void options"
+     "row": "Void options",
+     "when": {
+      "voids": true
+     }
     },
     {
      "key": "smooth_mpc",
@@ -2455,23 +3281,28 @@
      "kind": "float",
      "default": 0.0,
      "choices": [],
-     "help": "0 = the default, 10 cells. E.g. 2.1625, TNG100's 10 cells: TNG50, TNG100 and TNG300 then find the same voids; the outputs get their own names",
+     "help": "0: automatic, 10 cells of a 512³ grid",
      "limits": [
       0.0,
       100.0,
       4
      ],
-     "row": "Void options"
+     "row": "Void options",
+     "old": true
     },
     {
      "key": "null_draws",
-     "label": "null draws",
+     "label": "random spheres",
      "kind": "int",
      "default": 50,
      "choices": [],
-     "help": "per-void statistics: realisations of the random-sphere null (one sphere per void at a random cell, with its radius), the voids' medians as z-scores against it (default 50; 0 = no null; another count tags the set)",
+     "help": "0: none",
      "limits": [],
-     "row": "Per void"
+     "row": "Per void",
+     "when": {
+      "voids": true
+     },
+     "more": true
     },
     {
      "key": "sheet_min_density",
@@ -2479,23 +3310,28 @@
      "kind": "float",
      "default": 0.0,
      "choices": [],
-     "help": "per-void statistics: count only the sheet cells denser than this many times the mean (default 0: every one); the single-fold sheet percolates through the voids, its dense part is the walls",
+     "help": "Times the mean density; 0: all walls",
      "limits": [
       0.0,
       10000000.0,
       4
      ],
-     "row": "Per void"
+     "row": "Per void",
+     "when": {
+      "voids": true
+     },
+     "more": true
     },
     {
      "key": "min_component",
-     "label": "min component (cells)",
+     "label": "least size (cells)",
      "kind": "int",
      "default": 0,
      "choices": [],
-     "help": "per-void statistics: the shells and the wall distance on sheet components of at least this many cells only (default 0: every sheet cell)",
+     "help": "Smaller pieces of wall are left out",
      "limits": [],
-     "row": "Sheet components"
+     "row": "Wall pieces",
+     "more": true
     },
     {
      "key": "min_component_mass",
@@ -2503,21 +3339,22 @@
      "kind": "float",
      "default": 0.0,
      "choices": [],
-     "help": "per-void statistics: and of at least this fraction of the box's mass (default 0)",
+     "help": "Of the box's mass",
      "limits": [
       0.0,
       1.0,
       5
      ],
-     "row": "Sheet components"
+     "row": "Wall pieces",
+     "more": true
     },
     {
      "key": "all_caustic",
-     "label": "Every snapshot with caustic grids (instead of the selected ones)",
+     "label": "Every snapshot with caustics",
      "kind": "bool",
      "default": false,
      "choices": [],
-     "help": "every snapshot of the simulation that has a caustic class grid under this prefix; the snapshot selection is then not used",
+     "help": "",
      "limits": [],
      "row": ""
     }
@@ -2525,12 +3362,21 @@
   },
   {
    "key": "core",
-   "title": "Core analysis set",
+   "group": "Statistics",
+   "title": "Eigenvalues, shapes and correlations",
    "script": "analyze.py",
    "per": "series",
-   "about": "The core analysis figures (eigenvalues, void shapes, correlations, ...) through analyze.py: 'compute' fills python/cache from the standard-DTFE grids with the smoothing of python/dtfelib/config.py, 'plot' draws from that cache, 'export' writes the void catalogues (CSV + HDF5, under void_catalog/<sim>).",
-   "output": "<analysis>/",
+   "about": "Hessian eigenvalues, void shapes, critical points, correlations and tidal alignment",
+   "output": "<sim>/<grids>/<analysis>",
    "common": false,
+   "needs": [
+    "grids"
+   ],
+   "uses": [
+    "snapshots",
+    "estimator",
+    "prefix"
+   ],
    "opts": [
     {
      "key": "mode",
@@ -2544,13 +3390,18 @@
       "check",
       "export"
      ],
+     "names": {
+      "all": "compute and plot",
+      "check": "check the grids",
+      "export": "export the void catalogues"
+     },
      "help": "",
      "limits": [],
      "row": ""
     },
     {
      "key": "only",
-     "label": "Only these scripts",
+     "label": "Only these figures",
      "kind": "multi",
      "default": "",
      "choices": [
@@ -2567,9 +3418,29 @@
       "plot_phi_delta.py",
       "plot_tidal_correlation.py"
      ],
-     "help": "tick some to run only those; none ticked = the full core set",
+     "names": {
+      "plot_DTFE.py": "Field maps",
+      "plot_velDiv_den.py": "Divergence against density",
+      "plot_eigenvalues.py": "Eigenvalues",
+      "plot_shear_triaxial.py": "Shear and triaxiality",
+      "plot_PDF_CDF.py": "Critical points",
+      "plot_contour_filter.py": "Void shape contours",
+      "plot_shape_filter.py": "Void shapes",
+      "plot_ellipses_contour_3D.py": "Void ellipsoids",
+      "plot_marked_correlation_BBKS.py": "Marked correlation",
+      "plot_smoothing_comparison.py": "Smoothing comparison",
+      "plot_phi_delta.py": "Potential maxima and voids",
+      "plot_tidal_correlation.py": "Voids against the tidal field"
+     },
+     "help": "None ticked: all",
      "limits": [],
-     "row": ""
+     "row": "",
+     "when": {
+      "mode": [
+       "all",
+       "plot"
+      ]
+     }
     }
    ]
   }
@@ -2585,7 +3456,12 @@
     "centrals",
     "subhalos"
    ],
-   "help": "groups: FoF groups; centrals: each group's central subhalo; subhalos: every subhalo",
+   "names": {
+    "groups": "FoF groups",
+    "centrals": "central subhalos",
+    "subhalos": "all subhalos"
+   },
+   "help": "",
    "limits": [],
    "row": "Halos"
   },
@@ -2601,7 +3477,14 @@
     "fof",
     "subhalo"
    ],
-   "help": "default: M200c for groups, the subhalo mass otherwise; subhalos have only their own mass",
+   "names": {
+    "default": "automatic",
+    "m200c": "M200c",
+    "m200m": "M200m",
+    "fof": "FoF mass",
+    "subhalo": "subhalo mass"
+   },
+   "help": "Automatic: M200c for groups, else the subhalo mass",
    "limits": [],
    "row": "Halos"
   },
@@ -2615,17 +3498,23 @@
     "catalogue",
     "trees"
    ],
-   "help": "auto: the snapshot's group catalogue when it has one, else the merger trees",
+   "names": {
+    "auto": "catalogue, else trees",
+    "catalogue": "group catalogue",
+    "trees": "merger trees"
+   },
+   "help": "",
    "limits": [],
-   "row": "Halos"
+   "row": "Halos",
+   "more": true
   },
   {
    "key": "min_particles",
-   "label": "min particles",
+   "label": "least particles",
    "kind": "int",
    "default": 100,
    "choices": [],
-   "help": "halos with fewer particles are left out",
+   "help": "",
    "limits": [],
    "row": "Halo cut"
   },
@@ -2635,17 +3524,17 @@
    "kind": "text",
    "default": "",
    "choices": [],
-   "help": "lower edges, space-separated, the last bin open; empty: 1, 10 and 100 times the smallest halo",
+   "help": "Lower edges; blank: automatic",
    "limits": [],
    "row": "Halo cut"
   },
   {
    "key": "x_max",
-   "label": "out to R",
+   "label": "out to (R)",
    "kind": "float",
    "default": 3.0,
    "choices": [],
-   "help": "the outermost shell, in void radii",
+   "help": "",
    "limits": [
     0.5,
     20.0,
@@ -2661,25 +3550,27 @@
    "choices": [],
    "help": "",
    "limits": [],
-   "row": "Shells"
+   "row": "Shells",
+   "more": true
   },
   {
    "key": "hmf_x",
-   "label": "mass function within R",
+   "label": "mass function within (R)",
    "kind": "float",
    "default": 0.5,
    "choices": [],
-   "help": "the void mass function counts the halos within this many void radii (of the radius picked beside)",
+   "help": "",
    "limits": [
     0.1,
     10.0,
     2
    ],
-   "row": "Shells"
+   "row": "Shells",
+   "more": true
   },
   {
    "key": "hmf_radius",
-   "label": "R",
+   "label": "its void radius",
    "kind": "choice",
    "default": "crossing",
    "choices": [
@@ -2688,37 +3579,45 @@
     "ridge",
     "r_eff"
    ],
-   "help": "crossing: R_v, where the mean density inside reaches the cosmic mean (half of it holds about half the mean halo density); delta08: where it reaches 0.2 of the mean (the deep interior: few voids, few halos)",
+   "names": {
+    "crossing": "mean density",
+    "delta08": "δ = −0.8",
+    "r_eff": "ellipsoid"
+   },
+   "help": "",
    "limits": [],
-   "row": "Shells"
+   "row": "Shells",
+   "more": true
   },
   {
    "key": "fit_x",
-   "label": "fit to R",
+   "label": "fit out to (R)",
    "kind": "float",
    "default": 0.0,
    "choices": [],
-   "help": "the linear bias fit uses the shells out to here; 0: all",
+   "help": "0: all shells",
    "limits": [
     0.0,
     20.0,
     2
    ],
-   "row": "Bias"
+   "row": "Bias",
+   "more": true
   },
   {
    "key": "bias_min_delta",
-   "label": "min |delta_m|",
+   "label": "least |δ_m|",
    "kind": "float",
    "default": 0.1,
    "choices": [],
-   "help": "the per-shell bias only where the matter contrast is at least this far from 0",
+   "help": "Shells with a smaller matter contrast are left out",
    "limits": [
     0.0,
     1.0,
     3
    ],
-   "row": "Bias"
+   "row": "Bias",
+   "more": true
   },
   {
    "key": "census",
@@ -2726,29 +3625,32 @@
    "kind": "text",
    "default": "0.5 1 2",
    "choices": [],
-   "help": "the census counts the halos within these radii",
+   "help": "",
    "limits": [],
-   "row": "Census"
+   "row": "Census",
+   "more": true
   },
   {
    "key": "randoms",
-   "label": "randoms",
+   "label": "random spheres",
    "kind": "int",
    "default": 10,
    "choices": [],
-   "help": "random spheres per void for the census; 0: none",
+   "help": "Per void; 0: none",
    "limits": [],
-   "row": "Census"
+   "row": "Census",
+   "more": true
   },
   {
    "key": "massive",
-   "label": "massive (Msun)",
+   "label": "nearest halo above (Msun)",
    "kind": "text",
    "default": "1e13 1e14",
    "choices": [],
-   "help": "each void records how far the nearest halo above each of these masses lies",
+   "help": "",
    "limits": [],
-   "row": "Census"
+   "row": "Census",
+   "more": true
   },
   {
    "key": "sample",
@@ -2759,22 +3661,31 @@
     "resolved",
     "deep"
    ],
-   "help": "deep: only the voids whose centre is below the deep-void threshold",
+   "names": {
+    "resolved": "all resolved",
+    "deep": "deep only"
+   },
+   "help": "",
    "limits": [],
    "row": ""
   },
   {
    "key": "radius",
-   "label": "radius",
+   "label": "void radius",
    "kind": "choice",
    "default": "r_v",
    "choices": [
     "r_v",
     "r_eff"
    ],
-   "help": "r_v: the measured radius, where the smoothed density around the void rises back to the mean; r_eff: the ellipsoid fit's curvature length, about 1.75 r_v",
+   "names": {
+    "r_v": "mean density",
+    "r_eff": "ellipsoid"
+   },
+   "help": "",
    "limits": [],
-   "row": "Void options"
+   "row": "Void options",
+   "more": true
   },
   {
    "key": "keep_overlaps",
@@ -2782,9 +3693,10 @@
    "kind": "bool",
    "default": false,
    "choices": [],
-   "help": "also the voids whose centre lies inside the region of a deeper void",
+   "help": "Also voids whose centre lies inside a deeper void",
    "limits": [],
-   "row": "Void options"
+   "row": "Void options",
+   "more": true
   },
   {
    "key": "smooth_mpc",
@@ -2792,13 +3704,14 @@
    "kind": "float",
    "default": 0.0,
    "choices": [],
-   "help": "0 = the default, 10 cells. E.g. 2.1625, TNG100's 10 cells: TNG50, TNG100 and TNG300 then find the same voids; the outputs get their own names",
+   "help": "0: automatic, 10 cells of a 512³ grid",
    "limits": [
     0.0,
     100.0,
     4
    ],
-   "row": "Void options"
+   "row": "Void options",
+   "old": true
   },
   {
    "key": "n_boot",
@@ -2806,19 +3719,21 @@
    "kind": "int",
    "default": 200,
    "choices": [],
-   "help": "bootstrap resamples over the voids",
+   "help": "",
    "limits": [],
-   "row": "Statistics"
+   "row": "Statistics",
+   "old": true
   },
   {
    "key": "min_count",
-   "label": "min voids",
+   "label": "least voids per bin",
    "kind": "int",
    "default": 5,
    "choices": [],
-   "help": "voids a size bin needs to be stacked",
+   "help": "",
    "limits": [],
-   "row": "Statistics"
+   "row": "Statistics",
+   "old": true
   },
   {
    "key": "seed",
@@ -2826,9 +3741,10 @@
    "kind": "int",
    "default": 0,
    "choices": [],
-   "help": "seed of the bootstrap and the random spheres",
+   "help": "",
    "limits": [],
-   "row": "Statistics"
+   "row": "Statistics",
+   "old": true
   }
  ]
 }

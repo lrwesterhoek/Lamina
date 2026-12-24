@@ -32,6 +32,7 @@
 #ifndef QUANTITIES_HEADER
 #define QUANTITIES_HEADER
 
+#include <cmath>
 #include <type_traits>
 #include <vector>
 
@@ -73,6 +74,31 @@ inline bool subgridTarget(size_t const *c, size_t const *o, size_t const *full,
 }
 #endif
 
+
+#ifdef PHASE_SPACE
+// The dispersion tensor of one cell from its mass-weighted second moments about the cell's own mean velocity: over the mass
+// (inverse 1/m). Where rounding is all there is, no variance comes out negative and no covariance larger than its two variances
+// allow. The smaller variance is raised for that, by no more than a few times its own rounding. Cutting the covariance instead
+// would lose a good number to a poor one: beside a variance of 5e6 (km/s)^2 a rounding of 0.2 is a covariance of 1000.
+inline void psCloseDispersion(Pvector<Real,noDispComp> &s, Real const inverse)
+{
+    size_t at[NO_DIM], c = 0;   // (each axis' variance among the components)
+    for (int a = 0; a < NO_DIM; c += NO_DIM - a, ++a) at[a] = c;
+    for (size_t k = 0; k < noDispComp; ++k) s[k] *= inverse;
+    for (int a = 0; a < NO_DIM; ++a)
+        if ( s[at[a]] < Real(0.) ) s[at[a]] = Real(0.);
+    for (int a = 0; a < NO_DIM; ++a)
+        for (int b = a + 1; b < NO_DIM; ++b)
+        {
+            double const x = std::fabs( double( s[at[a] + b - a] ) );
+            bool const first = s[at[a]] > s[at[b]];
+            Real &larger = s[at[first ? a : b]], &smaller = s[at[first ? b : a]];
+            if ( !( x * x > double( larger ) * double( smaller ) ) ) continue;
+            if ( x > double( larger ) ) larger = smaller = Real( x );
+            else smaller = Real( x * x / double( larger ) );
+        }
+}
+#endif
 
 // Container for every interpolated grid field; each vector is allocated only when its field is requested.
 struct Quantities

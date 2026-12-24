@@ -161,7 +161,7 @@ def t_standard_identities():
     for b in BINS:
         run(b, snap, f"{b}plain", 32, fields=("density_a", "velocity_a"))
         run(b, snap, f"{b}with", 32)
-        # (without them the shared faces' deposit makes these two, with them the tetrahedra's own: the same to rounding)
+        # (beside a density-weighted field the smallest tetrahedra go to their cells directly: the same to rounding)
         for sfx, c in (("a_den", 1), ("a_vel", 3)):
             assert rel(grid(f"{b}plain", sfx, 32, c), grid(f"{b}with", sfx, 32, c)) < 1e-6, (b, sfx)
     run("ps", snap, "pssplit", 32, extra=("--partition", "2", "2", "2"))
@@ -205,7 +205,7 @@ def t_disk_plan():
             for sfx in (".a_momentum", ".a_denGrad"):
                 rows = [ln.split("\t") for ln in pr.stdout.splitlines()
                         if ln.startswith("DISK-PLAN\t") and ln.split("\t")[4].endswith(sfx)]
-                assert len(rows) == 1 and rows[0][2] == ("run" if with_run else "meanfield"), (b, with_run, sfx, rows)
+                assert len(rows) == 1 and rows[0][2] == ("run" if with_run else "meanfield-extra"), (b, with_run, sfx, rows)
 
 
 def t_refusals_and_flag():

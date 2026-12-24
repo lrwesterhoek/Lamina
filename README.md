@@ -44,7 +44,7 @@ sudo apt-get install build-essential libgsl-dev libboost-all-dev libcgal-dev \
     libmpfr-dev libhdf5-dev libgmp-dev libfftw3-dev                            # Ubuntu, Debian
 
 make DTFE PS-DTFE -j8              # add METAL=1 on Apple Silicon for the GPU path
-make lamina -j8                    # voids, slice stacks, coarse copies, image planes, merges (C++20)
+make lamina -j8                    # voids, slice stacks, coarse copies, hi-res slices, merges (C++20)
 python3 -m pip install -e python   # dtfelib (Python 3.10+, numpy, h5py, scipy, matplotlib)
 ```
 
@@ -84,23 +84,23 @@ PS-DTFE needs initial positions, which the demo lacks. `./lamina demo-snapshot` 
 scripts/gui.sh                    # or Lamina in Applications, after scripts/install_gui_app.sh
 ```
 
-The app (`./lamina-app`, Qt 6) downloads and merges IllustrisTNG data, runs either program on a TNG snapshot or any snapshot file,
-and shows the grids as maps and in 3D. Each run shows the commands it stands for and can export them as a bash
-script or a SLURM job. Its first start asks for the data folder and offers a demo run.
+The app (`./lamina-app`, Qt 6) downloads and merges IllustrisTNG data, makes simulations of its own, runs either program on
+their snapshots or on any snapshot file, and shows the grids as maps and in 3D. Its first start asks for the data folder
+and offers a demo run. [docs/launcher.md](docs/launcher.md) is its guide.
 
 ## Documentation
 
 | Page | What it covers |
 | --- | --- |
 | [docs/building.md](docs/building.md) | Dependencies per platform, `install.sh`, build options |
-| [docs/running.md](docs/running.md) | Exact and Fast averages, device, run mode, memory, caches, resume, point evaluation |
-| [docs/output-files.md](docs/output-files.md) | Every output file and its format |
-| [docs/environment.md](docs/environment.md) | The programs' environment variables |
-| [docs/tng.md](docs/tng.md) | IllustrisTNG: download, batch drivers, pipeline, slice stacks |
+| [docs/running.md](docs/running.md) | Exact and Sampled averages, device, run mode, memory, caches, resume, point evaluation |
+| [docs/output-files.md](docs/output-files.md) | Every output file and its format, reading them with `dtfelib` |
+| [docs/environment.md](docs/environment.md) | Environment variables |
+| [docs/tng.md](docs/tng.md) | IllustrisTNG: download, batch drivers, pipeline, analysis, twins and zooms, slice stacks |
 | [docs/quijote.md](docs/quijote.md) | Quijote's 1000 Mpc/h boxes: download, set-up, running on them |
 | [docs/cluster.md](docs/cluster.md) | Slurm clusters (Snellius, Hábrók): setup with EESSI, job scripts, twins over several jobs |
-| [docs/launcher.md](docs/launcher.md) | The app, Explore, `dtfelib` and the analysis scripts |
-| [docs/developing.md](docs/developing.md) | Tests, conventions and developer switches |
+| [docs/launcher.md](docs/launcher.md) | The app: what each tab does, keys and mouse |
+| [docs/developing.md](docs/developing.md) | Tests, conventions, how Explore works and developer switches |
 
 ## Tests
 

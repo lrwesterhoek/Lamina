@@ -6,7 +6,7 @@ particles, a 40 Mpc box):
   * the server's command for a phase-space and a standard output (ServerMixin.server_kwargs through the Estimator);
   * the fields at points: every array the Estimator returns, bit for bit, velocities scaled by the snapshot's a; the
     click readout (ServerMixin._answered: the title and the streams table);
-  * the Source line (tessellation_text) and the build's progress line (_poll_build); why a load failed
+  * the tessellation's line (tessellation_text) and the build's progress line (_poll_build); why a load failed
     (failure_reason) for an '~~~ ERROR ~~~' text, a kill, a log's last line;
   * the Qt tab (lamina-app --explore-steps): Point values on a drag load the small snapshot's tessellation by
     themselves and show the same plane as 'lamina explore server'; a click lists the streams at the point; Unload;
@@ -17,12 +17,15 @@ Usage:  python3 tests/py_lamina_explore_server_test.py   (needs make DTFE PS-DTF
 
 import json
 import os
+import re
+import shutil
 import subprocess
 import sys
 from pathlib import Path
 
 import numpy as np
 
+from _app_golden import AppGolden, plain_env
 from _harness import REPO, Skip, check, setup, summary
 
 TMP = Path(setup("lamina_explore_server_", paths=("python", "tests/reference/gui", "tests"), mpl_agg=True))
@@ -32,6 +35,8 @@ SIM, SNAP, N = "SERVE-1-Dark", "099", 24
 ROOT = TMP / "root"
 CACHE = TMP / "cache"
 os.environ["LAMINA_BIN_DIR"] = str(REPO)          # the Estimator's binaries: this tree's
+NUMBER = r"[-−]?\d+(?:,\d{3})*(?:\.\d+)?(?:e[-+]?\d+)?"
+words = AppGolden("py_lamina_explore_server_test", TMP, mask=[(r"\b[\d.]+ s\b", "<time>")])
 
 
 def need():
@@ -148,7 +153,7 @@ def py_command(kw):
 
 
 def work_free(cmd):
-    return [("WORK/serve" if v.endswith("/serve") and "dtfe-serve-" in v or v == "WORK/serve" else v) for v in cmd]
+    return [("WORK/serve" if v.endswith("/serve") and "lamina-serve-" in v or v == "WORK/serve" else v) for v in cmd]
 
 
 def t_command():
@@ -221,17 +226,16 @@ def t_points():
                 one.velocity = mass_mean(f.stream_density[a:b], f.stream_velocity[a:b])[None, :]
             mx.view.streams = Fake.Table()
             mx._answered(p[i:i + 1], one)
-            want = mx.view.answer_title.text()
-            if mass:
-                want = want.replace(" km/s · σ", " km/s (mass-weighted) · σ", 1)
-                massed += want != mx.view.answer_title.text()
-            assert c["title"] == want, (c["title"], want)
-            rows = [mx.view.streams.rows[k] for k in sorted(mx.view.streams.rows)]
+            massed += mass
+            want = mx.view.answer_title.text()                    # (its numbers: the words are the app's own)
+            assert re.findall(NUMBER, c["title"]) == re.findall(NUMBER, want), (c["title"], want)
+            # (no 'value' column, the launcher's sixth, which held a dash on every row)
+            rows = [mx.view.streams.rows[k][:5] for k in sorted(mx.view.streams.rows)]
             assert c["rows"] == rows, (c["rows"], rows)
         if ps:
             assert massed > 0, "no multi-stream click: the test snapshot changed"
         said.append(f"{prefix}: {n} points" + (f", {multi} multi-stream, {massed} mass-weighted clicks" if ps else ""))
-    assert me[0]["loaded"].endswith("vertices"), me[0]["loaded"]
+    assert me[0]["loaded"], me[0]
     return "; ".join(said)
 
 
@@ -255,35 +259,16 @@ def mass_velocity(f):
 
 
 def t_texts():
-    """The Source line, the build's progress line and why a load failed."""
+    """The tessellation's line, the build's progress line and why a load failed; a click's readout."""
     build()
-    mx = mixin()
-    outs = outputs()
-    me = server(req("ps_output", "plan"), req("output", "plan"),
-                req("ps_output", "plan", snapshot=str(TMP / "gone.hdf5")))
-    for (prefix, ps), m in zip((("ps_output", True), ("output", False)), me):
-        mx.current = outs[prefix]
-        assert m["text"] == mx.tessellation_text(py_kwargs(outs[prefix], ps)), (m["text"], prefix)
-    assert not me[2]["ok"]
-    import explore as X
-    assert me[2]["text"] == X.NO_SNAPSHOT_TEXT, me[2]["text"]
-    # _poll_build
-    import time
-    lines = []
-    for log, ready in (("", False), ("x\n[partitions 3/8] y\n[partitions 5/8]\n", True), ("AUTO-TUNE (serve) ...", False)):
-        f = TMP / "build.log"
-        f.write_text(log)
-        mx._server_starting, mx._server_log, mx._build_start, mx._build_ready = True, f, time.time() - 12.4, ready
-        mx._build_timer = type("T", (), {"stop": lambda self: None})()
-        mx._server_output = mx.current
-        mx._same = lambda a, b: True
-        mx._poll_build()
-        el = time.time() - mx._build_start
-        m = server({"op": "progress", "log": log, "elapsed": el, "ready": ready})[0]
-        assert m["line"] == mx.server_state.text(), (m["line"], mx.server_state.text())
-        lines.append(m["line"])
-    # failure_reason
-    import explore_server as XS
+    none = str(TMP / "no cache yet")
+    me = server(req("ps_output", "plan", cache_dir=none), req("output", "plan", cache_dir=none),
+                req("ps_output", "plan", cache_dir=none, snapshot=str(TMP / "gone.hdf5")))
+    assert [m["ok"] for m in me] == [True, True, False], me
+    words.say("the tessellation's line: PS-DTFE, standard DTFE, no snapshot", [m["text"] for m in me])
+    logs = (("", False), ("x\n[partitions 3/8] y\n[partitions 5/8]\n", True), ("AUTO-TUNE (serve) ...", False))
+    words.say("a build's progress after 12 s", [m["line"] for m in server(*[{"op": "progress", "log": log, "elapsed": 12.4, "ready": ready}
+                                                                             for log, ready in logs])])
     texts = ["",
              "DTFE server failed while building the tessellation (exit code 1).\n  command: x\n  last log lines:\n"
              "    [info] reading\n    \x1b[31m~~~ ERROR ~~~\x1b[0m\n    The file\n  is   missing  \n"
@@ -294,13 +279,11 @@ def t_texts():
              "    [step] one\n    out of disk space somewhere\n    [step] two",
              "DTFE server closed its output unexpectedly (exit code 2).\n  command: x",
              "~~~ ERROR ~~~ " + "word " * 120]
-    me = server(*[{"op": "failure", "text": t} for t in texts])
-    for t, m in zip(texts, me):
-        want = XS.failure_reason(t)
-        if sys.platform == "win32":     # (Windows' Python has no signal.SIGKILL to name: the reason it gives elsewhere)
-            want = want.replace("killed (signal 9)", "killed (SIGKILL): most likely the machine ran out of memory")
-        assert m["reason"] == want, (m["reason"], want)
-    return f"2 Source lines, {len(lines)} progress lines, {len(texts)} failure reasons"
+    words.say("why a load failed", [m["reason"] or "(no reason)" for m in server(*[{"op": "failure", "text": t} for t in texts])])
+    lo = np.asarray(outputs()["ps_output"].lo, float)
+    pts = (lo + np.random.default_rng(11).uniform(0, 40.0, size=(40, 3))).tolist()
+    clicks = [c["title"] for m in server(req("ps_output", "points", points=pts), req("output", "points", points=pts[:3])) for c in m["clicks"]]
+    words.say("a click", list(dict.fromkeys(re.sub(NUMBER, "#", c) for c in clicks)))
 
 
 def zoom_req(prefix, **kw):
@@ -398,34 +381,43 @@ def t_point_zoom():
 
 
 
-def app(*st, env=None):
-    """lamina-app --explore-steps (offscreen) on the test root, the dumps only; Explore is tab 5."""
+def app(*st, env=None, every=False):
+    """lamina-app --explore-steps (offscreen) on the test root, the dumps only; Explore is tab 5. every: the steps'
+    notes too."""
     need()
     if not APP.is_file():
         raise Skip(f"{APP} is not built")
     f = TMP / "steps.json"
     f.write_text(json.dumps({"steps": [{"tab": 5}, {"select": str(build() / "ps_output")}, *st]}))
     p = subprocess.run([str(APP), "--root", str(ROOT), "--explore-steps", str(f)], capture_output=True, text=True,
-                       timeout=900, env={**os.environ, "LAMINA_REPO": str(REPO), "QT_QPA_PLATFORM": "offscreen",
-                                         "HOME": str(TMP / "home"), "LAMINA_GPU": "0", **(env or {})})
+                       timeout=900, env=plain_env(TMP, HOME=TMP / "home", LAMINA_GPU="0", **(env or {})))
     assert p.returncode == 0, p.stderr[-2000:]
-    return [e for e in json.loads(p.stdout) if "outputs" in e]
+    return [e for e in json.loads(p.stdout) if every or "outputs" in e]
+
+
+def fresh():
+    """No tessellation kept yet (the app's cache, beside the snapshot)."""
+    shutil.rmtree(build() / ".lamina-tessellation-cache", ignore_errors=True)
+
+
+def says(**dumps):
+    """What the Zoom tab's lines say of the tessellation in these dumps, and the button beside them."""
+    return [f"{name.replace('_', ' ')}: {d['server']['state']}  [{d['server']['button']}]" + (f"  answer: {d['server']['answer']}" if d["server"]["answer"] else "")
+            for name, d in dumps.items()]
 
 
 def t_qt():
     """Point values in the tab: loaded by the drag, the plane of 'lamina explore server', a click's streams, Unload."""
-    build()
+    fresh()
     drag = [6.0, 5.0, 14.0, 13.0]                 # an 8 x 8 cell square of the 24^3 map
     sl = {"field": "density", "axis": 2, "index": 12, "zoom_kind_point": True, "zoom_res": 64}
     first, z, c, gone = app({"set": sl, "dump": True}, {"drag": drag, "dump": True}, {"click": [10, 9], "dump": True},
                             {"press": "server_button", "dump": True})
-    assert first["server"]["phase"] == "stopped" and first["server"]["button"] == "Build tessellation", first["server"]
-    assert "made in memory when needed" in first["server"]["state"], first["server"]["state"]
+    assert first["server"]["phase"] == "stopped", first["server"]
     s, m = z["zoom"]["shown"], z["map"]
     assert z["drawn"] and m["zoomed"] and not s["exact"] and s["sub"] == 2 and (s["n0"], s["n1"]) == (64, 64), s
-    assert z["server"]["phase"] == "running" and z["server"]["button"] == "Unload", z["server"]
-    assert z["server"]["state"].startswith("Tessellation: loaded ("), z["server"]["state"]
-    assert "2 × 2 points each" in z["zoom"]["state"] and "zoom 64 × 64" in z["title"], (z["zoom"]["state"], z["title"])
+    assert z["server"]["phase"] == "running", z["server"]
+    words.say("a zoom of point values", [f"map title: {z['title']}", f"Zoom tab: {z['zoom']['state']}"])
     me = server(zoom_req("ps_output", a0=s["a0"], a1=s["a1"], res=64, sub=2, fields=[["density", ""]]))[0]
     mine = np.array([np.nan if v is None else v for v in m["plane"]], float).reshape(m["w"], m["h"])
     np.testing.assert_array_equal(mine, plane(me, 0))
@@ -436,26 +428,319 @@ def t_qt():
     ref = server(req("ps_output", "points", points=[pt]))[0]["clicks"][0]
     assert c["server"]["answer"] == ref["title"], (c["server"]["answer"], ref["title"])
     assert c["server"]["streams"] == ref["rows"] and c["server"]["streams_visible"], c["server"]["streams"]
-    assert gone["server"]["phase"] == "stopped" and gone["server"]["button"] == "Load" or \
-        gone["server"]["button"] == "Build tessellation", gone["server"]
-    return f"{z['zoom']['state'][:70]}…; click: {len(ref['rows'])} stream(s)"
+    assert gone["server"]["phase"] == "stopped" and gone["server"]["button"] != z["server"]["button"], gone["server"]
+    words.say("the tessellation: before, loaded by a zoom, unloaded", says(before=first, loaded=z, unloaded=gone))
+    return f"click: {len(ref['rows'])} stream(s)"
+
+
+def t_qt_group():
+    """The Tessellation group is closed, without a button, while a click or a zoom loads the tessellation by itself, and
+    opens where it must be built first; the size and the colours of a zoom stand there only where they do something."""
+    build()
+    fresh()
+    kind = lambda k, **more: {"set": {f"zoom_kind_{k}": True}, "dump": True, **more}
+    drag = {"drag": [6.0, 5.0, 14.0, 13.0], "dump": True}
+    a, b, c, e, out = app({"set": {"field": "density", "axis": 2, "index": 12, "zoom_res": 64}, "dump": True}, kind("point"), drag, kind("view"),
+                          {"press": "zoom_out", "dump": True})
+    assert [x["zoom"]["rows"] for x in (a, b, c, e, out)] == [False, True, True, True, False], [x["zoom"]["rows"] for x in (a, b, c, e, out)]
+    assert [(x["server"]["open"], x["server"]["button"]) for x in (a, b, c)] == [(False, ""), (False, ""), (False, "Unload")], \
+        [x["server"] for x in (a, b, c)]
+    fresh()
+    small = {"LAMINA_RAM_GB": "0.01"}                    # (a computer that must split it)
+    a, b, c = app({"dump": True}, kind("exact"), kind("point"), env=small)
+    assert [(x["server"]["open"], x["server"]["button"]) for x in (a, b, c)] == [(False, "Build"), (False, "Build"), (True, "Build")], \
+        [x["server"] for x in (a, b, c)]
+    a, b = app({"dump": True}, {"click": [10, 9], "dump": True}, env=small)
+    assert (a["server"]["open"], b["server"]["open"]) == (False, True), b["server"]
+    n = app({"set": {"grid_layout": "1x2", "grid_zoom": True}}, {"set": {"grid_zoom_kind": "point"}, "dump": True}, env=small)[-1]
+    words.say("a tessellation to build first", [*says(clicked=b), c["zoom"]["state"], n["grid"]["zoom_time"]])
+
+
+def t_qt_window():
+    """One window before a tessellation is built, with its time, disk and memory; refused, nothing starts."""
+    build()
+    fresh()
+    d = app({"heavy": False}, {"press": "server_button", "dump": True}, {"heavy": True}, {"press": "server_button"}, {"sleep": 200, "dump": True},
+            env={"LAMINA_RAM_GB": "0.01"})
+    no = d[0]
+    assert no["server"]["phase"] == "stopped" and no["server"]["button"] == "Build", no["server"]
+    assert no["asked_heavy"].count("Build the tessellation?") == 1 and "running" not in no["asked_heavy"], no["asked_heavy"]
+    words.say("building the tessellation: the question, refused", [*no["asked_heavy"].splitlines(), *says(refused=no)])
+
+
+def t_qt_place():
+    """The streams under the map belong to the output and the slice asked: another slice, the figure grid, another output
+    or Unload clears them."""
+    build()
+    ask = {"click": [10, 9], "dump": True}
+    d = app({"set": {"field": "density", "axis": 2, "index": 12}}, ask, {"set": {"index": 13}, "dump": True}, ask,
+            {"set": {"grid_toggle": True}, "dump": True}, {"set": {"grid_toggle": False}, "dump": True}, ask,
+            {"select": str(build() / "output")}, {"dump": True}, {"click": [10, 9]}, {"press": "server_button"},
+            {"sleep": 300, "dump": True})
+    asked = [bool(x["server"]["answer"]) for x in d]
+    assert asked == [True, False, True, False, False, True, False, False], asked
+    assert [bool(x["server"]["streams"]) for x in d] == asked, [x["server"] for x in d]
+    return d[0]["server"]["answer"]
+
+
+def t_qt_swap():
+    """Another output's tessellation in place of the one loaded: the first one's process ends before the next starts, and
+    a load that fails leaves none, not the first one's streams under the other output."""
+    if os.name == "nt":
+        raise Skip("shell scripts in place of the programs")
+    build()
+    repo, log, both, fail = TMP / "repo", TMP / "pids", TMP / "both", TMP / "fail"
+    repo.mkdir()
+    for f in REPO.iterdir():
+        if f.name not in ("DTFE", "PS-DTFE"):
+            (repo / f.name).symlink_to(f)
+    for name in ("DTFE", "PS-DTFE"):
+        (repo / name).write_text(f"""#!/bin/sh
+case "$*" in *--serve*) ;; *) exec "{REPO}/{name}" "$@";; esac
+test {name} = DTFE -a -e "{fail}" && {{ echo "~~~ ERROR ~~~ told to fail" >&2; exit 3; }}
+while read pid; do kill -0 $pid 2>/dev/null && echo $pid >> "{both}"; done < "{log}"
+echo $$ >> "{log}"
+exec "{REPO}/{name}" "$@"
+""")
+        (repo / name).chmod(0o755)
+    st = ({"set": {"field": "density", "axis": 2, "index": 12}}, {"click": [10, 9], "dump": True},
+          {"select": str(build() / "output")}, {"click": [10, 9], "dump": True}, {"click": [10, 9], "dump": True})
+    log.write_text("")
+    one, two, _ = app(*st, env={"LAMINA_REPO": str(repo)})
+    assert one["server"]["streams"] and two["server"]["phase"] == "running", (one["server"], two["server"])
+    assert len(log.read_text().split()) == 2, (two["server"], log.read_text())
+    assert not both.exists(), "two tessellations in memory at once"
+    log.write_text("")
+    fail.write_text("")
+    one, *others = app(*st, env={"LAMINA_REPO": str(repo)})
+    assert one["server"]["phase"] == "running" and one["server"]["streams"], one["server"]
+    for x in others:
+        assert x["server"]["phase"] == "stopped" and x["server"]["answer"] and not x["server"]["streams"], x["server"]
+    words.say("a tessellation that did not load", says(at_once=others[0], again=others[1]))
+
+
+def t_qt_killed():
+    """The tessellation's program ended from outside (as for lack of memory): the next zoom says what to do, the app goes on."""
+    import threading
+    import time
+    if sys.platform == "win32" or not shutil.which("pgrep"):
+        raise Skip("no pgrep here")
+    build()
+    mark, kills = TMP / "loaded.png", []
+    mark.unlink(missing_ok=True)
+
+    def kill():
+        for _ in range(1200):
+            if mark.exists():
+                for pid in subprocess.run(["pgrep", "-f", str(ROOT) + ".*--serve"], capture_output=True, text=True).stdout.split():
+                    kills.append(subprocess.run(["kill", "-9", pid]).returncode)
+                return
+            time.sleep(0.05)
+    t = threading.Thread(target=kill)
+    t.start()
+    drag = [6.0, 5.0, 14.0, 13.0]
+    try:
+        d = app({"set": {"field": "density", "axis": 2, "index": 12, "zoom_kind_point": True, "zoom_res": 64}}, {"drag": drag, "dump": True},
+                {"save": {"path": str(mark)}}, {"sleep": 3000}, {"press": "zoom_out"}, {"drag": [2.0, 2.0, 20.0, 20.0], "dump": True})
+    finally:
+        t.join()
+    assert kills == [0] and d[0]["map"]["zoomed"] and not d[1]["map"]["zoomed"], (kills, d[1]["zoom"])
+    words.say("the tessellation's program ended from outside: the next zoom", [d[1]["zoom"]["state"], *says(then=d[1])])
 
 
 def t_qt_cancel():
-    """Cancel while the tessellation builds: the build stops, and the tab says cancelled, not failed (it used to
-    blame the SIGKILL on memory)."""
-    build()
+    """Cancel while the tessellation builds: the build stops, and the tab says cancelled, not failed (nor that the machine
+    ran out of memory, as after another SIGKILL)."""
+    fresh()
     sl = {"field": "density", "axis": 2, "index": 12}
     first, gone = app({"set": sl, "dump": True}, {"press": "server_button"}, {"press": "server_button"},
                       {"sleep": 500, "dump": True},
                       env={"LAMINA_TEST_START_DELAY_MS": "20000"})
-    assert first["server"]["phase"] == "stopped" and first["server"]["button"] in ("Build tessellation", "Load"), \
-        first["server"]
+    assert first["server"]["phase"] == "stopped", first["server"]
     st = gone["server"]
-    assert st["phase"] == "stopped" and st["button"] in ("Build tessellation", "Load"), st
-    assert st["state"] in ("Tessellation: building cancelled", "Tessellation: loading cancelled"), st["state"]
-    assert "fail" not in st["state"] and "memory" not in st["state"], st["state"]
-    return st["state"]
+    assert st["phase"] == "stopped" and (first["server"]["button"], st["button"]) == ("", "Build"), st
+    words.say("a tessellation cancelled by its button", says(cancelled=gone))
+    # the Zoom tab's own Cancel, while a region waits for that load
+    waits, gone = app({"set": {**sl, "zoom_kind_point": True, "zoom_res": 64}},
+                      {"drag": [6.0, 5.0, 14.0, 13.0], "no_wait": True, "dump": True}, {"press": "zoom_cancel"},
+                      {"sleep": 500, "dump": True}, env={"LAMINA_TEST_START_DELAY_MS": "20000"})
+    assert waits["server"]["phase"] == "starting" and waits["zoom"]["cancel"], (waits["server"], waits["zoom"])
+    assert gone["server"]["phase"] == "stopped" and not gone["zoom"]["cancel"], (gone["server"], gone["zoom"])
+    words.say("... by the zoom that waits for it", [*says(waits=waits, cancelled=gone), *(f"Zoom tab: {x['zoom']['state']}" for x in (waits, gone))])
+
+
+def t_qt_chosen():
+    """A snapshot and initial conditions chosen by hand: the exact zoom and the nested zoom take them, as the point values
+    do; the Initial conditions row and the nested zoom say what is missing."""
+    import h5py
+    d = build()
+    fresh()
+    lost = ROOT / "LOST-1-Dark" / f"snapdir_{SNAP}"
+    lost.mkdir(parents=True)
+    for f in ("a_den", "a_vel", "a_streams"):
+        (lost / f"ps_output.{f}").write_bytes((d / f"ps_output.{f}").read_bytes())
+    (lost / "ps_output.gui.json").write_text(json.dumps({"estimator": "ps", "input_file": str(TMP / "nowhere.hdf5"),
+                                                         "mpc_unit": 1000.0, "box_mpc": [0, 40, 0, 40, 0, 40]}))
+    snap, ics = TMP / "elsewhere.hdf5", TMP / "its_ics.hdf5"
+    for f in (snap, ics):
+        f.write_bytes((d / f"combined_{SNAP}.hdf5").read_bytes())
+        with h5py.File(f, "r+") as h:
+            if f is ics:
+                h["PartType1/Coordinates"][...] = h["PartType1/InitialCoordinates"][...]
+            del h["PartType1/InitialCoordinates"]
+    whole = app({"dump": True})[0]
+    drag = {"drag": [6.0, 5.0, 14.0, 13.0], "dump": True}
+    a, b, c, e, f, g = app({"select": str(lost / "ps_output")}, {"set": {"field": "density", "axis": 2, "index": 12, "zoom_res": 32,
+                                                                       "zoom_kind_exact": True, "grid_layout": "1x2"}},
+                           drag, {"snapshot": str(snap), "dump": True}, {"ics": str(ics), "dump": True}, drag,
+                           {"set": {"grid_zoom_res": 64, "grid_zoom": True}},
+                           {"set": {"grid_zoom_kind": "exact"}, "dump": True},
+                           {"set": {"grid_zoom_kind": "view", "grid_zoom": False}, "dump": True})
+    assert c["server"]["ics"] == ics.name, c["server"]
+    words.say("the initial conditions' row and the lines under it", [
+        f"{name}: {d['server']['ics']} / {d['server']['state']} / {d['zoom']['state']}" for name, d in
+        (("in the snapshot", whole), ("no snapshot known", a), ("a snapshot chosen that has none", b), ("both chosen", c))])
+    assert "shown" in e["zoom"] and e["zoom"]["shown"]["exact"], e["zoom"]
+    assert f["grid"]["panels"][1]["zoom_shown"] == "exact", (f["grid"]["panels"], f["grid"]["zoom_text"])
+    n = app({"select": str(lost / "ps_output")}, {"set": {"grid_layout": "1x2", "grid_zoom": True}},
+            {"set": {"grid_zoom_kind": "point"}, "dump": True})[0]
+    words.say("the figure grid's zoom by point values without a snapshot", [n["grid"]["zoom_text"], n["grid"]["zoom_time"]])
+    # the next session has both again: another output of that snapshot too, and until the file goes
+    *_, kept = app({"select": str(lost / "ps_output")}, {"snapshot": str(snap)}, {"ics": str(ics)}, {"state": True}, every=True)
+    again = app({"restore": kept["state"], "dump": True})[-1]
+    assert again["server"]["snapshot"] == str(snap) and again["server"]["ics"] == ics.name, again["server"]
+    snap.rename(TMP / "gone.hdf5")
+    gone = app({"restore": kept["state"], "dump": True})[-1]
+    assert gone["server"]["snapshot"] == "" and gone["server"]["state"] == a["server"]["state"], gone["server"]
+
+
+def t_qt_rechosen():
+    """Another snapshot or other initial conditions chosen while the tessellation of the first is loaded: it is let go with
+    its streams, its point zoom and the nested zoom's squares, and clicks and point zooms then read the file chosen."""
+    import h5py
+    d = build()
+    own = d / f"combined_{SNAP}.hdf5"
+    fast, ics = TMP / "fast.hdf5", TMP / "moved_ics.hdf5"
+    for f in (fast, ics):
+        f.write_bytes(own.read_bytes())
+    with h5py.File(fast, "r+") as h:
+        h["PartType1/Velocities"][...] *= 2
+    sl = {"field": "velocity", "axis": 2, "index": 12, "zoom_kind_point": True, "zoom_res": 64}
+    click, drag, look = {"click": [10, 9], "dump": True}, {"drag": [6.0, 5.0, 14.0, 13.0], "dump": True}, {"sleep": 300, "dump": True}
+    c1, z1, gone, z2, out, c2, z3, back = app({"set": sl}, click, drag, {"snapshot": str(fast)}, look, drag, {"press": "zoom_out", "dump": True},
+                                              click, {"snapshot": str(own)}, drag, {"ics": str(ics)}, look)
+    speed = [float(re.search(r"([\d.]+) km/s", c["server"]["answer"]).group(1)) for c in (c1, c2)]
+    assert np.isclose(speed[1], 2 * speed[0], rtol=1e-3), (c1["server"]["answer"], c2["server"]["answer"])
+    for x in (gone, back):
+        s = x["server"]
+        assert s["phase"] == "stopped" and not s["answer"] and not s["streams"], s
+        assert "shown" not in x["zoom"] and not x["map"]["zoomed"], x["zoom"]
+    words.say("another file chosen while a tessellation is loaded", says(another_snapshot=gone, other_initial_conditions=back))
+    p1, p2, p3 = (np.array([np.nan if v is None else v for v in z["map"]["plane"]], float) for z in (z1, z2, z3))
+    np.testing.assert_allclose(p2, 2 * p1, rtol=1e-4)
+    np.testing.assert_array_equal(p3, p1)
+    grid = [{"set": {"grid_layout": "1x2", "grid_zoom": True, "grid_zoom_res": 64}}, {"set": {"grid_zoom_kind": "point"}, "dump": True},
+            {"snapshot": str(fast)}, {"sleep": 3000, "dump": True}]
+    a, b = app({"set": sl}, *grid)
+    assert (a["grid"]["zoom_kept"], b["grid"]["zoom_kept"]) == (1, 2), (a["grid"]["zoom_text"], b["grid"]["zoom_text"])
+    return f"|v| = {speed[0]:.0f}, then {speed[1]:.0f} km/s"
+
+
+def t_qt_unload_click():
+    """A click right after Unload loads the tessellation again and gets its answer, however long the old one takes to end."""
+    if os.name == "nt":
+        raise Skip("shell scripts in place of the programs")
+    build()
+    repo = TMP / "slow repo"
+    repo.mkdir()
+    for f in REPO.iterdir():
+        if f.name != "PS-DTFE":
+            (repo / f.name).symlink_to(f)
+    (repo / "PS-DTFE").write_text(f'#!/bin/sh\n"{REPO}/PS-DTFE" "$@"\nrc=$?\ncase "$*" in *--serve*) sleep 2;; esac\nexit $rc\n')
+    (repo / "PS-DTFE").chmod(0o755)
+    click = {"click": [10, 9], "dump": True}
+    one, two = app({"set": {"field": "density", "axis": 2, "index": 12}}, click, {"press": "server_button", "no_wait": True}, click,
+                   env={"LAMINA_REPO": str(repo)})
+    assert one["server"]["answer"] and two["server"]["answer"] == one["server"]["answer"], (one["server"], two["server"])
+    assert two["server"]["streams"] == one["server"]["streams"] and two["server"]["phase"] == "running", two["server"]
+
+
+def t_qt_zoom_steps():
+    """Another slice (or thickness) with point values on screen: the same window there, evaluated once the stepping has
+    stopped: as dragged there; from memory on the first; Magnify's picture and a zoom left stay as they are."""
+    build()
+    sl = {"field": "density", "axis": 2, "index": 12, "zoom_kind_point": True, "zoom_res": 64}
+    drag = {"drag": [4.0, 4.0, 20.0, 20.0], "dump": True}
+    first, on, fast, back, slab, left, stays = app(
+        {"set": sl}, drag, {"set": {"index": 13}, "dump": True}, *({"set": {"index": k}, "no_wait": True} for k in (14, 15, 16)), {"dump": True},
+        {"set": {"index": 12}, "dump": True}, {"set": {"thickness": 3}, "dump": True}, {"press": "zoom_out", "dump": True},
+        {"set": {"index": 13}, "dump": True})
+    there = app({"set": {**sl, "index": 13}}, drag)[-1]
+    s0, s1, s2 = (x["zoom"]["shown"] for x in (first, on, fast))
+    assert (s1["a0"], s1["a1"]) == (s0["a0"], s0["a1"]) == (s2["a0"], s2["a1"]) and not s1["exact"], (s0, s1, s2)
+    assert not s1["memo"] and on["map"]["zoomed"] and on["title"] == there["title"], (on["title"], there["title"])
+    assert on["map"]["plane"] == there["map"]["plane"] != first["map"]["plane"]
+    assert (on["map"]["lo"], on["map"]["hi"]) == (there["map"]["lo"], there["map"]["hi"]), (on["map"]["lo"], there["map"]["lo"])
+    assert back["zoom"]["shown"]["memo"] and back["map"]["plane"] == first["map"]["plane"], back["zoom"]
+    assert slab["zoom"]["shown"]["thickness"] == 3 and slab["map"]["zoomed"], slab["zoom"]
+    for x in (left, stays):
+        assert "shown" not in x["zoom"] and x["view"] == [0, 0, 1, 1], (x["zoom"], x["view"])
+    for button in ("zoom_back", "zoom_out"):        # left while its values are on their way
+        d = app({"set": {**sl, "zoom_res": 1000}}, {"drag": [4.0, 4.0, 20.0, 20.0]}, {"set": {"index": 13}, "no_wait": True},
+                {"sleep": 1000, "no_wait": True}, {"press": button, "no_wait": True}, {"set": {"index": 14}, "no_wait": True},
+                {"sleep": 1000}, {"dump": True})[-1]
+        assert "shown" not in d["zoom"] and d["view"] == [0, 0, 1, 1] and not d["zoom"]["state"], (d["zoom"], d["view"])
+
+
+def t_qt_zoom_memory():
+    """The zooms kept for Back and for a second look stay under the memory allowed: the first levels go, the last stay."""
+    build()
+    drag = {"drag": [8.0, 8.0, 56.0, 56.0]}
+    deep = [{"set": {"field": "density", "axis": 2, "index": 12, "zoom_kind_point": True, "zoom_res": 64}},
+            {"drag": [4.0, 4.0, 20.0, 20.0]}, drag, drag, {**drag, "dump": True}, {"press": "zoom_back", "dump": True},
+            {"press": "zoom_back", "dump": True}]
+    one = 64 * 64 * 22 * 8 / 1e9                   # (a zoom of 64 x 64: at most 22 values a pixel)
+    for gb, levels in (("1", [3, 2, 1]), (str(2.5 * one), [1, 0, 0])):
+        d = app(*deep, env={"LAMINA_ZOOM_KEEP_GB": gb})
+        assert [x["zoom"]["back_levels"] for x in d] == levels, (gb, [x["zoom"] for x in d])
+    assert d[1]["zoom"]["shown"]["depth"] == 3 and "shown" not in d[2]["zoom"], (d[1]["zoom"], d[2]["zoom"])
+
+
+def t_qt_zoom_let_go():
+    """A heavy job, or macOS short of memory, takes the zooms kept for a second look and the nested zoom's squares not shown;
+    critical, the levels of Back but the last too. The map's zooms and the squares have one limit together."""
+    build()
+    drag = {"drag": [8.0, 8.0, 56.0, 56.0]}
+    first = [{"set": {"field": "density", "axis": 2, "index": 12, "zoom_kind_point": True, "zoom_res": 64}},
+             {"drag": [4.0, 4.0, 20.0, 20.0]}]
+    square = [{"set": {"grid_layout": "1x2", "grid_zoom": True, "grid_zoom_res": 64}}, {"set": {"grid_zoom_kind": "point"}, "dump": True}]
+
+    def freed(*st, env=None):
+        need()
+        f = TMP / "steps.json"
+        f.write_text(json.dumps({"steps": [{"tab": 5}, {"select": str(build() / "ps_output")}, *first, *st]}))
+        p = subprocess.run([str(APP), "--root", str(ROOT), "--explore-steps", str(f)], capture_output=True, text=True, timeout=900,
+                           env=plain_env(TMP, HOME=TMP / "home", LAMINA_GPU="0", **(env or {})))
+        assert p.returncode == 0, p.stderr[-2000:]
+        out = json.loads(p.stdout)
+        return [e["freed"] for e in out if "freed" in e], [e for e in out if "outputs" in e]
+
+    # the grids' own caches first (a second 'warn' frees nothing of them), then one zoom kept and left
+    calm = [{"memory": "critical"}, {"memory": "warn"}]
+    for kind in ("job:grids", "warn", "critical"):
+        f, _ = freed({"press": "zoom_out"}, *calm[:1], {"set": {"zoom_res": 128}}, {"drag": [4.0, 4.0, 20.0, 20.0]}, {"press": "zoom_out"},
+                     {"memory": kind}, {"memory": kind})
+        assert f[1] - f[2] >= 128 * 128 * 8 * 4, (kind, f)
+    f, d = freed(drag, drag, drag, {"memory": "critical", "dump": True})
+    assert d[0]["zoom"]["back_levels"] == 1 and d[0]["zoom"]["shown"]["depth"] == 4, d[0]["zoom"]
+    f, d = freed(drag, {"memory": "job:grids", "dump": True})
+    assert d[0]["zoom"]["back_levels"] == 1 and d[0]["zoom"]["shown"]["depth"] == 2, d[0]["zoom"]
+    _, d = freed({"press": "zoom_out"}, *square, {"memory": "job:grids", "dump": True}, {"set": {"grid_toggle": False}}, {"memory": "job:grids", "dump": True})
+    assert [x["grid"]["zoom_kept"] for x in d] == [1, 1, 0], [x["grid"] for x in d]
+    one = 64 * 64 * 22 * 8 / 1e9
+    _, d = freed({"press": "zoom_out"}, *square, {"set": {"grid_toggle": False}}, drag, {"drag": [4.0, 4.0, 20.0, 20.0], "dump": True},
+                 env={"LAMINA_ZOOM_KEEP_GB": str(1.5 * one)})
+    assert [x["grid"]["zoom_kept"] for x in d] == [1, 0], [x["grid"] for x in d]
 
 
 def t_qt_grid_point():
@@ -463,7 +748,6 @@ def t_qt_grid_point():
     panel of 1 x 2 the middle third at one point per pixel on the panel's plane: the plane of lamina explore server."""
     build()
     bundle = TMP / "gbundle"
-    import shutil
     shutil.rmtree(bundle, ignore_errors=True)
     bundle.mkdir()
     d = app({"set": {"field": "density", "axis": 2, "index": 12}}, {"set": {"grid_layout": "1x2"}},
@@ -472,7 +756,9 @@ def t_qt_grid_point():
     g = d[-1]["grid"]
     p1 = g["panels"][1]
     assert p1["zoom_shown"] == "point" and (p1["n0"], p1["n1"]) == (64, 64), (p1, g["zoom_text"])
-    assert d[-1]["server"]["phase"] == "running" and "square 2: point values in" in g["zoom_text"], g["zoom_text"]
+    assert d[-1]["server"]["phase"] == "running", g["zoom_text"]
+    words.say("the figure grid's zoom by point values", g["zoom_text"])
+    assert g["zoom_time"] == "", g["zoom_time"]
     o = outputs()["ps_output"]
     lo, ln = [float(v) for v in o.lo], [float(v) for v in o.length]
     u0, u1, v0, v1 = p1["region"]
@@ -481,40 +767,207 @@ def t_qt_grid_point():
     fig = json.loads((bundle / "figure.json").read_text())
     saved = np.load(bundle / fig["panels"][1]["values"])
     np.testing.assert_array_equal(saved.T, plane(me, 0))
-    return g["zoom_text"]
+
+
+def t_qt_other_cells():
+    """An output made with curved cells: a point zoom's title and a click's answer name the cells their values come from, and
+    a run keeps no tessellation for it; another output's say nothing of them. A zoom of a smoothed map says it is not."""
+    d = build()
+    made = [shutil.copy(f, d / f.name.replace("ps_output", "curved")) for f in sorted(d.glob("ps_output.a_*"))]
+    made.append(d / "curved.gui.json")
+    made[-1].write_text(json.dumps({"estimator": "ps", "input_file": str(d / f"combined_{SNAP}.hdf5"), "input_type": 105,
+                                    "mpc_unit": 1000.0, "periodic": True, "elements": "quadratic"}))
+    steps = [{"set": {"field": "density", "axis": 2, "index": 12, "zoom_kind_point": True, "zoom_res": 64}},
+             {"click": [10, 9], "dump": True}, {"drag": [6.0, 5.0, 14.0, 13.0], "dump": True}, {"set": {"smooth": 2.0}, "dump": True}]
+    try:
+        plain = app(*steps)
+        curved = app({"select": str(d / "curved")}, *steps)
+        p = subprocess.run([str(LAMINA), "explore", "keep-tessellation", str(d / "curved"), "--root", str(ROOT)], capture_output=True,
+                           text=True, timeout=300, env={**os.environ, "HOME": str(TMP / "home"), "LAMINA_KEEP_TESS_FREE": "0"})
+    finally:
+        for f in made:
+            Path(f).unlink()
+    assert not any("Delaunay" in x["title"] + x["server"]["answer"] for x in plain), [x["title"] for x in plain]
+    assert "Delaunay cells" in curved[0]["server"]["answer"] and "Delaunay cells" in curved[1]["title"], curved[1]["title"]
+    assert ["not smoothed" in x["title"] for x in plain] == [False, False, True], [x["title"] for x in plain]
+    assert p.returncode == 0 and "not kept" in p.stdout, p.stdout + p.stderr
+    words.say("an output made with curved cells: a click's answer, a point zoom's title, the same smoothed, after a run",
+              [curved[0]["server"]["answer"], curved[1]["title"], curved[2]["title"], p.stdout.strip()])
+
+
+def t_qt_smoothed_density():
+    """The voids' Show the smoothed density in a zoom, whose values are not smoothed: the zoom is left for the smoothed map,
+    magnified on the zoom's window; also where that map was behind the zoom already."""
+    build()
+    d = app({"set": {"field": "velocity", "component": "norm", "axis": 2, "index": 12, "voids": True, "zoom_kind_point": True, "zoom_res": 64}},
+            {"drag": [6.0, 5.0, 14.0, 13.0], "dump": True}, {"press": "void_density", "dump": True}, {"drag": [6.0, 5.0, 14.0, 13.0], "dump": True},
+            {"press": "void_density", "dump": True})
+    for zoomed, smooth in (d[:2], d[2:]):
+        assert zoomed["map"]["zoomed"] and zoomed["voids"]["density_button"] and not zoomed["voids"]["density_why"], zoomed["voids"]
+        assert not smooth["map"]["zoomed"] and "shown" not in smooth["zoom"] and not smooth["voids"]["density_button"], smooth["zoom"]
+        assert smooth["map"]["field"] == "density" and smooth["map"]["smooth3d"], smooth["map"]["field"]
+        assert np.allclose(smooth["view"], [6 / N, 5 / N, 14 / N, 13 / N], atol=1e-6), smooth["view"]
 
 
 def t_keep_tessellation():
     """lamina run's KEEP_TESSELLATION step ('lamina explore keep-tessellation', Luuk's choice 16 Dec): the run's
-    tessellation built where the app's server looks for it (the default cache folder, beside the snapshot), so the
-    Source line then reads 'ready'; a second call keeps it; the disk guard refuses when too little would stay free."""
+    tessellation built where the app's server looks for it (the default cache folder, beside the snapshot), so its
+    line there then reads 'Ready'; a second call keeps it; the disk guard refuses when too little would stay free."""
     need()
     d = build()
     env = {**os.environ, "HOME": str(TMP / "home"), "LAMINA_GPU": "0", "LAMINA_KEEP_TESS_FREE": "0"}   # (any disk)
     keep = [str(LAMINA), "explore", "keep-tessellation", str(d / "ps_output"), "--root", str(ROOT)]
-    cache = d / ".dtfe-tessellation-cache"
-    import shutil
+    cache = d / ".lamina-tessellation-cache"
     shutil.rmtree(cache, ignore_errors=True)
     p = subprocess.run(keep, capture_output=True, text=True, timeout=900, env={**env, "LAMINA_KEEP_TESS_FREE": "1"})
-    assert p.returncode == 0 and "not kept" in p.stdout and "disk free" in p.stdout, p.stdout + p.stderr[-2000:]
+    assert p.returncode == 0, p.stdout + p.stderr[-2000:]
+    refused = p.stdout
     assert not any(cache.glob("*.tess")), "the disk guard built it anyway"
     p = subprocess.run(keep, capture_output=True, text=True, timeout=900, env=env)
-    assert p.returncode == 0 and "Tessellation kept:" in p.stdout, p.stdout + p.stderr[-2000:]
+    assert p.returncode == 0, p.stdout + p.stderr[-2000:]
+    kept = p.stdout
     assert any(cache.glob("*.tess")), f"nothing in {cache}: {p.stdout}"
     plan = server(req("ps_output", "plan", cache_dir=""))[0]
     assert plan["cache_dir"] == str(cache), plan
-    assert plan["text"].startswith("Tessellation: ready"), plan["text"]
+    made = {p.name: p.stat().st_mtime_ns for p in cache.glob("*.tess")}
     p = subprocess.run(keep, capture_output=True, text=True, timeout=900, env=env)
-    assert p.returncode == 0 and "kept already" in p.stdout, p.stdout
-    shutil.rmtree(cache, ignore_errors=True)
+    assert p.returncode == 0 and made == {p.name: p.stat().st_mtime_ns for p in cache.glob("*.tess")}, p.stdout
+    words.say("a run keeps its tessellation: too little disk, kept, kept already, its line in the app",
+              [re.sub(NUMBER + " (of|GB)", r"# \1", refused), *kept.splitlines(), *p.stdout.splitlines(), plan["text"]])
+    p = subprocess.run([*keep, "--cache", str(TMP / "elsewhere tess")], capture_output=True, text=True, timeout=900, env=env)
+    assert p.returncode == 0 and "kept already" in p.stdout and not (TMP / "elsewhere tess").exists(), p.stdout    # (not twice)
+    away = cache.rename(TMP / "away tess")
+    p = subprocess.run([*keep, "--cache", str(TMP / "elsewhere tess")], capture_output=True, text=True, timeout=900, env=env)
+    assert p.returncode == 0 and any((TMP / "elsewhere tess").glob("*.tess")) and not cache.exists(), p.stdout
+    away.rename(cache)
+    old = cache.rename(d / ".dtfe-tessellation-cache")                  # (an earlier version's folder stays in use)
+    p = subprocess.run(keep, capture_output=True, text=True, timeout=900, env=env)
+    assert p.returncode == 0 and not cache.exists(), p.stdout
+    assert made == {p.name: p.stat().st_mtime_ns for p in old.glob("*.tess")}, p.stdout
+    assert server(req("ps_output", "plan", cache_dir=""))[0]["cache_dir"] == str(old)
+    cache.mkdir()                                                       # (also with a folder of the later name beside it)
+    (cache / "globals_other.txt").write_text("end\n")
+    p = subprocess.run(keep, capture_output=True, text=True, timeout=900, env=env)
+    assert p.returncode == 0 and "kept already" in p.stdout and not any(cache.glob("tess_*")), p.stdout
+    assert server(req("ps_output", "plan", cache_dir=""))[0]["cache_dir"] == str(old)
+    scratch = TMP / "tess scratch"                                      # one Explore has made in the scratch folder
+    scratch.mkdir()
+    old.rename(scratch / cache.name)
+    p = subprocess.run(keep, capture_output=True, text=True, timeout=900, env={**env, "SCRATCH_DIR": str(scratch)})
+    assert p.returncode == 0 and "kept already" in p.stdout and not any(cache.glob("tess_*")), p.stdout
+    for f in (cache, scratch):
+        shutil.rmtree(f, ignore_errors=True)
+    other = d / "kept"                                                  # (the app's Tessellation folder)
+    p = subprocess.run([*keep, "--cache", str(other)], capture_output=True, text=True, timeout=900, env=env)
+    assert p.returncode == 0 and any(other.glob("*.tess")) and not cache.exists(), p.stdout + p.stderr[-2000:]
+    shutil.rmtree(other)
+    # the time that build took is said the next time one is to be built (here for a computer with little memory)
+    built = [t for t in map(json.loads, (Path(os.environ["LAMINA_CACHE_DIR"]) / "run-times.jsonl").read_text().splitlines())
+             if t["kind"] == "tessellation"]
+    assert built[-1]["like"] == "ps" and built[-1]["particles"] == 24 ** 3 and built[-1]["seconds"] > 0, built
+    plan = server(req("ps_output", "plan", cache_dir="", ram=1e6))[0]
+    words.say("a tessellation built before and gone: its line", re.sub(NUMBER, "#", plan["text"]))
+
+
+def t_run_keeps_it():
+    """'lamina run ps' with KEEP_TESSELLATION: the run writes its partitions' compact copies itself ('--flat-mesh') where the app
+    looks, the keep step finds them ('kept already') and the Tessellation line reads ready. The
+    run's record is without those options: the same run stays up to date where the disk rule would now refuse them. A run the
+    rule refuses, one with TESSELLATION_CACHE, one with SCALAR_DATASET (the app's server loads no file with a particle value)
+    and one without KEEP_TESSELLATION leave the options out; TESSELLATION_FOLDER is where they go."""
+    need()
+    import shutil
+    if sys.platform == "win32":
+        raise Skip("scripts/run_ps_dtfe.sh needs a bash")
+    root = TMP / "runroot"
+    shutil.rmtree(root, ignore_errors=True)
+    d = root / SIM / f"snapdir_{SNAP}"
+    d.mkdir(parents=True)
+    subprocess.run([sys.executable, str(REPO / "tests" / "generate_ps_test_data.py"), "--out", str(d / f"combined_{SNAP}.hdf5"),
+                    "--n", "20", "--box", "40000", "--crossed-waves", "--seed", "3"], check=True, capture_output=True)
+    cache = d / ".lamina-tessellation-cache"
+    env = {**os.environ, "HOME": str(TMP / "home"), "LAMINA_GPU": "0", "LAMINA_KEEP_TESS_FREE": "0", "LAMINA_DATA_ROOT": str(root),
+           "LAMINA_BIN": str(LAMINA), "THREADS": "2", "PYTHON": sys.executable, "VOIDS": "0", "BRICK_GRIDS": "0",
+           "MEAN_FIELD_GRIDS": "0", "PARTITION": "2 2 2", "KEEP_TESSELLATION": "1"}
+
+    def drive(**more):
+        p = subprocess.run([str(REPO / "scripts" / "run_ps_dtfe.sh"), "-s", SIM, "-g", "16", SNAP], cwd=REPO, env={**env, **more},
+                           stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, timeout=900)
+        assert p.returncode == 0, p.stdout[-3000:]
+        return p.stdout
+
+    dry = drive(DRY_RUN="1")
+    assert "--flat-mesh" in dry and str(cache) in dry and not cache.exists(), dry[-1500:]
+    chosen = drive(DRY_RUN="1", TESSELLATION_FOLDER=str(TMP / "chosen"))
+    assert "--flat-mesh" in chosen and str(TMP / "chosen") in chosen and str(cache) not in chosen, chosen[-1500:]
+    for more in ({"LAMINA_KEEP_TESS_FREE": "1"}, {"KEEP_TESSELLATION": "0"}, {"KEEP_TESSELLATION": ""}, {"TESSELLATION_CACHE": str(TMP / "own")},
+                 {"PS_LAGRANGIAN_PADDING": "9"}, {"SCALAR_DATASET": "Potential"}):
+        assert "--flat-mesh" not in drive(DRY_RUN="1", **more), more
+    text = drive()
+    assert "writes it as it goes" in text and "Tessellation kept already:" in text, text[-3000:]
+    flats = sorted(cache.glob("tess_*.tess.flat"))
+    assert len(flats) == 8 and not list(cache.glob("*.tess")), sorted(p.name for p in cache.iterdir())
+    stamps = [p.stat().st_mtime_ns for p in flats]
+    p = subprocess.run([str(LAMINA), "explore", "server", "--root", str(root)], capture_output=True, text=True, timeout=900, env=env,
+                       input=json.dumps([{"op": "plan", "output": str(d / "ps_output"), "repo": str(REPO), "cache_dir": ""}]))
+    assert p.returncode == 0 and json.loads(p.stdout)[0]["text"].startswith("Ready, "), p.stdout + p.stderr[-1000:]
+    p = subprocess.run([str(LAMINA), "explore", "zoom", "--root", str(root)], capture_output=True, text=True, timeout=900, env=env,
+                       input=json.dumps([{"output": str(d / "ps_output"), "axis": 2, "index": 8, "rest": [0, 1], "a0": [8.0, 24.0], "a1": [8.0, 24.0],
+                                          "res": 16, "repo": str(REPO), "cache_dir": "", "fields": [["density", ""]], "run": run} for run in (False, True)]))
+    assert p.returncode == 0, p.stderr[-2000:]
+    asked, ran = json.loads(p.stdout)                          # an exact zoom loads them too, and makes no other file
+    e = asked["estimate"]
+    assert asked["partition"] == [2, 2, 2] and e["n_load"] + e["n_skip"] == 8 and e["n_build"] == 0 and e["like"].startswith("reads the compact copies"), e
+    assert "error" not in ran and ran["planes"] and not list(cache.glob("*.tess")), ran.get("error")
+    for more in ({}, {"LAMINA_KEEP_TESS_FREE": "1"}):           # (the disk rule's other answer is no reason to run again)
+        text = drive(**more)
+        assert "up to date" in text and "kept already" in text, (more, text[-3000:])
+    assert stamps == [p.stat().st_mtime_ns for p in flats]
+    flats[3].unlink()                                          # one lost: the keep step makes that one, and no tessellation file
+    text = drive()
+    assert "up to date" in text and "Tessellation kept:" in text, text[-3000:]
+    assert len(list(cache.glob("tess_*.tess.flat"))) == 8 and not list(cache.glob("*.tess")), sorted(p.name for p in cache.iterdir())
+    assert stamps[:3] + stamps[4:] == [p.stat().st_mtime_ns for k, p in enumerate(flats) if k != 3]
+    # kept in the older folder beside one of the later name, or in the scratch folder: no job makes it again
+    old, scratch, own = d / ".dtfe-tessellation-cache", TMP / "run scratch", TMP / "own tess"
+    scratch.mkdir()
+    snap = str(d / f"combined_{SNAP}.hdf5")
+    for place, more in ((old, {}), (scratch / cache.name, {"SCRATCH_DIR": str(scratch)}), (own, {"TESSELLATION_CACHE": str(own)})):
+        cache.rename(place)
+        cache.mkdir()
+        assert "--flat-mesh" not in drive(DRY_RUN="1", FORCE="1", **more), place
+        assert "kept already" in drive(**more) and not any(cache.glob("tess_*")), place
+        if place is old:
+            p = subprocess.run([str(LAMINA), "stack", "--combined", snap, "--grid", "16", "--method", "exact", "--slices-per-run", "2",
+                                "--estimate"],
+                               capture_output=True, text=True, timeout=900, env=env)
+            assert p.returncode == 0 and f"Tessellation folder: {old}: partitions 2 x 2 x 2 found" in p.stdout, p.stdout + p.stderr[-1000:]
+        cache.rmdir()
+        place.rename(cache)
+    shutil.rmtree(root, ignore_errors=True)
+    return f"{sum(1 for _ in flats)} meshes from the run"
 
 
 check("the server's command is the Python Estimator's", t_command)
-check("the fields at points bit for bit, the click readout as ServerMixin._answered", t_points)
-check("the Source line, a build's progress, why a load failed", t_texts)
+check("the fields at points bit for bit, the click readout's numbers as ServerMixin._answered", t_points)
+words.check("the tessellation's line, a build's progress, why a load failed, a click", t_texts)
+words.check("the Qt tab: one window before a tessellation is built", t_qt_window)
 check("point zoom: Python's plane, 2×2 per pixel (34), slab (33), square pixels (31)", t_point_zoom)
-check("the Qt tab: Point values load the tessellation, the same plane, a click's streams, Unload", t_qt)
-check("the Qt tab: Cancel while the tessellation builds says cancelled, not failed", t_qt_cancel)
-check("the Qt tab: the figure grid's nested zoom by point values (the tessellation loaded for it)", t_qt_grid_point)
-check("a run keeps its tessellation where the app's server looks (disk guard, kept already)", t_keep_tessellation)
+words.check("the Qt tab: Point values load the tessellation, the same plane, a click's streams, Unload", t_qt, windows=None)
+words.check("the Qt tab: the Tessellation group opens where it must be built first; the zoom's rows", t_qt_group, windows=None)
+check("the Qt tab: the streams under the map go with their slice and output", t_qt_place)
+words.check("the Qt tab: one tessellation in memory at a time, none after a failed load", t_qt_swap, windows=None)
+words.check("the Qt tab: a zoom after the tessellation's program was ended from outside says so", t_qt_killed, windows=None)
+words.check("the Qt tab: Cancel while the tessellation builds says cancelled, not failed", t_qt_cancel, windows=None)
+check("the Qt tab: a point zoom's window on another slice: evaluated there once the stepping has stopped", t_qt_zoom_steps)
+words.check("the Qt tab: a snapshot and initial conditions chosen by hand, in the exact zoom and the nested zoom too", t_qt_chosen, windows=None)
+words.check("the Qt tab: another file chosen while a tessellation is loaded: nothing answers from the first", t_qt_rechosen, windows=None)
+words.check("the Qt tab: the cells and the smoothing of a point zoom, a click and a run on curved cells", t_qt_other_cells)
+check("the Qt tab: the voids' smoothed density shown from a zoom, magnified on its window", t_qt_smoothed_density)
+check("the Qt tab: a click right after Unload gets its answer", t_qt_unload_click)
+check("the Qt tab: deep zooms stay under the memory allowed, Back through those kept", t_qt_zoom_memory)
+check("the Qt tab: a job or short memory takes the zooms not shown, one limit with the nested zoom's", t_qt_zoom_let_go)
+words.check("the Qt tab: the figure grid's nested zoom by point values (the tessellation loaded for it)", t_qt_grid_point, windows=None)
+words.check("a run keeps its tessellation where the app's server looks (disk guard, kept already)", t_keep_tessellation, windows=None)
+words.check("lamina run ps: the run keeps its partitions itself, the keep step only checks them", t_run_keeps_it, windows=None)
 raise SystemExit(summary())

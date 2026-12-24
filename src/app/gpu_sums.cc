@@ -409,7 +409,7 @@ public:
             held_ = key, held_n_ = n;
         }
         if (gpu_times())
-            std::cerr << "gpu sums: grid sent and kept, n " << n << ", " << double(n * layer) / 1e9 << " GB, "
+            std::cerr << "gpu sums: grid sent and kept, n " << n << ", " << double(n * layer) / gb::kMemory << " GB, "
                       << ms_since(t0) << " ms" << std::endl;
     }
     void drop() override {
@@ -579,7 +579,7 @@ private:
             if (dedicated >= (SIZE_T(1) << 30)) keep_bytes_ = int64_t(double(dedicated) * 0.6);
         }
 #endif
-        if (const char* g = std::getenv("LAMINA_GPU_SUMS_GB"); g && *g) keep_bytes_ = int64_t(std::atof(g) * 1e9);
+        if (const char* g = std::getenv("LAMINA_GPU_SUMS_GB"); g && *g) keep_bytes_ = int64_t(std::atof(g) * gb::kMemory);
         std::string err;
         const QShader shaders[3] = {bake(std::string(kCommon) + pass_x(), err), bake(std::string(kCommon) + pass_y(), err),
                                     bake(std::string(kCommon) + pass_z(), err)};
@@ -877,7 +877,7 @@ private:
             std::ostringstream st;
             st.precision(3);
             st << backend_ << " (" << device_ << ") makes the mean-field sums; velocity kept on the GPU: "
-               << double(grid_bytes) / 1e9 << " GB of " << double(keep_bytes_) / 1e9 << " GB";
+               << double(grid_bytes) / gb::kMemory << " GB of " << double(keep_bytes_) / gb::kMemory << " GB";
             set_status(st.str());
         }
         return true;

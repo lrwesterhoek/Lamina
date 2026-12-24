@@ -6,7 +6,6 @@
 """
 
 import _bootstrap  # noqa: F401  (puts python/ on sys.path)
-import argparse
 import sys
 from pathlib import Path
 
@@ -33,45 +32,33 @@ def discover_snaps(sim: str, data_root=None):
 
 
 def main() -> int:
-    p = new_parser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    p = new_parser(description="Hi-res slice maps of many snapshots.")
     p.add_argument("--data-root", type=Path, default=None,
-                   help="the folder that holds the simulations (default: LAMINA_DATA_ROOT; one of the two is needed)")
+                   help="the folder that holds the simulations (default: LAMINA_DATA_ROOT)")
     add_list_arg(p, "--sims", required=True, metavar="SIM",
-                 help="the simulations, space-separated, or 'all' for every one with snapshots on disk (required)")
+                 help="the simulations, or 'all'")
     add_list_arg(p, "--snaps", kind=int, default=None, metavar="N",
-                 help="snapshot numbers, space-separated (default: all present)")
+                 help="the snapshots (default: all)")
     add_list_arg(p, "--maps", dest="fields", default=None, metavar="MAP",
-                 help=f"the maps to draw, space-separated, from {' '.join(pointeval.STYLES)} (default: all available)")
-    add_estimator_arg(p, help="whose slice to render: PS-DTFE (ps_output.pts_*), standard DTFE (output.pts_*, a "
-                              "run_dtfe.sh SAMPLE_POINTS run), or auto = the slice on disk, PS-DTFE first")
+                 help=f"the maps, from {' '.join(pointeval.STYLES)} (default: all)")
+    add_estimator_arg(p, help="whose slice: PS-DTFE, standard DTFE, or auto: what there is")
     p.add_argument("--prefix", default=None,
-                   help="alternate on-disk grid prefix (run_ps_dtfe.sh OUTPUT_PREFIX, e.g. 'ps_mw')")
+                   help="another output prefix, such as ps_mw")
     p.add_argument("--plane", type=Path, default=None,
-                   help="pin the plane sidecar (.json) instead of auto-discovering it -- "
-                        "REQUIRED when a simulation has several planes of equal pixel count "
-                        "(the xy/xz/yz views), since the .pts_* files carry no axis to match on")
+                   help="the slice's .json file; needed when several slices have as many pixels")
     p.add_argument("--figures-root", type=Path, default=Path(config.LOCAL_FIGURES_ROOT),
-                   help="figure tree root (default: config.LOCAL_FIGURES_ROOT)")
+                   help="the figures folder")
     p.add_argument("--force", action="store_true",
-                   help="re-render even when the PNG is newer than its .pts_* source")
+                   help="redraw maps that are up to date")
     p.add_argument("--project", choices=("plane", "slab"), default="plane",
-                   help="'plane' (default) = the central sampling plane, a zero-thickness "
-                        "cross-section; 'slab' = average every plane in the file, the "
-                        "finite-thickness analogue of a grid cell")
+                   help="the central plane (default), or the mean over the slab")
     p.add_argument("--smooth-px", dest="smooth", type=float, default=0.0, metavar="SIGMA",
-                   help="Gaussian smoothing in output pixels applied to EVERY field's primary "
-                        "output (default 0); also suppresses the auto smoothed-derivative "
-                        "companions below")
+                   help="Gaussian smoothing of every map, in pixels (default 0)")
     p.add_argument("--smooth-derivatives-px", dest="smooth_derivatives", type=float,
                    default=pointeval.DERIVATIVE_SMOOTH, metavar="SIGMA",
-                   help="the gradient fields (velDiv/velShear/velVort/denGradMag) are "
-                        "piecewise-constant per tetrahedron and look faceted; each also gets a "
-                        f"Gaussian-smoothed companion '<field>..._smooth<sigma>.png' at this "
-                        f"sigma in pixels (default {pointeval.DERIVATIVE_SMOOTH:g}; 0 disables)")
+                   help=f"a second map of each gradient field, smoothed by this many pixels (default {pointeval.DERIVATIVE_SMOOTH:g}; 0: none)")
     p.add_argument("--fixed-range", action="store_true",
-                   help="use the grid maps' fixed 1e-1..1e4 density range for side-by-side "
-                        "comparison with them. Default is a percentile stretch: the fixed "
-                        "range clips ~26%% of a z=0 point-eval image to the darkest colour")
+                   help="the density scale of the grid maps, instead of the slice's own")
     args = p.parse_args()
     try:
         args.data_root = require_data_root(args.data_root)
@@ -80,7 +67,7 @@ def main() -> int:
 
     bad = set(args.fields or ()) - set(pointeval.STYLES)
     if bad:
-        sys.exit(f"unknown map(s) {sorted(bad)}; choose from {', '.join(pointeval.STYLES)}")
+        sys.exit(f"unknown maps: {', '.join(sorted(bad))}; there are {', '.join(pointeval.STYLES)}")
     fields = list(args.fields or ()) or None
     sims = discover_sims(args.data_root) if args.sims == ["all"] else list(args.sims)
     want = set(args.snaps or ()) or None
@@ -89,14 +76,14 @@ def main() -> int:
     for sim in sims:
         simdir = sim_dir(sim, args.data_root)
         if not simdir.is_dir():
-            print(f"!! {sim}: not found under {args.data_root}")
+            print(f"{sim}: not found under {args.data_root}")
             failed += 1
             continue
         snaps = [n for n in discover_snaps(sim, args.data_root) if want is None or n in want]
         if not snaps:
-            print(f"-- {sim}: no matching snapshots")
+            print(f"{sim}: no such snapshots")
             continue
-        print(f"\n== {sim}: snapshots {' '.join(map(str, snaps))}")
+        print(f"\n{sim}")
         for n in snaps:
             snapdir = snapdir_path(sim, n, args.data_root)
             # 'auto' follows the SLICE on disk, PS-DTFE first (the grids' auto-detection would never find a
@@ -108,7 +95,7 @@ def main() -> int:
             prefix = args.prefix or {"ps": "ps_output.", "dtfe": "output."}[method]
             fs = pointeval.Output(snapdir, method, prefix if prefix.endswith(".") else prefix + ".")
             out_dir = args.figures_root / "fields" / sim / f"snap{n:03d}"
-            print(f"-- snap {n:03d} -> {out_dir}")
+            print(f" snapshot {n:03d}")
             try:
                 written, up_to_date = pointeval.render_fields(fs, out_dir, fields=fields,
                                                           force=args.force,
@@ -118,20 +105,18 @@ def main() -> int:
                                                           plane=args.plane,
                                                           smooth_derivatives=args.smooth_derivatives)
             except Exception as e:                      # one bad snapshot must not kill the batch
-                print(f"!! snap {n:03d}: {type(e).__name__}: {e}")
+                print(f"  failed: {type(e).__name__}: {e}")
                 failed += 1
                 continue
             if up_to_date < 0:
-                print(f"   (no point-evaluated fields on disk for snap {n:03d} -- "
-                      f"run scripts/run_ps_pipeline.sh first)")
+                print("  no hi-res slice, left out")
                 skipped += 1
             elif not written:
-                print(f"   ({up_to_date} figure(s) already up to date; --force to re-render)")
+                print("  up to date")
             total += len(written)
 
-    print(f"\n{total} figure(s) written"
-          + (f", {skipped} snapshot(s) skipped" if skipped else "")
-          + (f", {failed} failure(s)" if failed else ""))
+    print(f"\n{total} figure(s) written" + (f", {skipped} snapshot(s) left out" if skipped else "")
+          + (f", {failed} failed" if failed else ""))
     return 1 if failed else 0
 
 

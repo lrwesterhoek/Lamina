@@ -151,9 +151,9 @@ int run_compare(int argc, char** argv) {
     double void_cut = 0.2;
     po::options_description opts(
         "lamina compare --sim NAME --snap N [options]\n\n"
-        "A/B a sampled-deposit grid set (--sampled) against an exact-deposit (--exact, the default) one of the same "
-        "snapshot and grid: mass conservation, empty cells, void interiors, the density PDF tail and per-field "
-        "summaries. '--prefix-a' is the reference (sampled), '--prefix-b' the candidate (exact).\n\nOptions");
+        "Compare a sampled grid set (--prefix-a) with an exact one (--prefix-b) of the same snapshot and grid: mass, empty "
+        "cells, void interiors, the density's tail and each field.\n\n"
+        "Options");
     opts.add_options()("help,h", "this help")
         ("sim", po::value(&sim), "simulation name (required unless LAMINA_SIM is set)")
         ("snap", po::value(&snap)->required(), "snapshot number")

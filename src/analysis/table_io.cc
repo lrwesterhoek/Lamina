@@ -1,5 +1,6 @@
 #include "table_io.h"
 
+#include <algorithm>
 #include <cstdio>
 #include <filesystem>
 
@@ -100,7 +101,10 @@ void TableWriter::attr_strings(const std::string& name, const std::vector<std::s
         throw h5::Error("Unable to write attribute " + name + " (" + h5::error_text() + ")");
 }
 
-void TableWriter::copy_attrs_from(hid_t src) { h5::copy_attrs(src, file_); }
+void TableWriter::copy_attrs_from(hid_t src, const std::vector<std::string>& without) {
+    for (const std::string& n : h5::attr_names(src))
+        if (std::find(without.begin(), without.end(), n) == without.end()) h5::copy_attr(src, n, file_);
+}
 
 void TableWriter::close() {
     if (!file_.close()) throw h5::Error("Unable to finish " + tmp_ + " (" + h5::error_text() + ")");

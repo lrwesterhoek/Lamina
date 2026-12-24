@@ -1,6 +1,6 @@
 // The Explore tab's drawing widgets (tests/reference/gui/explore_canvas.py, reviewed): MapCanvas, the map -- an RGB picture
 // scaled to fit, shrunk by area where it is larger than the screen (reviewed choice 22: no moire), with its axes, scale
-// bar, contour lines (styles, labels), velocity arrows with their key, and a view zoom (wheel, pinch) and pan (drag);
+// bar, contour lines (styles, labels), arrows with their key, and a view zoom (wheel, pinch) and pan (drag);
 // ColorBar, the colour scale with its round ticks, the contour levels marked on it and the "no value" grey's key.
 #pragma once
 #include <QImage>
@@ -33,7 +33,7 @@ struct ArrowLayer {                        // explore::Arrows in image cells, th
     std::vector<double> x, y, dx, dy;
     double spacing = 0;
     double key_speed = 0, key_length = 0;  // a round speed and its length in spacings (0: no key)
-    QString unit = "km/s";
+    QString unit;                          // the field's
 };
 struct VoidLayer {                         // explore::void_overlay + the field's extrema, in IMAGE pixels
     struct Ring {
@@ -129,6 +129,7 @@ struct PanelLabel {                        // a figure grid panel's text, inside
 
 class MapCanvas : public QWidget {
 public:
+    static constexpr int kMinViewPx = 8;                // the view zoom shows at least this many picture pixels
     explicit MapCanvas(QWidget* parent = nullptr);
     ~MapCanvas() override;
     // the picture: w x h RGB, rows top to bottom (x along the plane's first remaining axis, y its second, upward)
@@ -265,10 +266,15 @@ private:
 class ColorBar : public QWidget {
 public:
     explicit ColorBar(QWidget* parent = nullptr);
-    // the colour table (256 RGB), the range in the bar's units (log10 on a log map), the quantity's label
-    void set(const std::array<uint8_t, 768>& lut, double lo, double hi, const QString& label, bool log,
+    // the colour map, the range in the bar's units (log10 on a log map), the quantity's label
+    void set(const std::string& cmap, double lo, double hi, const QString& label, bool log,
              int64_t nodata_cells, std::vector<std::pair<double, QColor>> level_marks = {});
+    void set(const std::array<uint8_t, 768>& lut, double lo, double hi, const QString& label, bool log);   // ... of these colours
     void clear();
+    std::optional<std::pair<double, double>> range() const {      // ... as it stands on the bar
+        return shown_ ? std::optional(std::pair(lo_, hi_)) : std::nullopt;
+    }
+    bool log() const { return log_; }
     // the bar's ends in this widget's coordinates (the map's left and right edge below it); left > right: the
     // widget's own margins
     void set_span(double left, double right);
@@ -279,6 +285,7 @@ protected:
 
 private:
     std::array<uint8_t, 768> lut_{};
+    std::vector<std::string> names_;                 // of the values 0, 1, … (ex::named_colours)
     double lo_ = 0, hi_ = 1;
     QString label_;
     bool log_ = false, shown_ = false;

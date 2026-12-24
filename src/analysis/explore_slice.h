@@ -245,6 +245,8 @@ std::vector<double> raw_plane(const OutputSet& o, const FieldFile& ff, int axis,
 // ... only where that takes no pass over the file: any x- or y-plane of a 3D grid; a z-plane when the grid is in the
 // cube cache or the system's file cache, a window of planes holding it is kept, or a tiled copy lies beside the grid
 std::optional<std::vector<double>> quick_plane(const OutputSet& o, const FieldFile& ff, int axis, int64_t index);
+// what the Component menu offers for a field: components(), a caustic class's parts with the flags the middle x-plane has
+std::vector<std::string> shown_components(const OutputSet& o, const std::string& name);
 // the values a map of 'name' shows from its plane as stored: the component ('norm', 'trace ...', or by name), in
 // float64, times the field's velocity factor
 std::vector<double> component_values(const OutputSet& o, const std::string& name, const std::vector<double>& arr,
@@ -339,7 +341,7 @@ Plane map_plane(const OutputSet& o, const std::string& name, int axis, int64_t i
 // ---- planes averaged over cells (reviewed additions: slab maps, compare across resolutions)
 // whether a map can be averaged over cells: not a class map or a set of flags (the fold and caustic flags, the
 // hidden-streams bit); '' when it can, else why not
-std::string average_why_not(const std::string& name, const std::string& component);
+std::string average_why_not(const std::string& name);
 // The mean over planes i0 .. i0+k-1 along 'axis' (wrapped on a periodic box; elsewhere the window moved inside it)
 // and over f x f blocks in the plane: rows and columns n / f. The velocity (its components and norm) is averaged by
 // mass where the density grid is beside it (sum rho v / sum rho, the norm of that mean); everything else by volume.
@@ -350,10 +352,14 @@ Plane averaged_plane(const OutputSet& o, const std::string& name, int axis, int6
 Plane slab_plane(const OutputSet& o, const std::string& name, int axis, int64_t index, int64_t thickness,
                  const std::string& component, const std::string& gradient = "stored",
                  std::optional<bool> wrap = std::nullopt);
+// ... at each of 'indices', for a colour range: the planes read for them are not kept among the maps' own
+std::vector<Plane> slab_planes(const OutputSet& o, const std::string& name, int axis, const std::vector<int64_t>& indices,
+                               int64_t thickness, const std::string& component, const std::string& gradient = "stored");
 // The plane of a finer output averaged onto a coarser one's cells: the coarse cell 'index' along 'axis' covers the
-// fine planes index*f .. index*f+f-1 (f = o.n / coarse_n, a whole number)
+// fine planes index*f .. index*f+f-1 (f = o.n / coarse_n, a whole number); a slab: 'thickness' coarse cells, slab_plane's
 Plane matched_plane(const OutputSet& fine, int64_t coarse_n, const std::string& name, int axis, int64_t index,
-                    const std::string& component, const std::string& gradient = "stored");
+                    const std::string& component, const std::string& gradient = "stored", int64_t thickness = 1,
+                    std::optional<bool> wrap = std::nullopt);
 // two outputs whose maps can be differenced once the finer is averaged onto the coarser: the same box (corners), the
 // same field and components, one grid size a whole multiple of the other (equal sizes too)
 bool comparable_across(const OutputSet& a, const OutputSet& b, const std::string& name);
@@ -371,12 +377,13 @@ std::vector<std::string> source_files(const OutputSet& o, const std::string& nam
 // Arrows of a vector field on a plane in IMAGE coordinates (grids.OutputSet.arrow_field, reviewed): each block's
 // velocity is its momentum over its mass (sum rho v / sum rho, with the density grid beside it; else the plain mean),
 // and the lengths are scaled to the 95th percentile of the blocks' speeds (that speed is one block spacing long),
-// capped at kArrowCap spacings, with a key: a round speed and its length, so the arrows can be read in km/s.
+// capped at kArrowCap spacings, with a key: a round speed and its length, in the field's unit.
 inline constexpr double kArrowPercentile = 95.0, kArrowCap = 1.5;
 struct ArrowOptions {
     bool mass = true;                  // false: the plain block mean (grids.py)
     bool p95 = true;                   // false: scaled to the largest block speed (grids.py)
     std::optional<bool> wrap;          // the smoothing's edges (default: OutputSet::wraps)
+    int64_t thickness = 1;             // the mean over slab_plane's planes, by mass for the velocity
 };
 struct Arrows {
     std::vector<double> x, y, dx, dy;          // block centres (image cells from the top-left), scaled vectors

@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """The figure scripts only draw: lamina (C++) computes every number they show, and reads every grid and catalogue.
   * python/plot/*.py import from dtfelib only the drawing side (DRAWING: config, cli, figures, lamina, settings,
-    names, pointeval), anywhere in the file, and none of scipy, h5py or sklearn;
+    names, pointeval, fieldmaps, drawn), anywhere in the file, and none of scipy, h5py or sklearn;
   * those modules import nothing else of dtfelib, so the scripts cannot reach the analysis code through them;
   * importing each script loads no other dtfelib module (dtfelib's own __init__ loads FieldSet and the rest lazily).
 Usage:  python3 tests/py_plot_imports_test.py      (exit 0 = pass)"""
@@ -17,7 +17,7 @@ from _harness import REPO, check, summary
 
 PLOT = REPO / "python" / "plot"
 DTFELIB = REPO / "python" / "dtfelib"
-DRAWING = {"config", "cli", "figures", "lamina", "settings", "names", "pointeval", "_legacy_env"}
+DRAWING = {"config", "cli", "figures", "lamina", "settings", "names", "pointeval", "fieldmaps", "drawn", "_legacy_env"}
 FORBIDDEN = {"scipy", "h5py", "sklearn"}
 SCRIPTS = sorted(PLOT.glob("*.py"))
 

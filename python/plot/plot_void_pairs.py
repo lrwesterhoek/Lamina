@@ -108,19 +108,19 @@ def draw(ts, labels, out) -> list:
 
 
 def main(argv=None):
-    p = new_parser(description="The same voids in two runs of one box (lamina convergence --pair), one figure per question.")
+    p = new_parser(description="How the voids of one box differ between two runs.")
     p.add_argument("--data-root", type=Path, default=None, help="the folder that holds the simulations (default: LAMINA_DATA_ROOT)")
     p.add_argument("--sim", default=None, help="the first run's simulation")
     add_snaps_arg(p, nargs="+", help="its snapshots, one or more")
     add_estimator_arg(p)
-    p.add_argument("--prefix", default=None, help="the first run's grid set, when it is not the usual one")
+    p.add_argument("--prefix", default=None, help="the first run's output prefix")
     p.add_argument("--other", default="", metavar="SIM", help="the second run's simulation (default: the same)")
-    p.add_argument("--other-prefix", default="", help="the second run's grid set, such as ps_curved")
-    add_list_arg(p, "--other-snaps", kind=int, default=None, metavar="N", help="its snapshots, one for each of --snaps (default: the same)")
-    p.add_argument("--ref", nargs="+", type=Path, help="the first run's grid sets themselves (instead of --sim)")
+    p.add_argument("--other-prefix", default="", help="the second run's output prefix, such as ps_curved")
+    add_list_arg(p, "--other-snaps", kind=int, default=None, metavar="N", help="its snapshots, one for each (default: the same)")
+    p.add_argument("--ref", nargs="+", type=Path, help="the first run's grids themselves (instead of --sim)")
     p.add_argument("--with", dest="other_sets", nargs="+", type=Path, help="the second run's, one for each")
-    p.add_argument("--labels", nargs=2, default=None, metavar=("A", "B"), help="the names of the two runs")
-    p.add_argument("--smooth-mpc", type=float, default=0.0, metavar="MPC", help="the smoothing length (default: the void catalogue's)")
+    p.add_argument("--labels", nargs=2, default=None, metavar=("A", "B"), help="the names of the two runs; '' for a run's usual one")
+    p.add_argument("--smooth-mpc", type=float, default=0.0, metavar="MPC", help="smoothing in Mpc (default: automatic)")
     p.add_argument("--table", nargs="+", type=Path, help="draw these tables instead of measuring")
     add_out_arg(p, default_text="void_pairs/<sim> under the figures folder")
     args = p.parse_args(argv)
@@ -156,11 +156,11 @@ def main(argv=None):
         try:
             lamina.run("convergence", a, "--pair", b, "-o", tables[-1], *opts)
         except RuntimeError as e:
-            raise SystemExit(f"plot_void_pairs: {e}")
+            raise SystemExit(str(e))
     style.apply()
     ts = [lamina.read_table(t) for t in tables]
-    done = draw(ts, args.labels or names, out)
-    print(f"    {', '.join(done)} (.png and .pdf) under {out}")
+    done = draw(ts, [given or usual for given, usual in zip(args.labels or names, names)], out)
+    print(f"    {len(done)} figure(s) under {out}")
 
 
 if __name__ == "__main__":

@@ -56,9 +56,8 @@ def find_binary(phase_space: bool = True, precision: str = "single", dim: int = 
     if found:
         return Path(found)
     raise FileNotFoundError(
-        f"cannot find the '{name}' executable. Build it ('scripts/install.sh', or "
-        f"'make {name}'), or point LAMINA_BIN_DIR at the directory holding it. Looked in: "
-        + ", ".join(str(c) for c in candidates) + ", and $PATH.")
+        f"{name} not found: build it with 'make {name}', or set LAMINA_BIN_DIR to its folder (looked in "
+        + ", ".join(str(c) for c in candidates) + " and $PATH)")
 
 
 @dataclass
@@ -163,7 +162,7 @@ class Estimator:
         if lagrangian_positions and not self.phase_space:
             raise ValueError("lagrangian_positions needs the phase-space estimator (phase_space=True)")
 
-        self._workdir = Path(tempfile.mkdtemp(prefix="dtfe-serve-"))
+        self._workdir = Path(tempfile.mkdtemp(prefix="lamina-serve-"))
         cmd = [str(self.binary), str(self.snapshot), str(self._workdir / "serve"),
                "--serve", "--input-format", str(int(input_type)), "--verbose", str(int(verbose))]
         if run_mode is not None:
@@ -288,8 +287,7 @@ class Estimator:
         magic = self._proc.stdout.read(8)
         if magic != _HELLO:
             if magic == b"DTFESRV1":
-                raise self._server_failure("speaks the old serve protocol (version 1); rebuild the "
-                                           "binary ('make PS-DTFE' / 'make DTFE')")
+                raise self._server_failure("is too old: build it again with 'make PS-DTFE DTFE'")
             raise self._server_failure("failed while building the tessellation"
                                        if not magic else f"sent an unexpected greeting {magic!r}")
         flags, n_scalar, nvert = struct.unpack("<IIQ", self._read_exact(16))

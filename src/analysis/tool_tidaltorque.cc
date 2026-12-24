@@ -39,6 +39,7 @@
 #include "halo_env.h"
 #include "halocat.h"
 #include "npstats.h"
+#include "run_layout.h"
 #include "shells.h"
 #include "spectral.h"
 #include "table_io.h"
@@ -364,16 +365,6 @@ std::vector<double> linspace(double lo, double hi, int n) {
     return e;
 }
 
-// The initial-conditions file of a simulation folder: combined_ics.hdf5 (h-free, lamina merge --ics) beside the
-// snapshots or under ics/, else the raw TNG file (ics.hdf5 / snap_ics.hdf5).
-std::string find_ic_file(const fs::path& sim_root) {
-    std::error_code ec;
-    for (const fs::path& p : {sim_root / "combined_ics.hdf5", sim_root / "ics" / "combined_ics.hdf5", sim_root / "ics.hdf5",
-                              sim_root / "snap_ics.hdf5", sim_root / "ics" / "ics.hdf5"})
-        if (fs::is_regular_file(p, ec)) return p.generic_string();
-    return "";
-}
-
 // ParticleID -> slot (the particle's place among the halos' members): a dense table over the IDs' range when it is
 // not much wider than the members, else a sorted list.
 class IdLookup {
@@ -427,27 +418,23 @@ int run_tidal_torque(int argc, char** argv) {
     std::vector<double> mass_edges, scan{0.5, 0.71, 1.0, 1.41, 2.0};
     po::options_description opts(
         "lamina tidal-torque <output> -o <table.h5> [options]\n\n"
-        "Tidal-torque theory tested halo by halo (Porciani, Dekel & Hoffman 2002, their method 1): each halo's particles "
-        "traced back to the initial conditions by ParticleID; there the Lagrangian patch's inertia tensor, its actual "
-        "angular momentum j_IC and the tidal tensor smoothed with a top-hat of the Lagrangian radius at its centre, "
-        "which predict j_TTT = -a^2 H f eps T I. j_TTT against j_IC (the expansion and the smoothing) and both against "
-        "the halo's spin at the output (the nonlinear evolution); the time linear growth must run to reach the final "
-        "amplitude; the inertia tensor's axes against the tidal tensor's; the comparisons over a scan of smoothing "
-        "radii. Stacked per mass bin with bootstrap bands. <output> is a snapshot folder (snapdir_NNN of a "
-        "simulation), its grid set's root or a file in it; the group catalogue, the snapshot's ParticleIDs and "
-        "Velocities and the initial conditions are read.\n\nOptions");
+        "Tidal-torque theory halo by halo (Porciani, Dekel & Hoffman 2002): each halo traced back to the initial conditions, "
+        "the spin predicted there against its spin there and at the output, stacked per mass bin. <output> is a grid set's "
+        "root ('<folder>/<prefix>'), its density file or a snapshot folder.\n\n"
+        "Options");
     opts.add_options()
         ("help,h", "this help")
         ("out,o", po::value(&out), "the table to write (HDF5)")
-        ("ics", po::value(&ics), "the initial conditions (default: the simulation's combined_ics.hdf5, also under ics/, else its ics.hdf5)")
-        ("halos", po::value(&members), "groups (default: every dark matter particle of each FoF group, as Porciani et al.) or centrals (each group's central subhalo, its bound particles)")
-        ("mass", po::value(&mass), "the halo mass of the mass bins: fof (default for groups), m200c, m200m, or subhalo (default for centrals); the Lagrangian radius always takes the particles' own mass")
-        ("min-particles", po::value(&min_particles), "halos with fewer particles are left out (default 300: below that the spin's direction is mostly noise)")
-        ("mass-edges", po::value(&mass_edges)->multitoken(), "lower edges of the halo-mass bins in Msun, the last bin open (default: 1, 10 and 100 times the --min-particles mass)")
-        ("tidal-from", po::value(&tidal_from), "the initial contrast the tidal tensor comes from: velocity (default: -div v / (a H f), free of the glass's sampling noise) or density (the particles' own, cloud in cell)")
-        ("grid", po::value(&grid), "cells per side of the initial fields (default 0: the largest fast FFT size up to the particles' cube root, at most 512)")
+        ("ics", po::value(&ics), "the initial conditions (default: the simulation's combined_ics.hdf5, else its ics.hdf5)")
+        ("halos", po::value(&members), "groups (default: all particles of each FoF group) or centrals (the bound ones)")
+        ("mass", po::value(&mass), "the mass bins': fof (default for groups), m200c, m200m or subhalo (default for centrals)")
+        ("min-particles", po::value(&min_particles), "the least particles a halo has (default 300)")
+        ("mass-edges", po::value(&mass_edges)->multitoken(), "lower edges of the mass bins in Msun, the last open (default: 1, "
+                                                             "10, 100 x --min-particles)")
+        ("tidal-from", po::value(&tidal_from), "the initial density from velocity (default: -div v) or density (the particles)")
+        ("grid", po::value(&grid), "cells per side of the initial fields (default 0: by the particles, at most 512)")
         ("smooth-factor", po::value(&smooth_factor), "the top-hat's radius in Lagrangian radii (default 1, as Porciani et al.)")
-        ("scale-scan", po::value(&scan)->multitoken(), "the same comparisons at these factors of R_L too (default 0.5 0.71 1 1.41 2)")
+        ("scale-scan", po::value(&scan)->multitoken(), "the same at these factors of R_L (default 0.5 0.71 1 1.41 2)")
         ("cos-bins", po::value(&cos_bins), "bins of the cosine distributions over -1..1 (default 20)")
         ("n-boot", po::value(&n_boot), "bootstrap resamples over the halos (default 200)")
         ("seed", po::value(&seed), "the bootstrap's random seed (default 0)")
@@ -502,7 +489,7 @@ int run_tidal_torque(int argc, char** argv) {
         }
         const int64_t snap = std::stoll(dn.substr(8));
         const fs::path sim_root = snapdir.parent_path();
-        const std::string ic_file = ics.empty() ? find_ic_file(sim_root) : ics;
+        const std::string ic_file = ics.empty() ? runs::ics_file(sim_root.generic_string()) : ics;
         if (ic_file.empty() || !fs::is_regular_file(ic_file, ec)) {
             say("lamina tidal-torque: no initial conditions " + (ics.empty() ? "in " + sim_root.generic_string() +
                 " (combined_ics.hdf5: download_snapshots.sh -i, then lamina merge --ics; or give --ics)" : ics));

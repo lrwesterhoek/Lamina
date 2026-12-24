@@ -76,7 +76,7 @@ void print_text() {
                     *r.word ? r.word : "-", r.source);
     }
     std::printf("\ncomps: values a cell in 3D/2D; a^exp: stored in Gadget u-units, km/s = value x a^exp; coarse: the "
-                "rule of its 'lamina coarse' copy;\nasked by: the binaries' --field word (with _a for the cell "
+                "rule of its 'lamina coarse' copy;\nasked by: the programs' --field word (with _a for the cell "
                 "average) or 'lamina meanfield --extra'. Mean and extra files sit beside the velocity grid\n"
                 "('<prefix>.a_vel' -> '<prefix>.a_velDivMean', '<prefix>.a_phi').\n");
 }
@@ -89,7 +89,7 @@ int run_field_table(int argc, char** argv) {
         const std::string a = argv[i];
         if (a == "--json") json = true;
         else if (a == "-h" || a == "--help") {
-            std::cout << "usage: lamina field-table [--json]\n\nEvery grid file an output holds (the binaries' run "
+            std::cout << "usage: lamina field-table [--json]\n\nEvery grid file an output holds (the programs' run "
                          "grids, the mean-field grids and extras of 'lamina meanfield'): its file, components, "
                          "units, PS-only, the u-unit exponent and the coarse copy's rule. --json prints the copy "
                          "Python reads (python/dtfelib/field_table.json).\n";

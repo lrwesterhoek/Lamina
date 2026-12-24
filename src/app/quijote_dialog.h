@@ -15,8 +15,6 @@ class QComboBox;
 namespace lamina::app {
 
 inline constexpr const char* kQuijoteText = "Quijote box…";
-inline constexpr const char* kQuijoteTip =
-    "A 1000 Mpc/h box of the Quijote simulations: what to download from Globus, and its set-up as a simulation here";
 
 class QuijoteDialog : public SimWindow {
 public:
@@ -36,8 +34,8 @@ private:
     QComboBox* set_;
     QLineEdit *run_no_, *into_;
     std::vector<QCheckBox*> snaps_;      // by Quijote's number
-    QCheckBox *ics_, *delete_;
-    QLabel *needs_, *found_, *goes_;
+    QCheckBox* delete_;
+    QLabel *runs_, *needs_, *found_, *goes_;
     QPushButton *globus_, *copy_, *use_;
     bool into_edited_ = false;
 };

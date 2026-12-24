@@ -6,7 +6,7 @@ thousands more with other parameters, neutrinos, dark energy, modified gravity o
 larger than TNG-Cluster's parent box (1 Gpc) at a much lower resolution: 512^3 particles of about 1e12 Msun, 2.9 Mpc
 apart. They start on a regular grid, so PS-DTFE runs on them with its Delaunay cells and with its curved ones.
 `./lamina quijote` sets a downloaded box up as a simulation like the TNG ones; the app does the same with
-*Quijote Box…* in its Simulations menu.
+*Quijote box…* in its Simulations menu.
 
 ## Get a box
 
@@ -23,10 +23,8 @@ are, the link that opens them in Globus' web app, the folder they belong in
 (`$LAMINA_DATA_ROOT/Quijote/download/fiducial/0`) and the same as commands for Globus' own command-line program.
 `--snapshots 2,4` asks for others: 000 to 004 are z = 3, 2, 1, 0.5 and 0. `--list` has the sets with their cosmologies.
 
-| | Download | Set up |
-| --- | --- | --- |
-| a snapshot of 512^3 particles | about 1.5 GB (an estimate; compressed) | 4.3 GB |
-| the initial positions | nothing (or `--with-ics`, up to 3.8 GB) | 2.7 GB, once per box |
+Set up, a snapshot takes 32 bytes a particle, and the initial positions 20 bytes once per box. The initial positions
+need no download; `--with-ics` asks for them all the same.
 
 The first 8000 boxes of `fiducial` are certain to be on the collection the link opens; Quijote's pages disagree on
 whether the other 7000 are there or in San Diego.
@@ -69,8 +67,8 @@ scripts/run_ps_dtfe.sh -s Quijote-fiducial-0 -g 512 99
 
 makes its density, velocity and stream count and the void catalogue. A box has fewer particles than TNG300-3-Dark, so a
 computer that runs that one runs these. Smooth over 6 Mpc (two particle spacings) or more: below that the voids are
-noise. The 1024^3 boxes (`fiducial_HR`, `latin_hypercube_HR`) are too large for 64 GB of memory: their particles alone
-take some 50 GB in PS-DTFE, before the tessellation.
+noise. The 1024^3 boxes (`fiducial_HR`, `latin_hypercube_HR`) hold eight times the particles: *Check memory* says whether
+one fits.
 
 For [curved cells](tng.md#a-lattice-twin-for-curved-cells) give PS-DTFE the snapshot, `--ps-elements quadratic
 --ps-lattice-ids` and the `--ps-lattice-tiles` the set-up printed.

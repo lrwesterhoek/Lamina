@@ -13,7 +13,7 @@ import numpy as np
 
 from dtfelib import config
 from dtfelib import lamina, names, settings
-from dtfelib.cli import make_parser, use_data_root, snapshot_ladder
+from dtfelib.cli import make_parser, no_grids, use_data_root, snapshot_ladder
 from dtfelib import figures as style
 
 FIGURE_ROOT = Path(config.figures_path("void_population"))
@@ -25,11 +25,11 @@ SIZE_RV_CHOICES = ("crossing", "delta08", "ridge", RAW_RV)
 # Why the size function is NOT a test of Vdn with either -0.8 radius, said in the log for the definition drawn
 # (TNG100-3-Dark z = 0, 0.5, 1, 2 and TNG300-3-Dark z = 0, 1, catalogues at 10 / 5 / 3 cells):
 SIZE_FUNCTION_CAVEAT = {
-    "delta08": "not a test of Vdn: the smoothed-field -0.8 radius is a smoothing length (median 0.7-1.1 sigma at "
-               "10, 5, 3, 2 cells)",
-    RAW_RV: "not a test of Vdn: the sample's median radius follows the smoothing that found the centres "
-            "(TNG100 z = 0, ellipsoid gate: 4.4, 2.4, 1.5 Mpc at 10, 5, 3 cells); that gate also removes the large "
-            "voids: without it measured/Vdn at 8 Mpc (z = 0) is 0.8-0.9 at 10, 5 and 3 cells",
+    # the radius is a smoothing length itself: its median is 0.7-1.1 sigma at 10, 5, 3, 2 cells
+    "delta08": "not a test of Vdn: the radius follows the smoothing",
+    # TNG100 z = 0, ellipsoid gate: 4.4, 2.4, 1.5 Mpc at 10, 5, 3 cells; that gate also removes the large voids: without
+    # it measured/Vdn at 8 Mpc (z = 0) is 0.8-0.9 at 10, 5 and 3 cells
+    RAW_RV: "not a test of Vdn: the median radius follows the smoothing",
 }
 SIZE_FUNCTION_MODEL = "vdn"      # theory.void_size_function's model ('vdn' or 'svdw')
 RATIO_HALF_WIDTH = 0.25
@@ -99,8 +99,8 @@ def size_function_figure(stats, panel, ztab, box, args, methods, path) -> dict:
     fine = np.geomspace(0.3 * sig, 30.0 * sig, 200)
     defs = sorted({stats[s]["rv_sf_definition"] for s in panel})
     if args.size_rv not in defs:                   # said, not silent, until the catalogues carry it
-        print(f"  size function: R_v definition {args.size_rv!r} is not in these catalogues: using "
-              f"{'/'.join(defs) or 'crossing'} (rebuild the void catalogues so they carry every R_v definition)")
+        print(f"  size function: no {args.size_rv} radius in these catalogues, {'/'.join(defs) or 'crossing'} used: "
+              "measure the voids again")
     figs = {k: style.line_figure() for k in ("cumulative", "differential", "against_theory")}
     cum, diff, against = (ax for _, ax in figs.values())
     out = {"size_function_rv": "/".join(defs) or args.size_rv, "size_function_model": SIZE_FUNCTION_MODEL,
@@ -158,7 +158,7 @@ def size_function_figure(stats, panel, ztab, box, args, methods, path) -> dict:
             ax.legend()
     # where the sample is cut and why the comparison is not a test: said in the log
     print(f"  size function: catalogue smoothed at {sig:.3g} Mpc; {sum(stats[s]['n_no_rv'] for s in panel)} resolved voids "
-          "without R_v (the larger, deeper ones) are not counted")
+          "without R_v not counted")
     if RAW_RV in defs:
         print(f"  R_v from the raw density, step {names.RAW_STEP_CELLS:g} cells, reach {names.RAW_REACH_FRAC:g} L; defined for "
               + ", ".join(f"{stats[s].get('frac_sf_defined', np.nan):.0%}" for s in panel) + " of the distinct voids")
@@ -207,7 +207,7 @@ def fixed_r_smoothings(cells=None, mpc=None) -> list:
         for v in vals:
             v = float(v)
             if v <= 0:
-                raise SystemExit(f"the fixed-R smoothings must be > 0, got {v:g} {kind}")
+                raise SystemExit(f"smoothings above 0, not {v:g} {kind}")
             sig = max(v, 1.0) * float(config.CELL_SIZE) if kind == "cells" else max(v, float(config.CELL_SIZE))
             same = [o for o in out if math.isclose(o[2], sig, rel_tol=1e-3)]
             if same:
@@ -216,7 +216,7 @@ def fixed_r_smoothings(cells=None, mpc=None) -> list:
                 continue
             out.append((kind, v, sig))
     if not out:
-        raise SystemExit("the fixed-R size function needs at least one smoothing")
+        raise SystemExit("choose at least one smoothing")
     return sorted(out, key=lambda o: -o[2])          # largest sigma first: the legend reads in the smoothing's order
 
 
@@ -246,7 +246,7 @@ def size_function_stats(args, snaps, work) -> dict:
         try:
             t = population_table(args.sim, s, args.method, args.prefix, work, args, tag=f"_ss{config.SMOOTHING_SIGMA_CELLS:g}")
         except RuntimeError as e:
-            print(f"  size function: snap {s:3d} at {config.SMOOTHING_SIGMA_CELLS:g} cells left out: {e}")
+            print(f"  size function: snapshot {s:03d} at {config.SMOOTHING_SIGMA_CELLS:g} cells left out: {e}")
             continue
         out[s] = stats_of(t)
     return out
@@ -272,7 +272,7 @@ def fixed_r_samples(args, snaps, smooths, work, recentre=None, distinct=None) ->
                 try:
                     t = population_table(args.sim, s, args.method, args.prefix, work, args, extra, tag=f"_fixed{k}")
                 except RuntimeError as e:
-                    print(f"  size function at fixed R: snap {s:3d} at {ent['label']} left out: {e}")
+                    print(f"  size function at fixed R: snapshot {s:03d} at {ent['label']} left out: {e}")
                     continue
                 used[s] = used_of(t)
                 box[s] = float(t["@box_mpc"])
@@ -285,7 +285,7 @@ def fixed_r_samples(args, snaps, smooths, work, recentre=None, distinct=None) ->
                     ent["rc"][s] = {"offset_cells": off, "offset_sigma": np.asarray(t["fixed_r_rc_offset_sigma"]),
                                     "r0_mpc": r0, "r_mpc": r}
                     ent["n_dup"][s] = int(t.get("@fixed_r_n_dup", 0))
-                    print(f"    snap {s:3d}: re-centred {r.size} distinct voids: median offset "
+                    print(f"    snapshot {s:03d}: re-centred {r.size} distinct voids: median offset "
                           f"{float(t['@fixed_r_rc_offset_median_cells']):.2f} cells = "
                           f"{float(t['@fixed_r_rc_offset_median_sigma']):.2f} sigma, median R/R0 "
                           f"{float(t['@fixed_r_rc_r_over_r0_median']):.3f}, radius grew for "
@@ -340,10 +340,8 @@ def fixed_r_statistics(entries, ztab, snaps, work, r_range=None, model=SIZE_FUNC
 def fixed_r_verdict(st) -> str:
     """One plain line per snapshot: the ratio per smoothing, its scatter, whether it is consistent with the model."""
     if st.get("empty"):
-        return (f"z={st['z']:.2f}: no common complete range (from {FIXED_R_MIN_SIGMA:g} x the largest sigma to "
-                f">= {FIXED_R_MIN_COUNT} voids in every smoothing, at least x{FIXED_R_MIN_WIDTH:g} wide; voids above "
-                f"{st.get('lo0', np.nan):.3g} Mpc: "
-                + ", ".join(str(int(n)) for n in st.get("n_above_lo", ())) + "): no test")
+        return (f"z={st['z']:.2f}: no common complete range (voids above {st.get('lo0', np.nan):.3g} Mpc: "
+                + ", ".join(str(int(n)) for n in st.get("n_above_lo", ())) + ")")
     err = [max(p["ratio_err"], p["ratio_boot"]) for p in st["per"]]
     each = ", ".join(f"{p['ratio']:.2f} +- {e:.2f} ({p['n_total']} voids, Vdn {p['n_expected']:.3g})"
                      for p, e in zip(st["per"], err))
@@ -381,7 +379,6 @@ def fixed_r_figure(fstats, snaps, sim, methods, path, model=SIZE_FUNCTION_MODEL,
                     f"fixed_r_{s}_r_lo": st["r_lo"], f"fixed_r_{s}_r_hi": st["r_hi"],
                     f"fixed_r_{s}_labels": np.array(st["labels"]), f"fixed_r_{s}_sigma_mpc": st["sigma_mpc"]})
         if st["empty"]:
-            print(f"  size function at fixed R: z={st['z']:.2f}: no common complete range, no figure")
             continue
         out.update({f"fixed_r_{s}_edges_mpc": st["edges"], f"fixed_r_{s}_radii_mpc": st["radii"],
                     f"fixed_r_{s}_theory_dn_dlnr": st["theory_dn_dlnr"], f"fixed_r_{s}_theory_n_cum": st["theory_n_cum"],
@@ -431,16 +428,15 @@ def fixed_r_main(args, ztab) -> Path:
     LAMINA_VOID_GATE=ellipsoid, which truncates the large voids differently at each smoothing (TNG100 z = 0, R = 3 Mpc:
     0.015 / 0.108 / 0 of Vdn at 10 / 5 / 3 cells), so there is nothing to converge."""
     if settings.void_gate() != "none":
-        raise SystemExit("the size function at fixed R needs voids of every size: run it without LAMINA_VOID_GATE (or as "
-                         f"LAMINA_VOID_GATE=none LAMINA_SIM={args.sim} python3 plot/plot_void_population.py --size-fixed-r)")
+        raise SystemExit("the size function at fixed R needs voids of every size (LAMINA_VOID_GATE=none)")
     smooths = fixed_r_smoothings(args.fixed_r_smooth, args.fixed_r_smooth_mpc)
-    snaps = [int(s) for s in (args.panel_snaps or FIXED_R_SNAPS)]
+    snaps = [int(s) for s in args.panel_snaps]
     recentre = FIXED_R_RECENTRE if getattr(args, "fixed_r_recentre", None) is None else bool(args.fixed_r_recentre)
     distinct = getattr(args, "fixed_r_distinct", None) or FIXED_R_DISTINCT
     with tempfile.TemporaryDirectory(prefix="void_population_") as work:
         entries, box, used = fixed_r_samples(args, snaps, smooths, work, recentre, distinct)
         if not used:
-            raise SystemExit(f"no {args.method} field grids for {args.sim} at snapshots {snaps} -- nothing to analyse")
+            raise SystemExit(f"{no_grids(args.method)} of {args.sim} at snapshots {' '.join(map(str, snaps))}")
         fstats = fixed_r_statistics(entries, ztab, snaps, work, args.fixed_r_range)
     methods = sorted({m for m, _p in used.values()})
     name_tag = names.output_tag(used.values())
@@ -465,8 +461,7 @@ def fixed_r_main(args, ztab) -> Path:
     arrs["fixed_r_recentre"] = bool(recentre)
     arrs["fixed_r_distinct"] = np.str_(distinct)
     if fstats and all(st["empty"] for st in fstats.values()):     # TNG300 at 10 / 5 / 3 cells: 3 sigma = 17.7 Mpc
-        print("  size function at fixed R: no z has a common range -- the largest smoothing sets the lower end; try "
-              f"smaller ones, e.g. fixed-r-smooth-mpc {config.CROSSBOX_SMOOTHING_MPC:g} with fixed-r-smooth 3 2")
+        print("  size function at fixed R: no common range at any redshift: choose a smaller largest smoothing")
     np.savez_compressed(outdir / f"population_size_function_fixedR{tag}.npz",
                         fixed_r_smoothing_kind=np.array([k for k, _v, _s in smooths]),
                         fixed_r_smoothing_value=np.array([v for _k, v, _s in smooths]),
@@ -479,53 +474,34 @@ def fixed_r_main(args, ztab) -> Path:
 
 def build_parser():
     """The script's parser: make_parser's flags and the population, size-function and fixed-R options."""
-    parser = make_parser("Population-level void statistics across all snapshots "
-                         "(same catalogs and sample cuts as the correlation analyses).")
+    parser = make_parser("Sizes, shapes, depths and abundance of the voids of every snapshot.")
     parser.add_argument("--panel-snaps", type=int, nargs="+", default=None,
-                        help="snapshots for the distribution overlays "
-                             f"(default: config.PANEL_SNAPSHOTS = {config.PANEL_SNAPSHOTS})")
+                        help=f"snapshots in the distributions (default {' '.join(map(str, config.PANEL_SNAPSHOTS))}, else as many "
+                             "spread over those with grids)")
     parser.add_argument("--other-estimator", action="store_true",
-                        help="abundance figure: overlay the OTHER estimator's catalogue (dtfe beside ps or the "
-                             "reverse) where its grids exist -- computed into the cache when not there yet")
+                        help="also the voids of the other estimator")
     parser.add_argument("--keep-overlaps", action="store_true",
-                        help="abundance: count every resolved void with a radius, not only the distinct ones (none "
-                             "whose centre lies inside a deeper void's min(R_v, R_eff))")
+                        help="also voids whose centre lies inside a deeper void")
     parser.add_argument("--size-rv-definition", dest="size_rv", choices=SIZE_RV_CHOICES, default=SIZE_FUNCTION_RV,
-                        help="the R_v definition of the size function figure (default delta08: where the enclosed "
-                             "contrast of the smoothed field reaches -0.8, the theory's radius; crossing while a "
-                             "catalogue lacks it; delta08raw: the same on the raw density about the same centres)")
+                        help=f"void radius of the size function: as rv-definition, or a contrast of -0.8 in the unsmoothed density "
+                             f"(delta08raw) (default {SIZE_FUNCTION_RV})")
     parser.add_argument("--size-smooth", type=float, default=SIZE_SMOOTH_CELLS, metavar="CELLS",
-                        help=f"the size function's own catalogue smoothing in cells (default {SIZE_SMOOTH_CELLS:g}: at "
-                             "the production 10 cells the delta08 radius is below sigma and mostly undefined); 0 = "
-                             "the catalogue of the other figures")
+                        help=f"smoothing of the size function, in cells (default {SIZE_SMOOTH_CELLS:g}; 0: as the other figures)")
     parser.add_argument("--size-fixed-r", action="store_true",
-                        help="make ONLY the size function at fixed radius (population_size_function_fixedR.png + npz): "
-                             "the raw -0.8 radius of the distinct voids from catalogues at several smoothings, "
-                             f"over the radii where every one is complete ({FIXED_R_MIN_SIGMA:g} x the largest sigma up "
-                             f"to {FIXED_R_MIN_COUNT} voids), against Vdn with Poisson and bootstrap errors, at z = 0, "
-                             "0.5, 1, 2 (panel-snaps overrides); not under LAMINA_VOID_GATE=ellipsoid")
+                        help="only the size function at fixed radius, at several smoothings")
     parser.add_argument("--fixed-r-smooth", type=float, nargs="*", default=None, metavar="CELLS",
-                        help="fixed R: the catalogues' smoothings in cells (default "
-                             f"{' '.join(f'{c:g}' for c in FIXED_R_SMOOTH_CELLS)}; with fixed-r-smooth-mpc only "
-                             "the ones given)")
+                        help=f"its smoothings in cells (default {' '.join(f'{c:g}' for c in FIXED_R_SMOOTH_CELLS)})")
     parser.add_argument("--fixed-r-smooth-mpc", type=float, nargs="*", default=None, metavar="MPC",
-                        help="fixed R: smoothings in Mpc, the same scale in every box (e.g. the cross-box "
-                             f"{config.CROSSBOX_SMOOTHING_MPC:g}); the png is tagged with the smoothings")
+                        help="and in Mpc")
     rc = parser.add_mutually_exclusive_group()
     rc.add_argument("--fixed-r-recentre", dest="fixed_r_recentre", action="store_true", default=None,
-                    help="fixed R: re-centre each void on the raw density (its minimum after a 1-cell smoothing, "
-                         "within half the void's raw radius) before the -0.8 sphere is grown; cached apart"
-                         + (" (the default)" if FIXED_R_RECENTRE else ""))
+                    help="centre each void on the unsmoothed density")
     rc.add_argument("--fixed-r-no-recentre", dest="fixed_r_recentre", action="store_false",
-                    help="fixed R: the catalogue's own centres (the minima of the smoothed field)"
-                         + ("" if FIXED_R_RECENTRE else " (the default)"))
+                    help="keep the centres of the smoothed density (default)")
     parser.add_argument("--fixed-r-distinct", choices=FIXED_R_DISTINCT_CHOICES, default=None,
-                        help="fixed R: which voids are distinct: catalogue (the deepest smoothed minimum of a region "
-                             "first) or raw (the largest raw -0.8 sphere first, none overlapping a kept one); "
-                             f"default {FIXED_R_DISTINCT}")
+                        help=f"of overlapping voids keep the deepest (catalogue) or the largest (raw) (default {FIXED_R_DISTINCT})")
     parser.add_argument("--fixed-r-range", type=float, nargs=2, default=None, metavar=("LO", "HI"),
-                        help="fixed R: the radius range in Mpc instead of the common complete one (one range for a "
-                             "cross-box comparison)")
+                        help="its radius range in Mpc (default: where every smoothing is complete)")
     settings.add_smoothing_mpc_arg(parser)
     return parser
 
@@ -535,14 +511,14 @@ def population_statistics(args, ladder, work):
     with --other-estimator), each snapshot's method, prefix and box, and the ones left out; a snapshot lamina cannot
     measure is left out with its reason. Returns (stats, method_used, prefix_used, box, other, refused)."""
     stats, method_used, prefix_used, box, other, refused = {}, {}, {}, {}, {}, []
-    panel_want = [int(s) for s in (args.panel_snaps or config.PANEL_SNAPSHOTS)]
+    panel_want = args.panel_snaps
     for s in ladder:
         if not lamina.has_grids(args.sim, s, args.method, args.prefix):
             continue                                   # no grids: no output there (silent, as before)
         try:
             t = population_table(args.sim, s, args.method, args.prefix, work, args)
         except RuntimeError as e:
-            print(f"  snap {s:3d}: left out: {e}")
+            print(f"  snapshot {s:03d}: left out: {e}")
             refused.append(s)
             continue
         method_used[s], prefix_used[s] = used_of(t)
@@ -554,7 +530,7 @@ def population_statistics(args, ladder, work):
                 try:
                     other[s] = stats_of(population_table(args.sim, s, oth, None, work, args, tag="_other"))
                 except RuntimeError as e:
-                    print(f"  snap {s:3d}: the other estimator ({oth}) left out: {e}")
+                    print(f"  snapshot {s:03d}: the other estimator ({oth}) left out: {e}")
     return stats, method_used, prefix_used, box, other, refused
 
 
@@ -604,8 +580,7 @@ def evolution_figure(args, stats, snaps, z, methods, outdir, name_tag):
 def distribution_figure(args, stats, ztab, methods, outdir, name_tag):
     """population_distributions<tag>_<r_eff|e|p|delta>.png: the histograms at the panel snapshots. Returns the panel
     snapshots (those with statistics)."""
-    panel = args.panel_snaps or [int(s) for s in config.PANEL_SNAPSHOTS]
-    panel = [s for s in panel if s in stats]
+    panel = [s for s in args.panel_snaps if s in stats]
     for key, xlabel, heading, hkw in (("r_eff", r"radius of the ellipsoid $R_\mathrm{eff}$ [Mpc]", "sizes of the voids", {}),
                                       ("e", "ellipticity e", "ellipticity of the voids", {"range": (0, 0.6)}),
                                       ("p", "prolateness p", "prolateness of the voids", {"range": (-0.4, 0.4)}),
@@ -715,21 +690,23 @@ def size_function_and_table(args, stats, panel, ztab, box, snaps, z, methods, me
 def main():
     args = build_parser().parse_args()
     style.apply()
-    settings.apply_smoothing_args(args, "void-population")
+    settings.apply_smoothing_args(args)
 
     use_data_root(args.data_root)      # --data-root for the trees, group catalogues and ladder too
     ztab = lamina.redshift_table(args.sim)
+    ladder = snapshot_ladder(args.sim)
+    if not args.panel_snaps:
+        args.panel_snaps = config.panel_snapshots([s for s in ladder if lamina.has_grids(args.sim, s, args.method, args.prefix)],
+                                                  FIXED_R_SNAPS if args.size_fixed_r else None)
     if args.size_fixed_r:              # only that figure: its own smoothings, snapshots and gate
         fixed_r_main(args, ztab)
         return
-    ladder = snapshot_ladder(args.sim)
 
     with tempfile.TemporaryDirectory(prefix="void_population_") as work:
         stats, method_used, prefix_used, box, other, refused = population_statistics(args, ladder, work)
 
         if not stats:
-            raise SystemExit(f"no {args.method} field grids for {args.sim} -- nothing to analyse"
-                             + (f" ({len(refused)} snapshot(s) left out, see above)" if refused else ""))
+            raise SystemExit(f"{args.sim}: every snapshot left out" if refused else f"{no_grids(args.method)} of {args.sim}")
         snaps = sorted(stats)
         z = np.array([ztab.get(s, stats[s]["redshift"]) for s in snaps])
         methods = sorted(set(method_used.values()))
@@ -737,7 +714,7 @@ def main():
               f"z = {np.nanmax(z):.2f} .. {np.nanmin(z):.2f}")
         for s in snaps:
             st = stats[s]
-            print(f"  snap {s:3d} (z={ztab.get(s, float('nan')):6.2f}): total={st['n_total']:5d} "
+            print(f"  snapshot {s:03d} (z={ztab.get(s, float('nan')):6.2f}): total={st['n_total']:5d} "
                   f"bbks={st['n_bbks']:5d} resolved={st['n_resolved']:4d} deep={st['n_deep']:4d}  "
                   f"R_eff={st['r_eff_pct'][1]:5.2f} Mpc  e={st['e_pct'][1]:.3f}  "
                   f"p={st['p_pct'][1]:+.3f}  delta={st['delta_pct'][1]:+.3f}")

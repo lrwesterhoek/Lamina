@@ -525,14 +525,14 @@ int run_halos(int argc, char** argv) {
     int64_t shape_min_particles = 300;
     po::options_description opts(
         "lamina halos --sim SIM [--start-snap S] [--subhalos ID ...] -o TABLE.h5 [options]\n\n"
-        "(Sub)halos followed back along their SubLink main-progenitor branch: size, shape and orientation, spin,\n"
-        "mergers and field environment at every snapshot of the branch (plot_halo_tracking.py draws the table).\n"
-        "Reads the simulation's merger trees, group catalogues, snapshot chunks and grids under the data root");
+        "(Sub)halos followed back along their main branches: size, shape, spin, mergers and surroundings at every snapshot. "
+        "Reads the merger trees, group catalogues, snapshot chunks and grids of the simulation.\n\n"
+        "Options");
     opts.add_options()
         ("help,h", "this help")
         ("sim", po::value(&sim), "the simulation (default: LAMINA_SIM)")
         ("data-root", po::value(&data_root), "the folder that holds the simulations (default: LAMINA_DATA_ROOT)")
-        ("start-snap", po::value(&start_snap), "the snapshot the subhalos are chosen at and followed back from (default 99)")
+        ("start-snap", po::value(&start_snap), "the snapshot the subhalos are chosen at (default 99)")
         ("subhalos", po::value(&subhalos)->multitoken(), "SubfindIDs at --start-snap to track (default: the --n-halos most massive FoF centrals)")
         ("n-halos", po::value(&n_halos), "without --subhalos: track the N most massive centrals (default 5)")
         ("min-ratio", po::value(&min_ratio), "the smallest secondary/main mass ratio a merger counts with (default 0.1)")
@@ -545,32 +545,40 @@ int run_halos(int argc, char** argv) {
         ("threads", po::value(&threads), "threads (default: all cores)");
     po::options_description more("Beside the tracker's numbers (each off unless given)");
     more.add_options()
-        ("env-smooth", po::value(&env_smooth)->multitoken(), "the density (rho / rho_bar) smoothed by a Gaussian of each of these radii in Mpc, at the halo at every snapshot with grids")
-        ("tidal-smooth", po::value(&tidal_smooth), "the tidal tensor of the density smoothed on this radius in Mpc at the halo: its eigenvalues and axes, the web class, and the spin and shape axes against the axes (0: none, the default)")
+        ("env-smooth", po::value(&env_smooth)->multitoken(), "the density at the halo, smoothed over each of these radii in Mpc")
+        ("tidal-smooth", po::value(&tidal_smooth), "the tidal tensor at the halo, smoothed over this radius in Mpc (default 0: "
+                                                   "none)")
         ("lambda-th", po::value(&lambda_th), "the web class's eigenvalue threshold (default 0)")
-        ("voids", po::bool_switch(&voids), "the nearest void of each snapshot's catalogue (built where none is cached) in units of its radius, and whether the halo is inside it")
-        ("void-smooth-mpc", po::value(&void_smooth), "the catalogue's smoothing in Mpc (default: the production smoothing, as lamina voids)")
+        ("voids", po::bool_switch(&voids), "the nearest void of each snapshot's catalogue (built where there is none)")
+        ("void-smooth-mpc", po::value(&void_smooth), "the catalogue's smoothing in Mpc (default: as lamina voids)")
         ("void-footprint", po::value(&void_footprint), "the catalogue's minima window in cells (odd; default: as lamina voids)")
-        ("void-gate", po::value(&void_gate), "the catalogue's resolution gate: none (default), voids of any size, or ellipsoid, without the largest")
+        ("void-gate", po::value(&void_gate), "none (default): voids of any size; ellipsoid: without the largest")
         ("void-sample", po::value(&void_sample), "resolved (default) or deep voids")
         ("void-radius", po::value(&void_radius), "r_v (default) or r_eff")
         ("void-definition", po::value(&void_definition), "which R_v: crossing (default), delta08 or ridge")
-        ("void-cache-dir", po::value(&void_cache), "where catalogues are written (default: beside the grids when writable); one beside the grids is still read")
-        ("shape-iterative", po::bool_switch(&shape_iter), "also the shape by the iterative shape tensor (Allgood et al. 2006; Zemp et al. 2011) within the ellipsoid from the sphere of R200c (a satellite: of its farthest particle)")
-        ("shape-weight", po::value(&shape_weight), "the iterative shapes' tensor: unweighted (default; Zemp et al. 2011: the reduced tensor's 1 / r^2 weight makes shapes rounder) or reduced (Allgood et al. 2006)")
-        ("shape-keep", po::value(&shape_keep), "an enclosed iterative ellipsoid keeps the radius as its major semi-axis (major, default: the shape at that radius, as Zemp et al.) or the sphere's volume (volume)")
-        ("shape-min-particles", po::value(&shape_min_particles), "an iterative shape needs at least this many particles in its region (default 300: Bett et al. 2007; Zemp et al. ask a few thousand for percent accuracy)")
-        ("shape-region", po::value(&shape_region), "the --shape-radii shapes: shell (default: the ellipsoidal shell of --shape-shell-dex about each radius, the local shape, as Zemp et al. recommend) or enclosed (the whole ellipsoid)")
+        ("void-cache-dir", po::value(&void_cache), "write void catalogues here (default: beside the grids when writable)")
+        ("shape-iterative", po::bool_switch(&shape_iter), "also the iterative shape inside R200c (Allgood et al. 2006; Zemp et "
+                                                          "al. 2011)")
+        ("shape-weight", po::value(&shape_weight), "the shape tensor: unweighted (default) or reduced (weights 1 / r^2)")
+        ("shape-keep", po::value(&shape_keep), "what an iterative ellipsoid keeps: major (its long semi-axis, default) or volume")
+        ("shape-min-particles", po::value(&shape_min_particles), "the least particles in an iterative shape's region (default "
+                                                                 "300)")
+        ("shape-region", po::value(&shape_region), "--shape-radii: shell (default, the local shape) or enclosed (the whole "
+                                                   "ellipsoid)")
         ("shape-shell-dex", po::value(&shape_shell_dex), "the shells' width in log10 of the ellipsoidal radius (default 0.1)")
-        ("shape-tol", po::value(&shape_tol), "converged when q and s change by less than this fraction (default 0.001)")
+        ("shape-tol", po::value(&shape_tol), "converged when q and s change by less than this (default 0.001)")
         ("shape-max-iter", po::value(&shape_max_iter), "at most this many iterations (default 100)")
-        ("shape-radii", po::value(&shape_radii)->multitoken(), "also the iterative shape within each of these fractions of R200c (a satellite: of its farthest particle) at every snapshot: the shape against radius")
-        ("images", po::value(&images), "images of the halo's particles (its FoF group's for a central) in a frame fixed at the latest snapshot with a shape, three projections of this many pixels a side, with the shadows of the --shape-radii ellipsoids (0: none, the default)")
-        ("image-extent", po::value(&image_extent), "the images' half-width in units of R200c (a satellite: of its farthest particle) (default 1.5)")
-        ("image-scale", po::value(&image_scale), "r200c (default): each snapshot's image in units of that snapshot's R200c, so the shape fills every panel; fixed: every image at the latest R200c (comoving), so the growth shows")
-        ("tree", po::bool_switch(&tree), "the halo's whole merger tree (every branch whose peak mass reaches --tree-min-ratio of the halo's), laid out for a diagram, with the environment additions at its nodes")
-        ("tree-min-ratio", po::value(&tree_min_ratio), "a progenitor branch whose largest mass along its own main branch stays below this fraction of the halo's mass is left out whole, with its progenitors (the main branch never is; default 0.001)")
-        ("tree-max-nodes", po::value(&tree_max_nodes), "at most this many nodes per tree: those of the branches of largest peak mass kept, with their descendants (default 20000)");
+        ("shape-radii", po::value(&shape_radii)->multitoken(), "also the iterative shape at these fractions of R200c, at every "
+                                                               "snapshot")
+        ("images", po::value(&images), "images of the halo's particles, three projections of this many pixels (default 0: none)")
+        ("image-extent", po::value(&image_extent), "the images' half-width in R200c (default 1.5)")
+        ("image-scale", po::value(&image_scale), "r200c (default): each image in its own snapshot's R200c; fixed: all in the "
+                                                 "last one's")
+        ("tree", po::bool_switch(&tree), "the whole merger tree, laid out for a diagram")
+        ("tree-min-ratio", po::value(&tree_min_ratio), "leave out branches that stay below this fraction of the halo's mass "
+                                                       "(default 0.001)")
+        ("tree-max-nodes", po::value(&tree_max_nodes), "at most this many nodes per tree, the most massive branches (default "
+                                                       "20000)");
     opts.add(more);
     po::variables_map vm;
     if (!cli_parse("halos", argc, argv, opts, po::positional_options_description(), vm)) return 2;
@@ -1251,8 +1259,8 @@ int run_halos(int argc, char** argv) {
                 // (the blocks of the transforms of the whole grid this was once done with: the grid of a table stays
                 // the same)
                 const int ks = n_env ? blocks_that_fit(in, co, 16.0) : 1, kt = tidal ? blocks_that_fit(in, co, 24.0) : 1;
-                if (!ks) throw std::runtime_error("the smoothing does not fit in 60% of the RAM");
-                if (!kt) throw std::runtime_error("the tidal tensor does not fit in 60% of the RAM");
+                if (!ks) throw std::runtime_error("the smoothing does not fit in " + plan_room_text(co) + ": choose a coarser grid");
+                if (!kt) throw std::runtime_error("the tidal tensor does not fit in " + plan_room_text(co) + ": choose a coarser grid");
                 coarsen = std::max(ks, kt);
                 if (n_env || tidal) {
                     const Span span(stages, "additions: smoothed density and tidal tensor");

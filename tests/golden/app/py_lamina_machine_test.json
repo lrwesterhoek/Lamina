@@ -1,0 +1,19 @@
+{
+ "the Running now tab": [
+  "row: <TMP>/data root/TNG50-3/snapdir_099/ps_output | TNG50-3 | 099 | PS-DTFE | <pid> | deposit | 3/8 (38%) | ~67 min | < 0.1 GB | <elapsed> | running, 3 GPU retries",
+  "row: <TMP>/data root/TNG300/my twin | my twin |  | lamina twin | <pid> | — | — | — | < 0.1 GB | <elapsed> | running",
+  "row: <TMP>/data root/TNG50-3/snapdir_099/ps_output.a_den | TNG50-3 | 099 | lamina voids | <pid> | — | — | — | < 0.1 GB | <elapsed> | running",
+  "row: <TMP>/batch/TNG300-3-Dark/snapdir_050/ps_output | TNG300-3-Dark | 050 | lamina run | <pid> | deposit | 1/4 (25%) | — | < 0.1 GB | <elapsed> | running",
+  "row: TNG100-3 | TNG100-3 |  | lamina run | <pid> | — | — | — | < 0.1 GB | <elapsed> | running",
+  "row: <TMP>/batch/TNG300-3-Dark/snapdir_050/ps_output | TNG300-3-Dark | 050 | lamina meanfield | <pid> | — | — | — | < 0.1 GB | <elapsed> | running",
+  "row: <TMP>/batch/TNG300-3-Dark/snapdir_050/ps_output | TNG300-3-Dark | 050 | lamina coarse | <pid> | — | — | — | < 0.1 GB | <elapsed> | running",
+  "row: <TMP>/batch/TNG300-3-Dark/snapdir_050/ps_output | TNG300-3-Dark | 050 | lamina bricks | <pid> | — | — | — | < 0.1 GB | <elapsed> | running",
+  "row: <TMP>/batch/TNG300-3-Dark | TNG300-3-Dark |  | lamina merge | <pid> | — | — | — | < 0.1 GB | <elapsed> | running",
+  "row: <TMP>/data root/TNG300/by hand | by hand |  | Gadget-4 | <pid> | — | — | — | < 0.1 GB | <elapsed> | running",
+  "note: 10 running",
+  "memory: Memory pressure <level> · 12.3 GB free · 12 runs, < 0.1 GB"
+ ],
+ "lamina runs now: the table's columns": [
+  "Simulation | Snapshot | Program | pid | Phase | Done | Time left | Memory | Elapsed | State"
+ ]
+}

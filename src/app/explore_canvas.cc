@@ -33,7 +33,6 @@ namespace {
 constexpr double kContourAlpha = 0.7;                   // contours.ALPHA: the layer laid over the map
 constexpr double kArrowLength = 0.9;                    // a unit vector: 0.9 of a block
 constexpr size_t kStrokeLater = 30000;                   // contour points: more are stroked again by a thread
-constexpr int kMinViewPx = 8;                           // the view zoom shows at least this many picture pixels
 constexpr double kMarginLeft = 54, kMarginBottom = 34, kMarginTop = 6, kMarginRight = 10;
 
 QString num_text(double v, const std::vector<double>& ticks) { return QString::fromStdString(ex::tick_text(v, ticks)); }
@@ -868,7 +867,7 @@ void MapCanvas::draw_axes(QPainter& p, const QRectF& t) {
             last_top = y - fm.height() / 2;
         }
     }
-    const QString unit = axes_.unit.isEmpty() ? QString() : " (" + axes_.unit + ")";
+    const QString unit = axes_.unit.isEmpty() ? QString() : " [" + axes_.unit + "]";
     p.drawText(QRectF(t.left(), t.bottom() + 4 + fm.height(), t.width(), fm.height() + 2), Qt::AlignHCenter,
                axes_.x_name + unit);
     p.save();
@@ -902,7 +901,9 @@ void MapCanvas::resizeEvent(QResizeEvent*) { scaled_ = QImage(); }
 void MapCanvas::set_view(std::array<double, 4> v) {
     const double w = std::clamp(v[2] - v[0], w_ > 0 ? std::min(1.0, double(kMinViewPx) / w_) : 0.01, 1.0);
     const double h = std::clamp(v[3] - v[1], h_ > 0 ? std::min(1.0, double(kMinViewPx) / h_) : 0.01, 1.0);
-    double x0 = std::clamp(v[0], 0.0, 1.0 - w), y0 = std::clamp(v[1], 0.0, 1.0 - h);
+    // (a narrower one is shown in the middle)
+    const double x0 = std::clamp(v[0] - (w - (v[2] - v[0])) / 2, 0.0, 1.0 - w);
+    const double y0 = std::clamp(v[1] - (h - (v[3] - v[1])) / 2, 0.0, 1.0 - h);
     view_ = {x0, y0, x0 + w, y0 + h};
     if (w >= 1.0 && h >= 1.0) view_ = {0, 0, 1, 1};
     scaled_ = QImage();
@@ -1042,9 +1043,11 @@ void MapCanvas::leaveEvent(QEvent*) {
 // ------------------------------------------------------------------------------------------------ ColorBar
 ColorBar::ColorBar(QWidget* parent) : QWidget(parent) { setMinimumHeight(54); }
 
-void ColorBar::set(const std::array<uint8_t, 768>& lut, double lo, double hi, const QString& label, bool log,
-                   int64_t nodata_cells, std::vector<std::pair<double, QColor>> level_marks) {
-    lut_ = lut;
+void ColorBar::set(const std::string& cmap, double lo, double hi, const QString& label, bool log, int64_t nodata_cells,
+                   std::vector<std::pair<double, QColor>> level_marks) {
+    lut_ = ex::lut_over(cmap, lo, hi);
+    const ex::NamedColours* named = ex::named_colours(cmap);
+    names_ = named ? named->names : std::vector<std::string>{};
     lo_ = lo, hi_ = hi;
     label_ = label;
     log_ = log;
@@ -1052,6 +1055,11 @@ void ColorBar::set(const std::array<uint8_t, 768>& lut, double lo, double hi, co
     marks_ = std::move(level_marks);
     shown_ = true;
     update();
+}
+
+void ColorBar::set(const std::array<uint8_t, 768>& lut, double lo, double hi, const QString& label, bool log) {
+    set("", lo, hi, label, log, 0);
+    lut_ = lut;
 }
 
 void ColorBar::set_span(double left, double right) {
@@ -1075,7 +1083,7 @@ void ColorBar::paintEvent(QPaintEvent*) {
     const QRectF bar(l, 4, std::max(40.0, r - l - key_w), 14);
     QImage strip(256, 1, QImage::Format_RGB888);
     for (int i = 0; i < 256; i++) strip.setPixelColor(i, 0, QColor(lut_[size_t(3 * i)], lut_[size_t(3 * i + 1)], lut_[size_t(3 * i + 2)]));
-    p.setRenderHint(QPainter::SmoothPixmapTransform, true);
+    p.setRenderHint(QPainter::SmoothPixmapTransform, names_.empty());
     p.drawImage(bar, strip);
     const QColor ink = palette().color(QPalette::WindowText);
     // the contour levels drawn, marked across the bar
@@ -1087,10 +1095,14 @@ void ColorBar::paintEvent(QPaintEvent*) {
     }
     p.setPen(ink);
     p.drawRect(bar);
-    // round ticks (whole decades, 10^k, on a log map), labels that would collide dropped
+    // round ticks (whole decades, 10^k, on a log map), labels that would collide dropped; the names of the values
     double last_right = -1e9;
+    std::vector<std::pair<double, std::string>> ticks;
+    for (size_t k = 0; k < names_.size(); k++)
+        if (double(k) >= lo_ && double(k) <= hi_) ticks.emplace_back(double(k), names_[k]);
+    if (names_.empty()) ticks = ex::colorbar_ticks(lo_, hi_, log_, 6);
     if (hi_ > lo_)
-        for (const auto& [v, text] : ex::colorbar_ticks(lo_, hi_, log_, 6)) {
+        for (const auto& [v, text] : ticks) {
             const double x = bar.left() + (v - lo_) / (hi_ - lo_) * bar.width();
             p.drawLine(QPointF(x, bar.bottom()), QPointF(x, bar.bottom() + 4));
             const QString t = QString::fromStdString(text);

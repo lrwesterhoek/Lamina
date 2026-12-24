@@ -1,0 +1,277 @@
+/* The planes of a grid that is made plane by plane: their memory, the sums a cell keeps, and the run's fields made from them, into its
+   output files at once (output_planes.h) or into its grids. For the lattice run (ps_lattice_run.cc) and the sweep of the Delaunay
+   tetrahedra (ps_grid_sweep.cc). */
+
+#ifndef PS_PLANE_OUTPUT_HEADER
+#define PS_PLANE_OUTPUT_HEADER
+
+#include <algorithm>
+#include <cstdlib>
+#include <vector>
+#ifndef _WIN32
+#include <sys/mman.h>
+#endif
+
+#include "../output_planes.h"
+
+namespace psPlanes {
+
+// Memory that reads zero and takes room only as it is written to; never a '--scratch-dir' file. In 2 MB pages where the system has them
+// to give (Linux): the sums are written all over a plane
+template <typename T>
+struct ZeroPages
+{
+    T *p = nullptr;
+    void *map = nullptr;
+    size_t bytes = 0;
+    explicit ZeroPages(size_t const n)
+    {
+        if ( n == 0 ) return;
+#ifdef _WIN32
+        map = std::calloc( n, sizeof(T) );
+        p = static_cast<T*>( map );
+#else
+        size_t const page = size_t( 1 ) << 21;
+        bytes = n * sizeof(T) + page;
+        map = ::mmap( nullptr, bytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0 );
+        if ( map == MAP_FAILED ) map = nullptr;
+        else p = reinterpret_cast<T*>( ( reinterpret_cast<uintptr_t>( map ) + page - 1 ) / page * page );
+#if defined(__linux__) && defined(MADV_HUGEPAGE)
+        if ( p ) ::madvise( p, n * sizeof(T), MADV_HUGEPAGE );
+#endif
+#endif
+        if ( !p ) throwError( "No memory for the grid's sums (", double( n * sizeof(T) ) / gb::kMemory, " GB)." );
+    }
+    ~ZeroPages()
+    {
+#ifdef _WIN32
+        std::free( map );
+#else
+        if ( map ) ::munmap( map, bytes );
+#endif
+    }
+    ZeroPages(ZeroPages const &) = delete;
+    ZeroPages &operator=(ZeroPages const &) = delete;
+    T *data() const { return p; }
+};
+
+// The sums of the cells, [place][y][z]. (Point values: the density and the streams in 'sum', and sums over the streams beyond)
+struct PlaneSums
+{
+    double *sum = nullptr, *mv = nullptr;                  // per cell: mass and volume (2), volume x velocity (3)
+    // volume x velocity gradient (9, 'gradient_a'); mass, mass x velocity (3) and mass x velocity second moment (6) ('dispersion_a');
+    // the orientations seen (bit 0 positive, 1 folded: '--ps-caustics')
+    double *grad = nullptr, *dW = nullptr, *dM = nullptr, *dS = nullptr;
+    uint32_t *caus = nullptr;
+    double cellVol = 1.;
+};
+
+/* The run's fields from them, a plane at a time and in any order, from any thread: into its grids, or straight into its output files
+   (output_planes.h), with what writeOutputData and web_fields.cc make of the grids at the end made here */
+class PlaneOutput
+{
+public:
+    double denNorm = 1.;                      // a cell's mass to its density
+
+    // whose planes: the lattice elements' averages; the Delaunay tetrahedra's, with the diagnostics that their deposit writes (the hidden
+    // streams, the caustic strata); the values at the cell centres ('--point-values'), in the plain fields' files
+    enum Kind { ELEMENTS, DELAUNAY, CENTRES };
+    // bytes of a cell of its grids, or of the plane that each thread has of them ('toFiles'): size() below
+    static double bytes(User_options const &u, Field const &f, Kind const kind, bool const toFiles)
+    {
+        bool const grad = f.velocity_gradient || f.velocity_divergence || f.velocity_shear || f.velocity_vorticity;
+        return sizeof( Real ) * ( 2. + 3. * f.velocity + 9. * grad + 6. * f.velocity_dispersion + 1. * u.psCaustics
+                                  + 1. * ( kind == DELAUNAY && !u.psNoDiagnostics ) + ( toFiles ? 1. * f.velocity_dispersion : 0. ) )
+               + ( toFiles ? derivedBytes( f ) : 0. );
+    }
+    // ... and of those made from the gradient: of grids in memory at the end, when the sums are gone
+    static double derivedBytes(Field const &f) { return sizeof( Real ) * ( 1. * f.velocity_divergence + 5. * f.velocity_shear + 3. * f.velocity_vorticity ); }
+    // 'fields': the options' '_a' ones (CENTRES: the plain ones); 'threads' hand planes in
+    PlaneOutput(User_options const &options, Field const &fields, Kind const kind, Quantities &grids, bool const toFiles, size_t const planes,
+                size_t const cells, int const threads)
+        : u( options ), a( fields ), all( grids ), direct( toFiles ), counted( fields.density || kind != ELEMENTS ), nCells( cells ), mass( planes, 0. ), own( toFiles ? size_t( std::max( 1, threads ) ) : 0 ),
+          hidden( kind == DELAUNAY && !options.psNoDiagnostics ), told( planes )
+    {
+        bool const plain = kind == CENTRES;
+        gradient = a.velocity_gradient || a.selectedVelocityDerivatives();
+        if ( !direct ) { size( all, planes * cells ); return; }
+        for (Own &o : own) size( o.q, 0 );
+        files.plane = cells;
+        files.planes = planes;
+        // (the names of writeOutputData, input_output.cc)
+        auto const file = [&](bool const wanted, char const *const name, char const *const what, size_t const values)
+        {
+            if ( wanted ) files.add( u.outputFilename + ( plain ? "." : ".a_" ) + name, std::string( plain ? "" : "volume averaged " ) + what, values * sizeof( Real ) );
+            return wanted ? long( files.file.size() ) - 1 : -1l;
+        };
+        den = file( a.density, "den", "density", 1 );
+        vel = file( a.velocity, "vel", "velocity", noVelComp );
+        grad = file( a.velocity_gradient, "velGrad", "velocity gradient", noGradComp );
+        div = file( a.velocity_divergence, "velDiv", "velocity divergence", 1 );
+        shear = file( a.velocity_shear, "velShear", "velocity shear", noShearComp );
+        vort = file( a.velocity_vorticity, "velVort", "velocity vorticity", noVortComp );
+        trace = file( a.velocity_dispersion, "velDisp", "velocity dispersion (trace sigma^2)", 1 );
+        tensor = file( a.velocity_dispersion, "velDispTensor", "velocity dispersion tensor", noDispComp );
+        auto const one = [&](bool const wanted, char const *const name, char const *const what)
+        {
+            if ( wanted ) files.add( u.outputFilename + name, what, sizeof( Real ) );
+            return wanted ? long( files.file.size() ) - 1 : -1l;
+        };
+        streams = one( counted, plain ? ".streams" : ".a_streams", plain ? "stream count" : "averaged stream count" );
+        missed = one( hidden, ".a_hidden_streams", "averaged-grid hidden-stream flags" );
+        strata = one( u.psCaustics && kind == DELAUNAY, ".causticClass", "caustic stratification mask" );
+        fold = one( u.psCaustics && !u.psNoDiagnostics, ".caustic", "fold-caustic cell flag" );
+        if ( !files.open() ) throwError( "The output files '", u.outputFilename, ".*' could not be opened for writing: ", std::strerror( errno ), "." );
+    }
+
+    // plane p of the window, its sums from cell c0 on; by thread 'thread'
+    void plane(size_t const p, PlaneSums const &S, size_t const c0, int const thread)
+    {
+        Own *const mine = direct ? &own[size_t( thread )] : nullptr;
+        Quantities &q = direct ? mine->q : all;
+        size_t const at = direct ? 0 : p * nCells;
+        if ( direct && mine->q.density.size() < nCells ) size( mine->q, nCells );
+        bool const velocity = a.velocity, dispersion = a.velocity_dispersion;
+        double total = 0.;
+        Told &t = told[p];
+        for (size_t i = 0; i < nCells; ++i)
+        {
+            size_t const c = c0 + i, g = at + i;
+            double const vol = S.sum[2*c+1];
+            Real const rho = Real( S.sum[2*c] * denNorm );
+            total += double( rho );
+            q.density[g] = rho;
+            Real const streams = q.stream_count[g] = Real( vol / S.cellVol );
+            t.covered += streams > Real( 0. );
+            t.multi += streams > Real( 1. ) + PS_STREAM_TOL;
+            t.most = std::max( t.most, streams );
+            // (Quantities::finalizeHiddenStreams: a turned tetrahedron in a cell whose count is one stream's)
+            if ( hidden ) q.hidden_streams[g] = Real( ( S.caus[c] & 2u ) != 0 && !( streams > Real( 1. ) + PS_STREAM_TOL ) ? 1 : 0 );
+            if ( velocity )
+                for (int j = 0; j < 3; ++j) q.velocity[g][j] = vol > 0. ? Real( S.mv[3*c + j] / vol ) : Real( 0. );
+            // the gradient volume-weighted, as the velocity ([j*3 + i] = d v_j / d x_i)
+            if ( gradient )
+                for (int k = 0; k < 9; ++k) q.velocity_gradient[g][k] = vol > 0. ? Real( S.grad[9*c + k] / vol ) : Real( 0. );
+            // the dispersion about the mass-weighted mean, as the Delaunay path's: <v v^T>_m - mu mu^T, the diagonal >= 0
+            if ( dispersion )
+            {
+                double const w = S.dW[c];
+                double mu[3] = { 0., 0., 0. };
+                if ( w > 0. ) for (int j = 0; j < 3; ++j) mu[j] = S.dM[3*c + j] / w;
+                int k = 0;
+                for (int d = 0; d < 3; ++d)
+                    for (int e = d; e < 3; ++e, ++k)
+                    {
+                        double v = w > 0. ? S.dS[6*c + k] / w - mu[d] * mu[e] : 0.;
+                        if ( d == e && v < 0. ) v = 0.;
+                        q.velocity_dispersion[g][k] = Real( v );
+                    }
+            }
+            if ( u.psCaustics ) { q.caustic_bits[g] = Real( S.caus[c] ); t.bits |= S.caus[c]; }
+        }
+        mass[p] = total;
+        if ( !direct ) return;
+        // the files
+        auto const put = [&](long const file, void const *const data) { if ( file >= 0 ) files.write( size_t( file ), p, 0, nCells, data ); };
+        put( den, q.density.data() ); put( streams, q.stream_count.data() ); put( vel, q.velocity.data() ); put( grad, q.velocity_gradient.data() );
+        if ( div >= 0 )
+        {
+            for (size_t i = 0; i < nCells; ++i) q.velocity_divergence[i] = velocityDivergence( q.velocity_gradient[i] );
+            put( div, q.velocity_divergence.data() );
+        }
+        if ( shear >= 0 )
+        {
+            for (size_t i = 0; i < nCells; ++i) q.velocity_shear[i] = velocityShear( q.velocity_gradient[i] );
+            put( shear, q.velocity_shear.data() );
+        }
+        if ( vort >= 0 )
+        {
+            for (size_t i = 0; i < nCells; ++i) q.velocity_vorticity[i] = velocityVorticity( q.velocity_gradient[i] );
+            put( vort, q.velocity_vorticity.data() );
+        }
+        if ( dispersion )
+        {
+            mine->trace.resize( nCells );
+            for (size_t i = 0; i < nCells; ++i)
+            {
+                Pvector<Real,noDispComp> const &t = q.velocity_dispersion[i];
+                Real sum = Real( 0. );
+                sum += t[0]; sum += t[3]; sum += t[5];
+                mine->trace[i] = sum;
+            }
+            put( trace, mine->trace.data() );
+            put( tensor, q.velocity_dispersion.data() );
+        }
+        put( missed, q.hidden_streams.data() ); put( strata, q.caustic_bits.data() );
+        if ( fold >= 0 )
+        {
+            for (size_t i = 0; i < nCells; ++i) q.caustic_bits[i] = ( int( q.caustic_bits[i] ) & 3 ) == 3 ? Real( 1. ) : Real( 0. );
+            put( fold, q.caustic_bits.data() );
+        }
+    }
+
+    bool failed() const { return files.failed; }
+    // the mean density over the window, the planes added up in order
+    double mean() const
+    {
+        double sum = 0.;
+        for (double const m : mass) sum += m;
+        return sum / double( mass.size() * nCells );
+    }
+    // of the streams, over the window: the cells with any, those with several, the most there are
+    struct Told { size_t covered = 0, multi = 0; Real most = Real( 0. ); uint32_t bits = 0; };
+    Told streamsSeen() const
+    {
+        Told s;
+        for (Told const &t : told) { s.covered += t.covered; s.multi += t.multi; s.most = std::max( s.most, t.most ); s.bits |= t.bits; }
+        return s;
+    }
+    // the run is done: the files whole ('true'), or the grids without what nobody asked for
+    bool finish()
+    {
+        if ( direct )
+        {   // (nothing above the two orientations: no strata, as writeOutputData has it)
+            if ( strata >= 0 && ( streamsSeen().bits & ~3u ) == 0 ) files.leaveOut( size_t( strata ) );
+            files.finish( u );
+            return true;
+        }
+        if ( !a.density ) all.density.clear();
+        if ( !counted ) all.stream_count.clear();
+        return false;
+    }
+    void check() { files.stopOnError(); }
+
+private:
+    struct Own { Quantities q; std::vector<Real> trace; };       // a thread's plane
+    User_options const &u;
+    Field a;
+    Quantities &all;
+    bool const direct, counted;               // (the streams are written beside any field; the lattice elements' with their density)
+    bool gradient = false;
+    size_t const nCells;                      // of a plane
+    std::vector<double> mass;                 // the density summed over each plane
+    std::vector<Own> own;
+    bool const hidden;
+    std::vector<Told> told;                   // plane by plane
+    OutputPlanes files;
+    long missed = -1, strata = -1, den = -1, vel = -1, grad = -1, div = -1, shear = -1, vort = -1, trace = -1, tensor = -1, streams = -1, fold = -1;
+
+    void size(Quantities &q, size_t const n) const
+    {
+        q.density.assign( n, Real(0.) );
+        q.stream_count.assign( n, Real(0.) );
+        if ( a.velocity ) q.velocity.assign( n, Pvector<Real,noVelComp>() );
+        if ( gradient ) q.velocity_gradient.assign( n, Pvector<Real,noGradComp>::zero() );
+        if ( a.velocity_dispersion ) q.velocity_dispersion.assign( n, Pvector<Real,noDispComp>::zero() );
+        if ( u.psCaustics ) q.caustic_bits.assign( n, Real(0.) );
+        if ( hidden ) q.hidden_streams.assign( n, Real(0.) );
+        if ( !direct ) return;                // (web_fields.cc makes these)
+        if ( a.velocity_divergence ) q.velocity_divergence.assign( n, Real(0.) );
+        if ( a.velocity_shear ) q.velocity_shear.assign( n, Pvector<Real,noShearComp>::zero() );
+        if ( a.velocity_vorticity ) q.velocity_vorticity.assign( n, Pvector<Real,noVortComp>::zero() );
+    }
+};
+
+} // namespace psPlanes
+
+#endif

@@ -878,6 +878,7 @@ VoidCatalogue build_void_catalogue(Grid<float>& rho, const Frame& fr, const Void
                     search[t] = s.rc_search_frac * (rule[t] == 1 ? r0 : rule[t] == 2 ? fb : kNaN);
                 }
                 std::vector<Cell> cur = cells;
+                RawRadii got = base;                     // of each void at its cell in 'cur'
                 std::vector<size_t> active;
                 for (size_t t = 0; t < m; t++)
                     if (rule[t] > 0) active.push_back(t);
@@ -901,10 +902,15 @@ VoidCatalogue build_void_catalogue(Grid<float>& rho, const Frame& fr, const Void
                     if (active.empty()) break;
                     for (size_t u = 0; u < active.size(); u++) cur[active[u]] = mc[u];
                     const RawRadii again = raw_radii(raw, mc, fr, s);
-                    for (size_t u = 0; u < active.size(); u++)
-                        if (std::isfinite(again.r_cells[u])) search[active[u]] = s.rc_search_frac * again.r_cells[u];
+                    for (size_t u = 0; u < active.size(); u++) {
+                        const size_t t = active[u];
+                        if (std::isfinite(again.r_cells[u])) search[t] = s.rc_search_frac * again.r_cells[u];
+                        got.r_cells[t] = again.r_cells[u];
+                        got.min_enclosed[t] = again.min_enclosed[u];
+                        got.never_below[t] = again.never_below[u];
+                        got.capped[t] = again.capped[u];
+                    }
                 }
-                const RawRadii got = raw_radii(raw, cur, fr, s);
                 for (size_t t = 0; t < m; t++) {
                     const size_t i = rows[t];
                     cat.rc_r_cells[i] = got.r_cells[t];

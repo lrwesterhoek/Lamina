@@ -15,8 +15,9 @@ BIN="${PS_BIN}"
 precision_require "${BIN}" "${DTFE_BIN}"
 TMP="${LAMINA_TEST_TMP}"
 SNAP_PAN="${TMP}/pvw_input_pancake.hdf5"
-# the header line of every PS-DTFE run (src/user_options.cc printOptions), character for character
+# the header line of every PS-DTFE run (src/user_options.cc printOptions, and printShortOptions at '--verbose 1'), character for character
 VM_LINE=$'\t velocity moments       : volume-weighted (the dispersion mass-weighted)'
+VM_SHORT='   velocity moments  : volume-weighted'
 
 echo "============================================================"
 echo " PS-DTFE volume-weighted velocity moments check   N=${N}^3  grid=${GRID}^3"
@@ -67,7 +68,7 @@ H_RULE=1                    # every level: the header line once where 'RUNNING:'
 H_SEEN=""
 for v in 0 1 2 3; do
     nr=$(grep -ac '^RUNNING: ' "${TMP}/pvw_v${v}.log" || true)
-    nh=$(grep -acxF -e "${VM_LINE}" "${TMP}/pvw_v${v}.log" || true)
+    nh=$(grep -acxF -e "${VM_LINE}" -e "${VM_SHORT}" "${TMP}/pvw_v${v}.log" || true)
     H_SEEN="${H_SEEN} v${v}:${nr}/${nh}"
     if [ "${nr}" -gt 0 ]; then
         [ -n "${H_LOW}" ] || H_LOW="${v}"

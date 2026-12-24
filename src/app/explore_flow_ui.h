@@ -1,8 +1,8 @@
-// The Explore tab's flow lines (tests/reference/gui/explore_flow.py, reviewed with Luuk on 15 Dec): the Compare page's 'Flow
+// The Explore tab's flow lines (tests/reference/gui/explore_flow.py, reviewed with Luuk on 15 Dec): the Overlays page's 'Flow
 // lines' rows -- evenly spaced streamlines of this snapshot, or path lines and streaklines across the redshifts of its
 // simulation (explore_flow in the analysis library) -- the worker thread that makes them (only the latest request is
-// served; one in flight for another map stops) and the canvas layer: white or coloured by the flow across the slice,
-// the speed, or how far a path left the slice (choice 3), path lines seeded by mass or on an even lattice (choice 4).
+// served; one in flight for another map stops) and the canvas layer: streamlines coloured by the flow across the slice or
+// the speed, the others by how far they left the slice, path lines seeded by mass.
 #pragma once
 #include <QObject>
 
@@ -22,7 +22,9 @@
 
 class QComboBox;
 class QFormLayout;
+class QHBoxLayout;
 class QLabel;
+class QLayout;
 class QSpinBox;
 class QTimer;
 
@@ -37,13 +39,16 @@ public:
     void set_output(std::shared_ptr<const explore::OutputSet> o, const explore::flow::Outputs& outputs);
     // the map on screen (nullopt: none, or no flow lines over it): asks for its lines; the layer to draw now
     std::optional<FlowLayer> layer(const std::optional<SliceGeom>& g);
+    void set_3d(bool on);                                       // the 3D view in the map's place, which draws none
     bool busy() const { return job_ != nullptr; }
     bool shows_lines() const { return res_ != nullptr; }        // lines on screen (maybe the last ones, while busy)
     std::string mode() const;                                   // "" (off), "stream", "path", "streak", "particles"
     std::function<void()> changed;                             // new lines (or none): redraw
+    boost::json::object state() const;                         // what is remembered: the kind of lines, their options
+    void restore_state(const boost::json::object& d, bool kind);      // 'kind': of the output remembered, so its lines too
     boost::json::object dump() const;                          // tests
     std::string title_words() const;   // the lines shown, for a saved figure's title: "streamlines", "path lines z = 1.00–0.00"
-    QWidget* widget(const std::string& name) const;   // flow_mode, flow_from, flow_count, flow_colour, flow_seeds, flow_res
+    QWidget* widget(const std::string& name) const;   // flow_mode, flow_from, flow_count, flow_colour, flow_res
 
 private:
     struct Job;
@@ -59,7 +64,10 @@ private:
     std::optional<FlowLayer> build() const;                    // the canvas layer of the lines shown
 
     QFormLayout* form_;
-    QComboBox *mode_ = nullptr, *from_ = nullptr, *colour_ = nullptr, *seeds_ = nullptr, *reso_ = nullptr;
+    bool in_3d_ = false;
+    QComboBox *mode_ = nullptr, *from_ = nullptr, *colour_ = nullptr, *reso_ = nullptr;
+    QHBoxLayout* reso_row_ = nullptr;
+    QLayout* colour_row_ = nullptr;
     int64_t reso_pref_ = 0;                   // the flow resolution chosen (0: the quick default)
     QSpinBox* count_ = nullptr;
     int count_pref_ = 32;                     // the lines a side chosen (clamped to the mode's maximum)

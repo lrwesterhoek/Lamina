@@ -3,9 +3,12 @@
 #include "../posix_compat.h"
 
 #include <algorithm>
+#include <chrono>
 #include <cstdlib>
+#include <cstring>
 #include <fstream>
 #include <map>
+#include <mutex>
 #include <sstream>
 
 #include "jobs.h"
@@ -13,6 +16,7 @@
 #include "proc.h"
 #include "util.h"
 #include "../env_knobs.h"
+#include "../gb_units.h"
 
 namespace lamina::jobs {
 
@@ -41,6 +45,66 @@ int64_t count_glob(const std::string& d, const std::string& prefix, const std::s
             n++;
     return n;
 }
+int64_t file_size(const std::string& p) {
+    struct stat st;
+    return ::stat(p.c_str(), &st) == 0 ? int64_t(st.st_size) : 0;
+}
+
+// a file that does not begin as HDF5, or ends before the place its first bytes name (a stopped download)
+bool cut_short(const std::string& path) {
+    unsigned char b[52] = {};
+    std::ifstream f(path, std::ios::binary);
+    f.read(reinterpret_cast<char*>(b), sizeof b);
+    if (std::memcmp(b, "\211HDF\r\n\032\n", 8) != 0) return true;
+    const int version = b[8];
+    const size_t at = version == 0 ? 40 : version == 1 ? 44 : 28;           // the superblock's end-of-file address
+    if (b[version < 2 ? 13 : 9] != 8 || version > 3) return false;
+    uint64_t end = 0;
+    for (int i = 7; i >= 0; i--) end = end << 8 | b[at + size_t(i)];
+    return uint64_t(file_size(path)) < end;
+}
+
+// The chunks <prefix>N.hdf5 of a folder: how many there are, how many the first one's header says there are, and whether
+// each of those is there whole. Read again after a while or when the folder changed: a job asks many times for each change.
+struct Chunks {
+    int64_t there = 0, of = 0;
+    bool whole = false;
+};
+Chunks chunks_in(const std::string& dir, const std::string& prefix, const char* count) {
+    std::vector<std::string> files;
+    for (const auto& e : list_dir(dir))
+        if (e.size() >= prefix.size() + 5 && e.compare(0, prefix.size(), prefix) == 0 && e.compare(e.size() - 5, 5, ".hdf5") == 0)
+            files.push_back(join(dir, e));
+    if (files.empty()) return {};
+    struct Kept {
+        std::chrono::steady_clock::time_point at;
+        int64_t changed;
+        Chunks is;
+    };
+    static std::mutex m;
+    static std::map<std::string, Kept> kept;
+    struct stat st {};
+    const int64_t changed = ::stat(dir.c_str(), &st) == 0 ? int64_t(st.st_mtime) : 0;
+    const auto now = std::chrono::steady_clock::now();
+    const std::string key = dir + "/" + prefix;
+    const std::lock_guard<std::mutex> lock(m);
+    if (const auto it = kept.find(key); it != kept.end() && it->second.is.there == int64_t(files.size()) &&
+                                        it->second.changed == changed && now - it->second.at < std::chrono::seconds(5))
+        return it->second.is;
+    Chunks c;
+    c.there = int64_t(files.size());
+    if (const auto v = h5_attr(files[0], "Header", count); v && !v->empty()) c.of = int64_t((*v)[0]);
+    c.whole = c.of > 0 && c.there >= c.of;
+    if (c.whole) {                                 // (a stopped download leaves only the last ones it wrote short)
+        std::vector<std::pair<int64_t, std::string>> last;
+        for (const auto& f : files) last.emplace_back(::stat(f.c_str(), &st) == 0 ? -int64_t(st.st_mtime) : 0, f);
+        std::sort(last.begin(), last.end());
+        for (size_t k = 0; k < std::min<size_t>(last.size(), 64) && c.whole; k++) c.whole = !cut_short(last[k].second);
+    }
+    kept[key] = {now, changed, c};
+    return c;
+}
+
 std::string joined(const std::vector<std::string>& v, const std::string& sep) {
     std::string out;
     for (size_t k = 0; k < v.size(); k++) out += (k ? sep : "") + v[k];
@@ -49,11 +113,7 @@ std::string joined(const std::vector<std::string>& v, const std::string& sep) {
 std::optional<double> disk_free(const std::string& p) {     // shutil.disk_usage(p).free
     struct statvfs st;
     if (::statvfs(p.c_str(), &st) != 0) return std::nullopt;
-    return double(st.f_bavail) * double(st.f_frsize);
-}
-int64_t file_size(const std::string& p) {
-    struct stat st;
-    return ::stat(p.c_str(), &st) == 0 ? int64_t(st.st_size) : 0;
+    return disk_free_bytes(p);
 }
 
 const std::map<std::string, int64_t>& dm_per_side() {
@@ -127,9 +187,11 @@ SnapshotState snapshot_state(const std::string& sim_path, int64_t n) {
     const std::string s3 = snap3(n);
     const std::string sd = join(sim_path, "snapdir_" + s3), gd = join(sim_path, "groups_" + s3);
     SnapshotState st;
-    st.chunks = count_glob(sd, "snap_" + s3 + ".", ".hdf5");
+    const Chunks snap = chunks_in(sd, "snap_" + s3 + ".", "NumFilesPerSnapshot");
+    st.chunks = snap.there, st.of = snap.of, st.whole = snap.whole;
     st.merged = is_file(join(sd, "combined_" + s3 + ".hdf5"));
-    st.gc_chunks = count_glob(gd, "fof_subhalo_tab_" + s3 + ".", ".hdf5");
+    const Chunks groups = chunks_in(gd, "fof_subhalo_tab_" + s3 + ".", "NumFiles");
+    st.gc_chunks = groups.there, st.gc_of = groups.of, st.gc_whole = groups.whole;
     st.gc_merged = is_file(join(gd, "combined_fof_subhalo_tab_" + s3 + ".hdf5"));
     return st;
 }
@@ -139,7 +201,8 @@ SimState sim_state(const std::string& sim_path) {
     SimState st;
     st.tree_chunks = count_glob(td, "tree_extended.", ".hdf5");
     st.tree_merged = is_file(join(td, "combined_tree_extended.hdf5"));
-    st.ics_raw = is_file(join(sim_path, "ics.hdf5")) || is_file(join(sim_path, "snap_ics.hdf5"));
+    for (const char* name : {"ics.hdf5", "snap_ics.hdf5"})
+        if (const std::string f = join(sim_path, name); is_file(f)) st.ics_raw = true, st.ics_whole = st.ics_whole || !cut_short(f);
     st.ics_converted = is_file(join(sim_path, "combined_ics.hdf5"));
     return st;
 }
@@ -204,49 +267,53 @@ json::object DataSpec::to_dict() const {
             {"delete_chunks", delete_chunks}};
 }
 
-bool DataSpec::downloads() const { return download_snapshots || download_groupcats || download_trees || download_ics; }
-
 DataSpec::Todo DataSpec::todo() const {
     Todo t;
     const std::string sp = sim_path();
     const std::set<int64_t> uniq(snapshots.begin(), snapshots.end());
     for (const auto n : uniq) {
         t.states.emplace_back(n, snapshot_state(sp, n));
-        if (!t.states.back().second.merged) t.snaps.push_back(n);
-        if (!t.states.back().second.gc_merged) t.gcs.push_back(n);
+        const SnapshotState& st = t.states.back().second;
+        if (!st.merged) t.snaps.push_back(n);
+        if (!st.gc_merged) t.gcs.push_back(n);
+        if (download_snapshots && !st.merged && !st.whole) t.fetch_snaps.push_back(n);
+        if (download_groupcats && !st.gc_merged && !st.gc_whole) t.fetch_gcs.push_back(n);
     }
     t.whole = sim_state(sp);
     t.trees = !t.whole.tree_merged;
     t.ics = !t.whole.ics_converted;
+    t.fetch_trees = download_trees && t.trees;
+    t.fetch_ics = download_ics && t.ics && !t.whole.ics_whole;
     return t;
 }
 
 std::vector<Step> DataSpec::steps() const {
     const Todo t = todo();
-    std::vector<std::string> snaps, gcs;
-    for (const auto n : t.snaps) snaps.push_back(std::to_string(n));
-    for (const auto n : t.gcs) gcs.push_back(std::to_string(n));
+    const auto numbers = [](const std::vector<int64_t>& v) {
+        std::vector<std::string> out;
+        for (const auto n : v) out.push_back(std::to_string(n));
+        return out;
+    };
+    const std::vector<std::string> snaps = numbers(t.snaps), gcs = numbers(t.gcs);
+    const std::vector<std::string> fetch_snaps = numbers(t.fetch_snaps), fetch_gcs = numbers(t.fetch_gcs);
     Env env;
     env.set("LAMINA_DATA_ROOT", data_root);
     env.set("PYTHON", analysis_python());
     const std::string dl = places().repo + "/scripts/download_snapshots.sh";
     std::vector<Step> out;
-    std::map<std::string, std::string> have;     // a download step's second word -> its label
-    auto add_download = [&](const std::string& label, std::vector<std::string> argv) {
-        out.push_back(Step{label, std::move(argv), env, "", ""});
-        const auto a = label.find(' '), b = label.find(' ', a + 1);
-        have.emplace(label.substr(a + 1, b == std::string::npos ? std::string::npos : b - a - 1), label);
+    std::map<std::string, std::string> have;     // what a download step fetches -> its label
+    auto add_download = [&](const std::string& what, const std::string& which, std::vector<std::string> argv) {
+        out.push_back(Step{"download " + what + which, std::move(argv), env, "", ""});
+        have.emplace(what, out.back().label);
     };
     auto with = [](std::vector<std::string> a, const std::vector<std::string>& more) {
         a.insert(a.end(), more.begin(), more.end());
         return a;
     };
-    if (download_snapshots && !snaps.empty())
-        add_download("download snapshots " + joined(snaps, " "), with({dl, "-s", sim}, snaps));
-    if (download_groupcats && !gcs.empty())
-        add_download("download group catalogues " + joined(gcs, " "), with({dl, "-c", "-s", sim}, gcs));
-    if (download_trees && t.trees) add_download("download merger trees", {dl, "-t", "-s", sim});
-    if (download_ics && t.ics) add_download("download initial conditions", {dl, "-i", "-s", sim});
+    if (!fetch_snaps.empty()) add_download("snapshots", " " + joined(fetch_snaps, " "), with({dl, "-s", sim}, fetch_snaps));
+    if (!fetch_gcs.empty()) add_download("group catalogues", " " + joined(fetch_gcs, " "), with({dl, "-c", "-s", sim}, fetch_gcs));
+    if (t.fetch_trees) add_download("merger trees", "", {dl, "-t", "-s", sim});
+    if (t.fetch_ics) add_download("initial conditions", "", {dl, "-i", "-s", sim});
     const std::vector<std::string> merge = {places().repo + "/lamina", "merge", "-d", sim_path()};
     const std::vector<std::string> tail = delete_chunks ? std::vector<std::string>{"--delete-chunks"}
                                                         : std::vector<std::string>{};
@@ -259,11 +326,11 @@ std::vector<Step> DataSpec::steps() const {
                            Env{}, "", after("snapshots")});
     if (merge_groupcats && !gcs.empty())
         out.push_back(Step{"merge group catalogues " + joined(gcs, " "),
-                           with(with(with(merge, {"--groupcats", "--snaps"}), gcs), tail), Env{}, "", after("group")});
+                           with(with(with(merge, {"--groupcats", "--snaps"}), gcs), tail), Env{}, "", after("group catalogues")});
     if (merge_trees && t.trees)
-        out.push_back(Step{"merge merger trees", with(with(merge, {"--trees"}), tail), Env{}, "", after("merger")});
+        out.push_back(Step{"merge merger trees", with(with(merge, {"--trees"}), tail), Env{}, "", after("merger trees")});
     if (convert_ics && t.ics)
-        out.push_back(Step{"convert initial conditions", with(with(merge, {"--ics"}), tail), Env{}, "", after("initial")});
+        out.push_back(Step{"merge initial conditions", with(with(merge, {"--ics"}), tail), Env{}, "", after("initial conditions")});
     return out;
 }
 
@@ -290,6 +357,7 @@ std::pair<int64_t, int64_t> DataSpec::download_bytes() const {
     for (const auto n : uniq) {
         const SnapshotState st = snapshot_state(sim_path(), n);
         if (download_snapshots && !st.merged && !st.chunks) raw += n_part * kRawBytesPerParticle;
+        else if (download_snapshots && !st.merged && st.of > st.chunks) raw += int64_t(double(n_part) * kRawBytesPerParticle * double(st.of - st.chunks) / double(st.of));
         if (merge_snapshots && !st.merged) merged += n_part * kMergedBytesPerParticle;
     }
     return {raw, merged};
@@ -298,30 +366,29 @@ std::pair<int64_t, int64_t> DataSpec::download_bytes() const {
 Problems DataSpec::problems() const {
     Problems out = root_problems(data_root);
     if (!out.empty()) return out;
-    if (sim.empty()) return {{"error", "no simulation named"}};
+    if (sim.empty()) return {{"hint", "Name the simulation to download"}};
     bool name_ok = true;
     for (unsigned char c : sim)
         name_ok = name_ok && (std::isalnum(c) || c == '_' || c == '.' || c == '+' || c == '-') && c < 0x80;
-    if (!name_ok) return {{"error", "not a simulation name: " + py_repr(sim)}};
+    if (!name_ok) return {{"error", "Not a simulation name: " + sim}};
     const bool per_snap = download_snapshots || download_groupcats || merge_snapshots || merge_groupcats;
     const bool whole = download_trees || download_ics || merge_trees || convert_ics;
-    if (!(per_snap || whole)) return {{"error", "nothing selected to download or merge"}};
-    if (per_snap && snapshots.empty() && !whole) return {{"error", "no snapshots selected"}};
+    if (!(per_snap || whole)) return {{"hint", "Tick what to get"}};
+    if (per_snap && snapshots.empty() && !whole) return {{"hint", "Tick the snapshots to get"}};
     const Todo t = todo();
-    if (steps().empty()) return {{"error", "nothing left to do: everything selected is already merged"}};
+    if (steps().empty()) return {{"error", "Everything ticked is there already"}};
     const auto sims = tng_simulations();
-    if (sim.rfind("Quijote-", 0) == 0 && downloads())
-        out.emplace_back("error", "a Quijote box downloads through Globus, not the TNG API: use Quijote box… above");
-    else if (std::find(sims.begin(), sims.end(), sim) == sims.end())
-        out.emplace_back("warning", sim + " is not a TNG run this GUI knows; the TNG API may not serve it");
-    if (downloads()) {
+    const bool dark = sim.size() >= 5 && sim.compare(sim.size() - 5, 5, "-Dark") == 0;
+    if (t.fetches() && sim.rfind("Quijote-", 0) == 0) {
+        out.emplace_back("error", "Quijote boxes come through Globus: use Quijote box… above");
+    } else if (t.fetches()) {
+        if (std::find(sims.begin(), sims.end(), sim) == sims.end())
+            out.emplace_back("warning", sim + " is not a TNG run: the download may fail");
         if (!api_key_available())
-            out.emplace_back("error", "no TNG API key: put it in " + api_key_file() + " (chmod 600) or set TNG_API_KEY");
-        if (which("wget").empty()) out.emplace_back("error", "wget is not installed (brew install wget)");
-        const bool dark = sim.size() >= 5 && sim.compare(sim.size() - 5, 5, "-Dark") == 0;
-        if (!dark && download_snapshots)
-            out.emplace_back("warning", "full-physics snapshots also hold gas and stars: several times larger "
-                                        "downloads, and only the dark matter is merged");
+            out.emplace_back("error", "No TNG API key: enter it in Settings");
+        if (which("wget").empty()) out.emplace_back("error", "Downloads need wget: install it");
+        if (!dark && !t.fetch_snaps.empty())
+            out.emplace_back("warning", "Downloads the gas and stars too, but merges only the dark matter");
     }
     std::vector<std::string> skipped;
     if (download_snapshots || merge_snapshots)
@@ -333,8 +400,7 @@ Problems DataSpec::problems() const {
     if ((download_trees || merge_trees) && !t.trees) skipped.push_back("merger trees");
     if ((download_ics || convert_ics) && !t.ics) skipped.push_back("initial conditions");
     if (!skipped.empty())
-        out.emplace_back("warning", "already merged, left out: " + joined(skipped, ", ") +
-                                        " (re-merging would make their grids look stale)");
+        out.emplace_back("warning", "Already merged, left out: " + joined(skipped, ", "));
     auto state_of = [&](int64_t n) {
         for (const auto& [m, st] : t.states)
             if (m == n) return st;
@@ -344,46 +410,38 @@ Problems DataSpec::problems() const {
         std::vector<std::string> empty;
         for (const auto n : t.snaps)
             if (!state_of(n).chunks) empty.push_back(snap3(n));
-        if (!empty.empty()) out.emplace_back("warning", "no chunks to merge for snapshot " + joined(empty, " "));
+        if (!empty.empty()) out.emplace_back("warning", "No chunks to merge for snapshot " + joined(empty, " "));
     }
     if (merge_groupcats && !download_groupcats) {
         std::vector<std::string> empty;
         for (const auto n : t.gcs)
             if (!state_of(n).gc_chunks) empty.push_back(snap3(n));
-        if (!empty.empty()) out.emplace_back("warning", "no group-catalogue chunks to merge for " + joined(empty, " "));
+        if (!empty.empty()) out.emplace_back("warning", "No group catalogue chunks to merge for " + joined(empty, " "));
     }
     if (delete_chunks)
-        out.emplace_back("warning", "deleting the raw chunks after the merge removes the only copy of what a merged "
-                                    "snapshot does not keep (the positions in double precision; a full-physics run's "
-                                    "gas and stars)");
+        out.emplace_back("warning", dark ? "Deleting the chunks loses the double-precision positions"
+                                         : "Deleting the chunks loses the gas, the stars and the double-precision positions");
     const auto [raw, merged] = download_bytes();
     const auto stale = stale_partials();
     if (!stale.empty()) {
         double b = 0;
-        std::vector<std::string> names;
-        for (const auto& p : stale) {
-            b += double(file_size(p));
-            names.push_back(name_of(p));
-        }
-        out.emplace_back("warning", "a stopped merge left " + fmt("%.1f", b / 1e9) + " GB in " + joined(names, ", ") +
-                                        "; the merge removes it first");
+        for (const auto& p : stale) b += double(file_size(p));
+        out.emplace_back("warning", "A stopped merge left " + gb::disk(b) + ": the merge removes it first");
     }
     std::optional<double> free = disk_free(data_root);
     if (free)
         for (const auto& p : stale) *free += double(file_size(p));
     const double need = double(raw + merged);
     if (free && need > *free)
-        out.emplace_back("error", "~" + fmt("%.0f", need / 1e9) + " GB needed, " + fmt("%.0f", *free / 1e9) +
-                                      " GB free on the data disk");
+        out.emplace_back("error", "Not enough disk: ~" + gb::disk(need) + " needed, " + gb::disk(*free) + " free");
     else if (free && need > 0.8 * *free)
-        out.emplace_back("warning", "~" + fmt("%.0f", need / 1e9) + " GB of " + fmt("%.0f", *free / 1e9) +
-                                        " GB free on the data disk");
+        out.emplace_back("warning", "~" + gb::disk(need) + " needed, " + gb::disk(*free) + " free");
     return out;
 }
 
 std::string DataSpec::summary() const {
     std::vector<std::string> parts;
-    if (downloads()) parts.push_back("download");
+    if (download_snapshots || download_groupcats || download_trees || download_ics) parts.push_back("download");
     if (merge_snapshots || merge_groupcats || merge_trees || convert_ics) parts.push_back("merge");
     const std::string sep = " \xC2\xB7 ";
     return "Data" + sep + sim + sep + snaps_text(snapshots) + sep + (parts.empty() ? "nothing" : joined(parts, " + "));

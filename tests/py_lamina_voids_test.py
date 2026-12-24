@@ -7,7 +7,8 @@ synthetic lognormal field:
     Hessian in double precision (also on an odd grid);
   * the catalogue file is reused, --json carries the Explore keys, --cache-dir writes nothing beside the data,
     2D grids and regions with edges build;
-  * the single-stream regions are those of a plain distance transform; one thread and four give the same file.
+  * the single-stream regions are those of a plain distance transform, none where every cell is single-stream; one
+    thread and four give the same file.
 Usage:  python3 tests/py_lamina_voids_test.py            (exit 0 = pass; ./lamina is built with 'make lamina')"""
 
 import json
@@ -271,6 +272,54 @@ def t_cache_dir():
     assert not near.exists(), "built again beside the data"
 
 
+def t_partial():
+    """A catalogue without the fields' extrema (--no-extrema) or without raw-density radii (--no-raw), or a light one
+    (lamina shapes --light-catalogue) under a full one's name, never passes for a full one; a full one serves a request
+    without extrema; a file from before the mark serves as it did when it has extrema, and is built again when not."""
+    import h5py
+    root = str(GRID.parent / GRID.name.split(".")[0])
+    full, light = Path(root + ".voids_s3Mpc_gatenone.h5"), Path(root + ".voids_s3Mpc_gatenone_light.h5")
+
+    def clear():
+        for f in (*GRID.parent.glob("*.voids*.h5"), *(Path(os.environ["LAMINA_CACHE_DIR"]) / "voids").glob("*.h5")):
+            f.unlink()
+
+    def extrema():
+        return len(read_h5(full)[1])
+
+    clear()
+    lamina("--no-extrema")
+    assert extrema() == 0 and read_h5(full)[2]["extrema_searched"] == 0
+    assert "(cached)" in lamina("--no-extrema").stderr
+    p = lamina()
+    assert "(cached)" not in p.stderr and "without the fields' extrema" in p.stderr and extrema() > 0, p.stderr[-400:]
+    assert "(cached)" in lamina("--no-extrema").stderr and extrema() > 0, "a full catalogue does not serve --no-extrema"
+    # a file without the mark
+    with h5py.File(full, "r+") as f:
+        del f.attrs["extrema_searched"]
+    assert "(cached)" in lamina().stderr, "an older catalogue with extrema is built again"
+    lamina("--no-extrema", "--force")
+    with h5py.File(full, "r+") as f:
+        del f.attrs["extrema_searched"]
+    p = lamina()
+    assert "(cached)" not in p.stderr and extrema() > 0, "an older catalogue without extrema passes for a full one"
+    # the light catalogue, by itself and under the full one's name
+    want = read_h5(full)[0]
+    clear()
+    shapes = [str(LAMINA), "shapes", str(GRID), "--box-mpc", str(BOX), "--smooth-cells", str(SIGMA), "--footprint", str(FOOTPRINT),
+              "--light-catalogue", "-o", str(TMP / "light shapes.h5")]
+    p = subprocess.run(shapes, capture_output=True, text=True, timeout=600)
+    assert p.returncode == 0 and light.is_file() and not full.exists(), p.stderr[-400:]
+    p = lamina()
+    assert "(cached)" not in p.stderr and full.is_file() and extrema() > 0, "the light catalogue was read for the full one"
+    light.replace(full)
+    p = lamina()
+    assert "(cached)" not in p.stderr and extrema() > 0, "a light catalogue under the full one's name was read"
+    got = read_h5(full)[0]
+    assert set(got) == set(want) and all(np.array_equal(got[k], want[k], equal_nan=want[k].dtype.kind == "f") for k in want)
+    clear()
+
+
 def t_status():
     """--status (the Runs tab's Voids column): builds nothing; absent, then cached after a build, stale once the grid
     is rewritten, in the cache folder as the launcher keeps it; an unreadable output is an 'error' line."""
@@ -432,6 +481,30 @@ def t_single_stream():
     assert np.array_equal(got["radius_cells"][()], rad[keep]), "the regions' radii"
 
 
+def t_all_single_stream():
+    """No multi-stream cell in the box: no single-stream region, and no memory beside the build's own 20 bytes a cell."""
+    import h5py
+    if not hasattr(os, "wait4"):
+        raise Skip("no wait4 here (a program's peak memory)")
+    d, peak = TMP / "all_single", {}
+    d.mkdir()
+    for n in (16, 192):
+        _field(n, 3, 5).tofile(d / f"n{n}.a_den")
+        np.ones((n,) * 3, np.float32).tofile(d / f"n{n}.a_streams")
+        p = subprocess.Popen([str(LAMINA), "voids", str(d / f"n{n}"), "--box-mpc", str(n), "--smooth-cells", "3",
+                              "--threads", "2", "-o", str(d / f"n{n}.h5")],
+                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        _, status, use = os.wait4(p.pid, 0)
+        p.returncode = os.waitstatus_to_exitcode(status)
+        assert p.returncode == 0, p.returncode
+        peak[n] = use.ru_maxrss * (1 if sys.platform == "darwin" else 1024)
+        with h5py.File(d / f"n{n}.h5") as f:
+            assert f["extrema/single_stream_regions/coords"].shape[0] == 0
+    a_cell = (peak[192] - peak[16]) / 192 ** 3
+    assert a_cell < 35, f"{a_cell:.1f} bytes a cell"
+    return f"{a_cell:.1f} bytes a cell"
+
+
 if __name__ == "__main__":
     for name, fn in (("--python rebuilds the Python catalogue", t_python_rules),
                      ("default rules: underdense gate, half-depth axes, first ridge, double Hessian", t_default_rules),
@@ -439,9 +512,11 @@ if __name__ == "__main__":
                      ("catalogue reused, --json for Explore", t_reuse_and_json),
                      ("--cache-dir keeps the catalogue off the data, reads a matching one there; a plain run reads the app's", t_cache_dir),
                      ("the two gates: two files, never one for the other; --python's own", t_gate),
+                     ("a catalogue without extrema or raw radii never passes for a full one", t_partial),
                      ("--status: absent, cached, stale after a rewrite, error; builds nothing", t_status),
                      ("2D grids and regions with edges", t_two_d_and_region),
                      ("--smoothing fourier: the double-precision smoothing rounded once, its own catalogue", t_fourier_smoothing),
-                     ("the single-stream regions from the plain distances; the same on one thread and on four", t_single_stream)):
+                     ("the single-stream regions from the plain distances; the same on one thread and on four", t_single_stream),
+                     ("no multi-stream cell: no region, and no more memory", t_all_single_stream)):
         check(name, fn, required=True)
     sys.exit(summary())

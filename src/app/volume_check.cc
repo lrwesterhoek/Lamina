@@ -9,6 +9,7 @@
 #include <iterator>
 #include <thread>
 
+#include "../analysis/presets3d.h"
 #include "../analysis/util.h"
 #include "volume_rhi.h"
 
@@ -162,6 +163,63 @@ json::object one_cube(VolumeGpu& gpu, const json::object& c, int index) {
     out["views"] = views;
     return out;
 }
+// a preset (presets3d.h) on the GPU against draw_cpu: request_of's numbers and {root, output, cam, cam_before, fit, width, height,
+// back, quick, half, layers, out}
+json::object one_scene(VolumeGpu& gpu, const json::object& r) {
+    namespace ps = explore::presets;
+    namespace scene = explore::scene;
+    std::shared_ptr<const explore::OutputSet> o;
+    for (const auto& [title, p] : explore::find_outputs(std::string(r.at("root").as_string()), {}))
+        if (p->root == std::string(r.at("output").as_string())) o = p;
+    if (!o) throw std::runtime_error("no such output");
+    const auto q = ps::request_of(r, o);
+    const auto b = ps::build(q);
+    const auto& p = *b->volume;
+    auto cam = camera(r.at("cam").as_object());
+    if (r.contains("fit")) cam.fit(q.lo, q.hi, num(r.at("fit")));
+    const int w = int(num(r.at("width"))), h = int(num(r.at("height"))), layers = r.contains("layers") ? int(num(r.at("layers"))) : 14;
+    std::array<float, 3> back{0, 0, 0};
+    for (size_t k = 0; k < 3 && r.contains("back"); k++) back[k] = float(num(r.at("back").as_array()[k]));
+    const auto table = vol::march_table(p.levels, b->look.lo, b->look.hi, b->look.opacity, b->look.colours, false, b->look.gamma);
+    gpu.set_table(table);
+    gpu.set_scene(b->scene);
+    if (gpu.key() != p.key || !gpu.ready(p.key)) {
+        gpu.begin_upload(b->volume);
+        while (!gpu.upload_step(0.05)) std::this_thread::sleep_for(std::chrono::milliseconds(2));
+    }
+    const bool half = flag(r, "half") && gpu.ready(p.key, true), quick = flag(r, "quick");
+    if (r.contains("cam_before"))                // (another camera first: every pass has to take the new one)
+        gpu.render_scene(camera(r.at("cam_before").as_object()), p.lo, p.hi, w, h, half, b->look.shade, false, back, quick, layers);
+    QImage img = gpu.render_scene(cam, p.lo, p.hi, w, h, half, b->look.shade, flag(r, "jitter"), back, quick, layers);
+    const double first_ms = gpu.last_ms();
+    // (a smaller one between, as while the view turns: the pictures change size and back)
+    gpu.render_scene(cam, p.lo, p.hi, std::max(1, w / 2), std::max(1, h / 2), gpu.ready(p.key, true), b->look.shade, false, back, true);
+    const double turn_ms = gpu.last_ms();
+    img = gpu.render_scene(cam, p.lo, p.hi, w, h, half, b->look.shade, flag(r, "jitter"), back, quick, layers);
+    const double gpu_ms = gpu.last_ms();
+    const auto t1 = std::chrono::steady_clock::now();
+    const auto ref = scene::draw_cpu(*b->scene, {gpu.levels_of(half)->data(), gpu.blocks_of(half), &table}, gpu.last_params(),
+                                     scene::view_of(cam, *b->scene, w, h, back), w, h, quick, layers);
+    const double cpu_ms = 1e3 * seconds_since(t1);
+    double most = 0, sum = 0;
+    int64_t over2 = 0, over24 = 0;
+    for (int y = 0; y < h; y++) {
+        const uchar* row = img.constScanLine(y);
+        for (int x = 0; x < w * 4; x++) {
+            const double d = std::abs(double(row[x]) - 255.0 * double(ref[size_t(y) * size_t(w) * 4 + size_t(x)]));
+            most = std::max(most, d), sum += d, over2 += d > 2.0, over24 += d > 24.0;
+        }
+    }
+    const double n = double(w) * h * 4;
+    if (r.contains("out")) {
+        const std::string to(r.at("out").as_string());
+        std::ofstream f(to, std::ios::binary), g(to + ".cpu", std::ios::binary);
+        for (int y = 0; y < h; y++) f.write(reinterpret_cast<const char*>(img.constScanLine(y)), std::streamsize(w) * 4);
+        g.write(reinterpret_cast<const char*>(ref.data()), std::streamsize(ref.size() * 4));
+    }
+    return {{"id", q.id}, {"gpu_ms", gpu_ms}, {"first_ms", first_ms}, {"turn_ms", turn_ms}, {"cpu_ms", cpu_ms}, {"max", most}, {"mean", sum / n},
+            {"over2", double(over2) / n}, {"over24", double(over24) / n}};
+}
 }  // namespace
 
 int volume_check(const std::string& path) {
@@ -181,7 +239,8 @@ int volume_check(const std::string& path) {
     out["max_side"] = gpu->max_side();
     json::array cubes;
     int i = 0;
-    for (const auto& c : req.as_object().at("cubes").as_array()) {
+    const auto* list = req.as_object().if_contains("cubes");
+    for (const auto& c : list ? list->as_array() : json::array{}) {
         try {
             cubes.push_back(one_cube(*gpu, c.as_object(), i++));
         } catch (const std::exception& e) {
@@ -189,6 +248,17 @@ int volume_check(const std::string& path) {
         }
     }
     out["cubes"] = cubes;
+    if (const auto* v = req.as_object().if_contains("scenes")) {
+        json::array scenes;
+        for (const auto& r : v->as_array()) {
+            try {
+                scenes.push_back(one_scene(*gpu, r.as_object()));
+            } catch (const std::exception& e) {
+                scenes.push_back(json::object{{"error", e.what()}});
+            }
+        }
+        out["scenes"] = scenes;
+    }
     std::cout << py_json_dumps(out) << std::endl;
     VolumeGpu::shut();
     return 0;

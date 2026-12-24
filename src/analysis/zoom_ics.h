@@ -16,7 +16,12 @@
 #include <string>
 #include <vector>
 
+#include "run_lines.h"
+
 namespace lamina {
+
+// lamina zoom's line on the region and its lattice sites holds this (for the log: the app leaves that line out)
+inline constexpr const char* kZoomSites = " parent particles end within ";
 
 // The parent's initial conditions (monofonIC's Gadget HDF5 file): n^3 equal particles, IDs (i n + j) n + k + id0.
 struct ZoomParent {
@@ -78,6 +83,6 @@ struct ZoomIcsInfo {
 int64_t zoom_block_sites(int64_t n, const ZoomRegion& region, const ZoomLevels& levels);   // the block refined as one grid, parent sites a side
 double zoom_ics_memory_gb(int64_t n, const ZoomRegion& region, const ZoomLevels& levels, double particles);
 ZoomIcsInfo write_zoom_ics(const ZoomParent& parent, const ZoomRegion& region, const ZoomTiles& tiles, const ZoomIcs& how,
-                           const std::function<void(const std::string&)>& say);
+                           const RunLines& say);
 
 }  // namespace lamina

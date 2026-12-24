@@ -14,7 +14,7 @@ from pathlib import Path
 # Same environment variables as lamina run: LAMINA_DATA_ROOT / LAMINA_SIM. Neither has a default: the data
 # root is read where data is needed (require_data_root), never at import, so every module imports without it.
 # sim_dir() resolves both layouts under it: flat <root>/<sim>, or per family <root>/TNG100/TNG100-3-Dark.
-NO_DATA_ROOT = "no data root: set LAMINA_DATA_ROOT to the folder that holds the simulations"
+NO_DATA_ROOT = "no data folder: set LAMINA_DATA_ROOT to the folder that holds the simulations"
 
 
 class NoSimulation(ValueError):
@@ -201,7 +201,7 @@ ESTIMATORS = ("auto", "ps", "dtfe")
 
 
 def add_estimator_arg(parser: argparse.ArgumentParser, choices=ESTIMATORS, default: str = "auto",
-                      help: str = "field estimator to load: PS-DTFE, standard DTFE, or auto-detect") -> argparse.Action:
+                      help: str = "the grids to read: PS-DTFE, standard DTFE, or auto: what there is") -> argparse.Action:
     """Register '--estimator {auto,ps,dtfe}' (args.method: FieldSet's keyword, the name every script reads). The
     values match the drivers (run_ps_dtfe.sh / run_dtfe.sh) and the binaries (PS-DTFE / DTFE)."""
     return parser.add_argument("--estimator", dest="method", choices=choices, default=default, help=help)
@@ -214,19 +214,36 @@ def make_parser(description: str = "", snap_default: int | None = DEFAULT_SNAP,
     snapshot means something more particular (always args.snap). No abbreviation is guessed (new_parser)."""
     p = new_parser(description=description)
     p.add_argument("--data-root", type=Path, default=None,
-                   help="the folder that holds the simulations (default: LAMINA_DATA_ROOT; one of the two is needed)")
-    add_sim_arg(p, help="simulation name (required unless LAMINA_SIM is set; there is no default)")
+                   help="the folder that holds the simulations (default: LAMINA_DATA_ROOT)")
+    add_sim_arg(p, help="the simulation (default: LAMINA_SIM)")
     p.add_argument(snap_option, dest="snap", type=int, default=snap_default,
                    help=snap_help if snap_help is not None else f"snapshot number (default {snap_default})")
     add_estimator_arg(p)
     p.add_argument("--prefix", default=None,
-                   help="alternate on-disk grid prefix (run_ps_dtfe.sh OUTPUT_PREFIX, e.g. "
-                        "'ps_mw'); implies --estimator ps unless one is given explicitly")
+                   help="another output prefix of the grids, such as ps_mw")
     p.add_argument("--raw", action="store_true",
-                   help="use the unaveraged fields instead of the volume-averaged '_a' ones")
+                   help="the unaveraged fields")
     p.add_argument("--smooth", type=float, default=0.0,
-                   help="Gaussian smoothing applied at plot/analysis time, in grid cells (default 0)")
+                   help="Gaussian smoothing, in grid cells (default 0)")
     return p
+
+
+def grids_read(args, snaps=None, uses=()) -> str:
+    """The name of the grids a run over 'snaps' (default --snap, else config's ladder) reads, for its figures' folder
+    (names.grids_name): --prefix's or --estimator's; with 'auto' the ones lamina takes in each snapshot, 'ps' when there
+    are none. 'uses': those of "raw" and "smooth" the script heeds, whose figures then have a folder of their own."""
+    from . import config, lamina, names
+    if uses:
+        return grids_read(args, snaps) + ("_raw" if "raw" in uses and args.raw else "") \
+            + (f"_smooth{args.smooth:g}cells" if "smooth" in uses and args.smooth > 0 else "")
+    if args.prefix:
+        return names.grids_name([("dtfe" if args.method == "dtfe" else "ps", str(args.prefix).rstrip(".") + ".")])
+    if args.method != "auto":
+        return args.method
+    if snaps is None:
+        snaps = config.SNAPSHOT_TO_REDSHIFT if args.snap is None else [args.snap]
+    found = (next((m for m in ("ps", "dtfe") if lamina.has_grids(args.sim, s, m, root=args.data_root)), None) for s in snaps)
+    return names.grids_name({(m, names.DEFAULT_PREFIX[m]) for m in found if m}) or "ps"
 
 
 # The PS-DTFE velocity-gradient family (divergence / shear / vorticity / gradient) is read as the MEAN
@@ -236,17 +253,15 @@ def make_parser(description: str = "", snap_default: int | None = DEFAULT_SNAP,
 PS_GRADIENT_CHOICES = ("mean-field", "stored")
 
 
+def no_grids(method: str) -> str:
+    """What a log line says of a snapshot without the grids asked for."""
+    return {"ps": "no PS-DTFE grids", "dtfe": "no standard DTFE grids"}.get(method, "no grids")
+
+
 def add_ps_gradient_arg(parser: argparse.ArgumentParser) -> argparse.ArgumentParser:
     """Register '--ps-gradient {mean-field,stored}' (default mean-field) on a script's parser; returns it."""
     parser.add_argument("--ps-gradient", choices=PS_GRADIENT_CHOICES, default="mean-field",
-                        help="PS-DTFE grids only: which velocity-gradient family to use for PS -- 'mean-field' "
-                             "(default): the derivatives of the mean velocity, grad<v>, the quantity standard DTFE "
-                             "stores: a face-gradient run's own grids (the PS binary's default with the exact "
-                             "deposit), else computed by FFT from the PS velocity grid; "
-                             "'stored': the binary's PS grids as they are, the stream average <grad v> of each "
-                             "stream's own gradient for a run without the face gradient (--per-tet-gradient, the "
-                             "sampled deposit, older runs), the mean-flow grids of a "
-                             "face-gradient run. Standard-DTFE grids are always read as stored.")
+                        help="PS-DTFE velocity gradients: of the mean velocity (default), or as stored")
     return parser
 
 
@@ -255,6 +270,40 @@ def add_snaps_arg(parser: argparse.ArgumentParser, help: str = "snapshots (defau
     """Register '--snaps N [N ...]' (integers, space-separated; default None = the script's own choice, by default
     --snap)."""
     return add_list_arg(parser, "--snaps", kind=int, nargs=nargs, default=None, metavar="N", help=help)
+
+
+def add_series_arg(parser: argparse.ArgumentParser) -> argparse.Action:
+    """Register '--snaps' on a core figure script's parser: only these snapshots, in place of config's ladder (use_snaps)."""
+    return add_snaps_arg(parser, "only these snapshots (default: all)")
+
+
+def use_snaps(args) -> None:
+    """Make --snaps the series this process runs over: config's ladder, each with its redshift (the ladder's, where the
+    snapshot's own agrees with it), and the few snapshots of a panel spread over those with grids (config.panel_snapshots).
+    A snapshot without a redshift is left out; without --snaps nothing changes."""
+    from . import config, lamina
+    snaps = sorted({int(s) for s in getattr(args, "snaps", None) or ()})
+    if not snaps:
+        return
+    sim, root = args.sim or config.SIMULATION, getattr(args, "data_root", None)
+    try:
+        own = lamina.redshift_table(sim, root)
+    except (RuntimeError, OSError):
+        own = {}
+    series = {}
+    for n in snaps:
+        z, usual = own.get(n), config.SNAPSHOT_TO_REDSHIFT.get(f"{n:03d}")
+        if z is None or z != z or (usual is not None and abs(z - usual) < 0.02):
+            z = usual
+        if z is None:
+            print(f"snapshot {n:03d}: redshift not known, left out")
+        else:
+            series[f"{n:03d}"] = z
+    config.SNAPSHOT_TO_REDSHIFT = series
+    have = [s for s in series if lamina.has_grids(sim, s, args.method, args.prefix, root)] or list(series)
+    config.PANEL_SNAPSHOTS = [f"{n:03d}" for n in config.panel_snapshots(have)]
+    if hasattr(args, "snap"):
+        args.snap = None
 
 
 def add_out_arg(parser: argparse.ArgumentParser, default_text: str | None = None,

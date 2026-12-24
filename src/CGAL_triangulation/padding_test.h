@@ -34,6 +34,9 @@
    Delaunay tessellation is incomplete (their cell has dummy vertices/neighbors). */
 #include <cstdio>
 #include <fstream>
+
+#include "../incomplete_cells.h"
+
 // cells touching them mark the interior cells whose interpolation may be unreliable.
 inline void insertDummyTestParticles(DT &dt,
                             User_options &userOptions)
@@ -148,14 +151,15 @@ inline void showCellsContainingDummyPoints(vector<size_t> *dummyGridCells,
                                     size_t *nGrid = NULL)
 {
     MESSAGE::Message message( userOptions.verboseLevel );
+    if ( nGrid==NULL) nGrid = &(userOptions.gridSize[0]);
+    size_t const totalSize = (NO_DIM==2)? (nGrid[0]*nGrid[1]) : (nGrid[0]*nGrid[1]*nGrid[2]);  // total number of grid cells
     if ( dummyGridCells->size()==0 )
     {
+        incompleteCells::add( quantityName, 0, totalSize, outputName + ".badGridPoints" );
         if ( userOptions.noProcessors!=1 )
             message << "All the '" << quantityName << "' grid cells on this thread have a complete estimation of the value associated to them. There may still be other grid cells on the other processors that have an incomplete estimation of the value associated to them. For that check the output directory for files of the type '" << outputName + ".badGridPoints" << "'\n";
         return;
     }
-    if ( nGrid==NULL) nGrid = &(userOptions.gridSize[0]);
-    size_t const totalSize = (NO_DIM==2)? (nGrid[0]*nGrid[1]) : (nGrid[0]*nGrid[1]*nGrid[2]);  // total number of grid cells
     char threadId[100] = "";
     if ( userOptions.noProcessors!=1 ) snprintf( threadId, sizeof(threadId), "%d", userOptions.threadId );
     string output = outputName + ".badGridPoints" + threadId;
@@ -163,6 +167,7 @@ inline void showCellsContainingDummyPoints(vector<size_t> *dummyGridCells,
     sort( dummyGridCells->begin(), dummyGridCells->end() );
     vector<size_t>::iterator it = unique( dummyGridCells->begin(), dummyGridCells->end() );
     dummyGridCells->resize( it - dummyGridCells->begin() );
+    incompleteCells::add( quantityName, dummyGridCells->size(), totalSize, outputName + ".badGridPoints" );
     message << "The program found that some '" << quantityName << "' grid cells have an incomplete estimation of the value associated to them. The cause of this is the Delaunay tessellation not covering fully all the region where the '" << quantityName << "' is computed. There are " << dummyGridCells->size() << " cells with an incomplete estimation, these represent " << Real(dummyGridCells->size())/totalSize*100 << "\% of the total cells on this thread. The grid cells which have incomplete values will be written to the file '" << output << "'.\n" << MESSAGE::Flush;
     
     std::fstream outputFile;

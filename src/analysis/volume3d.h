@@ -79,21 +79,24 @@ struct Average {
     std::string key;                         // '' when a file is missing (not cached)
     int64_t size() const { return shape[0] * shape[1] * shape[2]; }
 };
-// choice 48: a field the run stored no grid of, computed from the velocity (divergence, shear: OutputSet's derived
-// fields), is averaged from its whole grid computed in memory; grids up to kComputedMax a side, memory allowing
-inline constexpr int64_t kComputedMax = 512;
-bool computed_field(const OutputSet& o, const std::string& name);
+// choice 48: a field computed from the velocity (the run stored no grid of it, or 'gradient' asks for the mean field:
+// OutputSet::from_velocity) is averaged from its whole grid computed in memory, where the free memory allows
+bool computed_field(const OutputSet& o, const std::string& name, const std::string& gradient = "stored");
 double computed_bytes(const OutputSet& o, const std::string& name);
 // the computed field's whole grid kept from the last 3D view of it (its memory is not asked for again)
 bool computed_kept(const OutputSet& o, const std::string& name, const std::string& component);
-std::string computed_why_not(const OutputSet& o, const std::string& name);   // '' when it can be shown
+std::string computed_why_not(const OutputSet& o, const std::string& name, const std::string& component,
+                             const std::string& gradient = "stored");         // '' when it can be shown
+double computed_freed();                     // the bytes given back before the next one is computed: the last one's, a running one's
 int64_t drop_computed();                     // forget the last computed grid; the bytes freed (drop_volumes does too)
 std::string volume_key(const OutputSet& o, const std::string& name, const std::string& component,
-                       const view3d::CellWindow& w, int detail);
+                       const view3d::CellWindow& w, int detail, const std::string& gradient = "stored");
 Average average_window(const std::shared_ptr<const OutputSet>& o, const std::string& name, const std::string& component,
-                       const V3& lo, const V3& hi, int detail = kDefaultDetail, Progress* progress = nullptr);
+                       const V3& lo, const V3& hi, int detail = kDefaultDetail, Progress* progress = nullptr,
+                       const std::string& gradient = "stored");
 int64_t drop_volumes();                      // forget the averaged and prepared cubes; the bytes freed
 void cap_volumes(bool on);                   // a job runs: none kept
+bool volumes_capped();
 
 // the cube averaged over blocks to at most 'most' cells a side and at least halved (nullopt under 32 a side)
 std::optional<std::vector<float>> shrink(const float* v, const std::array<int64_t, 3>& shape, int most,
@@ -127,7 +130,8 @@ struct Prepared {
 };
 std::shared_ptr<const Prepared> prepare(const Average& avg, bool log, Progress* progress = nullptr);
 std::shared_ptr<const Prepared> prepared_hit(const OutputSet& o, const std::string& name, const std::string& component,
-                                             const V3& lo, const V3& hi, int detail, bool log);
+                                             const V3& lo, const V3& hi, int detail, bool log,
+                                             const std::string& gradient = "stored");
 
 // ---- the transfer function
 double opacity_curve(double t, double gamma = kDefaultGamma);

@@ -25,6 +25,16 @@ SNAPSHOT_TO_REDSHIFT = {
 
 PANEL_SNAPSHOTS = ['000', '017', '050', '099']
 
+
+def panel_snapshots(have, usual=None) -> list:
+    """The snapshots of a figure that shows a few: the usual ones where all of them are among 'have' (numbers), else as
+    many spread over 'have'."""
+    usual = [int(s) for s in (usual or PANEL_SNAPSHOTS)]
+    have = sorted({int(s) for s in have}, reverse=usual[0] > usual[-1])
+    if len(have) <= len(usual) or set(usual) <= set(have):
+        return [s for s in usual if s in have] if set(usual) <= set(have) else have
+    return [have[round(i * (len(have) - 1) / (len(usual) - 1))] for i in range(len(usual))]
+
 # ---- Active simulation & box geometry ---------------------------------------------------
 # One simulation is analysed at a time, named by LAMINA_SIM (None when unset; no default). The box-derived constants
 # below exist only once a simulation is named: reading one without it raises dtfelib.cli.NoSimulation.
@@ -50,9 +60,7 @@ def _box_size_mpc(sim):
     box = float(lamina.headers_table(root)["@box_mpc"]) if root.is_dir() else math.nan
     if math.isnan(box):
         raise KeyError(
-            f"unknown simulation {sim!r}: not in config.SIMULATION_BOX_MPC and no "
-            f"combined_*.hdf5 under {root} to read the box size from. Add a table entry "
-            f"(box in h-free Mpc) or merge the snapshots first (./lamina merge).")
+            f"unknown simulation {sim!r}: no snapshot under {root} to read its box from")
     return box
 
 
@@ -185,10 +193,11 @@ ANALYSIS_DIRS = {
 }
 
 
-def figures_path(analysis_key):
-    """The folder of one core analysis's figures under the figure root (LOCAL_FIGURES_ROOT, read at call time):
+def figures_path(analysis_key, sim=None, grids=None):
+    """The folder of one analysis's figures under the figure root (LOCAL_FIGURES_ROOT, read at call time), with 'sim'
+    and 'grids' (cli.grids_read) in their own folders there, so another estimator's figures stay beside them:
     ANALYSIS_DIRS' name for a known key, else the key itself."""
-    return f"{LOCAL_FIGURES_ROOT}/{ANALYSIS_DIRS.get(analysis_key, analysis_key)}"
+    return "/".join(p for p in (LOCAL_FIGURES_ROOT, sim, grids, ANALYSIS_DIRS.get(analysis_key, analysis_key)) if p)
 
 
 # Data location: dtfelib.cli (LAMINA_DATA_ROOT, required: require_data_root; the simulation from LAMINA_SIM); every

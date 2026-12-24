@@ -48,7 +48,6 @@ namespace json = boost::json;
 constexpr int kDpiMin = 72, kDpiMax = 1200;
 // (key, words): the formats in menu order with the file dialog's words, the units, the margins, the presets
 extern const std::vector<std::array<std::string, 2>> kFormats, kUnits, kMargins, kPresetNames;
-const std::map<std::string, std::string>& preset_tips();
 json::object defaults();
 // figsave.options: unknown keys dropped, wrong types and values out of range replaced by the defaults, the session's
 // typed title (title_text, title_for) kept as text. The app's own key: 'critical' (critical points, as on screen).
@@ -59,6 +58,9 @@ json::object loads(const std::string& raw);
 json::object preset(const std::string& name, const json::object* keep = nullptr);
 std::string which_preset(const json::object& o);  // '' for none
 std::string describe(const json::object& o);
+// the options as a single map takes them: without margins means at full resolution there (a figure grid keeps the choice:
+// its panels joined)
+json::object for_map(const json::object& o);
 std::string title_text(const json::object& o, const std::string& autot, const std::string& shown);
 bool writes_pixels(const json::object& o);
 std::string format_of(const std::string& path, const std::string& fallback = "png");
@@ -76,6 +78,7 @@ struct MapName {                  // what tells a saved map from another
     const explore::OutputSet* out = nullptr;
     const explore::OutputSet* other = nullptr;    // a difference map's B
     std::string field, component, gradient = "stored", compare_mode = "diff";
+    std::vector<std::string> preset;              // the 3D view's, in place of the field: its name, smoothing and void
     int axis = 2;
     int64_t index = 0, thickness = 1;
     double smooth_mpc = 0;
@@ -98,6 +101,7 @@ struct MapName {                  // what tells a saved map from another
     std::optional<Hires> hires;
 };
 std::string map_stem(const MapName& m);
+std::string view3d_stem(const MapName& m, int detail);    // the 3D view: a volume's detail, 0 for the planes
 struct GridName {
     std::vector<std::optional<MapName>> panels;
     int rows = 1, cols = 2, axis = 2;

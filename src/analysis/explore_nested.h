@@ -20,7 +20,6 @@ inline constexpr double kZoomGapAxes = 0.34;          // ... in a saved figure w
 inline constexpr int kZoomMinCells = 4;               // a square spans at least this many cells of its panel's grid
 inline constexpr Square kZoomDefault{1.0 / 3, 2.0 / 3, 1.0 / 3, 2.0 / 3};   // not chosen: the middle third
 inline constexpr Square kZoomFull{0.0, 1.0, 0.0, 1.0};
-inline constexpr double kGzKeepBytes = 1.5e9;         // evaluated squares not shown kept up to this much
 
 // the steps' cells in reading order: the first row left to right, the next right to left, ... (2 x 2: clockwise)
 std::vector<int> zoom_order(int rows, int cols);

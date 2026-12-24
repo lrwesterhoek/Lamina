@@ -142,34 +142,33 @@ int run_halo_assembly(int argc, char** argv) {
     InputOverrides ov;
     po::options_description opts(
         "lamina halo-assembly <output> -o <table.h5> [options]\n\n"
-        "How the halos of one output were assembled against where they sit: per halo from its SubLink main branch the "
-        "formation redshift, the accretion rate Gamma = dlnM/dlna, the major and minor mergers since --merger-z and "
-        "the last major merger; per halo the nearest void's distance in its radius (r / R_v) and the web class at the "
-        "halo (tidal, or a --ps-caustics run's collapse class). The same at fixed mass: z_f and Gamma ranked among "
-        "halos of nearly the same mass, the major mergers against the mean at that mass. Stacked per mass bin in bins "
-        "of r / R_v and per web class with bootstrap bands, and the median mass history per bin. <output> is a "
-        "snapshot folder (snapdir_NNN of a simulation), its grid set's root or its density file; the void catalogue "
-        "is reused or built (lamina voids); the merger trees are the simulation's.\n\nOptions");
+        "When the halos formed, how fast they grow and how they merged, against where they sit: the distance to the nearest "
+        "void and the web class, also at fixed mass, stacked per mass bin. <output> is a grid set's root "
+        "('<folder>/<prefix>'), its density file or a snapshot folder.\n\n"
+        "Options");
     opts.add_options()
         ("help,h", "this help")
         ("out,o", po::value(&out), "the table to write (HDF5)")
-        ("halo-source", po::value(&hr.source), "where the halos of the snapshot come from: auto (default: the group catalogue when the snapshot has one, else the merger trees), catalogue or trees")
-        ("halos", po::value(&hr.kind), "centrals (default: each FoF group's central subhalo), groups (the same branches, the groups' masses and lengths) or subhalos (all, satellites too)")
-        ("mass", po::value(&hr.mass), "the halo mass: m200c (default for centrals and groups), m200m, fof, or subhalo (default for subhalos)")
+        ("halo-source", po::value(&hr.source), "auto (default), catalogue (the group catalogue) or trees (the merger trees)")
+        ("halos", po::value(&hr.kind), "centrals (default), groups or subhalos (satellites too)")
+        ("mass", po::value(&hr.mass), "m200c (default for centrals and groups), m200m, fof or subhalo (default for subhalos)")
         ("min-particles", po::value(&min_particles), "halos with fewer particles are left out (default 100)")
-        ("mass-edges", po::value(&mass_edges)->multitoken(), "lower edges of the halo-mass bins in Msun, the last bin open (default: 1, 10 and 100 times the --min-particles mass)")
+        ("mass-edges", po::value(&mass_edges)->multitoken(), "lower edges of the mass bins in Msun, the last open (default: 1, "
+                                                             "10, 100 x --min-particles)")
         ("trees-dir", po::value(&hr.trees_dir), "the merger-tree folder (default: the simulation's)")
-        ("formation-fraction", po::value(&formation_fraction), "z_f is where the main branch's mass first falls below this fraction of today's (default 0.5)")
-        ("accretion-dlna", po::value(&accretion_dlna), "Gamma = dlnM/dlna over this step in ln a back from the snapshot (default ln 1.5 = 0.405: z = 0.5 -> 0)")
+        ("formation-fraction", po::value(&formation_fraction), "z_f: the main branch first falls below this fraction of today's "
+                                                               "mass (default 0.5)")
+        ("accretion-dlna", po::value(&accretion_dlna), "Gamma = dlnM/dlna over this step back in ln a (default 0.405: from z = "
+                                                       "0.5)")
         ("major-ratio", po::value(&major_ratio), "a merger is major from this secondary/main mass ratio on (default 0.25)")
         ("minor-ratio", po::value(&minor_ratio), "and minor from this ratio up to the major one (default 0.1)")
         ("merger-z", po::value(&merger_z), "mergers are counted back to this redshift (default 2)")
-        ("web", po::value(&web), "the web class at each halo: tidal (default: the tidal tensor of the smoothed density), caustic (the collapse class of a --ps-caustics run's caustic_class grid) or none")
-        ("web-smooth-mpc", po::value(&web_smooth_mpc), "the tidal web's Gaussian smoothing in Mpc (default 3, about Hahn et al. 2007's 2.1 Mpc/h)")
+        ("web", po::value(&web), "the web class: tidal (default), caustic (needs a --ps-caustics run) or none")
+        ("web-smooth-mpc", po::value(&web_smooth_mpc), "the tidal web's smoothing in Mpc (default 3)")
         ("lambda-th", po::value(&lambda_th), "the tidal web's eigenvalue threshold (default 0)")
-        ("x-edges", po::value(&x_edges)->multitoken(), "edges of the r / R_v bins, the last bin open (default 0 0.5 1 1.5 2 3 5)")
-        ("rank-dex", po::value(&rank_dex), "width in dex of the mass bins the fixed-mass ranks are taken in (default 0.2)")
-        ("sample", po::value(&sample), "resolved (default): the well-resolved voids; deep: those also deeper than the deep-void threshold")
+        ("x-edges", po::value(&x_edges)->multitoken(), "edges of the r / R_v bins, the last open (default 0 0.5 1 1.5 2 3 5)")
+        ("rank-dex", po::value(&rank_dex), "width in dex of the mass bins of the fixed-mass ranks (default 0.2)")
+        ("sample", po::value(&sample), "resolved (default) or deep (also below the deep-void threshold)")
         ("radius", po::value(&radius), "the void radius r / R is in: r_v (default) or r_eff")
         ("definition", po::value(&definition), "which R_v: crossing (default), delta08 or ridge")
         ("keep-overlaps", po::bool_switch(&keep_overlaps), "every void of the sample, not only the distinct ones")
@@ -418,7 +417,7 @@ int run_halo_assembly(int argc, char** argv) {
         if (web == "tidal") {
             const int kp = blocks_that_fit(in, o, 24.0);
             if (!kp) {
-                say("lamina halo-assembly: " + in.root + ": the tidal web does not fit in 60% of the RAM; give --memory-gb or --web none");
+                say("lamina halo-assembly: " + in.root + ": the tidal web does not fit in " + plan_room_text(o) + ": give a larger --memory-gb or --web none");
                 return 1;
             }
             web_coarsen = kp;

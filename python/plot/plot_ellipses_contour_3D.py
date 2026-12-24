@@ -13,10 +13,10 @@ from matplotlib.patches import Ellipse
 from dtfelib import config
 from dtfelib import figures as style
 from dtfelib import lamina
-from dtfelib.cli import make_parser, sim_dir
+from dtfelib.cli import add_series_arg, grids_read, make_parser, no_grids, use_snaps
 from dtfelib.cli import run_series, report_series
 
-OUTPUT_DIR = config.figures_path('ellipses')
+OUTPUT_DIR = config.figures_path('ellipses', config.SIMULATION)
 
 def plot_slice(t, contrast_slice, slice_dim, redshift, sim, path, sections=False):
     """The contrast in one slice with the deep voids' centres, or with the 'sections' of their ellipsoids."""
@@ -45,26 +45,23 @@ def process_single_snapshot(snapshot, redshift, args):
                                  sections=True, say=print)
         fl = lamina.read_table(t['@fields'])
         redshift = t['@redshift']
-        print(f"  Deep voids (delta < {config.DEEP_VOID_THRESHOLD}): {t['@n_deep']} / {t['@n_catalogue']} "
-              f"({t['@n_ellipsoids']} drawn as ellipsoids)")
+        print(f"  {t['@n_deep']} of {t['@n_catalogue']} voids are deep (delta < {config.DEEP_VOID_THRESHOLD}), "
+              f"{t['@n_ellipsoids']} drawn as ellipsoids")
 
         for slice_dim, slice_name in enumerate(('YZ', 'XZ', 'XY')):
-            print(f"  Processing {slice_name} plane (slice_dim={slice_dim})")
             plane_output_dir = output_dir / slice_name
             plane_output_dir.mkdir(parents=True, exist_ok=True)
             contrast_slice = np.asarray(fl[f'delta_slice{slice_dim}'], dtype=np.float32)
-            print(f"    Found {len(t[f'marks{slice_dim}'])} voids in {slice_name} plane")
-            print(f"    Creating plots for {slice_name} plane")
 
             stem = f"void_analysis_z{redshift:.2f}_snap{snapshot}"
             plot_slice(t, contrast_slice, slice_dim, redshift, args.sim, plane_output_dir / f"{stem}_basic.png")
             plot_slice(t, contrast_slice, slice_dim, redshift, args.sim, plane_output_dir / f"{stem}_ellipses.png", sections=True)
-            print(f"  Ellipsoid sections drawn: {len(t[f'ellipses{slice_dim}'])} ({len(set(t[f'ellipse_rows{slice_dim}']))} voids)")
+            print(f"  {slice_name}: {len(t[f'marks{slice_dim}'])} voids, ellipsoids of {len(set(t[f'ellipse_rows{slice_dim}']))}")
 
         return True
 
     except FileNotFoundError:
-        print(f"  skipping snapshot {snapshot} (no {args.method} fields)")
+        print(f"  snapshot {snapshot}: {no_grids(args.method)}, left out")
         return False
     except Exception as e:
         print(f"  Error: {e}")
@@ -73,17 +70,16 @@ def process_single_snapshot(snapshot, redshift, args):
 
 def main():
 
-    parser = make_parser("3D void shapes: deep-void minima and their ellipsoids' sections on delta contour slices.",
+    parser = make_parser("Deep voids and their ellipsoids on slices of the density.",
                          snap_default=None,      # series script: default is the WHOLE snapshot series
-                         snap_help="process only this snapshot (default: all snapshots in the series)")
+                         snap_help="only this snapshot (default: all)")
+    add_series_arg(parser)
     args = parser.parse_args()
+    use_snaps(args)
+    global OUTPUT_DIR
+    OUTPUT_DIR = config.figures_path('ellipses', args.sim, grids_read(args))
     style.apply()
 
-    print("Starting 3D void shape analysis")
-    print(f"Data directory: {sim_dir(args.sim, args.data_root)} (method: {args.method})")
-    print(f"Output directory: {OUTPUT_DIR}/void_shapes_sigma{config.SMOOTHING_SIGMA_CELLS}")
-    print(f"Smoothing sigma: {config.SMOOTHING_SIGMA_CELLS}")
-    print(f"Footprint size: {config.FOOTPRINT_SIZE}")
 
     if args.snap is None:
         sorted_snapshots = sorted(config.SNAPSHOT_TO_REDSHIFT.items(), key=lambda x: x[1], reverse=True)
@@ -92,7 +88,6 @@ def main():
         z = config.get_redshift(key)
         sorted_snapshots = [(key, z if z is not None else float('nan'))]
 
-    print(f"Processing {len(sorted_snapshots)} snapshots")
 
     Path(OUTPUT_DIR).mkdir(parents=True, exist_ok=True)
 
@@ -101,7 +96,6 @@ def main():
     successful_count = len(sorted_snapshots) - len(failed_snapshots)
     report_series(successful_count, len(sorted_snapshots), failed_snapshots)
 
-    print(f"Total plots generated: {successful_count * 6}")
     print(f"Output saved to: {OUTPUT_DIR}/void_shapes_sigma{config.SMOOTHING_SIGMA_CELLS}/")
 
 

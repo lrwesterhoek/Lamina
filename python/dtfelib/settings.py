@@ -32,19 +32,17 @@ def set_smoothing(cells: float | None = None, mpc: float | None = None) -> float
 def add_smoothing_mpc_arg(parser: argparse.ArgumentParser) -> argparse.ArgumentParser:
     """The void scripts' --smooth-mpc (beside make_parser's --smooth in cells)."""
     parser.add_argument("--smooth-mpc", type=float, default=0.0, metavar="MPC",
-                        help="the void catalogue's smoothing length in Mpc, the same physical scale in every box (the "
-                             "minima footprint follows); instead of --smooth in cells (also: LAMINA_SMOOTH_MPC)")
+                        help="the voids' smoothing in Mpc, instead of cells")
 
 
-def apply_smoothing_args(args: argparse.Namespace, tag: str = "pipeline") -> float:
+def apply_smoothing_args(args: argparse.Namespace) -> float:
     """A void script's --smooth (cells) or --smooth-mpc into set_smoothing, said when it changes anything."""
     cells, mpc = getattr(args, "smooth", 0.0) or 0.0, getattr(args, "smooth_mpc", 0.0) or 0.0
     if cells > 0 and mpc > 0:
         raise SystemExit("give --smooth (cells) or --smooth-mpc, not both")
     if cells > 0 or mpc > 0:
         set_smoothing(cells=cells or None, mpc=mpc or None)
-        print(f"[{tag}] smoothing: {config.SMOOTHING_SIGMA_CELLS:g} cells = {config.SMOOTHING_SIGMA_MPC:.3g} Mpc, "
-              f"footprint {config.FOOTPRINT_SIZE} (cache namespace {_param_hash()})")
+        print(f"smoothing: {config.SMOOTHING_SIGMA_CELLS:g} cells = {config.SMOOTHING_SIGMA_MPC:.3g} Mpc")
     return config.SMOOTHING_SIGMA_CELLS
 
 
@@ -146,6 +144,11 @@ def canonical_snapshot_id(snap: int | str) -> str:
     """'99', 99, '099' -> '099' (config.SNAPSHOT_TO_REDSHIFT's keys); other text unchanged."""
     s = str(snap)
     return f"{int(s):03d}" if s.isdigit() else s
+
+
+def limits_name(sim: str, method: str | None = "auto", prefix: str | None = None) -> str:
+    """The 'sim' of the limits below for grids asked for by name (standard DTFE's, a --prefix): kept apart from the usual."""
+    return f"{sim}_{str(prefix).rstrip('.')}" if prefix else f"{sim}_dtfe" if method == "dtfe" else sim
 
 
 def record_limits(updates: dict | None, canonical=None, sim: str | None = None) -> tuple:

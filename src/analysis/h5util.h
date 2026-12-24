@@ -3,6 +3,7 @@
 // read and written as a block.
 #pragma once
 #include <cstdint>
+#include <mutex>
 #include <optional>
 #include <stdexcept>
 #include <string>
@@ -11,6 +12,21 @@
 #include <hdf5.h>
 
 namespace lamina::h5 {
+
+// One thread in HDF5 at a time: its library is not thread-safe unless built so (Homebrew's is not), and the app reads
+// headers and catalogues while its workers read particles. Every function here takes it; code that calls HDF5 itself
+// holds one meanwhile.
+class Gate {
+public:
+    Gate() : lock_(mutex()) {}
+
+private:
+    static std::recursive_mutex& mutex() {
+        static std::recursive_mutex* const m = new std::recursive_mutex;     // (never destroyed: workers may outlive main)
+        return *m;
+    }
+    std::lock_guard<std::recursive_mutex> lock_;
+};
 
 // The words of the HDF5 error stack: "<what the call failed to do> (<the innermost reason>)"; the stack is cleared.
 std::string error_text();

@@ -54,9 +54,9 @@ std::vector<double> ladder(double anchor, double step, double lo, double hi, int
 
 std::string why_not(const std::string& field, const std::string& cmap, bool /*compare*/) {
     if (field == "hidden_streams" || field == "caustic" || field == "caustic_class")
-        return "No contours on a class map (caustic flags): its colours are classes";
+        return "No contours of this field: choose another";
     if (cmap == "tab10")
-        return "No contours with a colour map of discrete colours (" + cmap + "): choose a continuous one";
+        return "No contours with " + cmap + ": choose a continuous colour map";
     return "";
 }
 
@@ -1171,27 +1171,6 @@ std::vector<std::vector<Polyline>> image_lines(const MapLines& lines, double sca
     return out;
 }
 
-std::string describe(const MapLines* lines) {
-    if (!lines) return "";
-    auto num = [](double v) {
-        char b[64];
-        std::snprintf(b, sizeof b, "%.4g", v);
-        return std::string(b);
-    };
-    const size_t n = lines->levels.size();
-    const std::string unit = lines->log ? "in log₁₀ " : "";
-    const std::string head = std::to_string(n) + " contour line" + (n != 1 ? "s" : "") + " at the values marked on the bar";
-    if (lines->field == "streams" && !lines->compare)
-        return head + ": the even stream counts (each the edge between n − 1 and n + 1 streams)";
-    if (lines->plan.mean)
-        return head + ": every " + num(lines->plan.below) + " " + unit + "below the mean ρ/ρ̄ = 1, the mean "
-               "itself, every " + num(lines->plan.above) + " " + unit + "above it";
-    std::string s = head + ": every " + num(lines->plan.step) + " " + unit + "from " + num(lines->values.front()) +
-                    " to " + num(lines->values.back());
-    for (size_t p = 0; (p = s.find("  ", p)) != std::string::npos; p++) s.replace(p, 2, " ");   // str.replace: one pass
-    return s;
-}
-
 // ------------------------------------------------------------------------------------- the 3D volume's shells
 std::string shell_side(const std::string& field, const std::string& scalar_dataset) {
     if (field == "density") return "below";
@@ -1278,22 +1257,6 @@ std::optional<ShellPlan> shell_plan(const std::string& field, const std::string&
         out.alpha.push_back(kShellAlphaNear + (kShellAlphaDeep - kShellAlphaNear) * t);
     }
     return out;
-}
-
-std::string describe_shells(const ShellPlan* s) {
-    if (!s || s->levels.empty()) return "";
-    const size_t n = s->levels.size();
-    std::string vals;
-    for (double v : s->values) {
-        char b[32];
-        std::snprintf(b, sizeof b, "%.2g", v);
-        vals += (vals.empty() ? "" : ", ") + std::string(b);
-    }
-    const std::string name = s->field == "density" ? "ρ/ρ̄" : "value";
-    const std::string where = s->side == "below" ? " where the volume is clear" : " around the field's maxima";
-    return std::to_string(n) + " contour shell" + (n != 1 ? "s" : "") + where + ", at " + name + " = " + vals +
-           " (the key at the top left): surfaces where the rays cross those values, lit by the field's gradient; "
-           "lower the opacity to see them past the walls in front";
 }
 
 }  // namespace lamina::explore::contours

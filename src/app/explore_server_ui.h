@@ -1,7 +1,7 @@
 // The Explore tab's tessellation server (tests/reference/gui/explore_server.py ServerWorker + ServerMixin): the Zoom tab's
-// Source group (the output's snapshot and initial conditions, the folder the tessellation is kept in, one line on it and
-// one button: Build tessellation / Load / Unload / Cancel) and the query server on its own thread, which answers a
-// click on the map (the streams at that point) and point values over a dragged region (the point zoom, choice 34).
+// Tessellation group, closed until it is needed (the output's snapshot and initial conditions, one line on the tessellation
+// and one button: Build / Load / Unload / Cancel, none where a click on the map or a zoom loads it by itself) and the query server on its own thread, which answers a click on
+// the map (the streams at that point) and point values over a dragged region (the point zoom, choice 34).
 // The window never says 'server': it says what is loaded, the tessellation.
 #pragma once
 #include <QObject>
@@ -22,8 +22,8 @@
 
 #include "../analysis/explore_server.h"
 
+class QFormLayout;
 class QLabel;
-class QLineEdit;
 class QPushButton;
 class QTimer;
 class QToolButton;
@@ -32,29 +32,45 @@ class QWidget;
 
 namespace lamina::app {
 
+class Collapsible;
 class ElidedLabel;
 
 class ServerPanel : public QObject {
 public:
-    // the Source group goes on 'page'; 'repo' where the DTFE binaries are, 'data_root' the data folder (the ICs)
+    // the Tessellation group goes on 'page'; 'repo' where the DTFE binaries are, 'data_root' the data folder (the ICs)
     ServerPanel(QVBoxLayout* page, QWidget* owner, std::string repo, std::function<std::string()> data_root);
     ~ServerPanel() override;
 
-    void set_output(std::shared_ptr<const explore::OutputSet> o);   // the output shown: the Source group redrawn
+    void set_output(std::shared_ptr<const explore::OutputSet> o);   // the output shown: the group redrawn
+    void refresh();                          // ... again: its tessellation may have been made elsewhere
     std::string phase() const;               // 'starting', 'running' or 'stopped'
     bool running_for(const explore::OutputSet* o) const;
     // 'then()' once output o's tessellation is loaded: at once when it is, after the load when it is loading or can load
     // without asking (built already, or a small snapshot: the load starts here); false when it must be built first
     bool load_then(std::shared_ptr<const explore::OutputSet> o, std::function<void()> then);
-    // why 'o' has no tessellation to answer from ('' when Build tessellation would make one)
+    // why 'o' has no tessellation to answer from ('' when Build would make one)
     std::string why_not(const explore::OutputSet& o);
+    // what its button does first where nothing loads by itself: "build" or "load"
+    std::string to_do(const explore::OutputSet& o) const;
+    void open_group();                       // the group is needed: its files or its button
+    void need();                             // ... where the output shown does not load its tessellation by itself
     int n_partitions() const;                // the loaded tessellation's split (an exact zoom reuses its cache); 0: none
-    // the tessellation folder this panel uses for output o: the loaded one's, else the folder typed there or the
-    // roomier disk a load moved it to ('' = the default beside the data, which an exact zoom finds the same way)
-    std::string cache_dir_for(const explore::OutputSet& o) const;
+    // what an exact zoom of o takes from here: its files and folders, and the loaded tessellation's split
+    explore::PlanOptions plan_options(const explore::OutputSet& o) const;
+    // the snapshot and the initial conditions chosen by hand for the output shown, and the ones chosen for 'o' ('' none)
+    void set_snapshot(const std::string& path);
+    void set_ics(const std::string& path);
+    std::pair<std::string, std::string> chosen(const explore::OutputSet& o) const;
+    // the files chosen by hand and the disks builds went to, in the next session again
+    boost::json::object state() const;
+    void restore_state(const boost::json::object& d);
+    void cancel_load();                      // a build or a load going ends (nothing when none is)
     std::string state_text() const;
-    std::string button_text() const;
-    QWidget* widget(const std::string& name) const;   // tests: snapshot, ics, cache, button, state
+    std::string button_text() const;                     // '' while it has no button
+    bool group_open() const;
+    std::string snapshot_path() const;                   // the Snapshot row's file ('' not found), the Initial conditions row
+    std::string ics_text() const { return ics_text_; }
+    QWidget* widget(const std::string& name) const;   // tests: snapshot, ics, button, state, group
 
     // requests to the loaded tessellation (answers on this thread)
     void query(std::vector<double> x, std::function<void(std::shared_ptr<PointFields>)> answered);
@@ -70,16 +86,19 @@ public:
     std::function<void(const std::string&)> failed;     // a request or a load failed (its one-line reason)
     std::function<void()> started;           // a load finished
     std::function<void()> stopped;           // unloaded (or its process ended)
+    std::function<void()> files_changed;     // the output shown has another snapshot or other ICs, chosen by hand
     std::function<void()> on_load_start;     // a load starts (point zooms from an earlier load are dropped)
-    std::function<bool(const std::string&, const std::string&)> confirm_heavy;   // beside a DTFE run (title, text)
-    std::function<bool(const std::string&)> confirm_build;   // a split build's question (default a dialog)
 
 private:
     explore::ServerPlan plan(const explore::OutputSet& o) const;
-    TessState tess(const explore::ServerPlan& p);
+    std::pair<std::string, std::string> files(const explore::OutputSet& o) const;   // the snapshot and ICs it is read from
+    // the settings' folders, or the roomier disk an earlier build of this snapshot went to
+    explore::TessFolders folders_for(const std::string& snapshot) const;
+    void rechosen(const std::pair<std::string, std::string>& had);
     void start(bool confirm);
     void button();
-    void refresh();
+    void unload();
+    void say(const std::string& text);       // the group's line, also beside its title while it is closed
     void set_note(const std::string& text);
     void poll_build();
     void on_started(const std::string& info);
@@ -89,29 +108,31 @@ private:
                            const std::function<void(const std::string&)>& fail = nullptr);
     void post(std::function<void()> job);
     void loop();
+    void release();
     void choose_snapshot();
     void choose_ics();
-    void browse_cache();
     static bool same(const explore::OutputSet* a, const explore::OutputSet* b);
 
     QWidget* owner_;
     std::string repo_;
     std::function<std::string()> data_root_;
     ElidedLabel *snapshot_ = nullptr, *ics_ = nullptr;
+    QFormLayout* form_ = nullptr;
+    Collapsible* group_ = nullptr;
     QWidget* ics_row_ = nullptr;
     QToolButton* ics_btn_ = nullptr;
-    QLineEdit* cache_ = nullptr;
     QLabel* state_ = nullptr;
     QPushButton* btn_ = nullptr;
     QTimer* build_timer_ = nullptr;
 
     std::shared_ptr<const explore::OutputSet> current_, server_output_;
-    std::map<std::string, std::string> snapshots_, ics_by_;   // chosen by hand: output root -> snapshot; sim -> ICs
-    bool cache_user_set_ = false, starting_ = false, running_ = false, build_ready_ = false, flat_ = false;
-    std::string info_, log_path_, note_, note_for_, server_cache_;
+    std::pair<std::string, std::string> server_files_;        // the snapshot and ICs the server's tessellation is of
+    // chosen by hand (files_key, ics_key); and snapshot -> the folder on another disk its build went to
+    std::map<std::string, std::string> snapshots_, ics_by_, moved_;
+    bool starting_ = false, running_ = false, build_ready_ = false;
+    std::string info_, ics_text_, log_path_, note_, note_for_, server_cache_;
     std::chrono::steady_clock::time_point build_t0_;
     std::vector<std::pair<std::shared_ptr<const explore::OutputSet>, std::function<void()>>> after_load_;
-    std::map<std::string, TessState> tess_memo_;
     std::atomic<int> parts_{0};
 
     // the server's own thread: it alone touches est_

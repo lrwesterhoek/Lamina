@@ -13,6 +13,8 @@
 
 #include <boost/json.hpp>
 
+#include "../gb_units.h"
+
 namespace lamina {
 
 namespace json = boost::json;
@@ -42,6 +44,16 @@ std::string legacy_cache_dir();
 // LAMINA_NO_VALUE_MEMORY=1: neither. A file that is not there: nullopt, read() not called.
 std::optional<double> remembered_value(const std::string& file, const std::string& what,
                                        const std::function<std::optional<double>()>& read);
+// While one lives, remembered_value reads no file on this thread (HDF5 is for one thread at a time): what is not
+// remembered yet is nullopt, and missed() is true.
+class RememberedOnly {
+public:
+    RememberedOnly();
+    ~RememberedOnly();
+    RememberedOnly(const RememberedOnly&) = delete;
+    RememberedOnly& operator=(const RememberedOnly&) = delete;
+    bool missed() const;
+};
 
 // (size, mtime in ns) of a file; size -1 when it cannot be read.
 struct FileStamp {
@@ -86,17 +98,27 @@ void full_flush(int fd);
 void full_flush(FILE* f);
 void full_flush_path(const std::string& path);           // a file or a folder, opened read-only
 
-// 12.3 GB, 1 h 05 min / 3 min 07 s / 12 s
-std::string gb_text(double bytes);
+// 1 h 05 min / 3 min 07 s / 12 s
 std::string duration_text(double seconds);
 std::string fmt_g(double v, int digits = 6);             // printf %.<digits>g
 std::string now_text();                                  // 2026-12-15 01:02:03 (local)
 
+// (free_memory.h; sizes in words: gb::memory and gb::disk of gb_units.h)
 double available_memory_bytes();                         // what the other programs leave free now (0: unknown)
 double physical_memory_bytes();                          // physical memory, or a batch job's or container's smaller limit
 int usable_threads();   // the hardware threads, at most the CPUs a batch job or container allows (machine_limits.h)
 double disk_free_bytes(const std::string& path);         // free bytes of the file system holding 'path'
+// what a run's optional files (the fast-read copies, a kept tessellation) leave free of their disk: this many bytes, no
+// share of it (15% of a 4 TB disk refused every tessellation with 350 GB free)
+inline constexpr double kKeepFreeBytes = 100e9;
+std::string keep_free_gb();                             // the same as 'lamina bricks --keep-free-gb' takes it
+double keep_free_bytes(const std::string& folder);      // of that folder's disk (LAMINA_KEEP_TESS_FREE: a share of it, for tests)
 std::string nearest_folder(const std::string& path);     // 'path', or the nearest folder above it that is there
+bool same_disk(const std::string& a, const std::string& b);     // (of a path not there yet: its nearest folder's)
+
+// where a partitioned run with the output root 'out' keeps its checkpoint, the one that '--resume' reads: beside it, or in
+// its '--scratch-dir'
+std::string checkpoint_dir(std::string out, std::string scratch);
 
 // HDF5: an attribute of a group of a file (all its values as double; nullopt when absent or unreadable), without
 // HDF5's error printing.

@@ -253,6 +253,29 @@ static void noInitialPositions(User_options const &u)
 #include "io/particle_store.cc"    // psOpenParticleStore: a partitioned run's particles kept on disk by partition
 
 
+void planInputHeader(User_options *userOptions)
+{
+    User_options &u = *userOptions;
+#ifdef HDF5
+    if ( u.poisson == 0 and sniffGadgetBinaryInput( u.inputFilename, u.inputFileType, u.verboseLevel ) == 105 )
+    {
+        Gadget_header header;
+        size_t N = 0;
+        HDF5_gadgetCounts( u.inputFilename, userOptions, &header, &N );
+        HDF5_checkGadgetSelection( userOptions, N );
+        if ( u.MpcValue != Real(1.) )
+            for (size_t i = 0; i < u.boxCoordinates.size(); ++i) u.boxCoordinates[i] /= u.MpcValue;
+        if ( u.randomSample >= Real(0.) ) N = size_t( double( N ) * double( u.randomSample ) );
+        if ( u.averageDensity < Real(0.) ) u.averageDensity = Real(1.);   // (not the plan's)
+        u.psPresetN = N;
+        u.tunePlanOnly = true;
+        return;
+    }
+#endif
+    throwError( "'--auto-tune-plan' needs an HDF5 snapshot ('--input-format 105'): '--auto-tune-report' reads the particles." );
+}
+
+
 // Read the particle data used for the DTFE computation.
 void readInputData(std::vector<Particle_data> *p,
                    std::vector<Sample_point> *samplingCoordinates,
@@ -314,14 +337,7 @@ void readInputData(std::vector<Particle_data> *p,
         for (size_t i=0; i<noParticles2*NO_DIM; ++i)
             lagPos[i] /= userOptions->MpcValue;
     }
-    // the snapshot's dataset was used although an IC file was named (the header names it): say that the file was not
-    // read. Its own test, not the rescale's: it prints under any '--mpc-unit'.
-    if ( readData._lagrangianPositionPopulated and not userOptions->lagrangianInputFilename.empty() )
-    {
-        MESSAGE::Message message( userOptions->verboseLevel );
-        message << "\t Lagrangian positions: the snapshot's 'InitialCoordinates'; '" << userOptions->lagrangianInputFilename
-                << "' (--ps-lagrangian-input) was not read\n" << MESSAGE::Flush;
-    }
+    userOptions->sayInitialPositions( readData._lagrangianPositionPopulated );
 
     // otherwise read from a separate IC file, matching by particle ID
     if ( not readData._lagrangianPositionPopulated and not ( userOptions->psLatticeIds and userOptions->lagrangianInputFilename.empty() ) )
@@ -527,6 +543,10 @@ void readInputData(std::vector<Particle_data> *p,
     checkFinitePositions( readData.lagrangianPosition(), readData.noParticles(), "Lagrangian (initial) position",
                           userOptions->lagrangianInputFilename.empty() ? filename : userOptions->lagrangianInputFilename );
 #endif
+
+    if ( userOptions->verboseLevel==1 and userOptions->inputFileType!=101 and userOptions->inputFileType!=105 )   // (those say it as they start)
+        MESSAGE::Message( MESSAGE::brief( userOptions->verboseLevel ) )
+                << "Read " << readData.noParticles() << " particles from '" << filename << "'\n" << MESSAGE::Flush;
 
     // store particles (and any user-given sampling coordinates) in the output lists
     readData.transferData( p, samplingCoordinates );
@@ -880,6 +900,15 @@ std::vector<OutputPlanFile> outputPlan(User_options const &userOptions)
         plan.push_back( f );
     };
 
+#ifdef PHASE_SPACE
+    if ( userOptions.psAnnihilation )   // (dtfe/ps_annihilation_run.cc writes these two and nothing else)
+    {
+        grid( "annihilation", true );
+        grid( "annihilation_same", true );
+        return plan;
+    }
+#endif
+
     Field u = userOptions.uField, a = userOptions.aField;
     bool const otherMethod = userOptions.NGP or userOptions.CIC or userOptions.TSC or userOptions.PCS or userOptions.SPH
                              or userOptions.Voronoi;
@@ -924,7 +953,7 @@ std::vector<OutputPlanFile> outputPlan(User_options const &userOptions)
         // each grid pass exports its stream count and hidden-stream flags (pass_close.cc psExportStreams)
         bool const uPass = u.selected(), aPass = a.selected();
         both( "streams", uPass, aPass );
-        if ( not userOptions.psNoDiagnostics ) both( "hidden_streams", uPass, aPass );
+        if ( not userOptions.psNoDiagnostics and not userOptions.psPointValues ) both( "hidden_streams", uPass, aPass );
 
         // the '_a' pass's face sums and what the normalization makes of them (Quantities::psFaceGradientBegin; the
         // twins: DTFE_setup's mask)
@@ -944,7 +973,7 @@ std::vector<OutputPlanFile> outputPlan(User_options const &userOptions)
         if ( userOptions.psExactDeposit and ( uPass or aPass ) and userOptions.psTetTouchOut() ) grid( "tet_touch", false );
         if ( userOptions.psCaustics and ( uPass or aPass ) )
         {
-            grid( "caustic_class", false, false, "written only where the deposit finds caustic strata" );
+            if ( not userOptions.psPointValues ) grid( "caustic_class", false, false, "written only where the deposit finds caustic strata" );
             if ( not userOptions.psNoDiagnostics ) grid( "caustic", false );
         }
 
@@ -976,11 +1005,14 @@ std::vector<OutputPlanFile> outputPlan(User_options const &userOptions)
     (void)otherMethod;
 #endif
 
-    // the point evaluation's raw files (ps_point_eval.cc psPointEvalWriteOutputs; float64 unless named)
-    if ( not userOptions.psSamplePointsFile.empty() )
+    // the point evaluation's raw files (ps_point_eval.cc psPointEvalWriteOutputs; float64 unless named), of a slice that
+    // does not exist yet too (auto_tune.cc)
+    double const pointsToCome = Env::real( "LAMINA_AUTO_PTS_N", -1. );
+    if ( not userOptions.psSamplePointsFile.empty() or pointsToCome > 0. )
     {
         bool pointsExact = true;
-        uint64_t const n = outputPlanSamplePoints( userOptions.psSamplePointsFile, pointsExact );
+        uint64_t const n = userOptions.psSamplePointsFile.empty() ? uint64_t(pointsToCome)
+                                                                  : outputPlanSamplePoints( userOptions.psSamplePointsFile, pointsExact );
         auto points = [&](char const *suffix, size_t const values, size_t const item, uint64_t const count,
                           bool const sure = true, std::string const &why = "")
         {
@@ -1001,7 +1033,7 @@ std::vector<OutputPlanFile> outputPlan(User_options const &userOptions)
         if ( userOptions.psCaustics ) points( ".pts_caustic", 1, sizeof(int32_t), n );
 #endif
         if ( userOptions.psPtsDenGrad ) points( ".pts_denGrad", NO_DIM, sizeof(double), n );
-        if ( userOptions.psPtsVelGrad ) points( ".pts_velGrad", size_t(NO_DIM) * NO_DIM, sizeof(double), n );
+        if ( userOptions.psPtsVelGrad or Env::flag( "LAMINA_AUTO_PTS_VEL_GRAD" ) ) points( ".pts_velGrad", size_t(NO_DIM) * NO_DIM, sizeof(double), n );
         if ( userOptions.psPtsScalar ) points( ".pts_scalar", noScalarComp, sizeof(double), n );
         if ( userOptions.psPerStream )
         {

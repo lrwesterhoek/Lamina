@@ -21,4 +21,7 @@ inline const TwinPreset* twin_preset(const std::string& name) {
     return nullptr;
 }
 
+// a box set's density grid, cells per axis, for boxes of this many particles per axis
+inline int set_grid(int particles) { return particles > 400 ? 1024 : particles > 200 ? 512 : 256; }
+
 }  // namespace lamina

@@ -11,7 +11,9 @@
 #include "cli.h"
 
 #include "pointstack.h"
+#include "run_times.h"
 #include "tools.h"
+#include "../gb_units.h"
 
 namespace fs = std::filesystem;
 
@@ -23,9 +25,9 @@ int run_columns(int argc, char** argv) {
     double memory = 2.0;
     bool force = false, check = false;
     po::options_description opts("lamina columns <stack folder> [options]\n\n"
-                                 "Write the column copy of a slice stack's fields ('<file>.cols', the field in (nu, slices, "
-                                 "nv) order), so planes through the stack along its other two axes read fast. As big as "
-                                 "the fields it copies.\n\nOptions");
+                                 "A second copy of a stack's fields, for fast slices along its other two axes. It is as large "
+                                 "as the fields it copies.\n\n"
+                                 "Options");
     opts.add_options()("help,h", "this help")
         ("fields", po::value(&fields)->multitoken(), "the fields to copy (default: all the stack holds)")
         ("memory", po::value(&memory), "GB of slices held at a time (default 2)")
@@ -63,14 +65,10 @@ int run_columns(int argc, char** argv) {
         const double free = disk_free_bytes(st.path);
         std::cout << st.describe() << "\n" << written << " of " << st.slices << " slices written" << std::endl;
         for (const auto& n : names) {
-            char b[64];
-            std::snprintf(b, sizeof b, "%.1f", double(stack_field_bytes(n, st.slices, st.nv, st.nu)) / 1e9);
             std::cout << "  " << n << ": " << (st.columns_ready(n) ? "current column copy" : "no current column copy") << ", "
-                      << b << " GB" << std::endl;
+                      << gb::disk(double(stack_field_bytes(n, st.slices, st.nv, st.nu))) << std::endl;
         }
-        char b[128];
-        std::snprintf(b, sizeof b, "to write: %.1f GB; free on the disk: %.1f GB", need / 1e9, free / 1e9);
-        std::cout << b << std::endl;
+        std::cout << "to write: " << gb::disk(need) << "; free on the disk: " << gb::disk(free) << std::endl;
         if (check || need == 0) return 0;
         if (need > free - 5e9) {
             std::cerr << "not enough free space (keeping 5 GB free); copy fewer fields with --fields" << std::endl;
@@ -81,7 +79,7 @@ int run_columns(int argc, char** argv) {
                       << " slices are written; run this again when the stack is finished" << std::endl;
         const auto t0 = std::chrono::steady_clock::now();
         auto last = std::chrono::steady_clock::time_point{};
-        const auto took = write_columns(st.path, names, memory * 1e9, [&](const std::string& msg) {
+        const auto took = write_columns(st.path, names, memory * gb::kMemory, [&](const std::string& msg) {
             const auto now = std::chrono::steady_clock::now();
             if (std::chrono::duration<double>(now - last).count() > 10) {
                 last = now;
@@ -89,12 +87,18 @@ int run_columns(int argc, char** argv) {
             }
         }, force);
         for (const auto& [n, s] : took) {
+            char b[128];
             std::snprintf(b, sizeof b, "  %s: %.0f s", n.c_str(), s);
             std::cout << b << std::endl;
         }
-        std::snprintf(b, sizeof b, "done in %.0f s",
-                      std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count());
+        char b[64];
+        times::Timing t;
+        t.seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+        std::snprintf(b, sizeof b, "done in %.0f s", t.seconds);
         std::cout << b << std::endl;
+        t.kind = "column copy", t.engine = "CPU", t.fields = names, t.peak_gb = times::own_peak_gb();
+        t.cells = double(st.slices) * double(st.nv) * double(st.nu);
+        times::record(t);
     } catch (const std::exception& e) {
         std::cerr << "lamina columns: " << e.what() << std::endl;
         return 1;

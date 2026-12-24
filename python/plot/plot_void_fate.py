@@ -4,7 +4,6 @@ per-void table and the npz."""
 
 import _bootstrap  # noqa: F401  (puts python/ on sys.path)
 import os
-import sys
 import tempfile
 import time
 from pathlib import Path
@@ -14,7 +13,7 @@ import numpy as np
 from dtfelib import config
 from dtfelib import settings
 from dtfelib import lamina
-from dtfelib.cli import make_parser, use_data_root, snapshot_ladder, add_snaps_arg, add_out_arg
+from dtfelib.cli import make_parser, use_data_root, snapshot_ladder, no_grids, add_snaps_arg, add_out_arg
 from dtfelib import figures as style
 
 FIGURE_ROOT = Path(config.figures_path("void_fate"))
@@ -28,17 +27,6 @@ CLASSES = ("survive", "merge", "split", "vanish", "unresolved")     # lamina fat
 CLASS_CODE = {c: i for i, c in enumerate(CLASSES)}
 LINK_VERSION = 2         # descendants from the whole pool (lagrangian.LINK_VERSION's meaning)
 REF_SNAP = 33            # z = 2: the start of the direct link to the last snapshot (--ref-snap)
-
-
-def peak_rss_gb() -> float:
-    """This process's peak resident memory (ru_maxrss: bytes on macOS, kB on Linux; psutil's peak working set on
-    Windows, which has no resource module)."""
-    if sys.platform == "win32":
-        import psutil
-        return getattr(psutil.Process().memory_info(), "peak_wset", 0) / (1 << 30)
-    import resource
-    r = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
-    return r / (1 << 30) if sys.platform == "darwin" else r / (1 << 20)
 
 
 def name_tag(method, prefix) -> str:
@@ -109,13 +97,13 @@ def fate_table(sim, snaps, args, work, log=print) -> dict:
     paths, est = [], []
     for s in sorted(snaps):
         if not lamina.has_grids(sim, s, args.method, args.prefix, args.data_root):
-            log(f"  snap {s:3d}: left out (no {args.method} grids)")
+            log(f"  snapshot {s:03d}: {no_grids(args.method)}, left out")
             continue
         a = lamina.output_args(sim, s, args.method, args.prefix, args.data_root)
         paths.append(a[0])
         est = a[1:]
     if len(paths) < 2:
-        raise SystemExit(f"fewer than two snapshots of {sim} with field grids: nothing to link")
+        raise SystemExit(f"{sim}: fewer than two snapshots with grids")
     path = Path(work) / "fate.h5"
     chunk = os.environ.get("LAMINA_FATE_CHUNK")
     lamina.run("fate", *paths, *est, "-o", path, "--ref-snap", int(args.ref_snap),
@@ -199,21 +187,17 @@ def plot_census(intervals, direct, chain, args, path):
 
 
 def main(argv=None):
-    parser = make_parser("Fate census of the voids: link every snapshot's distinct resolved voids to every void of "
-                         "the next snapshot by their member particles (survive, merge, unresolved, split, vanish).")
-    add_snaps_arg(parser, nargs="+", help="snapshots to link, in time order (default: every snapshot of the ladder with "
-                                          "a combined snapshot file and field grids)")
+    parser = make_parser("Which voids survive, merge, split or vanish between snapshots.")
+    add_snaps_arg(parser, nargs="+", help="the snapshots (default: all with grids)")
     parser.add_argument("--ref-snap", type=int, default=REF_SNAP,
-                        help=f"also link this snapshot directly to the last one (default {REF_SNAP}, z = 2)")
+                        help=f"also link this snapshot directly to the last one (default {REF_SNAP})")
     parser.add_argument("--exclusive", action="store_true",
-                        help="give a particle inside several voids' spheres to the one whose centre is nearest in "
-                             "units of its R_v (a partition of the matter: overlapping high-z voids then cannot both "
-                             "pass half their matter to one descendant); files tagged '_exclusive'")
-    add_out_arg(parser, help="write the figure, table and npz into this folder instead")
+                        help="each particle in one void: the nearest")
+    add_out_arg(parser, help="output folder")
     settings.add_smoothing_mpc_arg(parser)
     args = parser.parse_args(argv)
     style.apply()
-    settings.apply_smoothing_args(args, "void-fate")
+    settings.apply_smoothing_args(args)
     use_data_root(args.data_root)
     ladder = args.snaps or snapshot_ladder(args.sim)
     with tempfile.TemporaryDirectory(prefix="fate_") as work:
@@ -225,15 +209,14 @@ def main(argv=None):
     intervals, direct, chain = census_of(t)
     for iv in intervals:
         cc = class_counts(iv["fate"])
-        print(f"  z {iv['z_a']:5.2f} -> {iv['z_b']:5.2f} (snap {iv['snap_a']:3d} -> {iv['snap_b']:3d}): "
+        print(f"  z {iv['z_a']:5.2f} -> {iv['z_b']:5.2f} (snapshot {iv['snap_a']:03d} -> {iv['snap_b']:03d}): "
               f"{iv['rows'].size:4d} voids: " + "  ".join(f"{c} {cc[c]}" for c in CLASSES) + _vanish_note(iv["fate"]))
     last = int(t["snaps"][-1])
     for s, fr, nn, iv in zip(chain["snaps"], chain["frac"], chain["n"], intervals):
-        print(f"  voids of snap {s:3d} (z={iv['z_a']:5.2f}) with a followed main-descendant chain to snap {last}: "
-              f"{fr:.3f} of {nn}")
+        print(f"  voids of snapshot {s:03d} (z={iv['z_a']:5.2f}) followed to snapshot {last}: {fr:.3f} of {nn}")
     if direct is not None:
         cc = class_counts(direct["fate"])
-        print(f"  direct link snap {direct['snap_a']} -> {direct['snap_b']}: " + "  ".join(f"{c} {cc[c]}" for c in CLASSES))
+        print(f"  direct link {direct['snap_a']:03d} -> {direct['snap_b']:03d}: " + "  ".join(f"{c} {cc[c]}" for c in CLASSES))
 
     tag_out = tag + ("_exclusive" if args.exclusive else "")
     outdir = args.out or (FIGURE_ROOT / args.sim / settings.smoothing_tag())
@@ -250,8 +233,7 @@ def main(argv=None):
         exclusive=args.exclusive, link_version=LINK_VERSION,
         **({} if direct is None else {"direct_snaps": np.array([direct["snap_a"], direct["snap_b"]]),
                                       "direct_counts": np.array([class_counts(direct["fate"])[c] for c in CLASSES])}))
-    print(f"-> {outdir}/fate_census{tag_out}_*.png, fate_table{tag_out}.csv, fate_census{tag_out}.npz  "
-          f"(peak memory {peak_rss_gb():.1f} GB)")
+    print(f"-> {outdir}/fate_census{tag_out}_*.png, fate_table{tag_out}.csv, fate_census{tag_out}.npz")
 
 
 if __name__ == "__main__":

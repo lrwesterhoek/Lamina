@@ -263,10 +263,9 @@ int run_veldiv(int argc, char** argv) {
     bool raw = false;
     po::options_description opts(
         "lamina veldiv <snapshot dir> -o <table.h5> [options]\n\n"
-        "The velocity divergence against the density contrast (plot_velDiv_den): the slope through the origin over "
-        "every cell with |delta| above the threshold and over the linear regime, the regime's Pearson coefficient and "
-        "residual spread, linear theory's slope -a H(z) f(z), a sample of the regime's points and the middle planes of "
-        "the contrast, the divergence and the residual.\n\nOptions");
+        "The velocity divergence against the density contrast: the slope over all cells and in the linear regime, its scatter, "
+        "linear theory's slope, and the middle planes.\n\n"
+        "Options");
     opts.add_options()
         ("help,h", "this help")
         ("out,o", po::value(&out), "the table to write (HDF5)")
@@ -317,13 +316,11 @@ int run_veldiv(int argc, char** argv) {
             div_bytes = fs.dtype_bytes("velocity");
             const auto written = mean_field_files(fs.field_path("velocity"), fs.meta.box_mpc);
             if (written.count("divergence")) div_file = written.at("divergence");
-            source = "mean field div<v> (FFT divergence of the velocity grid; --ps-gradient mean-field)";
+            source = "mean field (FFT divergence of the velocity grid)";
         } else {
             div_bytes = fs.dtype_bytes("divergence");
             if (fs.method == "ps")
-                source = face ? "mean field div<v> (the binary's grid, from exact face sums: a face-gradient run; "
-                                "--ps-gradient " + gradient + ")"
-                              : "stored stream average <div v> (the binary's grid; --ps-gradient stored)";
+                source = face ? "mean field, the face-gradient run's own grid" : "the stored stream average";
         }
         const int den_bytes = fs.dtype_bytes("density");
         if (den_bytes != div_bytes) throw std::runtime_error("the density and divergence grids differ in precision");

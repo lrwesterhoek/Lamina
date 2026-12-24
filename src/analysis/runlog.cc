@@ -26,6 +26,7 @@
 #include <sstream>
 #include <unordered_map>
 
+#include "ascii.h"
 #include "proc.h"
 #include "util.h"
 
@@ -158,9 +159,7 @@ size_t digitpart(std::string_view s, size_t i) {
 }
 
 std::string lower_ascii(std::string_view s) {
-    std::string o(s);
-    for (auto& c : o) c = char(std::tolower(static_cast<unsigned char>(c)));
-    return o;
+    return ascii::lower(std::string(s));
 }
 
 std::optional<double> float_text_(std::string_view raw) {
@@ -447,7 +446,8 @@ std::string local_time_text(double t, const char* fmt) {
     return buf;
 }
 
-std::optional<std::pair<int, std::string>> capture(const std::vector<std::string>& argv, double timeout) {
+std::optional<std::pair<int, std::string>> capture(const std::vector<std::string>& argv, double timeout,
+                                                   const std::vector<std::string>* env) {
 #ifdef _WIN32
     if (!argv.empty() && argv[0] == "ps") {               // (no ps on Windows: the process table, as ps prints it)
         std::string out;
@@ -458,6 +458,7 @@ std::optional<std::pair<int, std::string>> capture(const std::vector<std::string
     try {
         ChildSpec spec;
         spec.argv = argv;
+        spec.env = env;
         spec.search_path = true;
         spec.pipe_stdout = true;
         spec.stderr_devnull = true;
@@ -540,9 +541,9 @@ std::string format_duration(std::optional<double> sec) {
     auto fmod_ = [&](int64_t a, int64_t b) { return a - fdiv(a, b) * b; };
     const int64_t h = fdiv(n, 3600), m = fdiv(fmod_(n, 3600), 60), s = fmod_(n, 60);
     char buf[64];
-    if (h) std::snprintf(buf, sizeof buf, "%lldh %02lldm", (long long)h, (long long)m);
-    else if (m) std::snprintf(buf, sizeof buf, "%lldm %02llds", (long long)m, (long long)s);
-    else std::snprintf(buf, sizeof buf, "%llds", (long long)s);
+    if (h) std::snprintf(buf, sizeof buf, "%lld h %02lld min", (long long)h, (long long)m);
+    else if (m) std::snprintf(buf, sizeof buf, "%lld min %02lld s", (long long)m, (long long)s);
+    else std::snprintf(buf, sizeof buf, "%lld s", (long long)s);
     return buf;
 }
 
@@ -605,25 +606,8 @@ std::string py_str(const json::value& v) {
 
 }  // namespace
 
-std::string retries_text(int64_t total, const json::value* by_cause) {
-    if (!total) return "";
-    std::vector<std::string> causes;
-    if (by_cause && by_cause->is_object()) {
-        const auto& o = by_cause->as_object();
-        for (const char* c : kGpuRetryCauses) {
-            const json::value* x = o.if_contains(c);
-            if (!truthy(x)) continue;
-            const auto n = py_int(*x);
-            if (n && *n) causes.push_back(std::string(c) + " " + std::to_string(*n));
-        }
-    }
-    std::string out = std::to_string(total) + " GPU retries";
-    if (!causes.empty()) {
-        out += " (";
-        for (size_t k = 0; k < causes.size(); k++) out += (k ? ", " : "") + causes[k];
-        out += ")";
-    }
-    return out;
+std::string retries_text(int64_t total) {
+    return total ? std::to_string(total) + (total == 1 ? " GPU retry" : " GPU retries") : "";
 }
 
 std::string progress_text(const json::object* d) {
@@ -648,16 +632,14 @@ std::string progress_text(const json::object* d) {
     if (!head.empty()) bits.push_back(head);
     const json::value* st = get("state");
     if (st && st->is_string() && st->as_string() == "died") {
-        bits.push_back("died (its process is gone)");
+        bits.push_back("died");
     } else {
-        for (const auto& [key, label] : {std::pair{"eta_s", "ETA"}, std::pair{"elapsed_s", "elapsed"}}) {
+        for (const char* key : {"eta_s", "elapsed_s"}) {
             const json::value* x = get(key);
             const auto v = x ? py_float(*x) : std::nullopt;
-            if (!v) continue;
-            if (*v >= 0 && std::isfinite(*v)) {
-                bits.push_back(std::string(label) + " " + format_duration(*v));
-                break;
-            }
+            if (!v || *v < 0 || !std::isfinite(*v)) continue;
+            bits.push_back(key[1] == 't' ? "~" + times::duration(*v) + " left" : "elapsed " + format_duration(*v));
+            break;
         }
         if (const json::value* r = get("rss_gb")) {
             if (const auto v = py_float(*r)) bits.push_back(fmt_fixed(*v, 1) + " GB");
@@ -665,7 +647,7 @@ std::string progress_text(const json::object* d) {
         const json::value* g = get("gpu_retries");
         if (truthy(g)) {
             const auto n = py_int(*g);
-            if (n && *n) bits.push_back(retries_text(*n, get("gpu_retries_by_cause")));
+            if (n && *n) bits.push_back(retries_text(*n));
         }
     }
     std::string out;
@@ -877,17 +859,39 @@ std::string RunRecord::merge() const {   // `(?:^|\s)--ps-merge[ =](\S+)`
 
 std::string RunRecord::run_mode() const { return header_run_mode.empty() ? "performance" : header_run_mode; }
 
+std::string method_text(int64_t partitions, bool tessellation_cache, const std::vector<std::string>& others) {
+    std::string out = partitions > 1 ? "split" : partitions == 1 ? "whole" : "";
+    if (tessellation_cache) out += (out.empty() ? "" : " ") + std::string("--tessellation-cache");
+    for (const auto& w : others) out += (out.empty() ? "" : " ") + w;
+    return out;
+}
+
+std::string RunRecord::method() const {
+    std::vector<std::string> others;
+    const auto w = py_split(command);
+    for (size_t i = 0; i < w.size(); i++)
+        for (const char* option : {"--ps-elements", "--ps-subdivide", "--ps-cell-streams", "--ps-per-stream", "--grid-window",
+                                   "--interlace", "--ngp", "--cic", "--tsc", "--pcs", "--sph", "--voronoi"}) {
+            if (w[i] != option) continue;
+            others.push_back(w[i]);
+            while (i + 1 < w.size() && !starts_with(w[i + 1], "--")) others.push_back(w[++i]);
+            break;
+        }
+    // (a run that keeps its tessellation for Explore, '--flat-mesh', reads none: it goes as one without the folder)
+    return method_text(partition_groups(command).empty() ? 0 : partitions(), has("--tessellation-cache") && !has("--flat-mesh"), others);
+}
+
 std::string RunRecord::options_text() const {
     if (command.empty()) return "";
     if (older()) return "older version";
     std::vector<std::string> bits;
     const std::string est = estimator();
-    if (est == "ps" || est == "dtfe") bits.push_back(exact() ? "Exact" : "Fast");
+    if (est == "ps" || est == "dtfe") bits.push_back(exact() ? "Exact" : "Sampled");
     if (est == "ps") {
         const auto n = nsub();
         if (!exact() && n && *n) bits.push_back(std::to_string(*n) + " sample" + (*n != 1 ? "s" : "") + " per cell axis");
-        if (face_gradient()) bits.push_back("face gradient");
-        if (has("--ps-vertex-mass")) bits.push_back("vertex mass");
+        if (face_gradient()) bits.push_back("face integrals");
+        if (has("--ps-vertex-mass")) bits.push_back("own tetrahedron masses");
         if (volume_weighted()) bits.push_back("volume-weighted");
         if (has("--ps-caustics")) bits.push_back("caustics");
         const std::string m = merge();
@@ -1154,6 +1158,28 @@ void parse_text(RunRecord& rec, std::string_view t) {
         rec.wall_seconds = parse_duration(t.substr(g0, i - g0));
         break;
     }
+    // the summary's 'engine' and 'machine' lines: three parts each -- the last ones
+    rec.engine.clear(), rec.machine.clear();
+    for (size_t p = line_start_from(t, 0, n); p != npos; p = line_start_from(t, p + 1, n))
+        for (std::string* to : {&rec.engine, &rec.machine})
+            if (const size_t v = label_colon(t, p, eol(t, p, n), {to == &rec.engine ? "engine" : "machine"}); v != npos) {
+                const std::string said = py_strip(t.substr(v, eol(t, v, n) - v));
+                if (std::count(said.begin(), said.end(), ',') == 2) *to = said;
+            }
+    // 'Reading <N> particle data', '<N> particles from', 'the list of <N> particles'; 'at <N> sample points from'
+    const auto number_before = [&](std::string_view words) -> int64_t {
+        for (size_t k = t.find(words); k != npos; k = t.find(words, k + 1)) {
+            size_t a = k;
+            while (a > 0 && is_digit(t[a - 1])) a--;
+            if (a < k) return to_int(t.substr(a, k - a));
+        }
+        return 0;
+    };
+    rec.particles = 0;
+    for (const char* words : {" particle data from the input file", " particles from '", " particles ("})
+        if (!rec.particles) rec.particles = number_before(words);
+    rec.points = number_before(" sample points from '");
+    rec.shortened = t.find("partitions are already in the checkpoint") != npos || t.find("--tessellation-cache hit") != npos;
     // peak memory \(RSS\)\s*:\s*([\d.]+)\s*GB
     bool rss = false;
     rec.peak_rss_gb.reset();
@@ -1167,6 +1193,17 @@ void parse_text(RunRecord& rec, std::string_view t) {
         rss = true;
         rec.peak_rss_gb = float_text_(t.substr(i, d - i));
         break;
+    }
+    // 'memory model : <X> GB predicted (auto-tune)', in the short log 'peak memory (RSS) : ... GB, <X> GB planned' -- the last one
+    rec.planned_gb.reset();
+    for (const char* words : {" GB predicted (auto-tune)", " GB planned\n"}) {
+        const size_t k = t.rfind(words);
+        if (rec.planned_gb || k == npos) continue;
+        size_t a = k;
+        while (a > 0 && (is_digit(t[a - 1]) || t[a - 1] == '.')) a--;
+        if (a < k) rec.planned_gb = float_text_(t.substr(a, k - a));
+        // (an older log's line counts in 1e9 bytes and says so)
+        if (rec.planned_gb && t.substr(k, eol(t, k, n) - k).find("(GB of 1e9 B)") != npos) *rec.planned_gb *= gb::kDisk / gb::kMemory;
     }
     // ^\s*(\d+)\s+peak memory footprint -- the last one
     rec.footprint_gb.reset();
@@ -1210,7 +1247,9 @@ void copy_text_fields(RunRecord& to, const RunRecord& from) {
     to.header_nsub = from.header_nsub, to.header_moments = from.header_moments, to.header_device = from.header_device;
     to.header_run_mode = from.header_run_mode, to.gpu_retries = from.gpu_retries;
     to.gpu_retries_by_cause = from.gpu_retries_by_cause, to.wall_seconds = from.wall_seconds;
-    to.peak_rss_gb = from.peak_rss_gb, to.footprint_gb = from.footprint_gb, to.ok = from.ok;
+    to.peak_rss_gb = from.peak_rss_gb, to.footprint_gb = from.footprint_gb, to.planned_gb = from.planned_gb, to.ok = from.ok;
+    to.shortened = from.shortened, to.engine = from.engine, to.machine = from.machine;
+    to.particles = from.particles, to.points = from.points;
 }
 
 std::string pathlib_suffix(const std::string& name) {
@@ -1260,10 +1299,11 @@ std::vector<std::string> run_inputs(const RunRecord& rec) {
     return {found.begin(), found.end()};
 }
 
-RunRecord parse_runlog(const std::string& path_in, const std::string& sim, std::optional<int64_t> snap) {
+RunRecord parse_runlog(const std::string& path_in, const std::string& sim, std::optional<int64_t> snap, const std::string& kind) {
     RunRecord rec;
     rec.path = py_path(path_in);
     rec.sim = sim;
+    rec.kind = kind.empty() && !sim.empty() ? runs::kind_key(runs::kind_of(rec.path, sim)) : kind;
     rec.snap = snap;
     rec.prefix = log_prefix(basename_of(rec.path));
     struct stat st;
@@ -1336,7 +1376,6 @@ bool older_log(const std::string& path, size_t nbytes) {
 }
 
 std::optional<json::object> custom_settings(const RunRecord& rec) {
-    if (!rec.sim.empty()) return std::nullopt;
     auto v = load_json(join(parent_of(rec.path), rec.prefix) + ".gui.json");
     if (!v || !v->is_object() || !truthy(v->as_object().if_contains("input_file"))) return std::nullopt;
     return v->as_object();
@@ -1380,7 +1419,7 @@ std::string tail_of(const std::string& p, int64_t nbytes = 65536) {
 
 struct Group {
     std::vector<std::pair<std::string, std::string>> logs;   // (suffix, path), in the order found
-    std::string sim;
+    std::string sim, kind;
     std::optional<int64_t> snap;
 };
 
@@ -1402,7 +1441,7 @@ std::optional<RunRecord> read_run(const Group& g) {
         if (!best || std::tie(a.t, a.sfx, a.p) > std::tie(best->t, best->sfx, best->p)) best = a;
     }
     if (!record && !best) return std::nullopt;
-    RunRecord rec = parse_runlog(record ? *record : best->p, g.sim, g.snap);
+    RunRecord rec = parse_runlog(record ? *record : best->p, g.sim, g.snap, g.kind);
     if (best) {
         rec.attempt = best->sfx == ".runlog.failed" ? "failed" : "partial";
         rec.attempt_log = best->p;
@@ -1455,7 +1494,7 @@ std::optional<std::set<std::string>> live_roots(const std::vector<std::string>& 
 std::vector<RunRecord> scan_runs(const std::string& root_in, const std::vector<std::string>& extra_dirs) {
     std::vector<Group> groups;
     std::unordered_map<std::string, size_t> index;
-    auto add = [&](const std::string& log, const std::string& sim, std::optional<int64_t> snap) {
+    auto add = [&](const std::string& log, const std::string& sim, std::optional<int64_t> snap, const std::string& kind = "") {
         const std::string name = basename_of(log);
         const char* sfx = nullptr;
         for (const char* s : kLogSuffixes)
@@ -1465,7 +1504,7 @@ std::vector<RunRecord> scan_runs(const std::string& root_in, const std::vector<s
         auto it = index.find(key);
         if (it == index.end()) {
             it = index.emplace(key, groups.size()).first;
-            groups.push_back(Group{{}, sim, snap});
+            groups.push_back(Group{{}, sim, kind, snap});
         }
         auto& logs = groups[it->second].logs;
         bool replaced = false;
@@ -1484,7 +1523,7 @@ std::vector<RunRecord> scan_runs(const std::string& root_in, const std::vector<s
         if (f.snapdir) snap = py_int_text(basename_of(f.dir).substr(8));
         if (snap && run->marked && !run->redshifts.empty())
             if (const auto own = runs::own_number(*run, int(*snap))) snap = runs::grid_number(*run, *own);
-        for (const auto& name : f.files) add(join(f.dir, name), run->name, snap);
+        for (const auto& name : f.files) add(join(f.dir, name), run->name, snap, runs::kind_key(run->kind));
     };
     if (!py_strip(root_in).empty()) {
         auto found = runs::search(root_in, runs::kSearchDepth, is_log);
@@ -1517,7 +1556,7 @@ std::vector<RunRecord> scan_runs(const std::string& root_in, const std::vector<s
     }
     for (auto& r : out) {
         const std::string est = r.estimator();
-        if ((r.attempt == "failed" || r.attempt == "killed") && is_dir(r.checkpoint_dir()) && !r.sim.empty() &&
+        if ((r.attempt == "failed" || r.attempt == "killed") && is_dir(r.checkpoint_dir()) &&
             (est == "ps" || est == "dtfe") && !r.attempt_resume_refused)
             r.attempt = "resumable";
     }
@@ -1532,78 +1571,117 @@ std::vector<RunRecord> scan_runs(const std::string& root_in, const std::vector<s
 // ===================================================================================================== notes
 std::optional<Note> attempt_note(const RunRecord& rec) {
     if (rec.attempt.empty() || !rec.attempt_log) return std::nullopt;
-    const std::string name = basename_of(*rec.attempt_log);
-    const std::string cause = rec.attempt_cause.empty() ? "" : "; likely cause: " + rec.attempt_cause;
-    const std::string when = rec.attempt_time ? local_time_text(*rec.attempt_time, "%Y-%m-%d %H:%M") : "later";
+    const std::string cause = rec.attempt_cause.empty() ? "" : " (" + rec.attempt_cause + ")";
+    const std::string when = rec.attempt_time ? local_time_text(*rec.attempt_time, "%Y-%m-%d %H:%M") : "";
+    const std::string on = when.empty() ? "" : " on " + when;
     std::string prog = rec.attempt == "running" && rec.progress ? progress_text(&*rec.progress) : "";
     if (!prog.empty()) prog = " (" + prog + ")";
     const bool self = rec.path == *rec.attempt_log;
-    if (rec.attempt == "failed" && rec.attempt_resume_refused) {
-        std::string tail;
-        if (!self)
-            tail = rec.attempt_rewrote ? "; it rewrote " + std::to_string(rec.attempt_rewrote) + " of the outputs"
-                                       : "; the outputs are still this log's";
-        return Note{"warning", "the last attempt (" + name + ", " + when + ") failed because its checkpoint could not be "
-                               "resumed (written with other settings, or incomplete): " + kStartOverHint +
-                               " runs the job from the beginning" + tail};
-    }
+    const std::string n = std::to_string(rec.attempt_rewrote);
+    if (rec.attempt == "failed" && rec.attempt_resume_refused)
+        return Note{"warning", "Could not be continued" + on + ": run it with Start over" +
+                                   (self ? "" : rec.attempt_rewrote ? "; " + n + " of the outputs rewritten"
+                                                                    : "; the outputs are still this run's")};
     if (self) {
-        if (rec.attempt == "failed")
-            return Note{"warning", "the last attempt under this name failed (" + name + cause + "); none has finished"};
-        if (rec.attempt == "running") return Note{"info", "still running" + prog + " (its log so far: " + name + ")"};
+        if (rec.attempt == "failed") return Note{"warning", "Failed" + cause + ": run it again"};
+        if (rec.attempt == "running") return Note{"info", "Still running" + prog};
         if (rec.attempt == "killed")
-            return Note{"warning", "killed outright: its log " + name + " stops mid-run, so the outputs may be incomplete" + cause};
+            return Note{"warning", "Killed" + cause + ": the outputs may be incomplete, run it again"};
         if (rec.attempt == "resumable")
-            return Note{"warning", "resumable: stopped before the end (" + name + cause + ") with its checkpoint kept; "
-                                   "running the same job again continues from the finished partitions (" +
-                                   kStartOverHint + " runs it from the beginning instead)"};
-        return Note{"warning", "killed outright, or still running: its log " + name + " has no end yet"};
+            return Note{"warning", "Stopped before the end" + cause + ": running it again continues it"};
+        return Note{"warning", "Killed, or still running"};
     }
-    const int64_t n = rec.attempt_rewrote;
     if (rec.attempt == "running")
-        return Note{"info", "a new run under this name is going" + prog + " (" + name + "): " +
-                                (n ? "it has rewritten " + std::to_string(n) + " of the outputs so far"
-                                   : "the outputs are this run's until it ends")};
-    std::string what;
-    if (rec.attempt == "failed") what = "failed on " + when + " (" + name + cause + ")";
-    else if (rec.attempt == "killed") what = "was killed outright on " + when + " (" + name + " stops mid-run" + cause + ")";
-    else if (rec.attempt == "resumable")
-        what = "stopped on " + when + " (" + name + cause + ") with its checkpoint kept: running the same job again "
-               "resumes it (" + std::string(kStartOverHint) + " starts over)";
-    else what = "was killed outright or is still going (" + name + ", last written " + when + ")";
-    if (n)
-        return Note{"warning", "a later run under this name " + what + "; it rewrote " + std::to_string(n) +
-                                   " of the outputs, which no longer match this log: regenerate"};
-    return Note{"info", "a later run under this name " + what + "; the outputs are still this run's"};
+        return Note{"info", "Running again" + prog + (rec.attempt_rewrote ? "; " + n + " of the outputs already rewritten"
+                                                                          : "; the outputs are still this run's")};
+    const std::string what = rec.attempt == "failed"      ? "failed" + on + cause
+                             : rec.attempt == "killed"    ? "was killed" + on + cause
+                             : rec.attempt == "resumable" ? "stopped" + on + cause
+                                                          : "was killed or is still running";
+    if (rec.attempt_rewrote)
+        return Note{"warning", "A later run " + what + " and rewrote " + n + " of the outputs: " +
+                                   (rec.attempt == "resumable" ? "running it again continues it" : "run it again")};
+    return Note{"info", "A later run " + what + (rec.attempt == "resumable" ? ": running it again continues it"
+                                                                            : "; the outputs are still this run's")};
 }
 
 std::vector<Note> stale_reasons(const RunRecord& rec) {
     std::vector<Note> out;
     if (auto n = attempt_note(rec)) out.push_back(*n);
     if (rec.older())
-        out.emplace_back("warning", "made by an older version of the programs: its settings are not read here, and fixes "
-                                    "made since may apply to it; recompute it before use");
-    if (rec.estimator() == "ps" && starts_with(rec.sim, "TNG") && !rec.command.empty() && !rec.has("--ps-vertex-mass"))
-        out.emplace_back("warning", "made without tetrahedron masses from the particles: with TNG's z=127 initial "
-                                    "positions the density contrast is suppressed by 1 - D(127)/D(z)");
+        out.emplace_back("warning", "Made by an older version: its settings cannot be read, run it again");
+    if (rec.estimator() == "ps" && rec.kind == "tng" && !rec.command.empty() && !rec.has("--ps-vertex-mass"))
+        out.emplace_back("warning", "Made without the particles' own tetrahedron masses: its density contrast is too low, run it again");
     return out;
 }
 
-std::optional<std::pair<double, int>> time_estimate(const std::vector<RunRecord>& records, const EstimateQuery& q) {
-    std::vector<double> times;
+EstimateQuery query_of(const std::vector<std::string>& argv, const std::string& run_mode, std::optional<bool> gpu) {
+    RunRecord r;
+    if (!argv.empty()) r.binary = basename_of(argv[0]);
+    for (const auto& a : argv) r.command += (r.command.empty() ? "" : " ") + a;
+    EstimateQuery q;
+    q.grid = r.grid().value_or(0);
+    q.estimator = r.estimator();
+    q.gpu = gpu;
+    q.sliced = r.sliced();
+    q.precision = r.precision();
+    q.dim = r.dim();
+    q.run_mode = run_mode;
+    q.exact = r.exact();
+    if (r.estimator() == "ps" && !r.exact()) q.nsub = r.nsub();
+    q.method = r.method();
+    q.fields = r.fields();
+    return q;
+}
+
+namespace {
+
+double cells_of(int64_t grid, int dim, double points) { return std::pow(double(grid), dim) + points; }
+
+// the simulation, for an own file the input file of the command
+std::string input_of(const RunRecord& r) {
+    if (!r.sim.empty()) return r.sim;
+    const auto words = shlex_split(r.command).value_or(std::vector<std::string>{});
+    return words.size() > 1 ? words[1] : "";
+}
+
+// The records with the query's settings, and the run looked for, as run_times.h compares them
+std::pair<std::vector<times::Timing>, times::Timing> grid_timings(const std::vector<RunRecord>& records, const EstimateQuery& q) {
+    std::vector<times::Timing> runs;
     for (const auto& r : records) {
-        if (!r.ok || r.older() || !r.wall_seconds || r.sim != q.sim || r.grid() != std::optional<int64_t>(q.grid) ||
-            r.estimator() != q.estimator || (q.gpu && r.gpu() != *q.gpu) || r.sliced() != q.sliced ||
-            r.precision() != q.precision || r.dim() != q.dim || r.run_mode() != q.run_mode ||
-            (q.exact && r.exact() != *q.exact) || (q.nsub && r.nsub() != q.nsub))
+        if (!r.ok || r.shortened || r.older() || !r.wall_seconds || !r.grid() || r.estimator() != q.estimator ||
+            (q.gpu && r.gpu() != *q.gpu) || r.sliced() != q.sliced || r.precision() != q.precision || r.dim() != q.dim ||
+            (!q.run_mode.empty() && r.run_mode() != q.run_mode) || (q.exact && r.exact() != *q.exact) ||
+            (q.nsub && r.nsub() != q.nsub) || r.method() != q.method)
             continue;
-        times.push_back(*r.wall_seconds);
+        times::Timing t;
+        t.kind = "grids", t.what = input_of(r), t.fields = r.fields(), t.engine = r.engine, t.machine = r.machine;
+        t.particles = double(r.particles), t.cells = cells_of(*r.grid(), r.dim(), double(r.points));
+        t.seconds = *r.wall_seconds, t.when = r.finished.value_or(0);
+        t.peak_gb = r.footprint_gb && *r.footprint_gb > 0 ? *r.footprint_gb : r.peak_rss_gb.value_or(0);
+        runs.push_back(std::move(t));
     }
-    if (times.empty()) return std::nullopt;
-    std::sort(times.begin(), times.end());
-    const size_t m = times.size() / 2;
-    const double med = times.size() % 2 ? times[m] : (times[m - 1] + times[m]) / 2;
-    return std::make_pair(med, int(times.size()));
+    times::Timing want;
+    want.kind = "grids", want.what = q.sim, want.fields = q.fields, want.particles = q.particles;
+    want.cells = cells_of(q.grid, q.dim, q.points);
+    if (!(want.particles > 0) && !q.sim.empty()) {
+        double when = -1;
+        for (const auto& r : runs)
+            if (r.what == q.sim && r.particles > 0 && r.when > when) want.particles = r.particles, when = r.when;
+    }
+    return {std::move(runs), std::move(want)};
+}
+
+}  // namespace
+
+std::optional<times::Expected> time_estimate(const std::vector<RunRecord>& records, const EstimateQuery& q) {
+    const auto [runs, want] = grid_timings(records, q);
+    return times::expect(runs, want);
+}
+
+std::optional<double> peak_estimate_gb(const std::vector<RunRecord>& records, const EstimateQuery& q) {
+    const auto [runs, want] = grid_timings(records, q);
+    return times::similar_peak_gb(runs, want);
 }
 
 // ===================================================================================================== diagnosis
@@ -1633,22 +1711,14 @@ std::vector<Diagnosis> diagnose(std::string_view log, const std::vector<int64_t>
     for (auto c : codes) oom_code = oom_code || c == 137 || c == -9 || c == 9;
     if (has_i("std::bad_alloc") || has_i("cannot allocate memory") || has_i("out of memory") || has_i("killed: 9") ||
         has_i("memoryerror") || oom_code)
-        out.push_back({"Out of memory",
-                       "The run needed more memory than the machine had. 'Check memory' shows what each snapshot needs; "
-                       "a scratch directory (More) moves the grids to disk (bit-identical results), and a smaller grid, "
-                       "fewer fields or a smaller slice plane lower the rest.",
-                       "check_memory"});
-    if (has("no snapshots under") || has("data root not found") || has("no data root") ||
+        out.push_back({"Out of memory", "Use a scratch folder, a smaller grid or fewer fields.", "check_memory"});
+    if (has("no snapshots under") || has("data root not found") || has("no data root") || has("no data folder") ||
         has("No such file or directory: /Volumes/") || has("No such file or directory: '/Volumes/"))
-        out.push_back({"Data not found", "The data folder is missing. Is the external disk plugged in? Choose the data root again.",
-                       "choose_root"});
+        out.push_back({"The data folder is missing", "Is its disk connected?", "choose_root"});
     if ((has_i("no 'initialcoordinates'") || same_line_i("neither", {"initialcoordinates"}) ||
          same_line_i("lagrangian", {"not found", "cannot open"})) &&
         !codes.empty() && any_code)
-        out.push_back({"Initial positions missing",
-                       "PS-DTFE needs each particle's initial (Lagrangian) position: download and convert the initial "
-                       "conditions (Data tab), or use a snapshot that stores 'InitialCoordinates'.",
-                       "open_data"});
+        out.push_back({"Initial positions missing", "Download the initial conditions on the Data tab.", "open_data"});
     bool ambiguous = false;   // option '[^'\n]*' is ambiguous
     for (size_t k = tail.find("option '"); k != std::string::npos && !ambiguous; k = tail.find("option '", k + 1)) {
         size_t j = k + 8;
@@ -1656,20 +1726,20 @@ std::vector<Diagnosis> diagnose(std::string_view log, const std::vector<int64_t>
         ambiguous = j < tail.size() && tail[j] == '\'' && at(tail, j, tail.size(), "' is ambiguous");
     }
     if (has("unrecognised option") || has("unrecognized option") || ambiguous)
-        out.push_back({"An option was not recognised",
-                       "The program has no option of that name: a removed or misspelled name (its --full-help lists "
-                       "every option), or binaries older than the scripts (rebuild them: make DTFE PS-DTFE).",
-                       "build"});
-    if (has("points into iCloud") || has("iCloud Drive"))
-        out.push_back({"iCloud path refused",
-                       "Scratch and cache directories must be on a local disk, not iCloud Drive (e.g. "
-                       "/private/tmp/dtfe-scratch).",
-                       "scratch"});
+        out.push_back({"Unknown option", "Check Extra options, or build the programs again.", "build"});
+    if (has("points into iCloud") || has("iCloud Drive")) {
+        // the program's line names the option: '--tessellation-cache <folder>' is on iCloud Drive
+        const size_t end = std::min(tail.find("' is on iCloud Drive"), tail.size()), start = tail.rfind('\n', end) + 1;
+        const bool tessellation = tail.substr(start, end - start).find("'--tessellation-cache ") != std::string::npos;
+        out.push_back({std::string(tessellation ? "The tessellation folder" : "The scratch folder") + " is on iCloud Drive",
+                       "Choose a folder on a local disk.", tessellation ? "" : "scratch"});
+    }
     if (has("Operation not permitted") || has("Permission denied"))
-        out.push_back({"No permission",
-                       "macOS refused access to a file. Apps started from Finder need Full Disk Access for iCloud Drive "
-                       "and external disks (System Settings -> Privacy & Security -> Full Disk Access).",
-                       ""});
+#ifdef __APPLE__
+        out.push_back({"No permission for a file", "Give Lamina Full Disk Access in System Settings > Privacy & Security.", ""});
+#else
+        out.push_back({"No permission for a file", "See the log.", ""});
+#endif
     bool refused = false;
     for (size_t k = tail.find("'--resume'"); k != std::string::npos && !refused; k = tail.find("'--resume'", k + 1)) {
         const size_t a = k + 10;
@@ -1680,16 +1750,11 @@ std::vector<Diagnosis> diagnose(std::string_view log, const std::vector<int64_t>
             refused = true;
     }
     if (refused)
-        out.push_back({"Resume refused",
-                       "A killed run's checkpoint is there, but it cannot be continued (written with other settings, or "
-                       "incomplete). Tick 'Start over' on the Grids or Pipeline tab (LAMINA_RESUME=0, both run scripts) to "
-                       "run the job from the beginning; it replaces the checkpoint.",
-                       "start_over"});
+        out.push_back({"The stopped run cannot be continued with these settings", "Start over replaces it.", "start_over"});
     if ((has("OVER BUDGET") || has("over the memory budget") || has("exceed the memory budget")) && out.empty())
-        out.push_back({"Over the memory budget", "The auto-tuner warned that this run does not fit in memory.",
-                       "check_memory"});
+        out.push_back({"This run does not fit in memory", "Use a smaller grid, fewer fields or a scratch folder.", "check_memory"});
     if (out.empty() && any_code)
-        out.push_back({"The run failed", "See the last lines of the log above for the program's own message.", ""});
+        out.push_back({"The run failed", "See the end of the log.", ""});
     return out;
 }
 

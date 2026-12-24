@@ -44,8 +44,8 @@ def without(*options):
     return [a for o, v in zip(BASE[::2], BASE[1::2]) if o not in options for a in (o, v)]
 
 
-def box_set(*args, folder=SET, base=BASE):
-    env = {k: v for k, v in os.environ.items() if not k.startswith("SLURM_")}
+def box_set(*args, folder=SET, base=BASE, **more):
+    env = {**{k: v for k, v in os.environ.items() if not k.startswith("SLURM_")}, **more}
     p = subprocess.run([str(LAMINA), "box-set", str(folder), *base, *args], capture_output=True, text=True, env=env)
     return p.returncode, p.stdout + p.stderr
 
@@ -58,10 +58,25 @@ def h5(path):
 # ---- the plan and the refusals ----
 rc, log = box_set("--boxes", "3", "--plan")
 check("--plan: says the set, its memory and disk, and runs nothing", rc == 0 and "3 boxes of 70 Mpc/h" in log and "disk:" in log
-      and "memory: the particles" in log and not list(SET.glob("box-*")), log[-600:])
+      and "memory: 0.934 GB of this computer's" in log and not list(SET.glob("box-*")), log[-600:])
 rc, log = box_set("--boxes", "1", "--particles", "2048", "--grid", "4096", "--plan", base=without("--particles", "--grid"))
-check("--plan: more than the machine's memory is said", rc == 0 and "1 box of 70 Mpc/h" in log and "WARNING: that is more than this machine's memory" in log, log[-600:])
-room = [float(box_set("--boxes", "3", "--particles", "624", "--plan", *a, base=without("--particles"))[1].split("one box needs ")[1].split()[0])
+check("--plan: more than the machine's memory is said", rc == 0 and "1 box of 70 Mpc/h" in log and "WARNING: more than this computer's memory: lower --particles" in log, log[-600:])
+rc, log = box_set("--boxes", "1", "--particles", "624", "--grid", "256", "--plan", base=without("--particles", "--grid"))
+check("--plan: the memory of the initial conditions counts", rc == 0 and "memory: 13.6 GB of" in log, log[-600:])
+# memory, disk, the force mesh, then the warnings; a mesh of one cell a particle spacing is warned of, and too little free memory
+plan = [box_set("--boxes", "1", "--particles", "624", "--grid", "256", "--plan", base=without("--particles", "--grid", "--pm-factor"), LAMINA_RAM_GB=ram, LAMINA_FREE_GB=free, LAMINA_FREE_DISK_GB="2000")[1]
+        for ram, free in (("64", "60"), ("18", "17"), ("18", "10"), ("10", "9"))]
+mesh, warned = [w.split("force mesh: ")[-1].split(")")[0] for w in plan], [[x.split(":")[1].strip() for x in w.splitlines() if "WARNING" in x] for w in plan]
+check("--plan: the force mesh, from the finest that fits", mesh == ["1872^3 (3 cells per particle spacing"] + 3 * ["624^3 (1 cell per particle spacing"], str(plan))
+check("  coarse forces and too little free memory are said, each with what to do", warned[0] == [] and warned[1] == ["coarse forces"] and warned[2] == ["only 10 GB of memory is free now", "coarse forces"]
+      and warned[3] == ["more than this computer's memory"], str(warned))
+check("  memory, disk, mesh in this order", all(w.index("memory: ") < w.index("disk: ") < w.index("force mesh: ") < (w + "WARNING").index("WARNING") for w in plan), plan[0])
+plan = [box_set("--boxes", "1", "--grid", grid, "--smooth-mpc", mpc, "--plan", base=without("--grid", "--smooth-mpc"), LAMINA_FREE_GB=free)[1]
+        for grid, mpc, free in (("1024", "4", "60"), ("1024", "4", "20"), ("1024", "0.5,4", "20"), ("1024", "4", "6"), ("256", "4", "20"))]
+said = [[x.strip() for x in w.splitlines() if "voids:" in x] for w in plan]
+check("  voids that are searched on block averages, only where the memory asks for it", said == [[], ["voids: searched on averages over 2^3 cells, for lack of memory"]] +
+      [said[1], ["voids: searched on averages over 4^3 cells, for lack of memory"], []], str(said))
+room = [float(box_set("--boxes", "3", "--particles", "624", "--plan", *a, base=without("--particles"))[1].split(" GB a box (")[1].split()[0])
         for a in ((), ("--restart-minutes", "0"))]
 check("--restart-minutes 0: a box needs less room on the disk", room[1] < 0.8 * room[0], str(room))
 for args, why, word in ((("--boxes", "2", "--restart-minutes", "-1"), "--restart-minutes -1", "--restart-minutes takes"),
@@ -70,11 +85,30 @@ for args, why, word in ((("--boxes", "2", "--restart-minutes", "-1"), "--restart
                         (("--boxes", "2", "--smooth-mpc", "60"), "a smoothing as large as the box", "--smooth-mpc takes"),
                         (("--boxes", "2", "--redshifts", "x"), "a redshift that is no number", "not a number"),
                         (("--boxes", "2", "--redshifts", "0.503,0.5"), "two redshifts with one table name", "at least 0.01 apart"),
+                        (("--boxes", "2", "--redshifts", "200"), "a redshift before the start", "too high: the boxes start at z = 127"),
+                        (("--boxes", "2", "--redshifts", "0,127", "--plan"), "the start itself, with --plan", "too high"),
                         ((), "no --boxes", "--boxes takes"), (("--combine",), "--combine without a set", "no set to combine")):
     rc, log = box_set(*args, folder=TMP / "bad", base=without(*args))
-    check(f"refused: {why}", rc != 0 and word in log and not list((TMP / "bad").glob("box-*")), log[-300:])
+    check(f"refused: {why}", rc != 0 and word in log and not (TMP / "bad").exists(), log[-300:])
 rc, log = box_set("--boxes", "2", "--sim", "Millennium", folder=TMP / "bad", base=())
 check("refused: an unknown --sim", rc != 0 and "unknown --sim" in log, log[-300:])
+
+# ---- a first box that fails: the folder keeps its logs and no settings ----
+FAILED = TMP / "failed"
+first = ("--boxes", "2", "--monofonic", "/bin/false")
+rc, log = box_set(*first, folder=FAILED, base=without("--monofonic"))
+left = sorted(str(p.relative_to(FAILED)) for p in FAILED.rglob("*") if p.is_file())
+check("a first box that fails leaves nothing but its logs", rc == 1 and left == ["box-1001/ics/monofonic.log", "box-1001/logs/twin.log"],
+      str(left) + log[-400:])
+rc, log = box_set("--boxes", "1", "--particles", "32", "--plan", folder=FAILED, base=without("--particles"))
+check("  the same folder takes another set", rc == 0 and "32^3 particles" in log, log[-300:])
+# a set.json with a redshift that no box can start from binds nothing
+(FAILED / "set.json").write_text(json.dumps({"made_by": "lamina box-set", "sim": "custom", "box_mpc_h": 70.0, "particles": 48, "pm_steps": 12,
+                                             "pm_factor": 2, "redshifts": [200.0], "grid": 96, "smooth_mpc": [4.0], "velocity": True,
+                                             "seeds": [1001], "keep": "snapshots"}))
+rc, log = box_set("--boxes", "2", "--plan", folder=FAILED)
+check("  a set.json of z = 200 does not keep the folder", rc == 0 and "2 boxes of 70 Mpc/h" in log, log[-300:])
+(FAILED / "set.json").unlink()
 
 # ---- two boxes ----
 rc, log = box_set("--boxes", "2", "--keep", "grids")
@@ -121,6 +155,9 @@ if rc == 0:
     check("the outflow is positive at the voids' edges and near linear theory's",
           np.nanmean(t["v_r"][:, 8:14]) > 0 and 0.3 < np.nanmean(t["v_r"][:, 8:14]) / np.nanmean(t["v_r_linear"][:, 8:14]) < 2.0,
           str(t["v_r"][:, 8:14]) + str(t["v_r_linear"][:, 8:14]))
+
+    log = box_set("--boxes", "3", "--plan", folder=TMP / "timed")[1]
+    check("--plan says the time of the boxes made before it", "  time: about " in log and " a box, " in log and " in all" in log, log[-400:])
 
     # ---- going on ----
     kept = {p: p.stat().st_mtime_ns for p in SET.glob("box-*/**/*") if p.is_file()}
@@ -212,8 +249,8 @@ for text, what, args, word in (
         (None, "the set's settings lost, other ones given: the boxes there are another set's", ("--particles", "40", "--keep", "tables"), "particles 32, not 40"),
         (None, "... another grid", ("--grid", "48", "--keep", "tables"), "tables from a 64^3 grid"),
         (None, "... other redshifts", ("--redshifts", "0.5", "--keep", "tables"), "other output redshifts"),
-        ('["a list"]', "a set.json that is not a set's", ("--keep", "tables"), "is not a box set's settings"),
-        (own[:60], "a damaged set.json", ("--keep", "tables"), "is not a box set's settings")):
+        ('["a list"]', "a set.json that is not a set's", ("--keep", "tables"), "cannot be read"),
+        (own[:60], "a damaged set.json", ("--keep", "tables"), "cannot be read")):
     (S2 / "set.json").unlink() if text is None else (S2 / "set.json").write_text(text)
     rc, log = box_set("--boxes", "2", *args, folder=S2, base=[a for o, v in zip(SMALL[::2], SMALL[1::2]) if o not in args for a in (o, v)])
     check(f"refused, and nothing touched: {what}", rc != 0 and word in log and (text is None) == (not (S2 / "set.json").exists())
@@ -222,7 +259,7 @@ for text, what, args, word in (
 (S2 / "box-1003/output").mkdir(parents=True)
 (S2 / "box-1003/output/snapshot_000.hdf5").write_bytes(b"mine")
 rc, log = box_set("--boxes", "3", "--keep", "tables", folder=S2, base=SMALL)
-check("refused: a folder of someone's own with a box's name", rc != 0 and "files of its own in output" in log
+check("refused: a folder of someone's own with a box's name", rc != 0 and "holds other files" in log
       and (S2 / "box-1003/output/snapshot_000.hdf5").read_bytes() == b"mine", log[-300:])
 
 sys.exit(summary())

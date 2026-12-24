@@ -198,8 +198,7 @@ def draw(t, base, sim) -> list:
 # ---------------------------------------------------------------------------------------------------------- main
 
 def main(argv=None):
-    parser = make_parser("Halo formation, accretion and mergers against r / R_v and the web class, also at fixed mass "
-                         "(lamina halo-assembly).")
+    parser = make_parser("Formation, accretion and mergers of halos, by nearest void and web class.")
     add_snaps_arg(parser, help="snapshots (default: --snap)")
     g = parser.add_argument_group("halos")
     g.add_argument("--halo-source", choices=("auto", "catalogue", "trees"), default=DEFAULTS["halo_source"])
@@ -231,7 +230,7 @@ def main(argv=None):
     settings.add_smoothing_mpc_arg(parser)
     args = parser.parse_args(argv)
     style.apply()
-    settings.apply_smoothing_args(args, "halo-assembly")
+    settings.apply_smoothing_args(args)
     use_data_root(args.data_root)
     lamina.binary()
     snaps = args.snaps if args.snaps else [args.snap]

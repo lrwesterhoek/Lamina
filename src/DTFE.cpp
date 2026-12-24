@@ -63,7 +63,9 @@
 #include "fixed_units.h"
 #include "run_progress.h"
 #include "engine_note.h"
+#include "incomplete_cells.h"
 #include "partition_checkpoint.h"
+#include "output_plan.h"
 #include "web_fields.h"
 #ifdef PHASE_SPACE
 #include "CGAL_triangulation/ps_mass_audit.h"
@@ -189,8 +191,8 @@ static void runLookAhead(std::vector<int> const &order, NeedBytes &&needBytes, P
             {
                 saidNoRoom = true;
                 MESSAGE::Message m( verboseLevel );
-                m << MESSAGE::cDim() << "  look-ahead paused: " << freeNow/1.e9 << " GB free, minus 4 GB headroom, "
-                  << "is below the ~" << need/1.e9 << " GB it holds; partitions are prepared in turn "
+                m << MESSAGE::cDim() << "  look-ahead paused: " << freeNow/gb::kMemory << " GB free, minus 4 GB headroom, "
+                  << "is below the ~" << need/gb::kMemory << " GB it holds; partitions are prepared in turn "
                   << "until memory frees up\n" << MESSAGE::cReset() << MESSAGE::Flush;
             }
         }
@@ -226,12 +228,42 @@ static void runLookAhead(std::vector<int> const &order, NeedBytes &&needBytes, P
 static void partitionProgress(int const verboseLevel, int const done, int const total, int const percent,
                               double const elapsed, double const eta)
 {
-    MESSAGE::Message prog( verboseLevel );
-    prog << MESSAGE::cGreen() << "  [partitions " << done << "/" << total
+    // the short log: one line drawn over on a terminal, else a line for each per cent
+    static int said = -1;
+    bool const last = done >= total, over = verboseLevel == 1 and isatty( STDOUT_FILENO ) == 1;
+    if ( verboseLevel == 1 and not over and not last and percent == said ) return;
+    said = last ? -1 : percent;
+    std::ostringstream line;       // (written in one piece: another partition's thread may be writing a line of its own)
+    line << ( over ? "\r\033[K" : "" )
+         << MESSAGE::cGreen() << "  [partitions " << done << "/" << total
          << " | " << percent << "%]" << MESSAGE::cReset()
          << MESSAGE::cDim() << "  elapsed " << MESSAGE::formatDuration(elapsed)
          << ( done<total ? ", ETA ~" + MESSAGE::formatDuration(eta) : ", done" )
-         << MESSAGE::cReset() << "\n" << MESSAGE::Flush;
+         << MESSAGE::cReset() << ( over and not last ? "" : "\n" );
+    MESSAGE::Message prog( MESSAGE::brief( verboseLevel ) );
+    prog << line.str() << MESSAGE::Flush;
+}
+
+// The short log's split and expected memory (a budget of 0: not planned, the user set the split and the number at once).
+static bool shortSplitSaid = false;    // (standard DTFE makes some fields in a second pass)
+static void shortSplitLines(User_options const &u, std::string const &split, double const peak, double const budget)
+{
+    if ( u.verboseLevel != 1 or shortSplitSaid ) return;
+    shortSplitSaid = true;
+    MESSAGE::Message message( MESSAGE::brief( u.verboseLevel ) );
+    if ( not split.empty() ) message << MESSAGE::cYellowD() << "   partitions        : " << MESSAGE::cReset() << split << "\n";
+    if ( peak > 0. )
+    {
+        auto const inGB = [](double const bytes)       // (digits and a point only: 'lamina run' reads the budget back)
+        {
+            char b[32];
+            std::snprintf( b, sizeof b, bytes < 99.95 * gb::kMemory ? "%.2f GB" : "%.0f GB", bytes/gb::kMemory );
+            return std::string( b );
+        };
+        message << MESSAGE::cYellowD() << "   memory            : " << MESSAGE::cReset() << "about " << inGB( peak )
+                << ( budget > 0. ? ", memory budget: " + inGB( budget ) : std::string() ) << "\n";
+    }
+    message << MESSAGE::Flush;
 }
 
 // Particle data plus the resolved per-run options produced by the common DTFE setup.
@@ -246,11 +278,14 @@ static int dtfeParallelThreads(User_options const &userOptions);
 #include "dtfe/setup.cc"
 
 #ifdef PHASE_SPACE
-#include "dtfe/ps_partition_setup.cc"
 #include "dtfe/ps_flat_select.cc"
+#include "dtfe/ps_partition_setup.cc"
+#include "dtfe/ps_plane_sweep.cc"
 #include "dtfe/ps_stack_run.cc"
+#include "dtfe/ps_annihilation_run.cc"
 #include "dtfe/ps_partition_loop.cc"
 #include "dtfe/ps_partitioned_run.cc"
+#include "dtfe/ps_grid_sweep.cc"
 #include "dtfe/ps_cell_stream_maps.cc"
 #include "dtfe/ps_lattice_run.cc"
 #include "dtfe/ps_cell_streams_finish.cc"
@@ -284,6 +319,8 @@ static void dtfeFinishFields(DTFE_State &state, User_options &userOptions, Quant
     runProgressPhase( "post-processing" );
     postProcessWebFields( userOptions, uQuantities, aQuantities );
 
+    incompleteCells::report( userOptions.verboseLevel, userOptions.periodic );
+
     // the run's phase totals (phase_totals.h): every stage printComputationTime timed, summed over all threads and
     // sub-domains -- what each phase cost the machine
     PhaseTotals::report( userOptions.verboseLevel );
@@ -307,7 +344,7 @@ static void dtfeFinishFields(DTFE_State &state, User_options &userOptions, Quant
     // printed without a failed buffer, so a CPU run's log has no such line.
     if ( int const nRetry = runProgressGpuRetries() )
     {
-        MESSAGE::Message retries( userOptions.verboseLevel );
+        MESSAGE::Message retries( MESSAGE::brief( userOptions.verboseLevel ) );
         retries << "GPU deposit retries: " << nRetry << " (innocent " << runProgressGpuRetries( 0 ) << ", timeout "
                 << runProgressGpuRetries( 1 ) << ", oom " << runProgressGpuRetries( 2 ) << ", other "
                 << runProgressGpuRetries( 3 ) << ")\n" << MESSAGE::Flush;
@@ -325,7 +362,7 @@ void DTFE(vector<Particle_data> *allParticles,
           Quantities *aQuantities)
 {
 #if NO_DIM==3 && !defined(PHASE_SPACE)
-    if ( userOptions.sweepOptions() and samples.empty() and stdSweepFits( userOptions, allParticles->size() ) )   // the whole box in one sweep, no partitions
+    if ( userOptions.sweepOptions() and samples.empty() and stdSweepFits( userOptions, userOptions.tunePlanOnly ? userOptions.psPresetN : allParticles->size() ) )   // the whole box in one sweep, no partitions
     {
         userOptions.stdSweep = true;
         DTFE_State sweep = DTFE_setup( allParticles, samples, userOptions );
@@ -343,12 +380,47 @@ void DTFE(vector<Particle_data> *allParticles,
         userOptions.useMetal = userOptions.gpuPicked = true;
         userOptions.deviceLine = std::move( userOptions.gpuGivenUp );
         userOptions.gpuGivenUp.clear();
-        MESSAGE::Message corrected( userOptions.verboseLevel );
+        MESSAGE::Message corrected( MESSAGE::brief( userOptions.verboseLevel ) );
         corrected << "The GPU takes the run after all; in place of the lines above:\n\t '_a' interpolation     : " << userOptions.deviceLine
                   << "\n" << userOptions.runModeLine() << MESSAGE::Flush;
     }
 #endif
+    bool sampled = false;                                      // the particles are the '--particle-fraction' already
+#if defined(PHASE_SPACE) && NO_DIM==3
+    bool const atCentres = userOptions.psPointValues and userOptions.psElements == "delaunay";
+    if ( atCentres or ( samples.empty() and psGridSweepTakes( userOptions, userOptions.tunePlanOnly ? userOptions.psPresetN : allParticles->size() ) ) )   // a whole grid in one sweep, no partitions
+    {
+        User_options const asGiven = userOptions;
+        userOptions.psGridSweep = true;
+        DTFE_State sweep = DTFE_setup( allParticles, samples, userOptions );
+        Box lagBox;
+        lagBox.assign( Real(0.) );
+        bool periodicCopies = false;
+        std::string why;
+        psCloudNormalization( sweep, userOptions );
+        psLagrangianPeriodicSetup( sweep, userOptions, lagBox, periodicCopies );
+        if ( userOptions.tunePlanOnly ) { lagBox = sweep.options.boxCoordinates; periodicCopies = userOptions.periodic; }   // (no particles)
+        psResolveWindow( sweep, userOptions );
+        if ( psGridSweepRun( sweep, userOptions, atCentres ? *uQuantities : *aQuantities, lagBox, periodicCopies, why ) )
+        {
+            userOptions.psGridSweep = false;
+            dtfeFinishFields( sweep, userOptions, uQuantities, aQuantities );
+            return;
+        }
+        if ( atCentres ) throwError( "'--point-values' cannot make this grid: ", why, ". '--sample-points' takes a list of the cell centres." );
+        userOptions = asGiven;
+        *aQuantities = Quantities();                           // (the grids it had made room for)
+        *allParticles = std::move( sweep.particles );
+        sampled = true;
+        shortSplitSaid = false;                // (the split and the memory are others)
+        MESSAGE::Message message( MESSAGE::brief( userOptions.verboseLevel ) );
+        message << MESSAGE::cBold() << "PS-DTFE:" << MESSAGE::cReset() << " not in one sweep of the box (" << why << "): in partitions instead.\n" << MESSAGE::Flush;
+    }
+#endif
+    Real const fraction = userOptions.randomSample;
+    if ( sampled ) userOptions.randomSample = Real(-1.);
     DTFE_State state = DTFE_setup( allParticles, samples, userOptions );
+    userOptions.randomSample = fraction;                       // (a second pass, '--interlace', takes its own)
 
     // approxPSD: compute velocity-space density g_i for all particles before
     // partitioning/padding so the velocity tessellation uses the global distribution
@@ -369,7 +441,8 @@ void DTFE(vector<Particle_data> *allParticles,
     if ( userOptions.psElements != "delaunay" )
     {
         psResolveWindow( state, userOptions );   // --grid-window's cell range (the header's box is final here)
-        psLatticeRun( state, userOptions, aQuantities );
+        psLatticeRun( state, userOptions, uQuantities, aQuantities );
+        if ( userOptions.psAnnihilation ) return;   // (its two files are written)
         dtfeFinishFields( state, userOptions, uQuantities, aQuantities );
         return;
     }
@@ -382,6 +455,11 @@ void DTFE(vector<Particle_data> *allParticles,
     if ( not userOptions.psStackFile.empty() )   // --ps-stack: slices into a stack's files, no grid of the run's own
     {
         userOptions.psStackStatus = psStackRun( state, userOptions, lagBoxGlobal, hasLagrangianPeriodicCopies );
+        return;
+    }
+    if ( userOptions.psAnnihilation )            // --ps-annihilation: the density squared, in files of its own
+    {
+        psAnnihilationRun( state, userOptions, lagBoxGlobal, hasLagrangianPeriodicCopies );
         return;
     }
 #endif

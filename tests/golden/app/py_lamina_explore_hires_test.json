@@ -1,0 +1,42 @@
+{
+ "hi-res slices in the menu": [
+  "12×10 x-plane at 21.0 Mpc (pointeval_plane_x)",
+  "12×10 y-plane at 13.3 Mpc (hires_plane_y12)",
+  "12×10 y-plane at 13.3 Mpc (hires_plane_y12), out of date",
+  "18×12 exact stack, 7 y-slices (5 written)",
+  "24×20 point stack, 10 x-slices (8 written)"
+ ],
+ "a hi-res slice over the map": [
+  "a plane: y = 13.30 Mpc · hi-res slice, 12×10 pixels · mean over 2.00 Mpc",
+  "its middle plane: y = 13.30 Mpc · hi-res slice, 12×10 pixels",
+  "in blocks: y = 13.30 Mpc · hi-res slice, 12×10 pixels (shown 4×4-averaged) · mean over 2.00 Mpc",
+  "a stack along its axis: x = 18.00 Mpc · point stack, slice 5 of 10 · 24×20 pixels",
+  "across it: y = 7.50 Mpc · point stack, 5 of 24 · 10×20 pixels, 4000×1600 kpc apart",
+  "across it, in blocks: y = 7.50 Mpc · point stack, 5 of 24 · 10×20 pixels, 4000×1600 kpc apart (shown 3×3-averaged)",
+  "an exact stack: y = 19.00 Mpc · exact stack, slice 5 of 7 · 18×12 cells, 2000 kpc slab",
+  "a field it lacks: no shear in this stack: it has density ρ/ρ̄, stream count, velocity, velocity dispersion, velocity divergence, fold cells",
+  "a slice not written: slice 4 is not written yet (8 of 10 are)",
+  "a slice past its end: the stack has x cells 0..9, not 99"
+ ],
+ "a plane without the field": [
+  "no velocity divergence in this hi-res slice: tick Velocity gradient and run it again"
+ ],
+ "Explore: hi-res slices": [
+  "menu: 12×10 x-plane at 21.0 Mpc (pointeval_plane_x)",
+  "menu: 12×10 y-plane at 13.3 Mpc (hires_plane_y12)",
+  "menu: 18×12 exact stack, 7 y-slices (5 written)",
+  "menu: 24×20 point stack, 10 x-slices (8 written)",
+  "map title, a stack: <b>density ρ/ρ̄</b> · x = 18.00 Mpc · point stack, slice 5 of 10 · 24×20 pixels",
+  "map title, a plane: <b>density ρ/ρ̄</b> · y = 13.30 Mpc · hi-res slice, 12×10 pixels · mean over 2.00 Mpc",
+  "map title, a cut without a column copy: <b>density ρ/ρ̄</b> · z = 12.22 Mpc"
+ ],
+ "greyed on a hi-res slice": [
+  "component: A hi-res slice holds the magnitude",
+  "vectors: Vector fields only",
+  "axis: Set by the hi-res slice",
+  "index: Set by the hi-res slice",
+  "thickness: Not on a hi-res slice",
+  "smooth3d: Not in 3D: hi-res slice",
+  "compare: Not on a hi-res slice"
+ ]
+}

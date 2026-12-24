@@ -1,6 +1,6 @@
 /* Crash-safe outputs: each file is written as '<file>.part.<pid>' and the whole set is renamed into place only
    once every file is written (outputStageCommit). A missing or read-only output folder is waited for
-   (LAMINA_OUTPUT_WAIT s), then the set goes to $TMPDIR/dtfe-rescue (exit 3). Header-only; before outputStageBegin() paths pass unchanged. */
+   (LAMINA_OUTPUT_WAIT s), then the set goes to $TMPDIR/lamina-rescue (exit 3). Header-only; before outputStageBegin() paths pass unchanged. */
 #ifndef OUTPUT_STAGING_H
 #define OUTPUT_STAGING_H
 
@@ -27,6 +27,8 @@ struct OutputStaging
     std::string outDir, rescueDir, name;
     std::vector< std::pair<std::string,std::string> > staged;   // (written '.part.<pid>' path, final path)
     std::vector<std::string> rescued;                            // final paths written to the rescue folder
+    std::vector<std::string> placed;                             // final paths the last commit put in place
+    std::vector<std::string> direct;                             // files written under their own names, beside the set
     std::mutex m;
 };
 
@@ -122,12 +124,12 @@ inline int outputStageCleanStale(std::string const &outputFilename)
     return removed;
 }
 
-// the rescue folder: $TMPDIR/dtfe-rescue/<parent folder>_<output name> (another '-<pid>' when it exists)
+// the rescue folder: $TMPDIR/lamina-rescue/<parent folder>_<output name> (another '-<pid>' when it exists)
 inline std::string outputStageMakeRescueDir(std::string const &outputFilename)
 {
     std::string root = lamina_temp_folder();
     while ( root.size() > 1 and root.back() == '/' ) root.pop_back();
-    root += "/dtfe-rescue";
+    root += "/lamina-rescue";
     ::mkdir( root.c_str(), 0755 );
     std::string const parent = outputStageBaseOf( outputStageDirOf( outputFilename ) );
     std::string name = ( parent.empty() or parent == "." or parent == "/" ? std::string() : parent + "_" )
@@ -209,6 +211,29 @@ inline std::string outputStageRetry(std::string const &finalName)
     return outputStagePath( finalName );
 }
 
+// an output file that a run wrote under its own name, for the run log
+inline void outputStageDirect(std::string const &finalName)
+{
+    OutputStaging &s = outputStagingState();
+    std::lock_guard<std::mutex> lock( s.m );
+    s.direct.push_back( finalName );
+}
+
+// the files of the last commit, for the run log: the first with its path, the others that differ only in the suffix by that
+inline std::string outputStageWritten(std::string const &outputFilename)
+{
+    OutputStaging &s = outputStagingState();
+    std::lock_guard<std::mutex> lock( s.m );
+    std::string text;
+    for ( auto const *list : { &s.placed, &s.direct } )
+        for ( std::string const &f : *list )
+        {
+            bool const own = f.compare( 0, outputFilename.size() + 1, outputFilename + "." ) == 0;
+            text += text.empty() ? f : ", " + ( own ? f.substr( outputFilename.size() ) : f );
+        }
+    return text;
+}
+
 // every file is written: rename the set into place. Returns 0 when the set is in the output folder, 3 when
 // it is (partly) in the rescue folder.
 inline int outputStageCommit()
@@ -217,9 +242,11 @@ inline int outputStageCommit()
     std::lock_guard<std::mutex> lock( s.m );
     if ( not s.begun ) return 0;
     std::vector< std::pair<std::string,std::string> > unplaced;   // (staged part, final path) whose rename failed
+    s.placed.clear();
     for ( auto const &pf : s.staged )
         if ( lamina_rename( pf.first.c_str(), pf.second.c_str() ) != 0 )
             unplaced.push_back( pf );
+        else s.placed.push_back( pf.second );
     s.staged.clear();
     s.begun = false;
     if ( not s.rescue and unplaced.empty() ) { s.committedOk = true; return 0; }

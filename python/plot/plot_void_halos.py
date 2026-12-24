@@ -137,7 +137,7 @@ def plot_bias(t, where, path):
 def _hmf_radius_label(t):
     """The mass function's void radius (older tables: the shells' R)."""
     kind = str(t.get("@hmf_radius", ""))
-    return {"delta08": r"$R_{\Delta=-0.8}$", "crossing": r"$R_{\Delta=0}$", "ridge": r"$R_\mathrm{ridge}$",
+    return {"delta08": r"$R_{\Delta=-0.8}$", "crossing": r"$R_v$", "ridge": r"$R_\mathrm{ridge}$",
             "r_eff": r"$R_\mathrm{eff}$"}.get(kind, "$R$")
 
 
@@ -265,61 +265,59 @@ def summary(t) -> str:
 # ---------------------------------------------------------------------------------------------------------- main
 
 def main(argv=None):
-    parser = make_parser("Halos in and around the voids: number profiles, bias, census against random spheres, "
-                         "mass function in the voids against the box (lamina void-halos).")
-    add_snaps_arg(parser, help="snapshots (default: --snap)")
+    parser = make_parser("Halo numbers, bias and mass function in and around the voids.")
+    add_snaps_arg(parser, help="the snapshots (default: --snap)")
     g = parser.add_argument_group("halos")
     g.add_argument("--halo-source", choices=("auto", "catalogue", "trees"), default=DEFAULTS["halo_source"],
-                   help="auto (default): the snapshot's group catalogue when it has one, else the merger trees")
+                   help="group catalogue, merger trees, or auto: the catalogue, else the trees")
     g.add_argument("--halos", choices=("groups", "centrals", "subhalos"), default=DEFAULTS["halos"],
-                   help="FoF groups (default), each group's central subhalo, or every subhalo")
+                   help="FoF groups (default), central subhalos, or all subhalos")
     g.add_argument("--mass", choices=("", "m200c", "m200m", "fof", "subhalo"), default=DEFAULTS["mass"],
-                   help="the halo mass (default: m200c for groups, the subhalo mass otherwise)")
+                   help="the halo mass (default: m200c for groups, else the subhalo mass)")
     g.add_argument("--min-particles", type=int, default=DEFAULTS["min_particles"],
-                   help="halos with fewer particles are left out (default 100)")
+                   help="least particles per halo (default 100)")
     add_list_arg(g, "--mass-edges", kind=float, default=None, metavar="MSUN",
-                 help="lower edges of the mass bins in Msun, the last bin open (default 1, 10, 100 x the "
-                      "--min-particles mass)")
+                 help="lower edges of the mass bins (default: automatic)")
     g.add_argument("--trees-dir", type=Path, default=None, help="the merger-tree folder (default: the simulation's)")
     g = parser.add_argument_group("shells and bias")
-    g.add_argument("--x-max", type=float, default=DEFAULTS["x_max"], help="outermost shell in R (default 3)")
-    g.add_argument("--x-bins", type=int, default=DEFAULTS["x_bins"], help="shells out to --x-max (default 30)")
+    g.add_argument("--x-max", type=float, default=DEFAULTS["x_max"], help="outermost shell in void radii (default 3)")
+    g.add_argument("--x-bins", type=int, default=DEFAULTS["x_bins"], help="number of shells (default 30)")
     g.add_argument("--fit-x", type=float, default=DEFAULTS["fit_x"],
-                   help="the linear bias fit uses the shells out to this many R (default 0: --x-max)")
+                   help="bias fitted out to this many void radii (default 0: all shells)")
     g.add_argument("--bias-min-delta", type=float, default=DEFAULTS["bias_min_delta"],
-                   help="per-shell bias only where |delta_m| is at least this (default 0.1)")
+                   help="bias only where |delta_m| is at least this (default 0.1)")
     g = parser.add_argument_group("census and mass function")
     add_list_arg(g, "--census", kind=float, default=list(DEFAULTS["census"]), metavar="X",
-                 help="census radii in R (default 0.5 1 2)")
+                 help="radii of the census in void radii (default 0.5 1 2)")
     g.add_argument("--randoms", type=int, default=DEFAULTS["randoms"],
-                   help="random spheres per void for the census (default 10; 0 = none)")
+                   help="random spheres per void (default 10; 0: none)")
     add_list_arg(g, "--massive", kind=float, default=list(DEFAULTS["massive"]), metavar="MSUN",
-                 help="masses whose nearest halo each void records (default 1e13 1e14)")
+                 help="distance to the nearest halo above these masses (default 1e13 1e14)")
     g.add_argument("--hmf-x", type=float, default=DEFAULTS["hmf_x"],
-                   help="the void mass function counts halos within this many R of a void (default 0.5)")
+                   help="mass function within this many void radii (default 0.5)")
     g.add_argument("--hmf-radius", default=DEFAULTS["hmf_radius"], choices=("crossing", "delta08", "ridge", "r_eff"),
-                   help="the void radius of the mass function's spheres (default crossing: R_v)")
+                   help="the void radius of the mass function (default crossing: R_v)")
     g.add_argument("--hmf-per-dex", type=int, default=DEFAULTS["hmf_per_dex"], help="mass-function bins per decade")
     g = parser.add_argument_group("voids")
     g.add_argument("--sample", choices=("resolved", "deep"), default="resolved",
-                   help="deep: only the voids whose centre is below the deep-void threshold")
-    g.add_argument("--radius", choices=("r_v", "r_eff"), default="r_v", help="the radius the shells are in units of")
-    g.add_argument("--definition", choices=("crossing", "delta08", "ridge"), default="crossing", help="which R_v")
-    g.add_argument("--keep-overlaps", action="store_true", help="also the voids inside a deeper void's region")
+                   help="all resolved voids (default), or only deep ones")
+    g.add_argument("--radius", choices=("r_v", "r_eff"), default="r_v", help="the void radius: where the density is back at the mean (r_v, default), or of the ellipsoid (r_eff)")
+    g.add_argument("--definition", choices=("crossing", "delta08", "ridge"), default="crossing", help="where the density is back at the mean (crossing, default), at a contrast of -0.8 (delta08), or the ridge")
+    g.add_argument("--keep-overlaps", action="store_true", help="also voids whose centre lies inside a deeper void")
     add_list_arg(g, "--edges", kind=float, default=None, metavar="MPC",
-                 help="void-size bin edges in Mpc (default as the profiles: R_v 0, 2.5, 3.5, 5 smoothing lengths)")
+                 help="void-size bin edges (default: automatic)")
     g.add_argument("--n-boot", type=int, default=DEFAULTS["n_boot"], help="bootstrap resamples (default 200)")
-    g.add_argument("--seed", type=int, default=DEFAULTS["seed"], help="seed of the bootstrap and random spheres")
+    g.add_argument("--seed", type=int, default=DEFAULTS["seed"], help="seed of the bootstrap and the random spheres (default 0)")
     g.add_argument("--min-count", type=int, default=DEFAULTS["min_count"],
-                   help="voids a size bin needs to be stacked (default 5)")
+                   help="least voids per bin (default 5)")
     add_out_arg(parser, f"{OUTPUT_DIR}/<sim>")
     settings.add_smoothing_mpc_arg(parser)
     args = parser.parse_args(argv)
     style.apply()
-    settings.apply_smoothing_args(args, "void-halos")
+    settings.apply_smoothing_args(args)
     use_data_root(args.data_root)
     if args.raw:
-        raise SystemExit("--raw: lamina void-halos reads the volume-averaged density only")
+        raise SystemExit("this figure needs the volume-averaged fields")
     lamina.binary()
     snaps = args.snaps if args.snaps else [args.snap]
     out_dir = Path(args.out).expanduser() if args.out else OUTPUT_DIR / args.sim

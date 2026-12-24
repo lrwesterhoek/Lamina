@@ -13,10 +13,12 @@
 // <folder>/combined/z0.00_s5.91.h5      all boxes together: the void size function and the stacked profiles, their mean
 //                                       over the boxes and its error from the scatter between them
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <filesystem>
 #include <fstream>
+#include <functional>
 #include <iostream>
 #include <map>
 #include <set>
@@ -30,14 +32,17 @@
 #include "cli.h"
 #include "h5util.h"
 #include "npstats.h"
+#include "plan_lines.h"
 #include "proc.h"
 #include "run_layout.h"
+#include "run_times.h"
 #include "table_io.h"
 #include "theory.h"
 #include "tools.h"
 #include "twin_pm.h"
 #include "twin_presets.h"
 #include "util.h"
+#include "void_source.h"
 #include "void_stats.h"
 
 namespace lamina {
@@ -46,7 +51,7 @@ namespace {
 
 namespace fs = std::filesystem;
 namespace po = boost::program_options;
-void say(const std::string& s) { std::cerr << s << std::endl; }
+const RunLines say;
 
 constexpr double kH = 0.6774;               // lamina twin's cosmology (TNG's, Planck 2015)
 constexpr double kSmoothMpc = 5.91;         // 10 cells of a 512^3 grid of TNG300, the void work's usual smoothing
@@ -77,6 +82,8 @@ std::string fixed(double v, int digits) {
     std::snprintf(b, sizeof b, "%.*f", digits, v);
     return b;
 }
+
+constexpr double kStart = 127.;          // where a box starts (lamina twin's --zstart)
 
 // What every box of the set shares, kept in set.json: a set is one experiment, so a later call may only add boxes.
 struct Setup {
@@ -128,7 +135,8 @@ struct Failed : std::runtime_error {
     Failed(const std::string& what, int c) : std::runtime_error(what), code(c) {}
 };
 
-// Runs a program, its output to 'log' (added to) and to our own stderr; throws Failed with its exit code.
+// Runs a program, its output to 'log' (added to), its steps and warnings (with --verbose all of it) to our own stderr;
+// throws Failed with its exit code.
 void run(const std::vector<std::string>& argv, const fs::path& log, const std::string& what) {
     std::ofstream lf(log, std::ios::app);
     if (!lf) throw std::runtime_error("cannot write " + log.string());
@@ -141,8 +149,9 @@ void run(const std::vector<std::string>& argv, const fs::path& log, const std::s
     Child c(spec);
     std::string line;
     while (c.read_line(line)) {
-        lf << line << std::endl;
-        std::cerr << line << std::endl;
+        lf << line << std::flush;
+        if (verbose_output() || line.rfind("  pm: step ", 0) == 0 || line.find("WARNING") != std::string::npos || line.find("ERROR") != std::string::npos)
+            std::cerr << line << std::flush;
     }
     if (const int rc = c.wait(); rc != 0) throw Failed(what + " failed (exit " + std::to_string(rc) + "), see " + log.string(), rc);
 }
@@ -198,16 +207,16 @@ public:
     void check(int mesh_of_set) const {
         std::error_code ec;
         const fs::path file = dir_ / "twin.json";
-        auto refuse = [&](const std::string& what) {
-            return std::runtime_error(dir_.string() + " holds " + what + ", not this set's box of seed " + std::to_string(seed_) +
-                                      ": move it away, or give the set a folder of its own");
+        auto refuse = [&](const std::string& why = "") {
+            return std::runtime_error(dir_.string() + " holds " + (why.empty() ? "other files" : "another box (" + why + ")") + ": move it away, or choose another folder");
         };
         const auto t = read_json_file(file.string());
         const json::object* o = t ? t->if_object() : nullptr;
         if (!o) {
-            if (fs::exists(file, ec)) throw refuse("a twin.json that cannot be read");
-            for (const char* d : {"output", "grids", "ics", "tables"})
-                if (fs::is_directory(dir_ / d, ec) && !fs::is_empty(dir_ / d, ec)) throw refuse(std::string("files of its own in ") + d);
+            if (fs::exists(file, ec)) throw refuse();
+            for (const fs::path& f : files())
+                for (const char* d : {"output", "grids", "ics", "tables"})
+                    if (*f.lexically_relative(dir_).begin() == d) throw refuse();
             return;
         }
         auto num = [&](const char* k) {
@@ -222,20 +231,21 @@ public:
         const json::value* code = o->if_contains("code");
         const std::pair<const char*, double> want[] = {{"seed", double(seed_)}, {"box_mpc_h", s_.box}, {"particles", double(s_.particles)},
                                                        {"pm_steps", double(s_.pm_steps)}};
-        if (!code || *code != "pm" || flag("inverted")) throw refuse("a twin of another kind (twin.json)");
+        const char* names[] = {"seed", "box in Mpc/h", "particles", "steps"};
+        if (!code || *code != "pm" || flag("inverted")) throw refuse("another code, or inverted");
         const json::value* c = o->if_contains("cosmology");       // (other dark energy: only then it says w0)
         const json::value *lpt = o->if_contains("lpt_order"), *tf = o->if_contains("transfer");
-        if ((c && c->is_object() && c->as_object().contains("w0")) || !same(num("zstart"), 127.) || (lpt && num("lpt_order") != 2.) ||
+        if ((c && c->is_object() && c->as_object().contains("w0")) || !same(num("zstart"), kStart) || (lpt && num("lpt_order") != 2.) ||
             (tf && *tf != "CLASS"))
-            throw refuse("a twin with other dark energy or another start (twin.json)");
-        for (const auto& [k, v] : want)
-            if (!same(num(k), v)) throw refuse("a twin with " + std::string(k) + " " + fmt_g(num(k), 9) + ", not " + fmt_g(v, 9) + " (twin.json)");
+            throw refuse("other dark energy or another start");
+        for (size_t i = 0; i < std::size(want); i++)
+            if (const double had = num(want[i].first); !same(had, want[i].second)) throw refuse(std::string(names[i]) + " " + fmt_g(had, 9) + ", not " + fmt_g(want[i].second, 9));
         if (mesh_of_set && int(num("pm_mesh")) != mesh_of_set)
-            throw refuse("a twin on a " + std::to_string(int(num("pm_mesh"))) + "^3 mesh, not the set's " + std::to_string(mesh_of_set) + "^3 (twin.json)");
+            throw refuse("a " + std::to_string(int(num("pm_mesh"))) + "^3 mesh, not " + std::to_string(mesh_of_set) + "^3");
         const json::value* z = o->if_contains("redshifts");
         bool zs = z && z->is_array() && z->as_array().size() == s_.redshifts.size();
         for (size_t i = 0; zs && i < s_.redshifts.size(); i++) zs = same(z->as_array()[i].to_number<double>(), s_.redshifts[i]);
-        if (!zs) throw refuse("a twin with other output redshifts (twin.json)");
+        if (!zs) throw refuse("other output redshifts");
         for (size_t i = 0; i < s_.redshifts.size(); i++)
             for (double sg : s_.smooth_mpc)
                 if (const fs::path p = table(i, sg, "population"); fs::exists(p, ec)) {
@@ -243,6 +253,22 @@ public:
                     const long cells = long(r.attr_i64("n_grid") * r.attr_i64("catalogue_coarsen"));
                     if (cells != s_.grid) throw refuse("tables from a " + std::to_string(cells) + "^3 grid, not " + std::to_string(s_.grid) + "^3");
                 }
+    }
+
+    // the files there but for logs (all that a call that failed has left)
+    std::vector<fs::path> files() const {
+        std::vector<fs::path> v;
+        std::error_code ec;
+        for (fs::recursive_directory_iterator it(dir_, ec), end; !ec && it != end; it.increment(ec))
+            if (!it->is_directory(ec) && it->path().extension() != ".log") v.push_back(it->path());
+        return v;
+    }
+    // what a start that failed left goes, but for its logs; false: the initial conditions or a snapshot are there, and all stays
+    bool undo() const {
+        std::error_code ec;
+        if (fs::exists(ics_mark(), ec) || count_snapshots(dir_ / "output")) return false;
+        for (const auto& p : files()) fs::remove(p, ec);
+        return true;
     }
 
     double on_disk_gb() const {
@@ -609,37 +635,33 @@ int run_box_set(int argc, char** argv) {
     bool plan = false, only_combine = false, no_velocity = false;
     po::options_description opts(
         "lamina box-set <folder> --boxes N [--sim TNG300|TNG100|TNG50|Gpc] [--redshifts LIST] [options]\n\n"
-        "Many boxes of one size, each with its own seed: made (lamina twin --code pm), gridded (PS-DTFE, curved cells) and "
-        "searched for voids one after the other, and their voids combined, with errors from the scatter between the "
-        "boxes. Only one box's grids are on the disk at a time. A set that was stopped goes on with the same command; a "
-        "larger --boxes adds boxes to it.\n\nOptions");
+        "Many boxes of one size, each with a seed of its own: simulated, gridded and searched for voids one after the other, "
+        "and their voids combined, with errors from the scatter between the boxes. The same command goes on with a stopped "
+        "set; a larger --boxes adds boxes.\n\n"
+        "Options");
     opts.add_options()("help,h", "this help")
         ("boxes", po::value(&boxes), "how many boxes the set is to have")
-        ("sim", po::value(&sim), "the size and the particle count of a box: TNG300 (default), TNG100, TNG50 or Gpc (680 Mpc/h). "
-                                 "The seeds are the set's own")
+        ("sim", po::value(&sim), "a box's size and particles: TNG300 (default), TNG100, TNG50 or Gpc (680 Mpc/h)")
         ("box", po::value(&box), "the size of a box in Mpc/h instead")
         ("particles", po::value(&particles), "particles per axis, even (default: the size's own, 624 for TNG300)")
-        ("first-seed", po::value(&first_seed), "the seed of the first box (default 1001); the others count up from it")
+        ("first-seed", po::value(&first_seed), "the first box's seed (default 1001); the others count up from it")
         ("seeds", po::value(&seeds_arg), "the seeds themselves instead, comma separated")
         ("redshifts", po::value(&redshifts), "output redshifts, comma separated (default 0)")
-        ("smooth-mpc", po::value(&smooth), "the voids' smoothing lengths in Mpc, comma separated (default 5.91, in boxes "
-                                           "under 303 Mpc a 51st of the box)")
-        ("grid", po::value(&grid), "the density grid's cells per axis (default 1024; 512 up to 400 particles per axis, 256 up to 200)")
+        ("smooth-mpc", po::value(&smooth), "the voids' smoothing lengths in Mpc, comma separated (default 5.91, or a 51st of a "
+                                           "smaller box)")
+        ("grid", po::value(&grid), "the density grid's cells per axis (default 1024; 512 or 256 for few particles)")
         ("no-velocity", po::bool_switch(&no_velocity), "leave the velocity grid and the voids' velocity profiles out")
-        ("keep", po::value(&keep), "what of each box stays on the disk: tables (a few MB), snapshots (default; the "
-                                   "particles, 12.5 bytes each, and the tables), grids (also the grids) or all (also the initial "
-                                   "conditions). The same seed makes the rest again. The set keeps to the last one given; a smaller "
-                                   "one also removes the files of the boxes that are done")
-        ("min-free-gb", po::value(&min_free), "stop before a box that would leave less than this free on the disk (default 20)")
+        ("keep", po::value(&keep), "what stays of each box: tables, snapshots (default), grids (snapshots too) or all (the "
+                                   "initial conditions too); less than before removes files")
+        ("min-free-gb", po::value(&min_free), "stop before a box that would leave less than this free (default 20)")
         ("pm-steps", po::value(&pm_steps), "lamina twin's --pm-steps (default 80)")
-        ("pm-factor", po::value(&pm_factor), "lamina twin's --pm-factor: 1, 2, 3 or 4 mesh cells per particle spacing (default: "
-                                             "its own choice for this machine's memory)")
-        ("restart-minutes", po::value(&restart_minutes), "lamina twin's --restart-minutes; 0: no restart files (a box needs less room "
-                                                         "on the disk, and one that was stopped starts again at its first step)")
+        ("pm-factor", po::value(&pm_factor), "mesh cells per particle spacing: 1 to 4 (default: by the memory)")
+        ("restart-minutes", po::value(&restart_minutes), "minutes between a run's restart files; 0: none")
         ("monofonic", po::value(&monofonic), "the monofonIC program (default 'monofonIC' in PATH)")
         ("ps-dtfe", po::value(&ps), "the PS-DTFE program (default: the one beside lamina)")
         ("threads", po::value(&threads), "threads (default: all cores)")
         ("combine", po::bool_switch(&only_combine), "only combine the boxes that are done")
+        ("verbose", kVerboseHelp)
         ("plan", po::bool_switch(&plan), "say what the set needs (memory, disk) and stop");
     po::options_description hidden;
     hidden.add_options()("path", po::value(&folder));
@@ -653,6 +675,8 @@ int run_box_set(int argc, char** argv) {
         std::cout << opts << std::endl;
         return 0;
     }
+    verbose_output() = verbose_output() || vm.count("verbose");
+    setenv("LAMINA_VERBOSE", "3", 1);   // (its programs': the logs of the boxes hold every line)
     if (folder.empty()) return say("lamina box-set: give the set's folder ('lamina box-set --help')"), 2;
     try {
         h5::quiet();
@@ -663,13 +687,14 @@ int run_box_set(int argc, char** argv) {
         // the set's settings: kept from its first call (a set is one experiment), or worked out from the options
         Setup s;
         std::vector<long> seeds;
-        const std::string bad = file.string() + " is not a box set's settings, or is damaged: move it away, or give another folder";
+        const std::string bad = "the settings of the set in this folder cannot be read: choose another folder";
         const auto old = read_json_file(file.string());
         if (const json::object* o = old ? old->if_object() : nullptr; o && o->contains("made_by") && o->at("made_by") == "lamina box-set") {
             try {
                 s = Setup::from(*o);
                 for (const auto& v : o->at("seeds").as_array()) seeds.push_back(v.to_number<long>());
                 if (const json::value* v = o->if_contains("keep"); v && !vm.count("keep")) keep = json::value_to<std::string>(*v);
+                if (!s.redshifts.empty() && s.redshifts.front() >= kStart) s = Setup(), seeds.clear();   // (no box of it could be made)
             } catch (const std::exception&) {              // (a key that is missing or of another type)
                 throw std::runtime_error(bad);
             }
@@ -701,7 +726,7 @@ int run_box_set(int argc, char** argv) {
                 if (w.smooth_mpc.empty()) w.smooth_mpc = {std::min(kSmoothMpc, std::round(w.box_mpc() / 51.2 * 1e4) / 1e4)};
             }
             if (vm.count("grid")) w.grid = grid;
-            else if (seeds.empty()) w.grid = w.particles > 400 ? 1024 : w.particles > 200 ? 512 : 256;
+            else if (seeds.empty()) w.grid = set_grid(w.particles);
             if (seeds.empty() || vm.count("pm-steps")) w.pm_steps = pm_steps;
             if (seeds.empty() || vm.count("pm-factor")) w.pm_factor = pm_factor;
             if (seeds.empty() || no_velocity) w.velocity = !no_velocity;
@@ -709,14 +734,15 @@ int run_box_set(int argc, char** argv) {
             if (!(w.box > 0)) throw std::runtime_error("--box takes a size in Mpc/h");
             if (w.particles < 8 || w.particles % 2) throw std::runtime_error("--particles must be even (and is needed with --box)");
             if (w.redshifts.empty() || !(w.redshifts.back() > -0.99)) throw std::runtime_error("--redshifts takes one or more redshifts above -0.99");
+            if (w.redshifts.front() >= kStart)
+                throw std::runtime_error("redshift " + fmt_g(w.redshifts.front(), 6) + " is too high: the boxes start at z = " + fmt_g(kStart, 6));
             for (double v : w.smooth_mpc)
                 if (!(v > 0 && v < w.box_mpc() / 4)) throw std::runtime_error("--smooth-mpc takes lengths in Mpc, well under the box");
             std::set<std::string> tags;   // (the tables' names: the redshift to 2 decimals, the smoothing to 4 digits)
             for (double z : w.redshifts)
                 for (double v : w.smooth_mpc)
                     if (!tags.insert(tag(z, v)).second)
-                        throw std::runtime_error("two outputs would share the tables " + tag(z, v) + ": give redshifts at least 0.01 apart "
-                                                 "and smoothing lengths that differ in 4 digits");
+                        throw std::runtime_error("give redshifts at least 0.01 apart and smoothing lengths that differ in 4 digits");
             if (w.grid < 32 || w.grid > 4096) throw std::runtime_error("--grid takes 32 to 4096 cells per axis");
             if (!seeds.empty()) {
                 const json::object a = s.to_json(), b = w.to_json();
@@ -725,12 +751,12 @@ int run_box_set(int argc, char** argv) {
                     if (kv.value() != b.at(kv.key()))
                         other += (other.empty() ? "" : "; ") + std::string(kv.key()) + " " + py_json_dumps(kv.value()) + ", not " + py_json_dumps(b.at(kv.key()));
                 if (!other.empty())
-                    throw std::runtime_error("this set was started with other settings: " + other + ". All boxes of a set are made alike: "
-                                             "leave the option out, or give the new set a folder of its own");
+                    throw std::runtime_error("this set was started with other settings (" + other + "): use the same, or choose another folder");
             }
             s = w;
         }
         // the seeds: those the set has, then new ones
+        bool fresh = seeds.empty();            // nothing of the set is there yet
         std::vector<long> want = seeds;
         for (double v : parse_list(seeds_arg, "--seeds"))
             if (std::find(want.begin(), want.end(), long(v)) == want.end()) want.push_back(long(v));
@@ -747,7 +773,7 @@ int run_box_set(int argc, char** argv) {
         int mesh = s.pm_factor * s.particles;
         for (long v : seeds)
             if (!mesh) mesh = Box(root, v, s).mesh();
-        for (long v : seeds) Box(root, v, s).check(mesh);
+        for (long v : seeds) Box(root, v, s).check(mesh), fresh = fresh && Box(root, v, s).files().empty();
 
         auto finished = [&] {
             std::vector<long> d;
@@ -775,25 +801,47 @@ int run_box_set(int argc, char** argv) {
                                       snap + nz * snap + (keep == "grids" || keep == "all" ? nz : 1.) * grids * 1.1});
         const size_t todo = seeds.size() - finished().size();
         auto g3 = [](double v) { return fmt_g(v, 3); };
+        if (!plan) say(version_line());
         say("lamina box-set: " + std::to_string(seeds.size()) + (seeds.size() == 1 ? " box of " : " boxes of ") + fmt_g(s.box, 6) + " Mpc/h (" + fmt_g(s.box_mpc(), 4) + " Mpc), " +
             std::to_string(s.particles) + "^3 particles each, together the volume of one " +
             fmt_g(s.box_mpc() * std::cbrt(double(seeds.size())), 4) + " Mpc box; " + std::to_string(todo) + " to do");
-        say("  disk: " + (left > 0 ? "about " + g3(left) + " GB stays of each box, " + g3(left * double(todo)) + " GB in all" : std::string("only tables stay of each box")) +
-            " (--keep " + keep + "); one box needs " + g3(most) + " GB while it runs");
-        const double ram = physical_memory_bytes() / 1e9;
+        const double ram = physical_memory_bytes() / gb::kMemory;
         const int cells_pm = pm_mesh_size(mesh > 0 ? double(mesh) / s.particles : pm_mesh_factor(s.particles, ram), s.particles);
-        const double solver = pm_memory_gb(n3, cells_pm, threads > 0 ? threads : usable_threads()), cut = 24.2e-9 * n3 + grids + 1.;   // (ps_lattice_plan.h's least)
-        say("  memory: the particles " + g3(solver) + " GB (a " + std::to_string(cells_pm) + "^3 mesh), PS-DTFE at least " + g3(cut) + " GB" +
-            (ram > 0 ? ", of this machine's " + g3(ram) + " GB" : std::string()));
-        if (ram > 0 && std::max(solver, cut) > 0.9 * ram) say("  WARNING: that is more than this machine's memory: lower --particles or --pm-factor");
+        // the largest of a box's three steps: its initial conditions, its run and its grids (ps_lattice_plan.h's least)
+        const double start = monofonic_memory_gb(n3), solver = pm_memory_gb(n3, cells_pm, threads > 0 ? threads : usable_threads()), cut = (24.2 * n3 + 1e9) / gb::kMemory;
+        const double needed = std::max({start, solver, cut});
+        say(plan_lines::memory(needed, ram));
+        say("  disk: " + (left > 0 ? g3(left * double(todo)) + " GB in all, " + g3(left) + " GB a box (" + g3(most) + " GB while one runs)"
+                                  : g3(most) + " GB while a box runs, then only its tables"));
+        times::Timing work;            // (one box, all of it)
+        work.kind = "box", work.engine = "CPU", work.particles = n3, work.cells = cells;
+        work.like = std::to_string(s.redshifts.size()) + " redshifts, " + std::to_string(s.smooth_mpc.size()) + " smoothings" + (s.velocity ? ", velocities" : "");
+        if (const auto t = times::expect(work); t && todo) {
+            auto all = *t;
+            all.seconds *= double(todo);
+            say("  time: " + (todo > 1 ? times::about(*t) + " a box, " + times::duration(all.seconds) + " in all" : times::about(all)));
+        }
+        const int factor = cells_pm / s.particles;
+        say(plan_lines::mesh(cells_pm, factor));
+        // (each box's voids, as 'lamina population' searches them here)
+        OutputInput density;
+        density.n = s.grid, density.frame.cell_mpc = s.box_mpc() / s.grid;
+        int blocks = 1;
+        for (double sg : s.smooth_mpc) blocks = std::max(blocks, catalogue_blocks(density, {}, sg));
+        if (blocks > 1) say("  voids: searched on averages over " + std::to_string(blocks) + "^3 cells, for lack of memory");
+        const bool too_large = ram > 0 && needed > 0.9 * ram;
+        if (too_large) say(std::string("  WARNING: more than this computer's memory: lower --particles") + (needed == solver ? " or --pm-factor" : ""));
+        else if (const std::string w = plan_lines::little_free(needed); !w.empty()) say(w);
+        if (factor < 2 && !too_large) say(plan_lines::kCoarse);
         auto free_gb = [&] {
             const double b = disk_free_bytes(nearest_folder(root.string()));
             return b > 0. ? b / 1e9 : 1e30;
         };
-        if (const double f = free_gb(); f - min_free < left * double(todo > 0 ? todo - 1 : 0) + (todo ? most : 0))
-            say("  WARNING: " + g3(f) + " GB is free, " + g3(min_free) + " GB of it to be left (--min-free-gb): room for about " +
-                std::to_string(std::max(0L, left > 0 ? long((f - min_free - most) / left) + (f - min_free >= most) : f - min_free >= most ? long(todo) : 0L)) +
-                " more boxes" + (keep == "tables" ? "" : "; --keep tables leaves only a few MB of each"));
+        if (const double f = free_gb(); f - min_free < left * double(todo > 0 ? todo - 1 : 0) + (todo ? most : 0)) {
+            const long room = std::max(0L, left > 0 ? long((f - min_free - most) / left) + (f - min_free >= most) : f - min_free >= most ? long(todo) : 0L);
+            say("  WARNING: " + (room ? "room for " + std::to_string(room) + " more " + (room == 1 ? "box" : "boxes") : std::string("no room for another box")) + " (" + g3(f) +
+                " GB free, " + g3(min_free) + " GB kept free)");
+        }
         if (plan) return 0;
         fs::create_directories(root);
         const runs::FolderHold hold(root.string(), "lamina box-set");
@@ -808,6 +856,18 @@ int run_box_set(int argc, char** argv) {
         js["seeds"] = json::array(seeds.begin(), seeds.end());
         js["keep"] = keep;
         if (!old || *old != json::value(js)) write_text(file, py_json_dumps(js, 2) + "\n");
+        // a first box that fails before anything of it is kept takes the settings with it: they would bind the folder
+        struct Unbind {
+            std::function<void()> undo;
+            ~Unbind() {
+                if (undo) undo();
+            }
+        } unbind;
+        if (fresh)
+            unbind.undo = [&] {
+                std::error_code ec;
+                if (Box(root, seeds.front(), s).undo()) fs::remove(file, ec);
+            };
         size_t k = 0;
         bool combined = false;
         for (long seed : seeds) {
@@ -816,11 +876,19 @@ int run_box_set(int argc, char** argv) {
             if (!b.done()) {
                 const double needs = std::max(0., most - b.on_disk_gb());   // (a stopped box has part of it already)
                 if (const double f = free_gb(); f - needs < min_free)
-                    throw std::runtime_error("only " + g3(f) + " GB is free: box " + std::to_string(k) + " needs " + g3(needs) + " GB and " + g3(min_free) +
-                                             " GB is to stay free (--min-free-gb); the boxes done so far are combined");
+                    throw std::runtime_error("only " + g3(f) + " GB is free: box " + std::to_string(k) + " needs " + g3(needs) + " GB, and " + g3(min_free) +
+                                             " GB is kept free; the finished boxes are combined");
                 say("lamina box-set: box " + std::to_string(k) + " of " + std::to_string(seeds.size()) + " (seed " + std::to_string(seed) + ")");
                 p.pm_factor = mesh / s.particles;
+                const bool whole = !(b.on_disk_gb() > 0);          // (no part of it from a run that stopped)
+                const auto t0 = std::chrono::steady_clock::now();
                 b.make(p, keep);
+                if (whole) {
+                    work.seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+                    work.peak_gb = times::own_peak_gb(true);
+                    times::record(work);
+                }
+                unbind.undo = nullptr;
                 if (!mesh) mesh = b.mesh();
                 combine_all(finished());   // (after every box: the set so far can be looked at)
                 combined = true;
@@ -829,7 +897,7 @@ int run_box_set(int argc, char** argv) {
             }
         }
         if (!combined) combine_all(finished());
-        say("lamina box-set: done; the combined tables are in " + (root / "combined").string());
+        say("lamina box-set: done; the combined tables are in " + (root / "combined").string() + peak_memory());
         return 0;
     } catch (const Failed& e) {
         say(std::string("lamina box-set: ") + e.what());

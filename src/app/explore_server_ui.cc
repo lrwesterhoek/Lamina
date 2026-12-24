@@ -2,24 +2,24 @@
 
 #include <QFileDialog>
 #include <QFormLayout>
-#include <QGroupBox>
 #include <QHBoxLayout>
 #include <QLabel>
-#include <QLineEdit>
 #include <QMessageBox>
+#include <QPointer>
 #include <QPushButton>
 #include <QTimer>
 #include <QToolButton>
 #include <QVBoxLayout>
 
 #include <algorithm>
-#include <cstdarg>
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <csignal>
 #include <stdexcept>
 #include <chrono>
 #include <thread>
+#include <tuple>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
@@ -27,7 +27,8 @@
 #include "../posix_compat.h"
 
 #include "../analysis/util.h"
-#include "explore_voids_ui.h"
+#include "explore_zoom_ui.h"
+#include "folders.h"
 #include "widgets.h"
 #include "wrap_row.h"
 
@@ -38,31 +39,13 @@ namespace fs = std::filesystem;
 
 namespace {
 
-std::string pf(const char* f, ...) {
-    char b[1024];
-    va_list a;
-    va_start(a, f);
-    std::vsnprintf(b, sizeof b, f, a);
-    va_end(a);
-    return b;
-}
-
-std::string commas(int64_t v) {
-    std::string s = std::to_string(v), out;
-    for (size_t i = 0; i < s.size(); i++) {
-        if (i && (s.size() - i) % 3 == 0) out += ',';
-        out += s[i];
-    }
-    return out;
-}
-
-// free space on the disk of 'path' (its nearest existing ancestor), in GB; inf when it cannot be read
-double free_gb(const std::string& path) {
+// free space on the disk of 'path' (its nearest existing ancestor), in bytes; inf when it cannot be read
+double free_bytes(const std::string& path) {
     fs::path p(path);
     std::error_code ec;
     while (!fs::exists(p, ec) && p != p.parent_path()) p = p.parent_path();
     const double b = disk_free_bytes(p.generic_string());
-    return b > 0 ? b / 1e9 : std::numeric_limits<double>::infinity();
+    return b > 0 ? b : std::numeric_limits<double>::infinity();
 }
 
 std::string tail_of(const std::string& path, size_t n) {
@@ -81,19 +64,13 @@ std::string tail_of(const std::string& path, size_t n) {
 
 ServerPanel::ServerPanel(QVBoxLayout* page, QWidget* owner, std::string repo, std::function<std::string()> data_root)
     : QObject(owner), owner_(owner), repo_(std::move(repo)), data_root_(std::move(data_root)) {
-    auto* g = new QGroupBox("Source");
-    g->setToolTip("Point values and the streams at a point come from the output's tessellation: every stream at a "
-                  "point, with its density, velocity and the Lagrangian position its matter came from. A big "
-                  "snapshot's tessellation is kept on disk as partitions, each with a compact copy that loads in "
-                  "moments; it is built once, about as long as a grid run of that snapshot.");
-    auto* f = new FormLayout(g);
+    group_ = new Collapsible("Tessellation", "", nullptr, [this] { return state_ ? state_text() : std::string(); });
+    auto* f = form_ = group_->form();
     auto* srow = new QHBoxLayout;
     snapshot_ = new ElidedLabel("—");
     srow->addWidget(snapshot_, 1);
     auto* snap_btn = new QToolButton;
     snap_btn->setText("Snapshot…");
-    snap_btn->setToolTip("The snapshot file this output was computed from, when the launcher cannot find it (the "
-                         "input moved, or an output opened by hand). Point values and exact cell averages read it.");
     connect(snap_btn, &QToolButton::clicked, this, [this] { choose_snapshot(); });
     srow->addWidget(snap_btn);
     f->addRow("Snapshot", srow);
@@ -104,27 +81,9 @@ ServerPanel::ServerPanel(QVBoxLayout* page, QWidget* owner, std::string repo, st
     irow->addWidget(ics_, 1);
     ics_btn_ = new QToolButton;
     ics_btn_->setText("ICs…");
-    ics_btn_->setToolTip("The simulation's initial conditions (combined_ics.hdf5), when the launcher cannot find "
-                         "them. It looks beside the snapshot folder, on a run's scratch disk and on every mounted disk "
-                         "under a folder of the data root's name. Phase-space point values and exact cell averages "
-                         "take the Lagrangian positions from them.");
     connect(ics_btn_, &QToolButton::clicked, this, [this] { choose_ics(); });
     irow->addWidget(ics_btn_);
     f->addRow("Initial conditions", ics_row_);
-    cache_ = new QLineEdit;
-    cache_->setToolTip("Where the tessellation is kept: a local disk with room, never iCloud Drive. About 0.15 KB per "
-                       "tessellation vertex, tens of GB for a big snapshot; empty, the runs' scratch disk, else beside "
-                       "the data (the grey text).");
-    // a folder typed or picked is kept; emptied, the default comes back
-    connect(cache_, &QLineEdit::textEdited, this, [this](const QString& t) { cache_user_set_ = !t.trimmed().isEmpty(); });
-    connect(cache_, &QLineEdit::editingFinished, this, [this] { refresh(); });
-    auto* crow = new QHBoxLayout;
-    crow->addWidget(cache_, 1);
-    auto* cb = new QToolButton;
-    cb->setText("…");
-    connect(cb, &QToolButton::clicked, this, [this] { browse_cache(); });
-    crow->addWidget(cb);
-    f->addRow("Tessellation folder", crow);
     auto* brow = new QHBoxLayout;
     state_ = new QLabel;
     state_->setWordWrap(true);
@@ -133,10 +92,13 @@ ServerPanel::ServerPanel(QVBoxLayout* page, QWidget* owner, std::string repo, st
     connect(btn_, &QPushButton::clicked, this, [this] { button(); });
     brow->addWidget(btn_, 0, Qt::AlignTop);
     f->addRow(brow);
-    page->addWidget(g);
+    page->addWidget(group_);
     build_timer_ = new QTimer(this);
     build_timer_->setInterval(500);
     connect(build_timer_, &QTimer::timeout, this, [this] { poll_build(); });
+    on_folders_changed([self = QPointer<ServerPanel>(this)] {
+        if (self) self->refresh();
+    });
     thread_ = std::thread([this] { loop(); });
 }
 
@@ -185,31 +147,110 @@ void ServerPanel::loop() {
     }
 }
 
+// (on the server's own thread) the loaded tessellation let go, its process ended
+void ServerPanel::release() {
+    if (est_) {
+        try {
+            est_->close();
+        } catch (...) {
+        }
+        est_.reset();
+    }
+    server_pid_ = -1;
+}
+
 bool ServerPanel::same(const ex::OutputSet* a, const ex::OutputSet* b) { return a && b && a->root == b->root; }
+
+namespace {
+// a file chosen by hand holds for the outputs of one snapshot folder (its initial conditions: of the simulation), or for a
+// run of its own file
+std::string files_key(const ex::OutputSet& o0) {
+    const ex::OutputSet& o = o0.parent ? *o0.parent : o0;
+    return o.sidecar() ? o.root : o.dir;
+}
+std::string ics_key(const ex::OutputSet& o0) {
+    const ex::OutputSet& o = o0.parent ? *o0.parent : o0;
+    return o.sidecar() ? o.root : fs::path(o.dir).parent_path().generic_string();
+}
+bool is_file(const std::string& path) {
+    std::error_code ec;
+    return !path.empty() && fs::is_regular_file(path, ec);
+}
+}  // namespace
+
+std::pair<std::string, std::string> ServerPanel::chosen(const ex::OutputSet& o) const {
+    const auto one = [](const std::map<std::string, std::string>& by, const std::string& key) {
+        const auto it = by.find(key);
+        return it != by.end() && is_file(it->second) ? it->second : std::string();      // (gone since: the one it finds)
+    };
+    return {one(snapshots_, files_key(o)), one(ics_by_, ics_key(o))};
+}
+
+ex::TessFolders ServerPanel::folders_for(const std::string& snapshot) const {
+    ex::TessFolders f{folders().tessellation, folders().scratch};
+    std::error_code ec;
+    if (const auto it = moved_.find(snapshot); f.chosen.empty() && it != moved_.end() && fs::is_directory(it->second, ec))
+        f.chosen = it->second;
+    return f;
+}
+
+boost::json::object ServerPanel::state() const {
+    boost::json::object d;
+    for (const auto& [name, by] : {std::pair("snapshots", &snapshots_), std::pair("ics", &ics_by_), std::pair("moved", &moved_)}) {
+        boost::json::object o;
+        for (const auto& [k, v] : *by) o[k] = v;
+        if (!o.empty()) d[name] = o;
+    }
+    return d;
+}
+
+void ServerPanel::restore_state(const boost::json::object& d) {
+    for (const auto& [name, by] : {std::pair("snapshots", &snapshots_), std::pair("ics", &ics_by_), std::pair("moved", &moved_)})
+        if (const auto* v = d.if_contains(name); v && v->is_object())
+            for (const auto& kv : v->as_object())
+                if (kv.value().is_string()) (*by)[std::string(kv.key())] = std::string(kv.value().as_string());
+    refresh();
+}
+
+ex::PlanOptions ServerPanel::plan_options(const ex::OutputSet& o) const {
+    ex::PlanOptions po;
+    po.repo = repo_;
+    std::tie(po.snapshot, po.ics) = chosen(o);
+    po.ic_roots = ex::ic_search_roots(data_root_ ? data_root_() : std::string());
+    if (running_for(&o)) po.server_partitions = n_partitions();
+    if ((running_ || starting_) && same(server_output_.get(), &o)) po.cache_dir = server_cache_;
+    const auto kw = ex::server_settings(o.parent ? *o.parent : o, po.snapshot, po.ics, po.ic_roots);
+    po.folders = folders_for(kw ? kw->snapshot : "");
+    return po;
+}
 
 ex::ServerPlan ServerPanel::plan(const ex::OutputSet& o) const {
     ex::ServerInputs in;
     in.repo = repo_;
-    if (auto it = snapshots_.find(o.root); it != snapshots_.end()) in.snapshot = it->second;
-    const std::string ics_key = o.sidecar() ? o.root : fs::path(o.dir).parent_path().generic_string();
-    if (auto it = ics_by_.find(ics_key); it != ics_by_.end()) in.ics = it->second;
+    std::tie(in.snapshot, in.ics) = chosen(o);
     in.ic_roots = ex::ic_search_roots(data_root_ ? data_root_() : std::string());
-    in.cache_dir = ss(cache_->text());
+    const auto kw = ex::server_settings(o.parent ? *o.parent : o, in.snapshot, in.ics, in.ic_roots);
+    in.folders = folders_for(kw ? kw->snapshot : "");
     const char* flat = std::getenv("LAMINA_FLAT_MESH");
     in.flat_mesh = !(flat && std::string(flat) == "0");
     if (const char* p = std::getenv("LAMINA_SERVER_PARTITION")) in.partition = std::atoi(p);   // tests: a composite
     return ex::server_plan(o, in);
 }
 
-TessState ServerPanel::tess(const ex::ServerPlan& p) {
-    if (!p.kw) return {};
-    std::error_code ec;
-    const auto t = fs::last_write_time(p.cache_dir, ec);
-    const std::string key = p.cache_dir + "|" + (ec ? std::string("-") : std::to_string(static_cast<long long>(t.time_since_epoch().count()))) +
-                            "|" + p.kw->snapshot + "|" + p.kw->lagrangian_input + "|" + (p.kw->phase_space ? "1" : "0");
-    if (auto it = tess_memo_.find(key); it != tess_memo_.end()) return it->second;
-    if (tess_memo_.size() > 64) tess_memo_.clear();
-    return tess_memo_[key] = ex::tess_state(p);
+std::pair<std::string, std::string> ServerPanel::files(const ex::OutputSet& o) const {
+    const ex::ServerPlan p = plan(o);
+    return p.kw ? std::make_pair(p.kw->snapshot, p.kw->lagrangian_input) : std::pair<std::string, std::string>();
+}
+
+// Another file chosen by hand: a tessellation loaded or loading from the one before goes ('had': what the output shown
+// was read from)
+void ServerPanel::rechosen(const std::pair<std::string, std::string>& had) {
+    if ((running_ || starting_) && server_output_ && files(*server_output_) != server_files_) {
+        if (starting_) cancel_load();
+        else unload();
+    }
+    refresh();
+    if (files_changed && files(*current_) != had) files_changed();
 }
 
 std::string ServerPanel::phase() const { return starting_ ? "starting" : running_ ? "running" : "stopped"; }
@@ -218,20 +259,19 @@ bool ServerPanel::running_for(const ex::OutputSet* o) const { return running_ &&
 
 int ServerPanel::n_partitions() const { return running_ ? parts_.load() : 0; }
 
-std::string ServerPanel::cache_dir_for(const ex::OutputSet& o) const {
-    if ((running_ || starting_) && same(server_output_.get(), &o)) return server_cache_;
-    return ss(cache_->text());
-}
-
 std::string ServerPanel::state_text() const { return ss(state_->text()); }
-std::string ServerPanel::button_text() const { return ss(btn_->text()); }
+std::string ServerPanel::snapshot_path() const {
+    return snapshot_->full_text() == "not found" ? std::string() : ss(snapshot_->toolTip());
+}
+std::string ServerPanel::button_text() const { return btn_->isHidden() ? std::string() : ss(btn_->text()); }
+bool ServerPanel::group_open() const { return group_->is_open(); }
 
 QWidget* ServerPanel::widget(const std::string& name) const {
     if (name == "snapshot") return snapshot_;
     if (name == "ics") return ics_btn_;
-    if (name == "cache") return cache_;
     if (name == "button") return btn_;
     if (name == "state") return state_;
+    if (name == "group") return group_;
     return nullptr;
 }
 
@@ -240,9 +280,22 @@ std::string ServerPanel::why_not(const ex::OutputSet& o) {
     return !p.kw ? std::string(ex::kNoSnapshotText) : p.problem;
 }
 
+std::string ServerPanel::to_do(const ex::OutputSet& o) const { return ex::tess_state(plan(o)).complete ? "load" : "build"; }
+
+void ServerPanel::open_group() { group_->set_open(true); }
+
+void ServerPanel::need() {
+    if (current_ && !((running_ || starting_) && same(server_output_.get(), current_.get())) && !ex::tess_quick(plan(*current_)))
+        open_group();
+}
+
+void ServerPanel::say(const std::string& text) {
+    state_->setText(qs(text));
+    group_->update_summary();
+}
+
 void ServerPanel::set_output(std::shared_ptr<const ex::OutputSet> o) {
     current_ = std::move(o);
-    if (current_ && !cache_user_set_) cache_->setText("");
     refresh();
 }
 
@@ -252,47 +305,49 @@ void ServerPanel::refresh() {
     std::optional<ex::ServerPlan> p;
     if (o) p = plan(*o);
     const bool has = p && p->kw;
-    ics_row_->setVisible(has && p->kw->phase_space);
+    form_->setRowVisible(ics_row_, has && p->kw->phase_space);
     if (has) {
         snapshot_->set_full_text(qs(fs::path(p->kw->snapshot).filename().generic_string()));
         snapshot_->setToolTip(qs(p->kw->snapshot));
         const std::string lag = p->kw->lagrangian_input;
-        ics_->set_full_text(qs(lag.empty() ? std::string("the snapshot's own InitialCoordinates")
-                                           : fs::path(lag).filename().generic_string()));
+        ics_text_ = !p->problem.empty() ? "not found"
+                    : !lag.empty()      ? fs::path(lag).filename().generic_string()
+                    : p->kw->phase_space && ex::has_initial_coordinates(p->kw->snapshot) == std::optional<bool>(true)
+                        ? "in the snapshot"
+                        : "—";
+        ics_->set_full_text(qs(ics_text_));
         ics_->setToolTip(qs(lag));
     } else {
         snapshot_->set_full_text("not found");
-        snapshot_->setToolTip("");
-        ics_->set_full_text("the snapshot's own InitialCoordinates");
-        ics_->setToolTip("");
+        ics_text_ = "not found";
+        ics_->set_full_text(qs(ics_text_));
     }
-    if (!cache_user_set_ && p) cache_->setPlaceholderText(qs(p->cache_dir));
     const bool mine = o && same(server_output_.get(), o);
+    btn_->setVisible(true);
     if (ph == "starting") {
         btn_->setText(ex::kTessCancelText);
         btn_->setEnabled(true);
     } else if (ph == "running" && mine) {
         btn_->setText(ex::kTessUnloadText);
         btn_->setEnabled(true);
-        state_->setText(qs("Tessellation: loaded (" + info_ + "). Click the map for the streams at a point."));
+        say("Loaded: " + info_);
     } else {
-        const std::string why = o && !has ? std::string(ex::kNoSnapshotText) : p ? p->problem : std::string();
-        const bool quick = p && p->ok() && tess(*p).ready;
-        btn_->setText(quick ? ex::kTessLoadText : ex::kTessBuildText);
-        btn_->setEnabled(has && why.empty());
-        if (!note_.empty() && o && note_for_ == o->root) {
-            state_->setText(qs(note_));
-        } else {
+        const bool noted = !note_.empty() && o && note_for_ == o->root, quick = p && ex::tess_quick(*p);
+        btn_->setText(p && ex::tess_state(*p).complete ? ex::kTessLoadText : ex::kTessBuildText);
+        btn_->setEnabled(p && p->ok());
+        btn_->setVisible(p && p->ok() && (!quick || noted));      // (a click on the map or a zoom loads it)
+        std::string line = noted ? note_ : o ? ex::tessellation_text(*p) : std::string();
+        if (!noted) {
             note_.clear();
-            state_->setText(o ? qs(ex::tessellation_text(*p)) : QString());
             state_->setToolTip("");
         }
         if (ph == "running") {                   // loaded for another output: its memory is still held
-            const std::string other = server_output_ ? server_output_->title : "another output";
-            state_->setText(state_->text() + qs(" (Loaded now: " + other + "'s; Unload frees it.)"));
+            line += " · still loaded: " + (server_output_ ? server_output_->title : "another output");
             btn_->setText(ex::kTessUnloadText);
             btn_->setEnabled(true);
+            btn_->setVisible(true);
         }
+        say(line);
     }
 }
 
@@ -302,34 +357,33 @@ void ServerPanel::set_note(const std::string& text) {
     refresh();
 }
 
+void ServerPanel::cancel_load() {
+    if (!starting_) return;
+    after_load_.clear();
+    start_cancelled_ = true;                        // the build's start() then fails: reported as cancelled
+    if (const int pid = spawn_pid_.load(); pid > 0) ::kill(pid, SIGKILL);
+}
+
 void ServerPanel::button() {
     if (starting_) {
-        after_load_.clear();
-        start_cancelled_ = true;                    // the build's start() then fails: reported as cancelled
-        if (const int pid = spawn_pid_.load(); pid > 0) ::kill(pid, SIGKILL);
+        cancel_load();
         return;
     }
     if (running_) {
-        running_ = false;
-        parts_ = 0;
-        post([this] {
-            if (est_) {
-                try {
-                    est_->close();
-                } catch (...) {
-                }
-                est_.reset();
-            }
-            server_pid_ = -1;
-            QMetaObject::invokeMethod(this, [this] {
-                if (stopped) stopped();
-            }, Qt::QueuedConnection);
-        });
-        refresh();
+        unload();
         return;
     }
     note_.clear();
     start(true);
+}
+
+// (said at once, not when the process has ended: a click made meanwhile waits for the next load)
+void ServerPanel::unload() {
+    running_ = false;
+    parts_ = 0;
+    post([this] { release(); });
+    refresh();
+    if (stopped) stopped();
 }
 
 bool ServerPanel::load_then(std::shared_ptr<const ex::OutputSet> o, std::function<void()> then) {
@@ -356,25 +410,12 @@ void ServerPanel::start(bool confirm) {
     const ex::ServerSettings& kw = *p.kw;
     std::string cache = p.cache_dir;
     const auto cost = server_cost(kw.snapshot, kw.phase_space);
-    const TessState st = tess(p);
-    std::optional<double> need;
-    if (cost) need = cost->split ? cost->budget_gb : cost->single_gb;
-    if (st.ready && cost && cost->split) need.reset();     // mapped flat meshes: the pages a request touches
-    const std::string name = fs::path(kw.snapshot).filename().generic_string();
-    if (!heavy_ok(owner_, "Load the tessellation",
-                  cost ? "The tessellation of " + name + " (" + commas(cost->particles) + " particles)"
-                       : std::string("The tessellation"),
-                  need, confirm_heavy, status)) {
-        after_load_.clear();
-        set_note("Tessellation: not loaded: a DTFE run is going.");
-        return;
-    }
-    double room = free_gb(cache);
-    const double need_gb = cost ? cost->cache_gb + (p.opts.flat_mesh ? cost->flat_gb : 0.0) : 0.0;   // .tess + .flat
-    std::string moved;
-    if (cost && !cache_user_set_ && room < 1.1 * need_gb && !st.built &&
-        cached_partition_sets(cache, kw.snapshot, kw.lagrangian_input).empty()) {
-        // the default folder's disk has no room (and holds none of them yet): the roomiest other disk with simulations
+    const TessState st = ex::tess_state(p);
+    const double room = free_bytes(cache), need_bytes = cost ? ex::cache_need_gb(p, *cost) * gb::kDisk : 0.0;
+    bool moved = false;
+    if (cost && folders().tessellation.empty() && room < 1.1 * need_bytes && !st.built) {
+        // no Tessellation folder is set and the disk has no room (and holds none of it yet): the roomiest other disk with
+        // simulations
         std::string best;
         double best_free = -1;
         for (const auto& r : ex::ic_search_roots(data_root_ ? data_root_() : std::string())) {
@@ -382,74 +423,71 @@ void ServerPanel::start(bool confirm) {
             if (!fs::is_directory(r, ec) || ::access(r.c_str(), W_OK) != 0 ||
                 r.find("Mobile Documents") != std::string::npos)
                 continue;
-            const double f = free_gb(r);
+            const double f = free_bytes(r);
             if (f > best_free) best = r, best_free = f;
         }
-        if (!best.empty() && best_free >= 1.1 * need_gb) {
-            moved = pf(" (moved from %s: %.0f GB free there)", cache.c_str(), room);
-            cache = (fs::path(best) / ".dtfe-tessellation-cache").generic_string();
-            room = best_free;
-            cache_->setText(qs(cache));
+        if (!best.empty() && best_free >= 1.1 * need_bytes) {
+            moved = true;
+            cache = lamina::tessellation_folder(best);
             p.cache_dir = cache;
             p.opts.tessellation_cache = cache;
         }
     }
-    if (confirm && cost && cost->split && !st.ready) {
-        const std::string full = room >= 1.1 * need_gb
-                                     ? std::string()
-                                     : "\n\n⚠ Not enough room there: choose a tessellation folder on a disk with more "
-                                       "free space (…).";
-        const std::string first =
-            st.complete ? "every partition is built already: this first load reads each once and writes its compact "
-                          "copy beside it; later loads take seconds."
-                        : std::string("builds every partition") + (st.built ? " still missing" : "") +
-                              ", about as long as a grid run of this snapshot; later loads take seconds.";
-        const std::string text =
-            pf("%s particles: one tessellation would need ~%.0f GB, more than the %.0f GB this machine allows a run. "
-               "It is kept on disk as partitions instead:\n\n  folder  ~%.0f GB in %s  (%.0f GB free)%s\n  now  ",
-               commas(cost->particles).c_str(), cost->single_gb, cost->budget_gb, need_gb, cache.c_str(), room,
-               moved.c_str()) +
-            first + full + "\n\nBuild it?";
-        const bool go = confirm_build ? confirm_build(text)
-                                      : QMessageBox::question(owner_, "Build the tessellation", qs(text)) ==
-                                            QMessageBox::Yes;
-        if (!go) {
-            after_load_.clear();
-            return;
-        }
+    ex::Takes takes;
+    const bool builds = cost && cost->split && !st.ready;
+    if (builds) {
+        if (!st.complete) takes.time = times::expect(ex::build_work(p));
+        takes.disk_bytes = need_bytes, takes.folder = cache;
+    }
+    // (compact copies are mapped: the pages a request touches, which the system takes back. A grid run's own split of a smaller
+    // snapshot is too: only the reading of the snapshot, 132 bytes a particle at most)
+    const bool mapped = st.ready && p.opts.flat_mesh && !st.split.empty();
+    if (cost) takes.memory_gb = cost->split ? (mapped ? 0 : cost->budget_gb)
+                                : mapped ? std::min(cost->single_gb, 132. * double(cost->particles) / gb::kMemory)
+                                         : cost->single_gb;
+    if (!start_ok(owner_, st.complete ? "Load the tessellation" : "Build the tessellation", takes,
+                  confirm && builds && (!takes.time || takes.is_long() || free_bytes(cache) < 1.1 * need_bytes))) {
+        after_load_.clear();
+        if (ex::tess_quick(plan(*current_))) set_note(st.complete ? "Not loaded" : "Not built");    // (its button shows)
+        else refresh();
+        return;
     }
     std::error_code ec;
     fs::create_directories(cache, ec);
     if (ec) {
         after_load_.clear();
-        set_note("Tessellation: cannot create its folder: " + ec.message());
+        set_note("Cannot make the tessellation folder: " + ec.message());
         return;
     }
+    if (moved) moved_[kw.snapshot] = cache;
     if (!log_path_.empty()) ::unlink(log_path_.c_str());       // the previous load's log
-    std::string tmpl = (fs::temp_directory_path() / "dtfe-explore-XXXXXX.log").generic_string();
+    std::string tmpl = (fs::temp_directory_path() / "lamina-explore-XXXXXX.log").generic_string();
     const int fd = mkstemps(tmpl.data(), 4);
     if (fd >= 0) ::close(fd);
     log_path_ = fd >= 0 ? tmpl : std::string();
     server_output_ = current_;
+    server_files_ = {kw.snapshot, kw.lagrangian_input};
     server_cache_ = cache;
+    running_ = false;                          // the tessellation loaded before goes first: one at a time in memory
+    parts_ = 0;
     if (on_load_start) on_load_start();
     note_.clear();
     starting_ = true;
     start_cancelled_ = false;
     build_t0_ = std::chrono::steady_clock::now();
     build_ready_ = st.ready;
-    flat_ = p.opts.flat_mesh;
     refresh();
-    state_->setText(build_ready_ ? "Tessellation: loading…" : "Tessellation: building…");
+    say(build_ready_ ? "Loading…" : "Building…");
     build_timer_->start();
     auto opts = std::make_shared<ex::ServerPlan>(p);
     const std::string log = log_path_;
-    post([this, opts, log] {
+    post([this, opts, log, st, t0 = build_t0_] {
+        release();
         try {
             if (const char* d = std::getenv("LAMINA_TEST_START_DELAY_MS"))   // tests: time to press Cancel
                 for (int ms = std::atoi(d); ms > 0 && !start_cancelled_.load(); ms -= 10)
                     std::this_thread::sleep_for(std::chrono::milliseconds(10));
-            if (start_cancelled_.load()) throw std::runtime_error("cancelled");
+            if (start_cancelled_.load()) throw std::runtime_error(ex::kCancelled);
             QueryServerOptions q = opts->options();
             q.log_path = log;
             q.on_spawn = [this](int pid) {
@@ -462,11 +500,12 @@ void ServerPanel::start(bool confirm) {
                     s->close();
                 } catch (...) {
                 }
-                throw std::runtime_error("cancelled");
+                throw std::runtime_error(ex::kCancelled);
             }
             server_pid_ = s->pid();
             parts_ = int(s->n_partitions ? s->n_partitions : 1);
-            const std::string info = ex::loaded_text(*s, q.flat_mesh);
+            const std::string info = ex::loaded_text(*s);
+            ex::record_build(*opts, st, std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count());
             est_ = std::move(s);
             spawn_pid_ = -1;
             QMetaObject::invokeMethod(this, [this, info] { on_started(info); }, Qt::QueuedConnection);
@@ -491,7 +530,7 @@ void ServerPanel::poll_build() {
     }
     const double el = std::chrono::duration<double>(std::chrono::steady_clock::now() - build_t0_).count();
     if (same(server_output_.get(), current_.get()))
-        state_->setText(qs(ex::build_progress(tail_of(log_path_, 20000), el, build_ready_)));
+        say(ex::build_progress(tail_of(log_path_, 20000), el, build_ready_));
 }
 
 void ServerPanel::on_started(const std::string& info) {
@@ -499,9 +538,8 @@ void ServerPanel::on_started(const std::string& info) {
     build_timer_->stop();
     running_ = true;
     info_ = info;
-    tess_memo_.clear();                            // a build or the first load wrote files
     refresh();
-    if (status) status("tessellation loaded (" + info + ")");
+    if (status) status("Tessellation loaded");
     auto waiting = std::move(after_load_);
     after_load_.clear();
     for (auto& [o, then] : waiting)                // a click or a point zoom that asked for it
@@ -516,11 +554,9 @@ void ServerPanel::on_cancelled_start() {
     build_timer_->stop();
     after_load_.clear();
     note_for_ = server_output_ ? server_output_->root : "";
-    note_ = build_ready_ ? "Tessellation: loading cancelled" : "Tessellation: building cancelled";
-    tess_memo_.clear();
+    note_ = build_ready_ ? "Loading cancelled" : "Building cancelled";
     refresh();
     state_->setToolTip("");
-    if (status) status(build_ready_ ? "tessellation loading cancelled" : "tessellation build cancelled");
     if (stopped) stopped();
 }
 
@@ -528,13 +564,12 @@ void ServerPanel::on_failed_start(const std::string& full) {
     starting_ = false;
     build_timer_->stop();
     after_load_.clear();
-    const std::string why = ex::failure_reason(full);
     note_for_ = server_output_ ? server_output_->root : "";
-    note_ = "Tessellation: failed: " + why;
-    tess_memo_.clear();
+    note_ = "Failed: " + ex::failure_reason(full);
     refresh();
     state_->setToolTip(qs(full.size() > 3000 ? full.substr(full.size() - 3000) : full));
-    if (failed) failed("the tessellation did not load: " + why);
+    open_group();
+    if (failed) failed("Tessellation not loaded: see the Zoom tab");
 }
 
 void ServerPanel::on_request_failed(const std::string& what, const std::string& msg, bool exited,
@@ -547,8 +582,8 @@ void ServerPanel::on_request_failed(const std::string& what, const std::string& 
         running_ = false;
         parts_ = 0;
         refresh();
-        say(what + " failed: the point evaluator has exited; load the tessellation again");
         if (stopped) stopped();
+        say(what + " failed: load the tessellation again");
         return;
     }
     say(what + " failed: " + ex::failure_reason(msg));
@@ -558,7 +593,7 @@ void ServerPanel::query(std::vector<double> x, std::function<void(std::shared_pt
     post([this, x, answered] {
         if (!est_) {
             QMetaObject::invokeMethod(this, [this] {
-                if (failed) failed("the tessellation is not loaded");
+                if (failed) failed("Tessellation not loaded");
             }, Qt::QueuedConnection);
             return;
         }
@@ -576,7 +611,7 @@ void ServerPanel::query(std::vector<double> x, std::function<void(std::shared_pt
                 est_.reset();
                 server_pid_ = -1;
             }
-            QMetaObject::invokeMethod(this, [this, msg, exited] { on_request_failed("query", msg, exited); },
+            QMetaObject::invokeMethod(this, [this, msg, exited] { on_request_failed("Click", msg, exited); },
                                       Qt::QueuedConnection);
         }
     });
@@ -595,11 +630,11 @@ std::shared_ptr<std::atomic<bool>> ServerPanel::point_zoom(ex::PointZoomPlan zp,
             }, Qt::QueuedConnection);
         };
         if (stop->load()) {
-            say("cancelled");
+            say(ex::kCancelled);
             return;
         }
         if (!est_) {
-            say("the tessellation is not loaded");
+            say("Tessellation not loaded");
             return;
         }
         try {
@@ -610,8 +645,8 @@ std::shared_ptr<std::atomic<bool>> ServerPanel::point_zoom(ex::PointZoomPlan zp,
             QMetaObject::invokeMethod(this, [done, f] { done(f); }, Qt::QueuedConnection);
         } catch (const std::exception& e) {
             const std::string msg = e.what();
-            if (msg == "cancelled") {
-                say("cancelled");
+            if (msg == ex::kCancelled) {
+                say(ex::kCancelled);
                 return;
             }
             const bool exited = !est_->running();
@@ -623,7 +658,7 @@ std::shared_ptr<std::atomic<bool>> ServerPanel::point_zoom(ex::PointZoomPlan zp,
                 est_.reset();
                 server_pid_ = -1;
             }
-            QMetaObject::invokeMethod(this, [this, msg, exited, fail] { on_request_failed("zoom", msg, exited, fail); },
+            QMetaObject::invokeMethod(this, [this, msg, exited, fail] { on_request_failed("Zoom", msg, exited, fail); },
                                       Qt::QueuedConnection);
         }
     });
@@ -634,12 +669,15 @@ void ServerPanel::choose_snapshot() {
     if (!current_) return;
     const QString f = QFileDialog::getOpenFileName(owner_, "The snapshot of this output", qs(current_->dir),
                                                    "Snapshots (*.hdf5 *.h5 *.hdf);;All files (*)");
-    if (f.isEmpty()) return;
-    snapshots_[current_->root] = ss(f);
-    if (status)
-        status(fs::path(ss(f)).filename().generic_string() + ": the snapshot of " + current_->title +
-               " (point values and exact zooms read it)");
-    refresh();
+    if (!f.isEmpty()) set_snapshot(ss(f));
+}
+
+void ServerPanel::set_snapshot(const std::string& path) {
+    if (!current_) return;
+    const auto had = files(*current_);
+    snapshots_.erase(files_key(*current_));
+    if (files(*current_).first != path) snapshots_[files_key(*current_)] = path;      // (the one it finds: nothing to keep)
+    rechosen(had);
 }
 
 void ServerPanel::choose_ics() {
@@ -648,25 +686,17 @@ void ServerPanel::choose_ics() {
     const std::string start = p.kw && !p.kw->lagrangian_input.empty()
                                   ? fs::path(p.kw->lagrangian_input).parent_path().generic_string()
                                   : fs::path(current_->dir).parent_path().generic_string();
-    const QString f = QFileDialog::getOpenFileName(owner_,
-                                                   "The initial conditions of this simulation (combined_ics.hdf5)",
-                                                   qs(start), "Initial conditions (*.hdf5 *.h5 *.hdf);;All files (*)");
-    if (f.isEmpty()) return;
-    const std::string key = current_->sidecar() ? current_->root : fs::path(current_->dir).parent_path().generic_string();
-    ics_by_[key] = ss(f);
-    if (status)
-        status(ss(f) + ": the initial conditions of " + current_->title + " (point values and exact zooms read them)");
-    refresh();
+    const QString f = QFileDialog::getOpenFileName(owner_, "The initial conditions of this simulation", qs(start),
+                                                   "Initial conditions (*.hdf5 *.h5 *.hdf);;All files (*)");
+    if (!f.isEmpty()) set_ics(ss(f));
 }
 
-void ServerPanel::browse_cache() {
-    const QString d = QFileDialog::getExistingDirectory(owner_, "Tessellation folder (a local disk with room)",
-                                                        cache_->text().isEmpty() ? qs(std::string(std::getenv("HOME") ? std::getenv("HOME") : ""))
-                                                                                 : cache_->text());
-    if (d.isEmpty()) return;
-    cache_->setText(d);
-    cache_user_set_ = true;
-    refresh();
+void ServerPanel::set_ics(const std::string& path) {
+    if (!current_) return;
+    const auto had = files(*current_);
+    ics_by_.erase(ics_key(*current_));
+    if (files(*current_).second != path) ics_by_[ics_key(*current_)] = path;
+    rechosen(had);
 }
 
 }  // namespace lamina::app

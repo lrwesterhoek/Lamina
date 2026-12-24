@@ -9,7 +9,7 @@ from pathlib import Path
 import numpy as np
 import matplotlib.pyplot as plt
 
-from dtfelib import config
+from dtfelib import config, names
 from dtfelib import figures as style
 from dtfelib.cli import add_out_arg, new_parser, add_estimator_arg, SMOOTH_MPC_ENV
 
@@ -34,8 +34,14 @@ def sigma_tag(sigma_mpc: float) -> str:
     return f"s{float(sigma_mpc):.6g}Mpc" + ("" if gate == settings.VOID_GATES[0] else f"_gate{gate}")
 
 
-def worker_path(out_dir: Path, sim: str, method: str, sigma_mpc: float) -> Path:
-    return Path(out_dir) / f"crossbox_{sim}_{method}_{sigma_tag(sigma_mpc)}.npz"
+def file_stem(sims, method: str, sigma_mpc: float, prefix=None) -> str:
+    """'crossbox_TNG50-3-Dark+TNG100-3-Dark_ps_s2.1625Mpc': the simulations, their grids and the smoothing."""
+    grids = names.grids_name([(method, prefix.rstrip(".") + "." if prefix else names.DEFAULT_PREFIX[method])])
+    return f"crossbox_{'+'.join(sims)}_{grids}_{sigma_tag(sigma_mpc)}"
+
+
+def worker_path(out_dir: Path, sim: str, method: str, sigma_mpc: float, prefix=None) -> Path:
+    return Path(out_dir) / f"{file_stem([sim], method, sigma_mpc, prefix)}.npz"
 
 
 # ---------------------------------------------------------------------------------------------------------------
@@ -71,7 +77,7 @@ def measure(sim, method="ps", prefix=None, data_root=None, zs=DEFAULT_Z, rv_rang
                            *lamina.catalogue_args(), say=None)
                 t = lamina.read_table(path)
             except RuntimeError as e:                 # an unreadable file, a frame lamina refuses: said, left out
-                log(f"  {sim} snap {s:3d}: left out: {e}")
+                log(f"  {sim} snapshot {s:03d}: left out: {e}")
                 refused.append(s)
                 continue
             st = {k: int(t[f"@{k}"]) for k in ("n_total", "n_bbks", "n_resolved", "n_deep", "n_counted", "n_no_rv",
@@ -88,7 +94,7 @@ def measure(sim, method="ps", prefix=None, data_root=None, zs=DEFAULT_Z, rv_rang
                          "n": int(t["@n_grid"]), "method": str(t["@method"]), "grf_gamma": float(t["@grf_gamma"]),
                          **st})
         if not rows:
-            raise SystemExit(f"{sim}: no {method} void catalogue at any snapshot" + (f" ({len(refused)} refused)" if refused else ""))
+            raise SystemExit(f"{sim}: no {method} void catalogue at any snapshot" + (f" ({len(refused)} left out)" if refused else ""))
 
         out = {"sim": sim, "method": rows[-1]["method"], "sigma_mpc": float(sigma),
                "sigma_cells": float(config.SMOOTHING_SIGMA_CELLS), "footprint": int(config.FOOTPRINT_SIZE),
@@ -148,14 +154,14 @@ def measure(sim, method="ps", prefix=None, data_root=None, zs=DEFAULT_Z, rv_rang
                            *lamina.catalogue_args(), say=None)
                 tables[i] = t = lamina.read_table(path)
             except RuntimeError as e:
-                log(f"  {sim} snap {s:3d}: no profiles: {e}")
+                log(f"  {sim} snapshot {s:03d}: no profiles: {e}")
                 continue
             out["pz_redshift"][i] = float(t["@redshift"])
             out["pz_count"][i] = int(t["count"][0])
             out["pz_profiled"][i] = len(t["index"])
             out["pz_dropped"][i] = int(t["@dropped"])
-            log(f"  {sim} snap {s:3d} (z={out['pz_redshift'][i]:.2f}): {out['pz_count'][i]} of {out['pz_profiled'][i]} "
-                f"profiled distinct voids with R_v in {lo:.3g}-{hi:.3g} Mpc ({out['pz_dropped'][i]} dropped by the wrap rule)")
+            log(f"  {sim} snapshot {s:03d} (z={out['pz_redshift'][i]:.2f}): {out['pz_count'][i]} of {out['pz_profiled'][i]} "
+                f"voids stacked, R_v {lo:.3g}-{hi:.3g} Mpc ({out['pz_dropped'][i]} too large for the box)")
         bins = next((np.asarray(t["bins"], dtype=np.float64) for t in tables.values()), np.zeros(0))
         out["pz_bins"] = bins
         for k in ("density", "v_r", "single"):
@@ -183,8 +189,8 @@ def worker_main(argv):
     a = p.parse_args(argv)
     from dtfelib import settings
     if os.environ.get("LAMINA_SIM", a.sim) != a.sim:
-        raise SystemExit(f"the worker for {a.sim} runs under LAMINA_SIM={os.environ['LAMINA_SIM']}: config's frame is not its")
-    settings.apply_smoothing_args(a, f"crossbox {a.sim}")
+        raise SystemExit(f"{a.sim}: started for {os.environ['LAMINA_SIM']}")
+    settings.apply_smoothing_args(a)
     res = measure(a.sim, a.method, a.prefix, a.data_root, a.z, a.rv_range, a.points, a.n_boot)
     a.worker.parent.mkdir(parents=True, exist_ok=True)
     tmp = a.worker.with_name(a.worker.name + ".partial.npz")
@@ -219,11 +225,10 @@ def load(path) -> dict:
         res = {k: (f[k].item() if f[k].ndim == 0 else f[k]) for k in f.files}
     missing = [k for k in (*DENSITY_KEYS, "dn_dlnr") if k not in res]
     if missing:
-        raise ValueError(f"{Path(path).name} was written by an older version (no {', '.join(missing)}): run "
-                         "plot_void_crossbox.py without --replot to measure the box again")
+        raise ValueError(f"{Path(path).name} is of an older version: measure again, without 'Redraw the saved results'")
     if (made := str(res.get("void_gate", "ellipsoid"))) != settings.void_gate():
-        raise ValueError(f"{Path(path).name} holds the voids of the {made} gate, not of {settings.void_gate()}: run "
-                         "plot_void_crossbox.py without --replot to measure the box again")
+        raise ValueError(f"{Path(path).name} has the void sample '{made}', not '{settings.void_gate()}': measure again, "
+                         "without 'Redraw the saved results'")
     return res
 
 
@@ -277,8 +282,8 @@ def box_colours(results) -> dict:
     return dict(zip([r["sim"] for r in results], colors))
 
 
-def figure_path(args, out_dir, name) -> Path:
-    return out_dir / f"crossbox_{args.method}_{sigma_tag(float(args.smooth_mpc))}_{name}.png"
+def figure_path(results, args, out_dir, name) -> Path:
+    return out_dir / f"{file_stem([r['sim'] for r in results], args.method, args.smooth_mpc, args.prefix)}_{name}.png"
 
 
 def draw_evolution(results, args, out_dir) -> list:
@@ -292,7 +297,7 @@ def draw_evolution(results, args, out_dir) -> list:
         ax.set_ylabel(ylabel)
         style.legend(ax)
         style.title(ax, heading, f"smoothed over {float(args.smooth_mpc):.3g} Mpc")
-        written.append(figure_path(args, out_dir, name))
+        written.append(figure_path(results, args, out_dir, name))
         style.save_figure(fig, written[-1])
 
     def per_box(ax, values, err=None, band=None, **kw):
@@ -353,7 +358,7 @@ def draw(results, z_target, args, out_dir) -> list:
             style.line(sizes, np.sqrt(edges[1:] * edges[:-1])[ok], r["dn_dlnr"][j][ok] * PER_VOLUME,
                        err=r["dn_dlnr_err"][j][ok] * PER_VOLUME, color=c, label=lab)
         else:
-            print(f"  {lab}: no dn/dlnR in its .npz (run the worker again)")
+            print(f"  {lab}: no size function saved: measure again")
         for name, k in (("density", "density"), ("outflow", "v_r")):
             mean = np.asarray(r[f"pz_{k}_mean"][i], float)
             if np.isfinite(mean).any():
@@ -387,7 +392,7 @@ def draw(results, z_target, args, out_dir) -> list:
     for name, (fig, ax) in figs.items():
         style.legend(ax)
         style.title(ax, {"sizes": "sizes of the voids", "ellipticity": "ellipticity of the voids"}.get(name, stack), style.at_redshift(z_target))
-        written.append(figure_path(args, out_dir, f"z{z_target:.2f}_{name}"))
+        written.append(figure_path(results, args, out_dir, f"z{z_target:.2f}_{name}"))
         style.save_figure(fig, written[-1])
     return written
 
@@ -399,39 +404,38 @@ def main(argv=None):
     p = new_parser(description="Void statistics of several boxes side by side at one smoothing length "
                                "in Mpc (resolved fraction, distinct-void density, R_v, stacked profiles).")
     p.add_argument("--sims", nargs="+", required=True,
-                   help="the boxes to compare, e.g. --sims TNG50-3-Dark TNG100-3-Dark TNG300-3-Dark (required)")
+                   help="the simulations, such as TNG50-3-Dark TNG100-3-Dark")
     add_estimator_arg(p, choices=("ps", "dtfe"), default="ps", help="the field estimator (default ps)")
-    p.add_argument("--prefix", default=None, help="a grid set's output prefix (default the method's)")
+    p.add_argument("--prefix", default=None, help="another output prefix of the grids, such as ps_mw")
     p.add_argument("--data-root", type=Path, default=None,
                    help="the folder that holds the simulations (default: LAMINA_DATA_ROOT)")
     p.add_argument("--smooth-mpc", type=float, default=DEFAULT_SIGMA_MPC, metavar="MPC",
-                   help=f"the common smoothing length in Mpc (default {DEFAULT_SIGMA_MPC}: 10.0002 TNG100-3-Dark cells, "
-                        "just above its production 10 cells = 2.16245 Mpc)")
+                   help=f"the common smoothing in Mpc (default {DEFAULT_SIGMA_MPC})")
     p.add_argument("--redshifts", dest="z", type=float, nargs="+", default=list(DEFAULT_Z), metavar="Z",
-                   help="the redshifts of the bottom row, one figure each (default 0 0.5 1)")
+                   help="redshifts of the bottom row (default 0 0.5 1)")
     p.add_argument("--rv-range", type=float, nargs=2, default=list(DEFAULT_RV_RANGE), metavar=("LO", "HI"),
-                   help="the stacks' common R_v range in smoothing lengths (default 2.5 5)")
-    p.add_argument("--points", type=int, default=None, help="points per profile shell (default names.DEFAULT_M)")
-    p.add_argument("--n-boot", type=int, default=200, help="bootstrap resamples for the profile bands")
+                   help="void radii to stack, in smoothing lengths (default 2.5 5)")
+    p.add_argument("--points", type=int, default=None, help="points per profile shell")
+    p.add_argument("--n-boot", type=int, default=200, help="bootstrap resamples (default 200)")
     add_out_arg(p, f"{FIGURE_ROOT}")
-    p.add_argument("--replot", action="store_true", help="only redraw from the boxes' saved .npz files")
+    p.add_argument("--replot", action="store_true", help="redraw the saved results")
     args = p.parse_args(argv)
     style.apply()
     if not args.smooth_mpc > 0:
-        raise SystemExit("--smooth-mpc must be positive")
+        raise SystemExit("choose a smoothing above 0")
     if not 0 <= args.rv_range[0] < args.rv_range[1]:
-        raise SystemExit(f"--rv-range must be 0 <= LO < HI, got {args.rv_range}")
+        raise SystemExit(f"void radii to stack: two rising numbers, not {' '.join(f'{v:g}' for v in args.rv_range)}")
     out_dir = (args.out or FIGURE_ROOT).expanduser()
     out_dir.mkdir(parents=True, exist_ok=True)
 
     failed, results = [], []
     for sim in args.sims:
-        path = worker_path(out_dir, sim, args.method, args.smooth_mpc)
+        path = worker_path(out_dir, sim, args.method, args.smooth_mpc, args.prefix)
         if not args.replot and run_worker(sim, args, path) != 0:
             failed.append(sim)
             continue
         if not path.is_file():
-            print(f"{sim}: no {path.name}" + ("" if args.replot else " (the worker wrote nothing)"))
+            print(f"{sim}: no {path.name}")
             failed.append(sim)
             continue
         try:
@@ -441,16 +445,16 @@ def main(argv=None):
             failed.append(sim)
             continue
         if args.replot and [round(float(z), 9) for z in res["pz_target"]] != [round(float(z), 9) for z in args.z]:
-            print(f"{sim}: its .npz holds the stacks at z = {list(res['pz_target'])}: the figures follow those")
+            print(f"{sim}: saved at z = {list(res['pz_target'])}, drawn at those")
         results.append(res)
     ranges = {tuple(np.round(r["pz_rv_range_mpc"], 6)) for r in results}
     if len(ranges) > 1:
-        print(f"the boxes' stacks were made over different R_v ranges {sorted(ranges)}: the titles give the first's")
+        print(f"stacks over different void radii {sorted(ranges)}: the titles give the first")
     if not results:
-        raise SystemExit("no box measured: nothing to draw")
+        raise SystemExit("nothing to draw")
     lines = summary_lines(results)
     print("\n" + "\n".join(lines))
-    table = out_dir / f"crossbox_{args.method}_{sigma_tag(args.smooth_mpc)}.txt"
+    table = out_dir / f"{file_stem([r['sim'] for r in results], args.method, args.smooth_mpc, args.prefix)}.txt"
     table.write_text("\n".join(lines) + "\n")
     zs = sorted({round(float(z), 9) for r in results for z in r["pz_target"]})
     written = draw_evolution(results, args, out_dir) + [p for z in zs for p in draw(results, z, args, out_dir)]

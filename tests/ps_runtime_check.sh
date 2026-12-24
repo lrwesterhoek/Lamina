@@ -149,7 +149,7 @@ else
     LAMINA_TEST_PLAN_MC=1 LAMINA_AUTO_TUNE_DEBUG=1 "${GA[@]}" "$TMP/sgl" "${C[@]}" --partition 3 3 3 > "$TMP/sgl.log" 2>&1 \
         || { echo "FAIL: sgl (see $TMP/sgl.log)"; exit 1; }
     room="$(sed -n 's/^AUTO-TUNE-DEBUG PS dynamic start: partition \([0-9]*\) B, once \([0-9]*\) B,.*/\1 \2/p' \
-            "$TMP/sgl.log" | head -n 1 | awk -v f="$R7_ROOM_LANES" 'NF == 2 { printf "%.6f", f * ($1 - $2) / 1e9 }')"
+            "$TMP/sgl.log" | head -n 1 | awk -v f="$R7_ROOM_LANES" 'NF == 2 { printf "%.6f", f * ($1 - $2) / 1073741824 }')"
     LAMINA_TEST_PLAN_MC=1 LAMINA_TEST_PARK_ROOM_GB="${room:-0}" LAMINA_SPILL_MIN_GB=2 "${GA[@]}" "$TMP/sgd" "${C[@]}" \
         --partition 3 3 3 > "$TMP/sgd.log" 2>&1 || { echo "FAIL: sgd (see $TMP/sgd.log)"; exit 1; }
     LAMINA_TEST_PARK_ROOM_GB="${room:-0}" LAMINA_SPILL_MIN_GB=2 "${GA[@]}" "$TMP/sgp" "${C[@]}" \
@@ -230,7 +230,7 @@ n=$(find "$OUT" -name 'r.*.part.*' | wc -l | tr -d ' ')
 # a MISSING output folder (an unmounted disk is a missing path; a read-only folder would not stop root in CI)
 RO="$TMP/ro/gone"; mkdir -p "$TMP/ro"; RTMP="$TMP/rescuetmp"; mkdir -p "$RTMP"
 TMPDIR="$RTMP" LAMINA_OUTPUT_WAIT=0 "$BIN" "$SNAP" "$RO/r" "${C[@]}" --partition 2 2 2 --max-concurrent 1 > "$TMP/ro.log" 2>&1; rc=$?
-RESCUE="$RTMP/dtfe-rescue/gone_r"
+RESCUE="$RTMP/lamina-rescue/gone_r"
 r4=1
 [ "$rc" = 3 ] && grep -q "OUTPUT RESCUE" "$TMP/ro.log" && tr '\\' / < "$TMP/ro.log" | grep -qF "mv '$(native_path "$RESCUE")'" && r4=0
 [ "$r4" = 0 ] || { echo "    exit $rc, want the mv of '$(native_path "$RESCUE")'; the log's mv lines:"; grep -a "mv '" "$TMP/ro.log" | head -2 | sed 's/^/    /'; }
@@ -245,7 +245,7 @@ check "R4 the rescued set is complete and byte-identical to the normal run ($nf 
 
 echo ">> R5: the progress sidecar while a run goes"
 P5="$TMP/prog"
-"$BIN" "$SNAP" "$P5" --grid 64 --periodic --input-format 105 --mpc-unit 1 --verbose 1 --field density gradient \
+"$BIN" "$SNAP" "$P5" --grid 64 --periodic --input-format 105 --mpc-unit 1 --verbose 2 --field density gradient \
     --partition 4 4 4 --max-concurrent 1 > "$P5.log" 2>&1 &
 BPID=$!
 # the pid the binary writes: on Windows its Windows process id (MSYS2's $! is MSYS2's own number)
@@ -317,7 +317,7 @@ PYEOF
 check "R5 the sidecar carries the contract's keys, counts the partitions up and is gone at the end" $?
 
 echo ">> R6: the SUMMARY's predicted-vs-measured memory line"
-"$BIN" "$SNAP" "$TMP/mm" --grid 32 --periodic --input-format 105 --mpc-unit 1 --verbose 1 --field density \
+"$BIN" "$SNAP" "$TMP/mm" --grid 32 --periodic --input-format 105 --mpc-unit 1 --verbose 2 --field density \
     --partition 2 2 2 > "$TMP/mm.log" 2>&1 || { echo "FAIL: mm (see $TMP/mm.log)"; exit 1; }
 "$PY" - "$TMP/mm.log" "$P5.log" <<'PYEOF'
 import re, sys
@@ -338,8 +338,8 @@ E8=("$BIN")
 for b in "${E8[@]}"; do
     n="$(basename "$b")"
     "$b" "$TMP/absent.hdf5" "$TMP/e8_$n" "${C[@]}" > "$TMP/e8_$n.log" 2>&1; rc=$?
-    [ "$rc" = 1 ] && grep -q "READING INPUT" "$TMP/e8_$n.log" && grep -q "could not open the input" "$TMP/e8_$n.log" \
-        && grep -q "ended unsucessfully" "$TMP/e8_$n.log" && [ ! -e "$TMP/e8_$n.runlog.progress" ] \
+    [ "$rc" = 1 ] && grep -q "READING INPUT" "$TMP/e8_$n.log" && grep -q "There is no snapshot" "$TMP/e8_$n.log" \
+        && grep -q "ended unsuccessfully" "$TMP/e8_$n.log" && [ ! -e "$TMP/e8_$n.runlog.progress" ] \
         && ! ls "$TMP/e8_$n.runlog.progress.tmp."* >/dev/null 2>&1
     check "R8 $n: a missing input stops the run in the reader (exit $rc) and leaves no progress sidecar" $?
 done

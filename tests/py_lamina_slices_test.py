@@ -9,12 +9,16 @@ dtfelib's FieldSet), on synthetic snapshot folders:
     grids 'lamina meanfield' wrote and '--ps-gradient stored' (to the last bit), a mass-weighted run's arrow
     weights, a face-gradient run's own grids;
   * --fields, a missing grid, errors; plot_DTFE.py draws the table, its arrows (--quiver-step) as the old ones;
+  * the raw fields without smoothing, read once: every value as numpy's float32 or float64 of the whole cubes, with NaN
+    velocities, a density in physical units, the density's slices and statistics from one read, at 1 and 3 threads;
   * plot_PS_DTFE's raw fields (streams, dispersion, the tensor's magnitude, |v|, the cube statistics) as its old whole-cube numpy / scipy code; plot_PS_DTFE.py draws the table.
 Usage:  python3 tests/py_lamina_slices_test.py      (exit 0 = pass; ./lamina is built with 'make lamina')"""
 
+import io
 import os
 import subprocess
 import sys
+from contextlib import redirect_stdout
 from pathlib import Path
 
 import numpy as np
@@ -195,12 +199,88 @@ def t_script():
     assert len(pngs) == 12 and sum(q.startswith("shear_") for q in pngs) == 3, pngs
 
 
+def t_up_to_date():
+    """A map is drawn again when its grid, its smoothing or the code that draws it changed, when one of its files is gone,
+    its last drawing was stopped or it is asked for; else it stays. The unsmoothed maps are the same under any smoothing,
+    and another prefix has a folder of its own. A map that has nothing to show leaves no older one."""
+    need_lamina()
+    from matplotlib.figure import Figure
+    from dtfelib import config, fieldmaps
+    from dtfelib.cli import make_parser
+    n = 16
+    rng = np.random.default_rng(12)
+    data, figs = TMP / "again", TMP / "againfig"
+    d = data / "TNG50-4-Dark" / "snapdir_050"
+    grids = {"a_den": np.exp(smooth_random(rng, n, 1, 0.8, np.float64)).astype(np.float32),
+             "a_vel": smooth_random(rng, n, 3, 300.0, np.float32, 2.0)}
+    make(d, n, 0.5, grids, "ps_output", runlog="PS-DTFE run\n  grid : 16\n")
+    make(d, n, 0.5, grids, "ps_mw", runlog="PS-DTFE run\n  grid : 16\n")
+    old = config.LOCAL_FIGURES_ROOT, fieldmaps._CODE
+    config.LOCAL_FIGURES_ROOT = str(figs)
+    maps = ["density", "velocity", "divergence"]
+    savefig = Figure.savefig
+
+    def stopped(self, path, **kw):
+        Path(path).write_bytes(b"half a file")
+        raise KeyboardInterrupt
+
+    def draw(*more, force=False):
+        p = make_parser("")
+        fieldmaps.add_map_args(p, maps)
+        with redirect_stdout(io.StringIO()):
+            return fieldmaps.draw_snapshot(p.parse_args(["--sim", "TNG50-4-Dark", "--data-root", str(data), *more]), 50, maps, force)
+
+    def run(*more, force=False):
+        before = {q: q.stat().st_mtime_ns for q in figs.rglob("*.png")} if figs.is_dir() else {}
+        k = draw(*more, force=force)
+        now = {q: q.stat().st_mtime_ns for q in figs.rglob("*.png")}
+        new = sorted({q.name.split("_xy")[0] for q, t in now.items() if before.get(q) != t and "_xy_" in q.name})
+        assert k == 3 * len(new), (k, new)
+        return new
+    try:
+        assert run() == ["density", "divergence", "velocity"] and run() == []
+        assert run(force=True) == ["density", "divergence", "velocity"]
+        assert run("--smooth-mpc", "2") == ["density_smooth2Mpc"] and run("--smooth-mpc", "2") == [] and run() == []
+        assert run("--prefix", "ps_mw") == ["density", "divergence", "velocity"] and run() == []
+        assert sorted(q.name for q in (figs / "TNG50-4-Dark").iterdir()) == ["ps", "ps_mw"]
+        (grids["a_vel"] * 2).tofile(str(d / "ps_output.a_vel"))
+        assert run() == ["divergence", "velocity"] and run() == []
+        (grids["a_den"] * 1).tofile(str(d / "ps_output.a_den"))            # written again, and the arrows' weights
+        assert run() == ["density", "velocity"]
+        extra = TMP / "drawing.py"
+        extra.write_text("1")
+        fieldmaps._CODE = [*old[1], extra]
+        assert run() == ["density", "divergence", "velocity"] and run() == []
+        for kind in ("png", "pdf"):
+            next((figs / "TNG50-4-Dark/ps").rglob(f"density_xz_plane_*.{kind}")).unlink()
+            assert draw() == 1 and draw() == 0, kind
+        was = {q: q.read_bytes() for q in figs.rglob("*.p*") if q.suffix in (".png", ".pdf")}
+        Figure.savefig = stopped
+        try:
+            draw(force=True)
+        except KeyboardInterrupt:
+            Figure.savefig = savefig
+        assert {q: q.read_bytes() for q in figs.rglob("*.p*")} == was
+        assert draw() == 1 and draw() == 0
+        maps[:] = ["streams"]
+        for top, count in ((2.0, 3), (0.0, 0)):
+            np.full((n, n, n), top, np.float32).tofile(str(d / "ps_output.a_streams"))
+            assert draw() == count and len(list(figs.rglob("streams_*"))) == 2 * count, top
+        assert draw() == 0
+    finally:
+        Figure.savefig = savefig
+        config.LOCAL_FIGURES_ROOT, fieldmaps._CODE = old
+    t = table(d, "--estimator", "ps", "--smooth-mpc", "2", "--fields", "density", name="mpc.h5")
+    want = table(d, "--estimator", "ps", "--smooth", repr(2 / (BOX / n)), "--fields", "density", name="cells.h5")
+    assert np.array_equal(t["density_0"], want["density_0"]) and t["@smooth_cells"] == want["@smooth_cells"]
+
+
 def t_arrows():
-    """--quiver-step: plot_DTFE's arrows (block means of the slice's in-plane velocity, a mass-weighted run's density
+    """--quiver-step: the maps' arrows (block means of the slice's in-plane velocity, a mass-weighted run's density
     weights, the blocks' centres, half the 95th percentile of the lengths as the scale) == the old whole-cube arrows
     (extract_velocity_slice, block_mean_slice); plot_velocity draws them."""
     need_lamina()
-    import plot_DTFE as P
+    from dtfelib import fieldmaps as P
     from dtfelib import FieldSet
     from dtfelib import figures as style
     from dtfelib.fields import extract_2d_slice, extract_velocity_slice, block_mean_slice
@@ -293,9 +373,51 @@ def t_ps_raw_fields():
                        capture_output=True, text=True, timeout=300, cwd=REPO,
                        env={**os.environ, "LAMINA_FIGURES_ROOT": str(TMP / "psfig")})
     assert p.returncode == 0, p.stdout[-2000:] + p.stderr[-2000:]
-    assert f"multi-stream={t['@streams_multi_percent']:.2f}%" in p.stdout, p.stdout[-1500:]
-    pngs = sorted(q.name for q in (TMP / "psfig").rglob("*.png"))
-    assert len(pngs) == 15, pngs
+    assert f"{t['@streams_multi_percent']:.2f}% multi-stream" in p.stdout, p.stdout[-1500:]
+    pngs = sorted((TMP / "psfig").rglob("*.png"))
+    assert len(pngs) == 15 and {q.parents[1] for q in pngs} == {TMP / "psfig/TNG50-4-Dark/ps/slices/snapshot_067_z0.50"}, pngs
+
+
+def t_raw_fields_unsmoothed():
+    """The components of a magnitude are read together and the density once for its slices and its statistics: the same
+    values as whole cubes in the grids' own precision, a cell with a NaN velocity included."""
+    need_lamina()
+    from scipy.ndimage import gaussian_filter
+    from dtfelib import FieldSet
+    from dtfelib.fields import extract_2d_slice
+    n = 22
+    rng = np.random.default_rng(12)
+    for dtype, snap in ((np.float32, 68), (np.float64, 69)):
+        d = TMP / "psraw1" / f"snapdir_{snap:03d}"
+        vel = smooth_random(rng, n, 3, 300.0, dtype, 2.0)
+        vel[n // 2, 3, 5, 1] = np.nan
+        vel[4, n // 2, 6] = 0
+        rho = np.exp(smooth_random(rng, n, 1, 0.8, np.float64))
+        grids = {"a_den": (rho / rho.mean() * 39.7).astype(dtype), "a_velDispTensor": smooth_random(rng, n, 6, 200.0, dtype), "a_vel": vel}
+        make(d, n, 0.5, grids, "ps_output", runlog="PS-DTFE run\n  grid : 22\n")      # an older run: mass-weighted
+        fs = FieldSet(d, method="ps")
+        v2 = (fs.load("velocity") ** 2)
+        speed = np.sqrt(v2[..., 0] + v2[..., 1] + v2[..., 2])
+        t2 = fs.load("dispersion_tensor") ** 2
+        mag = np.sqrt((t2[..., 0] + t2[..., 3] + t2[..., 5]) + 2 * (t2[..., 1] + t2[..., 2] + t2[..., 4]))
+        assert speed.dtype == mag.dtype == dtype
+        dens = fs.density(units="mean")
+        for sm in (0.0, 1.7):
+            smoothed = gaussian_filter(dens, sm, mode="wrap") if sm else dens
+            for threads in ("1", "3"):
+                t = table(d, "--estimator", "ps", "--smooth", repr(sm), "--stats", "--threads", threads, "--fields", "density",
+                          "velocity", *(() if sm else ("dispersion_tensor", "velmag")), name="raw1.h5")
+                for k in (0, 1, 2):
+                    if not sm:
+                        assert np.array_equal(t[f"velMag_{k}"], extract_2d_slice(speed, k), equal_nan=True), ("velMag", k)
+                        assert np.array_equal(t[f"velDispMag_{k}"], extract_2d_slice(mag, k)), ("velDispMag", k)
+                    assert np.array_equal(t[f"density_{k}"], extract_2d_slice(smoothed, k)), ("density", sm, k)
+                    assert np.array_equal(t[f"weight_{k}"], extract_2d_slice(dens, k)), ("weight", sm, k)
+                assert t["density_0"].dtype == dtype
+                assert sm or np.isnan(t["velMag_0"]).sum() == 1 and np.isnan(t["@velMag_mean"]), t["@velMag_mean"]
+                assert (t["@density_min"], t["@density_max"]) == (float(smoothed.min()), float(smoothed.max())), sm
+                assert abs(t["@density_mean"] / float(smoothed.mean()) - 1) < 1e-12 or dtype == np.float32 and abs(
+                    t["@density_mean"] / float(smoothed.mean()) - 1) < 3e-7, (t["@density_mean"], float(smoothed.mean()))
 
 
 for name, fn in (("standard DTFE, float32: density (smoothed or not), velocity, divergence, shear to the last bit", t_dtfe_float32),
@@ -303,8 +425,11 @@ for name, fn in (("standard DTFE, float32: density (smoothed or not), velocity, 
                  ("PS-DTFE: mean-flow derivatives derived, written, stored; mass-weighted arrows; a face-gradient run", t_ps),
                  ("--fields, missing grids, errors", t_subsets_and_errors),
                  ("plot_DTFE.py draws the table", t_script),
-                 ("plot_DTFE's arrows from the table == the old whole-cube arrows (plane components, weights)", t_arrows),
+                 ("a map is drawn again only when its grid, its smoothing or its code changed, or on --force", t_up_to_date),
+                 ("the maps' arrows from the table == the old whole-cube arrows (plane components, weights)", t_arrows),
                  ("plot_PS_DTFE's raw fields: whole-cube smoothing, magnitudes, statistics; the script",
-                  t_ps_raw_fields)):
+                  t_ps_raw_fields),
+                 ("the raw fields unsmoothed, read once: numpy's own values, NaN velocities, 1 and 3 threads",
+                  t_raw_fields_unsmoothed)):
     check(name, fn)
 raise SystemExit(summary())

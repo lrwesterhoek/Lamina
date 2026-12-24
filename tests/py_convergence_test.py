@@ -268,8 +268,8 @@ def t_figure_and_table():
     assert drawn == {f.stem for f in out.glob("*.pdf")}
     lines = pc.summary_lines(0.0, 99, grid, est, [], SIGMA)
     text = "\n".join(lines)
-    assert "(b) not drawn" in text and "(c) PS-DTFE 4 vs DTFE 4 distinct: matched 4" in text, text
-    assert "(c) not drawn" in "\n".join(pc.summary_lines(1.0, None, None, None, [], SIGMA))
+    assert "(b) no other simulations" in text and "(c) PS-DTFE 4 vs DTFE 4 distinct: matched 4" in text, text
+    assert "(c) no snapshot with" in "\n".join(pc.summary_lines(1.0, None, None, None, [], SIGMA))
     pc.estimator_table(est, out / "estimator_voids_099.txt")
     rows = [ln for ln in (out / "estimator_voids_099.txt").read_text().splitlines() if not ln.startswith("#")]
     assert len(rows) == 4 and all(len(r.split()) == 12 for r in rows), rows[:2]
@@ -285,7 +285,7 @@ def t_crossbox_and_missing():
     buf = io.StringIO()
     with redirect_stdout(buf):
         assert pc.load_crossbox(args) == []
-    assert "row (b) not drawn" in buf.getvalue(), buf.getvalue()
+    assert "(b) no other simulations" in buf.getvalue(), buf.getvalue()
     rv = np.array([5.0, 6.0, 7.0, 8.0, 9.0])
     np.savez_compressed(d / "crossbox_SYN-1_ps_s2.1625Mpc.npz", sim="SYN-1", sigma_mpc=2.1625, box_mpc=100.0, void_gate="none",
                         snaps=np.array([50, 99]), redshift=np.array([1.0, 0.0]), r_v_concat=np.r_[rv, rv],
@@ -308,7 +308,7 @@ def t_crossbox_and_missing():
         buf = io.StringIO()
         with redirect_stdout(buf):
             assert pc.load_crossbox(args) == []
-        assert "under the ellipsoid gate" in buf.getvalue(), buf.getvalue()
+        assert "(b) no other simulations" in buf.getvalue(), buf.getvalue()
         with np.load(d / "crossbox_SYN-1_ps_s2.1625Mpc.npz") as f:
             old = {k: f[k] for k in f.files if k != "void_gate"}     # as before the .npz named its gate
         np.savez_compressed(gated, **old)
@@ -320,7 +320,7 @@ def t_crossbox_and_missing():
         buf = io.StringIO()
         with redirect_stdout(buf):
             assert len(pc.load_crossbox(args)) == 1
-        assert "SYN-2" in buf.getvalue() and "ellipsoid gate" in buf.getvalue(), buf.getvalue()
+        assert "SYN-2" in buf.getvalue() and "void sample 'ellipsoid'" in buf.getvalue(), buf.getvalue()
     finally:
         config.VOID_GATE = saved_gate
         gated.unlink(missing_ok=True)
@@ -338,7 +338,7 @@ def t_crossbox_and_missing():
     buf = io.StringIO()
     with redirect_stdout(buf):
         r = pc.estimator_rows(99, Namespace(sim="SYN", data_root=root, match_sigma=1.0))
-    assert r is None and "row (c) not drawn" in buf.getvalue(), buf.getvalue()
+    assert r is None and "no figures" in buf.getvalue(), buf.getvalue()
 
 
 def t_prefix_set():
@@ -352,7 +352,7 @@ def t_prefix_set():
     buf = io.StringIO()
     with redirect_stdout(buf):
         r = pc.estimator_rows(99, Namespace(sim="SYN", data_root=root, match_sigma=1.0, method="ps", prefix="ps_mw."))
-    assert r is None and "sets ps_mw and dtfe" in buf.getvalue(), buf.getvalue()
+    assert r is None and "(ps_mw and dtfe)" in buf.getvalue(), buf.getvalue()
     grid, est = _grid_result()
     est = dict(est, sets={"ps": "ps_mw", "dtfe": "dtfe"})
     out = Path(_FIGS_TMP) / "conv_prefix"

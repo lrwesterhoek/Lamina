@@ -3,6 +3,7 @@
    The bucket index, reduction and writers are shared; ps_serve.cc holds the '--serve' servers, ps_point_eval_detail.h what they share. */
 
 #include "ps_point_eval_detail.h"
+#include "ps_point_flat.h"
 
 // Partition protocol: the cell filters below are the CPU grid deposit's VERBATIM (ps_interpolation.cc), so a stream is
 // contributed by exactly one Lagrangian partition and the union over partitions is the serial stream set. Per-point records
@@ -31,20 +32,20 @@ struct HitSink
     size_t n = 0;
     int part = -1;                  // the partition whose triangulation this sink walks (g_pe.ctx.recBlockPart)
 
-    void push_back(std::pair<uint32_t, StreamRec> const &h)
+    void add(uint32_t const point, StreamRec const &rec)
     {
         if ( buf.capacity() == 0 ) buf.reserve( FLUSH_BYTES + 1024 );
         size_t const at = buf.size();
         buf.resize( at + sizeof(uint32_t) );
-        std::memcpy( buf.data() + at, &h.first, sizeof(uint32_t) );
-        g_pe.ctx.layout.pack( buf, h.second );
+        std::memcpy( buf.data() + at, &point, sizeof(uint32_t) );
+        g_pe.ctx.layout.pack( buf, rec );
         ++n;
         if ( buf.size() >= FLUSH_BYTES ) flush();
     }
     void flush()
     {
         if ( n == 0 ) return;
-        buf.shrink_to_fit();
+        if ( buf.size() < FLUSH_BYTES ) buf.shrink_to_fit();
         std::lock_guard<std::mutex> lock( g_pe.mergeMutex );
         g_pe.ctx.recBlocks.push_back( std::move(buf) );
         g_pe.ctx.recBlockPart.push_back( part );
@@ -71,12 +72,10 @@ inline double inverse3x3Unguarded(double const m[NO_DIM][NO_DIM], double inv[NO_
 }
 
 
-// Eulerian bounding box of a wrapped tetrahedron -> point-bucket range and rel-space bbox pre-test bounds. The slack covers the
-// canonical-vs-wrapped discrepancy (epsAbs), so no point the exact test could accept is culled. Shared by the PS and standard
-// workers. Returns false when the (non-periodic) range misses every bucket.
-inline bool tetBucketRange(PosReal const eulerPos[NO_DIM+1][NO_DIM],
-                           double relLo[NO_DIM], double relHi[NO_DIM],
-                           int bLo[NO_DIM], int bHi[NO_DIM])
+// Eulerian bounding box of a wrapped tetrahedron: [from, to] per axis, and off vertex 0 (the pre-test's bounds). The slack covers
+// the canonical-vs-wrapped discrepancy (epsAbs), so no point the exact test could accept is culled.
+inline void tetReach(PosReal const eulerPos[NO_DIM+1][NO_DIM], double relLo[NO_DIM], double relHi[NO_DIM],
+                     double *const from = nullptr, double *const to = nullptr)
 {
     for (int d = 0; d < NO_DIM; ++d)
     {
@@ -91,9 +90,21 @@ inline bool tetBucketRange(PosReal const eulerPos[NO_DIM+1][NO_DIM],
         double const margin = 1.e-5 * (eMax - eMin) + 1.e-12 + g_pe.ctx.canon.epsAbs;
         relLo[d] = eMin - double(eulerPos[0][d]) - margin;
         relHi[d] = eMax - double(eulerPos[0][d]) + margin;
+        if ( from ) { from[d] = eMin - margin; to[d] = eMax + margin; }
+    }
+}
 
-        bLo[d] = int( std::floor( (eMin - margin - g_pe.ctx.boxLo[d]) * g_pe.ctx.bInvW[d] ) );
-        bHi[d] = int( std::floor( (eMax + margin - g_pe.ctx.boxLo[d]) * g_pe.ctx.bInvW[d] ) );
+// ... and the point buckets it reaches, for the walks through a tessellation. False when the (non-periodic) range misses every one.
+inline bool tetBucketRange(PosReal const eulerPos[NO_DIM+1][NO_DIM],
+                           double relLo[NO_DIM], double relHi[NO_DIM],
+                           int bLo[NO_DIM], int bHi[NO_DIM])
+{
+    double from[NO_DIM], to[NO_DIM];
+    tetReach( eulerPos, relLo, relHi, from, to );
+    for (int d = 0; d < NO_DIM; ++d)
+    {
+        bLo[d] = int( std::floor( (from[d] - g_pe.ctx.boxLo[d]) * g_pe.ctx.bInvW[d] ) );
+        bHi[d] = int( std::floor( (to[d] - g_pe.ctx.boxLo[d]) * g_pe.ctx.bInvW[d] ) );
         if ( g_pe.ctx.periodic )
         {
             if ( bHi[d] - bLo[d] + 1 >= g_pe.ctx.nB[d] ) { bLo[d] = 0; bHi[d] = g_pe.ctx.nB[d] - 1; }  // spans every bucket: visit each once
@@ -111,19 +122,12 @@ inline bool tetBucketRange(PosReal const eulerPos[NO_DIM+1][NO_DIM],
 
 // ---- exact, tie-consistent containment (ps_exact_inside.h) --------------------------------
 
-// Query point p in the canonical frame (its stored position is already wrapped into the box).
-inline void canonicalQuery(uint32_t p, double pc[NO_DIM])
-{
-    canonicalQuery( g_pe.ctx.canon, &g_pe.ctx.pos[size_t(p)*NO_DIM], pc );
-}
-
-
-// Minimum-image displacement of query point p to (wrapped) vertex 0 and the rel-space bbox pre-test, then the containment
+// Minimum-image displacement of the query point at x (wrapped into the box) to (wrapped) vertex 0 and the rel-space bbox pre-test, then the containment
 // decision in three tiers, each deciding only what it provably can: (1) barycentrics on the wrapped geometry outside the tet's
 // fineBand; (2) a double classification in the canonical frame outside its own narrower band; (3) the exact predicate. Every
 // tier-1/2 decision equals the exact one. bary[] are the interpolation weights (Ax stores edges as rows: bary = inv^T * rel,
 // note the [i][v] transpose). Shared by the PS and standard workers.
-inline bool pointInTet(uint32_t p, PosReal const eulerPos[NO_DIM+1][NO_DIM],
+inline bool pointInTet(double const x[NO_DIM], PosReal const eulerPos[NO_DIM+1][NO_DIM],
                        PosReal const rawPos[NO_DIM+1][NO_DIM], TetTest &T, double const band1,
                        double const inv[NO_DIM][NO_DIM],
                        double const relLo[NO_DIM], double const relHi[NO_DIM],
@@ -132,7 +136,7 @@ inline bool pointInTet(uint32_t p, PosReal const eulerPos[NO_DIM+1][NO_DIM],
     double rel[NO_DIM];
     for (int d = 0; d < NO_DIM; ++d)
     {
-        double r = g_pe.ctx.pos[size_t(p)*NO_DIM+d] - double(eulerPos[0][d]);
+        double r = x[d] - double(eulerPos[0][d]);
         if ( g_pe.ctx.periodic )
         {
             if (r >  0.5 * g_pe.ctx.boxLen[d]) r -= g_pe.ctx.boxLen[d];
@@ -148,7 +152,7 @@ inline bool pointInTet(uint32_t p, PosReal const eulerPos[NO_DIM+1][NO_DIM],
 
     // tiers 2 and 3 in the canonical frame (bary[] already holds the tier-1 weights)
     double pc[NO_DIM];
-    canonicalQuery( p, pc );
+    canonicalQuery( g_pe.ctx.canon, x, pc );
     return canonicalInside( g_pe.ctx.canon, rawPos, T, pc );
 }
 
@@ -156,7 +160,7 @@ inline bool pointInTet(uint32_t p, PosReal const eulerPos[NO_DIM+1][NO_DIM],
 // Threads for one triangulation's point evaluation: every core when this is the only triangulation being processed; inside the
 // partitioned PS loop the cores left per partition, so the two levels never oversubscribe (thread_count.h). std::thread, as
 // a nested OpenMP region is disabled by default. LAMINA_PTS_THREADS pins it.
-inline int pointEvalThreads()
+int pointEvalThreads()
 {
     return coresPerTeam( "LAMINA_PTS_THREADS" );
 }
@@ -279,6 +283,9 @@ static void readSamplePoints(std::string const &filename, std::vector<double> &p
 
     if ( points.empty() )
         throwError( "No sample points found in '", filename, "'." );
+    for (size_t i = 0; i < points.size(); ++i)
+        if ( not std::isfinite( points[i] ) )
+            throwError( "Point ", i / NO_DIM + 1, " of the '--sample-points' file '", filename, "' has a coordinate that is no finite number." );
 }
 
 void setQueryRecords();                                                 // defined below
@@ -315,6 +322,7 @@ void psPointEvalInit(User_options &userOptions)
     // velocity moments are volume-weighted in every PS-DTFE run; the standard binary keeps the density-weighted
     // reduction, with its one stream per point)
     g_pe.ctx.vertexMass     = userOptions.psVertexMass;
+    g_pe.ctx.flatTets       = userOptions.psFlatTets;
     g_pe.ctx.volumeWeighted = true;
     g_pe.ctx.rhoBar       = double( userOptions.averageDensity );   // PS vertex densities are physical
 #else
@@ -347,17 +355,20 @@ void psPointEvalInit(User_options &userOptions)
     {
         message << "\n" << MESSAGE::cBold() << PTS_MSG_BINARY << MESSAGE::cReset()
                 << " point evaluation server armed (--serve): points arrive per request.\n" << MESSAGE::Flush;
-        return;     // setQueryPoints() runs per request (psServe)
+        return;     // installPoints() runs per request (serveLoop)
     }
 
     std::vector<double> pts;
     readSamplePoints( userOptions.psSamplePointsFile, pts );
-    setQueryPoints( std::move(pts), 1 );
+    installPoints( std::move(pts) );
+    needBuckets( 1 );
 
-    message << "\n" << MESSAGE::cBold() << PTS_MSG_BINARY << MESSAGE::cReset()
+    MESSAGE::Message( MESSAGE::brief( userOptions.verboseLevel ) )
+            << "\n" << MESSAGE::cBold() << PTS_MSG_BINARY << MESSAGE::cReset()
             << " point evaluation at " << MESSAGE::cMagenta() << g_pe.ctx.nPoints << MESSAGE::cReset()
             << " sample points from '" << MESSAGE::cBlue() << userOptions.psSamplePointsFile
-            << MESSAGE::cReset() << "' (per-stream density: "
+            << MESSAGE::cReset() << "'" << ( userOptions.verboseLevel==1 ? "\n" : "" ) << MESSAGE::Flush;
+    message << " (per-stream density: "
             << MESSAGE::cMagenta() << "dtfe" << MESSAGE::cReset()
             << (g_pe.ctx.vertexMass ? " with the grids' vertex-share masses" : "")
             << (g_pe.ctx.volumeWeighted ? ", volume-weighted stream means" : "")
@@ -418,41 +429,136 @@ void psPointEvalSetOwnership(double const *ownLo, double const *ownHi)
 
 namespace psPointEvalDetail {
 
-// Installs a query point set: wraps it into the periodic box, buckets it and (re)arms the
-// per-point records and outputs. 'bucketFloor' is the minimum buckets per axis -- the
-// sparse-request case (--serve) wants buckets about tetrahedron-sized, so that tetrahedra far
-// from every point are dropped by the cheap occupancy test instead of the full per-tet work.
-void setQueryPoints(std::vector<double> &&pts, int const bucketFloor)
+// a coordinate wrapped into the periodic box
+inline double wrapPoint(double const x, int const d)
 {
-    g_pe.ctx.pos = std::move(pts);
-    g_pe.ctx.nPoints = g_pe.ctx.pos.size() / NO_DIM;
-    if ( g_pe.ctx.nPoints > size_t(0xFFFFFFFFu) )
-        throwError( "Point evaluation supports at most 2^32-1 points per request." );
+    double v = std::fmod( x - g_pe.ctx.boxLo[d], g_pe.ctx.boxLen[d] );
+    if ( v < 0. ) v += g_pe.ctx.boxLen[d];
+    return g_pe.ctx.boxLo[d] + v;
+}
 
-    // periodic box: wrap the query points inside; the per-tetrahedron test below uses the
-    // minimum-image displacement to vertex 0, mirroring the grid deposit's index wrapping
-    if ( g_pe.ctx.periodic )
-        for (size_t i = 0; i < g_pe.ctx.nPoints; ++i)
-            for (int d = 0; d < NO_DIM; ++d)
+/* Whether the points make a grid (Context::lattice), which image planes and boxes of cells do: then the coordinates are few, and a
+   tetrahedron finds its points by its faces' heights over a row of them instead of trying all around it (latticeReach). The points
+   that share two coordinates with the first one give the third axis; the rest must then be where the axes put them, bit for bit. */
+static bool findLattice()
+{
+#if NO_DIM == 3
+    Context &C = g_pe.ctx;
+    size_t const N = C.nPoints;
+    if ( N < 64 ) return false;
+    double const *const pos = C.pos.data();
+    struct Line { double x; uint32_t p; };
+    std::vector<Line> line[3];
+    std::mutex m;
+    size_t const G = size_t(1) << 18;
+    pointTasks( ( N + G - 1 ) / G, N, [&](size_t const g)
+    {
+        std::vector<Line> mine[3];
+        for (size_t p = std::max<size_t>( 1, g * G ), end = std::min( N, ( g + 1 ) * G ); p < end; ++p)
+        {
+            bool const a = pos[3*p] == pos[0], b = pos[3*p+1] == pos[1], c = pos[3*p+2] == pos[2];
+            if ( int(a) + int(b) + int(c) < 2 ) continue;
+            int const d = not a ? 0 : not b ? 1 : 2;    // (the first point once more: on the last axis, and seen there below)
+            mine[d].push_back( Line{ pos[3*p+size_t(d)], uint32_t(p) } );
+        }
+        std::lock_guard<std::mutex> const lock( m );
+        for (int d = 0; d < 3; ++d) line[d].insert( line[d].end(), mine[d].begin(), mine[d].end() );
+    } );
+    double cells = 1.;
+    for (int d = 0; d < 3; ++d) cells *= double( line[d].size() + 1 );
+    if ( cells != double(N) ) return false;
+    for (int d = 0; d < 3; ++d)
+    {
+        line[d].push_back( Line{ pos[d], 0 } );
+        std::sort( line[d].begin(), line[d].end(), [](Line const &x, Line const &y) { return x.x < y.x; } );
+        for (size_t i = 1; i < line[d].size(); ++i) if ( not ( line[d][i-1].x < line[d][i].x ) ) return false;
+    }
+    std::atomic<bool> good{ true };
+    pointTasks( line[0].size(), N, [&](size_t const i)
+    {
+        if ( not good ) return;
+        for (Line const &y : line[1])
+            for (Line const &z : line[2])
             {
-                double v = std::fmod( g_pe.ctx.pos[i*NO_DIM+d] - g_pe.ctx.boxLo[d], g_pe.ctx.boxLen[d] );
-                if ( v < 0. ) v += g_pe.ctx.boxLen[d];
-                g_pe.ctx.pos[i*NO_DIM+d] = g_pe.ctx.boxLo[d] + v;
+                size_t const p = size_t( line[0][i].p ) + y.p + z.p;
+                if ( p >= N or pos[3*p] != line[0][i].x or pos[3*p+1] != y.x or pos[3*p+2] != z.x ) { good = false; return; }
             }
+    } );
+    if ( not good ) return false;
+    for (int d = 0; d < 3; ++d)
+    {
+        PointAxis &A = C.axis[d];
+        if ( C.periodic )
+        {
+            for (Line &l : line[d]) l.x = wrapPoint( l.x, d );
+            std::sort( line[d].begin(), line[d].end(), [](Line const &x, Line const &y) { return x.x != y.x ? x.x < y.x : x.p < y.p; } );
+        }
+        size_t const n = line[d].size();
+        A.at.resize( n );
+        A.step.resize( n );
+        for (size_t i = 0; i < n; ++i) { A.at[i] = line[d][i].x; A.step[i] = line[d][i].p; }
+        double const wide = A.at[n-1] - A.at[0];
+        A.perUnit = wide > 0. ? double( n - 1 ) / wide : 0.;
+    }
+    return true;
+#else
+    return false;
+#endif
+}
 
-    bucketQueryPoints( bucketFloor );
+void installPoints(std::vector<double> &&pts)
+{
+    Context &C = g_pe.ctx;
+    C.pos = std::move(pts);
+    C.nPoints = C.pos.size() / NO_DIM;
+    if ( C.nPoints > size_t(0xFFFFFFFFu) )
+        throwError( "Point evaluation supports at most 2^32-1 points per request." );
+    C.wrapped = false;
+    C.curve.clear();
+    C.bucketFloor = -1;
+    C.lattice = findLattice();
     setQueryRecords();
 }
 
-// Buckets the installed points (~4 points per bucket, at least 'bucketFloor' layers per axis). A cloud that fills the box takes
-// n layers per axis, n^NO_DIM ~ points / 4, at most 256. A set with points in at most an eighth of an axis's layers (a plane of
+// periodic box: the query points inside; the per-tetrahedron test uses the minimum-image displacement to vertex 0, mirroring the
+// grid deposit's index wrapping
+void wrapPoints()
+{
+    Context &C = g_pe.ctx;
+    if ( C.wrapped ) return;
+    size_t const G = size_t(1) << 16;
+    if ( C.periodic )
+        pointTasks( ( C.nPoints + G - 1 ) / G, C.nPoints, [&](size_t const g)
+        {
+            for (size_t i = g * G, end = std::min( C.nPoints, ( g + 1 ) * G ); i < end; ++i)
+                for (int d = 0; d < NO_DIM; ++d) C.pos[i*NO_DIM+size_t(d)] = wrapPoint( C.pos[i*NO_DIM+size_t(d)], d );
+        } );
+    C.wrapped = true;
+}
+
+static void bucketQueryPoints(int const bucketFloor, double const share);
+
+// 'bucketFloor' is the minimum buckets per axis -- the sparse-request case (--serve) wants buckets about tetrahedron-sized, so that
+// tetrahedra far from every point are dropped by the cheap occupancy test instead of the full per-tet work.
+void needBuckets(int const bucketFloor, double const share)
+{
+    Context &C = g_pe.ctx;
+    if ( C.bucketFloor == bucketFloor and C.bucketShare == share ) return;
+    wrapPoints();
+    bucketQueryPoints( bucketFloor, share );
+    C.bucketFloor = bucketFloor;
+    C.bucketShare = share;
+}
+
+// Buckets the installed points (~'share' points per bucket, at least 'bucketFloor' layers per axis). A cloud that fills the box takes
+// n layers per axis, n^NO_DIM ~ points / share, at most 256. A set with points in at most an eighth of an axis's layers (a plane of
 // image points) keeps that axis at n layers and the other axes take finer ones (up to 2048, at most 2^24 buckets), so a small tet
 // near the plane tests few points; this changes which points a tet tests, not which contain it.
-void bucketQueryPoints(int const bucketFloor)
+static void bucketQueryPoints(int const bucketFloor, double const share)
 {
     {
         size_t const N = g_pe.ctx.nPoints;
-        int n = int( std::pow( double(N) / 4., 1. / double(NO_DIM) ) ) + 1;   // ~4 points per bucket
+        int n = int( std::pow( double(N) / share, 1. / double(NO_DIM) ) ) + 1;
         if ( n < bucketFloor ) n = bucketFloor;
         if ( n < 1 )   n = 1;
         if ( n > 256 ) n = 256;
@@ -487,7 +593,7 @@ void bucketQueryPoints(int const bucketFloor)
         }
         if ( nDense > 0 and nDense < NO_DIM )
         {
-            double const want = std::pow( std::max( 1., double(N) / 4. ) / sparseLayers, 1. / double(nDense) );
+            double const want = std::pow( std::max( 1., double(N) / share ) / sparseLayers, 1. / double(nDense) );
             double const room = std::pow( double(1u << 24) / sparseLayers, 1. / double(nDense) );
             int const fine = std::max( n, std::min( { int(want), int(room), 2048 } ) );
             for (int d = 0; d < NO_DIM; ++d)
@@ -618,12 +724,37 @@ inline bool anyPointInBuckets(int const bLo[NO_DIM], int const bHi[NO_DIM])
 
 #ifdef PHASE_SPACE
 
+// The points a CGAL cell tries: those of the buckets that its extent reaches
+struct BucketPoints
+{
+    int bLo[NO_DIM], bHi[NO_DIM];
+    bool near(PosReal const eulerPos[NO_DIM+1][NO_DIM], double relLo[NO_DIM], double relHi[NO_DIM])
+    {
+        return tetBucketRange(eulerPos, relLo, relHi, bLo, bHi) and anyPointInBuckets(bLo, bHi);
+    }
+    template <class F> void each(F const &f) const
+    {
+        int bc[NO_DIM];
+        for (bool more = firstBucket(bc, bLo, bHi); more; more = nextBucket(bc, bLo, bHi))
+        {
+            size_t const b = bucketIndex(bc);
+            if ( b == NO_BUCKET ) continue;
+            for (size_t s = g_pe.ctx.bucketStart[b]; s < g_pe.ctx.bucketStart[b+1]; ++s)
+            {
+                uint32_t const p = g_pe.ctx.bucketPts[s];
+                f( p, &g_pe.ctx.pos[size_t(p)*NO_DIM] );
+            }
+        }
+    }
+};
+
 // One cell's streams at the installed points: the per-cell work of interpolatePoints_phaseSpace, on a CGAL cell or on a flat mesh's
-// (ps_flat_mesh.h FlatCell, the same reads): the same arithmetic on the same numbers either way. onReach() runs once the cell has
-// query points in reach, before its vertex data is read (the batch's lazy vertex-mass pass).
-template <class CellT, class OnReach>
+// (ps_flat_mesh.h FlatCell, the same reads): the same arithmetic on the same numbers either way. 'points': the points to try, all
+// that the cell may hold (which it holds is decided here). onReach() runs once the cell has query points in reach, before its
+// vertex data is read (the batch's lazy vertex-mass pass).
+template <class CellT, class Points, class OnReach>
 inline void phaseSpaceCell(CellT &cell, User_options &userOptions, Box &boxCoordinates, double const avgDens,
-                           OnReach const &onReach, HitSink &hits)
+                           Points &points, OnReach const &onReach, HitSink &hits)
 {
     bool const vertexMass = g_pe.ctx.vertexMass;
     // The CPU grid deposit's filter chain, shared via ps_cell_filter.h (Real/double
@@ -636,12 +767,9 @@ inline void phaseSpaceCell(CellT &cell, User_options &userOptions, Box &boxCoord
     double (&Ax)[NO_DIM][NO_DIM] = geo.Ax;
     double const cellAbsDet = geo.cellAbsDet;
 
-    // Eulerian bounding box (+ exact-test slack) -> bucket range (shared helper); a
-    // tetrahedron with no query point in reach skips everything below
+    // Eulerian bounding box (+ exact-test slack); a tetrahedron with no query point in reach skips everything below
     double relLo[NO_DIM], relHi[NO_DIM];
-    int bLo[NO_DIM], bHi[NO_DIM];
-    if ( not tetBucketRange(eulerPos, relLo, relHi, bLo, bHi) ) { return; }
-    if ( not anyPointInBuckets(bLo, bHi) ) { return; }
+    if ( not points.near(eulerPos, relLo, relHi) ) { return; }
     onReach();
 
     // double-precision inverse for the evaluation (same zero criterion as above)
@@ -752,65 +880,56 @@ inline void phaseSpaceCell(CellT &cell, User_options &userOptions, Box &boxCoord
                     rec.vgrad[d*NO_DIM + j] += inv[d][v] * (vel[v+1][j] - vel[0][j]);
     }
 
-    int bc[NO_DIM];
-    for (bool more = firstBucket(bc, bLo, bHi); more; more = nextBucket(bc, bLo, bHi))
+    points.each( [&](uint32_t const p, double const *const x)
     {
-        size_t const b = bucketIndex(bc);
-        if ( b == NO_BUCKET ) continue;
+        // min-image displacement + bbox pre-test + exact containment (shared helper)
+        double bary[NO_DIM];
+        if ( not pointInTet(x, eulerPos, rawPos, tt, band1, inv, relLo, relHi, bary) ) return;
 
-        for (size_t s = g_pe.ctx.bucketStart[b]; s < g_pe.ctx.bucketStart[b+1]; ++s)
+        if ( useVolumeRatioDensity )
+            rec.denDtfe = denGeo;   // hull cell: vertex densities are undefined (0)
+        else
         {
-            uint32_t const p = g_pe.ctx.bucketPts[s];
-
-            // min-image displacement + bbox pre-test + exact containment (shared helper)
-            double bary[NO_DIM];
-            if ( not pointInTet(p, eulerPos, rawPos, tt, band1, inv, relLo, relHi, bary) ) continue;
-
-            if ( useVolumeRatioDensity )
-                rec.denDtfe = denGeo;   // hull cell: vertex densities are undefined (0)
-            else
-            {
-                double dd = rho[0];
-                for (int v = 0; v < NO_DIM; ++v)
-                    dd += bary[v] * (rho[v+1] - rho[0]);
-                rec.denDtfe = (dd > 0.) ? dd : 0.;   // a point ON a face can graze negative by rounding
-            }
-            for (size_t j = 0; j < noVelComp; ++j)
-            {
-                double vv = vel[0][j];
-                for (int v = 0; v < NO_DIM; ++v)
-                    vv += bary[v] * (vel[v+1][j] - vel[0][j]);
-                rec.vel[j] = vv;
-            }
-            // the scalar and the Lagrangian coordinate follow the SAME affine map as the
-            // velocity: q(x) = q_0 + sum_v bary_v (q_{v+1} - q_0) inverts x(q) on this stream
-            if ( g_pe.ctx.ptsScalar )
-                for (size_t j = 0; j < noScalarComp; ++j)
-                {
-                    double ss = scal[0][j];
-                    for (int v = 0; v < NO_DIM; ++v)
-                        ss += bary[v] * (scal[v+1][j] - scal[0][j]);
-                    rec.scal[j] = ss;
-                }
-            if ( g_pe.ctx.ptsLagrangian )
-                for (int d = 0; d < NO_DIM; ++d)
-                {
-                    double qq = lagV[0][d];
-                    for (int v = 0; v < NO_DIM; ++v)
-                        qq += bary[v] * (lagV[v+1][d] - lagV[0][d]);
-                    if ( g_pe.ctx.periodic )
-                    {
-                        double w = std::fmod( qq - g_pe.ctx.boxLo[d], g_pe.ctx.boxLen[d] );
-                        if ( w < 0. ) w += g_pe.ctx.boxLen[d];
-                        if ( w >= g_pe.ctx.boxLen[d] ) w -= g_pe.ctx.boxLen[d];
-                        qq = g_pe.ctx.boxLo[d] + w;
-                    }
-                    rec.lag[d] = qq;
-                }
-
-            hits.push_back( std::make_pair( p, rec ) );
+            double dd = rho[0];
+            for (int v = 0; v < NO_DIM; ++v)
+                dd += bary[v] * (rho[v+1] - rho[0]);
+            rec.denDtfe = (dd > 0.) ? dd : 0.;   // a point ON a face can graze negative by rounding
         }
-    }
+        for (size_t j = 0; j < noVelComp; ++j)
+        {
+            double vv = vel[0][j];
+            for (int v = 0; v < NO_DIM; ++v)
+                vv += bary[v] * (vel[v+1][j] - vel[0][j]);
+            rec.vel[j] = vv;
+        }
+        // the scalar and the Lagrangian coordinate follow the SAME affine map as the
+        // velocity: q(x) = q_0 + sum_v bary_v (q_{v+1} - q_0) inverts x(q) on this stream
+        if ( g_pe.ctx.ptsScalar )
+            for (size_t j = 0; j < noScalarComp; ++j)
+            {
+                double ss = scal[0][j];
+                for (int v = 0; v < NO_DIM; ++v)
+                    ss += bary[v] * (scal[v+1][j] - scal[0][j]);
+                rec.scal[j] = ss;
+            }
+        if ( g_pe.ctx.ptsLagrangian )
+            for (int d = 0; d < NO_DIM; ++d)
+            {
+                double qq = lagV[0][d];
+                for (int v = 0; v < NO_DIM; ++v)
+                    qq += bary[v] * (lagV[v+1][d] - lagV[0][d]);
+                if ( g_pe.ctx.periodic )
+                {
+                    double w = std::fmod( qq - g_pe.ctx.boxLo[d], g_pe.ctx.boxLen[d] );
+                    if ( w < 0. ) w += g_pe.ctx.boxLen[d];
+                    if ( w >= g_pe.ctx.boxLen[d] ) w -= g_pe.ctx.boxLen[d];
+                    qq = g_pe.ctx.boxLo[d] + w;
+                }
+                rec.lag[d] = qq;
+            }
+
+        hits.add( p, rec );
+    } );
 }
 
 /* Collects this partition's stream contributions for every query point. Called once per Lagrangian partition (or once for a
@@ -837,57 +956,141 @@ void interpolatePoints_phaseSpace(DT &dt, User_options &userOptions)
 
     forEachCellParallel( dt, pointEvalThreads(), [&](Cell_handle &cell, HitSink &hits)
     {
-        phaseSpaceCell( cell, userOptions, boxCoordinates, avgDens, onReach, hits );
+        BucketPoints points;
+        phaseSpaceCell( cell, userOptions, boxCoordinates, avgDens, points, onReach, hits );
     } );
 }
 
-// The same from a partition's flat mesh ('--serve --flat-mesh'): every kept cell, or only 'list' (a request's candidates from the
-// mesh's cell index). The vertex-mass ratios were stored when the mesh was written.
-void interpolatePoints_phaseSpaceFlat(psFlat::FlatMesh const &mesh, User_options &userOptions, std::vector<uint32_t> const *list)
+#if NO_DIM == 3
+// The points that a flat mesh's cell tries (phaseSpaceCell's 'points'): the candidates found for it. (A cell all outside a non-periodic box
+// has none, as in the walks: tetBucketRange)
+struct FoundPoints
 {
-    if ( not g_pe.ctx.active || mesh.nc == 0 )
-        return;
-    Box boxCoordinates = userOptions.region;
-    double const avgDens = double( userOptions.averageDensity );
-    auto const onReach = []() {};
-    size_t const BLOCK = 256;
-    size_t const n = list ? list->size() : size_t( mesh.nc );
-    int nThreads = pointEvalThreads();
-    if ( list )   // as forEachCellParallel: a small candidate list is not worth a thread per block
-        nThreads = int( std::min<size_t>( size_t(std::max(1, nThreads)), n / (8 * BLOCK) + 1 ) );
-    size_t const nT = size_t( std::max(1, nThreads) );
-    std::vector<HitSink> hits( nT );
-    for (HitSink &h : hits) h.part = g_curPartition;
-    std::vector<std::exception_ptr> errors( nT );
-    auto run = [&](int t)
+    std::vector<GridPoints::Point> const &found;
+    bool near(PosReal const eulerPos[NO_DIM+1][NO_DIM], double relLo[NO_DIM], double relHi[NO_DIM])
     {
-        try
-        {
-            for (size_t b = size_t(t) * BLOCK; b < n; b += nT * BLOCK)
-                for (size_t i = b; i < std::min(b + BLOCK, n); ++i)
-                {
-                    psFlat::FlatCell cell{ &mesh, list ? uint64_t( (*list)[i] ) : uint64_t( i ) };
-                    phaseSpaceCell( cell, userOptions, boxCoordinates, avgDens, onReach, hits[size_t(t)] );
-                }
-        }
-        catch (...) { errors[size_t(t)] = std::current_exception(); }
-    };
-    if ( nT <= 1 )
-        run(0);
-    else
-    {
-        CorePool::Hold const hold( int(nT) - 1 );
-        std::vector<std::thread> pool;
-        pool.reserve( nT - 1 );
-        for (size_t t = 1; t < nT; ++t)
-            pool.emplace_back( run, int(t) );
-        run(0);
-        for (std::thread &th : pool) th.join();
+        double from[NO_DIM], to[NO_DIM];
+        tetReach( eulerPos, relLo, relHi, from, to );
+        if ( not g_pe.ctx.periodic )
+            for (int d = 0; d < NO_DIM; ++d)
+                if ( from[d] - g_pe.ctx.boxLo[d] >= g_pe.ctx.boxLen[d] or to[d] < g_pe.ctx.boxLo[d] ) return false;
+        return true;
     }
-    for (std::exception_ptr const &e : errors)
-        if ( e ) std::rethrow_exception( e );
-    for (HitSink &h : hits)
-        h.flush();
+    template <class F> void each(F const &f) const { for (GridPoints::Point const &q : found) f( q.p, q.x ); }
+};
+#endif
+
+void interpolatePoints_phaseSpaceFlat(std::vector<FlatWork> const &work, int const bucketFloor)
+{
+    if ( not g_pe.ctx.active ) return;
+    Context &C = g_pe.ctx;
+    wrapPoints();
+#if NO_DIM == 3
+    // Loose points look for their cells together with those next to them, each cell then takes all of its own
+    bool const loose = not C.lattice;
+    if ( loose )
+    {
+        static std::mutex once;                  // (a batch run's partitions come here side by side)
+        std::lock_guard<std::mutex> const lock( once );
+        double const boxHi[3] = { C.boxLo[0] + C.boxLen[0], C.boxLo[1] + C.boxLen[1], C.boxLo[2] + C.boxLen[2] };
+        if ( C.curve.size() != C.nPoints )
+            C.curve = alongCurve( C.nPoints, C.boxLo, boxHi, [&](size_t const p, double x[3]) { for (int d = 0; d < 3; ++d) x[d] = C.pos[3*p+size_t(d)]; } );
+    }
+    std::vector<uint32_t> const &order = C.curve;
+    (void)bucketFloor;
+#else
+    bool const loose = false;
+    needBuckets( bucketFloor );
+#endif
+    // the work in shares, handed out in turn over all the partitions
+    size_t const SHARE = loose ? 2048 : 1024;
+    struct Range { size_t work, from, to; };
+    std::vector<Range> ranges;
+    std::vector<std::atomic<size_t>> left( work.size() );
+    for (size_t w = 0; w < work.size(); ++w)
+    {
+        size_t const n = work[w].mesh->nc == 0 ? 0 : loose ? C.nPoints : work[w].list ? work[w].list->size() : size_t( work[w].mesh->nc ),
+                     first = ranges.size();
+        for (size_t i = 0; i < n; i += SHARE) ranges.push_back( Range{ w, i, std::min( i + SHARE, n ) } );
+        left[w] = ranges.size() - first;
+        if ( n == 0 and work[w].done ) work[w].done();
+    }
+    auto const onReach = []() {};
+    int const part = g_curPartition;
+    std::atomic<size_t> next{ 0 };
+    int const want = int( std::min<size_t>( size_t( std::max( 1, pointEvalThreads() ) ), ranges.size() ) );
+    CorePool::Hold const hold( want - 1 );
+    parallelRanges( size_t( want ), want, [&](size_t, size_t)
+    {
+        HitSink hits;
+        hits.part = part;
+#if NO_DIM == 3
+        GridPoints grid;
+        FoundPoints points{ grid.found };
+        std::vector<uint64_t> pairs;             // (cell << 32 | a point of the share)
+        std::vector<double> at;                  // the share's points
+#else
+        BucketPoints points;
+#endif
+        for (size_t t; ( t = next++ ) < ranges.size(); )
+        {
+            Range const &r = ranges[t];
+            FlatWork const &W = work[r.work];
+            psFlat::FlatMesh const &m = *W.mesh;
+            Box boxCoordinates = W.options->region;
+            double const avgDens = double( W.options->averageDensity );
+            auto evaluate = [&](uint64_t const c)
+            {
+                psFlat::FlatCell cell{ &m, c };
+                phaseSpaceCell( cell, *W.options, boxCoordinates, avgDens, points, onReach, hits );
+            };
+#if NO_DIM == 3
+            if ( loose )
+            {
+                pairs.clear();
+                at.resize( 3 * ( r.to - r.from ) );
+                for (size_t i = r.from; i < r.to; ++i) for (size_t d = 0; d < 3; ++d) at[3*(i-r.from)+d] = C.pos[3*size_t(order[i])+d];
+                auto add = [&](size_t const k, uint32_t const c)
+                {   // (the tree gives a flat cell to every point of its leaf's box)
+                    if ( W.tree and C.flatTets and not mayHold( CellCorners( m, c ), &at[3*k] ) ) return;
+                    pairs.push_back( ( uint64_t( c ) << 32 ) | uint64_t( k ) );
+                };
+                if ( W.tree ) W.tree->holding( r.to - r.from, at.data(), add );
+                else for (size_t k = 0; k < r.to - r.from; ++k)
+                {
+                    double const *const x = &at[3*k];
+                    auto const b = flatBucket( m, x );
+                    for (uint64_t j = b.first; j < b.first + b.second; ++j)
+                        if ( mayHold( CellCorners( m, m.imemb[j] ), x ) ) add( k, m.imemb[j] );
+                }
+                std::sort( pairs.begin(), pairs.end() );
+                pairs.erase( std::unique( pairs.begin(), pairs.end() ), pairs.end() );
+                for (size_t k = 0; k < pairs.size(); )
+                {
+                    uint64_t const c = pairs[k] >> 32;
+                    grid.found.clear();
+                    for (; k < pairs.size() and pairs[k] >> 32 == c; ++k)
+                    {
+                        size_t const q = size_t( pairs[k] & 0xFFFFFFFFu );
+                        grid.found.push_back( GridPoints::Point{ order[r.from+q], { at[3*q], at[3*q+1], at[3*q+2] } } );
+                    }
+                    evaluate( c );
+                }
+            }
+            else
+#endif
+            for (size_t i = r.from; i < r.to; ++i)
+            {
+                uint64_t const c = W.list ? uint64_t( (*W.list)[i] ) : uint64_t( i );
+#if NO_DIM == 3
+                if ( not grid.look( CellCorners( m, c ) ) ) continue;
+#endif
+                evaluate( c );
+            }
+            if ( --left[r.work] == 0 and W.done ) W.done();
+        }
+        hits.flush();
+    } );
 }
 
 #else // !PHASE_SPACE
@@ -978,7 +1181,7 @@ void interpolatePoints_standardOwn(DT &dt, User_options &userOptions, OwnBox con
                 uint32_t const p = g_pe.ctx.bucketPts[s];
 
                 double bary[NO_DIM];
-                if ( not pointInTet(p, eulerPos, rawPos, tt, band1, inv, relLo, relHi, bary) ) continue;
+                if ( not pointInTet(&g_pe.ctx.pos[size_t(p)*NO_DIM], eulerPos, rawPos, tt, band1, inv, relLo, relHi, bary) ) continue;
 
                 double dd = rho[0];
                 for (int v = 0; v < NO_DIM; ++v)
@@ -1001,7 +1204,7 @@ void interpolatePoints_standardOwn(DT &dt, User_options &userOptions, OwnBox con
                         rec.scal[j] = ss;
                     }
 
-                hits.push_back( std::make_pair( p, rec ) );
+                hits.add( p, rec );
             }
         }
     } );   // end cell loop
@@ -1025,35 +1228,67 @@ struct FinalizeCounts
     size_t overlapped = 0;                  // standard binary: points inside more than one owned tetrahedron
 };
 
-// Finalize, phase 1: the stored entries grouped by point (first: N+1 offsets, where: one locator per record).
-static void finalizeGroupRecords(size_t const N, size_t const E, std::vector<uint64_t> &first, std::vector<uint64_t> &where)
+// Finalize, phase 1: the stored entries grouped by TILES of points (tile t: the points t << shift and on): where a tile's records are
+// (block << 32 | entry within the block) and whose, in [start[t], start[t+1]). A tile's points are then finished by one thread.
+struct RecordTiles
 {
-    for (std::vector<unsigned char> const &blk : g_pe.ctx.recBlocks)
-        for (size_t k = 0; k < blk.size() / E; ++k)
-        {
-            uint32_t pt;
-            std::memcpy( &pt, blk.data() + k * E, sizeof(uint32_t) );
-            ++first[ size_t(pt) + 1 ];
-        }
-    for (size_t i = 0; i < N; ++i) first[i+1] += first[i];
+    int shift = 12;
+    std::vector<size_t>   start;
+    std::vector<uint64_t> where;
+    std::vector<uint32_t> point;
+    size_t tiles() const { return start.size() - 1; }
+};
+
+static void finalizeGroupRecords(size_t const N, size_t const E, RecordTiles &T)
+{
+    while ( ( N >> T.shift ) >= 1024 ) ++T.shift;
+    size_t const nT = ( N >> T.shift ) + 1, G = size_t(1) << 18;
+    struct Chunk { size_t block, from, to; };
+    std::vector<Chunk> chunks;
+    size_t R = 0;
+    for (size_t b = 0; b < g_pe.ctx.recBlocks.size(); ++b)
     {
-        std::vector<uint64_t> next( first.begin(), first.end() - 1 );
-        for (size_t b = 0; b < g_pe.ctx.recBlocks.size(); ++b)
-        {
-            std::vector<unsigned char> const &blk = g_pe.ctx.recBlocks[b];
-            for (size_t k = 0; k < blk.size() / E; ++k)
-            {
-                uint32_t pt;
-                std::memcpy( &pt, blk.data() + k * E, sizeof(uint32_t) );
-                where[ next[pt]++ ] = ( uint64_t(b) << 32 ) | uint64_t(k);
-            }
-        }
+        size_t const n = g_pe.ctx.recBlocks[b].size() / E;
+        for (size_t k = 0; k < n; k += G) chunks.push_back( Chunk{ b, k, std::min( k + G, n ) } );
+        R += n;
     }
+    auto pointOf = [&](size_t const b, size_t const k)
+    {
+        uint32_t pt;
+        std::memcpy( &pt, g_pe.ctx.recBlocks[b].data() + k * E, sizeof(uint32_t) );
+        return pt;
+    };
+    // a counting sort: how many each chunk gives each tile, then where they go
+    std::vector<size_t> at( chunks.size() * nT, 0 );
+    pointTasks( chunks.size(), R, [&](size_t const c)
+    {
+        for (size_t k = chunks[c].from; k < chunks[c].to; ++k) ++at[c * nT + ( pointOf( chunks[c].block, k ) >> T.shift )];
+    } );
+    T.start.assign( nT + 1, 0 );
+    size_t sum = 0;
+    for (size_t t = 0; t < nT; ++t)
+    {
+        T.start[t] = sum;
+        for (size_t c = 0; c < chunks.size(); ++c) { size_t const n = at[c * nT + t]; at[c * nT + t] = sum; sum += n; }
+    }
+    T.start[nT] = sum;
+    T.where.resize( R );
+    T.point.resize( R );
+    pointTasks( chunks.size(), R, [&](size_t const c)
+    {
+        size_t *const next = &at[c * nT];
+        for (size_t k = chunks[c].from; k < chunks[c].to; ++k)
+        {
+            uint32_t const pt = pointOf( chunks[c].block, k );
+            size_t const to = next[pt >> T.shift]++;
+            T.where[to] = ( uint64_t( chunks[c].block ) << 32 ) | uint64_t( k );
+            T.point[to] = pt;
+        }
+    } );
 }
 
-// Finalize, phase 2: point i's records, unpacked into recs (the buffer is reused) and sorted into the strict order.
-static void finalizeLoadPoint(size_t const i, std::vector<uint64_t> const &first, std::vector<uint64_t> const &where,
-                              size_t const E, std::vector<StreamRec> &recs)
+// Finalize, phase 2: a point's n records, unpacked into recs (the buffer is reused) and sorted into the strict order.
+static void finalizeLoadPoint(uint64_t const *const where, size_t const n, size_t const E, std::vector<StreamRec> &recs)
 {
     // strict total order (the 'dtfe' density descending, then denGeo, then the full tie-break) -> the
     // outputs are deterministic and independent of the partition split and thread completion order
@@ -1077,14 +1312,11 @@ static void finalizeLoadPoint(size_t const i, std::vector<uint64_t> const &first
         return false;
     };
 
-    recs.resize( size_t( first[i+1] - first[i] ) );
-    for (uint64_t r = first[i]; r < first[i+1]; ++r)
-    {
-        uint64_t const loc = where[r];
-        g_pe.ctx.layout.unpackOne( g_pe.ctx.recBlocks[ size_t(loc >> 32) ].data() + (loc & 0xFFFFFFFFu) * E
-                                + sizeof(uint32_t), recs[ size_t(r - first[i]) ] );
-    }
-    std::sort( recs.begin(), recs.end(), recLess );
+    recs.resize( n );
+    for (size_t r = 0; r < n; ++r)
+        g_pe.ctx.layout.unpackOne( g_pe.ctx.recBlocks[ size_t(where[r] >> 32) ].data() + (where[r] & 0xFFFFFFFFu) * E
+                                + sizeof(uint32_t), recs[r] );
+    if ( n > 1 ) std::sort( recs.begin(), recs.end(), recLess );
 }
 
 // Finalize, phase 3: point i's outputs from its sorted records -- the stream count, the caustic mask (OR of the
@@ -1227,33 +1459,29 @@ static void finalizeReducePoint(size_t const i, std::vector<StreamRec> &recs, do
     }
 
     if ( g_pe.ctx.perStream )
-    {
         for (size_t s = 0; s < nS; ++s)
         {
-            g_pe.ctx.outRecords.push_back( recs[s].denDtfe * invRhoBar );
+            size_t const at = size_t( g_pe.ctx.outOffsets[i] ) + s;
+            double *const rec = &g_pe.ctx.outRecords[at * (1 + noVelComp)];
+            rec[0] = recs[s].denDtfe * invRhoBar;
             for (size_t j = 0; j < noVelComp; ++j)
-                g_pe.ctx.outRecords.push_back( recs[s].vel[j] );
+                rec[1+j] = recs[s].vel[j];
             if ( g_pe.ctx.perStreamIds )
-                for (int v = 0; v <= NO_DIM; ++v)
-                    g_pe.ctx.outIds.push_back( recs[s].ids[v] );
+                std::copy( recs[s].ids, recs[s].ids + NO_DIM + 1, &g_pe.ctx.outIds[at * (NO_DIM + 1)] );
             if ( g_pe.ctx.ptsDenGrad )
-                for (int d = 0; d < NO_DIM; ++d)
-                    g_pe.ctx.outRecGrad.push_back( recs[s].grad[d] * invRhoBar );
+                for (size_t d = 0; d < size_t(NO_DIM); ++d)
+                    g_pe.ctx.outRecGrad[at * NO_DIM + d] = recs[s].grad[d] * invRhoBar;
             if ( g_pe.ctx.ptsScalar )
-                for (size_t j = 0; j < noScalarComp; ++j)
-                    g_pe.ctx.outRecScalar.push_back( recs[s].scal[j] );
+                std::copy( recs[s].scal, recs[s].scal + noScalarComp, &g_pe.ctx.outRecScalar[at * noScalarComp] );
             if ( g_pe.ctx.ptsLagrangian )
-                for (int d = 0; d < NO_DIM; ++d)
-                    g_pe.ctx.outRecLag.push_back( recs[s].lag[d] );
+                std::copy( recs[s].lag, recs[s].lag + NO_DIM, &g_pe.ctx.outRecLag[at * NO_DIM] );
         }
-        g_pe.ctx.outOffsets[i+1] = uint64_t( g_pe.ctx.outOffsets[i] ) + uint64_t( nS );
-    }
 }
 
 // Finalize, phase 4: the report -- the coverage line and, in the standard binary, the ownership warning.
 static void finalizeReport(User_options const &userOptions, size_t const N, FinalizeCounts const &counts)
 {
-    MESSAGE::Message message( userOptions.verboseLevel );
+    MESSAGE::Message message( counts.covered < N ? MESSAGE::brief( userOptions.verboseLevel ) : userOptions.verboseLevel );
     message << "\n" << MESSAGE::cBold() << PTS_MSG_BINARY << MESSAGE::cReset() << " point evaluation -- "
             << MESSAGE::cMagenta() << counts.covered << "/" << N << MESSAGE::cReset() << " points covered, "
             << MESSAGE::cMagenta() << counts.multi << MESSAGE::cReset() << " multi-stream, max streams "
@@ -1292,34 +1520,13 @@ void psPointEvalFinalize(User_options const &userOptions)
     size_t const N = g_pe.ctx.nPoints;
     double const invRhoBar = g_pe.ctx.rhoBar > 0. ? 1. / g_pe.ctx.rhoBar : 1.;
 
-    // the outputs, the records grouped by point (phase 1), the per-stream outputs -- in this order (the peak memory)
+    // the outputs, the records grouped by tiles of points (phase 1), the per-stream outputs
     g_pe.ctx.outDen.assign( N, 0. );
     g_pe.ctx.outVel.assign( N * noVelComp, 0. );
     g_pe.ctx.outDisp.assign( N * noDispComp, 0. );
     g_pe.ctx.outStreams.assign( N, 0 );
     if ( g_pe.ctx.psCaustics )
         g_pe.ctx.outCaustic.assign( N, 0 );
-    size_t const totalStreams = g_pe.ctx.nRecs;
-
-    // Group the stored entries by point: a counting sort into 'first' (N+1 offsets) and 'where'
-    // (one locator per record: block << 32 | entry within the block). The order of a point's
-    // records here is the arrival order; the strict sort of phase 2 makes the output independent of it.
-    size_t const E = sizeof(uint32_t) + g_pe.ctx.layout.bytes;
-    std::vector<uint64_t> first( N + 1, 0 ), where( totalStreams );
-    finalizeGroupRecords( N, E, first, where );
-    if ( g_pe.ctx.perStream )
-    {
-        g_pe.ctx.outOffsets.assign( N + 1, 0 );
-        g_pe.ctx.outRecords.reserve( totalStreams * (1 + noVelComp) );
-        if ( g_pe.ctx.perStreamIds )
-            g_pe.ctx.outIds.reserve( totalStreams * (NO_DIM + 1) );
-        if ( g_pe.ctx.ptsDenGrad )
-            g_pe.ctx.outRecGrad.reserve( totalStreams * NO_DIM );
-        if ( g_pe.ctx.ptsScalar )
-            g_pe.ctx.outRecScalar.reserve( totalStreams * noScalarComp );
-        if ( g_pe.ctx.ptsLagrangian )
-            g_pe.ctx.outRecLag.reserve( totalStreams * NO_DIM );
-    }
     if ( g_pe.ctx.ptsScalar )
         g_pe.ctx.outScalar.assign( N * noScalarComp, 0. );
     if ( g_pe.ctx.ptsDenGrad )
@@ -1327,14 +1534,57 @@ void psPointEvalFinalize(User_options const &userOptions)
     if ( g_pe.ctx.ptsVelGrad )
         g_pe.ctx.outVelGrad.assign( N * NO_DIM*NO_DIM, 0. );
 
-    // every point: its sorted records (phase 2) reduced to its outputs (phase 3)
-    FinalizeCounts counts;
-    std::vector<StreamRec> recs;            // one point's records, unpacked (the buffer is reused)
-    for (size_t i = 0; i < N; ++i)
+    // The order of a tile's records here is the arrival order; the strict sort of phase 2 makes the output independent of it.
+    size_t const E = sizeof(uint32_t) + g_pe.ctx.layout.bytes, totalStreams = g_pe.ctx.nRecs;
+    RecordTiles T;
+    finalizeGroupRecords( N, E, T );
+    if ( g_pe.ctx.perStream )
     {
-        finalizeLoadPoint( i, first, where, E, recs );
-        finalizeReducePoint( i, recs, invRhoBar, counts );
+        // where each point's streams go: as many as it has records (in the standard binary one at most, phase 3)
+        std::vector<uint64_t> &to = g_pe.ctx.outOffsets;
+        to.assign( N + 1, 0 );
+        pointTasks( T.tiles(), totalStreams, [&](size_t const t)
+        { for (size_t r = T.start[t]; r < T.start[t+1]; ++r) ++to[size_t( T.point[r] ) + 1]; } );
+#ifndef PHASE_SPACE
+        for (uint64_t &n : to) n = std::min<uint64_t>( n, 1 );
+#endif
+        for (size_t i = 0; i < N; ++i) to[i+1] += to[i];
+        size_t const S = size_t( to[N] );
+        g_pe.ctx.outRecords.resize( S * (1 + noVelComp) );
+        if ( g_pe.ctx.perStreamIds )
+            g_pe.ctx.outIds.resize( S * (NO_DIM + 1) );
+        if ( g_pe.ctx.ptsDenGrad )
+            g_pe.ctx.outRecGrad.resize( S * NO_DIM );
+        if ( g_pe.ctx.ptsScalar )
+            g_pe.ctx.outRecScalar.resize( S * noScalarComp );
+        if ( g_pe.ctx.ptsLagrangian )
+            g_pe.ctx.outRecLag.resize( S * NO_DIM );
     }
+
+    // every point: its sorted records (phase 2) reduced to its outputs (phase 3), tile by tile
+    FinalizeCounts counts;
+    std::mutex countsMutex;
+    pointTasks( T.tiles(), N + totalStreams, [&](size_t const t)
+    {
+        size_t const first = t << T.shift, end = std::min( N, ( t + 1 ) << T.shift ), n = T.start[t+1] - T.start[t];
+        std::vector<uint32_t> at( end - first + 2, 0 );     // the tile's records by point: point first + i's from at[i] to at[i+1]
+        std::vector<uint64_t> where( n );
+        for (size_t r = T.start[t]; r < T.start[t+1]; ++r) ++at[T.point[r] - first + 2];
+        for (size_t i = 2; i < at.size(); ++i) at[i] += at[i-1];
+        for (size_t r = T.start[t]; r < T.start[t+1]; ++r) where[at[T.point[r] - first + 1]++] = T.where[r];
+        FinalizeCounts mine;
+        std::vector<StreamRec> recs;        // one point's records, unpacked (the buffer is reused)
+        for (size_t i = first; i < end; ++i)
+        {
+            finalizeLoadPoint( where.data() + at[i-first], at[i-first+1] - at[i-first], E, recs );
+            finalizeReducePoint( i, recs, invRhoBar, mine );
+        }
+        std::lock_guard<std::mutex> const lock( countsMutex );
+        counts.covered += mine.covered;
+        counts.multi += mine.multi;
+        counts.maxStreams = std::max( counts.maxStreams, mine.maxStreams );
+        counts.overlapped += mine.overlapped;
+    } );
     std::vector< std::vector<unsigned char> >().swap( g_pe.ctx.recBlocks );
     std::vector<int>().swap( g_pe.ctx.recBlockPart );
     g_pe.ctx.nRecs = 0;

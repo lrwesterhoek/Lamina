@@ -18,6 +18,7 @@
 #include <QSettings>
 #include <QDir>
 #include <QFileDialog>
+#include <QFileInfo>
 #include <QPainter>
 #include <QSlider>
 #include <QSpinBox>
@@ -38,6 +39,7 @@
 #include <filesystem>
 #include <fstream>
 #include <condition_variable>
+#include <limits>
 #include <list>
 #include <map>
 #include <memory>
@@ -47,6 +49,7 @@
 #include <thread>
 #include <set>
 #include <sstream>
+#include <utility>
 
 #include "../posix_compat.h"
 #ifdef __APPLE__
@@ -58,6 +61,7 @@
 #include "explore_critical_ui.h"
 #include "explore_flow_ui.h"
 #include "explore_grid_ui.h"
+#include "explore_rows.h"
 #include "explore_runs.h"
 #include "figure_draw.h"
 #include "explore_voids_ui.h"
@@ -76,6 +80,7 @@
 #include "../analysis/util.h"
 #include "../analysis/explore_view.h"
 #include "widgets.h"
+#include "folders.h"
 #include "wrap_row.h"
 
 namespace lamina::app {
@@ -149,19 +154,55 @@ struct MapResult {
 // the on-screen colour bar of a log map shows rho/rho-bar values on a log axis, so its label says 'log scale' (a saved
 // figure's bar shows log10 values under 'log10 ...', choice 30's contour labels match it)
 std::string screen_bar_label(const std::string& bar, bool log) {
-    const std::string head = "log₁₀ ";
+    const std::string head = ex::kLog10;
     if (!log || bar.rfind(head, 0) != 0) return bar;
     return bar.substr(head.size()) + " (log scale)";
 }
 
 namespace {
 
+// a place along an axis: 'z = 55.52 Mpc'
+std::string at_text(int axis, double at, const char* unit) {
+    char b[96];
+    std::snprintf(b, sizeof b, "%c = %.2f %s", "xyz"[axis], at, unit);
+    return b;
+}
+
 double cell_of(const ex::OutputSet& o, int64_t n) {
     if (!o.box || n <= 0) return double(o.n) / double(std::max<int64_t>(1, n));
     return o.length()[0] / double(n);
 }
 
-// the colour range of a field over the whole cube (reviewed choice 20): 16 x-planes, smoothed as the map is
+// a slab of k of the m cells along an axis around the grid's cell 'index': 'x = 16.41–18.05 Mpc'
+std::string slab_text(const ex::OutputSet& o, int64_t m, int axis, int64_t index, int64_t k) {
+    const double cell = cell_of(o, m), lo = o.box ? o.lo()[size_t(axis)] : 0.0;
+    int64_t a0 = index * m / o.n - (k - 1) / 2;
+    if (!o.wraps()) a0 = std::clamp<int64_t>(a0, 0, m - k);
+    char b[160];
+    std::snprintf(b, sizeof b, "%c = %.2f–%.2f %s", "xyz"[axis], lo + double(a0) * cell, lo + double(a0 + k) * cell,
+                  o.box ? "Mpc" : "cells");
+    return b;
+}
+
+// the slice of a cube smoothed in 3D (a width of 0 smooths nothing)
+bool smoothed_cube(const MapRequest& q) { return q.smooth3d && q.smooth_mpc > 0 && q.out && q.out->dim == 3; }
+
+// the axis a slab map's range is averaged along: x, the quickest to read, unless the component of a vector or tensor is
+// shown, which averages out differently along each
+int slab_range_axis(const MapRequest& q) {
+    return !q.component.empty() && q.component.find_first_not_of("xyz") == std::string::npos ? q.axis : 0;
+}
+
+// the files a map's range is read from (a slab's velocity is weighted by the density)
+std::vector<std::string> range_files(const MapRequest& q) {
+    auto files = ex::source_files(*q.out, q.field, q.gradient);
+    if (q.thickness > 1 && q.field == "velocity" && q.out->has("density"))
+        for (const auto& f : ex::source_files(*q.out, "density")) files.push_back(f);
+    return files;
+}
+
+// the colour range of a field over the whole cube (reviewed choice 20): 16 x-planes, smoothed as the map is; of a slab
+// map 16 slabs, of a map smoothed in 3D 16 planes of the smoothed cube
 class RangeCache {
 public:
     std::optional<std::pair<double, double>> get(const std::string& key) {
@@ -270,7 +311,7 @@ private:
     static std::string identity(const MapRequest& q) {
         std::string s = kRangeCode;
         if (std::getenv("LAMINA_NO_RANGE_FFT")) s += ";nofft";
-        for (const std::string& f : ex::source_files(*q.out, q.field, q.gradient)) {
+        for (const std::string& f : range_files(q)) {
             const auto id = ex::file_identity(f);
             if (!id) return "";
             s += ";" + *id;
@@ -395,16 +436,24 @@ private:
 RangePlanes& g_range_planes = *new RangePlanes;
 
 std::string range_key(const MapRequest& q, double sigma) {
+    std::string of;                      // the map's values where they are not the grid's own cells
+    if (q.thickness > 1) of = std::to_string(q.thickness) + "xyz"[slab_range_axis(q)] + "|";
+    else if (smoothed_cube(q)) of = "3d|";
     char key[512];
-    std::snprintf(key, sizeof key, "%s|%s|%s|%s|%d|%.6g|%d|%.6g", q.out->root.c_str(), q.field.c_str(),
-                  q.component.c_str(), q.gradient.c_str(), int(q.log), q.clip, int(q.symmetric), sigma);
+    std::snprintf(key, sizeof key, "%s|%s|%s|%s|%d|%.6g|%d|%s%.6g", q.out->root.c_str(), q.field.c_str(),
+                  q.component.c_str(), q.gradient.c_str(), int(q.log), q.clip, int(q.symmetric), of.c_str(), sigma);
     return key;
+}
+
+// ... at the map's own smoothing
+std::string range_key(const MapRequest& q) {
+    return range_key(q, q.smooth_mpc > 0 ? q.smooth_mpc / cell_of(*q.out, q.out->n) : 0.0);
 }
 
 // the whole cube's range of the same map at the nearest other smoothing already found (a smoothing change's colours
 // while its own range is found)
 std::optional<std::pair<double, double>> nearest_cube_range(const MapRequest& q) {
-    if (!q.out || q.range_mode != "cube" || q.smooth3d || q.fixed) return std::nullopt;
+    if (!q.out || q.range_mode != "cube" || q.fixed) return std::nullopt;
     g_kept_ranges.load(q);
     std::string key = range_key(q, 0.0);
     key.resize(key.rfind('|') + 1);
@@ -413,9 +462,9 @@ std::optional<std::pair<double, double>> nearest_cube_range(const MapRequest& q)
 
 // the whole cube's range of a map's field when it was found already (a coarse preview takes the full map's colours)
 std::optional<std::pair<double, double>> kept_cube_range(const MapRequest& q) {
-    if (!q.out || q.range_mode != "cube" || q.smooth3d || q.fixed) return std::nullopt;
+    if (!q.out || q.range_mode != "cube" || q.fixed) return std::nullopt;
     g_kept_ranges.load(q);
-    return g_ranges.get(range_key(q, q.smooth_mpc > 0 ? q.smooth_mpc / cell_of(*q.out, q.out->n) : 0.0));
+    return g_ranges.get(range_key(q));
 }
 
 // 'also' (axis, index): a mean-field derivative's map plane found in the same pass over the velocity grid (kept for
@@ -430,9 +479,13 @@ std::pair<double, double> whole_cube_range(const MapRequest& q, double sigma,
     QElapsedTimer clk;
     clk.start();
     // the range's planes as read (before the smoothing): kept, so another smoothing of the same field reads nothing
-    const auto planes = o.dim == 2 ? std::vector<int64_t>{0} : ex::range_planes(o.n, 16);
+    // (thick slabs: fewer, at most twice the grid's cells)
+    const bool slab = q.thickness > 1, cube3 = smoothed_cube(q);
+    const auto planes = o.dim == 2 ? std::vector<int64_t>{0}
+                                   : ex::range_planes(o.n, slab ? int(std::clamp<int64_t>(2 * o.n / q.thickness, 1, 16)) : 16);
     std::string pkey = o.root + "|" + q.field + "|" + q.component + "|" + q.gradient;
-    for (const std::string& f : ex::source_files(o, q.field, q.gradient)) {     // (a rewritten grid: read again)
+    if (slab) pkey += "|" + std::to_string(q.thickness) + "xyz"[slab_range_axis(q)];
+    for (const std::string& f : range_files(q)) {     // (a rewritten grid: read again)
         struct stat st {};
         if (::stat(f.c_str(), &st) == 0)
             pkey += "|" + f + ":" + std::to_string(int64_t(st.st_mtime)) + "." +
@@ -440,13 +493,19 @@ std::pair<double, double> whole_cube_range(const MapRequest& q, double sigma,
     }
     char width[40];
     std::snprintf(width, sizeof width, "|%.17g", sigma);
-    RangePlanes::Smoothed all = g_range_planes.smoothed(pkey + width);
+    RangePlanes::Smoothed all = cube3 ? RangePlanes::Smoothed{} : g_range_planes.smoothed(pkey + width);
     qint64 t_read = 0;
     if (!all.v) {
-        std::shared_ptr<const std::vector<ex::Plane>> got = g_range_planes.get(pkey);
-        if (!got) {
+        std::shared_ptr<const std::vector<ex::Plane>> got = cube3 ? nullptr : g_range_planes.get(pkey);
+        if (cube3) {                         // (off the smoothed cube the map keeps in memory, never made for this)
+            if (!ex::smoothed3d_kept(o, q.field, q.component, sigma)) throw ex::Smooth3DRefused("the smoothed cube is gone");
+            std::vector<ex::Plane> p;
+            for (int64_t i : planes) p.push_back(ex::map_plane(o, q.field, 0, i, q.component, q.gradient, sigma, true));
+            got = std::make_shared<const std::vector<ex::Plane>>(std::move(p));
+        } else if (!got) {
             got = std::make_shared<const std::vector<ex::Plane>>(
-                ex::slices(o, q.field, o.dim == 2 ? 2 : 0, planes, q.component, q.gradient, true, also));
+                slab ? ex::slab_planes(o, q.field, slab_range_axis(q), planes, q.thickness, q.component, q.gradient)
+                     : ex::slices(o, q.field, o.dim == 2 ? 2 : 0, planes, q.component, q.gradient, true, also));
             g_range_planes.put(pkey, got);
         }
         t_read = clk.elapsed();
@@ -461,7 +520,7 @@ std::pair<double, double> whole_cube_range(const MapRequest& q, double sigma,
         for (size_t k = 0; k < got->size(); k++) {
             const ex::Plane& src = (*got)[k];
             double* dst = to.get() + at[k];
-            if (!(sigma > 0)) {
+            if (!(sigma > 0) || cube3) {
                 std::copy(src.v.begin(), src.v.end(), dst);
                 continue;
             }
@@ -471,7 +530,7 @@ std::pair<double, double> whole_cube_range(const MapRequest& q, double sigma,
             std::copy(p.v.begin(), p.v.end(), dst);
         }
         all.v = to;
-        g_range_planes.put_smoothed(pkey + width, all);
+        if (!cube3) g_range_planes.put_smoothed(pkey + width, all);
     }
     const qint64 t_smooth = clk.elapsed();
     const auto r = ex::value_range(all.v.get(), int64_t(all.n), q.log, q.clip, 100.0 - q.clip, q.symmetric, true);
@@ -486,18 +545,58 @@ std::pair<double, double> whole_cube_range(const MapRequest& q, double sigma,
 // a map in whole-cube colours whose range is not known yet is drawn first in colours at hand and again once RangeAhead
 // has found the range: a smoothing change in the range at the nearest smoothing found (its 16 planes smoothed again
 // cost several times the map), a mean-field derivative in the plane's own colours (as the Python app always drew it:
-// the range's pass over the velocity grid takes several times the plane's, ~3 s for 16 planes on an M1 Max).
+// the range's pass over the velocity grid takes several times the plane's, ~3 s for 16 planes on an M1 Max), and so a
+// slab map or one smoothed in 3D whose range reads more than kRangeAtOnce cells.
 // The colours to draw it in first (nullopt: the plane's own); false: the map drawn as asked at once
+constexpr double kRangeAtOnce = 1 << 24;
 bool provisional_first(const MapRequest& q, std::optional<std::pair<double, double>>* colours = nullptr) {
-    if (!q.out || q.fixed || q.preview_range || q.range_mode != "cube" || q.smooth3d ||
-        q.zoom || q.other || !q.hires.empty() || q.preview || q.preview_of || q.thickness > 1 ||
+    if (!q.out || q.fixed || q.preview_range || q.range_mode != "cube" ||
+        q.zoom || q.other || !q.hires.empty() || q.preview || q.preview_of ||
         std::getenv("LAMINA_NO_PROVISIONAL") || std::getenv("LAMINA_NO_RANGE_AHEAD"))
         return false;
     const ex::OutputSet& o = *q.out;
     if (o.dim != 3 || kept_cube_range(q)) return false;
     const auto near = nearest_cube_range(q);
     if (colours) *colours = near;
-    return near || o.computes_mean_field(q.field, q.gradient);
+    const double cells = 16.0 * double(o.n) * double(o.n) * double(q.thickness);
+    return near || o.computes_mean_field(q.field, q.gradient) ||
+           ((q.thickness > 1 || smoothed_cube(q)) && cells > kRangeAtOnce);
+}
+
+// a figure grid panel as the map of its own output
+MapRequest panel_map(const GridRequest& q, const GridPanelSpec& p, int64_t index) {
+    MapRequest m;
+    m.out = p.out, m.field = p.field, m.component = p.component, m.gradient = q.gradient;
+    m.axis = p.out->dim == 2 ? 2 : q.axis, m.index = index, m.thickness = p.thickness;
+    m.smooth_mpc = q.smooth_mpc, m.smooth3d = q.smooth3d && p.thickness <= 1;
+    m.log = p.log, m.symmetric = p.out->diverging(p.field, p.component);
+    m.clip = q.clip, m.range_mode = "cube";
+    return m;
+}
+bool in_grids(const GridPanelSpec& p) {
+    const auto names = p.out->field_names();
+    return std::find(names.begin(), names.end(), p.field) != names.end();
+}
+GridColours panel_cube_range(const GridRequest& q, const GridPanelSpec& p, int64_t index, bool with_plane) {
+    if (!in_grids(p)) return std::nullopt;
+    const MapRequest m = panel_map(q, p, index);
+    try {
+        return whole_cube_range(m, m.smooth_mpc > 0 ? m.smooth_mpc / cell_of(*m.out, m.out->n) : 0.0,
+                                with_plane ? std::make_optional(std::make_pair(m.axis, index)) : std::nullopt);
+    } catch (const std::exception&) {             // (a smoothed cube let go of, a grid that cannot be read)
+        return std::nullopt;
+    }
+}
+bool panel_ranges_slow(const GridRequest& q) {
+    double cells = 0;
+    for (const auto& p : q.panels) {
+        if (!p || p->fixed || !in_grids(*p)) continue;
+        const MapRequest m = panel_map(q, *p, 0);
+        if (kept_cube_range(m)) continue;
+        if (p->out->computes_mean_field(p->field, q.gradient)) return true;
+        cells += 16.0 * double(p->out->n) * double(p->out->n) * double(p->thickness);
+    }
+    return cells > kRangeAtOnce;
 }
 
 // a map's contour lines, made apart from it (trace_contours) and put into it on the screen's thread (apply)
@@ -662,7 +761,7 @@ std::shared_ptr<MapResult> make_map(const MapRequest& q, bool with_contours = tr
         r->cell = c0;
         r->cell1 = c1;
         r->hires = g;
-        if (g.stale) r->note = "its points file changed after this run";
+        if (g.stale) r->note = "out of date";
     } else if (q.zoom) {                        // the zoom's region (explore_zoom._render_zoom): the comparison shows A alone
         auto p = zoom_field_plane(*q.zoom, q.field, q.component);
         if (!p) {
@@ -673,26 +772,20 @@ std::shared_ptr<MapResult> make_map(const MapRequest& q, bool with_contours = tr
         if (!p) throw std::runtime_error("the zoom has no density");
         r->plane = std::move(*p);
         r->cell = (q.zoom->region.a0[1] - q.zoom->region.a0[0]) / double(std::max<int64_t>(1, r->plane.n0));
-        if (q.other) r->note += std::string(r->note.empty() ? "" : " · ") + "the comparison applies to the slice map: "
-                                "the zoom shows A";
-        if (q.zoom->ps && ex::is_gradient_field(q.field) && !q.zoom->exact)
-            r->note += std::string(r->note.empty() ? "" : " · ") + "its velocity derivatives are the stream average "
-                       "(a point evaluation has no mean field)";
-        else if (q.zoom->ps && ex::is_gradient_field(q.field) && !ex::zoom_mean_field(o))
-            r->note += std::string(r->note.empty() ? "" : " · ") + "its velocity derivatives are the stream average "
-                       "(this output's run stored the stream average)";
-        if (q.zoom->mass_weighted_map)
-            r->note += std::string(r->note.empty() ? "" : " · ") + "the zoom's velocities are volume-weighted, this "
-                       "older output's mass-weighted";
+        auto also = [&](const char* text) { r->note += std::string(r->note.empty() ? "" : " · ") + text; };
+        if (q.smooth_mpc > 0) also("not smoothed");
+        if (q.other) also("comparison not applied to the zoom");
+        if (q.zoom->ps && ex::is_gradient_field(q.field) && (!q.zoom->exact || !ex::zoom_mean_field(o)))
+            also("velocity derivatives: stream average");
+        if (q.zoom->mass_weighted_map) also("zoom velocities weighted by volume, this output's by mass");
     } else if (q.other) {                       // a difference map (choice 23: across resolutions on the coarser cells)
         const ex::OutputSet& b = *q.other;
         const int64_t m = std::min(o.n, b.n);
         const int64_t ic = q.index * m / o.n;
         const double sm = q.smooth_mpc > 0 ? q.smooth_mpc / cell_of(o, m) : 0.0;
         auto plane_of = [&](const ex::OutputSet& s) {
-            ex::Plane p = s.n > m ? ex::matched_plane(s, m, q.field, q.axis, ic, q.component, q.gradient)
-                                  : slab ? ex::slab_plane(s, q.field, q.axis, ic, q.thickness, q.component, q.gradient)
-                                         : ex::slice(s, q.field, q.axis, ic, q.component, q.gradient);
+            ex::Plane p = ex::matched_plane(s, m, q.field, q.axis, ic, q.component, q.gradient, slab ? q.thickness : 1,
+                                            o.wraps());
             ex::smooth(p, sm, o.wraps());
             return p;
         };
@@ -734,13 +827,39 @@ std::shared_ptr<MapResult> make_map(const MapRequest& q, bool with_contours = tr
     return r;
 }
 
+// the range of the grid map's own plane (a zoom of it takes the map's colours)
+std::pair<double, double> slice_range(const MapRequest& q, double sigma) {
+    const ex::OutputSet& o = *q.out;
+    ex::Plane p;
+    if (q.thickness > 1 && o.dim == 3) {
+        p = ex::slab_plane(o, q.field, q.axis, q.index, q.thickness, q.component, q.gradient);
+        ex::smooth(p, sigma, o.wraps());
+    } else {
+        p = ex::map_plane(o, q.field, q.axis, q.index, q.component, q.gradient, sigma, q.smooth3d);
+    }
+    return ex::value_range(p.v, q.log, q.clip, 100.0 - q.clip, q.symmetric);
+}
+
+// a caustic class is drawn in its own colours: no other, no log scale, range or smoothing (a comparison's range stays)
+template <class Request>
+void class_look(Request& q, bool compared) {
+    const std::string cmap = ex::class_cmap(q.component, q.out->dim);
+    if (cmap.empty()) return;
+    q.cmap = cmap, q.log = q.symmetric = q.contours = q.smooth3d = false, q.smooth_mpc = 0;
+    if (!compared) q.fixed = ex::named_colours(cmap)->range();
+}
+// the colour map a map is drawn in (a zoom without the classes shows its density)
+std::string map_colours(const MapResult& r) {
+    if (r.compared) return "RdBu_r";
+    return r.shown_field != r.req.field && ex::is_class_part(r.req.component) ? "magma" : r.req.cmap;
+}
+
 // a map's picture from its plane (made by make_map): colours, the shown part shrunk to the canvas, arrows, contour
 // lines (with_contours; false: 'halt' was raised before they were done)
 bool picture_of(const std::shared_ptr<MapResult>& r, const MapRequest& q, bool with_contours,
                 const std::atomic<bool>* halt) {
     const ex::OutputSet& o = *q.out;
     const double sigma = q.smooth_mpc > 0 ? q.smooth_mpc / cell_of(o, o.n) : 0.0;
-    const bool slab = q.thickness > 1 && o.dim == 3 && q.hires.empty();
     const int64_t n0 = r->plane.n0, n1 = r->plane.n1;
     // the picture: x along the plane's rows, y its columns, upward
     std::vector<double> img(size_t(n0 * n1));
@@ -756,27 +875,36 @@ bool picture_of(const std::shared_ptr<MapResult>& r, const MapRequest& q, bool w
                 for (int64_t y = y0; y < y1; y++) img[size_t(y * n0 + x)] = pv[size_t(x * n1 + (n1 - 1 - y))];
         }
     }
-    const bool log = q.log && !r->compared;
+    const bool stand_in = r->shown_field != q.field && ex::is_class_part(q.component);
+    const bool log = (q.log || stand_in) && !r->compared;
     const bool sym = r->compared || q.symmetric;
-    std::optional<std::pair<double, double>> vr = q.fixed ? q.fixed : q.preview_range;
+    std::optional<std::pair<double, double>> vr = q.fixed && !stand_in ? q.fixed : q.preview_range;
     if (!vr && q.zoom && !q.zoom_stretch) {          // choice 32: the map's colours (the field's, as dragged)
         const auto& c = q.zoom->colours;
-        if (c && c->field == r->shown_field && c->component == (r->shown_field == q.field ? q.component : "") &&
-            c->log == log)
+        const bool own = r->shown_field == q.field;
+        const bool dragged = c && c->field == r->shown_field && c->component == (own ? q.component : "") && c->log == log;
+        if (dragged && c->mode == q.range_mode && c->clip == q.clip && c->smooth_mpc == q.smooth_mpc)
             vr = c->range;
-        else if (q.range_mode == "cube" && !q.smooth3d && r->shown_field == q.field)
+        else if (const auto kept = own ? kept_cube_range(q) : std::nullopt)
+            vr = kept, r->cube_range = true;
+        else if (own && q.range_mode == "cube" && !smoothed_cube(q))
             vr = whole_cube_range(q, sigma), r->cube_range = true;
+        else if (own && q.range_mode == "slice" && !smoothed_cube(q))
+            vr = slice_range(q, sigma);
+        else if (dragged)
+            vr = c->range;
     }
     if (!vr && r->hires && q.range_mode == "cube") {
         // choice 40: the grid map's colours (the whole cube's range of the same field, smoothed by the same length),
         // so the colours hold while stepping and between the grid and the hi-res plane; a field the grid lacks: a
         // stack's range sampled through it, a single plane its own
         const auto names = o.field_names();
-        if (std::find(names.begin(), names.end(), q.field) != names.end() && o.dim == 3) {
+        // (the grid holds the shear's components, not its magnitude)
+        const bool magnitude = q.field == "shear" && q.component == "magnitude";
+        if (std::find(names.begin(), names.end(), q.field) != names.end() && o.dim == 3 && !magnitude) {
             try {
                 vr = whole_cube_range(q, sigma);
                 r->cube_range = true;
-                r->range_note = "the grid's range";
             } catch (const std::exception&) {
             }
         }
@@ -799,17 +927,25 @@ bool picture_of(const std::shared_ptr<MapResult>& r, const MapRequest& q, bool w
             if (vr) r->range_note = "the stack's range";
         }
     }
-    if (!vr && !q.zoom && q.hires.empty() && q.range_mode == "cube" && !r->compared && !slab && !q.smooth3d) {
-        vr = whole_cube_range(q, sigma);
-        r->cube_range = true;
+    if (!vr && !q.zoom && q.hires.empty() && q.range_mode == "cube" && !r->compared) {
+        try {
+            vr = whole_cube_range(q, sigma);
+            r->cube_range = true;
+        } catch (const ex::Smooth3DRefused&) {         // (the smoothed cube let go of meanwhile: its own colours)
+        }
     }
-    auto c = ex::colorize(std::move(img), r->compared ? "RdBu_r" : q.cmap, log, q.clip, 100.0 - q.clip, sym, vr, true);
+    // (a comparison's typed range as typed, not made symmetric about 0)
+    auto c = ex::colorize(std::move(img), map_colours(*r), log, q.clip, 100.0 - q.clip,
+                          sym && !(r->compared && q.fixed), vr, true);
     r->rgb = std::move(c.rgb);
     r->w = int(n0), r->h = int(n1);
     r->lo = c.vmin, r->hi = c.vmax;
     r->nodata = c.nodata;
-    if (q.arrows && !r->compared && !q.zoom && q.hires.empty() && ex::is_vector_field(q.field))
-        r->arrows = ex::arrow_field(o, q.field, q.axis, q.index, 32, sigma, q.gradient);
+    if (q.arrows && !r->compared && !q.zoom && q.hires.empty() && ex::is_vector_field(q.field)) {
+        ex::ArrowOptions ao;
+        ao.thickness = q.thickness;
+        r->arrows = ex::arrow_field(o, q.field, q.axis, q.index, 32, sigma, q.gradient, ao);
+    }
     ex::ForegroundRead::reads_done();          // (read all it needs: a background grid load goes on while it computes)
     r->log_scale = log, r->sym = sym;
     // what the canvas would do when it draws the map, done here (off the screen's thread): the shown part shrunk by
@@ -855,7 +991,7 @@ std::optional<ContourPart> trace_contours(const MapResult& rr, const MapRequest&
     QElapsedTimer clk;
     clk.start();
     lines = ct::map_lines(r->plane.v, n0, n1, r->shown_field, r->lo, r->hi, r->log_scale,
-                          r->compared ? "RdBu_r" : q.cmap, r->compared, q.detail, t);
+                          map_colours(*r), r->compared, q.detail, t);
     const qint64 t_lines = clk.elapsed();
     if (cancel && cancel->load()) return std::nullopt;
     if (lines) {
@@ -911,6 +1047,24 @@ std::shared_ptr<MapResult> map_redone(const MapResult& o, const MapRequest& q, b
     return r;
 }
 
+// a map's colours, for a zoom of it (provisional ones are no range's)
+ZoomColours colours_of(const MapResult& r) {
+    const MapRequest& q = r.req;
+    return {q.field, q.component, q.log, {r.lo, r.hi}, r.provisional ? "" : q.fixed ? "fixed" : q.range_mode, q.clip, q.smooth_mpc};
+}
+
+// a zoom's window as fractions of the slice's picture, from its top left
+std::array<double, 4> window_view(const ex::OutputSet& o, const std::array<int, 2>& rest, const std::array<double, 2>& a0,
+                                  const std::array<double, 2>& a1) {
+    const auto lo = o.lo(), len = o.length();
+    double l[2], n[2];
+    for (size_t j = 0; j < 2; j++) {
+        l[j] = o.box ? lo[size_t(rest[j])] : 0.0;
+        n[j] = o.box ? len[size_t(rest[j])] : double(o.n);
+    }
+    auto cl = [](double v) { return std::clamp(v, 0.0, 1.0); };
+    return {cl((a0[0] - l[0]) / n[0]), cl(1.0 - (a1[1] - l[1]) / n[1]), cl((a0[1] - l[0]) / n[0]), cl(1.0 - (a1[0] - l[1]) / n[1])};
+}
 }  // namespace
 
 
@@ -1534,7 +1688,7 @@ private:
 class MapWorker {
 public:
     using Done = std::function<void(std::shared_ptr<MapResult>, uint64_t)>;   // the map and the serial asked
-    using Failed = std::function<void(std::string, uint64_t)>;
+    using Failed = std::function<void(std::string why, bool no_columns, uint64_t serial)>;
     // a map asked for within kQuickGap of the one before (a key held, a slider dragged): its contour lines wait
     // kContourWait for the next map before they are traced; a map asked for alone has them traced at once
     static constexpr std::chrono::milliseconds kContourWait{30}, kQuickGap{100};
@@ -1580,6 +1734,7 @@ private:
             }
             std::shared_ptr<MapResult> r;
             std::string why;
+            bool no_columns = false;
             const bool stack = ahead_ && ex::is_stack(q.hires) && q.stack_index >= 0;
             const bool later = q.contours && !stack && lines_;      // the lines in a second step
             bool again = false;                     // the map made before (map_again): a switch, not a held key
@@ -1615,8 +1770,7 @@ private:
                     r = make(first, false);
                     r->req = q;
                     r->provisional = true;
-                    r->range_note = colours ? "the nearest smoothing's until this one's is found"
-                                            : "this slice's until the whole cube's is found";
+                    r->range_note = "provisional";
                 }
                 if (!r && !stack && ahead_) {
                     const StackAhead::Foreground busy(*ahead_);     // (the planes ahead wait: this one first)
@@ -1626,14 +1780,15 @@ private:
             } catch (const ex::Smooth3DRefused& e) {
                 why = e.what();
             } catch (const std::exception& e) {
-                why = std::string("The map could not be made: ") + e.what();
+                no_columns = dynamic_cast<const ex::NoColumnCopy*>(&e) != nullptr;
+                why = std::string("Map not made: ") + e.what();
             }
             last_ = r;                              // (the picture for a contour switch next: map_again)
             if (r && later && r->contours_pending) lines_serial_ = q.serial;     // (before the map is on screen)
             if (r)
                 QMetaObject::invokeMethod(context_, [d = done_, r, s = q.serial] { d(r, s); }, Qt::QueuedConnection);
             else
-                QMetaObject::invokeMethod(context_, [f = failed_, why, s = q.serial] { f(why, s); },
+                QMetaObject::invokeMethod(context_, [f = failed_, why, no_columns, s = q.serial] { f(why, no_columns, s); },
                                           Qt::QueuedConnection);
             if (!r || !later || !r->contours_pending) continue;
             {
@@ -1730,9 +1885,8 @@ ExploreView::ExploreView(QWidget* parent) : QWidget(parent) {
     answer = new QLabel("");
     answer->setWordWrap(true);
     v->addWidget(answer);
-    streams = new QTableWidget(0, 6);
-    streams->setHorizontalHeaderLabels({"stream", QString::fromUtf8("ρ/ρ̄"), "v (km/s)", "|v|", "came from q (Mpc)",
-                                        "value"});
+    streams = new QTableWidget(0, 5);
+    streams->setHorizontalHeaderLabels({"stream", QString::fromUtf8("ρ/ρ̄"), "v (km/s)", "|v|", "came from q (Mpc)"});
     streams->verticalHeader()->setVisible(false);
     streams->setEditTriggers(QAbstractItemView::NoEditTriggers);
     auto* hdr = streams->horizontalHeader();
@@ -1763,6 +1917,7 @@ ExploreControls::ExploreControls(ExploreView* view, std::function<std::string()>
     : QWidget(parent), view_(view), data_root_(std::move(data_root)), custom_dirs_(std::move(custom_dirs)),
       settings_(settings) {
     save_options_ = save::loads(settings_ ? ss(settings_->value("explore/save_options", "").toString()) : "");
+    if (settings_) save_folder_ = settings_->value("explore/save_folder", "").toString();
     build();
     // fields fill their row on every platform (macOS's style keeps them at their size hint, so a long snapshot name or
     // a wide combo pushed the row's buttons past the column's edge)
@@ -1783,15 +1938,15 @@ ExploreControls::ExploreControls(ExploreView* view, std::function<std::string()>
     }
     worker_ = std::make_unique<MapWorker>(
         this, [this](std::shared_ptr<MapResult> r, uint64_t serial) { drawn(std::move(r), serial); },
-        [this](std::string why, uint64_t s) { failed(why, s); }, ahead_.get(),
+        [this](std::string why, bool no_columns, uint64_t s) { failed(why, no_columns, s); }, ahead_.get(),
         [this](std::shared_ptr<MapResult> r, uint64_t serial) { lines_drawn(std::move(r), serial); });
     preview_worker_ = std::make_unique<MapWorker>(
         this, [this](std::shared_ptr<MapResult> r, uint64_t serial) { preview_drawn(std::move(r), serial); },
-        [](std::string, uint64_t) {});        // (the full map's own making says what is wrong, if anything is)
+        [](std::string, bool, uint64_t) {});        // (the full map's own making says what is wrong, if anything is)
     view_->canvas->on_hover = [this](int x, int y) { hover(x, y); };
     view_->canvas->on_click_at = [this](double x, double y) {
         const auto m = to_map_px(x, y);
-        voids_->click(m[0], m[1]);
+        if (voids_->click(m[0], m[1])) return;       // (the void chosen, not the streams there)
         server_click(int(std::floor(x)), int(std::floor(y)));
     };
     view_->canvas->on_rect = [this](double x0, double y0, double x1, double y1) {
@@ -1803,6 +1958,7 @@ ExploreControls::ExploreControls(ExploreView* view, std::function<std::string()>
     };
     zoom_->changed = [this] {
         view_note();
+        sync_controls();
         render();
         grid_->zoom_next();                          // a nested zoom's exact square waiting for the map's zoom
     };
@@ -1819,17 +1975,26 @@ ExploreControls::ExploreControls(ExploreView* view, std::function<std::string()>
         streams_shown();
         carry_zoom(true);                 // a zoom window kept from another output: evaluated here now
     };
-    server_->stopped = [this, streams_shown] {
-        streams_shown();
-        zoom_->load_ended("the tessellation's load was cancelled");
+    server_->stopped = [this] {
+        drop_answer();
+        zoom_->load_ended();
         if (grid_->shown() && grid_->zoom_on()) grid_->refresh();   // squares waiting on a cancelled load
     };
+    server_->files_changed = [this] {
+        drop_answer();
+        zoom_->cancel();
+        if (zoom_->shown()) zoom_->clear("Zoom left: another file was chosen");
+        if (grid_->shown() && grid_->zoom_on()) grid_->refresh();
+        v3d_->sync();                     // (a preset may need the initial conditions)
+        v3d_->follow();
+    };
     server_->failed = [this](const std::string& why) {   // (a point zoom's own failure goes to its own line)
+        drop_answer();
         view_->answer->setText(qs("⚠ " + why));
-        zoom_->load_ended(why);
+        zoom_->load_ended();
         if (grid_->shown() && grid_->zoom_on()) grid_->refresh();   // squares waiting on a load: magnified, why
     };
-    zoom_->on_out = [this] { zoom_out(); };
+    zoom_->on_out = [this] { whole_slice(); };
     zoom_->status = [this](const std::string& m) {
         if (status) status(m);
     };
@@ -1843,9 +2008,9 @@ ExploreControls::ExploreControls(ExploreView* view, std::function<std::string()>
         Ctx3D c;
         c.out = current_;
         c.field = ss(field_->currentData().toString());
-        c.component = ss(component_->currentText());
+        c.component = ss(component_->currentData().toString());
         c.gradient = gradient();
-        c.cmap = ss(cmap_->currentText());
+        c.cmap = ss(cmap_->currentData().toString());
         c.log = log_->isChecked();
         c.symmetric = current_->diverging(c.field, c.component);
         c.smooth3d = smooth3d_->isEnabled() && smooth3d_->isChecked();
@@ -1856,13 +2021,9 @@ ExploreControls::ExploreControls(ExploreView* view, std::function<std::string()>
         c.smooth_mpc = current_->box ? smooth_->value() : smooth_->value() * cell_mpc(*current_);
         c.axis = current_->dim == 2 ? 2 : axis_->currentIndex();
         c.index = index_->value();
-        if (fixed_->isChecked()) {
-            bool a = false, b = false;
-            const double lo = vmin_->text().toDouble(&a), hi = vmax_->text().toDouble(&b);
-            if (a && b && hi > lo && (!c.log || lo > 0))
-                c.fixed = std::pair<double, double>{c.log ? std::log10(lo) : lo, c.log ? std::log10(hi) : hi};
-        }
+        c.fixed = fixed_range("").use(c.log);
         c.label = current_->field_label(c.field, current_->gradient_family(c.field, c.gradient));
+        class_look(c, false);
         return c;
     };
     v3d_->voids = [this]() -> std::optional<VoidSource3D> {
@@ -1877,9 +2038,39 @@ ExploreControls::ExploreControls(ExploreView* view, std::function<std::string()>
         v.picked = voids_->picked_row();
         return v;
     };
+    v3d_->want_voids = [this](bool on) { voids_->want(on); };
+    v3d_->ics = [this](const ex::OutputSet& o) {
+        return std::pair{server_->chosen(o).second, ex::ic_search_roots(data_root_ ? data_root_() : std::string())};
+    };
     v3d_->pick_void = [this](int64_t row) { voids_->pick_row(row); };
     v3d_->void_text = [this](int64_t row, bool short_text) { return voids_->info(row, short_text); };
-    v3d_->map_back = [this] { render(); };
+    v3d_->void_state = [this] { return voids_->state_text(); };
+    voids_->noted = [this] { v3d_->voids_noted(); };
+    v3d_->map_left = [this] {
+        voids_->set_compared(false);                                   // (the 3D view and the grid draw the voids)
+        fill_component();                                              // (3D shows the grid, never a hi-res slice's magnitude)
+        take_look();
+        show_fixed("");                                                // (the field itself, also beside a comparison)
+        sync_controls();
+        save_tips();
+    };
+    v3d_->map_back = [this] {
+        fill_component();
+        take_look();
+        sync_controls();
+        render();
+    };
+    v3d_->restyled = [this] {
+        if (v3d_->shown()) sync_controls();
+    };
+    v3d_->opening = [this] {
+        if (grid_->shown()) grid_->leave();
+    };
+    grid_->opening = [this] {
+        if (v3d_->shown()) v3d_->show(false);
+        show_fixed("");                                                // (the field itself, as in 3D)
+        if (view_->canvas->view_zoomed() && !zoom_->shown() && hires_data().empty()) grid_from_ = view_->canvas->view();
+    };
     v3d_->status = [this](const std::string& t) {
         if (status) status(t);
     };
@@ -1897,37 +2088,63 @@ ExploreControls::ExploreControls(ExploreView* view, std::function<std::string()>
     grid_->panel_voids = [this](std::shared_ptr<const ex::OutputSet> o) { return voids_->panel_set(std::move(o)); };
     grid_->server = server_;
     grid_->zoom = zoom_;
-    grid_->repo = jobs::places().repo;
-    grid_->data_root = data_root_;
+    zoom_->nested_held = [this] { return grid_->zoom_held(); };
+    zoom_->nested_let_go = [this](double bytes) { grid_->zoom_let_go(bytes); };
     grid_->status = [this](const std::string& m) {
         if (status) status(m);
     };
-    grid_->on_save = [this] { save_image(); };
-    grid_->on_options = [this] { open_save_options(); };
     grid_->on_leave = [this] {
         grid_follow_.reset();
         view_->canvas->set_panel_labels({});
         view_->canvas->set_links({}, {}, {});
         view_->canvas->set_contours({}, {});     // (else drawn once more for the canvas beside the bar)
         view_->colorbar->show();
+        if (grid_from_) carry_view_ = std::exchange(grid_from_, std::nullopt);      // magnified as it was
         shown_.reset();                          // the map again, drawn anew
         previewing_ = false;
         pic_key_.clear();
         render();
     };
-    crit_->status = [this](const std::string& m) {
-        if (status) status(m);
-    };
-    voids_->status = [this](const std::string& m) {
-        if (status) status(m);
-    };
     voids_->go_to = [this](int axis, double mpc) {         // the slice through a void's centre, along the map's axis
         if (!current_ || current_->dim != 3 || axis != axis_->currentIndex()) return;
+        if (!stack_shown_.empty()) {
+            index_->setValue(int(ex::stack_index_at(stack_shown_, mpc, axis)));
+            return;
+        }
+        if (!hires_data().empty()) hires_->setCurrentIndex(0);         // (one plane: the slices are the grid's)
         const double cell = current_->length()[size_t(axis)] / double(current_->n);
         int64_t i = int64_t(std::floor((mpc - current_->lo()[size_t(axis)]) / cell)) % current_->n;
         if (i < 0) i += current_->n;
         index_->setValue(int(i));
     };
+    voids_->density_state = [this](double sigma) -> std::optional<std::string> {
+        if (!current_ || !current_->box) return std::nullopt;
+        if (v3d_->volume()) return "not in a volume";
+        // (the box holds hundredths of a Mpc)
+        const bool near = !zoom_->shown() &&
+                          std::fabs(smooth_->value() - sigma) <= std::max(0.05 * cell_mpc(*current_), 0.005) + 1e-9;
+        if (near && ss(field_->currentData().toString()) == "density" && compare_->currentIndex() <= 0 && hires_data().empty() &&
+            smooth3d_->isEnabled() && smooth3d_->isChecked())
+            return std::nullopt;
+        return ex::smooth3d_why(*current_, "density", gradient(), false, sigma / cell_mpc(*current_));
+    };
+    voids_->show_density = [this](double sigma) {
+        if (const auto z = zoom_->shown()) {                 // (its values are not smoothed: its window, magnified)
+            const auto window = window_view(*current_, z->region.rest, z->region.a0, z->region.a1);
+            whole_slice();
+            carry_view_ = window;
+        }
+        compare_->setCurrentIndex(0);
+        if (!hires_data().empty()) hires_->setCurrentIndex(0);
+        thickness_->setValue(1);
+        field_->setCurrentIndex(field_->findData("density"));
+        smooth_->setValue(sigma);
+        smooth3d_->setChecked(true);
+    };
+    zoom_follow_ = new QTimer(this);
+    zoom_follow_->setSingleShot(true);
+    zoom_follow_->setInterval(300);
+    connect(zoom_follow_, &QTimer::timeout, this, [this] { zoom_follow(); });
     lines_timer_ = new QTimer(this);
     lines_timer_->setSingleShot(true);
     connect(lines_timer_, &QTimer::timeout, this, [this] {
@@ -2073,8 +2290,8 @@ ExploreControls::~ExploreControls() {
 // derivative's (with the field's own colours: its first component, log and symmetry; the first's pass finds the plane
 // shown too) and the field's at the smoothing a step either side. LAMINA_NO_RANGE_AHEAD=1: none
 void ExploreControls::ranges_ahead(const MapRequest& q, bool provisional) {
-    if (!q.out || q.range_mode != "cube" || q.smooth3d || q.zoom || q.other || !q.hires.empty() || q.fixed ||
-        q.preview || q.preview_of || q.thickness > 1 || std::getenv("LAMINA_NO_RANGE_AHEAD"))
+    if (!q.out || q.range_mode != "cube" || q.zoom || q.other || !q.hires.empty() || q.fixed ||
+        q.preview || q.preview_of || std::getenv("LAMINA_NO_RANGE_AHEAD"))
         return;
     const ex::OutputSet& o = *q.out;
     if (o.dim != 3) return;
@@ -2086,14 +2303,19 @@ void ExploreControls::ranges_ahead(const MapRequest& q, bool provisional) {
         if (!range_now_) range_now_ = std::make_unique<RangeAhead>();
         RangeAhead::Job j{q, sigma_of(q.smooth_mpc), true};
         j.urgent = true;
-        j.done = [this](bool ok) {
-            QMetaObject::invokeMethod(this, [this, ok] { provisional_found(ok); }, Qt::QueuedConnection);
+        j.done = [this, key = range_key(q)](bool ok) {
+            QMetaObject::invokeMethod(this, [this, ok, key] {
+                // (another map's range not found: this one's is still coming)
+                if (ok || !shown_ || range_key(shown_->req) == key) provisional_found(ok);
+            }, Qt::QueuedConnection);
         };
         std::vector<RangeAhead::Job> now;
         now.push_back(std::move(j));
         range_now_->want(std::move(now));
     }
-    {                                                 // the smoothing a step either side
+    // (a slab map's others once its own is found: they share its planes; none of a map smoothed in 3D, a cube each)
+    const bool slab = q.thickness > 1, cube3 = smoothed_cube(q);
+    if (!cube3 && !(slab && provisional)) {           // the smoothing a step either side
         const double step = smooth_->singleStep() * (o.box ? 1.0 : cell_mpc(o));
         for (double mpc : {q.smooth_mpc + step, q.smooth_mpc - step}) {
             if (mpc < -1e-12 || mpc > smooth_->maximum() * (o.box ? 1.0 : cell_mpc(o)) + 1e-9) continue;
@@ -2103,10 +2325,10 @@ void ExploreControls::ranges_ahead(const MapRequest& q, bool provisional) {
         }
     }
     bool first = true;
-    if (o.box && o.file("velocity"))
+    if (!cube3 && !slab && o.box && o.file("velocity"))
         for (const auto& name : o.field_names()) {
             if (name == q.field) continue;
-            const std::string grad = o.estimator_label() == "PS-DTFE" && ex::is_gradient_field(name)
+            const std::string grad = o.is_ps() && ex::is_gradient_field(name)
                                          ? ss(ps_gradient_->currentData().toString())     // (gradient() for it)
                                          : std::string("stored");
             if (!o.computes_mean_field(name, grad)) continue;
@@ -2118,6 +2340,7 @@ void ExploreControls::ranges_ahead(const MapRequest& q, bool provisional) {
             v.symmetric = o.diverging(name, v.component);
             v.cmap = v.symmetric ? "RdBu_r" : "viridis";
             v.log = o.log_default(name) && !v.symmetric;
+            if (const auto it = looks_.find(name); it != looks_.end()) v.log = it->second.log;
             jobs.push_back({v, sigma_of(v.smooth_mpc), first && !o.computes_mean_field(q.field, q.gradient)});
             first = false;
         }
@@ -2190,7 +2413,6 @@ void ExploreControls::load_note() {
     const FullLoader::Job* job = loader_ ? loader_->running() : nullptr;
     if (!job) {
         load_note_->setText("");
-        load_note_->setToolTip("");
         load_note_->setVisible(false);
         return;
     }
@@ -2202,23 +2424,10 @@ void ExploreControls::load_note() {
         if (i != axis) other += std::string(other.empty() ? "" : " and ") + "xyz"[i];
     char b[160];
     const int pct = int(std::min<int64_t>(100, 100 * done / all));
-    if (job->preload) std::snprintf(b, sizeof b, "%s loading ahead… %d%%", job->plan.label.c_str(), pct);
-    else if (job->plan.for_derived) std::snprintf(b, sizeof b, "velocity grid loading… %d%%", pct);
-    else std::snprintf(b, sizeof b, "%s planes loading… %d%%", other.c_str(), pct);
+    if (job->preload) std::snprintf(b, sizeof b, "%s loading ahead: %d%%", job->plan.label.c_str(), pct);
+    else if (job->plan.for_derived) std::snprintf(b, sizeof b, "velocity grid loading: %d%%", pct);
+    else std::snprintf(b, sizeof b, "%s planes loading: %d%%", other.c_str(), pct);
     load_note_->setText(b);
-    char t[320];
-    if (job->preload)
-        std::snprintf(t, sizeof t, "%s: read in the background while nothing else loads (%.1f GB), so that it shows at "
-                      "once when picked; a map's own read goes first", job->plan.label.c_str(),
-                      double(job->plan.bytes) / 1e9);
-    else if (job->plan.for_derived)
-        std::snprintf(t, sizeof t, "%s is computed from the whole velocity grid: it is read once (%.1f GB), then every "
-                      "plane and every other field computed from it is quick", job->plan.label.c_str(),
-                      double(job->plan.bytes) / 1e9);
-    else
-        std::snprintf(t, sizeof t, "%s: the whole grid is read in the background (%.1f GB), so that every plane along "
-                      "every axis shows at once", job->plan.label.c_str(), double(job->plan.bytes) / 1e9);
-    load_note_->setToolTip(t);
     load_note_->setVisible(true);
 }
 
@@ -2238,18 +2447,26 @@ int64_t ExploreControls::job_started(bool heavy) {
     g_range_planes.cap(true);
     cap_grid_memo(true);
     int64_t freed = ex::cap_cubes(true);            // (drops every cube, the GPU's kept grids too)
-    freed += ex::vol::drop_volumes();
+    freed += ex::vol::drop_volumes() + ex::presets::drop();
     freed += ex::flow::drop_flow_grids();
     freed += g_range_planes.clear() + drop_grid_memo();
     if (ahead_) ahead_->clear();
     if (heavy && voids_) voids_->stop_search();
     if (heavy && crit_) crit_->stop_ahead();
+    if (heavy) freed += let_go_zooms(false);
     if (loader_) loader_->forget_preloads();
     give_back();
     return freed;
 }
 
+int64_t ExploreControls::let_go_zooms(bool levels) {
+    const double all = std::numeric_limits<double>::infinity();
+    return int64_t(zoom_->let_go(all, levels ? 1 : SIZE_MAX) + grid_->zoom_let_go(all));
+}
+
 void ExploreControls::job_ended() {
+    for (const std::string& root : copies_queued_) slow_outputs_.erase(root);      // (made now, or found slow again)
+    copies_sync();
     ex::cap_cubes(false);
     ex::vol::cap_volumes(false);
     g_range_planes.cap(false);
@@ -2261,8 +2478,8 @@ void ExploreControls::job_ended() {
 }
 
 int64_t ExploreControls::memory_pressure(bool critical) {
-    int64_t freed = ex::flow::drop_flow_grids() + ex::vol::drop_volumes() + g_range_planes.clear() +
-                    drop_grid_memo();
+    int64_t freed = ex::flow::drop_flow_grids() + ex::vol::drop_volumes() + ex::presets::drop() + g_range_planes.clear() +
+                    drop_grid_memo() + let_go_zooms(critical);
     if (critical) {
         freed += ex::drop_cubes();
         if (ahead_) ahead_->clear();
@@ -2290,22 +2507,18 @@ void ExploreControls::build() {
     sim_ = new QComboBox;
     sim_->setSizeAdjustPolicy(QComboBox::AdjustToMinimumContentsLengthWithIcon);
     sim_->setMinimumContentsLength(16);
-    sim_->setToolTip("The simulation whose outputs to show, by kind (TNG, twins, 1 Gpc boxes, cluster zooms, box sets, "
-                     "Quijote), then box and particles, finest first; the custom snapshots and the files opened by hand "
-                     "have entries of their own");
     auto* refresh = new QToolButton;
     refresh->setText(QString::fromUtf8("↻"));
-    refresh->setToolTip("Look for outputs again");
+    refresh->setToolTip("Refresh");
     connect(refresh, &QToolButton::clicked, this, [this] { refresh_outputs(); });
     auto* open = new QToolButton;                 // (explore.py's '…': any output's grid file; here a folder too)
     open->setObjectName("open_output");
     open->setText(QString::fromUtf8("…"));
-    open->setToolTip("Open an output that is not listed: one of its grid files, or a folder of outputs. It is listed "
-                     "under 'Opened files' and kept there in the next session");
+    open->setToolTip("Open an output that is not listed");
     open->setPopupMode(QToolButton::InstantPopup);
     auto* om = new QMenu(open);
-    connect(om->addAction(QString::fromUtf8("Grid File…")), &QAction::triggered, this, [this] { open_dialog(false); });
-    connect(om->addAction(QString::fromUtf8("Folder…")), &QAction::triggered, this, [this] { open_dialog(true); });
+    connect(om->addAction(QString::fromUtf8("Open grid file…")), &QAction::triggered, this, [this] { open_dialog(false); });
+    connect(om->addAction(QString::fromUtf8("Open folder…")), &QAction::triggered, this, [this] { open_dialog(true); });
     open->setMenu(om);
     auto* srow = new QHBoxLayout;
     srow->addWidget(sim_, 1);
@@ -2315,11 +2528,8 @@ void ExploreControls::build() {
     snap_ = new QComboBox;
     snap_->setSizeAdjustPolicy(QComboBox::AdjustToMinimumContentsLengthWithIcon);
     snap_->setMinimumContentsLength(16);
-    snap_->setToolTip("The snapshot, by redshift (earliest first, today last); a custom run by its name");
     of->addRow("Redshift", snap_);
     prefix_ = new QComboBox;
-    prefix_->setToolTip("This snapshot has several outputs (their file prefixes, the finest grid first): which one to "
-                        "show");
     of->addRow("Output", prefix_);
     of->setRowVisible(prefix_, false);
     info_ = new QLabel;
@@ -2327,9 +2537,9 @@ void ExploreControls::build() {
     info_->setStyleSheet("color: gray");
     auto* all = new QPushButton(QString::fromUtf8("All runs…"));
     all->setObjectName("all_runs");
-    all->setToolTip("A table of every run with grids: sort it by box, particles, redshift, grid size, method or date, "
-                    "filter it, and show one here");
-    connect(all, &QPushButton::clicked, this, [this] { open_runs(); });
+    connect(all, &QPushButton::clicked, this, [this] {
+        if (on_all_runs) on_all_runs();
+    });
     auto* irow = new QHBoxLayout;
     irow->addWidget(info_, 1);
     irow->addWidget(all, 0, Qt::AlignTop);
@@ -2351,28 +2561,23 @@ void ExploreControls::build() {
             }
     });
     // ---- Map
-    auto* mg = new QGroupBox("Map");
+    auto* mg = new QGroupBox("Field and slice");
     auto* mf = new FormLayout(mg);
     field_ = new QComboBox;
     mf->addRow("Field", field_);
     component_ = new QComboBox;
-    vectors_ = new QCheckBox("vectors");
-    vectors_->setToolTip("Arrows of the in-plane velocity over the map: each block's mean by mass, scaled to the "
-                         "95th percentile of the block speeds, with a key in km/s");
+    vectors_ = new QCheckBox("arrows");
+    vectors_->setToolTip("Block means, velocity weighted by mass");
     auto* crow = new QHBoxLayout;
     crow->addWidget(component_, 1);
     crow->addWidget(vectors_);
     mf->addRow("Component", crow);
+    slice_form_ = mf, component_row_ = crow;
     hires_ = new QComboBox;
     hires_->setSizeAdjustPolicy(QComboBox::AdjustToMinimumContentsLengthWithIcon);
     hires_->setMinimumContentsLength(12);
-    hires_->setToolTip("Show a hi-res slice in place of the grid's: the point-evaluated plane of this output (the "
-                       "Pipeline's hi-res slice, the plane its run names), or a slice stack of this snapshot "
-                       "('lamina stack', point or exact; also one on a scratch disk) -- whose cells the slice controls "
-                       "then step through, along any axis");
-    hires_central_ = new QCheckBox("middle plane");
-    hires_central_->setToolTip("This hi-res file holds several planes across a slab: show only the middle one (a "
-                               "zero-thickness cut) instead of their mean (the slab's average)");
+    hires_central_ = new QCheckBox("central plane");
+    hires_central_->setToolTip("Off: the mean of the slab's planes");
     auto* hrow = new QHBoxLayout;
     hrow->addWidget(hires_, 1);
     hrow->addWidget(hires_central_);
@@ -2382,9 +2587,7 @@ void ExploreControls::build() {
     hires_->setVisible(false);
     hires_central_->setVisible(false);
     columns_btn_ = new QPushButton("Make column copy");
-    columns_btn_->setToolTip("Queue 'lamina columns' for this stack (Queue tab): a copy of its fields ordered by "
-                             "column, so planes across its slices along this axis read in one go. It is current while "
-                             "no slice is added");
+    columns_btn_->setToolTip("Queues a copy that makes cuts across the slices fast");
     columns_btn_->setVisible(false);
     connect(columns_btn_, &QPushButton::clicked, this, [this] {
         if (columns_for_.empty() || !queue_job) return;
@@ -2392,13 +2595,28 @@ void ExploreControls::build() {
         columns_btn_->setText("Column copy queued");
         columns_btn_->setEnabled(false);
     });
+    copies_btn_ = new QPushButton("Make fast-read copies");
+    copies_btn_->setVisible(false);
+    connect(copies_btn_, &QPushButton::clicked, this, [this] {
+        if (!current_ || !queue_job || !copies_queued_.insert(current_->root).second) return;
+        const ex::OutputSet& o = *current_;
+        std::string title = o.sim.empty() ? o.prefix : o.sim;
+        if (o.snap) {
+            char b[24];
+            std::snprintf(b, sizeof b, " %03lld", static_cast<long long>(*o.snap));
+            title += b;
+        }
+        if (!o.sim.empty()) title += " (" + o.prefix + ")";
+        queue_job("copies", json::object{{"root", o.root}, {"title", title}});
+        copies_sync();
+    });
     connect(hires_, qOverload<int>(&QComboBox::currentIndexChanged), this, [this] {
         if (building_) return;
         view_->canvas->reset_view();             // another picture
         if (hires_data().size() && zoom_->shown()) zoom_->clear();
         hires_sync();
-        sync_controls();
-        render();
+        fill_component();
+        component_changed();
     });
     connect(hires_central_, &QCheckBox::toggled, this, [this] { render(); });
     axis_ = new QComboBox;
@@ -2410,15 +2628,9 @@ void ExploreControls::build() {
     mf->addRow("Slice", arow);
     slider_ = new QSlider(Qt::Horizontal);
     mf->addRow("", slider_);
-    position_ = new QLabel;
-    position_->setStyleSheet("color: gray");
     load_note_ = new QLabel;
     load_note_->setStyleSheet("color: gray; font-size: 10px");
     load_note_->setVisible(false);
-    auto* prow = new WrapRow;
-    prow->addWidget(position_, 1);
-    prow->addWidget(load_note_);
-    mf->addRow("", prow);
     auto* load_tick = new QTimer(this);
     load_tick->setInterval(500);
     connect(load_tick, &QTimer::timeout, this, [this] { load_note(); });
@@ -2436,26 +2648,24 @@ void ExploreControls::build() {
             });
     });
     mf->addRow("", columns_btn_);
+    mf->addRow("", copies_btn_);
     thickness_ = new QSpinBox;
     thickness_->setRange(1, 256);
     thickness_->setSuffix(" cells");
-    thickness_->setToolTip("A slab map: this many cells averaged along the axis, centred on the slice (1: the slice "
-                           "itself). Thin slabs show the cosmic web more clearly than one-cell planes. The velocity "
-                           "is averaged by mass; class and flag maps show one plane");
+    thickness_->setMinimumWidth(thickness_->sizeHint().width());
+    thickness_->setSuffix(" cell");
+    thickness_->setToolTip("Mean along the axis, velocity weighted by mass");
     slab_note_ = new QLabel;
     slab_note_->setStyleSheet("color: gray");
     auto* trow = new WrapRow;
     trow->addWidget(thickness_);
     trow->addWidget(slab_note_, 1);
+    trow->addWidget(load_note_);
     mf->addRow("Thickness", trow);
     // one dialog for every save: presets, title, axes, units, colour bar, overlays, margins, full resolution, format;
     // remembered between sessions
     save_btn_ = new QPushButton("Save image…");
     save_opts_btn_ = new QPushButton("Save options…");
-    save_opts_btn_->setToolTip("How Save image and Save figure write the picture: a preset or each option. The presets: "
-                               "Standard, Publication, Bare image, Slide, your last choice; the options: title, frame, "
-                               "ticks, axis names and unit, colour bar, arrows, void outlines and critical points, "
-                               "margins, dpi, width, full resolution, PNG, PDF, SVG or TIFF");
     connect(save_btn_, &QPushButton::clicked, this, [this] { save_image(); });
     connect(save_opts_btn_, &QPushButton::clicked, this, [this] { open_save_options(); });
     auto* save_row = new WrapRow;
@@ -2474,6 +2684,7 @@ void ExploreControls::build() {
         if (building_ || !current_) return;
         keep_axis_ = a;
         drop_kept_zoom();                 // (a window carried from another output goes with the old slice)
+        grid_from_.reset();
         if (ex::is_stack(hires_data())) stack_controls(hires_data());     // the stack's cells along the new axis
         render();
     });
@@ -2489,24 +2700,22 @@ void ExploreControls::build() {
         } else if (current_ && current_->n > 0) {
             keep_frac_ = (i + 0.5) / double(current_->n);
         }
-        if (!building_) {
-            drop_kept_zoom();
-            render();
-        }
+        if (!building_) slice_moved();
     });
     connect(slider_, &QSlider::valueChanged, this, [this](int i) { index_->setValue(i); });
-    connect(thickness_, qOverload<int>(&QSpinBox::valueChanged), this, [this] {
+    connect(thickness_, qOverload<int>(&QSpinBox::valueChanged), this, [this](int cells) {
+        thickness_->setSuffix(cells == 1 ? " cell" : " cells");
         sync_controls();
-        render();
+        slice_moved();
     });
-    // ---- the tabs: Display, Overlays, Compare
+    // ---- the tabs
     pages_ = new QTabWidget;
     auto* disp = new QWidget;
     auto* df = new FormLayout(disp);
+    map_form_ = df;
     cmap_ = new QComboBox;
-    for (const auto& c : ex::cmap_names()) cmap_->addItem(qs(c));
+    for (const auto& c : ex::cmap_names()) cmap_->addItem(qs(c), qs(c));
     log_ = new QCheckBox(QString::fromUtf8("log₁₀"));
-    log_->setToolTip("A log scale: cells <= 0 have no value there (drawn grey, left out of the range)");
     auto* cm = new QHBoxLayout;
     cm->addWidget(cmap_);
     cm->addWidget(log_);
@@ -2514,45 +2723,38 @@ void ExploreControls::build() {
     range_mode_ = new QComboBox;
     range_mode_->addItem("whole cube", "cube");
     range_mode_->addItem("this slice", "slice");
-    range_mode_->setToolTip("The colour range: the field's over the whole cube (16 planes through it, smoothed as the "
-                            "map is), so stepping through the slices keeps the colours; or each slice's own");
+    range_mode_->addItem("fixed", "fixed");
     clip_ = new QDoubleSpinBox;
     clip_->setRange(0.0, 20.0);
     clip_->setDecimals(1);
     clip_->setSingleStep(0.5);
     clip_->setValue(0.0);
-    clip_->setSuffix(" % clipped at each end");
-    auto* rg = new WrapRow;
-    rg->addWidget(range_mode_, 1);
-    rg->addWidget(clip_);
-    df->addRow("Range", rg);
-    fixed_ = new QCheckBox("fixed");
-    fixed_->setToolTip("Colour every map on this range (the field's own values; a log map takes positive ones): the "
-                       "colours then compare between snapshots, outputs and slices");
+    clip_->setSuffix(" % clipped each end");
     vmin_ = new QLineEdit;
     vmin_->setPlaceholderText("min");
     vmax_ = new QLineEdit;
     vmax_->setPlaceholderText("max");
     for (auto* e : {vmin_, vmax_}) e->setMaximumWidth(90);
-    auto* take = new QToolButton;
-    take->setText("this map's");
-    take->setToolTip("Fill in the range of the map on screen and fix it");
-    auto* fx = new WrapRow;
-    fx->addWidget(fixed_);
-    fx->addWidget(vmin_);
-    fx->join();
-    fx->addWidget(vmax_);
-    fx->addWidget(take);
-    df->addRow("", fx);
+    take_range_ = new QToolButton;
+    take_range_->setText("This map's");
+    auto* rg = new WrapRow;
+    rg->addWidget(range_mode_, 1);
+    rg->addWidget(clip_);
+    rg->addWidget(vmin_);
+    rg->join();
+    rg->addWidget(vmax_);
+    rg->addWidget(take_range_);
+    df->addRow("Range", rg);
+    for (QWidget* w : {static_cast<QWidget*>(vmin_), static_cast<QWidget*>(vmax_), static_cast<QWidget*>(take_range_)})
+        w->setVisible(false);
     smooth_ = new QDoubleSpinBox;
     smooth_->setRange(0.0, 100.0);
     smooth_->setDecimals(2);
     smooth_->setSingleStep(0.25);
     smooth_->setSuffix(" Mpc");
-    smooth_->setToolTip("A Gaussian of this width (σ, in Mpc: the same physical scale on every grid). It wraps at the "
-                        "edges of a whole periodic box and mirrors at the edges of an open one");
+    smooth_->setToolTip("Gaussian σ");
     smooth3d_ = new QCheckBox("3D");
-    smooth3d_->setToolTip("Smooth the whole cube in 3D (the voids' own field) instead of the plane in 2D");
+    smooth3d_->setToolTip("Smooth the cube, not the slice");
     smooth_note_ = new QLabel;
     smooth_note_->setStyleSheet("color: gray");
     auto* sm = new WrapRow;
@@ -2561,45 +2763,38 @@ void ExploreControls::build() {
     sm->addWidget(smooth_note_, 1);
     df->addRow("Smoothing", sm);
     ps_gradient_ = new QComboBox;
-    ps_gradient_->addItem(QString::fromUtf8("mean field ∇⟨v⟩: from the mean velocity, as standard DTFE"), "mean-field");
-    ps_gradient_->addItem(QString::fromUtf8("stored grids: the stream average ⟨∇v⟩"), "stored");
+    ps_gradient_->addItem(QString::fromUtf8("mean field ∇⟨v⟩"), "mean-field");
+    ps_gradient_->addItem(QString::fromUtf8("stream average ⟨∇v⟩"), "stored");
     df->addRow("PS derivatives", ps_gradient_);
-    // (its entries are longer than the column: the one picked said whole when the pointer rests on it)
-    auto ps_tip = [this] { ps_gradient_->setToolTip(ps_gradient_->currentText()); };
-    ps_tip();
-    connect(ps_gradient_, qOverload<int>(&QComboBox::currentIndexChanged), this, ps_tip);
-    pages_->addTab(disp, "Display");
+    pages_->addTab(disp, "Map");
     auto* ov = new QWidget;
     auto* ovf = new FormLayout(ov);
     contours_ = new QCheckBox("Contours");
-    contours_->setToolTip("Contour lines at the colour bar's round values, traced at the screen's resolution (zoomed "
-                          "in: every cell), labelled; the mean density's line (0 on a signed map) thicker, the levels "
-                          "below it dashed");
     detail_ = new QSlider(Qt::Horizontal);
     detail_->setRange(ct::kDetailMin, ct::kDetailMax);
     detail_->setValue(ct::kDetail);
     contour_count_ = new QLabel;
     contour_count_->setStyleSheet("color: gray");
     auto* lrow = new QHBoxLayout;
-    lrow->addWidget(new QLabel("fewer"));
-    lrow->addWidget(detail_, 1);
-    lrow->addWidget(new QLabel("more"));
-    lrow->addWidget(contour_count_);
+    for (QWidget* w : {static_cast<QWidget*>(new QLabel("fewer")), static_cast<QWidget*>(detail_),
+                       static_cast<QWidget*>(new QLabel("more")), static_cast<QWidget*>(contour_count_)}) {
+        lrow->addWidget(w, w == detail_ ? 1 : 0);
+        detail_row_.push_back(w);
+    }
     ovf->addRow(contours_, lrow);
     voids_ = new VoidsPanel(ovf, this, jobs::places().repo + "/lamina", jobs::void_cache_dir());
     crit_ = new CritPanel(ovf, this, jobs::places().repo + "/lamina", jobs::lamina_cache_dir());
+    flow_ = new FlowPanel(ovf, this);
     pages_->addTab(ov, "Overlays");
     auto* cp = new QWidget;
     auto* cpf = new FormLayout(cp);
+    compare_form_ = cpf;
     compare_ = new QComboBox;
-    compare_->setToolTip("This map minus another output's: one of the same box, also of another resolution (the finer "
-                         "grid averaged onto the coarser one's cells, the velocity by mass)");
     compare_mode_ = new QComboBox;
     compare_mode_->addItem(QString::fromUtf8("A − B"), "diff");
     compare_mode_->addItem(QString::fromUtf8("log₁₀ A/B"), "ratio");
     cpf->addRow("Compare with", compare_);
     cpf->addRow("Shown as", compare_mode_);
-    flow_ = new FlowPanel(cpf, this);
     auto* gbox = new QGroupBox("Figure grid");
     auto* gv = new QVBoxLayout(gbox);
     grid_ = new GridPanel(gv, this, [this] { return grid_context(); });
@@ -2607,8 +2802,8 @@ void ExploreControls::build() {
     pages_->addTab(cp, "Compare");
     auto* zp = new QWidget;
     auto* zv = new QVBoxLayout(zp);
+    zoom_ = new ZoomPanel(zv, this);
     server_ = new ServerPanel(zv, this, jobs::places().repo, data_root_);
-    zoom_ = new ZoomPanel(zv, this, jobs::places().repo, data_root_);
     zoom_->set_server(server_);
     zv->addStretch(1);
     pages_->addTab(zp, "Zoom");
@@ -2617,14 +2812,18 @@ void ExploreControls::build() {
     v3d_ = new View3DPanel(tv, view_, this);
     tv->addStretch(1);
     pages_->addTab(tp, "3D");
+    // (the pages by name: what the session remembers)
+    disp->setObjectName("display"), ov->setObjectName("overlays"), cp->setObjectName("compare"), zp->setObjectName("zoom"), tp->setObjectName("3d");
     col->addWidget(pages_);
     col->addStretch(1);
-    for (auto* c : {cmap_, range_mode_, ps_gradient_, compare_, compare_mode_})
+    for (auto* c : {ps_gradient_, compare_})      // (first: what is greyed decides the map)
+        connect(c, qOverload<int>(&QComboBox::currentIndexChanged), this, [this] { sync_controls(); });
+    for (auto* c : {cmap_, ps_gradient_, compare_, compare_mode_})
         connect(c, qOverload<int>(&QComboBox::currentIndexChanged), this, [this] {
             if (!building_) render();
         });
-    connect(ps_gradient_, qOverload<int>(&QComboBox::currentIndexChanged), this, [this] { sync_controls(); });
-    for (auto* b : {log_, fixed_, smooth3d_, contours_}) connect(b, &QCheckBox::toggled, this, [this] { render(); });
+    for (auto* b : {contours_, smooth3d_}) connect(b, &QCheckBox::toggled, this, [this] { sync_controls(); });
+    for (auto* b : {log_, smooth3d_, contours_}) connect(b, &QCheckBox::toggled, this, [this] { render(); });
     connect(clip_, qOverload<double>(&QDoubleSpinBox::valueChanged), this, [this] { render(); });
     connect(smooth_, qOverload<double>(&QDoubleSpinBox::valueChanged), this, [this] {
         sync_controls();
@@ -2636,15 +2835,21 @@ void ExploreControls::build() {
     });
     for (auto* e : {vmin_, vmax_})
         connect(e, &QLineEdit::editingFinished, this, [this] {
-            if (fixed_->isChecked()) render();
+            if (range_fixed()) render();
         });
-    connect(take, &QToolButton::clicked, this, [this] {
-        if (!shown_) return;
-        const bool lg = shown_->req.log && !shown_->compared;
-        auto lin = [&](double v) { return lg ? std::pow(10.0, v) : v; };
-        vmin_->setText(QString::number(lin(shown_->lo), 'g', 6));
-        vmax_->setText(QString::number(lin(shown_->hi), 'g', 6));
-        fixed_->setChecked(true);
+    connect(range_mode_, qOverload<int>(&QComboBox::currentIndexChanged), this, [this] {
+        if (!range_fixed()) auto_range_ = ss(range_mode_->currentData().toString());
+        else range_first();
+        range_boxes();
+        if (!building_) render();
+    });
+    connect(take_range_, &QToolButton::clicked, this, [this] {
+        if (!shown_ || v3d_->shown() || grid_->shown()) return;
+        const bool lg = shown_->log_scale;
+        const auto r = shown_->req.fixed ? ex::value_range(shown_->plane.v, lg, clip_->value(), 100.0 - clip_->value(), shown_->sym)
+                                         : std::pair(shown_->lo, shown_->hi);
+        range_from(r.first, r.second, lg);
+        range_mode_->setCurrentIndex(range_mode_->findData("fixed"));
         render();
     });
 }
@@ -2663,12 +2868,17 @@ bool ExploreControls::refresh_if_vanished() {
 }
 
 void ExploreControls::refresh_outputs(const std::string& select) {
-    const std::string keep = !select.empty() ? select : current_ ? current_->root : "";
+    json::object before = state();
+    const json::value* root = before.if_contains("root");
+    const std::string was = root && root->is_string() ? std::string(root->as_string()) : std::string();
+    const std::string keep = !select.empty() ? select : was;
+    const bool back = !current_ && !was.empty();     // (its disk was away)
+    if (back) remember_opened(before);
     try {
         outputs_ = ex::find_outputs(data_root_ ? data_root_() : "", custom_dirs_ ? custom_dirs_() : std::vector<std::string>{});
     } catch (const std::exception& e) {
         outputs_.clear();
-        if (status) status(std::string("Explore: ") + e.what());
+        if (status) status(std::string("Outputs not listed: ") + e.what());
     }
     // the outputs opened by hand stay listed (explore.refresh_outputs), read again from their files: one listed by the
     // search now is shown where it is found, one whose grids have gone is dropped (and no longer remembered)
@@ -2691,20 +2901,28 @@ void ExploreControls::refresh_outputs(const std::string& select) {
     if (grid_->shown()) grid_->leave();      // the map comes back below (or the empty state): not a stale picture
     rebuild_sims();
     grid_->sync_rows();
-    fill_runs();
     if (outputs_.empty()) {
         current_.reset();
-        info_->setText("No grids yet: run the demo (Setup) or a Grids job first.");
-        view_->canvas->clear("No grids to show yet.");
+        unshown_ = std::move(before);
+        info_->clear();
+        view_->title->setText("<b>Explore</b>");
+        view_->canvas->clear("No grids yet: run a Grids job, or the demo in Settings");
         view_->colorbar->clear();
         return;
     }
+    unshown_.clear();
     if (keep.empty() || !select_root(keep)) rebuild_snaps();      // (the simulation shown last, else the first)
+    if (back && current_ && current_->root == was) restore_state(before);
 }
 
 namespace {
 std::string group_of(const ex::OutputSet& o) { return ex::output_group(o); }
 bool by_run(const std::string& grp) { return grp == ex::kGroupCustom || grp == ex::kGroupOpened; }
+std::string redshift_piece(const ex::OutputSet& o) {
+    char z[32];
+    std::snprintf(z, sizeof z, " · z = %.2f", o.redshift.value_or(0.0));
+    return o.redshift ? z : "";
+}
 }  // namespace
 
 std::vector<std::shared_ptr<const ex::OutputSet>> ExploreControls::output_list() const {
@@ -2783,26 +3001,12 @@ void ExploreControls::rebuild_prefixes() {
     if (pick >= 0) show_output(outs[size_t(pick)]);
 }
 
-RunsDialog* ExploreControls::open_runs() {
-    if (!runs_) {
-        runs_ = new RunsDialog(this);
-        runs_->on_show = [this](const std::string& root) {
-            if (grid_->shown()) grid_->leave();
-            if (!select_root(root)) refresh_outputs(root);
-        };
-        runs_->on_refresh = [this] { refresh_outputs(); };
-    }
-    fill_runs(true);                             // (first: the window opens as wide as its table)
-    runs_->show();
-    runs_->raise();
-    runs_->activateWindow();
-    return runs_;
+void ExploreControls::open_output(const std::string& root) {
+    if (grid_->shown()) grid_->leave();
+    if (!select_root(root)) refresh_outputs(root);
 }
 
-void ExploreControls::fill_runs(bool opening) {
-    if (runs_ && (opening || runs_->isVisible()))
-        runs_->set_runs(output_list(), lamina::runlog::expand_user(data_root_ ? data_root_() : ""), current_ ? current_->root : "");
-}
+std::string ExploreControls::shown_root() const { return current_ ? current_->root : ""; }
 
 bool ExploreControls::select_root(const std::string& root) {
     for (const auto& [t, o] : outputs_) {
@@ -2860,13 +3064,12 @@ bool ExploreControls::open_path(const std::string& path) {
     }
     if (first.empty()) {
         if (status)
-            status(folder ? "no readable grids in " + p : "no readable grids next to " + p);
+            status((folder ? "No grids found in " : "No grids found next to ") + p);
         return false;
     }
     if (added) {
         rebuild_sims();
         grid_->sync_rows();       // the figure grid's menus list them too (as after a refresh)
-        fill_runs();
     }
     if (grid_->shown()) grid_->leave();
     return select_root(first);
@@ -2876,12 +3079,12 @@ void ExploreControls::open_dialog(bool folder) {
     const QString start = qs(current_ ? current_->dir : lamina::runlog::expand_user(data_root_ ? data_root_() : ""));
     QString f;
     if (folder) {
-        f = QFileDialog::getExistingDirectory(this, "Open the outputs in a folder", start);
+        f = QFileDialog::getExistingDirectory(this, "Open a folder of outputs", start);
     } else {
         QStringList pats;
         for (const auto& fd : ex::fields()) pats << qs("*.a_" + fd.suffix) << qs("*." + fd.suffix);
         pats << "*.gui.json";
-        f = QFileDialog::getOpenFileName(this, "Open an output: choose one of its grid files", start,
+        f = QFileDialog::getOpenFileName(this, "Open a grid file", start,
                                          "Grid files (" + pats.join(' ') + ");;All files (*)");
     }
     if (!f.isEmpty()) open_path(ss(f));
@@ -2909,19 +3112,62 @@ bool same_box(const ex::OutputSet& a, const ex::OutputSet& b) {
 }
 }  // namespace
 
+void ExploreControls::keep_zoom(const ZoomShot& z, const std::string& from) {
+    KeptZoom k;
+    k.axis = z.region.axis, k.res = z.region.res, k.dim = z.out->dim;
+    k.rest = z.region.rest, k.a0 = z.region.a0, k.a1 = z.region.a1;
+    k.exact = z.exact;
+    k.unit = z.out->box ? "Mpc" : "cells";
+    k.from = from;
+    kept_zoom_ = k;
+}
+
+void ExploreControls::slice_moved() {
+    if (kept_zoom_ && !zoom_->shown()) {          // (a zoom shown: render)
+        if (carried_note_.empty() && !zoom_->carrying()) drop_kept_zoom();     // (the view has moved on from it)
+        else zoom_follow_->start();
+    }
+    render();
+}
+
+void ExploreControls::zoom_follow() {
+    if (!kept_zoom_ || zoom_->shown() || grid_->shown() || v3d_->shown()) return;
+    if (zoom_->carrying()) {                      // the values of the slice before
+        zoom_->drop_carried();
+        zoom_follow_->start();
+    } else if (drawn_serial_ < serial_) {         // (the map first: the zoom takes its colours)
+        zoom_follow_->start();
+    } else {
+        carry_zoom(true);
+    }
+}
+
+void ExploreControls::magnify_carried(int w, int h) {
+    const auto f = *carry_view_;
+    const std::string note = std::exchange(carried_note_, "");
+    carry_view_.reset();
+    if (!(f[2] > f[0]) || !(f[3] > f[1])) return;
+    view_->canvas->zoom_to(f[0] * w, f[1] * h, f[2] * w, f[3] * h);
+    carried_frac_ = view_->canvas->view();
+    carried_note_ = note;
+    view_note();
+}
+
 void ExploreControls::drop_kept_zoom() {
     if (!kept_zoom_) return;
+    zoom_follow_->stop();
+    zoom_->drop_carried();
     kept_zoom_.reset();
     carry_view_.reset();
-    if (zoom_->state_text().rfind("zoom window ", 0) == 0) zoom_->set_state("");
+    zoom_->drop_kept_line();
     if (!carried_note_.empty()) {         // (a magnified window stays magnified: the picture's own line now)
         carried_note_.clear();
         view_note();
     }
 }
 
-void ExploreControls::carry_zoom(bool server_started) {
-    if (!kept_zoom_ || !current_ || zoom_->shown() || zoom_->running()) return;
+void ExploreControls::carry_zoom(bool evaluate_only) {
+    if (!kept_zoom_ || !current_ || zoom_->shown() || (zoom_->running() && !zoom_->carrying())) return;
     const KeptZoom& w = *kept_zoom_;
     const ex::OutputSet& o = *current_;
     const int axis = o.dim == 2 ? 2 : axis_->currentIndex();
@@ -2930,14 +3176,13 @@ void ExploreControls::carry_zoom(bool server_started) {
                   "xyz"[w.rest[1]], w.a1[0], w.a1[1], w.unit.c_str());
     std::string why;
     if (o.dim != w.dim)
-        why = o.dim == 2 ? "a 2D output shows its whole plane; the window comes back on the next 3D output"
-                         : "the window was made on a 2D output's plane";
+        why = o.dim == 2 ? "2D output" : "made on a 2D output";
     else if (w.unit != (o.box ? "Mpc" : "cells"))
-        why = "this output's box is not known in the window's units";
+        why = "box size not known";
     else if (axis != w.axis)
-        why = "the slice axis is another one here";
+        why = "another slice axis";
     else if (!hires_data().empty())
-        why = "the hi-res slice is shown (choose 'off: the grid slice' and this output again)";
+        why = "hi-res slice shown";
     if (why.empty()) {
         ex::ZoomRegion z;
         z.axis = axis;
@@ -2948,32 +3193,33 @@ void ExploreControls::carry_zoom(bool server_started) {
         z.res = w.res;
         // from memory, or point values from this output's tessellation; never an exact run (choosing an output must
         // not start a run over the whole snapshot, nor ask about one)
-        if (zoom_->carry(current_, z, w.exact)) {
+        // another slice of the same output: its colours, as a rectangle dragged there; an exact zoom's stays magnified
+        std::optional<ZoomColours> colours;
+        if (w.from.empty() && shown_ && !shown_->compared && !shown_->req.zoom)
+            colours = colours_of(*shown_);
+        if (zoom_->carrying() || (w.from.empty() && !evaluate_only)) {
+            zoom_follow_->start();                // magnified first
+        } else if (zoom_->carry(current_, z, w.exact, !w.exact || !w.from.empty(), colours)) {
             carry_view_.reset();
             return;
         }
-        if (server_started) return;
+        if (evaluate_only) return;
         // Luuk's choice of 16 Dec: not dropped but shown, magnified from this output's own grid cells (labelled)
-        const auto lo = o.lo(), len = o.length();
-        double l[2], n[2];
-        for (int j = 0; j < 2; j++) {
-            l[j] = o.box ? lo[size_t(w.rest[size_t(j)])] : 0.0;
-            n[j] = o.box ? len[size_t(w.rest[size_t(j)])] : double(o.n);
-        }
-        auto cl = [](double v) { return std::clamp(v, 0.0, 1.0); };
-        carry_view_ = std::array<double, 4>{cl((w.a0[0] - l[0]) / n[0]), cl(1.0 - (w.a1[1] - l[1]) / n[1]),
-                                            cl((w.a0[1] - l[0]) / n[0]), cl(1.0 - (w.a1[0] - l[1]) / n[1])};
-        carried_note_ = std::string("zoom window ") + where + " kept from " + w.from +
-                        ": magnified from this output's grid cells, not evaluated (" +
-                        (zoom_->kind() == "exact" ? "drag it again for exact cell averages"
-                                                  : "load its tessellation for point values, or drag it again") + ")";
-        zoom_->set_state(carried_note_);
-        if (status) status(carried_note_);
+        carry_view_ = window_view(o, w.rest, w.a0, w.a1);
+        const bool here = w.from.empty() || w.from == (o.title.empty() ? o.prefix : o.title);
+        const bool coming = w.from.empty() && !w.exact && server_->running_for(current_.get());     // (zoom_follow)
+        const auto& v = *carry_view_;
+        const bool narrow = std::min(v[2] - v[0], v[3] - v[1]) * double(map_cells()) < MapCanvas::kMinViewPx - 1e-6;
+        carried_note_ = std::string("Zoom window ") + where + (here ? "" : " from " + w.from) +
+                        (coming ? "" : narrow ? ": its surroundings magnified, not evaluated here" : ": magnified, not evaluated here");
+        zoom_->set_state(carried_note_, ZoomPanel::Line::kept_magnified);
+        if (status && !w.from.empty()) status(carried_note_);
         return;
     }
+    if (evaluate_only) return;
     carry_view_.reset();
-    const std::string text = std::string("zoom window ") + where + " kept, not shown on this output: " + why;
-    zoom_->set_state(text);
+    const std::string text = std::string("Zoom window ") + where + " kept, not shown: " + why;
+    zoom_->set_state(text, ZoomPanel::Line::kept);
     if (status) status(text);
 }
 
@@ -2982,15 +3228,11 @@ void ExploreControls::show_output(std::shared_ptr<ex::OutputSet> o) {
     const bool same_grid = prev && prev->root == o->root && prev->n == o->n;
     const bool other = prev && prev->root != o->root;
     if (other) {                              // the zoom shown on the output left: its window goes along
-        if (const auto z = zoom_->shown(); z && z->out && z->out->root == prev->root) {
-            KeptZoom k;
-            k.axis = z->region.axis, k.res = z->region.res, k.dim = prev->dim;
-            k.rest = z->region.rest, k.a0 = z->region.a0, k.a1 = z->region.a1;
-            k.exact = z->exact;
-            k.unit = prev->box ? "Mpc" : "cells";
-            k.from = prev->title.empty() ? prev->prefix : prev->title;
-            kept_zoom_ = k;
-        }
+        const std::string from = prev->title.empty() ? prev->prefix : prev->title;
+        zoom_follow_->stop();
+        zoom_->drop_carried();
+        if (const auto z = zoom_->shown(); z && z->out && z->out->root == prev->root) keep_zoom(*z, from);
+        else if (kept_zoom_ && kept_zoom_->from.empty()) kept_zoom_->from = from;
         if (kept_zoom_ && !same_box(*prev, *o)) drop_kept_zoom();
         carry_view_.reset();
         carried_note_.clear();
@@ -3005,6 +3247,7 @@ void ExploreControls::show_output(std::shared_ptr<ex::OutputSet> o) {
     stack_shown_.clear();
     stack_axis_ = -1;
     current_ = o;
+    if (v3d_->preset_on() && !v3d_->fits(o)) voids_->want(false);
     voids_->set_output(o);
     server_->set_output(o);
     {
@@ -3027,13 +3270,9 @@ void ExploreControls::show_output(std::shared_ptr<ex::OutputSet> o) {
         std::snprintf(b, sizeof b, "box %.1f Mpc", o->length()[0]);
         return std::string(b);
     }() : std::string("box unknown");
-    std::string text = std::to_string(o->n) + (o->dim == 2 ? "² grid (2D)" : "³ grid") + " · " + box;
+    std::string text = std::to_string(o->n) + (o->dim == 2 ? "² grid" : "³ grid") + " · " + box;
     if (o->run && o->run->particles > 0) text += " · " + std::to_string(o->run->particles) + "³ particles";
-    if (o->redshift) {
-        char z[32];
-        std::snprintf(z, sizeof z, " · z = %.2f", *o->redshift);
-        text += z;
-    }
+    if (by_run(group_of(*o))) text += redshift_piece(*o);     // (else the menu above says it)
     info_->setText(qs(text));
     info_->setToolTip(qs(o->root + ".*"));
     const bool flat = o->dim == 2;
@@ -3051,7 +3290,7 @@ void ExploreControls::show_output(std::shared_ptr<ex::OutputSet> o) {
     smooth_->setSuffix(o->box ? " Mpc" : " cells");
     hires_fill();                                 // BEFORE the field's map: it reads the menu
     building_ = false;
-    if (prev && (!same_grid || prev->dim != o->dim)) view_->canvas->reset_view();
+    if (prev && (!same_grid || prev->dim != o->dim)) view_->canvas->reset_view(), grid_from_.reset();
     v3d_->sync();                                 // a 2D output leaves the 3D view
     field_changed();
     if (other) carry_zoom();                      // AFTER the render: it dropped the other output's zoom
@@ -3066,7 +3305,7 @@ void ExploreControls::hires_fill() {
     const bool was = building_;
     building_ = true;
     hires_->clear();
-    hires_->addItem("off: the grid slice", "");
+    hires_->addItem("off", "");
     std::vector<ex::PtsEntry> planes;
     std::vector<std::pair<std::string, std::string>> stacks;
     if (current_) {
@@ -3081,9 +3320,7 @@ void ExploreControls::hires_fill() {
     }
     for (const auto& e : planes) {
         hires_->addItem(qs(e.label), qs(e.sidecar));
-        if (e.stale)
-            hires_->setItemData(hires_->count() - 1, "Its plane file was written after this run's values: run the "
-                                "hi-res slice again for the plane it describes now", Qt::ToolTipRole);
+        if (e.stale) hires_->setItemData(hires_->count() - 1, "Run the hi-res slice again", Qt::ToolTipRole);
     }
     for (const auto& [label, data] : stacks) hires_->addItem(qs(label), qs(data));
     const int j = keep.isEmpty() ? 0 : hires_->findData(keep);
@@ -3099,16 +3336,12 @@ void ExploreControls::hires_sync() {
     const bool on = !data.empty(), stack = ex::is_stack(data);
     const bool flat = current_ && current_->dim == 2;
     stack_controls(stack && !flat ? data : std::string());
-    axis_->setEnabled((!on || stack) && !flat);
-    index_->setEnabled((!on || stack) && !flat);
-    slider_->setEnabled((!on || stack) && !flat);
     int64_t planes = 1;
     if (on && !stack) {
         if (auto v = read_json_file(data); v && v->is_object())
             if (const auto* p = v->as_object().if_contains("planes"); p && p->is_number()) planes = json_int(*p);
     }
     hires_central_->setVisible(on && !stack && planes > 1);
-    compare_->setEnabled(!on);
     columns_btn_->setVisible(false);
     columns_btn_->setEnabled(true);
     columns_btn_->setText("Make column copy");
@@ -3138,7 +3371,7 @@ void ExploreControls::stack_controls(const std::string& data) {
             value = std::clamp<int64_t>(int64_t(std::floor((pos - lo[size_t(a)]) / len[size_t(a)] * double(o.n))), 0, top);
         }
     } catch (const std::exception& e) {          // a stack folder gone or unreadable: the grid's controls
-        if (status) status(std::string("The stack cannot be read: ") + e.what());
+        if (status) status(std::string("Slice stack not read: ") + e.what());
         use.clear();
         top = o.n - 1;
     }
@@ -3154,66 +3387,143 @@ void ExploreControls::stack_controls(const std::string& data) {
 
 void ExploreControls::field_changed() {
     if (!current_) return;
-    const std::string name = ss(field_->currentData().toString());
-    building_ = true;
-    const QString keep = component_->currentText();
-    component_->clear();
-    for (const auto& c : ex::components(name, current_->ncomp(name), current_->dim)) component_->addItem(qs(c));
-    const int ci = component_->findText(keep);
-    component_->setCurrentIndex(ci >= 0 ? ci : 0);
-    log_->setChecked(current_->log_default(name) && !current_->diverging(name, ss(component_->currentText())));
-    building_ = false;
+    fill_component();
     component_changed();
+}
+
+void ExploreControls::fill_component() {
+    if (!current_) return;
+    const std::string name = ss(field_->currentData().toString());
+    const bool was = building_;
+    building_ = true;
+    const QString now = component_->currentData().toString();
+    const QString keep = now == "magnitude" ? component_kept_ : now;
+    const bool magnitude = !hires_data().empty() && !v3d_->shown() && (name == "shear" || name == "vorticity");
+    component_kept_ = magnitude ? keep : QString();
+    component_->clear();
+    if (magnitude) component_->addItem("magnitude", "magnitude");
+    else
+        for (const auto& c : ex::shown_components(*current_, name)) component_->addItem(qs(ex::component_text(c)), qs(c));
+    const int ci = component_->findData(keep);
+    component_->setCurrentIndex(ci >= 0 ? ci : 0);
+    slice_form_->setRowVisible(component_row_, component_->count() > 1 || magnitude);
+    building_ = was;
 }
 
 void ExploreControls::component_changed() {
     if (!current_) return;
-    const std::string name = ss(field_->currentData().toString()), comp = ss(component_->currentText());
-    const std::string want = current_->diverging(name, comp) ? "RdBu_r"
-                             : (name == "density" || name == "dispersion") ? "magma"
-                                                                           : "viridis";
-    // the field's default colours, unless the user picked others
-    if (cmap_default_.empty() || ss(cmap_->currentText()) == cmap_default_) {
-        building_ = true;
-        const int i = cmap_->findText(qs(want));
-        if (i >= 0) cmap_->setCurrentIndex(i);
-        building_ = false;
-    }
-    cmap_default_ = want;
-    vectors_->setEnabled(ex::is_vector_field(name));
-    sync_controls();
+    take_look();
     fill_compare();
+    sync_controls();
     render();
 }
 
+void ExploreControls::keep_look(std::map<std::string, Look>& in) const {
+    if (look_of_.empty()) return;
+    const Look now{ss(cmap_->currentData().toString()), log_->isChecked()};
+    if (now == look_own_) in.erase(look_of_);
+    else in[look_of_] = now;
+}
+
+ExploreControls::Look ExploreControls::own_look(const ex::OutputSet& o, const std::string& name, const std::string& comp) {
+    const bool sym = o.diverging(name, comp) && comp != "magnitude";
+    return {sym ? "RdBu_r" : name == "density" || name == "dispersion" ? "magma" : "viridis", o.log_default(name) && !sym};
+}
+
+void ExploreControls::take_look() {
+    const std::string key = look_key();
+    if (key == look_of_) return;
+    keep_look(looks_);
+    look_of_ = key;
+    look_own_ = own_look(*current_, ss(field_->currentData().toString()), ss(component_->currentData().toString()));
+    const auto it = looks_.find(key);
+    const Look& l = it == looks_.end() ? look_own_ : it->second;
+    const bool was = building_;
+    building_ = true;
+    if (const int i = cmap_->findData(qs(l.cmap)); i >= 0) cmap_->setCurrentIndex(i);
+    log_->setChecked(l.log);
+    building_ = was;
+}
+
+namespace { constexpr const char* kClassColours = "Classes have their own colours"; }
+
 void ExploreControls::sync_controls() {
     if (!current_) return;
+    for (QWidget* w : greyed_) set_use(w, true);
+    greyed_.clear();
     const ex::OutputSet& o = *current_;
-    const std::string name = ss(field_->currentData().toString()), comp = ss(component_->currentText());
-    const bool ps = o.estimator_label() == "PS-DTFE" && ex::is_gradient_field(name);
+    const std::string name = ss(field_->currentData().toString()), comp = ss(component_->currentData().toString());
+    const bool ps = o.is_ps() && ex::is_gradient_field(name);
     ps_gradient_->setEnabled(ps);
-    const bool hires = !hires_data().empty();
-    const std::string why_avg = hires ? "a hi-res plane is its own slice" : ex::average_why_not(name, comp);
-    thickness_->setEnabled(o.dim == 3 && why_avg.empty());
+    map_form_->setRowVisible(ps_gradient_, ps && o.gradient_family(name, "mean-field") != o.gradient_family(name, "stored"));
+    const bool hires = !hires_data().empty(), compared = compare_->currentIndex() > 0 && !hires;
+    const bool classes = ex::is_class_part(comp);
+    compare_form_->setRowVisible(compare_mode_, compared && !classes);
+    // what does nothing here, greyed with the reason
+    set_use(component_, true, comp == "magnitude" ? "A hi-res slice holds the magnitude" : "");
+    const std::string own = classes ? kClassColours : "";
+    set_use(cmap_, true, own);
+    set_use(log_, true, own);
+    for (QWidget* w : std::initializer_list<QWidget*>{range_mode_, clip_, vmin_, vmax_, take_range_}) set_use(w, true, compared ? "" : own);
+    range_boxes();
+    set_use(smooth_, true, classes ? "Not for flags" : "");
+    const std::string on_hires = hires ? "Not on a hi-res slice" : "", flat = o.dim != 3 ? "Not in a 2D output" : "";
+    for (QWidget* w : std::initializer_list<QWidget*>{axis_, index_, slider_})
+        set_use(w, true, !flat.empty() ? flat : hires && !ex::is_stack(hires_data()) ? "Set by the hi-res slice" : "");
+    set_use(compare_, true, on_hires);
+    set_use(vectors_, true, !ex::is_vector_field(name) ? "Vector fields only" : hires ? on_hires : zoom_->shown() ? "Not in a zoom"
+                            : compared ? "Not in a comparison" : "");
+    const std::string why_avg = ex::average_why_not(name);
+    set_use(thickness_, true, !flat.empty() ? flat : hires ? on_hires : why_avg.empty() ? "" : "Not for flags");
     const double cell = cell_mpc(o);
     char b[96];
-    if (o.dim != 3) slab_note_->setText("a 2D grid is its one plane");
-    else if (!why_avg.empty()) slab_note_->setText(qs(why_avg));
-    else if (thickness_->value() > 1 && o.box) {
-        std::snprintf(b, sizeof b, "%.2f Mpc", cell * thickness_->value());
+    if (thickness_->isEnabled() && thickness_->value() > 1 && o.box) {
+        std::snprintf(b, sizeof b, "%.2f Mpc", cell_of(o, map_cells()) * thickness_->value());
         slab_note_->setText(b);
     } else slab_note_->clear();
     if (smooth_->value() > 0 && o.box) {
-        std::snprintf(b, sizeof b, "σ = %.2f cells", smooth_->value() / cell);
+        std::snprintf(b, sizeof b, "%.2f cells", smooth_->value() / cell);
         smooth_note_->setText(QString::fromUtf8(b));
     } else smooth_note_->clear();
-    const std::string why3d = ex::smooth3d_why(o, name, gradient(), hires, o.box ? smooth_->value() / cell : smooth_->value());
-    smooth3d_->setEnabled(why3d.empty() && thickness_->value() <= 1);
-    smooth3d_->setToolTip(qs(why3d.empty() ? "Smooth the whole cube in 3D (the voids' own field) instead of the plane "
-                                             "in 2D" : "Smoothing in 3D: " + why3d + "."));
-    const std::string why_ct = ct::why_not(name, ss(cmap_->currentText()), compare_->currentIndex() > 0);
-    contours_->setEnabled(why_ct.empty());
-    contours_->setToolTip(qs(why_ct.empty() ? "Contour lines at the colour bar's round values" : why_ct));
+    std::string why3d = ex::smooth3d_why(o, name, gradient(), hires, o.box ? smooth_->value() / cell : smooth_->value());
+    if (why3d.empty() && thickness_->isEnabled() && thickness_->value() > 1) why3d = "thicker than 1 cell";
+    if (why3d.empty() && compared) why3d = "a comparison";
+    if (classes) why3d = "flags";
+    set_use(smooth3d_, true, why3d.empty() ? "" : "Not in 3D: " + why3d);
+    const std::string why_ct = ct::why_not(name, ss(cmap_->currentData().toString()), compare_->currentIndex() > 0);
+    set_use(contours_, true, why_ct);
+    grey_in_3d();
+    for (QWidget* w : detail_row_) w->setEnabled(contours_->isEnabled() && contours_->isChecked());
+    voids_->density_button();
+}
+
+int64_t ExploreControls::map_cells() const {
+    int64_t m = current_->n;
+    const std::string other = ss(compare_->currentData().toString());
+    for (const auto& [t, p] : outputs_)
+        if (!other.empty() && p->root == other) m = std::min(m, p->n);
+    return m;
+}
+
+void ExploreControls::grey_in_3d() {
+    const bool v3 = v3d_->shown(), volume = v3d_->volume();
+    crit_->set_3d(v3);
+    flow_->set_3d(v3);
+    zoom_buttons();
+    zoom_->set_3d(v3);
+    if (!v3) return;
+    auto grey = [this](const std::vector<QWidget*>& ws, const char* why) {
+        for (QWidget* w : ws)
+            if (w) set_use(w, false, why), greyed_.push_back(w);
+    };
+    grey({vectors_, compare_, compare_mode_, hires_, hires_central_}, "not in 3D");
+    if (volume)
+        for (const char* n : {"smooth", "smooth3d", "range_mode", "clip", "vmin", "vmax", "take_range"})
+            grey({widget(n)}, "not in a volume");
+    if (volume && ct::shell_side(ss(field_->currentData().toString()), current_->scalar_dataset()).empty()) grey({contours_}, ct::kNoShells);
+    if (v3d_->preset_on()) grey({field_, component_, ps_gradient_, cmap_, log_, contours_}, "set by the preset");
+    grey({thickness_}, volume ? "not in a volume" : "not on the planes");
+    if (volume || v3d_->closed_up()) grey({axis_, index_, slider_, voids_->widget("void_go")}, volume ? "not in a volume" : "not in a close-up");
 }
 
 void ExploreControls::fill_compare() {
@@ -3224,13 +3534,103 @@ void ExploreControls::fill_compare() {
     const std::string name = ss(field_->currentData().toString());
     if (current_)
         for (const auto& [t, o] : outputs_)
-            if (ex::comparable_across(*current_, *o, name)) {
-                std::string label = o->prefix + " · " + (o->sim.empty() ? o->dir : o->sim) + " · " + std::to_string(o->n) + "³";
+            if (ex::comparable_across(*current_, *o, name) && (o->n == current_->n || ex::average_why_not(name).empty())) {
+                std::string label = o->prefix + " · " + (o->sim.empty() ? o->dir : o->sim) + redshift_piece(*o) +
+                                    " · " + std::to_string(o->n) + "³";
                 compare_->addItem(qs(label), qs(o->root));
             }
     const int i = compare_->findData(keep);
     compare_->setCurrentIndex(i >= 0 ? i : 0);
     building_ = false;
+}
+
+std::optional<std::pair<double, double>> ExploreControls::FixedRange::use(bool log) const {
+    bool a = false, b = false;
+    const double x = lo.toDouble(&a), y = hi.toDouble(&b);
+    if (!on || !a || !b || !(y > x) || (log && !(x > 0))) return std::nullopt;
+    return log ? std::pair<double, double>{std::log10(x), std::log10(y)} : std::pair<double, double>{x, y};
+}
+
+// what a comparison shows: of a class the difference only
+std::string ExploreControls::compared_as() const {
+    return ex::is_class_part(ss(component_->currentData().toString())) ? "diff" : ss(compare_mode_->currentData().toString());
+}
+
+std::string ExploreControls::look_key(const ex::OutputSet& o, const std::string& name, const std::string& comp) {
+    const auto all = ex::components(name, o.ncomp(name), o.dim);
+    const bool one = comp != "norm" && comp != "magnitude" && std::find(all.begin(), all.end(), "norm") != all.end();
+    return name + (name == "scalar" ? ":" + o.scalar_dataset() : "") +
+           (one ? "|component" : comp == "magnitude" && name == "shear" ? "|magnitude" : "");
+}
+
+std::string ExploreControls::look_key() const {
+    const std::string name = ss(field_->currentData().toString());
+    return current_ && !name.empty() ? look_key(*current_, name, ss(component_->currentData().toString())) : name;
+}
+
+// a figure grid's panel in the colours, scale and fixed range of its own field, as the map shows that field
+void ExploreControls::panel_look(GridPanelSpec& p) const {
+    const std::string key = look_key(*p.out, p.field, p.component);
+    const auto kept = looks_.find(key);
+    const Look l = key == look_of_ ? Look{ss(cmap_->currentData().toString()), log_->isChecked()}
+                   : kept != looks_.end() ? kept->second : own_look(*p.out, p.field, p.component);
+    const auto range = fixed_kept_.find(key);
+    const FixedRange f = key == fixed_of_ ? FixedRange{range_fixed(), vmin_->text(), vmax_->text()}
+                         : range != fixed_kept_.end() ? range->second : FixedRange{};
+    p.cmap = l.cmap, p.log = l.log, p.fixed = f.use(l.log);
+    if (const std::string own = ex::class_cmap(p.component, p.out->dim); !own.empty())
+        p.cmap = own, p.log = false, p.fixed = ex::named_colours(own)->range();
+}
+
+bool ExploreControls::range_fixed() const { return range_mode_->currentData().toString() == "fixed"; }
+
+ExploreControls::FixedRange ExploreControls::fixed_range(const std::string& of) const {
+    const std::string key = fixed_key(of);
+    if (key == fixed_of_) return {range_fixed(), vmin_->text(), vmax_->text()};
+    const auto it = fixed_kept_.find(key);
+    return it == fixed_kept_.end() ? FixedRange{} : it->second;
+}
+
+void ExploreControls::show_fixed(const std::string& of) {
+    const std::string key = fixed_key(of);
+    if (key == fixed_of_) return;
+    const FixedRange r = fixed_range(of);
+    fixed_kept_[fixed_of_] = {range_fixed(), vmin_->text(), vmax_->text()};
+    fixed_of_ = key;
+    const QSignalBlocker quiet(range_mode_);
+    range_mode_->setCurrentIndex(range_mode_->findData(r.on ? "fixed" : qs(auto_range_)));
+    vmin_->setText(r.lo);
+    vmax_->setText(r.hi);
+    range_boxes();
+}
+
+void ExploreControls::range_first() {
+    if (!range_fixed() || !vmin_->text().isEmpty() || !vmax_->text().isEmpty()) return;
+    if (!v3d_->shown() && (drawn_serial_ < serial_ || provisional_)) return;      // (once the map is drawn)
+    if (const auto r = view_->colorbar->range()) range_from(r->first, r->second, view_->colorbar->log());
+}
+
+void ExploreControls::range_boxes() {
+    const bool on = range_fixed();
+    clip_->setVisible(!on);
+    if (range_mode_->isEnabled())
+        set_use(take_range_, shown_ != nullptr, v3d_->shown() ? "not in 3D" : grid_->shown() ? "not in the figure grid" : "");
+    for (QWidget* w : {static_cast<QWidget*>(vmin_), static_cast<QWidget*>(vmax_), static_cast<QWidget*>(take_range_)})
+        w->setVisible(on);
+    bool a = false, b = false;
+    const double lo = vmin_->text().toDouble(&a), hi = vmax_->text().toDouble(&b);
+    const bool log = log_->isChecked() && fixed_of_ == fixed_key("");
+    const bool order = a && b && !(hi > lo);
+    zoom_->set_own_range(ex::is_class_part(ss(component_->currentData().toString())) ? kClassColours
+                         : fixed_range("").use(log_->isChecked()) ? "The range is fixed" : "");
+    vmin_->setStyleSheet(!a || (log && !(lo > 0)) ? "color: #c62828" : "");
+    vmax_->setStyleSheet(!b || order || (log && !(hi > 0)) ? "color: #c62828" : "");
+}
+
+void ExploreControls::range_from(double lo, double hi, bool log) {
+    auto text = [&](double v) { return QString::number(log ? std::pow(10.0, v) : v, 'g', 6); };
+    vmin_->setText(text(lo));
+    vmax_->setText(text(hi));
 }
 
 void ExploreControls::schedule_render(int ms) {
@@ -3240,6 +3640,15 @@ void ExploreControls::schedule_render(int ms) {
         render_pending_ = false;
         render();
     });
+}
+
+// Make fast-read copies: beside the z-slices of an output one of which had to read a whole grid file
+void ExploreControls::copies_sync() {
+    const bool queued = current_ && copies_queued_.count(current_->root);
+    copies_btn_->setText(queued ? "Fast-read copies queued" : "Make fast-read copies");
+    copies_btn_->setEnabled(!queued);
+    copies_btn_->setVisible(queue_job && current_ && slow_outputs_.count(current_->root) && current_->has("density") &&
+                            axis_->currentIndex() == 2 && hires_data().empty());
 }
 
 // the contour lines traced again (another part of the map shown, more or fewer levels): at once, or when those asked
@@ -3254,50 +3663,64 @@ void ExploreControls::render() {
     lines_stale_ = false;
     lines_timer_->stop();
     if (building_ || !current_ || field_->count() == 0) return;
+    // the Range of the field shown, or of its comparison
+    const bool compared = !v3d_->shown() && !grid_->shown() && !zoom_->shown() && hires_data().empty() &&
+                          compare_->currentIndex() > 0;
+    const std::string range_of = compared ? compared_as() : std::string();
+    show_fixed(range_of);
+    range_boxes();
+    save_tips();
+    copies_sync();
     if (v3d_->shown()) {                  // the 3D view in the map's place: its planes / volume follow the controls
-        position_->setText(qs(grid_context().position));
+        answer_at("3d");
         v3d_->follow();
         return;
     }
     if (grid_->shown()) {
-        const GridFollow now{current_, ss(field_->currentData().toString()), ss(component_->currentText())};
+        const GridFollow now{current_, ss(field_->currentData().toString()), ss(component_->currentData().toString())};
         std::optional<GridFollow> prev = grid_follow_;
         if (!prev && shown_) prev = GridFollow{shown_->req.out, shown_->req.field, shown_->req.component};
         const bool same = prev && prev->out == now.out && prev->field == now.field && prev->component == now.component;
         if (same) {                       // the slice (arrow keys, slider), colours, range, smoothing: the grid follows
-            position_->setText(qs(grid_context().position));
             grid_->refresh();
         } else if (prev && grid_->zoom_follow(prev->out, prev->field, prev->component)) {
             grid_follow_ = now;           // the nested zoom: its panels of the map follow it
-            position_->setText(qs(grid_context().position));
         } else {
             grid_->leave();               // (its on_leave draws the map)
         }
         return;
     }
+    answer_at(current_->root + "|" + std::to_string(axis_->currentIndex()) + "|" + std::to_string(index_->value()) + "|" +
+              hires_data());
     if (const auto z = zoom_->shown(); z && !zoom_matches(*z)) {
-        zoom_->clear("zoom left: the output, the slice or its axis changed (an exact zoom is kept in memory: drag the "
-                     "same region again to see it)");
+        if (z == zoom_drawn_.lock() && z->out == current_ && z->region.axis == axis_->currentIndex() && hires_data().empty()) {
+            keep_zoom(*z, "");            // another slice of the output: the window stays
+            zoom_->clear();
+            carry_zoom();
+        } else {
+            zoom_->clear("Zoom left: the output or slice changed");
+        }
         return;                           // (clear draws the slice)
     }
+    zoom_drawn_ = zoom_->shown();
     MapRequest q;
     q.serial = ++serial_;
     q.out = current_;
     q.zoom = zoom_->shown();
     q.zoom_stretch = zoom_->stretch();
     q.field = ss(field_->currentData().toString());
-    q.component = ss(component_->currentText());
+    q.component = ss(component_->currentData().toString());
     q.gradient = gradient();
     q.axis = current_->dim == 2 ? 2 : axis_->currentIndex();
     q.index = index_->value();
     q.thickness = thickness_->isEnabled() ? thickness_->value() : 1;
     q.smooth_mpc = current_->box ? smooth_->value() : smooth_->value() * cell_mpc(*current_);
     q.smooth3d = smooth3d_->isEnabled() && smooth3d_->isChecked();
-    q.cmap = ss(cmap_->currentText());
+    q.cmap = ss(cmap_->currentData().toString());
     q.log = log_->isChecked();
     q.symmetric = current_->diverging(q.field, q.component);
     q.clip = clip_->value();
-    q.range_mode = ss(range_mode_->currentData().toString());
+    q.range_mode = auto_range_;
     q.arrows = vectors_->isEnabled() && vectors_->isChecked();
     q.contours = contours_->isEnabled() && contours_->isChecked();
     q.detail = detail_->value();
@@ -3306,17 +3729,11 @@ void ExploreControls::render() {
     const auto v = view_->canvas->view();
     q.view = {v[0], v[1], v[2], v[3]};
     q.geom = view_->canvas->geom();
-    if (fixed_->isChecked()) {
-        bool a = false, b = false;
-        const double lo = vmin_->text().toDouble(&a), hi = vmax_->text().toDouble(&b);
-        if (a && b && hi > lo && (!q.log || lo > 0)) q.fixed = std::pair<double, double>{q.log ? std::log10(lo) : lo,
-                                                                                          q.log ? std::log10(hi) : hi};
-    }
     const std::string other = ss(compare_->currentData().toString());
     if (!other.empty())
         for (const auto& [t, o] : outputs_)
             if (o->root == other) q.other = o;
-    q.compare_mode = ss(compare_mode_->currentData().toString());
+    q.compare_mode = compared_as();
     q.hires = hires_data();
     if (!q.hires.empty()) {
         q.other.reset();
@@ -3325,11 +3742,7 @@ void ExploreControls::render() {
         q.thickness = 1;
         q.smooth3d = false;
         q.hires_central = hires_central_->isVisible() && hires_central_->isChecked();
-        if (q.field == "shear" || q.field == "vorticity") {     // the hi-res slice holds their magnitudes (>= 0)
-            q.component = "magnitude";
-            q.symmetric = false;
-            if (q.cmap == "RdBu_r") q.cmap = "viridis";
-        }
+        if (q.component == "magnitude") q.symmetric = false;    // (>= 0)
         if (ex::is_stack(q.hires) && current_->dim == 3) {      // the stack's plane; 'index' the grid cell holding it
             try {
                 q.stack_index = index_->value();
@@ -3355,6 +3768,8 @@ void ExploreControls::render() {
             }
         }
     }
+    q.fixed = fixed_range(range_of).use(q.log && !compared);
+    class_look(q, compared);
     // whether the plane is a long read: asked BEFORE the background load starts (which makes it count as quick)
     const bool coarse_first = q.hires.empty() && wants_grid_preview(q) && !(StackAhead::grid(q) && ahead_->ready(q));
     maybe_load_full(q);                   // BEFORE the map's own read: a z-plane of it then waits for this load
@@ -3366,11 +3781,19 @@ void ExploreControls::render() {
     const uint64_t s = q.serial;
     QTimer::singleShot(300, this, [this, s] {
         if (drawn_serial_ < s && serial_ == s) {
-            view_->busy->setText("Reading and colouring the map…");
+            view_->busy->setText("Reading the map…");
             view_->busy->adjustSize();
             view_->busy->show();
         }
     });
+}
+
+namespace {
+std::pair<std::string, std::string> map_labels(const MapResult& r);
+std::string map_family(const MapResult& r);
+int64_t slab_grid(const MapResult& r);
+double slice_centre(const MapResult& r);
+std::string map_title(const MapResult& r, bool html);
 }
 
 void ExploreControls::voids_redraw() {
@@ -3384,9 +3807,10 @@ void ExploreControls::voids_redraw() {
     else
         view_->canvas->set_overlay_frame(std::nullopt);
     const double mw = frame ? double(o.n) : double(r.w), mh = frame ? double(o.n) : double(r.h);
+    voids_->set_compared(r.compared && !v3d_->shown());
     if (o.dim != 3 || !o.box) {
         view_->canvas->set_voids(std::nullopt);
-        view_->canvas->set_critical(std::nullopt);
+        view_->canvas->set_critical(crit_->layer(r.req.out, SliceGeom{}, voids_->sigma_now()));      // (none: says why)
         std::optional<SliceGeom> g2;
         if (o.box && o.dim == 2) {               // a 2D run's flow lines: its plane
             SliceGeom g;
@@ -3406,16 +3830,14 @@ void ExploreControls::voids_redraw() {
     for (int a = 0, k = 0; a < 3; a++)
         if (a != g.axis) g.rest[size_t(k++)] = a;
     const auto lo = o.lo(), len = o.length();
-    const double cell = len[size_t(g.axis)] / double(o.n);
-    g.position = lo[size_t(g.axis)] + (double(r.req.index) + 0.5) * cell;
-    const int64_t k = r.req.thickness > 1 && !r.compared ? r.req.thickness : 1;
-    g.half = 0.5 * double(k) * cell;
+    g.position = slice_centre(r);
+    g.half = 0.5 * double(std::max<int64_t>(1, r.req.thickness)) * cell_of(o, slab_grid(r));
     for (int j = 0; j < 2; j++) {
         g.lo[size_t(j)] = lo[size_t(g.rest[size_t(j)])];
         g.hi[size_t(j)] = lo[size_t(g.rest[size_t(j)])] + len[size_t(g.rest[size_t(j)])];
     }
     g.n0 = mw, g.n1 = mh;
-    g.field = r.req.field;
+    g.field = r.req.field, g.family = map_family(r);
     g.smooth_mpc = r.req.smooth_mpc;
     g.smooth3d = r.req.smooth3d;
     g.compared = r.compared;
@@ -3436,10 +3858,6 @@ void ExploreControls::voids_redraw() {
     }
     if (flow_->busy() && flow_->shows_lines() && !first_look_)
         first_look_ = std::chrono::steady_clock::now();     // (the last flow lines over it while its own are made)
-}
-
-namespace {
-std::pair<std::string, std::string> map_labels(const MapResult& r);
 }
 
 namespace {
@@ -3572,6 +3990,7 @@ void ExploreControls::grid_preview_drawn(std::shared_ptr<MapResult> r) {
     }
     view_->canvas->set_image(r->rgb, r->w, r->h, axes, keep, true);
     pic_key_ = pk, pic_w_ = r->w, pic_h_ = r->h;
+    if (carry_view_ && q.preview_of == current_) magnify_carried(r->w, r->h);
     view_->canvas->set_contours({}, {});
     view_->canvas->set_prepared(r->prep);
     view_->canvas->set_arrows(std::nullopt);
@@ -3580,18 +3999,14 @@ void ExploreControls::grid_preview_drawn(std::shared_ptr<MapResult> r) {
     view_->canvas->set_critical(std::nullopt);
     view_->canvas->set_flow(std::nullopt);
     contour_count_->clear();
-    auto [label, bar] = map_labels(*r);
+    const std::string bar = map_labels(*r).second;
     const bool log = q.log;
-    view_->colorbar->set(ex::lut(q.cmap), r->lo, r->hi, qs(screen_bar_label(bar, log)), log, r->nodata);
-    const double cell = cell_mpc(o);
-    const double lo = o.box ? o.lo()[size_t(q.axis)] : 0.0;
-    char b[160];
-    std::snprintf(b, sizeof b, "%c = %.2f %s", "xyz"[q.axis], lo + (double(full.index) + 0.5) * cell,
-                  o.box ? "Mpc" : "cells");
-    position_->setText(qs(b));
-    const std::string cn = std::to_string(c.n), on = std::to_string(o.n);
-    view_->title->setText(qs("<b>" + label + "</b> · " + b + " · <i>coarse " + cn + "³ preview while the full grid is read</i>"));
-    view_->readout->setText(qs("coarse " + cn + "³ preview: values, Save and zoom once the full " + on + "³ plane is read"));
+    view_->colorbar->set(q.cmap, r->lo, r->hi, qs(screen_bar_label(bar, log)), log, r->nodata);
+    MapResult whole;                             // (the map it stands in for)
+    whole.req = full;
+    whole.shown_field = r->shown_field;
+    view_->title->setText(qs(map_title(whole, true) + " · <i>coarse preview</i>"));
+    view_->readout->setText(" ");
 }
 
 // a stack's quick preview in: the picture and where it is; values, Save and zoom wait for the full plane
@@ -3625,22 +4040,18 @@ void ExploreControls::preview_drawn(std::shared_ptr<MapResult> r, uint64_t) {
     view_->canvas->set_critical(std::nullopt);
     view_->canvas->set_flow(std::nullopt);
     contour_count_->clear();
-    auto [label, bar] = map_labels(*r);
+    const std::string bar = map_labels(*r).second;
     const bool log = r->req.log;
-    view_->colorbar->set(ex::lut(r->req.cmap), r->lo, r->hi, qs(screen_bar_label(bar, log)), log, r->nodata);
-    char b[96];
-    std::snprintf(b, sizeof b, "%c = %.2f Mpc", "xyz"[g.axis], g.center);
-    position_->setText(qs(b));
-    view_->title->setText(qs("<b>" + label + "</b> · " + ex::hires_where(g) + " · <i>quick " + std::to_string(r->w) +
-                             "×" + std::to_string(r->h) + " preview while the full slice is made</i>"));
-    view_->readout->setText("quick preview: values, Save and zoom once the full slice is in");
+    view_->colorbar->set(r->req.cmap, r->lo, r->hi, qs(screen_bar_label(bar, log)), log, r->nodata);
+    view_->title->setText(qs(map_title(*r, true) + " · <i>coarse preview</i>"));
+    view_->readout->setText(" ");
 }
 
 void ExploreControls::show_lines(const MapResult& r) {
     view_->canvas->set_contours(r.layers, r.labels);
     view_->canvas->set_prepared(r.prep);
     if (r.lines)
-        contour_count_->setText(QString::number(r.lines->levels.size()) + " lines");
+        contour_count_->setText(QString::number(r.lines->levels.size()) + (r.lines->levels.size() == 1 ? " line" : " lines"));
     else if (r.contours_pending)
         contour_count_->setText("tracing…");
     else
@@ -3650,14 +4061,14 @@ void ExploreControls::show_lines(const MapResult& r) {
 // the contour lines of the map shown, traced after it (MapWorker): onto the canvas and the colour bar's marks
 void ExploreControls::lines_drawn(std::shared_ptr<MapResult> r, uint64_t serial) {
     (void)serial;
-    if (r != shown_ || grid_->shown()) return;     // another map (or the figure grid) on the screen by now
+    if (r != shown_ || grid_->shown() || v3d_->shown()) return;    // another picture on the screen by now
     show_lines(*r);
     lines_count_++;
     if (r->contours_pending && !first_look_) first_look_ = std::chrono::steady_clock::now();     // (the quick lines)
     if (lines_stale_) lines_timer_->start(0);      // (the view has moved on since: the lines of what it shows now)
-    auto [label, bar] = map_labels(*r);
-    const bool log = r->req.log && !r->compared;
-    view_->colorbar->set(ex::lut(r->compared ? "RdBu_r" : r->req.cmap), r->lo, r->hi, qs(screen_bar_label(bar, log)), log,
+    const std::string bar = map_labels(*r).second;
+    const bool log = r->log_scale;
+    view_->colorbar->set(map_colours(*r), r->lo, r->hi, qs(screen_bar_label(bar, log)), log,
                          r->nodata, r->marks);
 }
 
@@ -3666,7 +4077,7 @@ bool ExploreControls::lines_pending() const { return shown_ && shown_->contours_
 // the map shown with its contour lines still to come, as a saved figure or a test needs them: traced here, now
 void ExploreControls::finish_lines() {
     if (grid_->shown()) grid_->finish_lines();
-    if (!shown_ || !shown_->contours_pending) return;
+    if (!shown_ || !shown_->contours_pending || v3d_->shown()) return;
     // the worker traces them when no newer map was asked for: its lines waited for, not traced a second time here
     QElapsedTimer t;
     t.start();
@@ -3687,7 +4098,7 @@ void ExploreControls::drawn(std::shared_ptr<MapResult> r, uint64_t serial) {
     drawn_serial_ = serial;
     provisional_ = false;
     if (drawn_serial_ == serial_) view_->busy->hide();
-    if (grid_->shown()) return;           // a map in flight when the grid was shown: the grid keeps the picture
+    if (grid_->shown() || v3d_->shown()) return;   // a map in flight when the grid or 3D was shown: they keep the picture
     const bool stack = ex::is_stack(r->req.hires) && r->req.stack_index >= 0;
     if (serial < serial_ && (stack ? !stack_draws(r->req, true) : previewing_))
         return;                           // the preview of a newer plane (or one nearer it) stays
@@ -3711,12 +4122,8 @@ void ExploreControls::drawn(std::shared_ptr<MapResult> r, uint64_t serial) {
     }
     ranges_ahead(r->req, r->provisional);
     if (!r->provisional) overlays_ahead_->start(2000);
-    // a z-slice that had to read a whole grid file: once per output, how to spare it (the Runs tab's copies)
-    for (const auto& root : ex::take_whole_reads())
-        if (r->req.out && root == r->req.out->root && copies_tipped_.insert(root).second && status)
-            status("This z-slice read the whole grid file (" + fs::path(root).filename().generic_string() +
-                   " has no fast-read copy): the Runs tab's Make fast-read copies makes later z-slices a few short "
-                   "reads.");
+    for (const auto& root : ex::take_whole_reads()) slow_outputs_.insert(root);
+    copies_sync();
     const std::string pk = pic_key(*r);
     const bool keep_view = (shown_ || was_preview) && pk == pic_key_ && ((pic_w_ == r->w && pic_h_ == r->h) || was_preview);
     pic_key_ = pk, pic_w_ = r->w, pic_h_ = r->h;
@@ -3756,17 +4163,8 @@ void ExploreControls::drawn(std::shared_ptr<MapResult> r, uint64_t serial) {
     }
     if (!before) view_->canvas->set_image(r->rgb, r->w, r->h, axes, keep_view, true);
     drawn_count_++;
-    if (carry_view_ && r->req.out == current_ && !r->req.zoom && !r->hires) {    // a carried zoom window: magnified
-        const auto f = *carry_view_;
-        carry_view_.reset();
-        if (f[2] > f[0] && f[3] > f[1]) {
-            const std::string note = carried_note_;    // (the view's own change clears it: put back below)
-            view_->canvas->zoom_to(f[0] * r->w, f[1] * r->h, f[2] * r->w, f[3] * r->h);
-            carried_frac_ = view_->canvas->view();
-            carried_note_ = note;
-            view_note();
-        }
-    }
+    if (carry_view_ && r->req.out == current_ && !r->req.zoom && !r->hires)      // a carried zoom window
+        magnify_carried(r->w, r->h);
     // the contour lines (made by the worker; or still to come: lines_drawn) and, where they fit the canvas still, the
     // picture shrunk and the lines stroked there
     if (before) view_->canvas->set_prepared(r->prep);
@@ -3778,67 +4176,46 @@ void ExploreControls::drawn(std::shared_ptr<MapResult> r, uint64_t serial) {
         a.spacing = r->arrows->spacing;
         a.key_speed = r->arrows->key_speed;
         a.key_length = r->arrows->key_length;
+        a.unit = qs(ex::field_unit(r->req.field));
         view_->canvas->set_arrows(a);
     } else {
         view_->canvas->set_arrows(std::nullopt);
     }
     voids_redraw();
-    auto [label, bar] = map_labels(*r);
-    const bool log = r->req.log && !r->compared;
-    view_->colorbar->set(ex::lut(r->compared ? "RdBu_r" : r->req.cmap), r->lo, r->hi, qs(screen_bar_label(bar, log)), log,
+    const std::string bar = map_labels(*r).second;
+    const bool log = r->log_scale;
+    view_->colorbar->set(map_colours(*r), r->lo, r->hi, qs(screen_bar_label(bar, log)), log,
                          r->nodata, marks);
+    range_first();
+    range_boxes();
     if (hover_x_ >= 0) hover(hover_x_, hover_y_);      // the readout of the new map where the mouse is
-    else if (was_preview) view_->readout->setText(" ");  // (the preview's note goes with it)
-    // the title: the field and where the slice lies
-    std::string where;
-    if (o.dim == 3) {
-        const double cell = cell_mpc(o);
-        const double lo = o.box ? o.lo()[size_t(r->req.axis)] : 0.0;
-        char b[160];
-        const char an = "xyz"[r->req.axis];
-        if (r->req.thickness > 1 && !r->compared) {
-            const int64_t a0 = r->req.index - (r->req.thickness - 1) / 2;
-            std::snprintf(b, sizeof b, "%c = %.2f – %.2f %s (%lld cells)", an, lo + double(a0) * cell,
-                          lo + double(a0 + r->req.thickness) * cell, o.box ? "Mpc" : "cells", (long long)r->req.thickness);
-        } else {
-            std::snprintf(b, sizeof b, "%c = %.2f %s", an, lo + (double(r->req.index) + 0.5) * cell, o.box ? "Mpc" : "cells");
-        }
-        where = b;
-    }
-    if (r->hires) {
-        char b[96];
-        std::snprintf(b, sizeof b, "%c = %.2f Mpc", "xyz"[r->hires->axis], r->hires->center);
-        where = b;
-    }
-    position_->setText(qs(where));
-    std::string title = "<b>" + label + "</b>" + (where.empty() ? "" : " · " + where);
-    if (r->hires) title = "<b>" + label + "</b> · " + ex::hires_where(*r->hires);
-    if (const auto& z = r->req.zoom)
-        title = "<b>" + label + "</b> · " + (z->exact ? "exact zoom " : "zoom ") + std::to_string(r->w) + " × " +
-                std::to_string(r->h) + " on " + z->where() + (where.empty() ? "" : " · " + where);
-    if (r->req.zoom && !r->req.zoom_stretch && !r->req.fixed)
-        title += " · <span style='color:gray'>colours: the map's range</span>";
-    else if (!r->range_note.empty()) title += " · <span style='color:gray'>colours: " + r->range_note + "</span>";
-    else if (r->cube_range) title += " · <span style='color:gray'>colours: the whole cube's range</span>";
+    std::string title = map_title(*r, true);
+    // where the colours do not follow the Range setting
+    if (!r->range_note.empty()) title += " · <span style='color:gray'>colours: " + r->range_note + "</span>";
+    else if (r->req.range_mode == "cube" && !r->cube_range && !r->req.fixed && !r->req.zoom)
+        title += " · <span style='color:gray'>colours: this slice's range</span>";
     if (!r->note.empty()) title += " · <span style='color:gray'>" + r->note + "</span>";
     view_->title->setText(qs(title));
     const auto v = view_->canvas->view();
     view_last_ = {v[0], v[1], v[2], v[3]};
+    if (!carry_view_ && !view_->canvas->view_zoomed()) view_note();     // (a new picture shown whole)
 }
 
-void ExploreControls::failed(const std::string& why, uint64_t serial) {
+void ExploreControls::failed(const std::string& why, bool no_columns, uint64_t serial) {
     if (serial < drawn_serial_) return;
     drawn_serial_ = serial;
     if (serial == serial_) view_->busy->hide();
     shown_.reset();
     previewing_ = false;
     pic_key_.clear();
+    if (!grid_->shown() && !v3d_->shown()) view_->title->setText(qs(asked_title()));
+    view_->readout->setText(" ");
     view_->canvas->clear(qs(why));
     view_->colorbar->clear();
     if (status) status(why);
     // a cut that needs the stack's column copy: the button that queues it (choice 43)
     const std::string data = hires_data();
-    if (ex::is_stack(data) && why.find("without its column copy") != std::string::npos) {
+    if (ex::is_stack(data) && no_columns) {
         columns_for_ = data.substr(std::string(ex::kStackPrefix).size());
         columns_btn_->setVisible(bool(queue_job));
     }
@@ -3846,7 +4223,6 @@ void ExploreControls::failed(const std::string& why, uint64_t serial) {
 
 void ExploreControls::hover(int x, int y) {
     hover_x_ = x, hover_y_ = y;
-    if (previewing_ && !shown_) return;          // (a stack's quick preview: its line stays)
     const int64_t n1 = shown_ ? shown_->plane.n1 : 0;
     if (!shown_ || grid_->shown() || x < 0 || y < 0 || x >= shown_->plane.n0 || y >= n1) {
         view_->readout->setText(" ");
@@ -3865,12 +4241,13 @@ void ExploreControls::hover(int x, int y) {
     const double cell1 = r.cell1 > 0 ? r.cell1 : r.cell;
     if (r.hires) lo0 = r.hires->e0[0], lo1 = r.hires->e1[0], rest[0] = r.hires->rest[0], rest[1] = r.hires->rest[1];
     char b[256];
-    const bool none = !std::isfinite(v) || (r.req.log && !r.compared && !(v > 0));
+    const bool none = !std::isfinite(v) || (r.log_scale && !(v > 0));
+    const bool named = ex::is_class_part(r.req.component) && r.shown_field == r.req.field && !r.compared;
     std::snprintf(b, sizeof b, "%c = %.3f, %c = %.3f %s", "xyz"[rest[0]], lo0 + (double(i) + 0.5) * r.cell,
                   "xyz"[rest[1]], lo1 + (double(j) + 0.5) * cell1, o.box ? "Mpc" : "cells");
     std::string t = b;
     if (r.hires) {
-        std::snprintf(b, sizeof b, "   ·   %s (%lld, %lld)", r.hires->stack.empty() ? "hi-res point" : "stack cell",
+        std::snprintf(b, sizeof b, "   ·   %s (%lld, %lld)", r.hires->stack.empty() ? "hi-res pixel" : "stack cell",
                       (long long)i, (long long)j);
         t += b;
     } else if (r.plane.n0 == o.n && n1 == o.n && !r.req.zoom) {  // the output's own cells (not a coarser map, nor a zoom)
@@ -3880,7 +4257,8 @@ void ExploreControls::hover(int x, int y) {
                       o.dim == 3 ? (", " + std::to_string(ijk[2]) + ")").c_str() : ")");
         t += b;
     }
-    t += "   ·   " + (none ? std::string("no value") : QString::number(v, 'g', 5).toStdString());
+    t += "   ·   " + (named ? ex::class_words(v, r.req.component, o.dim)
+                      : none ? std::string("no value") : QString::number(v, 'g', 5).toStdString());
     // the void and the critical point under the mouse (image pixel centres, as the overlays are drawn)
     const auto mp = to_map_px(x + 0.5, y + 0.5);
     for (const std::string& extra : {voids_->hover_text(mp[0], mp[1]), crit_->hover_text(mp[0], mp[1])})
@@ -3907,8 +4285,7 @@ void ExploreControls::server_click(int x, int y) {
     std::vector<double> pt(size_t(o->dim));
     if (o->dim == 3) {
         pt[size_t(r.req.axis)] = r.hires ? r.hires->center      // the hi-res plane's own position
-                                         : o->lo()[size_t(r.req.axis)] + (double(r.req.index) + 0.5) *
-                                                                             o->length()[size_t(r.req.axis)] / double(o->n);
+                                         : slice_centre(r);
         pt[size_t(rest[0])] = lo0 + (double(i) + 0.5) * r.cell;
         pt[size_t(rest[1])] = lo1 + (double(j) + 0.5) * cell1;
     } else {
@@ -3916,20 +4293,26 @@ void ExploreControls::server_click(int x, int y) {
     }
     std::string what;
     if (r.hires) {
-        what = std::string(r.hires->stack.empty() ? "hi-res point" : "stack cell") + " (" + std::to_string(i) + ", " +
+        what = std::string(r.hires->stack.empty() ? "hi-res pixel" : "stack cell") + " (" + std::to_string(i) + ", " +
                std::to_string(j) + ")";
     } else if (r.req.zoom) {
-        what = "zoom point (" + std::to_string(i) + ", " + std::to_string(j) + ")";
+        what = std::string(r.req.zoom->exact ? "zoom cell" : "zoom pixel") + " (" + std::to_string(i) + ", " + std::to_string(j) + ")";
     } else {
         int64_t ijk[3] = {i, j, 0};
-        if (o->dim == 3) ijk[r.req.axis] = r.req.index, ijk[rest[0]] = i, ijk[rest[1]] = j;
+        if (o->dim == 3) ijk[r.req.axis] = r.req.index * slab_grid(r) / o->n, ijk[rest[0]] = i, ijk[rest[1]] = j;
         what = "cell (" + std::to_string(ijk[0]) + ", " + std::to_string(ijk[1]) +
                (o->dim == 3 ? ", " + std::to_string(ijk[2]) : std::string()) + ")";
     }
-    const std::string val = QString::number(v, 'g', 5).toStdString();
-    auto ask = [this, pt] {
-        view_->answer->setText("asking…");
-        server_->query(pt, [this, pt](std::shared_ptr<PointFields> f) { answered(pt, f); });
+    const std::string val = ex::is_class_part(r.req.component) && r.shown_field == r.req.field && !r.compared
+                                ? ex::class_words(v, r.req.component, o->dim) : QString::number(v, 'g', 5).toStdString();
+    const uint64_t asked = ++asked_;
+    auto ask = [this, pt, asked] {
+        if (asked != asked_) return;
+        answering_ = true;
+        view_->answer->setText("Reading the streams…");
+        server_->query(pt, [this, pt, asked](std::shared_ptr<PointFields> f) {
+            if (asked == asked_) answered(pt, f);
+        });
     };
     if (server_->running_for(o.get())) {
         ask();
@@ -3937,25 +4320,41 @@ void ExploreControls::server_click(int x, int y) {
     }
     view_->streams->setRowCount(0);
     if (server_->load_then(o, ask)) {
-        view_->answer->setText(qs("<b>" + what + "</b>: " + val + ". Loading the tessellation for the streams at this "
-                                  "point…"));
+        view_->answer->setText(qs("<b>" + what + "</b>: " + val + ". Loading the tessellation…"));
         return;
     }
     const std::string why = server_->why_not(*o);
+    server_->open_group();
     view_->answer->setText(qs("<b>" + what + "</b>: " + val + ". " +
                               (!why.empty() ? "No streams here: " + why
-                                            : std::string("The streams at this point need the tessellation: Build "
-                                                          "tessellation (Zoom tab, Source), once."))));
+                                            : "Streams at a point need the tessellation: " + server_->to_do(*o) + " it on the Zoom tab")));
+}
+
+// the answer under the map belongs to the output and the plane it was asked on: at another place it goes
+void ExploreControls::answer_at(const std::string& place) {
+    if (place == answer_place_) return;
+    answer_place_ = place;
+    drop_answer();
+}
+
+void ExploreControls::drop_answer() {
+    asked_++;
+    answering_ = false;
+    view_->answer->clear();
+    view_->streams->setRowCount(0);
+    view_->streams->setVisible(server_->phase() == "running" && !v3d_->shown());
 }
 
 void ExploreControls::answered(std::vector<double> x, std::shared_ptr<PointFields> f) {
+    answering_ = false;
     const ex::ClickAnswer a = ex::click_answer(x, *f);
-    view_->answer->setText(qs(a.title));
+    const bool other_cells = current_ && !ex::lattice_elements(*current_).empty();
+    view_->answer->setText(qs(a.title + (other_cells ? " · from Delaunay cells" : "")));
     auto* t = view_->streams;
     t->setRowCount(0);
     for (size_t k = 0; k < a.rows.size(); k++) {
         t->insertRow(int(k));
-        for (int c = 0; c < 6; c++) t->setItem(int(k), c, new QTableWidgetItem(qs(a.rows[k][size_t(c)])));
+        for (int c = 0; c < t->columnCount(); c++) t->setItem(int(k), c, new QTableWidgetItem(qs(a.rows[k][size_t(c)])));
     }
     t->setVisible(server_->phase() == "running" || t->rowCount() > 0);
 }
@@ -4000,7 +4399,7 @@ void ExploreControls::dragged(double x0, double y0, double x1, double y1) {
         return;
     }
     if (kind == "exact" && grid_->zoom_exact_running()) {
-        zoom_->set_state("a nested zoom square's exact run is going (Compare tab): wait for it, or Cancel it there");
+        zoom_->set_state("A nested zoom is running: wait, or cancel it on the Compare tab");
         return;
     }
     const MapResult& r = *shown_;
@@ -4041,7 +4440,7 @@ void ExploreControls::dragged(double x0, double y0, double x1, double y1) {
     // choice 32: the colours of the map as it is drawn (a deeper zoom keeps the first one's)
     std::optional<ZoomColours> colours;
     if (r.req.zoom && r.req.zoom->colours) colours = r.req.zoom->colours;
-    else if (!r.req.zoom && !r.compared) colours = ZoomColours{r.req.field, r.req.component, r.req.log, {r.lo, r.hi}};
+    else if (!r.req.zoom && !r.compared) colours = colours_of(r);
     zoom_->dragged(r.req.out, z, colours);
 }
 
@@ -4052,7 +4451,7 @@ void ExploreControls::hires_dragged(const MapResult& r, double x0, double y0, do
     const ex::OutputSet& o = *r.req.out;
     const ex::HiresGeom& g = *r.hires;
     if (o.dim != 3 || g.axis < 0 || g.axis > 2 || r.compared) {
-        if (status) status("this hi-res slice cannot be zoomed: magnify it ('Magnify')");
+        if (status) status("This slice can only be magnified: choose Magnify");
         return;
     }
     const int64_t w = r.w, h = r.h;
@@ -4074,7 +4473,7 @@ void ExploreControls::hires_dragged(const MapResult& r, double x0, double y0, do
     z.a0 = {g.e0[0] + double(c0) / double(w) * s0, g.e0[0] + double(c1 + 1) / double(w) * s0};
     z.a1 = {g.e1[0] + double(k0) / double(h) * s1, g.e1[0] + double(k1 + 1) / double(h) * s1};
     const int side = int(std::min<int64_t>(ex::kHiresMaxSide, std::max(g.n0, g.n1)));
-    std::optional<ZoomColours> colours = ZoomColours{r.req.field, r.req.component, r.req.log, {r.lo, r.hi}};
+    const std::optional<ZoomColours> colours = colours_of(r);
     const std::shared_ptr<const ex::OutputSet> out = r.req.out;     // ('r' may be replaced as the controls change)
     // the controls on the grid slice holding the plane (the zoom is shown only for the slice it was dragged on)
     if (hires_->currentIndex() != 0) hires_->setCurrentIndex(0);
@@ -4086,43 +4485,71 @@ void ExploreControls::hires_dragged(const MapResult& r, double x0, double y0, do
 
 void ExploreControls::zoom_back() {
     if (view_->canvas->view_back()) return;
-    if (zoom_->back()) return;
-    zoom_out();
+    if (!grid_->shown() && zoom_->back()) return;
+    whole_slice();
 }
 
-void ExploreControls::zoom_out() {
+bool ExploreControls::zoomed_in() const {
+    return !v3d_->shown() && (view_->canvas->view_zoomed() || (zoom_->shown() && !grid_->shown()));
+}
+
+void ExploreControls::whole_slice() {
     view_->canvas->reset_view();
+    if (grid_->shown()) return;                  // (the map's own zoom stays behind the figure grid)
+    drop_kept_zoom();
+    if (!zoom_->carrying()) zoom_->cancel();     // (one on its way: it would come back into view)
     zoom_->clear();
     view_note();
 }
 
+void ExploreControls::zoom_buttons() {
+    const bool whole = zoomed_in();
+    zoom_->set_buttons(whole || view_->canvas->has_view_back(), whole);
+}
+
 void ExploreControls::view_note() {
     auto* c = view_->canvas;
-    zoom_->set_buttons(c->view_zoomed(), c->has_view_back());
+    zoom_buttons();
+    const auto v = c->view();
+    if (!carried_note_.empty() && !zoom_->shown()) {
+        if (v == carried_frac_) {                // a window carried from the last output or slice: its own line
+            zoom_->set_view_note(carried_note_, true);
+            return;
+        }
+        zoom_follow_->stop();                    // (the view has moved on)
+        zoom_->drop_carried();
+        if (kept_zoom_ && kept_zoom_->from.empty()) kept_zoom_.reset(), carry_view_.reset();
+    }
+    carried_note_.clear();
     if (!c->view_zoomed() || !shown_) {
         zoom_->set_view_note("");
         return;
     }
-    const auto v = c->view();
     char b[256];
-    std::snprintf(b, sizeof b, "magnified ×%.1f (nothing evaluated again; Back or Zoom out to return)",
-                  1.0 / std::max(v[2] - v[0], v[3] - v[1]));
-    if (!carried_note_.empty() && v == carried_frac_) {      // a window carried from the last output: its own line
-        zoom_->set_view_note(carried_note_);
-        return;
-    }
-    carried_note_.clear();
+    std::snprintf(b, sizeof b, "Magnified ×%.1f", 1.0 / std::max(v[2] - v[0], v[3] - v[1]));
     zoom_->set_view_note(b);
 }
 
+bool ExploreControls::can_step_slice(int delta) const {
+    return current_ && current_->dim == 3 && index_->isEnabled() &&
+           (delta < 0 ? index_->value() > 0 : index_->value() < index_->maximum());
+}
+
+bool ExploreControls::can_step_field(int delta) const {
+    const int i = field_->currentIndex() + delta;
+    return field_->isEnabled() && field_->currentIndex() >= 0 && i >= 0 && i < field_->count();
+}
+
+bool ExploreControls::can_magnify() const { return shown_ && !grid_->shown() && !v3d_->shown(); }
+
+bool ExploreControls::can_zoom_out() const { return can_magnify() && view_->canvas->view_zoomed(); }
+
 void ExploreControls::step_slice(int delta) {
-    if (current_ && current_->dim == 3 && index_->isEnabled())
-        index_->setValue(std::clamp(index_->value() + delta, 0, index_->maximum()));
+    if (can_step_slice(delta)) index_->setValue(std::clamp(index_->value() + delta, 0, index_->maximum()));
 }
 
 void ExploreControls::step_field(int delta) {
-    const int i = field_->currentIndex() + delta;
-    if (i >= 0 && i < field_->count()) field_->setCurrentIndex(i);
+    if (can_step_field(delta)) field_->setCurrentIndex(field_->currentIndex() + delta);
 }
 
 QWidget* ExploreControls::widget(const std::string& name) const {
@@ -4133,10 +4560,12 @@ QWidget* ExploreControls::widget(const std::string& name) const {
         {"sim", sim_},         {"snap", snap_},         {"prefix", prefix_},       {"field", field_},
         {"component", component_}, {"vectors", vectors_}, {"axis", axis_},       {"index", index_},
         {"thickness", thickness_}, {"cmap", cmap_},       {"log", log_},           {"range_mode", range_mode_},
-        {"clip", clip_},       {"fixed", fixed_},       {"vmin", vmin_},           {"vmax", vmax_},
+        {"clip", clip_},       {"vmin", vmin_},         {"vmax", vmax_},
+        {"take_range", take_range_},
         {"smooth", smooth_},   {"smooth3d", smooth3d_}, {"ps_gradient", ps_gradient_}, {"contours", contours_},
         {"detail", detail_},   {"compare", compare_},   {"compare_mode", compare_mode_},
-        {"hires", hires_},     {"hires_central", hires_central_}, {"columns", columns_btn_}};
+        {"hires", hires_},     {"hires_central", hires_central_}, {"columns", columns_btn_},
+        {"copies", copies_btn_}};
     auto it = w.find(name);
     if (it != w.end()) return it->second;
     if (QWidget* v = voids_->widget(name)) return v;
@@ -4164,7 +4593,7 @@ bool ExploreControls::wait_drawn(int ms) {
     t.start();
     QTimer tick;                        // (woken by the next event, a worker's result, or this at the latest: a state
     tick.start(5);                      // that changes without one)
-    while (drawn_serial_ < serial_ || provisional_ || render_pending_ || lines_stale_ || voids_->searching() || crit_->searching() ||
+    while (drawn_serial_ < serial_ || zoom_follow_->isActive() || zoom_->carrying() || provisional_ || render_pending_ || lines_stale_ || voids_->searching() || crit_->searching() ||
            flow_->busy() || grid_->busy() || grid_->zoom_busy() || drawer_->busy()) {
         if (t.elapsed() > ms) return false;
         QApplication::processEvents(ms > 0 ? QEventLoop::WaitForMoreEvents : QEventLoop::AllEvents);
@@ -4177,10 +4606,11 @@ bool ExploreControls::wait_drawn(int ms) {
 namespace {
 // explore.py state(): kept for every output, and kept with its output (the voids' tick last: its catalogue is asked
 // for once, at the remembered smoothing)
-const char* const kStateEvery[] = {"ps_gradient", "smooth3d", "contours", "detail", "void_shape"};
-const char* const kStateOutput[] = {"field",     "component", "axis",      "index",      "thickness",
-                                    "vmin",      "vmax",      "fixed",     "void_sigma", "void_rmin",
-                                    "void_rmax", "void_depth", "void_dashed", "voids"};
+const char* const kStateEvery[] = {"clip",     "smooth",   "smooth3d", "ps_gradient", "vectors",
+                                   "contours", "detail",   "compare_mode", "void_shape"};
+const char* const kStateOutput[] = {"field",      "component",  "hires",     "hires_central", "axis",
+                                    "index",      "thickness",  "compare",   "void_sigma",    "void_rmin",
+                                    "void_rmax",  "void_depth", "voids"};
 
 json::value value_of(const QWidget* w) {
     if (const auto* c = qobject_cast<const QComboBox*>(w)) {
@@ -4233,34 +4663,128 @@ void set_value(QWidget* w, const json::value& v) {
 }  // namespace
 
 json::object ExploreControls::state() const {
-    json::object d;
-    d["root"] = current_ ? current_->root : std::string();
-    json::array opened;                           // (Open Output…: listed again in the next session)
-    for (const auto& r : opened_) opened.emplace_back(r);
-    d["opened"] = opened;
-    d["page"] = ss(pages_->tabText(pages_->currentIndex()));
+    json::object d = current_ ? json::object() : unshown_;
+    if (current_) {
+        d["root"] = current_->root;
+        json::array opened;                       // (Open Output…: listed again in the next session)
+        for (const auto& r : opened_) opened.emplace_back(r);
+        d["opened"] = opened;
+        d["critical"] = crit_->state();
+        d["flow"] = flow_->state();
+        d["grid_rows"] = grid_->rows();
+        for (const char* k : kStateOutput)
+            if (const QWidget* w = widget(k)) d[k] = value_of(w);
+        if (!component_kept_.isEmpty()) d["component"] = ss(component_kept_);
+    }
+    d["page"] = ss(pages_->currentWidget()->objectName());
     for (const char* k : kStateEvery)
         if (const QWidget* w = widget(k)) d[k] = value_of(w);
-    for (const char* k : kStateOutput)
-        if (const QWidget* w = widget(k)) d[k] = value_of(w);
+    std::map<std::string, Look> looks = looks_;
+    keep_look(looks);
+    json::object lk;                              // the colours and scale picked, by field
+    for (const auto& [k, l] : looks) lk[k] = json::object{{"cmap", l.cmap}, {"log", l.log}};
+    d["looks"] = lk;
+    d["range_mode"] = auto_range_;
+    std::map<std::string, FixedRange> fixed = fixed_kept_;
+    fixed[fixed_of_] = {range_fixed(), vmin_->text(), vmax_->text()};
+    json::object ranges;                          // the fixed ranges, by field
+    for (const auto& [k, f] : fixed)
+        if (!k.empty() && (f.on || !f.lo.isEmpty() || !f.hi.isEmpty()))
+            ranges[k] = json::object{{"on", f.on}, {"min", ss(f.lo)}, {"max", ss(f.hi)}};
+    d["ranges"] = ranges;
     for (const auto& [k, v] : v3d_->state()) d[k] = v;
+    d["tessellation"] = server_->state();
+    d["zoom"] = zoom_->state();
+    d["grid"] = grid_->state();
     return d;
 }
 
 bool ExploreControls::restore_state(const json::object& d) {
+    auto read_range = [](const json::object& o, const char* on, const char* lo, const char* hi) {
+        auto text = [&](const char* k) {
+            const json::value* v = o.if_contains(k);
+            return v && v->is_string() ? qs(std::string(v->as_string())) : QString();
+        };
+        const json::value* v = o.if_contains(on);
+        return FixedRange{v && v->is_bool() && v->as_bool(), text(lo), text(hi)};
+    };
+    if (const json::value* v = d.if_contains("looks"); v && v->is_object()) {
+        looks_.clear();
+        for (const auto& [k, f] : v->as_object()) {
+            if (!f.is_object()) continue;
+            const json::value *c = f.as_object().if_contains("cmap"), *l = f.as_object().if_contains("log");
+            if (c && c->is_string() && l && l->is_bool() && cmap_->findData(qs(std::string(c->as_string()))) >= 0)
+                looks_[std::string(k)] = {std::string(c->as_string()), l->as_bool()};
+        }
+        look_of_.clear();                         // (the field's shown, taken afresh)
+        take_look();
+    }
+    if (const json::value* v = d.if_contains("range_mode"); v && v->is_string() && (*v == "cube" || *v == "slice")) {
+        auto_range_ = std::string(v->as_string());
+        if (!range_fixed()) range_mode_->setCurrentIndex(range_mode_->findData(qs(auto_range_)));
+    }
+    if (const json::value* v = d.if_contains("ranges"); v && v->is_object()) {
+        fixed_kept_.clear();
+        for (const auto& [k, f] : v->as_object())
+            if (f.is_object()) fixed_kept_[std::string(k)] = read_range(f.as_object(), "on", "min", "max");
+        fixed_of_.clear();                        // (the boxes: the field's shown, taken afresh)
+        show_fixed("");
+    }
     v3d_->restore_state(d);
+    if (const json::value* t = d.if_contains("tessellation"); t && t->is_object()) server_->restore_state(t->as_object());
+    v3d_->sync();                                 // (the initial conditions a preset needs)
+    if (const json::value* z = d.if_contains("zoom"); z && z->is_object()) zoom_->restore_state(z->as_object());
+    if (const json::value* g = d.if_contains("grid"); g && g->is_object()) grid_->restore_state(g->as_object());
     for (const char* k : kStateEvery)
-        if (const json::value* v = d.if_contains(k))
-            if (QWidget* w = widget(k)) set_value(w, *v);
+        if (const json::value* v = d.if_contains(k)) {
+            QWidget* w = widget(k);
+            if (auto* b = qobject_cast<QCheckBox*>(w); b && v->is_bool()) b->setChecked(v->as_bool());    // (greyed ones too)
+            else if (w) set_value(w, *v);
+        }
     if (const json::value* p = d.if_contains("page"); p && p->is_string())
         for (int i = 0; i < pages_->count(); i++)
-            if (pages_->tabText(i) == QString::fromStdString(std::string(p->as_string()))) pages_->setCurrentIndex(i);
+            if (pages_->widget(i)->objectName() == qs(std::string(p->as_string())).toLower()) pages_->setCurrentIndex(i);
     const json::value* root = d.if_contains("root");
+    auto overlays = [&](bool shown) {             // (whether they are shown: with the output they were shown on)
+        if (const json::value* v = d.if_contains("critical"); v && v->is_object()) crit_->restore_state(v->as_object(), shown);
+        if (const json::value* v = d.if_contains("flow"); v && v->is_object()) flow_->restore_state(v->as_object(), shown);
+    };
+    overlays(false);
+    if (const json::value* v = d.if_contains("grid_rows"); v && v->is_array()) grid_->restore_rows(v->as_array());
+    if (!current_) unshown_ = d;
     if (!current_ || !root || !root->is_string() || std::string(root->as_string()) != current_->root) return false;
-    for (const char* k : kStateOutput)
+    const json::value* hires = d.if_contains("hires");
+    for (const char* k : kStateOutput) {
+        if (std::string(k) == "index" && hires && hires->is_string() && hires_data() != std::string(hires->as_string()))
+            continue;                             // (a cell of a hi-res slice that has gone)
         if (const json::value* v = d.if_contains(k))
             if (QWidget* w = widget(k)) set_value(w, *v);
+    }
+    if (d.contains("fixed")) {                    // (as older versions kept it: the field's only)
+        show_fixed("");
+        fixed_kept_[fixed_of_] = read_range(d, "fixed", "vmin", "vmax");
+        fixed_of_.clear();
+        render();
+    }
+    voids_->restore_old(d);
+    overlays(true);
     return true;
+}
+
+// The page's controls that lie on another one (rows of a form that fell together)
+static json::array covered(const QWidget* page) {
+    std::vector<std::pair<const QWidget*, QRect>> on;
+    for (const QWidget* w : page->findChildren<QWidget*>())
+        if ((qobject_cast<const QComboBox*>(w) || qobject_cast<const QAbstractButton*>(w) || qobject_cast<const QAbstractSpinBox*>(w)) &&
+            w->isVisible())
+            on.emplace_back(w, QRect(w->mapTo(page, QPoint(0, 0)), w->size()));
+    json::array out;
+    for (size_t i = 0; i < on.size(); i++)
+        for (size_t k = 0; k < i; k++)
+            if (on[i].second.intersects(on[k].second) && !on[k].first->isAncestorOf(on[i].first) &&
+                !on[i].first->isAncestorOf(on[k].first))
+                out.emplace_back(ss(on[i].first->objectName()) + " on " + ss(on[k].first->objectName()));
+    return out;
 }
 
 json::object ExploreControls::dump() const {
@@ -4303,13 +4827,23 @@ json::object ExploreControls::dump() const {
         d["view"] = json::array{v[0], v[1], v[2], v[3]};
     }
     d["info"] = ss(info_->text());
-    d["position"] = ss(position_->text());
     d["slab_note"] = ss(slab_note_->text());
     d["smooth_note"] = ss(smooth_note_->text());
     d["title"] = ss(view_->title->text());
+    json::array bad;                              // the numbers shown red
+    if (range_fixed()) {
+        if (!vmin_->styleSheet().isEmpty()) bad.emplace_back("min");
+        if (!vmax_->styleSheet().isEmpty()) bad.emplace_back("max");
+    }
+    d["range"] = json::object{{"mode", ss(range_mode_->currentData().toString())}, {"min", ss(vmin_->text())},
+                              {"max", ss(vmax_->text())}, {"numbers", !vmin_->isHidden()}, {"clip", !clip_->isHidden()},
+                              {"bad", bad}};
     json::array fields;
     for (int i = 0; i < field_->count(); i++) fields.emplace_back(ss(field_->itemData(i).toString()));
     d["fields"] = fields;
+    json::array components;
+    for (int i = 0; i < component_->count(); i++) components.emplace_back(ss(component_->itemText(i)));
+    d["components"] = components;
     json::array cmp;
     for (int i = 1; i < compare_->count(); i++) cmp.emplace_back(ss(compare_->itemData(i).toString()));
     d["compare"] = cmp;
@@ -4339,12 +4873,32 @@ json::object ExploreControls::dump() const {
         }
         d["hires"] = h;
     }
+    json::object grey;                            // the controls greyed, with why
+    for (const auto& [k, w] : std::vector<std::pair<const char*, const QWidget*>>{
+             {"component", component_}, {"vectors", vectors_}, {"cmap", cmap_}, {"log", log_}, {"range_mode", range_mode_},
+             {"smooth", smooth_}, {"axis", axis_}, {"index", index_}, {"thickness", thickness_},
+             {"smooth3d", smooth3d_}, {"compare", compare_}, {"take_range", take_range_}, {"save_options", save_opts_btn_}})
+        if (!w->isEnabled()) grey[k] = ss(w->toolTip());
+    d["greyed"] = grey;
+    d["copies_button"] = copies_btn_->isHidden() ? json::value(nullptr) : json::value(ss(copies_btn_->text()));
+    json::array hidden;                           // the rows that would do nothing
+    if (component_->isHidden()) hidden.emplace_back("component");
+    if (ps_gradient_->isHidden()) hidden.emplace_back("ps_gradient");
+    if (compare_mode_->isHidden()) hidden.emplace_back("compare_mode");
+    d["hidden_rows"] = hidden;
+    d["covered"] = covered(pages_->currentWidget());
+    d["can"] = json::object{{"previous_slice", can_step_slice(-1)}, {"next_slice", can_step_slice(1)},
+                            {"previous_field", can_step_field(-1)}, {"next_field", can_step_field(1)},
+                            {"zoom_in", can_magnify()}, {"zoom_out", can_zoom_out()}, {"whole_slice", zoomed_in()},
+                            {"save", can_save()}, {"save_options", can_save_options()}};
     d["view3d"] = v3d_->dump();
     d["thickness_enabled"] = thickness_->isEnabled();
     d["contours_enabled"] = contours_->isEnabled();
     {
         json::object z{{"kind", zoom_->kind()}, {"res", zoom_->res()}, {"stretch", zoom_->stretch()},
-                       {"running", zoom_->running()}, {"state", zoom_->state_text()}};
+                       {"running", zoom_->running()}, {"state", zoom_->state_text()},
+                       {"back_levels", zoom_->back_levels()}, {"cancel", zoom_->widget("cancel")->isEnabled()},
+                       {"rows", !zoom_->widget("res")->isHidden() && !zoom_->widget("stretch")->isHidden()}};
         const auto v = view_->canvas->view();
         z["view"] = json::array{v[0], v[1], v[2], v[3]};
         if (const auto s = zoom_->shown()) {
@@ -4359,11 +4913,11 @@ json::object ExploreControls::dump() const {
         json::array rows;
         for (int k = 0; k < view_->streams->rowCount(); k++) {
             json::array row;
-            for (int c = 0; c < 6; c++) row.emplace_back(view_->streams->item(k, c) ? ss(view_->streams->item(k, c)->text()) : "");
+            for (int c = 0; c < view_->streams->columnCount(); c++) row.emplace_back(view_->streams->item(k, c) ? ss(view_->streams->item(k, c)->text()) : "");
             rows.push_back(row);
         }
-        d["server"] = json::object{{"phase", server_->phase()}, {"state", server_->state_text()},
-                                   {"button", server_->button_text()}, {"partitions", server_->n_partitions()},
+        d["server"] = json::object{{"phase", server_->phase()}, {"state", server_->state_text()}, {"open", server_->group_open()},
+                                   {"button", server_->button_text()}, {"snapshot", server_->snapshot_path()}, {"ics", server_->ics_text()}, {"partitions", server_->n_partitions()},
                                    {"answer", ss(view_->answer->text())}, {"streams", rows},
                                    {"streams_visible", !view_->streams->isHidden()}};
     }
@@ -4380,6 +4934,7 @@ json::object ExploreControls::dump() const {
     m["thickness"] = r.req.thickness;
     m["smooth_mpc"] = r.req.smooth_mpc;
     m["cmap"] = r.req.cmap;
+    m["smooth3d"] = r.req.smooth3d;
     m["log"] = r.req.log;
     m["range_mode"] = r.req.range_mode;
     m["cube_range"] = r.cube_range;
@@ -4437,11 +4992,10 @@ GridContext ExploreControls::grid_context() const {
     c.current = current_;
     for (const auto& [t, o] : outputs_) c.outputs.push_back(o);
     c.field = ss(field_->currentData().toString());
-    c.component = ss(component_->currentText());
-    c.cmap = ss(cmap_->currentText());
+    c.component = ss(component_->currentData().toString());
+    if (c.component == "magnitude") c.component = ss(component_kept_);       // (a hi-res slice's; the panels are the grid's)
     c.gradient = gradient();
     c.pref_prefix = pref_prefix_;
-    c.log = log_->isChecked();
     c.smooth3d = smooth3d_->isEnabled() && smooth3d_->isChecked();
     c.contours = contours_->isEnabled() && contours_->isChecked();
     c.detail = detail_->value();
@@ -4460,18 +5014,27 @@ GridContext ExploreControls::grid_context() const {
         }
     }
     c.clip = clip_->value();
+    c.thickness = c.stack.empty() && thickness_->isEnabled() ? thickness_->value() : 1;
+    c.look = [this](GridPanelSpec& p) { panel_look(p); };
+    if (auto_range_ == "cube") c.cube_range = panel_cube_range, c.cube_slow = panel_ranges_slow;
     if (current_) {
         c.smooth_mpc = current_->box ? smooth_->value() : smooth_->value() * cell_mpc(*current_);
         if (current_->dim == 3) {
             const double lo = current_->box ? current_->lo()[size_t(c.axis)] : 0.0;
-            char b[96];
-            std::snprintf(b, sizeof b, "%c = %.2f %s", "xyz"[c.axis],
-                          c.stack.empty() ? lo + (double(c.index) + 0.5) * cell_mpc(*current_) : c.stack_pos,
-                          current_->box ? "Mpc" : "cells");
-            c.position = b;
+            c.position = at_text(c.axis, c.stack.empty() ? lo + (double(c.index) + 0.5) * cell_mpc(*current_) : c.stack_pos,
+                                 current_->box ? "Mpc" : "cells");
+            if (c.thickness > 1) c.slab = slab_text(*current_, current_->n, c.axis, c.index, c.thickness);
         }
     }
     return c;
+}
+
+std::string ExploreControls::asked_title() const {
+    if (!current_) return "";
+    const GridContext c = grid_context();
+    const bool plane = !hires_data().empty() && c.stack.empty();       // (a hi-res slice's own place: its menu says it)
+    return "<b>" + current_->field_label(c.field, current_->gradient_family(c.field, c.gradient)) + ex::component_suffix(c.component) +
+           "</b>" + (plane || c.position.empty() ? "" : " · " + (c.slab.empty() ? c.position : c.slab));
 }
 
 // the figure grid's picture in place of the map: the tiles, each panel's label and contour lines, one colour bar when
@@ -4481,6 +5044,10 @@ void ExploreControls::grid_shown(std::shared_ptr<GridResult> r) {
     axes.none = true;
     previewing_ = false;
     pic_key_.clear();
+    answer_at("grid");
+    voids_->set_compared(false);
+    range_boxes();
+    save_tips();
     view_->canvas->set_image(r->rgb, r->w, r->h, axes, false);
     view_->canvas->set_contours(r->contours, {});
     view_->canvas->set_prepared(r->prep);
@@ -4496,21 +5063,17 @@ void ExploreControls::grid_shown(std::shared_ptr<GridResult> r) {
     view_->canvas->set_panel_labels(r->labels);
     view_->readout->setText(" ");
     if (r->bar) {
-        view_->colorbar->set(ex::lut(r->bar_cmap), r->bar_lo, r->bar_hi, qs(screen_bar_label(r->bar_label, r->bar_log)),
+        view_->colorbar->set(r->bar_cmap, r->bar_lo, r->bar_hi, qs(screen_bar_label(r->bar_label, r->bar_log)),
                              r->bar_log, r->bar_nodata, {});
         view_->colorbar->show();
     } else {                                    // several quantities: a bar each is the saved figure's
         view_->colorbar->hide();
     }
-    const int n = r->shown;
-    std::string title = fmt_title(r->req.rows, r->req.cols, n, r->req.position_text);
-    view_->title->setText(qs(title));
+    view_->title->setText(qs(fmt_title(r->req.rows, r->req.cols, r->req.position_text)));
 }
 
-std::string ExploreControls::fmt_title(int rows, int cols, int n, const std::string& pos) {
-    char b[200];
-    std::snprintf(b, sizeof b, "<b>Figure grid</b> %d × %d — %d panel%s", rows, cols, n, n == 1 ? "" : "s");
-    return std::string(b) + (pos.empty() ? "" : " — " + pos);
+std::string ExploreControls::fmt_title(int rows, int cols, const std::string& pos) {
+    return "<b>Figure grid</b> " + std::to_string(rows) + " × " + std::to_string(cols) + (pos.empty() ? "" : " · " + pos);
 }
 
 }  // namespace lamina::app
@@ -4519,45 +5082,97 @@ std::string ExploreControls::fmt_title(int rows, int cols, int n, const std::str
 namespace lamina::app {
 
 namespace {
+// the family of the map's derivatives. A zoom (explore_save.zoom_family): a phase-space output's the stream average,
+// but the mean field in an exact zoom of an output that stored it
+std::string map_family(const MapResult& r) {
+    const ex::OutputSet& o = *r.req.out;
+    return r.req.zoom ? (!ex::is_gradient_field(r.shown_field) ? std::string()
+                         : r.req.zoom->ps && !(r.req.zoom->exact && ex::zoom_mean_field(o)) ? std::string("stream")
+                                                                                            : std::string("mean"))
+                      : o.gradient_family(r.req.field, r.req.gradient);
+}
+// what a comparison shows of its field ('' for a map of one output)
+std::string compare_words(const MapResult& r) {
+    return !r.compared ? "" : r.req.compare_mode == "ratio" ? std::string(ex::kLog10) + "A/B of " : "A − B of ";
+}
 // the map's field label and its colour bar's (as drawn() sets them)
 std::pair<std::string, std::string> map_labels(const MapResult& r) {
     const ex::OutputSet& o = *r.req.out;
-    // a zoom (explore_save.zoom_family): a phase-space output's derivatives the stream average, but the mean field in
-    // an exact zoom of an output that stored it
-    const std::string fam = r.req.zoom ? (!ex::is_gradient_field(r.shown_field) ? std::string()
-                                          : r.req.zoom->ps && !(r.req.zoom->exact && ex::zoom_mean_field(o))
-                                              ? std::string("stream")
-                                              : std::string("mean"))
-                                       : o.gradient_family(r.req.field, r.req.gradient);
-    const std::string label = o.field_label(r.shown_field, fam);
-    const bool log = r.req.log && !r.compared;
-    const std::string bar = r.compared ? (r.req.compare_mode == "ratio" ? "log₁₀ A/B of " : "A − B of ") + label
-                                       : ex::colourbar_label(label, r.shown_field,
-                                                             r.shown_field == r.req.field ? r.req.component : "", log);
-    return {label, bar};
+    const std::string label = o.field_label(r.shown_field, map_family(r));
+    const bool log = r.log_scale;
+    const std::string comp = r.shown_field == r.req.field ? r.req.component : "";
+    const bool ratio = r.compared && r.req.compare_mode == "ratio";       // (a ratio has no unit)
+    const std::string bar = ratio ? label + ex::component_suffix(comp) : ex::colourbar_label(label, r.shown_field, comp, log);
+    return {label, compare_words(r) + bar};
 }
-// the slice's place as the title says it ('z = 55.52 Mpc'; a slab's range; '' in 2D)
+// how a zoom was evaluated and where (' · point values, 512 × 512 on x 3.00–9.00, y 1.00–7.00 Mpc'; '' without one)
+std::string zoom_words(const MapResult& r) {
+    const auto& z = r.req.zoom;
+    if (!z) return "";
+    return std::string(z->exact ? " · exact cell averages, " : z->other_cells ? " · point values from Delaunay cells, " : " · point values, ") + std::to_string(r.w) + " × " +
+           std::to_string(r.h) + " on " + z->where();
+}
+// the cells a map's slab counts in: a comparison's are the coarser grid's
+int64_t slab_grid(const MapResult& r) {
+    return r.compared && r.req.other ? std::min(r.req.out->n, r.req.other->n) : r.req.out->n;
+}
+// the centre of the grid's cell that a 3D map's slice is, along its axis (a comparison's: the coarser grid's cell)
+double slice_centre(const MapResult& r) {
+    const ex::OutputSet& o = *r.req.out;
+    const size_t a = size_t(r.req.axis);
+    const int64_t m = slab_grid(r);
+    return (o.box ? o.lo()[a] : 0.0) + (double(r.req.index * m / o.n) + 0.5) * ((o.box ? o.length()[a] : double(o.n)) / double(m));
+}
+// the slice's place as the title says it ('z = 55.52 Mpc'; a hi-res plane's own; a slab's range; '' in 2D)
 std::string map_where(const MapResult& r) {
     const ex::OutputSet& o = *r.req.out;
     if (o.dim != 3) return "";
-    const double cell = cell_of(o, o.n);
-    const double lo = o.box ? o.lo()[size_t(r.req.axis)] : 0.0;
-    const char an = "xyz"[r.req.axis];
-    char b[160];
-    if (r.req.thickness > 1 && !r.compared) {
-        const int64_t a0 = r.req.index - (r.req.thickness - 1) / 2;
-        std::snprintf(b, sizeof b, "%c = %.2f – %.2f %s (%lld cells)", an, lo + double(a0) * cell,
-                      lo + double(a0 + r.req.thickness) * cell, o.box ? "Mpc" : "cells", (long long)r.req.thickness);
-    } else {
-        std::snprintf(b, sizeof b, "%c = %.2f %s", an, lo + (double(r.req.index) + 0.5) * cell, o.box ? "Mpc" : "cells");
-    }
-    return b;
+    if (r.hires) return at_text(r.hires->axis, r.hires->center, "Mpc");
+    const int64_t m = slab_grid(r), k = std::min(r.req.thickness, m);
+    if (k > 1) return slab_text(o, m, r.req.axis, r.req.index, k) + " (" + std::to_string(k) + " cells)";
+    return at_text(r.req.axis, slice_centre(r), o.box ? "Mpc" : "cells");
+}
+
+// a map's title, the same on screen (html: what it shows in bold) and on a saved figure
+std::string map_title(const MapResult& r, bool html) {
+    const std::string comp = r.shown_field == r.req.field ? r.req.component : "";
+    const std::string what = compare_words(r) + map_labels(r).first + ex::component_suffix(comp);
+    std::string t = html ? "<b>" + what + "</b>" : what;
+    if (r.compared && r.req.other) t += " (B: " + r.req.other->title + ")";
+    const std::string where = r.hires ? ex::hires_where(*r.hires) : map_where(r);
+    return t + zoom_words(r) + (where.empty() ? "" : " · " + where);
 }
 std::array<int, 2> rest_of(int axis) {
     std::array<int, 2> rest{0, 1};
     for (int a = 0, k = 0; a < 3 && k < 2; a++)
         if (a != axis) rest[size_t(k++)] = a;
     return rest;
+}
+// the part of its plane a map shows, rows then columns: a zoom's region, a hi-res plane's own extent, else the whole box
+struct MapExtent {
+    std::array<int, 2> rest{0, 1};
+    std::array<double, 2> corner{0, 0}, length{1, 1};
+    std::array<double, 4> ext() const { return {corner[0], corner[0] + length[0], corner[1], corner[1] + length[1]}; }
+};
+MapExtent box_extent(const MapResult& r) {
+    const ex::OutputSet& o = *r.req.out;
+    MapExtent e;
+    if (o.dim == 3) e.rest = rest_of(r.req.axis);
+    const auto lo = o.lo(), len = o.length();
+    for (size_t k = 0; k < 2; k++) {
+        const size_t a = size_t(e.rest[k]);
+        e.corner[k] = o.box ? lo[a] : 0.0, e.length[k] = o.box ? len[a] : double(o.n);
+    }
+    return e;
+}
+MapExtent map_extent(const MapResult& r) {
+    MapExtent e = box_extent(r);
+    auto part = [&](const std::array<int, 2>& rest, const std::array<double, 2>& a0, const std::array<double, 2>& a1) {
+        e.rest = rest, e.corner = {a0[0], a1[0]}, e.length = {a0[1] - a0[0], a1[1] - a1[0]};
+    };
+    if (const auto& z = r.req.zoom) part(z->region.rest, z->region.a0, z->region.a1);
+    else if (r.hires && r.req.out->box) part(r.hires->rest, r.hires->e0, r.hires->e1);
+    return e;
 }
 json::value opt_num(const std::optional<double>& v) { return v ? json::value(*v) : json::value(nullptr); }
 void write_json(const std::string& path, const json::object& o) {
@@ -4577,26 +5192,16 @@ const char* const kVoidFilter = "CSV table of the voids outlined (*.csv)";
 
 std::string ExploreControls::plain_title() const {
     if (!shown_) return "";
-    const MapResult& r = *shown_;
-    const auto [label0, bar] = map_labels(r);
-    const std::string label = label0 + ex::component_suffix(r.req.component);
-    std::string t = label;
-    if (r.compared && r.req.other)
-        t = (r.req.compare_mode == "ratio" ? "log₁₀ A/B of " : "A − B of ") + label + " (B: " + r.req.other->title + ")";
-    const std::string where = map_where(r);
-    if (const auto& z = r.req.zoom)                   // explore_zoom._title_make
-        return t + " · " + (z->exact ? "exact zoom " : "zoom ") + std::to_string(r.w) + " × " + std::to_string(r.h) +
-               " on " + z->where() + (where.empty() ? "" : " · " + where);
-    return t + (where.empty() ? "" : " · " + where);
+    return map_title(*shown_, false);
 }
 
 void ExploreControls::save_tips() {
-    const std::string d = save::describe(save_options_);
-    if (save_btn_)
-        save_btn_->setToolTip(qs("Save the map (" + d + "; Save options… to change), as on screen, its values as .npy "
-                                 "or .csv, or the voids outlined as a table"));
-    if (QWidget* b = grid_ ? grid_->widget("grid_save") : nullptr)
-        b->setToolTip(qs("Write the composed figure (" + d + "; Options… to change)"));
+    if (!save_btn_) return;
+    const bool v3 = v3d_->shown();
+    save_btn_->setToolTip(v3 ? QString("PNG, as on screen")
+                             : qs(save::describe(grid_->shown() ? save_options_ : save::for_map(save_options_))));
+    save_opts_btn_->setEnabled(can_save_options());
+    save_opts_btn_->setToolTip(v3 ? "3D is saved as on screen" : "");
 }
 
 void ExploreControls::set_save_options(const json::object& o, bool remember) {
@@ -4605,7 +5210,11 @@ void ExploreControls::set_save_options(const json::object& o, bool remember) {
     save_tips();
 }
 
-bool ExploreControls::can_save() const { return grid_->shown() ? bool(grid_->last()) : bool(shown_); }
+bool ExploreControls::can_save() const {
+    return v3d_->shown() ? v3d_->drawn().has_value() : grid_->shown() ? bool(grid_->last()) : bool(shown_);
+}
+
+bool ExploreControls::can_save_options() const { return !v3d_->shown(); }
 
 save::Context ExploreControls::save_context() const {
     save::Context c;
@@ -4642,6 +5251,7 @@ save::Context ExploreControls::save_context() const {
 }
 
 bool ExploreControls::open_save_options() {
+    if (!can_save_options()) return false;
     finish_lines();
     save::OptionsDialog dlg(this, save_options_, save_context(), can_save());
     const int code = on_options_dialog ? on_options_dialog(dlg) : dlg.exec();
@@ -4653,6 +5263,17 @@ bool ExploreControls::open_save_options() {
 
 std::string ExploreControls::save_stem() const {
     try {
+        if (v3d_->shown()) {
+            const auto d = v3d_->drawn();
+            if (!d) return "explore-3D";
+            save::MapName m;
+            m.out = d->first.out.get(), m.field = d->first.field, m.component = d->first.component;
+            m.gradient = d->first.gradient, m.log = d->first.log;
+            m.smooth_mpc = d->first.smooth_mpc, m.smooth3d = d->first.smooth3d;
+            if (d->first.contours) m.overlays.push_back("contours");
+            m.preset = v3d_->preset_drawn();
+            return save::view3d_stem(m, d->second);
+        }
         if (grid_->shown()) {
             const auto q = grid_->save_request();
             if (!q) return "figure-grid";
@@ -4664,6 +5285,7 @@ std::string ExploreControls::save_stem() const {
                 }
                 save::MapName m;
                 m.out = p->out.get(), m.field = p->field, m.component = p->component, m.log = p->log;
+                m.thickness = p->thickness;
                 g.panels.push_back(m);
             }
             g.rows = q->rows, g.cols = q->cols, g.axis = q->axis, g.rel = q->rel, g.position = q->position;
@@ -4678,7 +5300,7 @@ std::string ExploreControls::save_stem() const {
         m.field = r.req.field, m.component = r.req.component, m.gradient = r.req.gradient;
         m.compare_mode = r.req.compare_mode;
         m.axis = r.req.axis, m.index = r.req.index, m.thickness = r.req.thickness;
-        m.smooth_mpc = r.req.smooth_mpc, m.smooth3d = r.req.smooth3d, m.log = r.req.log && !r.compared;
+        m.smooth_mpc = r.req.smooth_mpc, m.smooth3d = r.req.smooth3d, m.log = r.log_scale;
         if (const auto& g = r.hires) {
             save::MapName::Hires h;
             h.rest = g->rest, h.axis = g->axis, h.center = g->center, h.piece = ex::hires_stem(*g);
@@ -4711,6 +5333,16 @@ std::string ExploreControls::save_stem() const {
     }
 }
 
+// the names and colours of a class map's values, for the figure's script (null: any other map)
+static json::value named_json(const std::string& cmap) {
+    const ex::NamedColours* c = ex::named_colours(cmap);
+    if (!c) return nullptr;
+    json::array a;
+    for (size_t k = 0; k < c->names.size(); k++)
+        a.push_back(json::array{c->names[k], json::array{c->rgb[k][0], c->rgb[k][1], c->rgb[k][2]}});
+    return a;
+}
+
 void ExploreControls::write_bundle(const std::string& folder, const json::object& opts, json::object* figure) const {
     if (grid_->shown()) write_grid_bundle(folder, opts, figure);
     else write_map_bundle(folder, opts, figure);
@@ -4721,25 +5353,10 @@ void ExploreControls::write_map_bundle(const std::string& folder, const json::ob
     const json::object opts = save::options(opts_in);
     const MapResult& r = *shown_;
     const ex::OutputSet& o = *r.req.out;
-    const auto rest = o.dim == 3 ? rest_of(r.req.axis) : std::array<int, 2>{0, 1};
-    std::array<double, 4> ext{0, double(o.n), 0, double(o.n)};
-    std::array<double, 2> corner{0, 0}, length{double(o.n), double(o.n)};
-    if (o.box) {
-        const auto lo = o.lo(), len = o.length();
-        corner = {lo[size_t(rest[0])], lo[size_t(rest[1])]};
-        length = {len[size_t(rest[0])], len[size_t(rest[1])]};
-        ext = {corner[0], corner[0] + length[0], corner[1], corner[1] + length[1]};
-    }
-    const std::array<double, 4> map_ext = ext;
-    if (const auto& z = r.req.zoom) {                 // a zoom: its region (the overlays stay in the map's frame)
-        corner = {z->region.a0[0], z->region.a1[0]};
-        length = {z->region.a0[1] - z->region.a0[0], z->region.a1[1] - z->region.a1[0]};
-        ext = {corner[0], corner[0] + length[0], corner[1], corner[1] + length[1]};
-    } else if (r.hires && o.box) {                    // a hi-res plane: its own extent (a point-evaluated plane's part)
-        corner = {r.hires->e0[0], r.hires->e1[0]};
-        length = {r.hires->e0[1] - r.hires->e0[0], r.hires->e1[1] - r.hires->e1[0]};
-        ext = {corner[0], corner[0] + length[0], corner[1], corner[1] + length[1]};
-    }
+    const MapExtent part = map_extent(r);
+    const auto &rest = part.rest;
+    const auto &corner = part.corner, &length = part.length;
+    const std::array<double, 4> ext = part.ext(), map_ext = box_extent(r).ext();   // (the voids stay in the map's frame)
     const int64_t n0 = r.plane.n0, n1 = r.plane.n1;
     std::vector<double> values(size_t(n0 * n1));
     for (int64_t iy = 0; iy < n1; iy++)
@@ -4747,8 +5364,9 @@ void ExploreControls::write_map_bundle(const std::string& folder, const json::ob
     save::write_npy(folder + "/values.npy", values, n1, n0);
     const auto [label, bar] = map_labels(r);
     json::object p{{"values", "values.npy"},
-                   {"log", r.req.log && !r.compared},
-                   {"cmap", r.compared ? "RdBu_r" : r.req.cmap},
+                   {"log", r.log_scale},
+                   {"cmap", map_colours(r)},
+                   {"classes", named_json(map_colours(r))},
                    {"lo", r.lo},
                    {"hi", r.hi},
                    {"nodata", r.nodata},
@@ -4782,7 +5400,7 @@ void ExploreControls::write_map_bundle(const std::string& folder, const json::ob
     // only where its own save option draws it)
     json::array words;
     if (!cv->contour_layers().empty()) words.push_back(json::array{"contours", "contours"});
-    if (cv->arrow_layer() && !cv->arrow_layer()->x.empty()) words.push_back(json::array{"arrows", "velocity arrows"});
+    if (cv->arrow_layer() && !cv->arrow_layer()->x.empty()) words.push_back(json::array{"arrows", "arrows"});
     if (cv->flow_layer())
         if (const std::string w = flow_->title_words(); !w.empty()) words.push_back(json::array{"arrows", w});
     if (cv->void_layer()) words.push_back(json::array{"voids", "void outlines"});
@@ -4795,10 +5413,10 @@ void ExploreControls::write_map_bundle(const std::string& folder, const json::ob
                    {"view", json::array{cv->view()[0], cv->view()[1], cv->view()[2], cv->view()[3]}},
                    {"panels", json::array{p}},
                    {"slice", nullptr}};
-    if (o.dim == 3 && !(r.req.thickness > 1 && !r.compared)) {
-        const int a = r.req.axis;
+    if (o.dim == 3 && (r.hires || !(r.req.thickness > 1))) {
+        const int a = r.hires ? r.hires->axis : r.req.axis;
         b["slice"] = json::object{{"name", std::string(1, "xyz"[a])},
-                                  {"pos", (o.box ? o.lo()[size_t(a)] : 0.0) + (double(r.req.index) + 0.5) * cell_of(o, o.n)},
+                                  {"pos", r.hires ? r.hires->center : slice_centre(r)},
                                   {"text", map_where(r)},
                                   {"box", bool(o.box)},
                                   {"n", o.n},
@@ -4856,6 +5474,7 @@ void ExploreControls::write_grid_bundle(const std::string& folder, const json::o
             {"values", name},
             {"log", sp.log},
             {"cmap", sp.cmap},
+            {"classes", named_json(sp.cmap)},
             {"lo", sp.lo},
             {"hi", sp.hi},
             {"ext", json::array{sp.ext[0], sp.ext[1], sp.ext[2], sp.ext[3]}},
@@ -4888,7 +5507,8 @@ void ExploreControls::write_grid_bundle(const std::string& folder, const json::o
     } else if (g.req.zoom) {
         b["zoom"] = json::object{{"pairs", json::array{}}};
     }
-    if (first && first->dim == 3) {
+    const bool slab = std::any_of(g.req.panels.begin(), g.req.panels.end(), [](const auto& p) { return p && p->thickness > 1; });
+    if (first && first->dim == 3 && !slab) {
         const int a = g.req.axis;
         // the slice's place converted with the first panel's box (explore_grid: its h, its cells)
         for (const auto& p : g.req.panels)
@@ -4955,33 +5575,39 @@ void ExploreControls::save_to(const std::string& path, const std::string& how,
         view_->busy->setVisible(busy);
         return ok;
     };
+    if (v3d_->shown()) {                             // the 3D view, a picture of pixels only
+        const std::string png = save::format_of(path, "") == "png" ? path : path + ".png";
+        try {
+            if (!can_save()) throw std::runtime_error("the 3D view is not drawn yet");
+            v3d_->save_png(png);
+            say(true, "Saved " + png);
+        } catch (const std::exception& e) {
+            say(false, std::string("Not saved: ") + e.what());
+        }
+        return;
+    }
     try {
         if (!can_save()) throw std::runtime_error(grid_->shown() ? "no figure grid on screen" : "no map on screen");
         if (how == "voids") {
-            say(true, "saved " + voids_->write_csv(path));
+            say(true, "Saved " + voids_->write_csv(path));
             return;
         }
         if (how == "screen") {
             if (!screen(path)) throw std::runtime_error("cannot write " + path);
-            say(true, "saved " + path + " as the screen shows it");
+            say(true, "Saved " + path + " as on screen");
             return;
         }
         if (!grid_->shown() && values_suffix(path)) {
             const MapResult& r = *shown_;
             const ex::OutputSet& o = *r.req.out;
-            const auto rest = o.dim == 3 ? rest_of(r.req.axis) : std::array<int, 2>{0, 1};
-            std::array<double, 2> lo{0, 0}, hi{double(o.n), double(o.n)};
-            if (o.box) {
-                const auto l = o.lo(), len = o.length();
-                lo = {l[size_t(rest[0])], l[size_t(rest[1])]};
-                hi = {lo[0] + len[size_t(rest[0])], lo[1] + len[size_t(rest[1])]};
-            }
-            say(true, "saved " + save::save_values(path, r.plane.v, r.plane.n0, r.plane.n1, lo, hi,
-                                                   {std::string(1, "xyz"[rest[0]]), std::string(1, "xyz"[rest[1]])},
+            const MapExtent e = map_extent(r);
+            const auto x = e.ext();
+            say(true, "Saved " + save::save_values(path, r.plane.v, r.plane.n0, r.plane.n1, {x[0], x[2]}, {x[1], x[3]},
+                                                   {std::string(1, "xyz"[e.rest[0]]), std::string(1, "xyz"[e.rest[1]])},
                                                    o.box ? "Mpc" : "cells"));
             return;
         }
-        const json::object opts = save_options_;
+        const json::object opts = grid_->shown() ? save_options_ : save::for_map(save_options_);
         const std::string fmt_ = save::format_of(path, std::string(opts.at("format").as_string()));
         const std::string folder = save::bundle_folder();
         finish_lines();                 // (the lines on the screen once the worker has traced them: the figure's now)
@@ -4996,10 +5622,10 @@ void ExploreControls::save_to(const std::string& path, const std::string& how,
             throw;
         }
         const bool csv = !grid && opts.at("voids").as_bool() && voids_->outlines_shown();
-        drawer_->start(folder, path, [this, path, fmt_, opts, csv, screen, say](bool ok, const std::string& written,
+        drawer_->start(folder, path, [this, path, fmt_, csv, screen, say](bool ok, const std::string& written,
                                                                                  const std::string& note) {
             if (ok) {
-                std::string msg = "saved " + written;
+                std::string msg = "Saved " + written;
                 if (csv) {                       // the voids drawn, beside the map ('_voids' not said twice)
                     const std::filesystem::path p(path);
                     std::string stem = p.stem().generic_string();
@@ -5007,26 +5633,56 @@ void ExploreControls::save_to(const std::string& path, const std::string& how,
                     try {
                         msg += ", " + voids_->write_csv((p.parent_path() / (stem + "_voids.csv")).generic_string());
                     } catch (const std::exception& e) {
-                        msg += std::string(" (the voids' table: ") + e.what() + ")";
+                        msg += std::string(" (void table not saved: ") + e.what() + ")";
                     }
                 }
-                json::object as_saved = opts;            // the format the file's name asked for
-                as_saved["format"] = fmt_;
-                msg += " (" + save::describe(as_saved) + ")" + (note.empty() ? "" : "; " + note);
-                say(true, msg);
+                say(true, msg + (note.empty() ? "" : "; " + note));
             } else if (note != "too_large" && (fmt_ == "png" || fmt_ == "tiff") && screen(path)) {
-                say(true, "saved " + path + " as the screen shows it (the figure failed: " + written + ")");
+                say(true, "Saved " + path + " as on screen: " + written);
             } else {
-                say(false, "could not save " + path + ": " + written);
+                say(false, "Not saved: " + written);
             }
         }, figure);
     } catch (const std::exception& e) {
-        say(false, "could not save " + path + ": " + e.what());
+        say(false, std::string("Not saved: ") + e.what());
     }
 }
 
+QString ExploreControls::save_folder(bool* made) const {
+    *made = false;
+    if (!save_folder_.isEmpty() && QDir(save_folder_).exists()) return save_folder_;
+    const std::string own = kept_folders(settings_).figures;
+    const QString d = QDir(qs(own.empty() ? jobs::figures_root() : own)).filePath("explore");
+    if (QDir(d).exists()) return d;
+    *made = QDir().mkpath(d);
+    return *made ? d : QDir::homePath();
+}
+
+QString ExploreControls::ask_save_path(const QString& name, const QString& filters, QString* chosen) {
+    bool made = false;
+    const QString folder = save_folder(&made), start = QDir(folder).filePath(name);
+    const QString f = on_file_dialog ? on_file_dialog(start, filters, chosen)
+                                     : QFileDialog::getSaveFileName(this, "Save image", start, filters, chosen);
+    const QString into = f.isEmpty() ? QString() : QFileInfo(f).absolutePath();
+    if (made && into != QFileInfo(start).absolutePath()) QDir().rmdir(folder);      // (not used: gone again)
+    if (f.isEmpty()) return f;
+    save_folder_ = into;
+    if (settings_) settings_->setValue("explore/save_folder", into);
+    return f;
+}
+
 void ExploreControls::save_image() {
-    if (!can_save()) return;
+    if (!can_save()) {
+        if (v3d_->shown() && status) status("Not saved: the 3D view is not drawn yet");
+        return;
+    }
+    if (v3d_->shown()) {
+        const QString f = ask_save_path(qs(save_stem() + ".png"), "PNG image (*.png)", nullptr);
+        if (f.isEmpty()) return;
+        QApplication::setOverrideCursor(Qt::WaitCursor);
+        save_to(ss(f), "", [](bool, const std::string&) { QApplication::restoreOverrideCursor(); });
+        return;
+    }
     const bool grid = grid_->shown();
     const std::string fmt0(save_options_.at("format").as_string());
     const auto images = save::file_filters();
@@ -5041,9 +5697,7 @@ void ExploreControls::save_image() {
     }
     std::string ext0 = fmt0 == "tiff" ? "tif" : fmt0;
     QString chosen;
-    const QString f = QFileDialog::getSaveFileName(
-        this, grid ? "Save the figure grid" : "Save the map",
-        QDir::home().filePath(qs(save_stem() + "." + ext0)), order.join(";;"), &chosen);
+    const QString f = ask_save_path(qs(save_stem() + "." + ext0), order.join(";;"), &chosen);
     if (f.isEmpty()) return;
     std::string path = ss(f), how;
     if (chosen == kVoidFilter) {

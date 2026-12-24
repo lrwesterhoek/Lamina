@@ -7,6 +7,7 @@
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
+#include <filesystem>
 #include <fstream>
 #include <map>
 #include <mutex>
@@ -75,16 +76,16 @@ bool has_token(const std::string& s, const std::string& token) {
     return false;
 }
 
-// /dtfe-zoom-[^/\s]*/zoom(\s|$): the app's exact-zoom output root
+// /(lamina|dtfe)-zoom-[^/\s]*/zoom(\s|$): the app's exact-zoom output root (dtfe: an earlier version's)
 bool has_zoom_root(const std::string& s) {
-    static const std::string head = "/dtfe-zoom-";
-    for (size_t k = s.find(head); k != std::string::npos; k = s.find(head, k + 1)) {
-        size_t j = k + head.size();
-        while (j < s.size() && s[j] != '/' && !py_space(s[j])) j++;
-        if (s.compare(j, 5, "/zoom") != 0) continue;
-        const size_t e = j + 5;
-        if (e == s.size() || py_space(s[e])) return true;
-    }
+    for (const std::string head : {"/lamina-zoom-", "/dtfe-zoom-"})
+        for (size_t k = s.find(head); k != std::string::npos; k = s.find(head, k + 1)) {
+            size_t j = k + head.size();
+            while (j < s.size() && s[j] != '/' && !py_space(s[j])) j++;
+            if (s.compare(j, 5, "/zoom") != 0) continue;
+            const size_t e = j + 5;
+            if (e == s.size() || py_space(s[e])) return true;
+        }
     return false;
 }
 
@@ -131,6 +132,93 @@ double monotonic_s() {
     return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();
 }
 
+const char* const kTools[] = {"twin", "zoom", "box-set", "stack", "voids", "run", "meanfield", "coarse", "bricks", "merge"};
+const char* const kGadget = "Gadget-4";
+
+// The words up to the first option, or to the end: a path that may hold spaces
+std::string before_options(const std::string& s) { return py_strip(s.substr(0, (" " + s).find(" -"))); }
+
+// The value of an option, up to the next one ('' without it)
+std::string option_value(const std::string& s, const std::vector<std::string>& names) {
+    for (const std::string& name : names)
+        for (const char end : {' ', '='})
+            if (const size_t k = (" " + s).find(" " + name + end); k != std::string::npos)
+                return before_options(s.substr(k + name.size() + 1));
+    return "";
+}
+
+// The folder a Gadget-4 was started in ('' unknown)
+std::string working_folder(int64_t pid) {
+#ifdef __APPLE__
+    for (const auto& line : runlog::py_splitlines(text_of(runlog::capture({"lsof", "-a", "-p", std::to_string(pid), "-d", "cwd", "-Fn"}, 5.0))))
+        if (line.rfind("n/", 0) == 0) return line.substr(1);
+    return "";
+#else
+    std::error_code ec;
+    const auto p = std::filesystem::read_symlink("/proc/" + std::to_string(pid) + "/cwd", ec);
+    return ec ? "" : p.generic_string();
+#endif
+}
+
+// A tool's folder: what it writes, or the grid a void search reads (a batch of grids: its simulation)
+std::string tool_folder(const Process& p) {
+    if (p.name == kGadget) return working_folder(p.pid);
+    const auto [what, rest] = tool_command(p.args);
+    if (what == "stack" || what == "zoom")
+        if (const std::string out = option_value(rest, {"--out", "-o"}); !out.empty()) return out;
+    if (what == "merge" || what == "run") {
+        std::string sim = option_value(rest, {"--sim-dir", "-d"});
+        if (sim.empty() && what == "run") sim = option_value(rest, {"--sim", "-s"});
+        for (size_t k; (k = sim.rfind(' ')) != std::string::npos && all_digits(sim.substr(k + 1));) sim = py_strip(sim.substr(0, k));
+        return sim;                                  // (the snapshots may follow it)
+    }
+    return what == "stack" ? "" : before_options(rest);
+}
+
+// Every run and tool with the tool it was started by, over any launcher between them; a tool under another is left out,
+// so is a batch of grids under 'me' (a job of the app, or its plan: a dry run), and Gadget-4's ranks are one
+void join_tools(Processes& out, int64_t me) {
+    if (out.tools.empty()) return;
+    std::map<int64_t, int64_t> parent;
+    for (const auto& line : runlog::py_splitlines(text_of(runlog::capture({"ps", "-axo", "pid=,ppid="}, 5.0)))) {
+        const auto parts = split_max(line, 1);
+        if (parts.size() == 2 && all_digits(parts[0]) && all_digits(py_strip(parts[1]))) parent[std::stoll(parts[0])] = std::stoll(py_strip(parts[1]));
+    }
+    auto ours = [&](int64_t pid) {
+        for (int depth = 0; depth < 64 && parent.count(pid); depth++)
+            if ((pid = parent[pid]) == me) return true;
+        return false;
+    };
+    std::erase_if(out.tools, [&](const Process& p) { return p.name == "lamina run" && ours(p.pid); });
+    std::set<int64_t> tools;
+    for (const auto& p : out.tools)
+        if (p.name != kGadget) tools.insert(p.pid);
+    auto above = [&](int64_t pid) {
+        int64_t top = 0;
+        for (int depth = 0; depth < 64 && parent.count(pid); depth++) {
+            pid = parent[pid];
+            if (tools.count(pid)) top = pid;
+        }
+        return top;
+    };
+    for (auto& p : out.runs) p.root = above(p.pid);
+    std::vector<Process> kept;
+    for (auto& p : out.tools) {
+        if (above(p.pid)) continue;
+        if (p.name == kGadget) {
+            const auto same = std::find_if(kept.begin(), kept.end(), [&](const Process& k) {
+                return k.name == kGadget && k.args == p.args && parent[k.pid] == parent[p.pid];
+            });
+            if (same != kept.end()) {
+                if (p.gb) same->gb = same->gb.value_or(0) + *p.gb;
+                continue;
+            }
+        }
+        kept.push_back(std::move(p));
+    }
+    out.tools = std::move(kept);
+}
+
 Processes classify(const std::vector<std::pair<int64_t, std::string>>& names, int64_t me) {
     Processes out;
     if (names.empty()) return out;
@@ -142,7 +230,8 @@ Processes classify(const std::vector<std::pair<int64_t, std::string>>& names, in
     }
     const auto r = runlog::capture({"ps", "-ww", "-o", "pid=,ppid=,rss=,args=", "-p", join_pids(pids)}, 5.0);
     if (!r) {
-        for (const int64_t pid : pids) out.runs.push_back({pid, by_pid[pid], std::nullopt});
+        for (const int64_t pid : pids)
+            if (by_pid[pid].find("DTFE") != std::string::npos) out.runs.push_back({pid, by_pid[pid], std::nullopt});
         return out;
     }
     for (const auto& line : runlog::py_splitlines(runlog::utf8_replace(r->second))) {
@@ -153,10 +242,18 @@ Processes classify(const std::vector<std::pair<int64_t, std::string>>& names, in
         const std::string args = parts.size() > 3 ? parts[3] : "";
         const auto it = by_pid.find(pid);
         if (it == by_pid.end()) continue;
+        const double held = rss_kb * 1024 / gb::kMemory;
+        if (it->second.find("DTFE") == std::string::npos) {
+            const std::string what = tool_command(args).first;
+            if (it->second != "lamina") out.tools.push_back({pid, kGadget, held, args});
+            else if (!what.empty() && !(what == "voids" && ppid == me)) out.tools.push_back({pid, "lamina " + what, held, args});
+            continue;
+        }
         const std::string kind = process_kind(ppid, args, me);
-        if (kind == "run") out.runs.push_back({pid, it->second, rss_kb / 1e6});
-        else if (kind == "server") out.servers.push_back({pid, it->second, rss_kb / 1e6});
+        if (kind == "run") out.runs.push_back({pid, it->second, held});
+        else if (kind == "server") out.servers.push_back({pid, it->second, held});
     }
+    join_tools(out, me);
     return out;
 }
 
@@ -265,12 +362,26 @@ std::string process_kind(int64_t ppid, const std::string& args, int64_t me) {
     return "run";
 }
 
+std::pair<std::string, std::string> tool_command(const std::string& args) {
+    static const std::string program = "lamina ";
+    for (size_t k = args.find(program); k != std::string::npos; k = args.find(program, k + 1)) {
+        if (k > 0 && args[k - 1] != '/') continue;
+        const auto parts = split_max(args.substr(k + program.size()), 1);
+        if (parts.empty() || std::find(std::begin(kTools), std::end(kTools), parts[0]) == std::end(kTools)) continue;
+        const std::string rest = parts.size() > 1 ? py_strip(parts[1]) : "";
+        for (const char* quick : {"--help", "-h", "--plan", "--estimate", "--list", "--report", "--status", "--write-only", "--combine", "--dry-run", "--read"})
+            if (has_token(rest, quick)) return {};
+        return {parts[0], rest};
+    }
+    return {};
+}
+
 Processes dtfe_processes(double max_age, std::optional<int64_t> me) {
     std::lock_guard<std::mutex> lock(g_cache_mutex);
     const double now = monotonic_s();
     if (now - g_cache_time > max_age) {
         // every set: PS-DTFE, DTFE-double, PS-DTFE-2d-double (Linux truncates the name to 15 characters)
-        const auto r = runlog::capture({"pgrep", "-l", "^(PS-)?DTFE(-.*)?$"}, 5.0);
+        const auto r = runlog::capture({"pgrep", "-l", "^((PS-)?DTFE(-.*)?|lamina|Gadget-?4)$"}, 5.0);
         std::vector<std::pair<int64_t, std::string>> names;
         for (const auto& ln : runlog::py_splitlines(text_of(r))) {
             if (ln.find(' ') == std::string::npos) continue;
@@ -353,7 +464,8 @@ json::object RunningEntry::to_json() const {
 
 std::vector<RunningEntry> running_now(const std::vector<std::string>& files, const Processes& procs) {
     std::vector<int64_t> pids;
-    for (const auto& p : procs.runs) pids.push_back(p.pid);
+    for (const auto* list : {&procs.runs, &procs.tools})
+        for (const auto& p : *list) pids.push_back(p.pid);
     std::map<int64_t, std::pair<std::optional<double>, std::string>> info;
     if (!pids.empty()) {
         const auto r = runlog::capture({"ps", "-ww", "-o", "pid=,etime=,args=", "-p", join_pids(pids)}, 5.0);
@@ -365,6 +477,9 @@ std::vector<RunningEntry> running_now(const std::vector<std::string>& files, con
     }
     std::vector<RunningEntry> out;
     std::set<std::string> seen;
+    std::map<int64_t, const RunningEntry*> work;            // a tool's own DTFE run: its progress is the tool's
+    std::vector<RunningEntry> under;
+    under.reserve(procs.runs.size());
     for (const auto& p : procs.runs) {
         const auto it = info.find(p.pid);
         RunningEntry e;
@@ -386,6 +501,35 @@ std::vector<RunningEntry> running_now(const std::vector<std::string>& files, con
         e.snap = d.snap;
         e.output = d.output;
         e.state = "running";
+        if (!p.root) {
+            out.push_back(std::move(e));
+        } else {
+            under.push_back(std::move(e));
+            work[p.root] = &under.back();
+        }
+    }
+    for (const auto& p : procs.tools) {
+        RunningEntry e;
+        e.pid = p.pid;
+        e.name = p.name;
+        e.gb = p.gb;
+        if (const auto it = info.find(p.pid); it != info.end() && it->second.first) e.elapsed_s = *it->second.first;
+        e.output = tool_folder(p);
+        const RunArgs d = parse_run_args("DTFE x.hdf5 " + e.output);
+        e.sim = d.snap ? d.sim : path_name(e.output);
+        e.snap = d.snap;
+        if (e.sim.empty()) e.sim = "\xE2\x80\x94";
+        e.state = "running";
+        if (const auto it = work.find(p.pid); it != work.end()) {
+            const RunningEntry& w = *it->second;
+            e.progress = w.progress;
+            if (w.gb) e.gb = e.gb.value_or(0) + *w.gb;
+            if (p.name == "lamina run") {                       // (the snapshot it is at)
+                e.sim = w.sim;
+                e.snap = w.snap;
+                e.output = w.output;
+            }
+        }
         out.push_back(std::move(e));
     }
     const std::string sfx = runlog::kProgressSuffix;
@@ -428,51 +572,24 @@ std::vector<std::string> progress_files(const std::string& data_root, const std:
     return out;
 }
 
+namespace {
+const char* pressure_word(memory_now::Pressure p) {
+    return p == memory_now::Pressure::normal ? "normal" : p == memory_now::Pressure::high ? "high"
+           : p == memory_now::Pressure::critical ? "critical" : "";
+}
+}  // namespace
+
 json::object Memory::to_json() const {
     auto v = [](const std::optional<double>& x) { return x ? json::value(*x) : json::value(nullptr); };
-    return {{"free_gb", v(free_gb)}, {"swap_used_gb", v(swap_used_gb)}, {"swap_total_gb", v(swap_total_gb)}};
+    return {{"pressure", pressure_word(pressure)}, {"free_gb", v(free_gb)}, {"swap_used_gb", v(swap_used_gb)},
+            {"swap_total_gb", v(swap_total_gb)}};
 }
 
 Memory memory_status() {
     Memory out;
-    if (const char* e = ::Env::value("LAMINA_FREE_GB"); e && *e)
-        out.free_gb = runlog::py_float(json::value(e));
+    out.pressure = memory_now::pressure();
+    if (const double free = memory_now::available(); free >= 0) out.free_gb = free / gb::kMemory;
 #ifdef __APPLE__
-    {
-        const auto r = runlog::capture({"vm_stat"}, 5.0);
-        const std::string vm = text_of(r);
-        // 'page size of (\d+) bytes', then '^Pages ([\w ]+):\s+(\d+)\.' per line
-        const size_t k = r ? vm.find("page size of ") : std::string::npos;
-        std::optional<double> page;
-        if (k != std::string::npos) {
-            size_t j = k + 13, e = j;
-            while (e < vm.size() && is_digit(vm[e])) e++;
-            if (e > j && vm.compare(e, 6, " bytes") == 0) page = double(std::stoll(vm.substr(j, e - j)));
-        }
-        if (page) {
-            std::map<std::string, double> pages;
-            for (const auto& line : runlog::py_splitlines(vm)) {
-                if (line.compare(0, 6, "Pages ") != 0) continue;
-                size_t j = 6;
-                while (j < line.size() && (word(line[j]) || line[j] == ' ')) j++;
-                // greedy [\w ]+ then ':' (the name holds no ':', so the first ':' after it)
-                if (j == 6 || j >= line.size() || line[j] != ':') continue;
-                size_t e = j + 1;
-                if (e >= line.size() || !py_space(line[e])) continue;
-                while (e < line.size() && py_space(line[e])) e++;
-                size_t f = e;
-                while (f < line.size() && is_digit(line[f])) f++;
-                if (f == e || f >= line.size() || line[f] != '.') continue;
-                pages[line.substr(6, j - 6)] = double(std::stoll(line.substr(e, f - e)));
-            }
-            if (!out.free_gb) {
-                double sum = 0;
-                for (const char* key : {"free", "inactive", "speculative", "purgeable"})
-                    if (pages.count(key)) sum += pages[key];
-                out.free_gb = *page * sum / 1e9;
-            }
-        }
-    }
     {
         const auto r = runlog::capture({"sysctl", "-n", "vm.swapusage"}, 5.0);
         const std::string sw = text_of(r);
@@ -498,7 +615,7 @@ Memory memory_status() {
             if (j == i || sw.compare(j, 7, "used = ") != 0) continue;
             j += 7;
             if (!number_unit(j, used, uu)) continue;
-            auto scale = [](char u) { return u == 'M' ? double(1 << 20) / 1e9 : double(1 << 30) / 1e9; };
+            auto scale = [](char u) { return u == 'M' ? 1.0 / 1024 : 1.0; };
             out.swap_total_gb = tot * scale(ut);
             out.swap_used_gb = used * scale(uu);
             break;
@@ -523,10 +640,9 @@ Memory memory_status() {
                 ok = false;
                 break;
             }
-            info[key] = *v * 1024 / 1e9;
+            info[key] = *v * 1024 / gb::kMemory;
         }
         (void)ok;   // Python stops at the first line it cannot read, keeping what it has set
-        if (!out.free_gb && info.count("MemAvailable")) out.free_gb = info["MemAvailable"];
         if (info.count("SwapTotal")) {
             out.swap_total_gb = info["SwapTotal"];
             out.swap_used_gb = info["SwapTotal"] - (info.count("SwapFree") ? info["SwapFree"] : 0.0);
@@ -539,11 +655,9 @@ Memory memory_status() {
 std::string memory_text(const Memory& mem, const Processes* procs) {
     std::vector<std::string> bits;
     char b[128];
-    if (mem.free_gb) {
-        std::snprintf(b, sizeof b, "free %.1f GB", *mem.free_gb);
-        bits.push_back(b);
-    }
-    if (mem.swap_used_gb) {
+    if (mem.pressure != memory_now::Pressure::unknown) bits.push_back(std::string("Memory pressure ") + pressure_word(mem.pressure));
+    if (mem.free_gb) bits.push_back(gb::memory(*mem.free_gb * gb::kMemory) + (bits.empty() ? " of memory free" : " free"));
+    if (mem.swap_used_gb && *mem.swap_used_gb >= 0.05) {
         std::snprintf(b, sizeof b, "swap %.1f", *mem.swap_used_gb);
         std::string s = b;
         if (mem.swap_total_gb && *mem.swap_total_gb != 0) {
@@ -555,17 +669,16 @@ std::string memory_text(const Memory& mem, const Processes* procs) {
         bits.push_back(s);
     }
     if (procs) {
-        for (const auto* list : {&procs->runs, &procs->servers}) {
-            const char* what = list == &procs->runs ? "" : " tessellation";
+        std::vector<std::string> names;
+        double held = 0;
+        for (const auto* list : {&procs->runs, &procs->servers, &procs->tools})
             for (const auto& p : *list) {
-                std::string s = p.name + what + " pid " + std::to_string(p.pid);
-                if (p.gb) {
-                    std::snprintf(b, sizeof b, ", %.1f GB", *p.gb);
-                    s += b;
-                }
-                bits.push_back(s);
+                names.push_back(p.name + (list == &procs->servers ? " tessellation" : "") + " pid " + std::to_string(p.pid) +
+                                (p.gb ? ", " + gb::memory(*p.gb * gb::kMemory) : ""));
+                held += p.gb.value_or(0.0);
             }
-        }
+        if (names.size() > 2) names = {std::to_string(names.size()) + " runs, " + gb::memory(held * gb::kMemory)};
+        bits.insert(bits.end(), names.begin(), names.end());
     }
     if (bits.empty()) return "memory: unknown";
     std::string out;
@@ -615,54 +728,39 @@ std::vector<std::string> running_cells(const RunningEntry& e) {
         const auto ti = t ? runlog::py_int(*t) : std::nullopt;
         if (di && ti) {
             const auto df = runlog::py_float(*d), tf = runlog::py_float(*t);
-            if (df && tf) {
-                done = std::to_string(*di) + "/" + std::to_string(*ti);
-                if (*tf > 0) {
-                    char b[64];
-                    std::snprintf(b, sizeof b, " (%.0f%%)", 100.0 * *df / *tf);
-                    done += b;
-                }
+            if (df && tf && *tf > 0) {
+                char b[64];
+                std::snprintf(b, sizeof b, " (%.0f%%)", 100.0 * *df / *tf);
+                done = std::to_string(*di) + "/" + std::to_string(*ti) + b;
             }
         }
     }
     std::string eta = dash;
     if (const json::value* v = get("eta_s"))
-        if (const auto f = runlog::py_float(*v); f && *f >= 0) eta = runlog::format_duration(*f);
+        if (const auto f = runlog::py_float(*v); f && *f >= 0) eta = "~" + times::duration(*f);
     std::optional<double> gb = e.gb;
     if (!gb)
         if (const json::value* v = get("rss_gb")) gb = runlog::py_float(*v);
     std::string state = e.state;
-    if (state == "running" && p.empty()) state = "running (no progress file)";
-    else if (state == "died") state = "died: the process is gone, its progress file left behind";
-    const json::value* retries = get("gpu_retries");
-    if (state.rfind("running", 0) == 0 && truthy(retries)) {
-        if (const auto n = runlog::py_int(*retries)) state += ", " + runlog::retries_text(*n, get("gpu_retries_by_cause"));
-        else state += ", " + py_str(*retries) + " GPU retries";
-    }
+    if (const json::value* v = get("gpu_retries"); v && state == "running")
+        if (const auto n = runlog::py_int(*v); n && *n) state += ", " + runlog::retries_text(*n);
     char snap[32] = "";
     if (e.snap) std::snprintf(snap, sizeof snap, "%03lld", static_cast<long long>(*e.snap));
-    std::string mem = dash;
-    if (gb) {
-        char b[64];
-        std::snprintf(b, sizeof b, "%.1f GB", *gb);
-        mem = b;
-    }
+    const std::string mem = gb ? gb::memory(*gb * gb::kMemory) : dash;
     const json::value* phase = get("phase");
     std::string elapsed = dash;
     if (!e.elapsed_s.is_null())
         if (const auto f = number_of(e.elapsed_s)) elapsed = runlog::format_duration(*f);
-    return {e.sim.empty() ? "custom" : e.sim, snap, e.name, truthy(&e.pid) ? py_str(e.pid) : "",
+    return {e.sim.empty() ? "Own file" : e.sim, snap, e.name, truthy(&e.pid) ? py_str(e.pid) : "",
             truthy(phase) ? py_str(*phase) : dash, done, eta, mem, elapsed, state};
 }
 
 std::string running_note(const std::vector<RunningEntry>& entries) {
-    if (entries.empty()) return "No DTFE or PS-DTFE run is going on this machine.";
+    if (entries.empty()) return "Nothing is running";
     size_t live = 0;
     for (const auto& e : entries) live += e.state == "running";
     const size_t died = entries.size() - live;
-    std::string s = std::to_string(live) + " run" + (live != 1 ? "s" : "") + " going";
-    if (died) s += ", " + std::to_string(died) + " died";
-    return s + " (refreshed every few seconds)";
+    return std::to_string(live) + " running" + (died ? ", " + std::to_string(died) + " died" : "");
 }
 
 json::object processes_json(const Processes& p) {
@@ -672,7 +770,7 @@ json::object processes_json(const Processes& p) {
             a.push_back(json::array{x.pid, json::value(x.name), x.gb ? json::value(*x.gb) : json::value(nullptr)});
         return a;
     };
-    return {{"runs", list(p.runs)}, {"servers", list(p.servers)}};
+    return {{"runs", list(p.runs)}, {"servers", list(p.servers)}, {"tools", list(p.tools)}};
 }
 
 }  // namespace lamina::machine

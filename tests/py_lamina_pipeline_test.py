@@ -139,7 +139,7 @@ same(D, "-h", rc=0, args=["-h", "x"])
 same(D, "--version", rc=0, args=["--version"])
 same(D, "an argument is refused", rc=2, args=["bogus"])
 same({**D, "SIMS": "HASIC"}, "an empty first argument is no argument", rc=0, args=[""])
-same({**D, "SIMS": "HASIC", "LAMINA_DATA_ROOT": None}, "no data root", rc=2)
+same({**D, "SIMS": "HASIC", "LAMINA_DATA_ROOT": None}, "no data folder", rc=2)
 same(D, "no SIMS", rc=2)
 same({**D, "SIMS": "HASIC", "PS_MERGE": "sideways"}, "PS_MERGE refused", rc=2)
 same({**D, "SIMS": "HASIC", "PLANE_WINDOW": "0 10 0"}, "PLANE_WINDOW with three numbers", rc=2)
@@ -154,6 +154,7 @@ same({**D, "SIMS": "HASIC\tFAM-1-Dark"}, "SIMS split at a tab", rc=0)
 same({**D, "SIMS": "all", "SNAPS": "50"}, "SNAPS=50", rc=0)
 same({**D, "SIMS": "all", "SNAPS": "007 99"}, "SNAPS with a leading zero", rc=0)
 same({**D, "SIMS": "all", "SNAPS": "12"}, "SNAPS matching nothing", rc=1)
+same({**D, "SIMS": "HASIC", "NU": "0"}, "NU=0: the grids alone, no slice", rc=0)
 same({**D, "SIMS": "TYPO"}, "a simulation with no snapshots", rc=1)
 same({**D, "SIMS": "TYPO HASIC"}, "one simulation of two missing", rc=0)
 same({**D, "SIMS": "EMPTY"}, "a snapdir without its combined file", rc=1)
@@ -184,7 +185,7 @@ def base_state():
 
 
 same({**D, "SIMS": "PL"}, "plane reused; slices up to date by file times, no run logs", rc=0, prep=base_state,
-     must=["-- reusing", "no ps_output.runlog to compare the settings with"])
+     must=["-- reusing", "(no ps_output.runlog)"])
 
 
 def same_logs():
@@ -240,7 +241,7 @@ def odd_logs():
 
 
 same({**D, "SIMS": "PL"}, "no-mass-flux grids against a plain want; an older log", rc=0, prep=odd_logs,
-     must=["written by an older version"])
+     must=["of an older version"])
 same({**D, "SIMS": "PL", "PS_MASS_FLUX": "0", "SCALAR_DATASET": "Potential"},
      "the same no-mass-flux and dataset", rc=0, prep=odd_logs)
 
@@ -251,7 +252,7 @@ def other_size():
 
 
 same({**D, "SIMS": "PL"}, "a slice of another plane size", rc=0, prep=other_size,
-     must=["holds 256 points, the plane 64"])
+     must=["holds 256 points, the slice 64"])
 
 
 def no_velgrad():
@@ -270,9 +271,9 @@ def stale():
 
 same({**D, "SIMS": "PL"}, "a slice older than its inputs", rc=0, prep=stale)
 same({**D, "SIMS": "PL", "LAMINA_PRECISION": "triple"}, "run_ps_dtfe.sh's dry run fails: up to date by file times",
-     rc=0, prep=same_logs, must=["could not be worked out"])
+     rc=0, prep=same_logs, must=["settings not compared"])
 same({**D, "SIMS": "PL", "CENTER": "3"}, "a plane of another geometry is regenerated", rc=0, prep=same_logs,
-     must=["differs; regenerating", "+ rm -f"])
+     must=["has other settings, making it again", "+ rm -f"])
 
 
 def json_only():
@@ -281,7 +282,7 @@ def json_only():
 
 
 same({**D, "SIMS": "PL", "NU": "x8"}, "a plane 'lamina plane' cannot compare: kept, the simulation skipped", rc=1,
-     prep=json_only, must=["could not compare the plane's geometry"])
+     prep=json_only, must=["the existing slice cannot be read"])
 
 
 def json_bad():

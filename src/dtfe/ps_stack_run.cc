@@ -12,7 +12,6 @@
 #include <fcntl.h>
 #include <sys/stat.h>
 #include <unistd.h>
-#include <condition_variable>
 
 // What this sweep cannot do is not an error of the run: 'lamina stack' then makes the slices by '--grid-window' runs
 static int const PS_STACK_REFUSED = 4;
@@ -58,50 +57,11 @@ struct PSStackRequest
     }
 };
 
-// The partitions per axis of a sweep over N particles: some 72 particles a side, a second or two of tessellation each
-static size_t psStackPartitions(size_t const N)
-{
-    int const asked = Env::integer( "LAMINA_STACK_PARTITIONS", 0 );
-    return asked > 0 ? size_t( asked ) : size_t( std::max( 2L, std::lround( std::cbrt( double( N ) ) / 72. ) ) );
-}
-
 namespace
 {
-struct PSStackSweep
+struct PSStackSweep : PSPlaneSweep
 {
-    // one partition's tessellation while blocks of it wait, and the periods between its planes and the grid's
-    struct Part
-    {
-        std::shared_ptr<PSFlatPartition> F;
-        std::vector<meshDeposit::SweepBlock> blocks;
-        double bytes = 0.;
-    };
-    struct Task                               // a partition in one of its periods: its planes, in the sweep's
-    {
-        int pi;
-        long shift, lo, hi;
-    };
-    struct Piece                              // a block in one of its periods
-    {
-        long hi;
-        uint32_t block;
-        long shift;
-        std::shared_ptr<Part> part;
-        bool operator<(Piece const &o) const { return hi > o.hi; }   // (heaps: the one that ends first on top)
-    };
-
-    DTFE_State &state;
     PSStackRequest const &req;
-    PSPartitionPlan &plan;
-    PSLagrangianBins const &bins;
-    MESSAGE::Message &message;
-    int threads;
-    double spacing, meanMass;                 // the particles' mean spacing; the mean mass of a cell
-    long n[3];                                // the grid
-
-    static constexpr long G = 8;              // planes written at a time
-    long held = 64, tall = 48;                // K; and the most planes a block may span
-
     std::vector<int64_t> mass, volume;        // the ring: 'held' planes of the pixels, the grid's z fastest
     std::vector<uint16_t> bits;
     size_t stride[3];                         // of the ring's cells, per grid axis
@@ -112,283 +72,34 @@ struct PSStackSweep
     int fd[3] = { -1, -1, -1 };
     std::atomic<int> fdOver{ -1 };            // opened by the first count beyond the cap
     std::mutex overMutex;
-
-    // shared, under 'm'
-    std::mutex m;
-    std::condition_variable wake;
-    std::exception_ptr failed;
-    std::string refused;                      // why the sweep cannot be done at all
-    std::vector<Task> tasks;
-    size_t nextTask = 0;
-    std::vector<int> left;                    // per partition: its tasks not begun
-    std::vector< std::shared_ptr<Part> > kept;   // ... its tessellation, where a later period needs it again and there is room
-    long a = 0, b = 0;                        // the sweep's planes
-    std::vector< std::vector<Piece> > queue;  // per group of G planes: the pieces that begin in it, a heap
-    std::vector<long> open;                   // ... pieces not yet deposited, and tasks not yet cut to pieces
-    std::vector<char> written;
-    long doneGroups = 0, base = 0;            // groups with nothing open before them; the first plane in the ring
-    long nextWrite = 0;
-    int writing = 0, cutting = 0;
-    double liveBytes = 0., peakBytes = 0., roomBytes = 0.;
-    double tessSec = 0., depositSec = 0., writeSec = 0., waitSec = 0., volumeSum = 0.;
-    size_t nTets = 0, nPieces = 0, slicesDone = 0, slicesAll = 0;
-    std::chrono::steady_clock::time_point begun = std::chrono::steady_clock::now();
-
-    long groups() const { return ( b - a + G - 1 ) / G; }
-    long groupOf(long const plane) const { return ( std::max( plane, a ) - a ) / G; }
-    static double now() { return std::chrono::duration<double>( std::chrono::steady_clock::now().time_since_epoch() ).count(); }
+    struct Told { double sum[G] = { 0. }; uint32_t top[G] = { 0 }; size_t over[G] = { 0 }; };   // what the log says of a group's slices
+    std::vector<Told> told;
 
     PSStackSweep(DTFE_State &s, PSStackRequest const &r, PSPartitionPlan &p, PSLagrangianBins const &g, MESSAGE::Message &msg)
-        : state( s ), req( r ), plan( p ), bins( g ), message( msg ) {}
+        : PSPlaneSweep( s, p, g, msg ), req( r )
+    {
+        axis = req.axis;
+        across[0] = req.u; from[0] = req.u0; wide[0] = req.nu;
+        across[1] = req.v; from[1] = req.v0; wide[1] = req.nv;
+    }
     ~PSStackSweep()
     {
         for (int const f : fd) if ( f >= 0 ) ::close( f );
         if ( fdOver >= 0 ) ::close( fdOver );
     }
 
-    // the planes each partition's tetrahedra reach, from the particles of its padded box
-    std::vector< std::pair<double, double> > reach()
+    void begin() override
     {
-        int const ax = req.axis;
-        size_t const nc = bins.start32.size() - 1;
-        double const lo = double( state.options.region[2*ax] ), dx = double( Real( ( state.options.region[2*ax+1] - state.options.region[2*ax] )
-                                                                                   / state.options.gridSize[size_t(ax)] ) );
-        std::vector<float> low( nc, 1e30f ), high( nc, -1e30f );
-        parallelRanges( nc, threads, [&](size_t const c0, size_t const c1)
-        {
-            for (size_t c = c0; c < c1; ++c)
-                for (size_t k = bins.start32[c]; k < bins.start32[c+1]; ++k)
-                {
-                    Particle_data const &P = state.particles[bins.index[k]];
-                    double const q = double( P.lagPos[ax] ), L = bins.length[ax];
-                    double p = double( P.pos[ax] );
-                    p += L * ( std::nearbyint( ( q - p ) / L ) - double( bins.periods( ax, q ) ) );
-                    float const x = float( ( p - lo ) / dx );
-                    low[c] = std::min( low[c], x );
-                    high[c] = std::max( high[c], x );
-                }
-        } );
-        std::vector< std::pair<double, double> > out( size_t( plan.total ), { 1e30, -1e30 } );
-        for (int pi = 0; pi < plan.total; ++pi)
-        {
-            Box region, padded;
-            plan.regions( pi, region, padded );
-            std::vector< std::pair<long, long> > cells[3];
-            for (int d = 0; d < 3; ++d)
-            {
-                double const pad = std::min( 5. * spacing, double( plan.lagPadding[d] ) );   // (psFlatPartition begins with 3)
-                long const i0 = long( std::floor( ( double( region[2*d] ) - pad - bins.base[d] ) / bins.width[d] ) );
-                long const i1 = long( std::floor( ( double( region[2*d+1] ) + pad - bins.base[d] ) / bins.width[d] ) );
-                for (long i = i0; i <= i1; ++i)
-                {
-                    long const k = i >= 0 ? i / bins.cells[d] : -( ( bins.cells[d] - 1 - i ) / bins.cells[d] );
-                    cells[d].push_back( { i - k * bins.cells[d], k } );
-                }
-            }
-            for (auto const &x : cells[0]) for (auto const &y : cells[1]) for (auto const &z : cells[2])
-            {
-                size_t const c = ( size_t( x.first ) * size_t( bins.cells[1] ) + size_t( y.first ) ) * size_t( bins.cells[2] ) + size_t( z.first );
-                double const move = double( ax == 0 ? x.second : ax == 1 ? y.second : z.second ) * double( n[ax] );
-                if ( low[c] > high[c] ) continue;
-                out[size_t(pi)].first = std::min( out[size_t(pi)].first, double( low[c] ) + move );
-                out[size_t(pi)].second = std::max( out[size_t(pi)].second, double( high[c] ) + move );
-            }
-        }
-        return out;
+        told.assign( size_t( groups() ), Told() );
+        meshDeposit::Target target;
+        target.mass.w = mass.data(); target.mass.scale = scale / meanMass;
+        target.volume.w = volume.data(); target.volume.scale = scale;
+        target.bits = bits.data();
+        deposit.reset( new meshDeposit::StackDeposit( cells(), target, axis, held, a, b, threads ) );
     }
-
-    // the tasks of the planes a .. b - 1, by their lowest one
-    void listTasks(std::vector< std::pair<double, double> > const &planes)
+    void add(int const thread, meshDeposit::Mesh const &M, meshDeposit::SweepBlock const &B, long const shift) override
     {
-        tasks.clear();
-        left.assign( planes.size(), 0 );
-        long const N = n[req.axis];
-        for (size_t pi = 0; pi < planes.size(); ++pi)
-        {
-            if ( planes[pi].first > planes[pi].second ) continue;
-            long const lo = long( std::floor( planes[pi].first ) ) - 1, hi = long( std::floor( planes[pi].second ) ) + 1;
-            for (long k = -4; k <= 4; ++k)
-                if ( hi + k * N >= a and lo + k * N < b )
-                {
-                    tasks.push_back( Task{ int( pi ), k * N, lo + k * N, hi + k * N } );
-                    ++left[pi];
-                }
-        }
-        std::sort( tasks.begin(), tasks.end(), [](Task const &x, Task const &y) { return x.lo != y.lo ? x.lo < y.lo : x.pi != y.pi ? x.pi < y.pi : x.shift < y.shift; } );
-    }
-
-    // the most a layer of tessellations takes at once, in particles: the tasks that reach a window of the ring
-    double liveParticles() const
-    {
-        double most = 0.;
-        double const each = double( state.particles.size() ) / double( plan.total );
-        for (Task const &t : tasks)
-        {
-            size_t k = 0;
-            for (Task const &o : tasks) k += o.lo <= t.lo + held and o.hi >= t.lo;
-            most = std::max( most, double( k ) * each );
-        }
-        return most;
-    }
-
-    bool inWindow(meshDeposit::SweepBlock const &B, int const d, long const from, long const count) const
-    {
-        if ( count >= n[d] or B.cells[d] >= n[d] ) return true;
-        long const c = ( ( B.first[d] - from ) % n[d] + n[d] ) % n[d];   // (the block's first cell, from the window's)
-        return c < count or c + B.cells[d] > n[d];
-    }
-
-    // One partition tessellated (or taken from 'kept') and cut to blocks. Null: refused
-    std::shared_ptr<Part> tessellate(int const pi)
-    {
-        std::shared_ptr<Part> P( new Part );
-        User_options opt = state.options;
-        Box region, padded;
-        plan.regions( pi, region, padded );
-        opt.lagrangianRegion = region;
-        opt.psSuppressGridStats = opt.psDeferNormalization = opt.psUseSubgrid = true;
-        opt.verboseLevel = 0;
-        std::string why;
-        int tries = 0;
-        P->F = psFlatPartition( state.particles, bins, plan, pi, spacing, opt, why, tries );
-        if ( not P->F ) { std::lock_guard<std::mutex> lock( m ); if ( refused.empty() ) refused = why; return nullptr; }
-        PSFlatPartition &F = *P->F;
-        if ( not F.left.empty() ) { std::lock_guard<std::mutex> lock( m ); if ( refused.empty() ) refused = "tetrahedra half a box long or without volume"; return nullptr; }
-        // of the partition only the mesh is needed from here on
-        for (auto *const v : { &F.lag, &F.pos }) std::vector<double>().swap( *v );
-        for (auto *const v : { &F.vel, &F.weight, &F.mesh.v }) std::vector<float>().swap( *v );
-        std::vector<int32_t>().swap( F.degree );
-        for (int d = 0; d < 3; ++d) std::vector<int32_t>().swap( F.touched[d] );
-        meshDeposit::Grid grid = cells();
-        meshDeposit::halveTall( F.mesh, req.axis, tall );
-        meshDeposit::sweepBlocks( F.mesh, grid, req.axis, tall, P->blocks );
-        std::vector<float>().swap( F.mesh.q );
-        meshDeposit::Mesh const &M = F.mesh;
-        P->bytes = double( M.x.capacity() + M.mass.capacity() ) * 8. + double( M.tet.capacity() ) * 4. + double( M.bits.capacity() ) * 2.
-                   + double( P->blocks.capacity() * sizeof( meshDeposit::SweepBlock ) );
-        return P;
-    }
-
-    meshDeposit::Grid cells() const
-    {
-        meshDeposit::Grid g;
-        for (int d = 0; d < 3; ++d) { g.n[d] = n[d]; g.origin[d] = 0; g.dims[d] = n[d]; }
-        g.origin[req.u] = req.u0; g.dims[req.u] = req.nu;
-        g.origin[req.v] = req.v0; g.dims[req.v] = req.nv;
-        g.dims[req.axis] = held;
-        g.periodic = true;
-        double cell = 1.;
-        for (int d = 0; d < 3; ++d) cell *= double( Real( ( state.options.region[2*d+1] - state.options.region[2*d] ) / state.options.gridSize[size_t(d)] ) );
-        g.spacing = spacing / std::cbrt( cell );
-        g.mean = meanMass;
-        return g;
-    }
-
-    // ---- the jobs. Each takes the lock held, gives it up while it works, and holds it again at its end
-
-    void cutTask(std::unique_lock<std::mutex> &lock)
-    {
-        Task const T = tasks[nextTask++];
-        --left[size_t(T.pi)];
-        ++cutting;
-        std::shared_ptr<Part> P = kept[size_t(T.pi)];
-        kept[size_t(T.pi)].reset();
-        bool const again = bool( P );
-        lock.unlock();
-        double const t0 = now();
-        if ( not again ) P = tessellate( T.pi );
-        std::vector< std::pair<long, Piece> > pieces;
-        if ( P )
-            for (size_t k = 0; k < P->blocks.size(); ++k)
-            {
-                meshDeposit::SweepBlock const &B = P->blocks[k];
-                long const lo = B.first[req.axis] + T.shift, hi = lo + B.cells[req.axis] - 1;
-                if ( hi < a or lo >= b or not inWindow( B, req.u, req.u0, req.nu ) or not inWindow( B, req.v, req.v0, req.nv ) ) continue;
-                Piece q;
-                q.hi = std::min( hi, b - 1 );
-                q.block = uint32_t( k );
-                q.shift = T.shift;
-                q.part = P;
-                pieces.push_back( { groupOf( lo ), std::move( q ) } );
-            }
-        double const t1 = now();
-        lock.lock();
-        tessSec += t1 - t0;
-        --cutting;
-        if ( not P ) return;
-        if ( not again )
-        {
-            nTets += P->F->mesh.tets();
-            if ( T.shift == tasks[firstTask( T.pi )].shift ) volumeSum += P->F->lagVolume;
-            liveBytes += P->bytes;
-            peakBytes = std::max( peakBytes, liveBytes );
-            // (counted as gone when the last piece lets go of it)
-            Part *const raw = P.get();
-            P = std::shared_ptr<Part>( raw, [this, own = P](Part *) mutable { released( own ); } );
-            for (auto &q : pieces) q.second.part = P;
-        }
-        if ( left[size_t(T.pi)] > 0 and liveBytes < roomBytes ) kept[size_t(T.pi)] = P;
-        nPieces += pieces.size();
-        long const from = groupOf( T.lo );
-        for (auto &q : pieces)
-        {
-            if ( q.first < doneGroups or q.first < from )
-                throwError( "internal: a tetrahedron of partition ", T.pi, " reaches a plane its particles do not (please report this run's command)." );
-            ++open[size_t(q.first)];
-            queue[size_t(q.first)].push_back( std::move( q.second ) );
-            std::push_heap( queue[size_t(q.first)].begin(), queue[size_t(q.first)].end() );
-        }
-        --open[size_t(from)];
-        advance();
-    }
-    size_t firstTask(int const pi) const
-    {
-        for (size_t k = 0; k < tasks.size(); ++k) if ( tasks[k].pi == pi ) return k;
-        return 0;
-    }
-    // (the last holder of a partition's tessellation lets go: always with the lock held)
-    void released(std::shared_ptr<Part> &P) { liveBytes -= P->bytes; P.reset(); }
-
-    // groups whose every piece is deposited; planes whose groups are written
-    void advance()
-    {
-        while ( doneGroups < groups() and open[size_t(doneGroups)] == 0 ) ++doneGroups;
-        long g = ( base - a ) / G;
-        while ( g < groups() and written[size_t(g)] ) ++g;
-        base = a + g * G;
-        wake.notify_all();
-    }
-
-    // the first group with a piece whose planes are all in the ring, or -1
-    long depositable()
-    {
-        long const g0 = ( base - a ) / G, g1 = std::min( groups(), g0 + held / G );
-        for (long g = g0; g < g1; ++g)
-            if ( not queue[size_t(g)].empty() and queue[size_t(g)].front().hi < base + held ) return g;
-        return -1;
-    }
-
-    void depositSome(std::unique_lock<std::mutex> &lock, int const thread, long const g)
-    {
-        std::vector<Piece> &q = queue[size_t(g)], mine;
-        while ( mine.size() < 24 and not q.empty() and q.front().hi < base + held )
-        {
-            std::pop_heap( q.begin(), q.end() );
-            mine.push_back( std::move( q.back() ) );
-            q.pop_back();
-        }
-        lock.unlock();
-        double const t0 = now();
-        // (one partition's blocks after one another, in their order)
-        std::sort( mine.begin(), mine.end(), [](Piece const &x, Piece const &y) { return x.part != y.part ? x.part < y.part : x.block < y.block; } );
-        for (Piece const &p : mine)
-            deposit->block( thread, p.part->F->mesh, p.part->blocks[p.block], p.shift );
-        double const t1 = now();
-        lock.lock();
-        depositSec += t1 - t0;
-        open[size_t(g)] -= long( mine.size() );
-        mine.clear();                         // (with the lock held: 'released')
-        if ( open[size_t(g)] == 0 ) advance();
+        deposit->block( thread, M, B, shift );
     }
 
     static void writeAt(int const file, void const *data, size_t bytes, off_t at)
@@ -403,20 +114,16 @@ struct PSStackSweep
         }
     }
 
-    // group g's planes from the ring into the stack's files, and the ring cleared
-    void writeGroup(std::unique_lock<std::mutex> &lock)
+    // planes from the ring into the stack's files, and the ring cleared
+    void give(int, long const p0, long const planes) override
     {
-        long const g = nextWrite++;
-        ++writing;
-        lock.unlock();
-        double const t0 = now();
-        long const p0 = a + g * G, planes = std::min( b, p0 + G ) - p0;
         size_t const nu = size_t( req.nu ), nv = size_t( req.nv ), ROWS = 64;
         std::vector<float> den( size_t( planes ) * ROWS * nu );
         std::vector<uint16_t> str( req.streams.empty() ? 0 : den.size() );
         std::vector<uint8_t> cau( req.caustic.empty() ? 0 : den.size() );
-        double sum[G] = { 0. };
-        uint32_t top[G] = { 0 };
+        Told &t = told[size_t( ( p0 - a ) / G )];
+        double (&sum)[G] = t.sum;
+        uint32_t (&top)[G] = t.top;
         std::vector< std::pair<uint64_t, uint32_t> > over[G];
         double const inv = 1. / scale;
         size_t plane[G];
@@ -492,78 +199,17 @@ struct PSStackSweep
             if ( ::write( fdOver, rec.data(), rec.size() ) != ssize_t( rec.size() ) )   // (O_APPEND, one call)
                 throwError( "'--ps-stack': writing '", req.over, "' failed: ", std::strerror( errno ), "." );
         }
-        double const t1 = now();
-        lock.lock();
-        writeSec += t1 - t0;
-        --writing;
-        written[size_t(g)] = 1;
-        slicesDone += size_t( planes );
+        for (size_t k = 0; k < size_t( planes ); ++k) t.over[k] = over[k].size();
         if ( deposit->full() )
             throwError( "'--ps-stack': a cell's sum has outgrown its 64 bits (a density beyond 6e7 times the mean?)." );
-        double const each = double( nu ) * double( nv );
-        for (size_t k = 0; k < size_t( planes ); ++k)   // 'lamina stack' reads these lines
-            std::printf( "PS-DTFE stack: slice %ld mean %.9g streams %u over %zu\n", p0 - req.first + long( k ), sum[k] / each, top[k], over[k].size() );
+    }
+    void given(long const p0, long const planes) override
+    {
+        Told const &t = told[size_t( ( p0 - a ) / G )];
+        double const each = double( req.nu ) * double( req.nv );
+        for (long k = 0; k < planes; ++k)   // 'lamina stack' reads these lines
+            std::printf( "PS-DTFE stack: slice %ld mean %.9g streams %u over %zu\n", p0 - req.first + k, t.sum[k] / each, t.top[k], t.over[k] );
         std::fflush( stdout );
-        advance();
-    }
-
-    // one thread's work: what lets the sweep go on first, then what can be done ahead
-    void work(int const thread)
-    {
-        std::unique_lock<std::mutex> lock( m );
-        try
-        {
-            while ( not failed and refused.empty() and base < b )
-            {
-                bool const more = nextTask < tasks.size();
-                long g = -1;
-                if ( nextWrite < doneGroups and a + ( nextWrite + 1 ) * G <= base + held and writing < std::max( 1, ( threads + 1 ) / 2 ) ) writeGroup( lock );
-                else if ( more and tasks[nextTask].lo < base + held ) cutTask( lock );
-                else if ( ( g = depositable() ) >= 0 ) depositSome( lock, thread, g );
-                else if ( more and liveBytes < roomBytes and cutting < std::max( 1, threads - 1 ) ) cutTask( lock );
-                else
-                {
-                    double const t0 = now();
-                    wake.wait( lock );
-                    waitSec += now() - t0;
-                }
-            }
-        }
-        catch (...)
-        {
-            if ( not lock.owns_lock() ) lock.lock();
-            if ( not failed ) failed = std::current_exception();
-        }
-        wake.notify_all();
-    }
-
-    // the planes a .. b - 1
-    void sweep(long const from, long const to, std::vector< std::pair<double, double> > const &planes)
-    {
-        a = from; b = to;
-        listTasks( planes );
-        kept.assign( size_t( plan.total ), nullptr );
-        queue.assign( size_t( groups() ), {} );
-        open.assign( size_t( groups() ), 0 );
-        written.assign( size_t( groups() ), 0 );
-        nextTask = 0; doneGroups = 0; nextWrite = 0; base = a;
-        for (Task const &t : tasks) ++open[size_t( groupOf( t.lo ) )];
-        meshDeposit::Target target;
-        target.mass.w = mass.data(); target.mass.scale = scale / meanMass;
-        target.volume.w = volume.data(); target.volume.scale = scale;
-        target.bits = bits.data();
-        deposit.reset( new meshDeposit::StackDeposit( cells(), target, req.axis, held, a, b, threads ) );
-        {
-            std::lock_guard<std::mutex> lock( m );
-            advance();
-        }
-        std::vector<std::thread> team;
-        for (int t = 1; t < threads; ++t) team.emplace_back( [this, t] { work( t ); } );
-        work( 0 );
-        for (std::thread &t : team) t.join();
-        for (auto &q : queue) q.clear();
-        kept.clear();
-        if ( failed ) std::rethrow_exception( failed );
     }
 };
 } // namespace
@@ -588,6 +234,8 @@ static int psStackRun(DTFE_State &state, User_options &userOptions, Box &lagBoxG
         return PS_STACK_REFUSED;
     };
     if ( not periodicCopies or not psFlatWanted( state.options ) ) return refuse( "the options leave the sweep no way (periodic, exact, density and caustics only)" );
+    if ( state.options.aField.velocity_dispersion or state.options.aField.selectedExactExtras() )
+        return refuse( "it makes the density and the caustics only, not the fields weighted by the density" );
     if ( state.particles.empty() ) return refuse( "the particles are not in memory" );
 
     PSPartitionPlan plan;
@@ -598,53 +246,30 @@ static int psStackRun(DTFE_State &state, User_options &userOptions, Box &lagBoxG
     if ( not bins.on ) return refuse( "too many particles" );
 
     PSStackSweep S( state, req, plan, bins, message );
-    S.threads = threads;
-    double cell = 1.;
-    for (int d = 0; d < 3; ++d)
-    {
-        S.n[d] = long( state.options.gridSize[size_t(d)] );
-        cell *= ( double( state.options.region[2*d+1] ) - double( state.options.region[2*d] ) ) / double( S.n[d] );
-    }
-    double const rhoBar = state.options.rhoBar();
-    S.meanMass = rhoBar * cell;
     S.scale = std::ldexp( 1., 36 );           // (densities and stream counts below 2^26, to 1.5e-11)
-    S.spacing = psLagMeanSpacing( Real(1.), double( state.particles.size() ), plan.eulerLen );
     if ( not ( S.meanMass > 0. ) or not ( S.spacing > 0. ) ) return refuse( "no mean density" );
     if ( req.nu > S.n[req.u] or req.nv > S.n[req.v] ) throwError( "'--ps-stack': a slice wider than the grid." );
 
     // THE MEMORY: the particles and their bins, the tessellations at work and in waiting, and for the rest planes
     std::string why;
     double const budget = req.memory > 0. ? req.memory : autoTuneBudget( autoTunePhysicalRAM(), why );
-    double const N = double( state.particles.size() ), perPart = N / double( plan.total );
-    double const grown = std::pow( 1. + 6. * std::cbrt( double( plan.total ) / N ), 3. );
-    double const particles = N * ( double( sizeof( Particle_data ) ) + 4. ), building = 800. * perPart * grown * double( threads );
     double const planeBytes = 18. * double( req.nu ) * double( req.nv );
     auto const planes = S.reach();
     S.a = req.slices.front().first + req.first; S.b = req.slices.back().second + req.first;
     S.listTasks( planes );
-    double const MESH = 220.;                 // bytes per particle of a tessellation in waiting
     int const asked = Env::integer( "LAMINA_STACK_PLANES", 0 );
-    S.held = 96;
-    double live = 0.;
-    for (;; S.held -= PSStackSweep::G)
-    {
-        live = std::min( N * 1.2, S.liveParticles() ) * MESH * grown;
-        if ( S.held <= 32 or particles + building + live + planeBytes * double( S.held ) <= budget ) break;
-    }
-    if ( asked >= 16 ) S.held = ( asked + PSStackSweep::G - 1 ) / PSStackSweep::G * PSStackSweep::G;
-    double const need = particles + building + live + planeBytes * double( S.held );
+    long const force = asked >= 16 ? ( asked + PSStackSweep::G - 1 ) / PSStackSweep::G * PSStackSweep::G : 0;
+    double const need = S.planMemory( budget, planeBytes, force ? force : 96, force ? force : 32 );
     if ( need > budget and asked <= 0 )
-        return refuse( "it would take " + std::to_string( need / 1e9 ) + " GB of the " + std::to_string( budget / 1e9 ) + " GB it may" );
+        return refuse( "it would take " + std::to_string( need / gb::kMemory ) + " GB of the " + std::to_string( budget / gb::kMemory ) + " GB it may" );
     S.tall = std::max( S.held / 2, S.held - 24 );
-    S.roomBytes = std::max( live, budget - particles - building - planeBytes * double( S.held ) );
     runProgressSetPredicted( need );
 
     size_t slices = 0;
     for (auto const &r : req.slices) slices += size_t( r.second - r.first );
-    S.slicesAll = slices;
     message << MESSAGE::cBold() << "PS-DTFE:" << MESSAGE::cReset() << " a stack of " << slices << " slices of " << req.nu << " x " << req.nv
-            << " pixels in one sweep: " << S.held << " planes held (" << planeBytes * double( S.held ) / 1e9 << " GB), blocks of at most " << S.tall << ", "
-            << plan.total << " partitions, " << threads << " threads; about " << need / 1e9 << " GB of " << budget / 1e9 << " GB.\n" << MESSAGE::Flush;
+            << " pixels in one sweep: " << S.held << " planes held (" << planeBytes * double( S.held ) / gb::kMemory << " GB), blocks of at most " << S.tall << ", "
+            << plan.total << " partitions, " << threads << " threads; about " << need / gb::kMemory << " GB of " << budget / gb::kMemory << " GB.\n" << MESSAGE::Flush;
 
     engineNote::deposit( "shared faces" );
 
@@ -673,7 +298,7 @@ static int psStackRun(DTFE_State &state, User_options &userOptions, Box &lagBoxG
     char line[400];
     std::snprintf( line, sizeof line, " the sweep took %.1f s (setup %.1f s): tessellations %.1f, deposits %.1f, writing %.1f, waiting %.1f thread-seconds; "
                    "%.4g tetrahedra in %zu blocks; tessellations in memory at most %.2f GB.\n",
-                   wall, setup, S.tessSec, S.depositSec, S.writeSec, S.waitSec, double( S.nTets ), S.nPieces, S.peakBytes / 1e9 );
+                   wall, setup, S.tessSec, S.depositSec, S.writeSec, S.waitSec, double( S.nTets ), S.nPieces, S.peakBytes / gb::kMemory );
     message << MESSAGE::cBold() << "PS-DTFE:" << MESSAGE::cReset() << line << MESSAGE::Flush;
     // the partitions' own tetrahedra fill the period once (their Lagrangian volumes), where the sweep took them all
     if ( req.slices.size() == 1 and req.slices[0].second - req.slices[0].first == S.n[req.axis] )

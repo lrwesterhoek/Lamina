@@ -270,7 +270,7 @@ else
         && case "$n0" in "PS-DTFE: GPU share "*" (--gpu-share auto: performance"*) true ;; *) false ;; esac \
         && ! grep -aqE "$FALLBACK" "$TMP/S2_none.log" "$TMP/S2_auto.log" && same "$TMP/S2_auto" "$TMP/S2_none"
     check "S2 PS: a run without '--gpu-share' is '--gpu-share auto': the loop note '${n0%% (*}', every output byte for byte, no fall-back (exit $r0, $ra)" $?
-    # S3: without '--gpu', a share other than 0 asks for the GPU (a stack's Speed, the launcher's), 0 keeps the CPU
+    # S3: without '--gpu', a share other than 0 asks for the GPU (a stack's Advanced Device), 0 keeps the CPU
     SY=("${B0[@]}" --field density_a velocity_a --exact --partition 2 2 2 --max-concurrent 2)
     RUN_ENV=(OMP_NUM_THREADS=2)
     go "$TMP/S3_auto" "$PS" "${SY[@]}" --gpu-share auto; ra=$?

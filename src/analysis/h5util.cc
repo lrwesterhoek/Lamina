@@ -36,6 +36,7 @@ void check(herr_t rc, const char* what, const std::string& name) {
 }  // namespace
 
 std::string error_text() {
+    const Gate gate;
     std::vector<std::string> descs;   // innermost first
     H5Ewalk2(H5E_DEFAULT, H5E_WALK_UPWARD, walk_cb, &descs);
     H5Eclear2(H5E_DEFAULT);
@@ -46,13 +47,18 @@ std::string error_text() {
     return top + " (" + descs.front() + ")";
 }
 
-void quiet() { H5Eset_auto2(H5E_DEFAULT, nullptr, nullptr); }
+void quiet() {
+    const Gate gate;
+    H5Eset_auto2(H5E_DEFAULT, nullptr, nullptr);
+}
 
 void Id::reset() {
+    const Gate gate;
     if (id_ >= 0) close();
 }
 
 bool Id::close() {
+    const Gate gate;
     if (id_ < 0) return true;
     herr_t rc;
     switch (H5Iget_type(id_)) {
@@ -70,6 +76,7 @@ bool Id::close() {
 }
 
 Id open_file(const std::string& path, unsigned flags) {
+    const Gate gate;
     hdf5filters::enable();
     const hid_t f = H5Fopen(path.c_str(), flags, H5P_DEFAULT);
     if (f < 0) throw Error(error_text());   // "Unable to open file (truncated file: ...)", as h5py words it
@@ -77,6 +84,7 @@ Id open_file(const std::string& path, unsigned flags) {
 }
 
 Id create_file(const std::string& path, bool exclusive) {
+    const Gate gate;
     Id fcpl(check(H5Pcreate(H5P_FILE_CREATE), "Unable to make a property list"));
     H5Pset_obj_track_times(fcpl, 0);   // the root group holds no creation time: the same run gives the same bytes
     return Id(check(H5Fcreate(path.c_str(), exclusive ? H5F_ACC_EXCL : H5F_ACC_TRUNC, fcpl, H5P_DEFAULT),
@@ -84,6 +92,7 @@ Id create_file(const std::string& path, bool exclusive) {
 }
 
 bool exists(hid_t loc, const std::string& path) {
+    const Gate gate;
     // each component in turn, as h5py's 'name in group' (a dangling link is not there)
     std::string sofar;
     size_t i = 0;
@@ -103,6 +112,7 @@ bool exists(hid_t loc, const std::string& path) {
 }
 
 static H5I_type_t kind_of(hid_t loc, const std::string& name) {
+    const Gate gate;
     if (!exists(loc, name)) return H5I_BADID;
     const hid_t o = H5Oopen(loc, name.c_str(), H5P_DEFAULT);
     if (o < 0) {
@@ -114,20 +124,30 @@ static H5I_type_t kind_of(hid_t loc, const std::string& name) {
     return t;
 }
 
-bool is_dataset(hid_t loc, const std::string& name) { return kind_of(loc, name) == H5I_DATASET; }
-bool is_group(hid_t loc, const std::string& name) { return kind_of(loc, name) == H5I_GROUP; }
+bool is_dataset(hid_t loc, const std::string& name) {
+    const Gate gate;
+    return kind_of(loc, name) == H5I_DATASET;
+}
+bool is_group(hid_t loc, const std::string& name) {
+    const Gate gate;
+    return kind_of(loc, name) == H5I_GROUP;
+}
 
 Id open_group(hid_t loc, const std::string& name) {
+    const Gate gate;
     return Id(check(H5Gopen2(loc, name.c_str(), H5P_DEFAULT), "Unable to open group " + name));
 }
 Id open_dataset(hid_t loc, const std::string& name) {
+    const Gate gate;
     return Id(check(H5Dopen2(loc, name.c_str(), H5P_DEFAULT), "Unable to open dataset " + name));
 }
 Id create_group(hid_t loc, const std::string& name) {
+    const Gate gate;
     return Id(check(H5Gcreate2(loc, name.c_str(), H5P_DEFAULT, H5P_DEFAULT, H5P_DEFAULT),
                     "Unable to create group " + name));
 }
 Id require_group(hid_t loc, const std::string& name) {
+    const Gate gate;
     return is_group(loc, name) ? open_group(loc, name) : create_group(loc, name);
 }
 
@@ -137,6 +157,7 @@ static herr_t member_cb(hid_t, const char* name, const H5L_info_t*, void* data) 
 }
 
 std::vector<std::string> members(hid_t group) {
+    const Gate gate;
     std::vector<std::string> out;
     hsize_t idx = 0;
     if (H5Literate(group, H5_INDEX_NAME, H5_ITER_INC, &idx, member_cb, &out) < 0) fail("Unable to list a group");
@@ -144,6 +165,7 @@ std::vector<std::string> members(hid_t group) {
 }
 
 void copy_object(hid_t src, const std::string& name, hid_t dst, const std::string& dst_name) {
+    const Gate gate;
     check(H5Ocopy(src, name.c_str(), dst, dst_name.c_str(), H5P_DEFAULT, H5P_DEFAULT), "Unable to copy", name);
 }
 
@@ -154,6 +176,7 @@ hsize_t Shape::row_elems() const {
 }
 
 Shape shape_of(hid_t dset) {
+    const Gate gate;
     Id sp(check(H5Dget_space(dset), "Unable to get a dataspace"));
     const int nd = H5Sget_simple_extent_ndims(sp);
     if (nd < 0) fail("Unable to read a dataset's shape");
@@ -163,13 +186,29 @@ Shape shape_of(hid_t dset) {
     return s;
 }
 
-Id type_of(hid_t dset) { return Id(check(H5Dget_type(dset), "Unable to get a dataset's type")); }
-bool same_type(hid_t a, hid_t b) { return H5Tequal(a, b) > 0; }
-bool is_float(hid_t type) { return H5Tget_class(type) == H5T_FLOAT; }
-bool is_integer(hid_t type) { return H5Tget_class(type) == H5T_INTEGER; }
-size_t type_size(hid_t type) { return H5Tget_size(type); }
+Id type_of(hid_t dset) {
+    const Gate gate;
+    return Id(check(H5Dget_type(dset), "Unable to get a dataset's type"));
+}
+bool same_type(hid_t a, hid_t b) {
+    const Gate gate;
+    return H5Tequal(a, b) > 0;
+}
+bool is_float(hid_t type) {
+    const Gate gate;
+    return H5Tget_class(type) == H5T_FLOAT;
+}
+bool is_integer(hid_t type) {
+    const Gate gate;
+    return H5Tget_class(type) == H5T_INTEGER;
+}
+size_t type_size(hid_t type) {
+    const Gate gate;
+    return H5Tget_size(type);
+}
 
 Id create_dataset(hid_t loc, const std::string& name, hid_t type, const std::vector<hsize_t>& dims) {
+    const Gate gate;
     Id sp(check(dims.empty() ? H5Screate(H5S_SCALAR) : H5Screate_simple(int(dims.size()), dims.data(), nullptr),
                 "Unable to make a dataspace"));
     Id dcpl(check(H5Pcreate(H5P_DATASET_CREATE), "Unable to make a property list"));
@@ -179,6 +218,7 @@ Id create_dataset(hid_t loc, const std::string& name, hid_t type, const std::vec
 }
 
 static void rows_io(hid_t dset, hsize_t lo, hsize_t n, hid_t memtype, void* rbuf, const void* wbuf) {
+    const Gate gate;
     const Shape s = shape_of(dset);
     if (s.scalar()) {
         const herr_t rc = rbuf ? H5Dread(dset, memtype, H5S_ALL, H5S_ALL, H5P_DEFAULT, rbuf)
@@ -200,6 +240,7 @@ static void rows_io(hid_t dset, hsize_t lo, hsize_t n, hid_t memtype, void* rbuf
 }
 
 void read_rows(hid_t dset, hsize_t lo, hsize_t n, hid_t memtype, void* buf) {
+    const Gate gate;
     // compressed chunks (a compact snapshot, h5_rows.h): inflated by every thread; HDF5 does it on one
     if (n >= 65536 && h5rows::compressed(dset)) {
         if (!h5rows::read(dset, lo, n, memtype, buf)) fail("Can't read data");
@@ -209,6 +250,7 @@ void read_rows(hid_t dset, hsize_t lo, hsize_t n, hid_t memtype, void* buf) {
 }
 
 void read_row_list(hid_t dset, const std::vector<hsize_t>& rows, hid_t memtype, void* buf) {
+    const Gate gate;
     if (rows.empty()) return;
     const Shape s = shape_of(dset);
     if (s.scalar() || s.dims.size() > 2) fail("read_row_list: a 1D or 2D dataset only");
@@ -229,10 +271,12 @@ void read_row_list(hid_t dset, const std::vector<hsize_t>& rows, hid_t memtype, 
     if (H5Dread(dset, memtype, msp, fsp, H5P_DEFAULT, buf) < 0) fail_read(dset);
 }
 void write_rows(hid_t dset, hsize_t lo, hsize_t n, hid_t memtype, const void* buf) {
+    const Gate gate;
     rows_io(dset, lo, n, memtype, nullptr, buf);
 }
 
 bool has_attr(hid_t obj, const std::string& name) {
+    const Gate gate;
     const htri_t r = H5Aexists(obj, name.c_str());
     if (r < 0) H5Eclear2(H5E_DEFAULT);
     return r > 0;
@@ -244,6 +288,7 @@ static herr_t attr_cb(hid_t, const char* name, const H5A_info_t*, void* data) {
 }
 
 std::vector<std::string> attr_names(hid_t obj) {
+    const Gate gate;
     std::vector<std::string> out;
     hsize_t idx = 0;
     if (H5Aiterate2(obj, H5_INDEX_NAME, H5_ITER_INC, &idx, attr_cb, &out) < 0) fail("Unable to list attributes");
@@ -251,6 +296,7 @@ std::vector<std::string> attr_names(hid_t obj) {
 }
 
 static size_t attr_count(hid_t a, std::vector<hsize_t>* dims_out) {
+    const Gate gate;
     Id sp(check(H5Aget_space(a), "Unable to get an attribute's dataspace"));
     const int nd = H5Sget_simple_extent_ndims(sp);
     std::vector<hsize_t> dims(size_t(std::max(nd, 0)));
@@ -260,6 +306,7 @@ static size_t attr_count(hid_t a, std::vector<hsize_t>* dims_out) {
 }
 
 std::vector<double> attr_doubles(hid_t obj, const std::string& name) {
+    const Gate gate;
     Id a(check(H5Aopen(obj, name.c_str(), H5P_DEFAULT), "Unable to open attribute " + name));
     std::vector<double> v(attr_count(a, nullptr));
     if (!v.empty() && H5Aread(a, H5T_NATIVE_DOUBLE, v.data()) < 0) fail("Unable to read attribute " + name);
@@ -267,6 +314,7 @@ std::vector<double> attr_doubles(hid_t obj, const std::string& name) {
 }
 
 std::vector<int64_t> attr_ints(hid_t obj, const std::string& name) {
+    const Gate gate;
     Id a(check(H5Aopen(obj, name.c_str(), H5P_DEFAULT), "Unable to open attribute " + name));
     std::vector<int64_t> v(attr_count(a, nullptr));
     if (!v.empty() && H5Aread(a, H5T_NATIVE_INT64, v.data()) < 0) fail("Unable to read attribute " + name);
@@ -274,6 +322,7 @@ std::vector<int64_t> attr_ints(hid_t obj, const std::string& name) {
 }
 
 std::vector<hsize_t> attr_dims(hid_t obj, const std::string& name) {
+    const Gate gate;
     Id a(check(H5Aopen(obj, name.c_str(), H5P_DEFAULT), "Unable to open attribute " + name));
     std::vector<hsize_t> d;
     attr_count(a, &d);
@@ -281,6 +330,7 @@ std::vector<hsize_t> attr_dims(hid_t obj, const std::string& name) {
 }
 
 bool attr_is_float(hid_t obj, const std::string& name) {
+    const Gate gate;
     Id a(check(H5Aopen(obj, name.c_str(), H5P_DEFAULT), "Unable to open attribute " + name));
     Id t(check(H5Aget_type(a), "Unable to get an attribute's type"));
     return H5Tget_class(t) == H5T_FLOAT;
@@ -288,6 +338,7 @@ bool attr_is_float(hid_t obj, const std::string& name) {
 
 static void set_attr(hid_t obj, const std::string& name, hid_t type, const void* data,
                      const std::vector<hsize_t>& dims) {
+    const Gate gate;
     if (has_attr(obj, name) && H5Adelete(obj, name.c_str()) < 0) fail("Unable to replace attribute " + name);
     Id sp(check(dims.empty() ? H5Screate(H5S_SCALAR) : H5Screate_simple(int(dims.size()), dims.data(), nullptr),
                 "Unable to make a dataspace"));
@@ -296,18 +347,28 @@ static void set_attr(hid_t obj, const std::string& name, hid_t type, const void*
 }
 
 void set_attr_f64(hid_t obj, const std::string& name, const std::vector<double>& v, const std::vector<hsize_t>& dims) {
+    const Gate gate;
     set_attr(obj, name, H5T_NATIVE_DOUBLE, v.data(), dims);
 }
-void set_attr_f64(hid_t obj, const std::string& name, double v) { set_attr(obj, name, H5T_NATIVE_DOUBLE, &v, {}); }
+void set_attr_f64(hid_t obj, const std::string& name, double v) {
+    const Gate gate;
+    set_attr(obj, name, H5T_NATIVE_DOUBLE, &v, {});
+}
 void set_attr_i64(hid_t obj, const std::string& name, const std::vector<int64_t>& v, const std::vector<hsize_t>& dims) {
+    const Gate gate;
     set_attr(obj, name, H5T_NATIVE_INT64, v.data(), dims);
 }
-void set_attr_i64(hid_t obj, const std::string& name, int64_t v) { set_attr(obj, name, H5T_NATIVE_INT64, &v, {}); }
+void set_attr_i64(hid_t obj, const std::string& name, int64_t v) {
+    const Gate gate;
+    set_attr(obj, name, H5T_NATIVE_INT64, &v, {});
+}
 void set_attr_u32(hid_t obj, const std::string& name, const std::vector<uint32_t>& v, const std::vector<hsize_t>& dims) {
+    const Gate gate;
     set_attr(obj, name, H5T_NATIVE_UINT32, v.data(), dims);
 }
 
 void copy_attr(hid_t src, const std::string& name, hid_t dst) {
+    const Gate gate;
     Id a(check(H5Aopen(src, name.c_str(), H5P_DEFAULT), "Unable to open attribute " + name));
     Id t(check(H5Aget_type(a), "Unable to get an attribute's type"));
     Id sp(check(H5Aget_space(a), "Unable to get an attribute's dataspace"));
@@ -329,10 +390,12 @@ void copy_attr(hid_t src, const std::string& name, hid_t dst) {
 }
 
 void copy_attrs(hid_t src, hid_t dst) {
+    const Gate gate;
     for (const auto& n : attr_names(src)) copy_attr(src, n, dst);
 }
 
 std::optional<double> swift_header_value(hid_t file, const std::string& name) {
+    const Gate gate;
     static const std::pair<const char*, const char*> kCosmology[] = {
         {"HubbleParam", "h"}, {"Omega0", "Omega_m"}, {"OmegaLambda", "Omega_lambda"}};
     try {

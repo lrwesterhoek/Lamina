@@ -19,7 +19,7 @@ inline const char* const kKinds[] = {"data", "grids", "pipeline", "plots", "cust
 bool known_kind(const std::string& kind);         // JOB_KINDS, and the app's own: voids, columns, ..., the simulations (sim_jobs.h)
 bool heavy_kind(const std::string& kind);         // HEAVY_KINDS and the simulations: never started next to another DTFE run
 
-// The Runs tab's 'Build void catalogue' (the Qt app only): lamina voids on one run's density grid, its catalogue in the
+// The Runs tab's 'Make missing files…' (the Qt app only): lamina voids on one run's density grid, its catalogue in the
 // analysis cache's lamina folder, where Explore reads it (the launcher queues a Plots job of the Python pipeline's
 // 'voidcat' set instead).
 struct VoidsJob {
@@ -43,7 +43,7 @@ struct ColumnsJob {
     std::string summary() const;
 };
 
-// The Runs tab's 'Write mean-field grids': lamina meanfield on one PS-DTFE output written before the pipeline wrote
+// The Runs tab's 'Make missing files…': lamina meanfield on one PS-DTFE output written before the pipeline wrote
 // them itself (MEAN_FIELD_GRIDS), so Explore and the analysis read them instead of computing them
 struct MeanFieldJob {
     std::string root, title;           // the output '<dir>/<prefix>'; the run's name for the queue
@@ -56,9 +56,9 @@ struct MeanFieldJob {
     std::string summary() const;
 };
 
-// The Runs tab's 'Make fast-read copies': for an output written before the pipeline made them (or with COARSE_GRIDS /
+// The Runs tab's 'Make missing files…': for an output written before the pipeline made them (or with COARSE_GRIDS /
 // BRICK_GRIDS off), lamina coarse (the 512^3 / 256^3 copies Explore previews and the 3D view read) and lamina bricks
-// (the density and velocity as 32^3 bricks: z-planes without a whole-file read), keeping 100 GB of the disk free
+// (the density and velocity as 32^3 bricks: z-planes without a whole-file read), leaving kKeepFreeBytes (util.h) free
 struct CopiesJob {
     std::string root, title;           // the output '<dir>/<prefix>'; the run's name for the queue
     bool coarse = true, bricks = true;
@@ -68,7 +68,6 @@ struct CopiesJob {
     jobs::Problems problems() const;
     std::string summary() const;
 };
-inline constexpr double kCopiesKeepFreeGb = 100;     // the drivers' floor (lamina bricks --keep-free-gb)
 
 // One job of any kind built from its settings.
 class Built {
@@ -115,7 +114,7 @@ std::optional<size_t> next_waiting(const std::vector<QueuedJob>& q);
 std::string state_icon(const std::string& state);         // QUEUE_ICON
 std::string queued_advanced(const QueuedJob& j);          // its Advanced settings on one line, '' for none
 std::string queue_line(const QueuedJob& j, size_t k);     // the Queue list's row (k from 1)
-std::string queue_tip(const QueuedJob& j);
+std::string queue_tip(const QueuedJob& j);                 // what its row leaves out: the settings under More
 std::string queue_detail(const QueuedJob& j);             // the pane under the list
 std::string state_counts(const std::vector<QueuedJob>& q);   // '2 done, 1 failed' (first-seen order)
 std::string check_icon(const std::string& level);         // CHECK_ICON ('✖  ', '⚠  ', ...)

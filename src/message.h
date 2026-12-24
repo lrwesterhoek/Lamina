@@ -22,8 +22,9 @@
 
 
 /*
-    Runtime user messages, filtered by 'verboseLevel' (3 all, incl. progress; 2 user messages, warnings, errors; 1 warnings
-    and errors; 0 errors only). Streamed with operator<<, e.g. Message m(level); m << "x = " << 10 << "\n"; */
+    Runtime user messages, filtered by 'verboseLevel' (3 all, incl. percentages; 2 user messages, warnings, errors; 1 the
+    short log (the lines of a 'Message m( brief( level ) )'), warnings, errors; 0 errors only). Streamed with operator<<,
+    e.g. Message m(level); m << "x = " << 10 << "\n"; */
 
 
 #ifndef MESSAGE_HEADER
@@ -107,7 +108,7 @@ struct EndErrorMessage
 {
     inline friend std::ostream& operator << (std::ostream& out, EndErrorMessage &end)
     {
-        out << " The program ended unsucessfully!\n\n";
+        out << " The program ended unsuccessfully!\n\n";
         exit( EXIT_FAILURE );
         return out;
     }
@@ -151,7 +152,7 @@ struct Error
     Error(int const verboseLevel)
     {
         if ( verboseLevel<0 )
-            OUT << "\n\n~~~ ERROR ~~~ " << "The constructor of the 'Error' class must receive an integer value >= " << 0 << ". This represents the verbose level of the program - check 'message.h' for additional details." << " The program ended unsucessfully!\n";
+            OUT << "\n\n~~~ ERROR ~~~ " << "The constructor of the 'Error' class must receive an integer value >= " << 0 << ". This represents the verbose level of the program - check 'message.h' for additional details." << " The program ended unsuccessfully!\n";
         _verboseLevel = verboseLevel;
         iterationNo = 0;
     }
@@ -195,6 +196,10 @@ struct Warning
         return *this;
     }
 };
+
+
+// The level of a message that belongs in the short log: 'Message m( brief( level ) )' prints at every level but 0.
+inline int brief(int const verboseLevel) { return verboseLevel == 1 ? 2 : verboseLevel; }
 
 
 // Sends a message to the user; printed only if verbose level >= 2.

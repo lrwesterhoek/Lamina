@@ -204,8 +204,7 @@ int run_demo_snapshot(int argc, char** argv) {
     int dim = 3;
     po::options_description opts(
         "lamina demo-snapshot --out <file.hdf5> [options]\n\n"
-        "A synthetic Gadget HDF5 snapshot (input type 105) for a first run: a Zel'dovich pancake that multi-streams once "
-        "A*k >= 1, on a jittered lattice. The same particles as tests/generate_ps_test_data.py with the same options.\n\n"
+        "A small synthetic Gadget HDF5 snapshot for a first run: a pancake that has collapsed into several streams.\n\n"
         "Options");
     opts.add_options()("help,h", "this help")("out", po::value(&out), "the snapshot to write")(
         "n", po::value(&n)->default_value(32), "particles per side (n^3, or n^2 with --dim 2)")(

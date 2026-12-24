@@ -154,7 +154,7 @@ usage() {
     echo "      ignored; '-Dark' is stripped for the API call -- ICs are served under the"
     echo "      baryonic run's name only)"
     echo "  API key: ~/.tng_api_key file (recommended), TNG_API_KEY env, or -k/--api-key (other programs on this"
-    echo "      machine can see it there while the download runs)."
+    echo "      computer can see it there during the download)."
 }
 
 # ---- Parse arguments ------------------------------------------------------
@@ -181,7 +181,7 @@ write_wget_config || { echo "Error: could not write wget's settings file in ${TM
 
 echo "Downloading TNG ${MODE} files..."
 echo "Simulation:     ${SIMULATION}"
-echo "Data directory: ${DATA_DIR}"
+echo "Data folder:    ${DATA_DIR}"
 [ "${MODE}" != "tree" ] && [ "${MODE}" != "ics" ] && echo "Snapshots:      ${SNAPSHOTS[*]}"
 echo ""
 

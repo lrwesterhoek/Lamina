@@ -65,7 +65,7 @@ struct PSMergeStaging
     {
         orderedMerge = o.psOrderedMerge;
         if ( Env::isSet( "LAMINA_MERGE_STAGE_GB" ) )
-            stageCapBytes = std::max( 0., Env::real( "LAMINA_MERGE_STAGE_GB", 0. ) ) * 1.e9;
+            stageCapBytes = std::max( 0., Env::real( "LAMINA_MERGE_STAGE_GB", 0. ) ) * gb::kMemory;
         staging = orderedMerge and psConcurrency > 1 and stageCapBytes != 0.;
         // may a partition of 'bytes' be staged now? (under mergeMutex) The gate guards every start when it has an
         // estimate and the partitions are gated (the omp loop: not the speed split, unless asked for)
@@ -172,14 +172,14 @@ static void psReportMergeMode(PSLoopCtx &c)
     {
         char rb[96];
         std::snprintf( rb, sizeof(rb), ", in RAM up to the %.1f GB the memory budget leaves beside the plan",
-                       std::max( 0., state.options.psParkRoom ) / 1.e9 );
+                       std::max( 0., state.options.psParkRoom ) / gb::kMemory );
         parkRoomText = rb;
         if ( parkFloor > 0 )   // the dynamic concurrency: the room shrinks beyond the plan's partitions (parkWhere)
         {
             double const lane = state.options.psPartitionBytes
                                 - std::min( state.options.psOnceBytes, state.options.psPartitionBytes );
             std::snprintf( rb, sizeof(rb), ", less a lane (%.2f GB) for each partition in flight beyond the plan's %d",
-                           lane / 1.e9, parkFloor );
+                           lane / gb::kMemory, parkFloor );
             parkRoomText += rb;
         }
     }
@@ -187,7 +187,7 @@ static void psReportMergeMode(PSLoopCtx &c)
         message << MESSAGE::cBold() << "PS-DTFE:" << MESSAGE::cReset() << " partitions merge in index order "
                 << "(bit-reproducible sums); "
                 << ( staging ? ( stageCapBytes > 0. ? "one finished before its turn waits in memory, up to "
-                                 + std::to_string( int( std::round( stageCapBytes / 1.e9 ) ) ) + " GB in all "
+                                 + std::to_string( int( std::round( stageCapBytes / gb::kMemory ) ) ) + " GB in all "
                                  "(LAMINA_MERGE_STAGE_GB), while its thread goes on"
                                  : gateGuards ? std::string( "one finished before its turn waits in memory and its "
                                  "thread goes on (the memory gate admits the next partition)" )
@@ -449,8 +449,8 @@ static void psRunPartitionLoop(PSLoopCtx &c, PartitionMemoryGate &memoryGate, Pr
         {
             overlap = false;
             message << MESSAGE::cBold() << "PS-DTFE:" << MESSAGE::cReset() << " look-ahead off: the ~"
-                    << std::round( aheadBytes/1.e7 )/100. << " GB it holds is more than the ~"
-                    << std::round( std::max( 0., state.options.psLookAheadRoom )/1.e7 )/100. << " GB the memory "
+                    << std::round( 100. * aheadBytes / gb::kMemory ) / 100. << " GB it holds is more than the ~"
+                    << std::round( 100. * std::max( 0., state.options.psLookAheadRoom ) / gb::kMemory ) / 100. << " GB the memory "
                     << "budget leaves beside one partition; partitions are prepared in turn.\n" << MESSAGE::Flush;
         }
     }
@@ -461,7 +461,7 @@ static void psRunPartitionLoop(PSLoopCtx &c, PartitionMemoryGate &memoryGate, Pr
                 << ( gpuDeposit ? " on the GPU" : " (LAMINA_OVERLAP=1)" )
                 << ( state.options.psGpuShareMille < 1000
                      ? " (and on the CPU for the GPU share's other partitions)" : "" )
-                << " (~" << std::round( aheadBytes/1.e7 )/100.
+                << " (~" << std::round( 100. * aheadBytes / gb::kMemory ) / 100.
                 << " GB more in memory; '--no-overlap' switches it off).\n" << MESSAGE::Flush;
 
         // every partition in index order (a skipped one too: it takes its turn in the ordered merge), the next one
@@ -580,7 +580,7 @@ static void psReportLoopEnd(PSLoopCtx &c)
         auto gbText = [](double const b) { char t[32]; std::snprintf( t, sizeof(t), "%.2f", b / 1.e9 ); return std::string( t ); };
         message << MESSAGE::cDim() << "  ordered merge: " << nStaged << " partition(s) finished before their turn: "
                 << ( nStaged - nSpilled ) << " waited in memory (at most " << stagedPeakCount << " at once, "
-                << std::round( stagedPeakBytes / 1.e7 ) / 100. << " GB), " << nSpilled << " spilled to disk"
+                << std::round( 100. * stagedPeakBytes / gb::kMemory ) / 100. << " GB), " << nSpilled << " spilled to disk"
                 << ( nSpilled > 0 ? " (at most " + std::to_string( spilledPeakCount ) + " at once, "
                                     + gbText( spillWritten ) + " GB written)"
                                   : spillUsable or not staging ? std::string() : " (" + spillWhy + ")" )

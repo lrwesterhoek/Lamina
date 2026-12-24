@@ -11,6 +11,7 @@
 #include <fstream>
 #include <set>
 
+#include "ascii.h"
 #include "jobs.h"
 #include "jobs_detail.h"
 #include "util.h"
@@ -123,7 +124,7 @@ bool sim_less(const std::string& a, const std::string& b) {
                 p.emplace_back();
                 digit = d;
             }
-            p.back().push_back(d ? ch : char(std::tolower(static_cast<unsigned char>(ch))));
+            p.back().push_back(ascii::lower(ch));
         }
         return p;
     };
@@ -177,8 +178,7 @@ std::vector<std::pair<std::string, double>> figures(const std::vector<std::strin
             if (ec) break;
             std::error_code fe;
             if (it->is_directory(fe)) continue;
-            std::string name = it->path().filename().generic_string();
-            for (auto& c : name) c = char(std::tolower(static_cast<unsigned char>(c)));
+            const std::string name = ascii::lower(it->path().filename().generic_string());
             bool image = false;
             for (const char* sfx : {".png", ".pdf", ".jpg", ".jpeg", ".svg"}) {
                 const size_t n = std::strlen(sfx);

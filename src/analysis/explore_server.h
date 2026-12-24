@@ -1,6 +1,6 @@
 // The Explore tab's tessellation server (tests/reference/gui/explore_server.py ServerMixin and the point zoom of
-// explore_zoom.py), Qt-free: the query server's options for an output (server_kwargs), the Source group's line on its
-// tessellation (tessellation_text, tess_quick), the progress of a build from its log (_poll_build), why a load failed
+// explore_zoom.py), Qt-free: the query server's options for an output (server_kwargs), the Tessellation group's line
+// (tessellation_text, tess_quick), the progress of a build from its log (_poll_build), why a load failed
 // (failure_reason), the answer to a click (_answered: the streams at a point) and the point zoom (choice 34: every
 // pixel the mean of 2 x 2 points, as thick as the map's slab like the exact zoom (33), evaluated in chunks so only the
 // pixels' fields are held, never the per-stream rows of millions of points).
@@ -14,24 +14,22 @@
 
 #include "explore_zoom.h"
 #include "query_client.h"
-#include "tess_cache.h"
 
 namespace lamina::explore {
 
-inline constexpr const char* kTessBuildText = "Build tessellation";
+inline constexpr const char* kTessBuildText = "Build";
 inline constexpr const char* kTessLoadText = "Load";
 inline constexpr const char* kTessUnloadText = "Unload";
 inline constexpr const char* kTessCancelText = "Cancel";
-inline constexpr const char* kNoSnapshotText =
-    "no snapshot known for this output (its input file is not beside it): choose it with Snapshot…";
 
 std::string commas_text(int64_t v);              // f'{v:,}'
 
-// What the Source group chose for an output: its snapshot and ICs (chosen by hand, else found), the tessellation folder
-// (typed, else the default), a split forced by a test (0: the binary's)
+// What the Tessellation group chose for an output: its snapshot and ICs (chosen by hand, else found), the folders of
+// the settings ('cache_dir': this folder instead), a split forced by a test (0: the binary's)
 struct ServerInputs {
     std::string repo, snapshot, ics, cache_dir;
-    std::vector<std::string> ic_roots, scratch;
+    std::vector<std::string> ic_roots;
+    TessFolders folders;
     int partition = 0;
     bool flat_mesh = true;                   // LAMINA_FLAT_MESH != 0
 };
@@ -45,14 +43,19 @@ struct ServerPlan {
     QueryServerOptions options() const;      // opts with env (valid while this plan lives)
 };
 ServerPlan server_plan(const OutputSet& o, const ServerInputs& in);
-// the folder's tessellation of this plan's snapshot (grids.tessellation_state)
+// the folder's tessellation this plan's server would load
 TessState tess_state(const ServerPlan& p);
 // built already, or small enough to build in memory: loaded without asking (ServerMixin.tess_quick)
 bool tess_quick(const ServerPlan& p, double ram_bytes = 0);
-// the Source line while nothing runs on the output (ServerMixin.tessellation_text)
+// Building a plan's tessellation, as run_times.h keeps its time; record_build adds one that built all of it ('before':
+// what was there)
+times::Timing build_work(const ServerPlan& p);
+void record_build(const ServerPlan& p, const TessState& before, double seconds, double peak_gb = 0);
+// the size of the cache this plan's server fills, from an empty folder (GB of files)
+double cache_need_gb(const ServerPlan& p, const ServerCost& cost);
+// the group's line while nothing runs on the output (ServerMixin.tessellation_text)
 std::string tessellation_text(const ServerPlan& p, double ram_bytes = 0);
-// 'N vertices, 8 partitions, mapped from disk' (ServerWorker.start)
-std::string loaded_text(const QueryServer& s, bool flat_mesh);
+std::string loaded_text(const QueryServer& s);       // 'N vertices'
 // a load's or build's line from its log so far (ServerMixin._poll_build)
 std::string build_progress(const std::string& log_tail, double elapsed, bool ready);
 // the one line on why the tessellation did not load or answer (explore_server.failure_reason)
@@ -61,7 +64,7 @@ std::string failure_reason(const std::string& text);
 // ---- a click: the streams at a point (ServerMixin._answered)
 struct ClickAnswer {
     std::string title;                       // rich text: '<b>(x, y, z) Mpc</b>: 3 streams · ρ/ρ̄ = … · σ = …'
-    std::vector<std::array<std::string, 6>> rows;   // stream, ρ/ρ̄, v, |v|, came from q, value
+    std::vector<std::array<std::string, 5>> rows;   // stream, ρ/ρ̄, v, |v|, came from q
 };
 ClickAnswer click_answer(const std::vector<double>& x, const PointFields& f);
 // point i's mass-weighted mean velocity over its streams, sum rho_s v_s / sum rho_s (choice 45; the server's own

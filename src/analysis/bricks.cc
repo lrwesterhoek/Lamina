@@ -423,13 +423,13 @@ std::string write_bricks(const std::string& root_in, const std::vector<std::stri
         const double floor = std::max(share, keep_free_bytes);
         if (floor > 0 && free_now - need < floor)
             return root + ": no fast-read copies: " +
-                   (need > 0 ? gb_text(need) + " would leave less than " : std::string("less than ")) +
+                   (need > 0 ? gb::disk(need) + " would leave less than " : std::string("less than ")) +
                    (share >= keep_free_bytes ? std::to_string(int(std::lround(keep_free * 100))) + "% of " + where
-                                             : gb_text(keep_free_bytes) + " of " + where) +
-                   " free (" + gb_text(free_now) + " free now; 'lamina bricks " + root + "' makes them anyway)";
+                                             : gb::disk(keep_free_bytes) + " of " + where) +
+                   " free (" + gb::disk(free_now) + " free now; 'lamina bricks " + root + "' makes them anyway)";
     }
     if (free_now > 0 && free_now < peak + 1e9)
-        throw std::runtime_error(root + ": " + where + " needs " + gb_text(peak) + " free for the fast-read copies");
+        throw std::runtime_error(root + ": " + where + " needs " + gb::disk(peak) + " free for the fast-read copies");
     fs::create_directories(dir);
     const auto t0 = std::chrono::steady_clock::now();
     int written = 0;
@@ -475,7 +475,7 @@ std::string write_bricks(const std::string& root_in, const std::vector<std::stri
     }
     const double secs = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
     char b[96];
-    std::snprintf(b, sizeof b, " (%s) in %.0f s", gb_text(bytes).c_str(), secs);
+    std::snprintf(b, sizeof b, " (%s) in %.0f s", gb::disk(bytes).c_str(), secs);
     return root + ": " + std::to_string(written) + " fast-read copies of " + std::to_string(n) + "^3 grids" + b +
            (kept ? ", " + std::to_string(kept) + " up to date" : std::string());
 }

@@ -151,12 +151,65 @@ void orField(std::vector<Real> const &src, std::vector<Real> *dst)
         (*dst)[i] = Real( int((*dst)[i]) | int(src[i]) );
 }
 
+#ifdef PHASE_SPACE
+// Adds one cell of 'from' to one of 'to' in the dispersion's second moments, which each side holds about its own mean velocity
+// (psCentralMoments): the sum about the common mean has the two means' difference d too, as m1 m2 / (m1 + m2) d d. Called with
+// the cells' second moments, before the masses and the momenta it reads are added; 'all' adds those as well (where two cells of
+// 'from' go to one of 'to', the second must see the first).
+struct DispersionMerge
+{
+    Quantities &to;
+    Quantities const &from;
+    bool all;
+    static bool holds(Quantities const &q) { return !q.velocity_dispersion.empty() && !q.disp_weight.empty() && !q.disp_velocity.empty(); }
+    void operator()(Pvector<Real,noDispComp> &d, Pvector<Real,noDispComp> const &v) const
+    {
+        size_t const i = size_t( &d - to.velocity_dispersion.data() ), k = size_t( &v - from.velocity_dispersion.data() );
+        double const m1 = to.disp_weight[i], m2 = from.disp_weight[k];
+        if ( m1 > 0. && m2 > 0. )
+        {
+            double u[NO_DIM];
+            for (int a = 0; a < NO_DIM; ++a)
+                u[a] = double( to.disp_velocity[i][a] ) / m1 - double( from.disp_velocity[k][a] ) / m2;
+            double const f = m1 / ( m1 + m2 ) * m2;
+            size_t c = 0;
+            for (int a = 0; a < NO_DIM; ++a)
+                for (int b = a; b < NO_DIM; ++b, ++c) d[c] = Real( double( d[c] ) + double( v[c] ) + f * u[a] * u[b] );
+        }
+        else d += v;
+        if ( all )
+        {
+            to.disp_weight[i] += from.disp_weight[k];
+            to.disp_velocity[i] += from.disp_velocity[k];
+        }
+    }
+};
+#endif
+
 // Accumulates every field of 'other' into this object (PS-DTFE: one partition's results summed into the whole): the
 // summed grids '+=', the bit masks OR (never '+='); the web labels are made after the merge, only their eigenvalues sum.
 void Quantities::addFrom(Quantities const &other)
 {
-    forEachField( [&](FieldInfo const &, auto merge, auto member)
+#ifdef PHASE_SPACE
+    if ( DispersionMerge::holds( other ) )
     {
+        size_t const n = other.velocity_dispersion.size();
+        auto const grow = [n](auto &dst)
+        {
+            using T = typename std::decay<decltype( dst )>::type::value_type;
+            if ( dst.size() < n ) ScratchAlloc::zeroResize( dst, n, T() );
+        };
+        grow( velocity_dispersion ); grow( disp_weight ); grow( disp_velocity );
+        DispersionMerge const add{ *this, other, false };
+        for (size_t i = 0; i < n; ++i) add( velocity_dispersion[i], other.velocity_dispersion[i] );
+    }
+#endif
+    forEachField( [&](FieldInfo const &fi, auto merge, auto member)
+    {
+        (void)fi;
+#ifdef PHASE_SPACE
+        if ( fi.flag == &Field::velocity_dispersion && DispersionMerge::holds( other ) ) return;   // (above)
+#endif
         if constexpr ( decltype( merge )::value == FIELD_SUM )
             addField( other.*member, &(this->*member) );
         else if constexpr ( decltype( merge )::value == FIELD_OR )
@@ -244,9 +297,9 @@ void Quantities::normalizePhaseSpace(Field const &field, Real const weightFromDe
     }
     } );
 
-    // the dispersion's own normalizer: the dispersion carries MASS-weighted moments while
-    // 'velocity' above was normalized by the VOLUME weight, so it must be closed out with its
-    // own mass-weighted mean -- a separate pass over its own normalizer.
+    // the dispersion's own normalizer: the dispersion carries MASS-weighted moments, about their own mass-weighted
+    // mean (psCentralMoments, DispersionMerge), while 'velocity' above was normalized by the VOLUME weight -- a
+    // separate pass over its own normalizer.
     if ( field.velocity_dispersion and not this->disp_weight.empty() )
     {
         size_t const nd = this->disp_weight.size();
@@ -256,17 +309,7 @@ void Quantities::normalizePhaseSpace(Field const &field, Real const weightFromDe
         {
             Real const wm = this->disp_weight[i];
             if ( wm <= Real(0.) ) continue;
-            Real const invm = Real(1.) / wm;
-            Pvector<Real,noVelComp> const vbar = this->disp_velocity[i] * invm;   // <v>_mass
-            size_t c = 0;
-            for (int a = 0; a < NO_DIM; ++a)
-                for (int b = a; b < NO_DIM; ++b)
-                {
-                    Real s = this->velocity_dispersion[i][c] * invm - vbar[a]*vbar[b];
-                    if ( a == b and s < Real(0.) ) s = Real(0.);   // variance: clamp FP-noise negatives
-                    this->velocity_dispersion[i][c] = s;
-                    ++c;
-                }
+            psCloseDispersion( this->velocity_dispersion[i], Real(1.) / wm );
         }
         } );
     }
@@ -498,12 +541,15 @@ void Quantities::addFromSubgrid(Quantities const &other, size_t const *fullGrid,
     // the summed grids '+=', the masks OR (bit masks stored as Real: small exact integers, see orField)
     auto add = [](auto &d, auto const &v) { d += v; };
     auto bitOr = [](Real &d, Real const v) { d = Real( int(d) | int(v) ); };
+    bool const dispersion = DispersionMerge::holds( other );   // (before the masses and the momenta it reads)
     auto mergeAll = [&](size_t const r0, size_t const r1)
     {
-        forEachField( [&](FieldInfo const &, auto merge, auto member)
+        if ( dispersion )
+            mergeSubgridRows( other.velocity_dispersion, velocity_dispersion, map, r0, r1, DispersionMerge{ *this, other, false } );
+        forEachField( [&](FieldInfo const &fi, auto merge, auto member)
         {
             auto const &src = other.*member;
-            if ( src.empty() ) return;
+            if ( src.empty() || ( dispersion && fi.flag == &Field::velocity_dispersion ) ) return;
             if constexpr ( decltype( merge )::value == FIELD_SUM )
                 mergeSubgridRows( src, this->*member, map, r0, r1, add );
             else if constexpr ( decltype( merge )::value == FIELD_OR )
@@ -512,10 +558,14 @@ void Quantities::addFromSubgrid(Quantities const &other, size_t const *fullGrid,
     };
     if ( !map.oneToOne )
     {   // (not a sub-box of the full grid: cell-by-cell order, on this thread)
-        forEachField( [&](FieldInfo const &, auto merge, auto member)
+        if ( dispersion )
+            mergeSubgridCells( other.velocity_dispersion, velocity_dispersion, o, m, fullGrid, wo, wd, DispersionMerge{ *this, other, true } );
+        forEachField( [&](FieldInfo const &fi, auto merge, auto member)
         {
             auto const &src = other.*member;
-            if ( src.empty() ) return;
+            void const *const p = &src;
+            if ( src.empty() || ( dispersion && ( fi.flag == &Field::velocity_dispersion || p == &other.disp_weight
+                                                  || p == &other.disp_velocity ) ) ) return;
             if constexpr ( decltype( merge )::value == FIELD_SUM )
                 mergeSubgridCells( src, this->*member, o, m, fullGrid, wo, wd, add );
             else if constexpr ( decltype( merge )::value == FIELD_OR )

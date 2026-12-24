@@ -64,10 +64,7 @@ std::optional<ShellPlan> shell_plan(const std::string& field, const std::string&
                                     const std::vector<int64_t>& counts, double lo, bool log = false,
                                     const std::string& cmap = "", std::optional<double> edge = std::nullopt,
                                     int detail = kDetail, std::optional<double> outer = std::nullopt);
-std::string describe_shells(const ShellPlan* shells);   // the 3D colour bar's tooltip
-inline constexpr const char* kNoShells =
-    "No contour shells in the volume for this field: they are drawn for the density (around its voids' minima), the "
-    "velocity divergence and the potential (around their maxima); the planes show any field's lines";
+inline constexpr const char* kNoShells = "in a volume: density, divergence and potential only";
 
 // The lines themselves: traced on the visible window of the plane, block-averaged only as far as the screen needs
 // (a block per 'target' pixels; zoomed in, every cell), saddles split by the asymptotic decider (the bilinear
@@ -137,6 +134,5 @@ std::optional<MapLines> map_lines(const std::vector<double>& plane, int64_t rows
                                   bool compare = false, int detail = kDetail, const TraceOptions& o = {});
 // the lines in the map's IMAGE pixels (x along the plane's rows, y down), scaled for a resampled picture
 std::vector<std::vector<Polyline>> image_lines(const MapLines& lines, double scale0 = 1.0, double scale1 = 1.0);
-std::string describe(const MapLines* lines);    // the colour bar's tooltip
 
 }  // namespace lamina::explore::contours

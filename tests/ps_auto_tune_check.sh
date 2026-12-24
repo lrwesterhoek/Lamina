@@ -41,10 +41,10 @@ echo ">> generating test snapshot ..."
 FAILS=0
 # check_ok <label> <1 = ok> (it counts a failure in FAILS), agrep <label> <pattern> <file>: tests/lib.sh
 
-# ---------- (A) over-budget refusal: grid term alone exceeds a simulated 0.05 GB machine ----------
-echo ">> A: simulated over-budget run (LAMINA_RAM_GB=0.05, production field set)"
+# ---------- (A) over-budget refusal: grid term alone exceeds a simulated 0.046 GB machine ----------
+echo ">> A: simulated over-budget run (LAMINA_RAM_GB=0.046, production field set)"
 LOG_A="${TMP}/at_a.log"
-LAMINA_RAM_GB=0.05 "${BIN}" "${SNAP}" "${TMP}/at_a" --grid 64 \
+LAMINA_RAM_GB=0.046 "${BIN}" "${SNAP}" "${TMP}/at_a" --grid 64 \
     --field density_a velocity_a gradient_a divergence_a shear_a vorticity_a dispersion_a \
     --input-format 105 --mpc-unit 1 --verbose 2 --periodic --subsamples 1 \
     > "${LOG_A}" 2>&1 || true
@@ -62,7 +62,7 @@ fi
 # Over budget with a LARGE particle set (LAMINA_AUTO_MINN=1000 makes this one count as large): the
 # fallback must still SPLIT -- one partition at a time.
 LOG_A2="${TMP}/at_a2.log"
-LAMINA_RAM_GB=0.05 LAMINA_AUTO_MINN=1000 "${BIN}" "${SNAP}" "${TMP}/at_a2" --grid 64 \
+LAMINA_RAM_GB=0.046 LAMINA_AUTO_MINN=1000 "${BIN}" "${SNAP}" "${TMP}/at_a2" --grid 64 \
     --field density_a velocity_a gradient_a divergence_a shear_a vorticity_a dispersion_a \
     --input-format 105 --mpc-unit 1 --verbose 2 --periodic --subsamples 1 \
     > "${LOG_A2}" 2>&1 || true
@@ -118,7 +118,7 @@ log = open(sys.argv[1]).read()
 mp = re.search(r"predicted peak ~([0-9.]+) GB", log)
 mm = re.search(r"PEAK_RSS_BYTES (\d+)", log)
 assert mp and mm, "missing predicted-peak or peak-RSS output"
-pred, meas = float(mp.group(1)), int(mm.group(1)) / 1e9
+pred, meas = float(mp.group(1)), int(mm.group(1)) / 2**30
 print(f"   .... predicted {pred:.2f} GB vs measured {meas:.2f} GB")
 sys.exit(0 if pred >= meas else 1)
 PYEOF
@@ -242,11 +242,11 @@ fi
 env LAMINA_RAM_GB=64 LAMINA_AUTO_PTS_N=4194304 "${BIN}" "${SNAP_G}" "${TMP}/at_h4" --grid 16 --field density \
     "${COMMON_H[@]}" > "${TMP}/at_h4.log" 2>&1
 agrep "H4 a non-periodic small cloud is costed without periodic copies (one domain)" "^AUTO-TUNE-REPORT partition=1 " "${TMP}/at_h4.log"
-# H5: two auto-split runs (a 16^3 grid of the 64^3 box: triangulation-bound -> 2^3) give bit-identical grids
+# H5: two auto-split runs (a 16^3 grid of the 64^3 box: triangulation-bound -> 2^3, with H1's threads) give bit-identical grids
 for r in a b; do
-    "${BIN}" "${SNAP}" "${TMP}/at_h5$r" --grid 16 --field density --input-format 105 --mpc-unit 1 --periodic --verbose 0 > "${TMP}/at_h5$r.log" 2>&1
+    env OMP_NUM_THREADS=10 "${BIN}" "${SNAP}" "${TMP}/at_h5$r" --grid 16 --field density --input-format 105 --mpc-unit 1 --periodic --verbose 0 > "${TMP}/at_h5$r.log" 2>&1
 done
-env LAMINA_RAM_GB=64 "${BIN}" "${SNAP}" "${TMP}/at_h5r" --grid 16 --field density --periodic "${COMMON_H[@]}" > "${TMP}/at_h5r.log" 2>&1
+env OMP_NUM_THREADS=10 LAMINA_RAM_GB=64 "${BIN}" "${SNAP}" "${TMP}/at_h5r" --grid 16 --field density --periodic "${COMMON_H[@]}" > "${TMP}/at_h5r.log" 2>&1
 agrep "H5 the 16^3 grid run is a speed split" "^AUTO-TUNE-REPORT partition=[23] " "${TMP}/at_h5r.log"
 if cmp -s "${TMP}/at_h5a.den" "${TMP}/at_h5b.den" && cmp -s "${TMP}/at_h5a.streams" "${TMP}/at_h5b.streams"; then
     check_ok "H5 two auto-split runs are bit-identical (.den, .streams: ordered merge)" 1
@@ -469,7 +469,7 @@ if grep -aq "parallel, TBB" "${BIN}"; then   # the insert's own message: only in
         read -r _ _ f2 <<< "$(rep_o --max-concurrent 2 --parallel-triangulation)"
         # A = a lane, T = its copies; the budget is 2 lanes + x beside the grids and particles, x = min(A, 2 T)/2
         ob=$(awk -v a="${s1:-0}" -v b="${s2:-0}" -v f="${f2:-0}" 'BEGIN{A = b - a; T = (f - b)/2; x = (A < 2*T ? A : 2*T)/2;
-            if (a > 0 && x > 0.03 && A + x - T > 0.03) printf "%.2f", b + x}')
+            if (a > 0 && x > 0.02 && A + x - T > 0.03) printf "%.3f", b + x}')
         if [ -n "${ob}" ]; then
             read -r om oo _ <<< "$(LAMINA_MEM_BUDGET_GB="${ob}" rep_o --parallel-triangulation)"
             check_ok "O3 a budget of ${ob} GB (2 in flight fit without the insert's copies, 1 with them): ${om:-none} in flight, over_budget=${oo:-none}" \
@@ -574,10 +574,10 @@ SNAP_W="${TMP}/at_input_waves.hdf5"
 env OMP_NUM_THREADS=10 LAMINA_RAM_GB=64 "${BIN}" "${SNAP_W}" "${TMP}/at_s1" --grid 768 --periodic --input-format 105 --mpc-unit 1 \
     --subsamples 1 --field density_a velocity_a --partition 1 1 1 --auto-tune-report > "${TMP}/at_s1.log" 2>&1
 ps1=$(sed -n 's/^AUTO-TUNE-REPORT .*predicted_gb=\([0-9.]*\) .*/\1/p' "${TMP}/at_s1.log" | head -1)
-if precision_double; then ms1=28.11; else ms1=26.30; fi
+if precision_double; then ms1=26.18; else ms1=24.49; fi
 check_ok "S1 one domain at 768^3 predicts ${ps1:-none} GB: at least the measured ${ms1} GB, at most 15% above it" \
       "$(awk -v p="${ps1:-0}" -v m="${ms1}" 'BEGIN{print (p >= m && p <= 1.15*m) ? 1 : 0}')"
-"${BIN}" "${SNAP_W}" "${TMP}/at_s2" --grid 256 --periodic --input-format 105 --mpc-unit 1 --verbose 1 \
+"${BIN}" "${SNAP_W}" "${TMP}/at_s2" --grid 256 --periodic --input-format 105 --mpc-unit 1 --verbose 2 \
     --subsamples 1 --field density_a velocity_a --partition 1 1 1 > "${TMP}/at_s2.log" 2>&1 || true
 ms2=$("${PY}" - "${TMP}/at_s2.log" <<'PYEOF'
 import re, sys
@@ -690,7 +690,7 @@ if grep -q "GPU (--gpu)" "${TMP}/at_y_gr.log"; then
                          "${TMP}/at_y_g.log" | head -1)"
     check_ok "Y7 an all-GPU run books its GPU snapshot once: the start check's once part (${yo:-?} B of the partition's ${yp:-?} B) is the plan's snapshot_gb ${sg:-?}" \
           "$(awk -v p="${yp:-0}" -v o="${yo:-0}" -v s="${sg:-x}" \
-                 'BEGIN{exit !(s ~ /^[0-9.]+$/ && s > 0.002 && o > 0 && o < p && o/1e9 - s < 0.0006 && s - o/1e9 < 0.0006)}' \
+                 'BEGIN{exit !(s ~ /^[0-9.]+$/ && s > 0.002 && o > 0 && o < p && o/1073741824 - s < 0.0006 && s - o/1073741824 < 0.0006)}' \
              && echo 1 || echo 0)"
 else
     echo "   SKIP  Y7 (this build has no GPU backend)"
@@ -798,7 +798,7 @@ k = [re.search(r"PS one partition in flight: its own sub-grids beside the device
 if all(p) and cells and lane:
     g = [float(m.group(1)) for m in p]
     kg = [float(m.group(2)) if m else 0. for m in k]
-    per = 1e9/int(cells[-1])
+    per = 2**30/int(cells[-1])
     plain = g[3] - g[2] + kg[2]
     extra = ((g[1] - g[0] + kg[0]) - plain)*per
     hooked = ((g[5] - g[4] + kg[4]) - plain)*per
@@ -926,7 +926,7 @@ try:
         C = float(re.findall(r"booked sub-grid: (\d+) cells", n[0])[-1])
         fw = gb(n[1], "facewalk_gb")
         # a periodic box stores each face's sums once (3 faces x 5 sums x 8 B; 6 faces where it is not periodic)
-        ok = (E == 120. and fw is not None and abs(fw - E*C/1e9) <= 0.001
+        ok = (E == 120. and fw is not None and abs(fw - E*C/2**30) <= 0.001
               and re.search(r" facewalk_gb=[0-9.]+ over_budget=[01]$", n[1]) is not None and W in n[2])
         out.append(f"{int(ok)}|U1 the default books the face sums ({E:.0f} B/cell x {C:.0f} cells = "
                    f"facewalk_gb {fw}) and says so on the AUTO-TUNE line")
@@ -1049,7 +1049,7 @@ def q8():   # one partition in flight on the GPU alone: its own sub-grids beside
                       r"(\d+) cells = ([0-9.]+) GB", t)
         return (int(m.group(1)), int(m.group(2)), float(m.group(3))) if m else None
     n1, n2, m1 = lone("n1"), lone("n2"), lone("m1")
-    ok = (n1 is not None and n1[0] == 30 and n1[2] > 0.05 and abs(n1[0]*n1[1]/1e9 - n1[2]) < 0.001
+    ok = (n1 is not None and n1[0] == 30 and n1[2] > 0.05 and abs(n1[0]*n1[1]/2**30 - n1[2]) < 0.001
           and n2 is None and m1 is None)
     return ok, ("one partition in flight on the GPU alone, its own sub-grids beside the hold: "
                 + (f"{n1[0]} B/cell x {n1[1]} cells = {n1[2]:.3f} GB" if n1 else "no line")
@@ -1109,7 +1109,7 @@ try:
     H, X = (int(x) for x in re.findall(r"PS GPU lane grids: hold (\d+) B/cell, after the hold (\d+) B/cell", t)[-1])
     F = int(re.findall(r"PS face walk beside the GPU deposit: face sums (\d+) B/cell", t)[-1])
     C = int(re.findall(r"booked sub-grid: (\d+) cells", t)[-1])
-    want = 0.75 * max(H + F, X) * C / 1e9
+    want = 0.75 * max(H + F, X) * C / 2**30
     print(f"{1 if abs((A - B) - want) <= 0.002 else 0}|first lane {A:.3f} GB less a shared one {B:.3f} = {A - B:.3f} GB, "
           f"3/4 of max({H} + {F}, {X}) B/cell x {C} cells = {want:.3f} GB")
 except Exception as e:  # a missing debug line

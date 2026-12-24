@@ -9,6 +9,8 @@ unset LAMINA_EXACT_AVERAGE
 # CPU unless '--gpu'), so both are pinned here, which also overrides a login export.
 export LAMINA_RUN_MODE=performance
 export LAMINA_GPU=0
+# The whole log: the suites read its details (short_log_test.py: the short one).
+export LAMINA_VERBOSE=3
 # Checkpoints from the first partition on: the suites that stop and resume runs are far shorter than the 5 minutes before a first one.
 export LAMINA_CHECKPOINT_EVERY=0
 

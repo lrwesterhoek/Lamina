@@ -84,7 +84,11 @@ struct PSLagrangianBins
         double expect = double( p.size() ) * 1.1;
         for (int d = 0; d < 3; ++d) { F.padLo[d] = lo[d]; F.padHi[d] = hi[d]; expect *= ( hi[d] - lo[d] ) / length[d]; }
         size_t room = size_t( expect ) + 1024;
-        auto const grow = [&](size_t const n) { F.lag.resize( 3 * n ); F.pos.resize( 3 * n ); F.vel.resize( 3 * n ); F.weight.resize( n ); };
+        auto const grow = [&](size_t const n)
+        {
+            F.lag.resize( 3 * n ); F.pos.resize( 3 * n ); F.vel.resize( 3 * n ); F.weight.resize( n );
+            if ( F.keep ) { F.id.resize( n ); F.scalar.resize( size_t( noScalarComp ) * n ); }
+        };
         grow( room );
         // per axis: the cells that reach into the box, with the period they do it in
         std::vector< std::pair<long, long> > reach[3];
@@ -121,6 +125,11 @@ struct PSLagrangianBins
                 if ( not in ) continue;
                 for (size_t d = 0; d < 3; ++d) { F.lag[3*n+d] = q[d]; F.pos[3*n+d] = e[d]; F.vel[3*n+d] = float( const_cast<Particle_data &>( P ).velocity( int( d ) ) ); }
                 F.weight[n] = float( const_cast<Particle_data &>( P ).weight() );
+                if ( F.keep )
+                {
+                    F.id[n] = const_cast<Particle_data &>( P ).particleID();
+                    for (size_t j = 0; j < noScalarComp; ++j) F.scalar[noScalarComp*n+j] = float( const_cast<Particle_data &>( P ).scalar( int( j ) ) );
+                }
                 ++n;
             }
         }
@@ -129,20 +138,22 @@ struct PSLagrangianBins
     }
 };
 
-// Partition pi flat, or null with why: padded by 3 mean spacings first, then by more, up to the plan's own padding
+// Partition pi flat, or null with why: padded by 3 mean spacings first, then by more, up to the plan's own padding. 'keep': with
+// what its flat mesh file needs, whose one more layer of whole stars takes 4 spacings
 template <class List>
 static std::shared_ptr<PSFlatPartition> psFlatPartition(List const &p, PSLagrangianBins const &bins, PSPartitionPlan &plan, int const pi,
-                                                        double const spacing, User_options &opt, std::string &why, int &tries)
+                                                        double const spacing, User_options &opt, std::string &why, int &tries, bool const keep = false)
 {
     Box region, padded;
     plan.regions( pi, region, padded );
     double const most = std::max( double( plan.lagPadding[0] ), std::max( double( plan.lagPadding[1] ), double( plan.lagPadding[2] ) ) );
-    double margin = std::min( most, Env::real( "LAMINA_FLAT_PADDING", 3. ) * spacing );
+    double margin = std::min( most, Env::real( "LAMINA_FLAT_PADDING", keep ? 4. : 3. ) * spacing );
     double selectSec = 0., delaunaySec = 0., cellSec = 0.;
     for (tries = 1; ; ++tries)
     {
         auto const t0 = std::chrono::steady_clock::now();
         std::shared_ptr<PSFlatPartition> F( new PSFlatPartition );
+        F->keep = keep;
         double lo[3], hi[3];
         for (int d = 0; d < 3; ++d)
         {

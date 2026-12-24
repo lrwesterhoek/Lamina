@@ -15,6 +15,8 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <memory>
+#include <new>
 #include <stdexcept>
 
 #if !defined(_WIN32)
@@ -28,6 +30,7 @@
 #include "h5util.h"
 #include "pm_force.h"
 #include "util.h"
+#include "../gb_units.h"
 
 namespace fs = std::filesystem;
 
@@ -51,6 +54,11 @@ std::string fmt(const char* f, double v) {
     return b;
 }
 
+double redshift(double a) {
+    const double z = 1. / a - 1.;
+    return std::abs(z) < 1e-9 ? 0. : z;      // (a sum of steps ends at 1 to rounding)
+}
+
 // the file's data on the disk before it takes the place of an older one (a power cut must leave one whole file)
 void sync_file(const fs::path& file) {
 #if !defined(_WIN32)
@@ -68,6 +76,7 @@ void on_disk(const h5::Id& file, const fs::path& name) {
     if (H5Fflush(file, H5F_SCOPE_GLOBAL) < 0) throw h5::Error("cannot write " + name.string() + " (disk full?)");
 }
 
+constexpr double kMemoryShare = 0.65;   // of the memory, for a run that is planned to fit
 constexpr double kBaseGb = 0.15;         // the program and its write buffers, whatever the size (measured 0.06 to 0.08 on Linux)
 constexpr int kRestartVersion = 2;      // 1: a run from its ICs with the cosmological constant
 constexpr double kRestartBytes = 24.;   // a particle: displacement and momentum (the force is worked out again)
@@ -103,13 +112,15 @@ int pm_mesh_size(double factor, int particles) {
 
 double pm_memory_gb(double n3, int mesh, int threads) {
     // the force's mesh and buffers; displacement and momentum a particle (float)
-    return (PmForce::bytes(n3, mesh, threads) + 24. * n3) / 1e9 + kBaseGb;
+    return (PmForce::bytes(n3, mesh, threads) + 24. * n3) / gb::kMemory + kBaseGb;
 }
+
+double monofonic_memory_gb(double n3) { return 60. * n3 / gb::kMemory; }
 
 double pm_mesh_factor(int particles, double ram_gb) {
     const double n3 = double(particles) * particles * particles;
     for (double f : {3., 2.})
-        if (ram_gb <= 0 || pm_memory_gb(n3, pm_mesh_size(f, particles), 1) <= 0.65 * ram_gb) return f;
+        if (ram_gb <= 0 || pm_memory_gb(n3, pm_mesh_size(f, particles), 1) <= kMemoryShare * ram_gb) return f;
     return 1.;
 }
 
@@ -173,7 +184,7 @@ PmRestart read_pm_restart(const fs::path& file) {
     return r;
 }
 
-void compact_ics(const fs::path& ics, const std::function<void(const std::string&)>& say) {
+void compact_ics(const fs::path& ics, const RunLines& say) {
     Clock clock;
     const fs::path tmp = ics.string() + ".part";
     std::error_code ec;
@@ -227,11 +238,11 @@ void compact_ics(const fs::path& ics, const std::function<void(const std::string
     }
     sync_file(tmp);
     put_in_place(tmp.string(), ics.string());
-    say("  initial conditions compressed: " + fmt("%.3g", before / 1e9) + " to " + fmt("%.3g", double(fs::file_size(ics, ec)) / 1e9) +
-        " GB (" + fmt("%.0f", clock.lap()) + " s)");
+    say.detail("  initial conditions compressed: " + gb::disk(before) + " to " + gb::disk(double(fs::file_size(ics, ec))) +
+        " (" + fmt("%.0f", clock.lap()) + " s)");
 }
 
-bool run_pm(const PmRun& r, const std::function<void(const std::string&)>& say) {
+bool run_pm(const PmRun& r, const RunLines& say) {
     const int threads = r.threads > 0 ? r.threads : usable_threads();   // (a batch job's CPUs, not the node's)
     omp_set_num_threads(threads);
     const double om = r.omega_m, ol = r.omega_l;
@@ -337,7 +348,7 @@ bool run_pm(const PmRun& r, const std::function<void(const std::string&)>& say) 
         say("  pm: going on after step " + std::to_string(first) + " of " + std::to_string(nsteps) + " (z = " +
             fmt("%.4g", 1. / b[first] - 1.) + ") from " + file);
     }
-    say("  pm: " + std::to_string(n) + "^3 particles from a = " + fmt("%.6g", a0) + " (z = " + fmt("%.4g", 1. / a0 - 1.) +
+    say.detail("  pm: " + std::to_string(n) + "^3 particles from a = " + fmt("%.6g", a0) + " (z = " + fmt("%.4g", 1. / a0 - 1.) +
         "), box " + fmt("%.6g", box) + " Mpc/h, mesh " + std::to_string(r.mesh) + "^3, " + std::to_string(threads) +
         " threads; " + (r.resume ? "restart file" : from_snapshot ? r.start.filename().string() : "ICs") + " read in " +
         fmt("%.1f", total.lap()) + " s");
@@ -346,10 +357,12 @@ bool run_pm(const PmRun& r, const std::function<void(const std::string&)>& say) 
     PmForce mesh(n, r.mesh, box);
     const int64_t n2 = int64_t(n) * n;
     // The force at a_now, put on the momenta as it is interpolated: the kick to the end of the step (ka), then the one that
-    // opens the next step (kb), so no force is kept (12 bytes a particle). 'again': the last force once more, on the
-    // same mesh offset: after an output or a restart file, whose momenta are those at its own time (kb = 0 before it).
+    // opens the next step (kb), so no force is kept (12 bytes a particle). An output or a restart file has the momenta at
+    // its own time, between the two: 'later' then takes those after both, for the steps to go on from. Without room for that
+    // array kb is 0, and after the file comes the last force once more, on the same mesh offset ('again').
     double a_now = 0.;
-    auto kick = [&](float ka, float kb, bool again = false) {
+    int made = 0;   // forces made by this process
+    auto kick = [&](float ka, float kb, bool again = false, float* later = nullptr) {
         // the mesh's offset from the lattice in cells; r.offset < 0: a new one each force (R3 quasi-random sequence)
         double off[3] = {r.offset, r.offset, r.offset};
         if (again) --n_force;
@@ -362,7 +375,15 @@ bool run_pm(const PmRun& r, const std::function<void(const std::string&)>& say) 
         // regular lattice itself aliases into spurious forces there (the force on a 64^3 lattice with 1e-3 of the
         // real displacements correlated 0.78 with the true one on a 2x mesh, 0.998 with the cut); later the
         // small-scale force of the collapsed regions counts more.
-        mesh.kick(s.data(), p.data(), off, ka, kb, a_now < r.a_filter);
+        mesh.kick(s.data(), p.data(), off, ka, kb, a_now < r.a_filter, later);
+        ++made;
+    };
+    // whether the momenta fit twice: in the share of the memory a run is planned with, and beside what is in use now
+    const double twice_gb = 12. * double(np) / gb::kMemory, ram_gb = r.memory_gb > 0. ? r.memory_gb : physical_memory_bytes() / gb::kMemory;
+    const bool roomy = pm_memory_gb(double(np), r.mesh, threads) + twice_gb <= kMemoryShare * ram_gb;
+    auto second_momenta = [&]() -> std::unique_ptr<float[]> {
+        if (!roomy || available_memory_bytes() < 2. * twice_gb * gb::kMemory) return nullptr;
+        return std::unique_ptr<float[]>(new (std::nothrow) float[3 * np]);
     };
 
     // ---- outputs
@@ -434,7 +455,7 @@ bool run_pm(const PmRun& r, const std::function<void(const std::string&)>& say) 
         }
         put_in_place(tmp.string(), file.string());
         snapshot_s = clock.lap();
-        say("  pm: wrote " + file.string() + " (z = " + fmt("%.4g", 1. / a - 1.) + ")");
+        say("  pm: wrote " + file.string() + " (z = " + fmt("%.4g", redshift(a)) + ")");
     };
     auto is_output = [&](double a) {
         return std::find_if(r.out_a.begin(), r.out_a.end(), [&](double o) { return std::abs(o - a) <= 1e-7 * a; }) != r.out_a.end();
@@ -463,8 +484,8 @@ bool run_pm(const PmRun& r, const std::function<void(const std::string&)>& say) 
         }
         try {
             if (!ec && double(room.available) < need)
-                throw std::runtime_error("no room for the restart file (" + fmt("%.3g", need / 1e9) + " GB, " +
-                                         fmt("%.3g", double(room.available) / 1e9) + " GB free)");
+                throw std::runtime_error("no room for the restart file (" + gb::disk(need) + ", " +
+                                         gb::disk(double(room.available)) + " free)");
             h5::Id of = h5::create_file(tmp.string());
             h5::Id g = h5::create_group(of, "Run");
             const std::pair<const char*, int64_t> ints[] = {{"Version", kRestartVersion}, {"ParticlesPerAxis", n},
@@ -495,8 +516,8 @@ bool run_pm(const PmRun& r, const std::function<void(const std::string&)>& say) 
         sync_file(tmp);
         put_in_place(tmp.string(), fs::path(r.restart_file).string());
         write_s = c.lap();
-        say("  pm: restart file after step " + std::to_string(done) + " (" + fmt("%.3g", kRestartBytes * double(np) / 1e9) +
-            " GB, " + fmt("%.1f", write_s) + " s)");
+        say.detail("  pm: restart file after step " + std::to_string(done) + " (" + gb::disk(kRestartBytes * double(np)) +
+            ", " + fmt("%.1f", write_s) + " s)");
     };
 
     if (!r.resume && !from_snapshot && is_output(a0)) write_snapshot(a0);
@@ -533,18 +554,19 @@ bool run_pm(const PmRun& r, const std::function<void(const std::string&)>& say) 
         const int done = st + 1;
         const bool last = done == nsteps, output = is_output(an);
         // a restart file after this step: when one is due, or the time left holds no other step (this one's own rest
-        // included, with the snapshot or the file due now and the kick made again after them). Decided before the kick,
-        // which stops at this step's end then, as it does at an output.
+        // included, with the snapshot or the file due now and the kick made again after them, if it has to be). Decided
+        // before the kick, which stops at this step's end then, as it does at an output.
         const double now = since_start();
         const bool due = !last && !r.restart_file.empty() && r.restart_every > 0. && now - saved_at >= r.restart_every;
         const double rest_s = 2.3 * longest + (output || due ? longest : 0.) + 1.5 * ((output ? snapshot_s : 0.) + (due ? write_s : 0.));
         const bool stop = !last && !r.restart_file.empty() && r.stop_after > 0. && now + rest_s + 1.5 * write_s > r.stop_after;
         const bool save = stop || due;
         const bool halt = last || output || save;
-        kick(close_kick(st), halt ? 0.f : open_kick(done));
+        const std::unique_ptr<float[]> later = halt && !last && !stop ? second_momenta() : nullptr;
+        kick(close_kick(st), halt && !later ? 0.f : open_kick(done), false, later.get());
         const double el = std::chrono::duration<double>(std::chrono::steady_clock::now() - wall.t0).count();
         say("  pm: step " + std::to_string(done) + " of " + std::to_string(nsteps) + ", a = " + fmt("%.4f", an) + " (z = " +
-            fmt("%.3g", 1. / an - 1.) + "), " + fmt("%.0f", el) + " s so far, about " +
+            fmt("%.3g", redshift(an)) + "), " + fmt("%.0f", el) + " s so far, about " +
             fmt("%.0f", el / work(first, done) * work(done, nsteps)) + " s left");
         if (output) write_snapshot(an);
         longest = std::max(longest, since_start() - t_step);
@@ -561,17 +583,24 @@ bool run_pm(const PmRun& r, const std::function<void(const std::string&)>& say) 
             }
             saved_at = since_start();
         }
-        if (halt && !last) kick(open_kick(done), 0.f, true);
+        if (later) {
+#pragma omp parallel for schedule(static)
+            for (int64_t i = 0; i < int64_t(3 * np); ++i) p[i] = later[i];
+        } else if (halt && !last) {
+            kick(open_kick(done), 0.f, true);
+        }
     }
     if (finished && !r.restart_file.empty()) {
         std::error_code ec;
         fs::remove(r.restart_file, ec);
         fs::remove(r.restart_file.string() + ".part", ec);   // (of a write that a crash cut off)
     }
-    if (finished)
-        say("  pm: " + std::to_string(nsteps - first) + " steps in " + fmt("%.0f", total.lap()) + " s (deposit " +
+    if (finished) {
+        const std::string done = "  pm: " + std::to_string(nsteps - first) + " steps in " + fmt("%.0f", total.lap()) + " s";
+        say(done, done + " (" + std::to_string(made) + " forces: deposit " +
             fmt("%.0f", mesh.t_deposit) + " s, transforms " + fmt("%.0f", mesh.t_fft) + " s, interpolation " +
             fmt("%.0f", mesh.t_interpolate) + " s)");
+    }
     return finished;
 }
 

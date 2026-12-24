@@ -1,6 +1,6 @@
 """Field maps from POINT EVALUATION of the tessellation ('--sample-points'): the field evaluated at each pixel
 centre, a zero-width cross-section limited only by the tessellation, not the mass-conserving grid deposit of
-plot_PS_DTFE.py. An interpolant, so not for mass-weighted statistics. Shared by plot_PS_DTFE and plot_pointeval. The
+the grid maps (fieldmaps.py). An interpolant, so not for mass-weighted statistics. Shared by plot_PS_DTFE and plot_pointeval. The
 maps (the plane's fields, sub-samples averaged, the derived fields, the smoothed copies) are 'lamina pointmaps''s;
 this module draws them."""
 
@@ -8,6 +8,8 @@ from dataclasses import dataclass
 from pathlib import Path
 
 import numpy as np
+
+from . import drawn, names
 
 #: the maps by name: the field as dtfelib.figures labels and colours it, and the kind of its colour range (colour_norm)
 STYLES = {
@@ -22,7 +24,7 @@ STYLES = {
     "denGradMag": ("density_gradient", "poslog"),
 }
 
-#: projection axis -> the slice-plane name plot_PS_DTFE.py uses for its grid maps
+#: projection axis -> the slice-plane name the grid maps use
 PLANE_NAME = {"x": "yz_plane", "y": "xz_plane", "z": "xy_plane"}
 
 #: Gradient-derived fields. In DTFE the velocity is piecewise LINEAR over the tessellation, so its gradient is
@@ -30,6 +32,9 @@ PLANE_NAME = {"x": "yz_plane", "y": "xz_plane", "z": "xy_plane"}
 #: Gaussian-smoothed rendering ('..._smooth<sigma>.png') alongside the raw one; the other fields are not faceted.
 DERIVATIVE_FIELDS = {"velDiv", "velShear", "velVort", "denGradMag"}
 DERIVATIVE_SMOOTH = 10.0   # default Gaussian sigma in OUTPUT PIXELS for the smoothed variant
+
+_HERE = Path(__file__).resolve().parent
+_CODE = [_HERE / f for f in ("pointeval.py", "figures.py", "config.py", "names.py")] + [_HERE.parents[1] / "src" / "analysis" / "tool_pointmaps.cc"]
 
 
 def colour_norm(kind, data, fixed_range=False):
@@ -87,10 +92,10 @@ def render_fields(fs, out_dir, fields=None, label=None, force=True, quiet=False,
                   fixed_range=False, project="plane", smooth=0.0, plane=None,
                   smooth_derivatives=DERIVATIVE_SMOOTH):
     """Render one figure per available point-evaluated field into out_dir, styled like the grid slice maps. fs: the
-    output (snapdir, method, prefix: an Output or a FieldSet); fields restricts the names; force=False skips a PNG newer
-    than its '.pts_*' source; fixed_range: the grid maps' density range; project 'plane' or 'slab'; smooth: Gaussian
-    sigma in OUTPUT PIXELS; plane: the sidecar, else the one whose geometry fits. Returns (written_paths, n_up_to_date),
-    n_up_to_date -1 when there is no plane to draw."""
+    output (snapdir, method, prefix: an Output or a FieldSet); fields restricts the names; force=False skips a map that
+    is up to date (drawn.py: its '.pts_*' source, the plane, the settings, this code); fixed_range: the grid maps' density
+    range; project 'plane' or 'slab'; smooth: Gaussian sigma in OUTPUT PIXELS; plane: the sidecar, else the one whose
+    geometry fits. Returns (written_paths, n_up_to_date), n_up_to_date -1 when there is no plane to draw."""
     root = Path(fs.snapdir) / str(fs.prefix).rstrip(".")
     if not Path(f"{root}.pts_den").is_file():
         return [], -1
@@ -98,7 +103,7 @@ def render_fields(fs, out_dir, fields=None, label=None, force=True, quiet=False,
     try:
         info = _maps(root, *geo, "--info")
     except RuntimeError as e:
-        print(f"  point eval: {str(e).replace('lamina pointmaps: ', '')} -- skipping the point-evaluated maps")
+        print(f"  hi-res slice left out: {str(e).replace('lamina pointmaps: ', '')}")
         return [], -1
     label = label or ("PS-DTFE" if fs.method == "ps" else "DTFE")
     out_dir = Path(out_dir)
@@ -106,9 +111,8 @@ def render_fields(fs, out_dir, fields=None, label=None, force=True, quiet=False,
     extent = [float(x) for x in info["extent"]]
     if not quiet:
         k = int(info["@supersample"])
-        print(f"  point eval: {Path(info['@prefix']).name} {nu}x{nv}x{info['@planes']}"
-              + (f", {k}x{k} sub-samples" if k > 1 else "") + f", axis={info['@axis']}, project={project}, z={z:.2f}, "
-              f"fields: {', '.join(info['@available'])}")
+        print(f"  hi-res slice: {nu} x {nv} pixels, {info['@planes']} plane(s)"
+              + (f", {k} x {k} sub-samples" if k > 1 else "") + f", across {info['@axis']}, z = {z:.2f}")
 
     plane_name = PLANE_NAME.get(str(info["@axis"]).lower(), "xy_plane")
     out_dir = out_dir / plane_name
@@ -125,13 +129,16 @@ def render_fields(fs, out_dir, fields=None, label=None, force=True, quiet=False,
         style.save_figure(fig, save_path, native_dpi(ax, nu))
 
     written, up_to_date = [], 0
-    names = [n for n in STYLES if n in info["@available"]]
+    grids = names.grids_name([(fs.method, str(fs.prefix).rstrip(".") + ".")])       # 'ps', 'dtfe' or another prefix
+    source = drawn.code(*_CODE)
+    side = Path(info["@plane"]).read_text()
+    maps = [n for n in STYLES if n in info["@available"]]
     if fields:
-        names = [n for n in names if n in set(fields)]
-    plan = []                                   # (name, path, sigma, the table key)
-    for name in names:
+        maps = [n for n in maps if n in set(fields)]
+    plan = []                                   # (name, path, sigma, the table key, the figure's digest)
+    for name in maps:
         src = Path(info[f"@src_{name}"])
-        base = f"{fs.method}_{name}_pointeval_{plane_name}_z{z:.2f}"
+        base = f"{grids}_{name}_pointeval_{plane_name}_z{z:.2f}"
         # a non-default rendering gets its own name: under the plane render's, --project
         # slab / --smooth-px / --fixed-range would overwrite it -- or be skipped as 'up to date' against it
         base += ("_slab" if project == "slab" else "") + (f"_smooth{smooth:g}" if smooth > 0 else "") \
@@ -143,23 +150,22 @@ def render_fields(fs, out_dir, fields=None, label=None, force=True, quiet=False,
         if name in DERIVATIVE_FIELDS and smooth_derivatives > 0 and smooth == 0:
             variants.append((out_dir / f"{base}_smooth{smooth_derivatives:g}.png", smooth_derivatives, f"{name}_smooth"))
         for path, sigma, key in variants:
-            fresh = (not force and path.is_file() and src.is_file()
-                     and path.stat().st_mtime > src.stat().st_mtime)
-            if fresh:
+            made_from = drawn.digest([src], plane=side, project=project, smooth=sigma, fixed_range=fixed_range, code=source, z=z)
+            if not force and drawn.current(path, made_from):
                 up_to_date += 1
-                if not quiet:
-                    print(f"    skip {path.name} (up to date)")
             else:
-                plan.append((name, path, sigma, key))
-    if not names:
+                plan.append((name, path, sigma, key, made_from))
+    if not maps:
         return [], -1                       # plane exists but holds no renderable field
     if plan:
-        need = sorted({n for n, *_ in plan}, key=names.index)
+        need = sorted({n for n, *_ in plan}, key=maps.index)
         t = _maps(root, *geo, "--fields", *need, "--smooth", repr(float(smooth)),
                   "--derivative-smooth", repr(float(smooth_derivatives) if smooth == 0 else 0.0))
-        for name, path, sigma, key in plan:
+        for name, path, sigma, key, made_from in plan:
+            drawn.forget(path)
             _render(name, np.asarray(t[key]), path, sigma)
+            drawn.note(path, made_from)
             written.append(path)
             if not quiet:
-                print(f"    wrote {path}  ({nu} x {nv} samples)")
+                print(f"    {path}")
     return written, up_to_date

@@ -84,10 +84,10 @@ def column_density(zoom: dict, snapshot: Path, options, cells: int, keep: Path):
         log = p.stdout + p.stderr
         found = re.search(r"the window of (\d+)x(\d+)x(\d+) cells at \((\d+), (\d+), (\d+)\)", log)
         if p.returncode or not found:
-            raise SystemExit(f"plot_zoom: PS-DTFE failed on {snapshot}:\n{log[-1500:]}")
+            raise SystemExit(f"PS-DTFE failed on {snapshot}:\n{log[-1500:]}")
         size, first = (np.array(found.groups()[k:k + 3], int) for k in (0, 3))
         if size[2] != inside:
-            raise SystemExit(f"plot_zoom: PS-DTFE took {size[2]} cells along z, not {inside}")
+            raise SystemExit(f"PS-DTFE took {size[2]} cells along z, not {inside}")
         rho = np.memmap(tmp / "map.a_den", np.float32, "r", shape=tuple(size)).mean(axis=2)
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
@@ -107,7 +107,7 @@ def draw_maps(folder: Path, zoom: dict, report: dict, twin: bool, cells: int, ou
     maps = [("zoom", f"the zoom, {zoom['refine']}× finer", report["zoom"], snap, species + ics)]
     if twin:
         if "snapshot" not in report.get("parent", {}):
-            raise SystemExit("plot_zoom: the twin has no snapshot of this redshift for --twin-map")
+            raise SystemExit("the twin has no snapshot of this redshift")
         parent = Path(zoom["parent"]["snapshot"]).with_name(Path(report["parent"]["snapshot"]).name)
         maps.append(("twin", "the twin", report["parent"], parent, ["--ps-lagrangian-input", zoom["parent"]["ics"]]))
     names, limits = [], None
@@ -130,22 +130,22 @@ def draw_maps(folder: Path, zoom: dict, report: dict, twin: bool, cells: int, ou
 
 
 def main(argv=None):
-    p = new_parser(description="The density profile of a zoom simulation's cluster beside its twin's, and maps of its density.")
-    p.add_argument("zoom", type=Path, help="the folder of a 'lamina zoom' run")
-    p.add_argument("--map", action="store_true", help="also a map of the cluster's density (runs PS-DTFE: minutes)")
-    p.add_argument("--twin-map", action="store_true", help="that and the twin's map of the same place (PS-DTFE on the whole twin)")
-    p.add_argument("--cells", type=int, default=2048, help="the maps' cells a side (default 2048)")
+    p = new_parser(description="The density of a zoomed cluster beside the same one in its twin.")
+    p.add_argument("zoom", type=Path, help="the zoom's folder")
+    p.add_argument("--map", action="store_true", help="also a map of its density")
+    p.add_argument("--twin-map", action="store_true", help="and one of the twin's")
+    p.add_argument("--cells", type=int, default=2048, help="cells a side of the maps (default 2048)")
     add_out_arg(p, "the figure folder's zoom/<name>")
     a = p.parse_args(argv)
     if not (a.zoom / "zoom.json").exists():
-        raise SystemExit(f"plot_zoom: no zoom.json in {a.zoom}")
+        raise SystemExit(f"no zoom in {a.zoom}")
     if a.cells < 16:
-        raise SystemExit("plot_zoom: --cells takes 16 or more")
+        raise SystemExit(f"a map takes 16 cells or more, not {a.cells}")
     if not (a.zoom / "cluster.json").exists():
         subprocess.run([str(lamina.binary()), "zoom", str(a.zoom), "--report"], check=True)
     zoom, report = (json.loads((a.zoom / f).read_text()) for f in ("zoom.json", "cluster.json"))
     if "zoom" not in report:
-        raise SystemExit("plot_zoom: this zoom is of a place, not of a cluster")
+        raise SystemExit("this zoom is of a place, not of a cluster")
     style.apply()
     out = Path(a.out) if a.out else Path(config.LOCAL_FIGURES_ROOT) / "zoom" / a.zoom.resolve().name
     names = [draw(zoom, report, out)]

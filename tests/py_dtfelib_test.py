@@ -595,7 +595,7 @@ def t_face_gradient_unaveraged():
             fu.load("divergence", stream_average=True)
             raise AssertionError("a face run's '_u' stream average loaded")
         except FileNotFoundError as e:
-            assert "unaveraged pass" in str(e), str(e)
+            assert "volume-averaged grids only" in str(e), str(e)
         # the '_a' grids: their own marker, whatever the log says (here the stream average's line)
         np.zeros((8, 8, 8), np.float32).tofile(str(d / "ps_output.a_velDivStreams"))
         log.write_text(stream)
@@ -1429,6 +1429,7 @@ def t_export_driver():
 
     old_sim, old_cache, old_figs, old_argv = config.SIMULATION, config.CACHE_DIR, config.LOCAL_FIGURES_ROOT, list(_sys.argv)
     old_root = cli._data_root_override
+    old_ladder, old_panel = config.SNAPSHOT_TO_REDSHIFT, config.PANEL_SNAPSHOTS          # --snaps replaces them
     old_lcache = os.environ.get("LAMINA_CACHE_DIR")
     config.SIMULATION = "SYN"                                        # k2 has no snapshot folder: data missing
     cli.use_data_root(data)
@@ -1448,6 +1449,7 @@ def t_export_driver():
                 code = 0
             except SystemExit as e:
                 code = int(e.code or 0)
+        config.SNAPSHOT_TO_REDSHIFT, config.PANEL_SNAPSHOTS = old_ladder, old_panel
         look = Path(look or out)                                     # the folder the files should land in
         files = sorted(q.name for q in look.iterdir()) if look.exists() else []
         return code, buf.getvalue(), files
@@ -2000,10 +2002,11 @@ def t_void_crossbox_outlines():
         names = sorted(q.name for q in out.iterdir())
         tag = xb.sigma_tag(sig)
         assert code == 1 and "SYN3: no" in buf.getvalue(), (code, buf.getvalue()[-400:])
-        assert all(f in names for z in ("0.00", "0.50") for f in _figs(f"crossbox_ps_{tag}_z{z}", "sizes", "density", "outflow")) \
+        assert all(f in names for z in ("0.00", "0.50") for f in _figs(f"crossbox_SYN+SYN2_ps_{tag}_z{z}", "sizes", "density", "outflow")) \
             and not [f for f in names if "_z3.00_" in f] \
-            and set(_figs(f"crossbox_ps_{tag}", "resolved", "number", "radius", "ellipticity", "prolateness")) <= set(names) and f"crossbox_ps_{tag}.txt" in names, names
-        table = (out / f"crossbox_ps_{tag}.txt").read_text()
+            and set(_figs(f"crossbox_SYN+SYN2_ps_{tag}", "resolved", "number", "radius", "ellipticity", "prolateness")) <= set(names) and f"crossbox_SYN+SYN2_ps_{tag}.txt" in names, names
+        assert xb.worker_path(out, "SYN", "ps", sig, "ps_mw").name == f"crossbox_SYN_ps_mw_{tag}.npz", "another prefix has files of its own"
+        table = (out / f"crossbox_SYN+SYN2_ps_{tag}.txt").read_text()
         assert table.count("SYN (ps): box 64 Mpc") == 1 and "SYN2 (ps)" in table, table[:300]
         # ---- the launcher's void outlines: config already in the grid's frame (adopt: nothing changes); the
         # production set (no prefix) reads the catalogue the analysis cached above, so even ~no free memory is
@@ -2104,7 +2107,7 @@ def t_void_population_unreadable():
                 raise AssertionError(f"plot_void_population aborted on an unreadable combined_098.hdf5 (raised in {where[-1]}): {e}")
         text = buf.getvalue()
         st = pop.FIGURE_ROOT / "SYN" / "population_stats.npz"
-        assert code == 0 and "snap  98: left out" in text and "not a readable HDF5 file" in text and st.is_file(), (code, text[-600:])
+        assert code == 0 and "snapshot 098: left out" in text and "not a readable HDF5 file" in text and st.is_file(), (code, text[-600:])
         with np.load(st) as z:
             assert list(z["snaps"]) == [99], list(z["snaps"])
     finally:
@@ -2154,8 +2157,9 @@ def t_linear_theory():
 
 def t_pk_script():
     """plot_pk_compare.py in process on a synthetic snapshot: the file is named by what it holds (both estimators,
-    one --estimator, a --prefix), a lone estimator gets a note, and plot_pk draws each
-    estimator's own Nyquist pair when the grids differ in size (one grey pair when they agree). The spectra are
+    one --estimator, a --prefix), a lone estimator gets a note, the snapshot a spectrum is also divided by is each
+    estimator's earliest earlier one with a grid of the same size, and plot_pk draws each estimator's own Nyquist pair
+    when the grids differ in size (one grey pair when they agree). The spectra are
     'lamina spectrum''s tables (the numbers: tests/py_lamina_spectrum_test.py)."""
     import io as _io, shutil, sys as _sys, tempfile
     from contextlib import redirect_stdout
@@ -2175,6 +2179,8 @@ def t_pk_script():
         _synthetic_snapdir(data, "SYN", 50, 0.5, n=8, grids=("den",), prefix="output")
         _synthetic_snapdir(data, "SYN", 50, 0.5, n=8, grids=("den",), prefix="ps_mw")
         _synthetic_snapdir(data, "SYN", 99, 0.0, n=8, grids=("den",))                   # PS only
+        for prefix in ("ps_output", "output"):                                          # earlier, other grids
+            _synthetic_snapdir(data, "SYN", 33, 2.0, n=6, grids=("den",), prefix=prefix)
 
         def run(args):
             out = root / "out"
@@ -2189,9 +2195,31 @@ def t_pk_script():
 
         def made(stem):                         # a snapshot's files: its npz, and the spectrum and its ratio to linear theory
             return [f"{stem}.npz"] + _figs(stem, "ratio", "spectrum")
+        labels = {}                             # {figure: its y label}
+        save = ppk.style.save_figure
+        ppk.style.save_figure = lambda fig, path, **kw: (labels.update({Path(path).stem: fig.axes[0].get_ylabel()}), save(fig, path, **kw))[1]
         code, text, names = run(["--snaps", "50", "99"])
-        assert code == 0 and names == made("pk_dtfe+ps_z0.50") + made("pk_ps_z0.00"), (code, names, text[-300:])
-        assert "only PS-DTFE grids here" in text
+        ppk.style.save_figure = save
+        # the same-realisation figure: from the earliest earlier snapshot with a grid of its size, 050 here (033 is passed
+        # over), which it names; 050 has none before it
+        assert code == 0 and names == made("pk_dtfe+ps_z0.50") + sorted(made("pk_ps_z0.00") + _figs("pk_ps_z0.00", "growth")), \
+            (code, names, text[-300:])
+        assert labels["pk_ps_z0.00_growth"] == "power / that of snapshot 50 (redshift 0.5), grown linearly", labels
+        assert "only PS-DTFE grids here" in text and "PS-DTFE: reference snapshot 050" in text and "snapshot 033" not in text, text
+        assert text.count("no earlier snapshot with a 8^3 grid") == 2, text
+        z = np.load(root / "out" / "pk_ps_z0.00.npz")
+        assert int(z["ps_ref_snapshot"]) == 50 and float(z["ps_ref_redshift"]) == 0.5 and "ps_ref_P" in z.files, z.files
+        # each estimator its own: the DTFE grid of 99 is as large as 033's, the PS-DTFE one as 050's
+        for snap, zs, n, prefix in ((33, 2.0, 6, "output"), (50, 0.5, 8, "ps_output"), (99, 0.0, 6, "output"), (99, 0.0, 8, "ps_output")):
+            _synthetic_snapdir(data, "SYN2", snap, zs, n=n, grids=(), extra=(("den", 1),), prefix=prefix)
+        ppk.style.save_figure = lambda fig, path, **kw: labels.update(
+            {Path(path).stem: (fig.axes[0].get_ylabel(), fig.axes[0].get_legend_handles_labels()[1])})
+        code, text, _ = run(["--sim", "SYN2", "--snaps", "99", "--out", str(root / "out2")])
+        ppk.style.save_figure = save
+        assert code == 0 and labels["pk_dtfe+ps_z0.00_growth"][0] == "power / that of an earlier snapshot, grown linearly", (labels, text)
+        assert {"DTFE / snapshot 33", "PS-DTFE / snapshot 50"} <= set(labels["pk_dtfe+ps_z0.00_growth"][1]), labels
+        z = np.load(root / "out2" / "pk_dtfe+ps_z0.00.npz")
+        assert (int(z["dtfe_ref_snapshot"]), int(z["ps_ref_snapshot"])) == (33, 50) and {"dtfe_ref_P", "ps_ref_P"} <= set(z.files)
         z = np.load(root / "out" / "pk_dtfe+ps_z0.50.npz")
         assert list(z["methods"]) == ["dtfe", "ps"] and str(z["prefix"]) == "" and z["dtfe_k"].shape == z["ps_k"].shape
         code, text, names = run(["--snaps", "50", "--estimator", "dtfe"])
@@ -2250,12 +2278,12 @@ def t_pk_script():
             # the same realisation: an early spectrum grown linearly divides out (exactly 1 here)
             g = (float(spectra.growth_factor(0.0)) / float(spectra.growth_factor(20.0))) ** 2
             early = dict(p32, P=p32["P"] / g, growth=float(spectra.growth_factor(20.0)))
-            assert draw({"ps": p32}, "ref", ref=({"ps": early}, 20.0)) == {"spectrum", "ratio", "growth"}
+            assert draw({"ps": p32}, "ref", ref={"ps": (early, 20.0, 0)}) == {"spectrum", "ratio", "growth"}
             y = next(ln.get_ydata() for ln in held["growth"].lines if len(ln.get_ydata()) > 2)
             assert np.allclose(y[np.isfinite(y)], 1.0), y
-            assert draw({"ps": p32}, "noref", ref=({"ps": p32}, 0.0)) == {"spectrum", "ratio"}      # the same redshift
+            assert draw({"ps": p32}, "noref", ref={"ps": (p32, 0.0, 99)}) == {"spectrum", "ratio"}      # the same redshift
             p16 = dict(noise_spectrum(16, 3, nbins=0), growth=float(spectra.growth_factor(20.0)))   # other bins: no crash
-            assert draw({"ps": noise_spectrum(32, 4, nbins=0)}, "otherbins", ref=({"ps": p16}, 20.0)) == {"spectrum", "ratio"}
+            assert draw({"ps": noise_spectrum(32, 4, nbins=0)}, "otherbins", ref={"ps": (p16, 20.0, 0)}) == {"spectrum", "ratio"}
             assert not ppk.same_edges(p16["edges"], p32["edges"])
         finally:
             ppk.style.save_figure = real_save
@@ -2785,15 +2813,12 @@ def t_slice_maps():
     old_argv, old_save = list(_sys.argv), style.save_figure
     plot_dir = str(Path(__file__).resolve().parent.parent / "python" / "plot")
     _sys.path.insert(0, plot_dir)
-    patched = []                                                            # (module, attribute, old value)
     try:
         with mpl.rc_context():                  # the scripts' style.apply() (at import, in main) must not outlive the test
-            import plot_DTFE, plot_PS_DTFE                                  # BEFORE config is patched: finally restores their REAL paths
+            import plot_DTFE, plot_PS_DTFE
+            from dtfelib import fieldmaps
             out = root / "out"
-            for mod, attr, val in ((plot_DTFE, "OUTPUT_DIR", out / "dtfe"), (plot_PS_DTFE, "FIGURE_ROOT", out / "ps")):
-                patched.append((mod, attr, getattr(mod, attr)))
-                setattr(mod, attr, val)
-            config.LOCAL_FIGURES_ROOT, config.CACHE_DIR = str(root / "figures"), root / "cache"
+            config.LOCAL_FIGURES_ROOT, config.CACHE_DIR = str(out), root / "cache"
             rng = np.random.default_rng(4)
             dens = rng.lognormal(0.0, 1.0, size=(16, 16)).astype(np.float32)
             assert style.slice_map(dens, 100.0, 2, "density", root / "den.png", norm=style.norm_log_range(dens, config.DENSITY_MAP_RANGE),
@@ -2828,7 +2853,7 @@ def t_slice_maps():
                 assert ax.get_title() == want, ax.get_title()
                 plt.close(fig)
             config.SHOW_TITLES = True
-            # the two scripts, in process, on a synthetic snapshot: 12 and 15 maps, each a PNG and a PDF
+            # the two scripts, in process, on a synthetic snapshot: 12 and 24 maps, each a PNG and a PDF
             n, z = 8, 0.5
             data = root / "data"
             extra = (("vel", 3), ("velDiv", 1), ("velShear", 5), ("velDisp", 1), ("velDispTensor", 6))
@@ -2852,7 +2877,7 @@ def t_slice_maps():
                 old_save(fig, path, **kw)
             style.save_figure = spy
             for mod, argv in ((plot_DTFE, ["--sim", "SYN", "--data-root", str(data), "--snaps", "50"]),
-                              (plot_PS_DTFE, ["--sim", "SYN", "--data-root", str(data), "--snap", "50"])):
+                              (plot_PS_DTFE, ["--sim", "SYN", "--data-root", str(data), "--snap", "50", "--ps-gradient", "stored", "--maps", *fieldmaps.MAPS])):
                 _sys.argv = [mod.__name__ + ".py"] + argv
                 buf = _io.StringIO()
                 with redirect_stdout(buf):
@@ -2862,18 +2887,16 @@ def t_slice_maps():
                         code = int(e.code or 0)
                 assert code == 0 and "Error" not in buf.getvalue(), (mod.__name__, code, buf.getvalue()[-500:])
             style.save_figure = old_save
-            files = sorted(str(q.relative_to(out)) for q in out.rglob("*") if q.is_file())
+            files = sorted(str(q.relative_to(out)) for q in out.rglob("*") if q.is_file() and q.name != ".drawn.json")
             maps = [f for f in files if f.endswith("_z0.50.png")]
-            assert len(maps) == 27 and files == sorted(maps + [f[:-3] + "pdf" for f in maps]), files
-            assert sum(f.startswith("dtfe/") for f in maps) == 12 and sum(f.startswith("ps/fields/SYN/snap050/") for f in maps) == 15, maps
+            assert len(maps) == 36 and files == sorted(maps + [f[:-3] + "pdf" for f in maps]), files
+            assert sum(f.startswith("SYN/dtfe/slices/snapshot_050_z0.50/") for f in maps) == 12 and \
+                sum(f.startswith("SYN/ps/slices/snapshot_050_z0.50/") for f in maps) == 24, maps
 
             # ---- what the spy saw: one record per figure
             def kind(rel):                                                  # 'dtfe:density', 'ps:velDisp', ...
-                top, name = rel.split("/")[0], Path(rel).name
-                if top == "dtfe":
-                    return "dtfe:" + name.split("_")[0]
-                return "ps:" + name.split("_")[1]
-            assert sorted(s["path"] for s in seen) == [f for f in maps if kind(f) != "dtfe:velocity"], [s["path"] for s in seen]
+                return rel.split("/")[1] + ":" + Path(rel).name.split(f"_{Path(rel).parent.name}")[0]
+            assert sorted(s["path"] for s in seen) == [f for f in maps if not kind(f).endswith(":velocity")], [s["path"] for s in seen]
             plane_of = {config.SLICE_PLANES[d]['name']: d for d in config.SLICE_PLANES}
 
             def mid(field, d):                                              # the mid-plane, as imshow wants it (rows vertical)
@@ -2883,10 +2906,13 @@ def t_slice_maps():
                 g = np.fromfile(str(snapdir / f"{prefix}.a_{suffix}"), np.float32).reshape((n, n, n) + ((ncomp,) if ncomp > 1 else ()))
                 return g * np.float32((1.0 / (1.0 + z)) ** exp) if exp else g
             div_dtfe = grid("output", "velDiv", 1, 0.5)
-            sh = grid("output", "velShear", 5, 0.5)                         # xx xy xz yy yz, zz = -(xx + yy): traceless
-            sxx, sxy, sxz, syy, syz = (sh[..., c] for c in range(5))
-            szz = -(sxx + syy)
-            shear_mag = np.sqrt(sxx ** 2 + syy ** 2 + szz ** 2 + 2 * (sxy ** 2 + sxz ** 2 + syz ** 2))
+            div_ps = grid("ps_output", "velDiv", 1, 0.5)
+
+            def magnitude(sh):                                              # xx xy xz yy yz, zz = -(xx + yy): traceless
+                sxx, sxy, sxz, syy, syz = (sh[..., c] for c in range(5))
+                szz = -(sxx + syy)
+                return np.sqrt(sxx ** 2 + syy ** 2 + szz ** 2 + 2 * (sxy ** 2 + sxz ** 2 + syz ** 2))
+            shear_mag, shear_ps = magnitude(grid("output", "velShear", 5, 0.5)), magnitude(grid("ps_output", "velShear", 5, 0.5))
             vdisp = grid("ps_output", "velDisp", 1, 1.0)                    # a variance: a^1
             t6 = grid("ps_output", "velDispTensor", 6, 1.0)
             txx, txy, txz, tyy, tyz, tzz = (t6[..., c] for c in range(6))
@@ -2895,8 +2921,9 @@ def t_slice_maps():
             streams = np.where(np.indices((n, n, n))[0] == n - 1, 3.0, 1.0).astype(np.float32)
             # per kind: the grid, the name on the bar and in the title, the colours
             expect = {"dtfe:density": (den_dtfe, "density"), "dtfe:divergence": (div_dtfe, "divergence"), "dtfe:shear": (shear_mag, "shear"),
-                      "ps:density": (den_ps, "density"), "ps:streams": (streams, "streams"), "ps:velDisp": (vdisp, "dispersion"),
-                      "ps:velDispTensor": (vdisp_mag, "dispersion_tensor"), "ps:velMag": (vmag, "speed")}
+                      "ps:density": (den_ps, "density"), "ps:streams": (streams, "streams"), "ps:dispersion": (vdisp, "dispersion"),
+                      "ps:dispersion_tensor": (vdisp_mag, "dispersion_tensor"), "ps:speed": (vmag, "speed"),
+                      "ps:divergence_stored": (div_ps, "divergence"), "ps:shear_stored": (shear_ps, "shear")}
             assert {kind(s["path"]) for s in seen} == set(expect), {kind(s["path"]) for s in seen}
             for s in seen:
                 kd, rel = kind(s["path"]), s["path"]
@@ -2907,7 +2934,7 @@ def t_slice_maps():
                 assert s["axes"] == tuple(f"{a} [Mpc]" for a in config.SLICE_PLANES[d]["axis_labels"]), (rel, s["axes"])
                 assert s["title"].startswith(name.split(" [")[0] + " · ") and s["title"].endswith(" · redshift 0.50"), (rel, s["title"])
                 lo, hi = s["clim"]
-                if kd == "dtfe:divergence":                                 # linear, centred on 0 (white = no divergence) at the |div| percentile
+                if field == "divergence":                                   # linear, centred on 0 (white = no divergence) at the |div| percentile
                     m = float(np.percentile(np.abs(values), config.PERCENTILE_CLIP[1]))
                     assert s["label"] == name and lo == -hi and abs(hi - m) <= 1e-6 * m, (rel, s["label"], lo, hi, m)
                     shown = values
@@ -2926,23 +2953,14 @@ def t_slice_maps():
             zeros, empty = np.zeros((n, n), np.float32), root / "out" / "empty"
             buf = _io.StringIO()
             with redirect_stdout(buf):
-                plot_DTFE.plot_shear(zeros, 2, 100.0, z, empty / "shear.png")
-                plot_PS_DTFE.plot_density(zeros, 2, 100.0, z, empty / "ps_density.png")
-                plot_PS_DTFE.plot_streams(zeros, 2, 100.0, z, empty / "ps_streams.png")
+                fieldmaps.plot_shear(zeros, 2, 100.0, z, empty / "shear.png")
+                fieldmaps.plot_density(zeros, 2, 100.0, z, empty / "density.png")
+                fieldmaps.plot_streams(zeros, 2, 100.0, z, empty / "streams.png")
             text = buf.getvalue()
-            assert "shear: no positive value in this slice, map skipped" in text, text
-            assert "No positive density values" in text and "No streams in slice" in text and not empty.exists(), text
-            # plot_DTFE.plot_density skips it as plot_PS_DTFE does (under the fixed DENSITY_MAP_RANGE
-            # norm_log_range never returns None, so a skip on None would be dead and the slice DRAWN flat)
-            buf = _io.StringIO()
-            with redirect_stdout(buf):
-                plot_DTFE.plot_density(zeros, 2, 100.0, z, empty / "density.png")
-            assert "density: no positive value in this slice, map skipped" in buf.getvalue() and not (empty / "density.png").exists(), \
-                ("plot_DTFE drew an all-zero density slice", buf.getvalue())
+            assert "shear: nothing above 0 here, no map" in text, text
+            assert "density: nothing above 0 here, no map" in text and "stream count: nothing above 0 here, no map" in text and not empty.exists(), text
     finally:
         style.save_figure = old_save
-        for mod, attr, val in patched:
-            setattr(mod, attr, val)
         config.LOCAL_FIGURES_ROOT, config.CACHE_DIR, config.SHOW_TITLES = old_cfg
         _sys.argv = old_argv
         if plot_dir in _sys.path:
@@ -2963,10 +2981,11 @@ KEYS = ("font.family", "mathtext.fontset", "font.size", "axes.labelsize", "axes.
         "ytick.labelsize", "axes.linewidth", "savefig.bbox")
 seen, _savefig = [], Figure.savefig
 def savefig(self, fname, *a, **k):                     # the look at save time: rcParams + what the title was made with
-    if not str(fname).endswith(".png"):                # (the PDF beside it)
+    if k.get("format") != "png":                       # (the PDF beside it)
         return _savefig(self, fname, *a, **k)
     ax = self.axes[0]
-    seen.append({"path": str(fname), "rc": {key: str(mpl.rcParams[key]) for key in KEYS},
+    part = Path(fname)                                 # ('.<name>.<pid>', renamed once whole)
+    seen.append({"path": str(part.with_name(part.name[1:].rsplit(".", 1)[0])), "rc": {key: str(mpl.rcParams[key]) for key in KEYS},
                  "title_family": list(ax.title.get_fontfamily()),
                  "math": ax.xaxis.label.get_fontproperties().get_math_fontfamily()})
     return _savefig(self, fname, *a, **k)
@@ -2983,7 +3002,7 @@ print("SPY " + json.dumps({"code": code, "seen": seen}))
 
 def t_pointeval_style():
     """A point-evaluated map has ONE look whichever writer made it -- plot_PS_DTFE.py --pointeval-only,
-    plot_PS_DTFE.py's full run (the launcher's 'Field slice maps', which draws them before its grid maps) or
+    plot_PS_DTFE.py without --maps (which draws them before its grid maps) or
     plot_pointeval.py -- and all three write it to the same path under the figures root."""
     import json, os, shutil, subprocess, sys as _sys, tempfile
     import matplotlib.image as mimg
@@ -3098,7 +3117,7 @@ def t_pointeval_supersample_and_estimator():
                                "--figures-root", figs, "--estimator", method, "--maps", "density"])
             made = sorted(str(p.relative_to(figs)) for p in figs.rglob("*.png")) if figs.is_dir() else []
             if method == "ps":
-                assert made == [] and "no point-evaluated fields" in log, (method, made, log[-800:])
+                assert made == [] and "no hi-res slice, left out" in log, (method, made, log[-800:])
             else:
                 assert rc == 0 and made == [rel.format("dtfe")], (method, rc, made, log[-1500:])
     finally:
@@ -3140,24 +3159,24 @@ def t_evolution_summaries_this_run():
         for snap, z in ((99, 0.0), (50, 1.0)):
             d = _synthetic_snapdir(data, "SYN", snap, z, n=8, grids=(), extra=(("velDiv", 1), ("vel", 3)))   # vel: the mean-field divergence
             rng.lognormal(0.0, 0.5, size=(8, 8, 8)).astype(np.float32).tofile(str(d / "ps_output.a_den"))
-        stale = figs / "veldiv_density_analysis" / "snapshot_033_z2.00"     # another box's older run, same folder
+        stale = figs / "SYN" / "ps" / "veldiv_density_analysis" / "snapshot_033_z2.00"     # an older run, same folder
         stale.mkdir(parents=True)
         (stale / "analysis_summary_z2.00.txt").write_text(
             "Theoretical slope = -99.00 km/s/Mpc\nLinear regime slope = -77.00 km/s/Mpc\n"
             "Difference from theory = -22.2%\nLinear-regime Pearson r = 0.5000\nResidual RMS (linear regime) = 1.00\n")
         rc, log = _run_py([plot / "plot_velDiv_den.py", "--sim", "SYN", "--data-root", data],
                           env_extra={"LAMINA_FIGURES_ROOT": str(figs)}, timeout=600)
-        evo = figs / "veldiv_density_analysis" / "evolution_data.txt"
+        evo = figs / "SYN" / "ps" / "veldiv_density_analysis" / "evolution_data.txt"
         assert rc == 0 and evo.is_file(), (rc, log[-2000:])
         rows = [l.split()[0] for l in evo.read_text().splitlines()[4:] if l.strip()]
         assert rows == ["0.00", "1.00"], (rows, evo.read_text())
         assert "Successfully processed: 2/" in log, log[-600:]
-        summ = (figs / "veldiv_density_analysis" / "snapshot_099_z0.00" / "analysis_summary_z0.00.txt").read_text()
+        summ = (figs / "SYN" / "ps" / "veldiv_density_analysis" / "snapshot_099_z0.00" / "analysis_summary_z0.00.txt").read_text()
         assert "Simulation: SYN, estimator: ps, grids: ps_output*" in summ, summ[:400]
-        assert "Divergence: mean field div<v>" in summ, summ[:400]               # the PS default
+        assert "Divergence: mean field (" in summ, summ[:400]               # the PS default
 
         # plot_PDF_CDF.py: the same rule (its per-snapshot work stubbed: the critical points need real grids)
-        stale2 = figs / "critical_point_analysis" / "snapshot_033_z2.00"
+        stale2 = figs / "SYN" / "ps" / "critical_point_analysis" / "snapshot_033_z2.00"
         stale2.mkdir(parents=True)
         (stale2 / "critical_point_analysis_summary_z2.00.txt").write_text(
             "Maxima: 1 (25.0%,\nMinima: 1 (25.0%,\n1saddle: 1 (25.0%,\n2saddle: 1 (25.0%,\nTotal: 4 (1.0e-03 Mpc\n")
@@ -3647,7 +3666,7 @@ def t_void_tracking_script():
                 code = 0
             except SystemExit as e:
                 code = e.code
-        assert isinstance(code, str) and code.startswith("no ") and "field grids at snapshot 99 of SYN" in code, code
+        assert isinstance(code, str) and code.startswith("no ") and "grids at snapshot 099 of SYN" in code, code
         # the set's tag: '' for PS-DTFE's default grids from snapshot 99, else the grids and the reference snapshot
         assert pvt._set_tag(ns(snap=99), ("ps", "ps_output.")) == ""
         assert pvt._set_tag(ns(snap=67), ("dtfe", "output.")) == "_dtfe_snap67"
@@ -3677,22 +3696,51 @@ def t_void_tracking_script():
 
 def t_figures_path_and_analyze_plot():
     """config.figures_path names a folder under the figure root read at CALL time (ANALYSIS_DIRS' name, else the key);
-    figures.save_figure saves there and nowhere else. analyze.py 'plot' hands its scripts the caller's environment
-    unchanged."""
-    import io as _io, shutil, sys as _sys, tempfile
+    figures.save_figure saves there and nowhere else. Each core script's folder is its grids' own, so a run on the other
+    estimator's or another --prefix leaves the figures there. analyze.py 'plot' hands its scripts the caller's
+    environment unchanged."""
+    import importlib, io as _io, shutil, sys as _sys, tempfile
     from contextlib import redirect_stdout
+    import matplotlib as mpl
     from matplotlib.figure import Figure
     from dtfelib import config
     from dtfelib import figures as F
     import analyze
     tmp = Path(tempfile.mkdtemp(prefix="dtfe_figpaths_"))
     old = (config.LOCAL_FIGURES_ROOT, config.SIMULATION)
-    old_argv, old_step, old_env = list(_sys.argv), analyze.run_step, dict(os.environ)
+    old_argv, old_step, old_env, old_path = list(_sys.argv), analyze.run_step, dict(os.environ), config.figures_path
     try:
         root = tmp / "figs"
         config.LOCAL_FIGURES_ROOT = str(root)
         assert config.figures_path("void_analysis") == f"{root}/void_analysis", config.figures_path("void_analysis")
-        assert config.figures_path("smoothing_comparison") == f"{root}/smoothing_comparison"
+        assert config.figures_path("smoothing_comparison", "SYN") == f"{root}/SYN/smoothing_comparison"
+
+        class Asked(Exception):
+            pass
+
+        def ask(*a):
+            raise Asked(old_path(*a))
+        # both estimators' grids in one snapshot, standard DTFE's alone in the other
+        for snap, prefix in ((50, "ps_output"), (50, "output"), (99, "output")):
+            _synthetic_snapdir(tmp / "data", "SYN", snap, 0.5, n=4, grids=("den",), prefix=prefix)
+        _sys.path.insert(0, str(Path(analyze.__file__).resolve().parent / "plot"))
+        with mpl.rc_context():
+            scripts = [importlib.import_module(s[:-3]) for s in analyze.PLOT_SCRIPTS if s != "plot_DTFE.py"]    # (its own: py_lamina_slices_test)
+            config.figures_path = ask
+            for script in scripts:
+                def folder(*options):
+                    _sys.argv = [f"{script.__name__}.py", "--sim", "SYN", "--data-root", str(tmp / "data"), *options]
+                    try:
+                        script.main()
+                    except Asked as e:
+                        return Path(str(e)).relative_to(root).parts[:-1]
+                assert folder("--estimator", "ps") == ("SYN", "ps") and folder("--estimator", "dtfe") == ("SYN", "dtfe"), script.__name__
+                assert folder("--prefix", "ps_mw") == ("SYN", "ps_mw"), script.__name__
+                if script.__name__ not in ("plot_PDF_CDF", "plot_contour_filter"):              # (these: every snapshot always)
+                    assert folder("--estimator", "auto", "--snap", "50") == ("SYN", "ps"), script.__name__
+                    assert folder("--estimator", "auto", "--snap", "99") == ("SYN", "dtfe"), script.__name__
+                assert folder("--estimator", "auto") == ("SYN", "dtfe+ps"), script.__name__
+        config.figures_path = old_path
         F.save_figure(Figure(figsize=(1, 1)), root / "void_analysis" / "a.png", dpi=10)
         assert sorted(str(q.relative_to(tmp)) for q in tmp.rglob("*.p*")) == [f"figs/void_analysis/a.{e}" for e in ("pdf", "png")]
         steps = []
@@ -3708,11 +3756,12 @@ def t_figures_path_and_analyze_plot():
                 code = e.code
         lines = [ln for ln in buf.getvalue().splitlines() if ln.startswith("All done")]
         assert code in (0, None) and len(lines) == 1 and "--" not in lines[0], (code, buf.getvalue()[-600:])
-        assert f"Figures are under {root}; key numbers in {root}/void_analysis/void_shape_table.txt" in lines[0], lines
+        out = f"{root}/TNG100-3-Dark"
+        assert f"Figures are under {out}, those of PS-DTFE in ps and of standard DTFE in dtfe; key numbers" in lines[0], lines
         assert steps == [("plot_eigenvalues.py", None)] and dict(os.environ) == old_env, steps
     finally:
         config.LOCAL_FIGURES_ROOT, config.SIMULATION = old
-        _sys.argv, analyze.run_step = old_argv, old_step
+        _sys.argv, analyze.run_step, config.figures_path = old_argv, old_step, old_path
         shutil.rmtree(tmp, ignore_errors=True)
 
 
@@ -3748,7 +3797,7 @@ def t_analyze_ladder_on_disk():
         cli.use_data_root(root / "data")
         config.CACHE_DIR, config.LOCAL_FIGURES_ROOT = root / "cache", str(root / "figures")
         code, text, lines = check()                              # no snapdir of the ladder at all
-        assert code == 1 and "no snapshot of the config ladder" in text and len(lines) == 16, (code, text[-400:])
+        assert code == 1 and "!! no snapshot of " in text and len(lines) == 16, (code, text[-400:])
         full = (("vel", 3), ("velDiv", 1), ("velShear", 6))     # with 'den': the drivers' four default fields
         for snap in ("050", "099"):                              # the header's redshift is config's (else a mismatch)
             _synthetic_snapdir(root / "data", sim, int(snap), config.get_redshift(snap), grids=("den",), extra=full)
@@ -3791,6 +3840,56 @@ def t_analyze_ladder_on_disk():
         shutil.rmtree(root, ignore_errors=True)
 
 
+def t_analyze_chosen_snapshots():
+    """analyze.py all --snaps 7 50 --estimator dtfe: the snapshots and the grids asked for reach all twelve scripts, a
+    snapshot outside config's ladder with its own redshift; the PS-DTFE grids beside them and the third snapshot are not drawn.
+    With a snapshot that has no such grids the figures show the others, it is named and the exit status is 1."""
+    import shutil, tempfile
+    from scipy.ndimage import gaussian_filter
+    from dtfelib import lamina as _lam
+    try:
+        _lam.binary()
+    except FileNotFoundError as e:
+        raise Skip(str(e))
+    root = Path(tempfile.mkdtemp(prefix="dtfe_chosen_"))
+    try:
+        n, rng = 32, np.random.default_rng(3)
+        for snap, z in ((7, 0.1), (50, 1.0), (99, 0.0)):
+            smooth = lambda k=0: gaussian_filter(rng.standard_normal((n,) * 3 + ((k,) if k else ())), (2, 2, 2, 0)[:4 if k else 3], mode="wrap")      # noqa: E731, B023
+            for prefix in ("ps_output", "output"):
+                d = _synthetic_snapdir(root / "data", "SYN", snap, z, n=n, grids=("den",), prefix=prefix)
+                den = smooth()
+                np.exp(den / den.std()).astype(np.float32).tofile(str(d / f"{prefix}.a_den"))
+                for suffix, k in (("vel", 3), ("velDiv", 0), ("velShear", 5)):
+                    (100 * smooth(k)).astype(np.float32).tofile(str(d / f"{prefix}.a_{suffix}"))
+        figs = root / "figures"
+
+        def run_all(figs, *more):
+            return _run_py([Path(__file__).resolve().parent.parent / "python" / "analyze.py", "all", "--sim", "SYN", "--data-root", root / "data",
+                            "--estimator", "dtfe", "--snaps", *more], timeout=1200,
+                           env_extra={"LAMINA_FIGURES_ROOT": str(figs), "LAMINA_ANALYSIS_CACHE": str(root / "cache"), "LAMINA_CACHE_DIR": str(root / "lamina"),
+                                      "LAMINA_SIM": "SYN"})
+        rc, log = run_all(figs, "7", "50")
+        assert rc == 0 and log.count("  OK     plot_") == 12, (rc, log[-3000:])
+        assert [q.name for q in (figs / "SYN").iterdir()] == ["dtfe"], list((figs / "SYN").iterdir())
+        assert {q.name for q in figs.rglob("snapshot_*") if q.is_dir()} == {"snapshot_007_z0.10", "snapshot_050_z1.00"}, sorted(figs.rglob("snapshot_*"))
+        kinds = {q.relative_to(figs / "SYN/dtfe").parts[0] for q in figs.rglob("*.png")}
+        assert len(kinds) == 12, sorted(kinds)
+        rows = (figs / "SYN/dtfe/smoothing_comparison/smoothing_comparison.txt").read_text().splitlines()[2:]
+        assert {r.split()[1] for r in rows} == {"007", "050"}, rows
+        assert (list((root / "cache").rglob("global_limits_SYN_dtfe.json"))) and not list((root / "cache").rglob("global_limits_SYN.json"))
+        for q in (root / "data/SYN/snapdir_099").glob("output.*"):
+            q.unlink()
+        few = root / "few"
+        rc, log = run_all(few, "50", "99", "--only", "plot_DTFE.py")
+        assert rc == 1 and "left out of the figures: 099" in log and "FAILED compute (not 099)" in log and "  OK     plot_DTFE.py" in log, (rc, log[-3000:])
+        assert {q.name for q in few.rglob("snapshot_*") if q.is_dir()} == {"snapshot_050_z1.00"}, sorted(few.rglob("snapshot_*"))
+        rc, log = run_all(root / "none", "99", "--only", "plot_DTFE.py")
+        assert rc == 1 and "nothing plotted" in log and not (root / "none").exists(), (rc, log[-3000:])
+    finally:
+        shutil.rmtree(root, ignore_errors=True)
+
+
 def t_pointeval_name_tags():
     """pointeval.render_fields: a non-default rendering -- project='slab', smooth > 0, fixed_range -- gets
     its own name (<base>_slab / _smooth<s> / _fixed): under the plane render's name it would overwrite it,
@@ -3817,11 +3916,15 @@ def t_pointeval_name_tags():
         stamp = plane.stat().st_mtime_ns
         w, fresh = pointeval.render_fields(fs, out, fields=["density"], force=False, quiet=True)
         assert w == [] and fresh == 1, (w, fresh)                # the default: up to date against its own file
+        plane.with_suffix(".pdf").unlink()                       # ... while every file of it is there
+        w, fresh = pointeval.render_fields(fs, out, fields=["density"], force=False, quiet=True)
+        assert [q.name for q in w] == [f"{base}.png"] and fresh == 0 and plane.with_suffix(".pdf").is_file(), (w, fresh)
+        stamp = plane.stat().st_mtime_ns
         for kw, tag in ((dict(project="slab"), "_slab"), (dict(smooth=2.0), "_smooth2"), (dict(fixed_range=True), "_fixed")):
             w, fresh = pointeval.render_fields(fs, out, fields=["density"], force=False, quiet=True, **kw)
             assert [q.name for q in w] == [f"{base}{tag}.png"] and fresh == 0, (kw, w, fresh)
         assert plane.stat().st_mtime_ns == stamp, "a non-default rendering rewrote the plane render"
-        assert sorted(q.name for q in (out / "xy_plane").iterdir()) == sorted(f"{base}{tg}.{e}" for tg in ("", "_slab", "_smooth2", "_fixed") for e in ("pdf", "png"))
+        assert sorted(q.name for q in (out / "xy_plane").iterdir() if q.name != ".drawn.json") == sorted(f"{base}{tg}.{e}" for tg in ("", "_slab", "_smooth2", "_fixed") for e in ("pdf", "png"))
     finally:
         shutil.rmtree(root, ignore_errors=True)
 
@@ -3887,7 +3990,7 @@ def t_cache_prune():
                        f"r512_s10_f11_trace_g0.1_v2/TNG50-3-Dark_ps_050_voids.npz.{dead.pid}.tmp.npz"])
         assert listed == want, listed
         why = {e["path"].name: e["reason"] for e in inv}
-        assert "2.1625" in why["r512_s21.4291_f23_trace_g0.1_v2"] and why["r512_s10_f11_trace_g0.1_v2"] == "production smoothing"
+        assert "2.1625" in why["r512_s21.4291_f23_trace_g0.1_v2"] and why["r512_s10_f11_trace_g0.1_v2"] == "the standard smoothing"
         assert "cells" in why["r512_s5_f11_trace_g0.1_v2"] and "v1" in why["r512_s10_f11_trace_g0.1_v1"], why
         before = sorted(str(q.relative_to(root)) for q in root.rglob("*"))
         buf = _io.StringIO()
@@ -3945,6 +4048,7 @@ def main():
     check("analyze.py check / compute / export on the snapdirs on disk: PS-DTFE grids complete, absent = 'not on disk' (no failure), incomplete or nothing at all exit 1, the default ids (synthetic)", t_analyze_ladder_on_disk)
     check("slice maps: the helpers' ranges and rules; the two map scripts write one map per file with the right field, orientation, range, labels and size; empty slices skipped (synthetic)", t_slice_maps)
     check("point-eval maps: one look and one path from plot_PS_DTFE (--pointeval-only and full) and plot_pointeval.py, fresh interpreters (synthetic)", t_pointeval_style)
+    check("analyze.py all --snaps --estimator: the snapshots and grids asked for in all twelve core scripts (synthetic)", t_analyze_chosen_snapshots)
     check("point-eval maps: slab / smooth / fixed-range renders get their own names, not 'up to date' against the plane render (synthetic)", t_pointeval_name_tags)
     check("plot_pointeval_panels.py reads a K > 1 plane (KxK blocks: density averaged, streams the largest); plot_pointeval.py renders a standard-DTFE slice beside PS-DTFE grids (--estimator dtfe, and auto following the slice) (synthetic)", t_pointeval_supersample_and_estimator)
     check("plot_halo_tracking.py: --data-root reaches the trees (synthetic; the numbers: py_lamina_halos_test)", t_halo_tracking_grid_set)

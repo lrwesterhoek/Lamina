@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Make the GUI launchable like any other application.
+# Make Lamina's app launchable like any other application.
 #
 #   scripts/install_gui_app.sh               macOS: "Lamina.app" in /Applications (or
 #                                            ~/Applications when /Applications is not writable)
@@ -17,14 +17,14 @@
 #                                            script runs again
 #
 # The app is the Qt app lamina-app of THIS repository (built here when missing: make lamina lamina-app, Qt 6) and must
-# be re-made if the repository moves. The launcher reads PATH and the settings (DTFE_*, LAMINA_*, TNG_API_KEY, PYTHON)
+# be re-made if the repository moves. The app reads PATH and the settings (DTFE_*, LAMINA_*, TNG_API_KEY, PYTHON)
 # from the user's login shell, so the app runs the same python3, wget and data root as the terminal. Its output goes
 # to ~/Library/Logs/Lamina.log. Re-running replaces the app it made before (and only that), and takes away an app it
 # made under the name "DTFE Launcher" and the Python launcher's host bundle (~/.venvs/dtfe-gui/Lamina.app).
 #
 # macOS privacy protection: an app started from Finder may not read iCloud Drive or an external drive until it
 # is given access, and macOS refuses without asking. Give it Full Disk Access once (System Settings > Privacy &
-# Security > Full Disk Access > +); the launcher explains this and opens that pane when it is refused.
+# Security > Full Disk Access > +); Lamina explains this and opens that pane when it is refused.
 # macOS gives that access to the PROCESS that is the app, so the bundle's executable is a small compiled program
 # that stays alive as the parent of everything the app starts (a shell script would be /bin/bash to macOS).
 # The bundle is ad-hoc signed and rebuilt byte-identically (launcher.sh only hands over to scripts/gui.sh, so it does
@@ -70,15 +70,18 @@ need_app() {   # ./lamina-app (and ./lamina, which its jobs run), built when mis
 # ================================================================== Linux: a .desktop entry
 if [ "$(uname -s)" != "Darwin" ]; then
     APPS="${APPS_DIR:-${XDG_DATA_HOME:-$HOME/.local/share}/applications}"
-    ENTRY="$APPS/dtfe-launcher.desktop"
-    DESK="$(xdg-user-dir DESKTOP 2>/dev/null || echo "$HOME/Desktop")/dtfe-launcher.desktop"
+    DESKDIR="$(xdg-user-dir DESKTOP 2>/dev/null || echo "$HOME/Desktop")"
+    ID=lamina
+    [ -e "$APPS/dtfe-launcher.desktop" ] && ID=dtfe-launcher     # (an entry made under the older name is kept up)
+    ENTRY="$APPS/$ID.desktop"
+    DESK="$DESKDIR/$ID.desktop"
     if [ "$REMOVE" -eq 1 ]; then
-        rm -f "$ENTRY" "$DESK" "$APPS/dtfe-launcher.png"
+        for id in lamina dtfe-launcher; do rm -f "$APPS/$id.desktop" "$DESKDIR/$id.desktop" "$APPS/$id.png"; done
         echo "removed the $NAME entries"; exit 0
     fi
     need_app
     mkdir -p "$APPS"
-    QT_QPA_PLATFORM=offscreen "$REPO/lamina-app" --make-icon "$APPS/dtfe-launcher.png"
+    QT_QPA_PLATFORM=offscreen "$REPO/lamina-app" --make-icon "$APPS/$ID.png"
     cat > "$ENTRY" <<EOF
 [Desktop Entry]
 Type=Application
@@ -86,7 +89,7 @@ Name=$NAME
 Comment=Run DTFE / PS-DTFE, the pipeline and the figures
 Exec="$REPO/scripts/gui.sh"
 Path=$REPO
-Icon=$APPS/dtfe-launcher.png
+Icon=$APPS/$ID.png
 Terminal=false
 Categories=Science;Education;
 EOF

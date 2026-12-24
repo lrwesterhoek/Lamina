@@ -379,13 +379,13 @@ def t_script():
         assert np.all(a[f"{m}_P"][ok] > a[f"{m}_P_raw"][ok])          # the cell window divided out
     ref0, _ = reference(PS0, "ps", 40)
     ok = ref0["modes"] > 0
-    assert int(a["ref_snapshot"]) == 0 and abs(float(a["ref_redshift"]) - 3.0) < 1e-12
+    assert int(a["ps_ref_snapshot"]) == 0 and abs(float(a["ps_ref_redshift"]) - 3.0) < 1e-12
     t0 = table(PS0, "--estimator", "ps", name="script_ref0.h5")
     assert np.allclose(a["ps_ref_P"][ok], t0["P"][ok], rtol=1e-12)       # the reference panel's P: window divided out
     assert np.max(np.abs(t0["P_raw"][ok] / ref0["P"][ok] - 1.0)) < 2e-5
     for key in ("P_halofit", "ps_P_raw", "ps_P_linear_modes", "ps_P_halofit_modes", "dtfe_P_raw"):
         assert key in a.files, (key, a.files)
-    assert "k_Ny" in p.stdout and "32^3 cells" in p.stdout, p.stdout
+    assert "k from" in p.stdout and "32^3 cells" in p.stdout, p.stdout
 
 
 check("ps: 40 logarithmic bins against the Python's P(k), the window, intervals, linear and Halofit theory", t_ps_log)

@@ -4,14 +4,17 @@
 // and the distinct voids. A port of the Python pipeline (dtfelib.pipeline.build_void_catalog, void_radius.py,
 // raw_radius.py); on a periodic 3D grid the same cells and, platform rounding aside, the same numbers.
 #pragma once
+#include <algorithm>
 #include <array>
 #include <cstdint>
+#include <cstdlib>
 #include <functional>
 #include <string>
 #include <vector>
 
 #include "grid.h"
 #include "spectral.h"
+#include "util.h"
 
 namespace lamina {
 
@@ -143,6 +146,25 @@ void smooth_catalogue_field(Grid<float>& g, double sigma, const Frame& fr, const
 // (pipeline.phi_maxima), from the same transform as the Hessian.
 VoidCatalogue build_void_catalogue(Grid<float>& rho, const Frame& frame, const VoidSettings& s,
                                    const std::function<Grid<float>()>& reload, Extrema* potential_maxima = nullptr);
+// That build's peak memory in bytes, on a periodic grid of n^3 cells at sigma cells. It is reached at the potential's
+// maxima, where a cell takes 20: the raw density 4, the smoothed contrast 4, the potential 4 and the contrast's transform
+// 8 (with the modes the smoothing leaves only, down to 1, unless two cells of a maximum are too close to call). Over 40 n
+// minima (hessian_at_cells; there are up to 0.008 n^3 / sigma^3) the Hessian's work copy, 8, is there too. Measured at
+// 256^3 and 384^3: 20.1 a cell, 28.2 with the many minima.
+inline double void_build_bytes(double n, double sigma_cells) {
+    const double s = std::max(sigma_cells, 0.5);
+    return (0.008 * n * n > 40.0 * s * s * s ? 28.0 : 20.0) * n * n * n;
+}
+// The memory a build plans its block size with: 60% of the machine's RAM (not what happens to be free now: the block
+// size, and so the catalogue, would then depend on what else the machine holds at the time; the same output gave 1024^3
+// or 512^3 voids from one run to the next). kVoidPlanPerCell bytes a cell have to fit in it with kVoidPlanSpare left
+// over; fixed numbers, above what a build takes, so that an output keeps its catalogue.
+constexpr double kVoidPlanPerCell = 29.0, kVoidPlanSpare = 4e9;
+inline double void_plan_bytes() {
+    if (const char* f = std::getenv("LAMINA_FREE_GB"); f && *f) return available_memory_bytes();   // (tests)
+    const double ram = physical_memory_bytes();
+    return ram > 0 ? 0.6 * ram : available_memory_bytes();
+}
 
 // Pieces of the build, exposed for tests ------------------------------------------------------------------------
 

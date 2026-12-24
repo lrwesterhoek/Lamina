@@ -13,6 +13,7 @@
 #include <boost/json.hpp>
 
 #include "explore_data.h"
+#include "run_times.h"
 
 namespace lamina::explore {
 
@@ -40,9 +41,12 @@ struct VoidCatalogue {
     size_t size() const { return centres.size(); }
 };
 
-// The catalogue from lamina's JSON (explore_voids._voids_done); throws std::invalid_argument on a malformed one
+// what the screen says of a search's result it cannot use
+inline constexpr const char* kUnreadable = "the result could not be read";
+inline constexpr const char* kOtherBox = "the result found is for another box";
+// The catalogue from lamina's JSON (explore_voids._voids_done); throws std::invalid_argument (kUnreadable) on a malformed one
 VoidCatalogue read_catalogue(const boost::json::object& j);
-// '' when the catalogue lies in the map's frame (its lo corner and box), else why no outlines are drawn
+// '' when the catalogue lies in the map's frame (its lo corner and box), else kOtherBox: no outlines are drawn
 std::string frame_mismatch(const VoidCatalogue& c, const OutputSet& o);
 DrawnEllipsoids drawn_ellipsoids(const boost::json::object& res);
 constexpr double kEllMaxAxisRatio = 10.0;
@@ -133,9 +137,12 @@ std::optional<ExtremaItems> extrema_items(const VoidCatalogue& c, const std::str
 std::string ellipsoid_text(const VoidCatalogue& c, int64_t k);
 std::string void_info(const VoidCatalogue& c, int64_t k, bool short_text = false);
 std::string voids_applicable(const OutputSet* o);              // '' when lamina voids can find this output's voids
-double search_seconds(int64_t n, double sigma_cells);
-std::string duration_text(double seconds);
-int lamina_coarsening(int64_t n, double sigma_cells, std::optional<double> free_gb);
-std::optional<double> void_build_gb(int64_t n, double sigma_cells, std::optional<double> free_gb);
+// the standard smoothing in Mpc: 10 cells of a 512^3 grid of the simulation's box (void_source.cc)
+double standard_sigma(const OutputSet& o);
+std::optional<times::Expected> search_time(int64_t n, double sigma_cells);
+// the block size 'lamina voids' averages the grid over (void_source.cc) with plan_gb to plan with
+int lamina_coarsening(int64_t n, double sigma_cells, std::optional<double> plan_gb);
+// the memory it takes at the block size it chooses on this machine
+std::optional<double> void_build_gb(int64_t n, double sigma_cells);
 
 }  // namespace lamina::explore

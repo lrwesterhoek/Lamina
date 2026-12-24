@@ -6,7 +6,8 @@
    The padding is a few mean spacings and checked rather than trusted: a tetrahedron counts as the box's own only when its
    circumsphere lies in the padded box, all of whose points are here, and psFlatTessellate says no unless that holds for every
    tetrahedron that meets the partition and every one around their vertices (the degrees). The loop then pads more
-   (dtfe/ps_flat_select.cc). */
+   (dtfe/ps_flat_select.cc). A partition whose flat mesh is written ('--flat-mesh') holds one layer more: a vertex's mass ratio
+   is made of the shares of all the vertices of the tetrahedra around it, so their stars must be whole too. */
 
 #ifndef PS_FLAT_PARTITION_HEADER
 #define PS_FLAT_PARTITION_HEADER
@@ -31,6 +32,19 @@ struct PSFlatPartition
     std::vector<double> lag, pos;        // 3 each: the Lagrangian position, the Eulerian one (its image is of no matter)
     std::vector<float> vel, weight;      // 3, 1
 
+    // '--flat-mesh' (ps_flat_mesh.h): each point's ID and scalars, and of the vertices of the partition's tetrahedra the density
+    // (vertexDensity's) and the mass ratio c_v (prepareVertexMass's), which psFlatTessellate forms
+    bool keep = false;
+    std::vector<uint64_t> id;
+    std::vector<float> scalar;
+    std::vector<Real> density;
+    std::vector<double> massRatio;
+    void forgetKept()
+    {
+        std::vector<uint64_t>().swap( id ); std::vector<float>().swap( scalar );
+        std::vector<Real>().swap( density ); std::vector<double>().swap( massRatio );
+    }
+
     // the tessellation, reduced (psFlatTessellate): the partition's kept tetrahedra, and what the pass's setup asks for
     meshDeposit::Mesh mesh;
     std::vector<int32_t> degree;         // per point: the depositing tetrahedra around it (of those of the kept tetrahedra)
@@ -50,8 +64,17 @@ struct PSFlatPartition
 // small, else a reason this path does not take the partition at all (equal points, a weight of zero, a number that is none).
 bool psFlatTessellate(PSFlatPartition &F, User_options &userOptions, std::string &why);
 
+// A tetrahedron's four points in the canonical vertex order (ps_vertex_order.h), as every cell of CGAL's has them
+void psFlatCanonical(PSFlatPartition const &F, uint32_t const *c, uint32_t *out);
+
 // Whether the run's options leave the flat path every partition (its grid pass must then be psMeshEligible's)
 bool psFlatWanted(User_options &userOptions);
+// The settings that alone keep a run off that several times faster path, comma-separated
+std::string psSlowerBecause(User_options &userOptions);
+
+// ... and whether a server makes its partitions' flat meshes this way (no grid pass follows): with '--flat-mesh', or in memory
+// without a cache
+bool psFlatServeWanted(User_options const &userOptions);
 
 #endif
 #endif

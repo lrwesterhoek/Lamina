@@ -73,7 +73,7 @@ std::vector<std::string> split_lines(const std::string& s) {
 std::string make_workdir() {
     std::string tmpl = lamina_temp_folder();
     while (tmpl.size() > 1 && tmpl.back() == '/') tmpl.pop_back();
-    tmpl += "/dtfe-serve-XXXXXXXX";
+    tmpl += "/lamina-serve-XXXXXXXX";
     std::vector<char> buf(tmpl.begin(), tmpl.end());
     buf.push_back(0);
     if (!mkdtemp(buf.data())) throw std::runtime_error(std::string("cannot make a work folder: ") + std::strerror(errno));
@@ -160,7 +160,7 @@ QueryServer::QueryServer(const QueryServerOptions& o) {
         magic.resize(got);
         if (magic != kHello) {
             if (magic == "DTFESRV1")
-                throw failure("speaks the old serve protocol (version 1); rebuild the binary ('make PS-DTFE' / 'make DTFE')");
+                throw failure("is too old: build the programs again (make PS-DTFE DTFE)");
             throw failure(magic.empty() ? "failed while building the tessellation"
                                         : "sent an unexpected greeting " + py_bytes_repr(magic));
         }
@@ -179,14 +179,13 @@ QueryServer::QueryServer(const QueryServerOptions& o) {
         const std::string name = fs::path(o.binary).filename().generic_string();
         if (o.dim == 3 && o.phase_space) {        // the stack tool's words
             if (d != 3) throw std::runtime_error(name + " is a 2D build: a stack needs a 3D one");
-            if (!(flags & F_PS)) throw std::runtime_error(name + " is not a PS-DTFE binary");
+            if (!(flags & F_PS)) throw std::runtime_error(name + " is not PS-DTFE");
         }
         if (d != o.dim)
             throw std::runtime_error(name + " is a " + std::to_string(d) + "D build: pass dim=" + std::to_string(d) +
                                      " to the Estimator");
         if (bool(flags & F_PS) != o.phase_space)
-            throw std::runtime_error(name + " is not a " + std::string(o.phase_space ? "PS-DTFE" : "standard DTFE") +
-                                     " binary");
+            throw std::runtime_error(name + " is not " + std::string(o.phase_space ? "PS-DTFE" : "standard DTFE"));
         if (o.peculiar) {                         // Estimator._read_scale_factor: the header's Time
             try {
                 h5::quiet();

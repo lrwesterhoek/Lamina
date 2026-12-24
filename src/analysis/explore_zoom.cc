@@ -13,16 +13,12 @@
 #include <fstream>
 #include <regex>
 #include <stdexcept>
-#include <thread>
-#ifdef __APPLE__
-#include <sys/sysctl.h>
-#endif
 
+#include "ascii.h"
 #include "explore_slice.h"
 #include "h5util.h"
 #include "jobs.h"
 #include "proc.h"
-#include "tess_cache.h"
 #include "util.h"
 
 extern char** environ;
@@ -46,10 +42,6 @@ std::string expand(const std::string& p) {
         return std::string(h ? h : "") + p.substr(1);
     }
     return p;
-}
-std::string lower(std::string s) {
-    for (auto& c : s) c = char(std::tolower(static_cast<unsigned char>(c)));
-    return s;
 }
 const json::value* get(const json::object& o, const char* k) { return o.if_contains(k); }
 double num_or(const json::object& o, const char* k, double d) {
@@ -212,7 +204,7 @@ std::optional<ServerSettings> server_settings(const OutputSet& o, const std::str
     if (combined.empty() || !file_ok(combined)) return std::nullopt;
     ServerSettings kw;
     kw.snapshot = combined;
-    kw.phase_space = run.estimator_label() == "PS-DTFE";
+    kw.phase_space = run.is_ps();
     kw.periodic = true;
     if (kw.phase_space) {
         const std::string f = !ics.empty() ? ics : find_ics(fs::path(combined).parent_path().parent_path().generic_string(), ic_roots);
@@ -221,17 +213,24 @@ std::optional<ServerSettings> server_settings(const OutputSet& o, const std::str
     return kw;
 }
 
-std::string ics_problem(const std::optional<ServerSettings>& kw, const std::string& sim) {
+TessRun tess_run(const ServerSettings& kw, int real_bytes) {
+    TessRun r;
+    r.snapshot = kw.snapshot, r.lagrangian = kw.phase_space ? kw.lagrangian_input : "";
+    r.input_type = kw.input_type, r.mpc_unit = kw.mpc_unit.value_or(1000.0), r.periodic = kw.periodic;
+    r.real_bytes = real_bytes, r.phase_space = kw.phase_space, r.dim = kw.dim;
+    if (const auto b = std::find(kw.options.begin(), kw.options.end(), "--box"); kw.options.end() - b > 2 * kw.dim)
+        for (int i = 1; i <= 2 * kw.dim; i++) r.box.push_back(std::atof((b + i)->c_str()));
+    return r;
+}
+
+std::string ics_problem(const std::optional<ServerSettings>& kw) {
     if (!kw || !kw->phase_space) return "";
     if (!kw->lagrangian_input.empty())
-        return file_ok(kw->lagrangian_input) ? ""
-                                              : "the initial conditions " + kw->lagrangian_input +
-                                                    " are not there (a disk not mounted?): choose them with ICs…";
-    const std::string ext = lower(fs::path(kw->snapshot).extension().generic_string());
+        return file_ok(kw->lagrangian_input) ? "" : "Initial conditions not found (" + kw->lagrangian_input + "): choose them with ICs…";
+    const std::string ext = ascii::lower(fs::path(kw->snapshot).extension().generic_string());
     if ((ext != ".hdf5" && ext != ".h5" && ext != ".hdf") || has_initial_coordinates(kw->snapshot) != std::optional<bool>(false))
         return "";
-    return "no initial conditions found" + (sim.empty() ? std::string() : " for " + sim) + ": PS-DTFE needs " + kIcFile +
-           " (not beside the snapshot folder, nor on the scratch disk or another mounted disk): choose it with ICs…";
+    return "Initial conditions not found: choose them with ICs…";
 }
 
 bool zoom_mean_field(const OutputSet& o) {
@@ -242,16 +241,57 @@ bool zoom_mean_field(const OutputSet& o) {
     return true;
 }
 
-std::string default_cache_dir(const std::string& near, const std::vector<std::string>& scratch) {
-    auto room = [](const std::string& d) {
-        if (!dir_ok(d)) return false;
-        if (canonical_path(d).find("Mobile Documents") != std::string::npos) return false;     // iCloud Drive
-        return access(d.c_str(), W_OK) == 0;
+namespace {
+bool blank(const std::string& s) { return s.find_first_not_of(" \t") == std::string::npos; }
+bool writable(const std::string& d) { return access(d.c_str(), W_OK) == 0; }
+std::string user_cache() { return jobs::local_cache_dir() + "/tessellations"; }     // the old ~/Library/Caches/DTFE while it exists
+// the folders a tessellation may be beside or on: the scratch folder, then the data's
+std::vector<std::string> tessellation_places(const std::string& near, const TessFolders& folders) {
+    std::vector<std::string> out;
+    for (const auto& d : {blank(folders.scratch) ? std::string() : expand(folders.scratch), near})
+        if (!blank(d) && dir_ok(d) && canonical_path(d).find("Mobile Documents") == std::string::npos) out.push_back(d);     // (iCloud Drive)
+    return out;
+}
+}  // namespace
+
+std::string default_cache_dir(const std::string& near, const TessFolders& folders) {
+    if (!blank(folders.chosen)) return expand(folders.chosen);
+    for (const auto& d : tessellation_places(near, folders))
+        if (writable(d)) return tessellation_folder(d);
+    return user_cache();
+}
+
+std::vector<std::string> kept_cache_dirs(const std::string& near, const TessFolders& folders, const std::vector<std::string>& roots) {
+    std::vector<std::string> out;
+    if (!blank(folders.chosen)) out.push_back(expand(folders.chosen));
+    const auto both = [&](const std::string& d) {
+        for (auto& f : kept_tessellation_folders(d)) out.push_back(std::move(f));
     };
-    for (const auto& s : scratch)
-        if (s.find_first_not_of(" \t") != std::string::npos && room(expand(s))) return expand(s) + "/.dtfe-tessellation-cache";
-    if (near.find_first_not_of(" \t") != std::string::npos && room(near)) return near + "/.dtfe-tessellation-cache";
-    return jobs::local_cache_dir() + "/tessellations";     // the old ~/Library/Caches/DTFE while it exists
+    for (const auto& d : tessellation_places(near, folders)) both(d);
+    out.push_back(user_cache());
+    for (const auto& r : roots) both(r);
+    return out;
+}
+
+std::string kept_cache_dir(const TessRun& run, const std::string& near, const TessFolders& folders,
+                           const std::vector<std::string>& roots) {
+    // (at its first use one that is built in parts and has no compact copies yet still takes long: a ready one first, and
+    // where nothing can be written no other)
+    std::string complete;
+    for (const auto& d : kept_cache_dirs(near, folders, roots)) {
+        const TessState st = tessellation_state(d, run);
+        if (st.ready) return d;
+        if (st.complete && complete.empty() && writable(d)) complete = d;
+    }
+    return complete.empty() ? default_cache_dir(near, folders) : complete;
+}
+
+// a lattice run's: the one that has its placed lattice
+static std::string kept_lattice_dir(const std::string& snapshot, const std::string& lagrangian, bool ids, const std::string& near,
+                                    const TessFolders& folders) {
+    for (const auto& d : kept_cache_dirs(near, folders))
+        if (lattice_cached(d, snapshot, lagrangian, ids)) return d;
+    return default_cache_dir(near, folders);
 }
 
 // ------------------------------------------------------------------------------------------------- the plan
@@ -273,7 +313,7 @@ ExactPlan exact_zoom_plan(const OutputSet& o, const ZoomRegion& z, const PlanOpt
     const OutputSet& run = o.parent ? *o.parent : o;
     const auto kw = server_settings(run, p.snapshot, p.ics, p.ic_roots);
     if (!kw) {
-        plan.note = "no snapshot known for this output (its input file is not beside it)";
+        plan.note = kNoSnapshotText;
         return plan;
     }
     const auto side = run.sidecar().value_or(json::object{});
@@ -281,12 +321,12 @@ ExactPlan exact_zoom_plan(const OutputSet& o, const ZoomRegion& z, const PlanOpt
     const LatticeCells cells0 = lattice_cells(side, run.root);
     const std::string &elements = cells0.elements, &sites = cells0.sites, &tiles = cells0.tiles;
     const bool lattice = kw->phase_space && !elements.empty();
-    if (const std::string why = lattice && sites == "ids" ? "" : ics_problem(kw, run.sim); !why.empty()) {
+    if (const std::string why = lattice && sites == "ids" ? "" : ics_problem(kw); !why.empty()) {
         plan.note = why;
         return plan;
     }
     if (!o.box) {
-        plan.note = "this output's box is unknown, so the region cannot be placed";
+        plan.note = kNoBoxText;
         return plan;
     }
     const bool ps = kw->phase_space, periodic = kw->periodic;
@@ -295,7 +335,7 @@ ExactPlan exact_zoom_plan(const OutputSet& o, const ZoomRegion& z, const PlanOpt
     const bool flat = o.dim == 2;
     const std::string binary = (fs::path(p.repo) / jobs::binary_name(ps ? "ps" : "dtfe", precision, o.dim)).generic_string();
     if (!file_ok(binary)) {
-        plan.note = fs::path(binary).filename().generic_string() + " is not built";
+        plan.note = fs::path(binary).filename().generic_string() + " is not built: open Settings";
         return plan;
     }
     const auto lo = o.lo(), length = o.length();
@@ -308,7 +348,7 @@ ExactPlan exact_zoom_plan(const OutputSet& o, const ZoomRegion& z, const PlanOpt
     const std::array<double, 2> ext{std::fabs(z.a0[1] - z.a0[0]), std::fabs(z.a1[1] - z.a1[0])};
     const double dx = std::max(ext[0], ext[1]) / double(std::max(1, z.res));
     if (!(dx > 0)) {
-        plan.note = "the dragged region has no extent";
+        plan.note = kNoRegionText;
         return plan;
     }
     std::array<std::array<double, 2>, 3> region{};
@@ -319,7 +359,7 @@ ExactPlan exact_zoom_plan(const OutputSet& o, const ZoomRegion& z, const PlanOpt
     std::string out_dir;
     if (p.make_dir) {
         std::string tmpl = (fs::temp_directory_path() / (std::string(kZoomDirPrefix) + "XXXXXX")).generic_string();
-        if (!mkdtemp(tmpl.data())) throw std::runtime_error("cannot make a folder for the zoom's run");
+        if (!mkdtemp(tmpl.data())) throw std::runtime_error("No temporary folder for the zoom: is the disk full?");
         out_dir = tmpl;
     } else {
         out_dir = (fs::temp_directory_path() / (std::string(kZoomDirPrefix) + "plan")).generic_string();
@@ -383,32 +423,43 @@ ExactPlan exact_zoom_plan(const OutputSet& o, const ZoomRegion& z, const PlanOpt
         if (!periodic && alpha != 3.0 && std::find(cmd.begin(), cmd.end(), "--ps-alpha-shape") == cmd.end())
             cmd.insert(cmd.end(), {"--ps-alpha-shape", gfmt(alpha)});
         cmd.insert(cmd.end(), {"--run-mode", "balanced"});
-        const std::string cache = expand(p.cache_dir.find_first_not_of(" \t") != std::string::npos ? p.cache_dir
-                                                                                                  : default_cache_dir(run.dir, p.scratch));
+        plan.tess = tess_run(*kw, precision == "double" ? 8 : 4);
+        const bool ids = sites == "ids" || sites == "ids_auto";
+        const std::string lagrangian = read_ics ? kw->lagrangian_input : "";
+        const std::string cache = expand(!blank(p.cache_dir) ? p.cache_dir
+                                         : lattice ? kept_lattice_dir(kw->snapshot, lagrangian, ids, run.dir, p.folders)
+                                                   : kept_cache_dir(plan.tess, run.dir, p.folders, p.ic_roots));
         if (lattice) {
             // the placed lattice is kept in the cache folder: the next zoom reads it instead of the snapshot
             cmd.insert(cmd.end(), {"--tessellation-cache", cache, "--verbose", "2"});
             plan.cache_dir = cache;
-            plan.lattice_ids = sites == "ids" || sites == "ids_auto";
+            plan.lattice_ids = ids;
             plan.window = window;
             plan.periodic = periodic;
-            plan.lagrangian = read_ics ? kw->lagrangian_input : "";
-            plan.real_bytes = precision == "double" ? 8 : 4;
+            plan.lagrangian = lagrangian;
         } else {
         std::optional<std::array<int, 3>> part;
-        if (p.server_partitions > 1 && !flat) {
+        const auto sets = flat ? std::map<std::vector<int>, std::vector<CachedPartition>>{}
+                               : cached_partition_sets(cache, plan.tess);
+        if (p.server_partitions > 1 && !flat) {      // (not where the server has a run's split of as many, e.g. 4 x 2 x 1)
             const int m = int(std::lround(std::cbrt(double(p.server_partitions))));
-            if (m * m * m == p.server_partitions) part = std::array<int, 3>{m, m, m};
+            const bool other = !sets.count({m, m, m}) && std::any_of(sets.begin(), sets.end(), [&](const auto& s) {
+                return s.first.size() == 3 && int64_t(s.first[0]) * s.first[1] * s.first[2] == p.server_partitions;
+            });
+            if (m * m * m == p.server_partitions && !other) part = std::array<int, 3>{m, m, m};
         }
         if (!part && !flat) {         // explore_zoom.exact_partition: the cached split with the largest share, then most
-            const auto sets = cached_partition_sets(cache, kw->snapshot, kw->lagrangian_input, periodic,
-                                                    precision == "double" ? 8 : 4);
             std::optional<std::pair<double, size_t>> best;
             for (const auto& [t, v] : sets) {
                 if (t.size() != 3) continue;
                 const auto key = std::make_pair(double(v.size()) / double(int64_t(t[0]) * t[1] * t[2]), v.size());
                 if (!best || key > *best) best = key, part = std::array<int, 3>{t[0], t[1], t[2]};
             }
+            if (!best || best->first < 1) plan.whole_bytes = cached_whole(cache, plan.tess);
+            const double free = available_memory_bytes(), needs = double(plan.whole_bytes) * kMemoryBytesPerVertex / kTessBytesPerVertex;
+            // (a complete split: only the parts at the region are loaded; one too large for the free memory: PS-DTFE splits it)
+            if (free > 0 && needs > free) plan.whole_bytes = 0;
+            else if (plan.whole_bytes) part = std::array<int, 3>{1, 1, 1};
         }
         if (!part && !flat && num_or(side, "partition", 0) > 0) {
             const int m = int(num_or(side, "partition", 0));
@@ -422,7 +473,6 @@ ExactPlan exact_zoom_plan(const OutputSet& o, const ZoomRegion& z, const PlanOpt
         plan.window = window;
         plan.periodic = periodic;
         plan.lagrangian = kw->lagrangian_input;
-        plan.real_bytes = precision == "double" ? 8 : 4;
         }
     } else {
         // the region: the dragged one, its shorter side made a whole number of the square cells, about its centre
@@ -454,13 +504,13 @@ ExactPlan exact_zoom_plan(const OutputSet& o, const ZoomRegion& z, const PlanOpt
         cmd.insert(cmd.end(), {"--run-mode", "balanced"});
     }
     // the device, pinned so a LAMINA_GPU from the login shell does not decide (runspec.zoom_gpu): PS-DTFE's exact cell
-    // averages on the favor's default device (Accuracy: the CPU), standard DTFE's the program's pick
+    // averages on the CPU as a grid run's, standard DTFE's the program's pick
     for (char** e = environ; e && *e; e++) {
         const std::string s(*e);
         if (starts_with(s, "CLICOLOR_FORCE=") || starts_with(s, "LAMINA_GPU=") || starts_with(s, "DTFE_GPU=")) continue;
         plan.env.push_back(s);
     }
-    plan.env.push_back(std::string("LAMINA_GPU=") + (ps && std::string(jobs::kFavorDefault) == "accuracy" ? "0" : "auto"));
+    plan.env.push_back(std::string("LAMINA_GPU=") + (ps ? "0" : "auto"));
     plan.cmd = cmd;
     plan.ps = ps;
     plan.out_dir = out_dir;
@@ -479,45 +529,35 @@ void ExactRun::kill() {
     if (p > 0) ::kill(pid_t(p), SIGKILL);
 }
 
-std::string exact_phase(const std::string& line, std::string& skipped) {
-    static const std::regex never(R"((\d+) of (\d+) partitions never reach)"), parts(R"(\[partitions (\d+)/(\d+))"),
-        eta(R"(ETA ~(.+)$)");
+ExactStep exact_step(const std::string& line) {
+    static const std::regex parts(R"(\[partitions (\d+)/(\d+))"), eta(R"(ETA ~(?:(\d+)h )?(?:(\d+)m )?(\d+)s)");
+    const auto has = [&](const char* s) { return line.find(s) != std::string::npos; };
     std::smatch m;
-    if (line.find("never reach the window") != std::string::npos) {
-        if (std::regex_search(line, m, never)) skipped = ", " + m[1].str() + " of " + m[2].str() + " partitions skipped";
-        return "finding the partitions that reach the region" + skipped;
-    }
-    if (line.find("[partitions") != std::string::npos) {
-        if (std::regex_search(line, m, parts)) {
-            std::string s = "partition " + m[1].str() + " of " + m[2].str() + skipped;
-            std::smatch e;
-            if (std::regex_search(line, e, eta)) {
-                std::string left = e[1].str();
-                left.erase(0, left.find_first_not_of(" \t"));
-                left.erase(left.find_last_not_of(" \t") + 1);
-                s += ", about " + left + " left";
-            }
-            return s;
+    if (has("never reach the window")) return {"Finding the partitions to read"};
+    if (std::regex_search(line, m, parts)) {
+        ExactStep s{"Partition " + m[1].str() + " of " + m[2].str(), std::stoi(m[1].str()), std::stoi(m[2].str())};
+        if (std::regex_search(line, m, eta)) {
+            const auto n = [&](int k) { return m[k].matched ? std::stod(m[k].str()) : 0.0; };
+            s.left = 3600 * n(1) + 60 * n(2) + n(3);
+            s.text += ", about " + times::duration(*s.left) + " left";
         }
+        return s;
     }
-    if (starts_with(line, "Lattice cached")) return "reading the placed lattice from the cache";
-    if (line.find("the snapshot is not read") != std::string::npos)
-        return "every partition it needs is cached: the snapshot is not read" + skipped;
-    if (starts_with(line, "PS-DTFE lattice run:")) return "cutting the curved cells that reach the region";
-    if (line.find("lattice run: ") != std::string::npos && line.find("% (slab") != std::string::npos) {
-        const size_t b = line.find("lattice run: ") + 13, e = line.find(" (slab");
-        return "cutting the curved cells: " + line.substr(b, e - b);
-    }
-    if (line.find("reading the particles after all") != std::string::npos)
-        return "reading the snapshot (a partition it needs is not cached)";
-    if (starts_with(line, "Particles deferred")) return "checking the tessellation cache";
-    if (starts_with(line, "Reading") || line.find("READING INPUT") != std::string::npos) return "reading the snapshot";
-    if (starts_with(line, "Writing")) return "writing the region";
-    return "";
+    if (starts_with(line, "Lattice cached")) return {"Reading the particles"};
+    if (starts_with(line, "Particles deferred") || has("the snapshot is not read")) return {"Reading the tessellation"};
+    if (starts_with(line, "PS-DTFE lattice run:")) return {"Cutting the cells"};
+    if (const size_t b = line.find("lattice run: "); b != std::string::npos)
+        if (const size_t e = line.find('%', b); e != std::string::npos)
+            return {"Cutting the cells, " + line.substr(b + 13, e + 1 - (b + 13))};
+    if (has("reading the particles after all") || starts_with(line, "Reading") || has("READING INPUT")) return {"Reading the snapshot"};
+    if (starts_with(line, "Writing")) return {"Writing"};
+    return {};
 }
 
-void run_exact(const ExactPlan& plan, ExactRun& run, const std::function<void(const std::string&)>& progress) {
+void run_exact(const ExactPlan& plan, ExactRun& run, const std::function<void(const ExactStep&)>& progress) {
     if (plan.cmd.empty()) throw std::runtime_error(plan.note.empty() ? "no command" : plan.note);
+    const auto est = exact_zoom_estimate(plan);          // (before the run fills the cache)
+    times::Summary said;
     if (!plan.cache_dir.empty()) {
         std::error_code ec;
         fs::create_directories(plan.cache_dir, ec);
@@ -533,75 +573,42 @@ void run_exact(const ExactPlan& plan, ExactRun& run, const std::function<void(co
     static const std::regex ansi("\x1b\\[[0-9;]*m");
     const auto t0 = std::chrono::steady_clock::now();
     std::vector<std::string> tail;
-    std::string status = "starting", skipped, raw;
+    std::string said_last, raw;
     while (child.read_line(raw)) {
         std::string line = std::regex_replace(raw, ansi, "");
         line.erase(0, line.find_first_not_of(" \t\r\n"));
         line.erase(line.find_last_not_of(" \t\r\n") + 1);
         if (line.empty()) continue;
+        said.read(line);
         tail.push_back(line);
         if (tail.size() > 6) tail.erase(tail.begin());
-        const std::string now = exact_phase(line, skipped);
-        if (!now.empty() && now != status) {
-            status = now;
-            const auto s = std::chrono::duration_cast<std::chrono::seconds>(std::chrono::steady_clock::now() - t0).count();
-            if (progress) progress(status + " (" + std::to_string(s) + " s)");
+        const ExactStep now = exact_step(line);
+        if (!now.text.empty() && now.text != said_last) {
+            said_last = now.text;
+            if (progress) progress(now);
         }
     }
     const int rc = child.wait();
     run.pid = -1;
-    if (run.cancel) throw std::runtime_error("cancelled");
+    if (run.cancel) throw std::runtime_error(kCancelled);
+    if (rc == -SIGKILL) throw std::runtime_error(fs::path(plan.cmd[0]).filename().generic_string() + " was " + kKilled);
     if (rc != 0) {
         std::string last;
         for (size_t i = tail.size() > 3 ? tail.size() - 3 : 0; i < tail.size(); i++) last += (last.empty() ? "" : " | ") + tail[i];
-        throw std::runtime_error(fs::path(plan.cmd[0]).filename().generic_string() + " failed (" + std::to_string(rc) + "): " + last);
+        throw std::runtime_error(fs::path(plan.cmd[0]).filename().generic_string() + " failed (exit code " + std::to_string(rc) + "): " + last);
+    }
+    if (est) {
+        times::Timing t = est->work;
+        t.engine = said.engine, t.peak_gb = said.peak_gb;
+        t.seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+        times::record(t);
     }
 }
 
 // ------------------------------------------------------------------------------------------------- the estimate
 namespace {
-constexpr double kEstReadBps = 3.8e8, kEstSelectSPerParticle = 3.2e-8, kEstLoadBps = 1.05e8 * 1.68,
-                 kEstDepositSPerVertex = 2.7e-7, kEstBuildSPerVertex = 3.7e-6, kEstSaveBps = 1.5e8,
-                 kEstVerticesPerByte = 6.0e6 / 0.884e9;
-// lattice cells (ps_lattice_run.cc), core-seconds a particle: placing it on its site and the elements' spans; the
-// spans alone (the lattice read from the cache); cutting an element's particle share at 2 sub-cubes per spacing with
-// the zoom's fields (time grows as the cube of the cut). The snapshot (with IDs, maybe initial conditions) read, the
-// kept lattice read and written, at these rates. Measured on CAMELS 512^3 on a Mac (20-21 Dec): 7.5 GB read in about
-// 7-10 s, placing 1.4 s on 6 threads, 0.3 s to cut a 5 x 5 Mpc/h slice and 35-46 s a 12.5 Mpc/h cube, the 4.8 GB
-// lattice written in about 4 s and read back in 1 s (just written: from memory); the spans 2e-8 core-s on the cloud.
-constexpr double kEstLatticeSPerParticle = 6e-8, kEstLatticeSpanSPerParticle = 2e-8, kEstLatticeCutSPerParticle = 9e-5,
-                 kEstLatticeReadBps = 7e8, kEstLatticeCacheBps = 3e9, kEstLatticeWriteBps = 1.2e9;
-
-// the threads a '--run-mode balanced' run takes (run_mode.h runModeCoreBudget): the performance cores less a quarter
-int balanced_threads() {
-    int n0 = usable_threads();
-    int base = n0;
-#ifdef __APPLE__
-    int perf = 0;
-    size_t sz = sizeof(perf);
-    if (sysctlbyname("hw.perflevel0.logicalcpu", &perf, &sz, nullptr, 0) == 0 && perf > 0) base = std::min(n0, perf);
-#endif
-    return std::max(1, base - std::clamp(int(std::lround(base / 4.0)), 1, 4));
-}
-
-std::string commas(int64_t v) {
-    std::string d = std::to_string(v < 0 ? -v : v), out;
-    for (size_t i = 0; i < d.size(); i++) {
-        if (i && (d.size() - i) % 3 == 0) out += ',';
-        out += d[i];
-    }
-    return (v < 0 ? "-" : "") + out;
-}
+constexpr double kVerticesPerByte = 6.0e6 / 0.884e9;     // of a cached tessellation
 }  // namespace
-
-std::string fmt_duration(double sec) {
-    sec = std::max(0.0, sec);
-    char b[64];
-    if (sec < 90) std::snprintf(b, sizeof b, "%d s", std::max(1, int(std::nearbyint(sec / 5.0)) * 5));
-    else if (sec < 5400) std::snprintf(b, sizeof b, "%d min", int(std::nearbyint(sec / 60.0)));
-    else std::snprintf(b, sizeof b, "%.1f h", sec / 3600.0);
-    return b;
-}
 
 // Bytes a site of the lattice a run keeps in the cache: the snapshot's own float32 positions and velocities when it is
 // read straight onto the sites (io/lattice_sites.cc), else displacements in double
@@ -620,25 +627,23 @@ static double lattice_site_bytes(const ExactPlan& plan) {
 }
 
 std::optional<ZoomEstimate> exact_zoom_estimate(const ExactPlan& plan, double ram_bytes) {
-    if (!plan.ps || plan.snapshot.empty() || plan.grid.size() == 2) return std::nullopt;
-    const auto cost = server_cost(plan.snapshot, true, ram_bytes);
+    if (plan.snapshot.empty()) return std::nullopt;
+    const auto cost = server_cost(plan.snapshot, plan.ps, ram_bytes);
     if (!cost) return std::nullopt;
     const double n_part = double(cost->particles);
-    double size = 0;
-    for (const std::string& f : {plan.snapshot, plan.lagrangian}) {
-        std::error_code ec;
-        if (!f.empty()) {
-            const auto b = fs::file_size(f, ec);
-            if (!ec) size += double(b);
-        }
-    }
-    double read_s = size / kEstReadBps;
-    if (!plan.elements.empty()) {
-        // lattice cells: every particle onto its site, then the elements that reach the window cut (measured on a
-        // toy N-body box: ~1.6e-4 core-s a particle at 2 sub-cubes per spacing, with the dispersion's moments);
-        // an element reaches about 3 spacings beyond the window on each side
-        ZoomEstimate e;
-        e.particles = cost->particles;
+    ZoomEstimate e;
+    e.particles = cost->particles;
+    e.cache_dir = plan.cache_dir;
+    e.work.kind = "exact zoom";
+    e.work.cells = 1;
+    for (const auto n : plan.grid) e.work.cells *= double(n);
+    std::string route;                                   // (the way it goes: zooms that go another way take other times)
+    if (!plan.ps || plan.grid.size() == 2) {
+        e.work.particles = n_part;
+        route = (plan.ps ? "ps " : "dtfe ") + std::to_string(plan.grid.size()) + "d";
+    } else if (!plan.elements.empty()) {
+        // lattice cells: every particle onto its site, then the elements that reach the window cut; an element reaches
+        // about 3 spacings beyond the window on each side
         e.lattice = true;
         const double spacing = std::cbrt(plan.box_length[0] * plan.box_length[1] * plan.box_length[2] / std::max(1.0, n_part));
         double share = 1;
@@ -646,140 +651,111 @@ std::optional<ZoomEstimate> exact_zoom_estimate(const ExactPlan& plan, double ra
             const double len = plan.box_length[a];
             if (len > 0) share *= std::min(1.0, (std::fabs(plan.window[a][1] - plan.window[a][0]) + 6 * spacing) / len);
         }
-        const double m = double(std::max(1, plan.subdivide)) / 2.0;
-        const double threads = balanced_threads();
-        const double cut = n_part * share * kEstLatticeCutSPerParticle * m * m * m / threads;
-        e.cache_dir = plan.cache_dir;
-        if (const auto kept = lattice_cached(plan.cache_dir, plan.snapshot, plan.lagrangian, plan.lattice_ids)) {
-            e.lattice_cached = e.read_skipped = true;
-            e.lattice_gb = double(*kept) / 1e9;
-            e.seconds = double(*kept) / kEstLatticeCacheBps + n_part * kEstLatticeSpanSPerParticle / threads + cut;
-        } else {
-            e.lattice_gb = n_part * lattice_site_bytes(plan) / 1e9;
-            e.new_gb = plan.cache_dir.empty() ? 0 : e.lattice_gb;
-            e.seconds = size / kEstLatticeReadBps + n_part * kEstLatticeSPerParticle / threads + cut +
-                        (plan.cache_dir.empty() ? 0 : e.lattice_gb * 1e9 / kEstLatticeWriteBps);
-        }
-        return e;
-    }
-    const bool recorded = globals_recorded(plan.cache_dir, plan.snapshot, plan.lagrangian);
-    ZoomEstimate e;
-    e.particles = cost->particles;
-    e.cache_dir = plan.cache_dir;
-    double load_s = 0, dep_vert = 0, build_vert = 0;
-    if (plan.partition) {
-        const auto& t = *plan.partition;
-        e.n_total = int64_t(t[0]) * t[1] * t[2];
-        const auto sets = cached_partition_sets(plan.cache_dir, plan.snapshot, plan.lagrangian, plan.periodic,
-                                                plan.real_bytes);
-        const auto it = sets.find(std::vector<int>{t[0], t[1], t[2]});
-        const std::vector<CachedPartition> none;
-        const auto& entries = it == sets.end() ? none : it->second;
-        for (const auto& p : entries) {
-            double nv = double(p.bytes) * kEstVerticesPerByte;
-            if (!p.occ.empty()) {
-                if (const auto occ = read_occupancy(p.occ)) {
-                    if (!p.region.empty() && !occupancy_touches(occ->bits, p.region, p.periodic, plan.window)) {
-                        e.n_skip++;
-                        continue;
-                    }
-                    if (occ->vertices) nv = double(occ->vertices);
-                }
-            }
-            e.n_load++;
-            load_s += double(p.bytes) / kEstLoadBps;
-            dep_vert += nv;
-        }
-        e.n_build = std::max<int64_t>(0, e.n_total - int64_t(entries.size()));
-        build_vert = double(e.n_build) * n_part / double(e.n_total) * split_copies(cost->particles, t);   // padded
-        e.split = true;
+        e.lattice_cached = e.read_skipped =
+            lattice_cached(plan.cache_dir, plan.snapshot, plan.lagrangian, plan.lattice_ids).has_value();
+        if (!e.lattice_cached && !plan.cache_dir.empty()) e.new_gb = n_part * lattice_site_bytes(plan) / 1e9;
+        e.work.particles = e.lattice_cached ? n_part * share : n_part;
+        route = plan.elements + " " + std::to_string(plan.subdivide) + (e.lattice_cached ? ", lattice kept" : ", lattice placed");
     } else {
-        e.n_total = e.n_build = 1;
-        build_vert = n_part * (cost->split ? kSplitCopies : kWholeCopies);
+        const bool recorded = globals_recorded(plan.cache_dir, plan.snapshot, plan.lagrangian);
+        double load_vert = 0, build_vert = 0;
+        bool compact = false;                            // (a partition kept as a compact copy alone: mapped, not loaded)
+        if (plan.whole_bytes) {
+            e.whole = true;
+            e.n_load = 1;
+            load_vert = double(plan.whole_bytes) * kVerticesPerByte;
+        } else if (plan.partition) {
+            const auto& t = *plan.partition;
+            e.n_total = int64_t(t[0]) * t[1] * t[2];
+            const auto sets = cached_partition_sets(plan.cache_dir, plan.tess);
+            const auto it = sets.find(std::vector<int>{t[0], t[1], t[2]});
+            const std::vector<CachedPartition> none;
+            const auto& entries = it == sets.end() ? none : it->second;
+            for (const auto& p : entries) {
+                double nv = double(p.bytes) * (p.flat ? 1 / kFlatBytesPerVertex : kVerticesPerByte);
+                if (!p.occ.empty()) {
+                    if (const auto occ = read_occupancy(p.occ)) {
+                        if (!p.region.empty() && !occupancy_touches(occ->bits, p.region, p.periodic, plan.window)) {
+                            e.n_skip++;
+                            continue;
+                        }
+                        if (occ->vertices) nv = double(occ->vertices);
+                    }
+                }
+                e.n_load++;
+                load_vert += nv;
+                compact = compact || p.flat;
+            }
+            e.n_build = std::max<int64_t>(0, e.n_total - int64_t(entries.size()));
+            build_vert = double(e.n_build) * n_part / double(e.n_total) * split_copies(cost->particles, t);   // padded
+            e.split = true;
+        } else {
+            e.n_total = e.n_build = 1;
+            build_vert = n_part * (cost->split ? kSplitCopies : kWholeCopies);
+        }
+        e.read_skipped = plan.partition && recorded && e.n_build == 0;   // (the binary never reads the snapshot)
+        e.new_gb = build_vert / kVerticesPerByte / 1e9;
+        e.work.particles = load_vert + build_vert;
+        route = e.n_build ? "builds the tessellation" : compact ? "reads the compact copies" : "loads the tessellation";
+        if (!e.n_build && !e.read_skipped) route += ", reads the snapshot";
     }
-    e.read_skipped = plan.partition && recorded && e.n_build == 0;
-    if (e.read_skipped) read_s = 0;                    // the binary never reads the snapshot
-    const double work = double(e.n_build) * n_part * kEstSelectSPerParticle + load_s +
-                        (dep_vert + build_vert) * kEstDepositSPerVertex + build_vert * kEstBuildSPerVertex +
-                        build_vert / kEstVerticesPerByte / kEstSaveBps;
-    e.seconds = read_s + work / kEstConcurrency;
-    e.new_gb = build_vert / kEstVerticesPerByte / 1e9;
+    e.work.like = route;
+    e.time = times::expect(e.work);
     return e;
 }
 
-std::string exact_confirm_text(const ZoomEstimate& e, int count) {
-    const std::string each = count > 1 ? " each" : "";
-    if (e.lattice) {
-        char gb[32];
-        std::snprintf(gb, sizeof gb, "%.1f GB", e.lattice_gb);
-        std::string head;
-        if (e.lattice_cached)
-            head = count > 1
-                ? "This nested zoom evaluates " + std::to_string(count) + " squares exactly: PS-DTFE reads the placed "
-                  "lattice of the snapshot's " + commas(e.particles) + " particles from the cache once per square and "
-                  "cuts only the curved cells that reach it."
-                : "This exact zoom reads the placed lattice of the snapshot's " + commas(e.particles) + " particles "
-                  "from the cache and cuts only the curved cells that reach the region.";
-        else
-            head = (count > 1
-                ? "This nested zoom evaluates " + std::to_string(count) + " squares exactly: PS-DTFE places the whole "
-                  "snapshot's particles (" + commas(e.particles) + ") on their lattice and cuts only the curved cells "
-                  "that reach each square."
-                : "This exact zoom places the whole snapshot's particles (" + commas(e.particles) + ") on their lattice "
-                  "again and cuts only the curved cells that reach the region.") +
-                (e.new_gb > 0 ? " The placed lattice is kept in the cache (" + std::string(gb) + "), so later zooms "
-                                "of this snapshot skip reading it." : std::string());
-        std::string lines = head + "\n\nEstimated time: about " + fmt_duration(e.seconds) + each +
-                            (count > 1 && !e.lattice_cached && e.new_gb > 0 ? " (the squares after the first: less)" : "") +
-                            ". No tessellation is needed.";
-        if (!e.cache_dir.empty()) lines += "\n\nCache folder: " + e.cache_dir;
-        return lines + "\n\nContinue?";
+std::string lattice_elements(const OutputSet& o) {
+    return o.is_ps() ? lattice_cells(o.sidecar().value_or(json::object{}), o.root).elements : std::string();
+}
+
+std::optional<double> exact_zoom_memory_gb(const ExactPlan& plan) {
+    if (plan.cmd.empty()) return std::nullopt;
+    ChildSpec spec;
+    for (size_t i = 0; i < plan.cmd.size(); i++) {
+        std::error_code ec;                          // (a folder to be made: the program refuses one that is not there)
+        if (plan.cmd[i] == "--tessellation-cache" && i + 1 < plan.cmd.size() && !fs::is_directory(plan.cmd[i + 1], ec)) i++;
+        else spec.argv.push_back(plan.cmd[i]);
     }
-    char b[512];
-    std::string head;
-    if (count > 1)
-        head = "This nested zoom evaluates " + std::to_string(count) + " squares exactly: PS-DTFE runs over the whole "
-               "snapshot again (" + commas(e.particles) + " particles) once per square, one after the other, and "
-               "deposits only into it.";
-    else
-        head = "This exact zoom runs PS-DTFE over the whole snapshot again (" + commas(e.particles) +
-               " particles) and deposits only into the region.";
-    std::vector<std::string> lines{head, "",
-                                   "Estimated time: about " + fmt_duration(e.seconds) + each + ", if the program can "
-                                   "work on " + std::to_string(kEstConcurrency) + " partitions at a time (it decides "
-                                   "from the free memory: fewer while a large snapshot's tessellation is loaded, so "
-                                   "then it takes longer).", ""};
-    if (e.split) {
-        const int64_t reach = e.n_total - e.n_skip;
-        lines.push_back("  " + std::to_string(reach) + " of " + std::to_string(e.n_total) +
-                        " partitions reach the region; the other " + std::to_string(e.n_skip) + " are skipped.");
-        if (e.n_load)
-            lines.push_back("  " + std::to_string(e.n_load) + " are loaded from the tessellation cache" +
-                            (e.read_skipped ? ", and the snapshot itself is not read (its particle totals are "
-                                              "recorded there)."
-                                            : "."));
-        if (e.n_build) {
-            std::snprintf(b, sizeof b, "%.0f", e.new_gb);
-            lines.push_back("  " + std::to_string(e.n_build) + " have to be built first, and are kept in the cache "
-                            "(about " + b + " GB more) for later zooms and point values.");
-        }
-    } else {
-        std::snprintf(b, sizeof b, "%.0f", e.new_gb);
-        lines.push_back(std::string("  No tessellation of this snapshot is cached yet: the run builds it (about ") + b +
-                        " GB, kept for later zooms and point values).");
+    spec.argv.insert(spec.argv.end(), {"--auto-tune-report", "--auto-tune-plan"});
+    spec.env = &plan.env;
+    spec.pipe_stdout = true;
+    spec.stderr_devnull = true;
+    std::string text, line;
+    try {
+        Child child(spec);
+        while (child.read_line(line)) text += line + "\n";
+        child.wait();
+    } catch (const std::exception&) {
+        return std::nullopt;
     }
-    if (e.n_build) {
-        lines.push_back("");
-        lines.push_back("Build tessellation (Zoom tab, Source) builds it once; after that an exact zoom only loads the "
-                        "partitions that reach the region.");
+    for (const auto& [snap, r] : jobs::parse_reports(text))
+        if (const auto* v = r.if_contains("predicted_gb"); v && v->is_double() && v->as_double() > 0) return v->as_double();
+    return std::nullopt;
+}
+
+static constexpr double kMuchTessellation = 5 * gb::kDisk;
+
+bool Takes::is_long() const { return unmeasured || disk_bytes > kMuchTessellation || (time && time->seconds > 60); }
+
+Takes exact_zoom_takes(const ZoomEstimate& e, int panels) {
+    return {e.time, !e.time && e.work.particles > kVerticesPerByte * kMuchTessellation, panels, e.new_gb * gb::kDisk, e.cache_dir,
+            std::nullopt};
+}
+
+std::string takes_text(const Takes& t, std::optional<double> free_memory_gb) {
+    std::string text;
+    if (t.time) text = "Time: " + (t.panels > 1 ? std::to_string(t.panels) + " panels, each " : "") + times::about(*t.time) + "\n";
+    else if (t.unmeasured) text = "Time: not measured yet\n";
+    if (t.disk_bytes >= 0.05 * gb::kDisk) {
+        const double free = disk_free_bytes(nearest_folder(t.folder));
+        text += "Disk: " + gb::disk(t.disk_bytes) + " in " + t.folder + (std::isfinite(free) ? ", " + gb::disk(free) + " free" : "") + "\n";
+        if (free < 1.1 * t.disk_bytes) text += "⚠ Not enough room: change the Tessellation folder in Settings\n";
     }
-    lines.push_back("");
-    lines.push_back("Tessellation folder: " + e.cache_dir);
-    lines.push_back("");
-    lines.push_back("Continue?");
-    std::string out;
-    for (size_t i = 0; i < lines.size(); i++) out += (i ? "\n" : "") + lines[i];
-    return out;
+    if (t.memory_gb && *t.memory_gb > 0)
+        text += "Memory: " + gb::memory(*t.memory_gb * gb::kMemory) +
+                (free_memory_gb ? ", " + gb::memory(*free_memory_gb * gb::kMemory) + " free" : "") + "\n";
+    if (!text.empty()) text.pop_back();
+    return text;
 }
 
 // ------------------------------------------------------------------------------------------------- the fields
@@ -819,7 +795,7 @@ ZoomFields load_exact_fields(const std::string& root, const std::vector<int64_t>
             f.ncomp[fd.name] = nc;
         }
     }
-    if (!f.has("density")) throw std::runtime_error("the exact zoom wrote no density grid");
+    if (!f.has("density")) throw std::runtime_error("The zoom wrote no density");
     return f;
 }
 
@@ -853,11 +829,12 @@ std::optional<Plane> zoom_plane(const ZoomFields& f, const std::string& name, co
     } else if (name == "caustic" || name == "caustic_class") {
         const std::vector<double>* cls = data("caustic_class");
         const std::vector<double>* flag = cls ? nullptr : data("caustic");
-        if (!cls && !flag) return std::nullopt;
+        if (!cls && (!flag || is_class_part(component))) return std::nullopt;
         auto klass = [cls, flag](int64_t i) -> int64_t {
             return cls ? std::llround((*cls)[size_t(i)]) : (std::llround((*flag)[size_t(i)]) > 0 ? 3 : 0);
         };
         if (name == "caustic") q = [klass](int64_t i) { return (klass(i) & 3) == 3 ? 1.0 : 0.0; };
+        else if (is_class_part(component)) q = [klass, component](int64_t i) { return class_part(double(klass(i)), component); };
         else q = [klass](int64_t i) { return double(klass(i)); };
     } else if (name == "velocity") {
         if (!(d = data("velocity"))) return std::nullopt;
@@ -941,7 +918,7 @@ std::optional<Plane> zoom_plane(const ZoomFields& f, const std::string& name, co
         return std::nullopt;
     }
     Plane out = make_plane(n0, n1);
-    const bool single = !average_why_not(name, component).empty() || k == 1;
+    const bool single = !average_why_not(name).empty() || k == 1;
     const int64_t mid = std::min(std::max<int64_t>(0, center), k - 1);
     if (name == "velocity") {
         const auto* rho = data("density");
