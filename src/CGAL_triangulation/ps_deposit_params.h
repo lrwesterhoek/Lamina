@@ -92,16 +92,22 @@ struct PSFixedBounds
     // --face-gradient (CPU only; not a PSFxGrid): face sums of the streams' velocity and covered area. S = an upper bound
     // on the tet's section area over the grid planes it crosses.
     double faceS = 0., faceN = 0., faceP = 0., faceR = 0.;
+    double openTerm = 0.;   // the largest tet's vMax * S: what one open face's term of the shared-face deposit may come to (gradBound)
     // rho = the tet's uniform density in rho/rho_bar (its mass over its Eulerian volume): the normal momentum's bound, and
     // the face density's (faceR, 'densityGradient_a')
     void addFace(double vMax, double S, double rho)
     {
         faceS += vMax * S; faceN += S; faceP += rho * vMax * S; faceR += rho * S;
+        if ( vMax * S > openTerm ) openTerm = vMax * S;
     }
+    // the velocity gradient's bound where the shared-face deposit makes it: its words hold velocities times areas as they come, which
+    // in a uniform stream are far larger than their sums (mesh_faces.h, OpenFace)
+    double gradBound() const { return B[PS_FX_GRAD] > 64. * openTerm ? B[PS_FX_GRAD] : 64. * openTerm; }
     void add(PSFixedBounds const &o)
     {
         for (int g = 0; g < PS_FX_CPU_N; ++g) B[g] += o.B[g];
         faceS += o.faceS; faceN += o.faceN; faceP += o.faceP; faceR += o.faceR;
+        if ( o.openTerm > openTerm ) openTerm = o.openTerm;
     }
 };
 

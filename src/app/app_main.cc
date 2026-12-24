@@ -2609,6 +2609,7 @@ int explore_steps(MainWindow& w, const std::string& path) {
         } else if (const json::value* v = st.if_contains("grab")) {
             wait();
             QApplication::processEvents();
+            w.explore_view()->canvas->finish_strokes();     // (the canvas may have another size since the wait)
             const QString path = QString::fromStdString(std::string(v->as_string()));
             note["grabbed"] = w.grab().save(path, "PNG");
             int k = 0;              // the dialogs open over it (the critical points' distributions): beside it
@@ -2622,6 +2623,7 @@ int explore_steps(MainWindow& w, const std::string& path) {
             return 1;
         }
         if (step_times) {                   // the map and its bar painted too: what the eye waits for
+            w.explore_view()->canvas->finish_strokes();
             w.explore_view()->canvas->repaint();
             w.explore_view()->colorbar->repaint();
             note["ms"] = double(step_clock.elapsed());

@@ -63,15 +63,22 @@ inline bool outputStageDirWritable(std::string const &dir)
     return true;
 }
 
-// '<file>.part.<pid>' -> pid (0 when the name is not of that form)
-inline long outputStagePartPid(std::string const &file)
+// '<file>.part.<pid>' -> pid (0 when the name is not of that form); so for another 'kind' than ".part."
+inline long outputStagePartPid(std::string const &file, std::string const &kind = ".part.")
 {
-    size_t const at = file.rfind( ".part." );
-    if ( at == std::string::npos or at + 6 >= file.size() ) return 0;
+    size_t const at = file.rfind( kind );
+    if ( at == std::string::npos or at + kind.size() >= file.size() ) return 0;
     char *end = nullptr;
-    long const pid = std::strtol( file.c_str() + at + 6, &end, 10 );
+    long const pid = std::strtol( file.c_str() + at + kind.size(), &end, 10 );
     return ( end and *end == '\0' and pid > 0 ) ? pid : 0;
 }
+
+// the name that a whole output file has until the set is put in place
+inline std::string outputStagePartOf(std::string const &path) { return path + ".part." + std::to_string( long( ::getpid() ) ); }
+
+// The name of a file that a run writes while it computes (dtfe/std_sweep_run.cc): it becomes a '.part.' one when it is whole, so
+// one whose writer is gone is never the only copy of anything
+inline std::string outputStageUnfinished(std::string const &path) { return path + ".unfinished." + std::to_string( long( ::getpid() ) ); }
 
 // deletes '<output name>.*.part.<pid>' files in the output folder whose writer no longer runs, unless the final
 // file is missing (then the part is kept and pointed to); returns how many were deleted
@@ -85,6 +92,11 @@ inline int outputStageCleanStale(std::string const &outputFilename)
     {
         std::string const f = e->d_name;
         if ( f.compare( 0, prefix.size(), prefix ) != 0 ) continue;
+        if ( long const w = outputStagePartPid( f, ".unfinished." ); w > 0 and w != long( ::getpid() ) and ::kill( pid_t( w ), 0 ) != 0 and errno != EPERM )
+        {
+            removed += std::remove( ( dir + "/" + f ).c_str() ) == 0;
+            continue;
+        }
         long const pid = outputStagePartPid( f );
         if ( pid <= 0 or pid == long( ::getpid() ) ) continue;
         if ( ::kill( pid_t( pid ), 0 ) == 0 or errno == EPERM ) continue;   // that writer is alive
@@ -178,7 +190,7 @@ inline std::string outputStagePath(std::string const &finalName)
         s.rescued.push_back( finalName );
         return s.rescueDir + "/" + outputStageBaseOf( finalName );
     }
-    std::string const part = finalName + ".part." + std::to_string( long( ::getpid() ) );
+    std::string const part = outputStagePartOf( finalName );
     s.staged.emplace_back( part, finalName );
     return part;
 }

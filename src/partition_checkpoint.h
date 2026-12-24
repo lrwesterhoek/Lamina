@@ -15,7 +15,8 @@
 // byte-identical to an uninterrupted ordered run at the same --max-concurrent and thread count.
 
 // ROOM: a write needs the grids' bytes + 1 GB free (twice that + 2 GB, counting the old file as free), else it is skipped
-// with one warning; it is also skipped while the previous write took over 5% of the time since it. Standard DTFE uses the
+// with one warning; it is also skipped within LAMINA_CHECKPOINT_EVERY seconds (300) of the last one or of the loop's start (a run
+// that short is as soon made again), and while the previous write took over 5% of the time since it. Standard DTFE uses the
 // same code: each partition assigns its own sub-grid, so the grids plus the merged list are the whole state.
 // Test hooks: LAMINA_TEST_EXIT_AFTER_PARTITIONS=K (SIGKILL after the K-th merge), LAMINA_TEST_CHECKPOINT_FREE_BYTES.
 #ifndef PARTITION_CHECKPOINT_H
@@ -654,7 +655,7 @@ inline int beginLoop(User_options const &options, int const totalPartitions, Qua
     if ( checkpoint.on )
     {
         message << MESSAGE::cBold() << NAME << ":" << MESSAGE::cReset() << " checkpoints of the merged grids go to '"
-                << dir << "' (at most ~5% of the run; removed when the outputs are written; '--resume' "
+                << dir << "' (the first after 5 minutes, at most ~5% of the run; removed when the outputs are written; '--resume' "
                 << "continues a killed run from it).\n" << MESSAGE::Flush;
         if ( pointsKept )
             message << MESSAGE::cDim() << "  with the '--sample-points' stream records of every merged partition "
@@ -673,8 +674,8 @@ inline int beginLoop(User_options const &options, int const totalPartitions, Qua
 }
 
 /* afterMerge: partition pi's grids are now in u/a and hold still (the PS loop: under its merge lock; the standard
-   loop is serial). Marks it merged and writes the checkpoint unless the last write took more than 5% of the time
-   since it (always the first time, and at the test hook). A 'skipped' partition (PS --grid-window, or restored)
+   loop is serial). Marks it merged and writes the checkpoint where the last one, or the loop's start, is LAMINA_CHECKPOINT_EVERY
+   seconds ago (300: what a killed run can lose) and its write took no more than 5% of the time since it (and at the test hook). A 'skipped' partition (PS --grid-window, or restored)
    counts for the manifest but not for the hook. The test hook dies right after its write, as a SIGKILL would. */
 inline void afterMerge(int const pi, bool const skipped, Quantities &u, Quantities &a, int const verboseLevel)
 {
@@ -686,7 +687,8 @@ inline void afterMerge(int const pi, bool const skipped, Quantities &u, Quantiti
     {
         auto const now = std::chrono::steady_clock::now();
         double const since = std::chrono::duration<double>( now - checkpoint.lastWrite ).count();
-        if ( hookNow or not checkpoint.wroteOnce or since >= 20. * checkpoint.lastWriteSec )
+        static double const writeEvery = Env::real( "LAMINA_CHECKPOINT_EVERY", 300. );
+        if ( hookNow or since >= std::max( writeEvery, 20. * checkpoint.lastWriteSec ) )
         {
             std::string why;
             bool const ok = write( u, a, why );

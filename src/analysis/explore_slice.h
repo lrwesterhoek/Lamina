@@ -106,6 +106,9 @@ std::shared_ptr<const CubeBytes> read_cube(const std::string& path, int64_t nbyt
 // mapped): the caller reads it into memory. 'progress' cancels (LoadCancelled); the read never pauses for maps.
 struct LoadProgress;
 std::shared_ptr<const CubeBytes> mapped_grid(const std::string& path, int64_t nbytes, LoadProgress* progress = nullptr);
+// ... the same without reading it: its pages come when they are touched, one at a time (flow lines that pass through a
+// small part of a grid; block_reader.h reads that part ahead of them)
+std::shared_ptr<const CubeBytes> unread_grid(const std::string& path, int64_t nbytes);
 // a grid file whose bytes are all in memory: the cube cache's grid, or the file's pages in the system's file cache.
 // Those are copied out in pieces where a pass over a new mapping costs more (macOS takes the page faults of a mapping
 // one at a time for all threads together, some microseconds each; LAMINA_CACHED_READ=0 or 1: never or always)
@@ -239,6 +242,9 @@ std::optional<std::string> file_identity(const std::string& path);
 // A field's plane as stored, widened to double: rows x cols x ncomp, components last (a 2D grid: the whole grid);
 // throws std::runtime_error when the file cannot be read or the index is outside the grid
 std::vector<double> raw_plane(const OutputSet& o, const FieldFile& ff, int axis, int64_t index);
+// ... only where that takes no pass over the file: any x- or y-plane of a 3D grid; a z-plane when the grid is in the
+// cube cache or the system's file cache, a window of planes holding it is kept, or a tiled copy lies beside the grid
+std::optional<std::vector<double>> quick_plane(const OutputSet& o, const FieldFile& ff, int axis, int64_t index);
 // the values a map of 'name' shows from its plane as stored: the component ('norm', 'trace ...', or by name), in
 // float64, times the field's velocity factor
 std::vector<double> component_values(const OutputSet& o, const std::string& name, const std::vector<double>& arr,
@@ -278,16 +284,20 @@ constexpr double kSmooth3dChunk = 32e6;
 constexpr double kSmooth3dHeadroomGB = 4.0;
 // a Gaussian of sigma cells over an n0 x n1 x n2 float32 cube, in place, one axis at a time (grids.gauss3d): periodic,
 // or with 'wrap' false mirrored at the faces (each line transformed with its mirror image, as scipy's 'reflect')
-void gauss3d(std::vector<float>& cube, int64_t n0, int64_t n1, int64_t n2, double sigma, bool wrap = true);
+void gauss3d(float* v, int64_t n0, int64_t n1, int64_t n2, double sigma, bool wrap = true);
+inline void gauss3d(std::vector<float>& cube, int64_t n0, int64_t n1, int64_t n2, double sigma, bool wrap = true) {
+    gauss3d(cube.data(), n0, n1, n2, sigma, wrap);
+}
+// ... of a cube that is a Gaussian's samples itself (half_smooth.h): narrow ones as sums too (from half a cell on), as a
+// narrow kernel's spectrum is cut off at the grid's and would leave ripples around a cluster
+void gauss3d_corners(float* v, int64_t n, double sigma, bool wrap);
 std::string smooth3d_kind(const OutputSet& o, const std::string& name, const std::string& gradient = "stored",
                           bool hires = false);   // '' when the map is a slice of a stored 3D grid, else why not
 std::string smooth3d_why(const OutputSet& o, const std::string& name, const std::string& gradient = "stored",
-                         bool hires = false);    // ... and the memory: '' when it can be smoothed in 3D
-double smooth3d_need(const OutputSet& o, const std::string& name);    // peak bytes (0: kept already)
+                         bool hires = false, double sigma = 0);    // ... and the memory: '' when it can be smoothed in 3D
+// peak bytes beyond the grid's own copy in memory; 'sigma' the width in cells (0: the most of any width)
+double smooth3d_need(const OutputSet& o, const std::string& name, double sigma = 0);
 bool smoothed3d_kept(const OutputSet& o, const std::string& name, const std::string& component, double sigma);
-// the whole cube of a field's component in the map's units, smoothed in 3D (float32 n^3), kept within the budget
-std::shared_ptr<const std::vector<float>> smoothed3d_cube(const OutputSet& o, const std::string& name,
-                                                          const std::string& component, double sigma);
 int64_t drop_smoothed3d(const OutputSet* keep = nullptr);   // those of other outputs' files with 'keep'; bytes freed
 // map_plane will not smooth this cube in 3D: what() is the sentence the view shows
 struct Smooth3DRefused : std::runtime_error {

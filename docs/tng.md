@@ -627,9 +627,17 @@ stack with a density gets its void catalogue at the end (`voids_gatenone.h5` in 
 `--no-voids` skips it).
 
 `--method exact` stores each pixel's exact cell average instead (the Exact deposit of the `_a` grids over a virtual
-`nu x nv x slices` grid, so the slabs tile the volume): PS-DTFE runs `--slices-per-run` slices at a time with
-`--grid-window` over the same tessellation cache, skipping the partitions that never reach them, into
-`<snapdir>/exact_stack_<axis><nu>x<slices>/`; every window equals the full exact grid's cells. By default a run takes as
+`nu x nv x slices` grid, so the slabs tile the volume), into `<snapdir>/exact_stack_<axis><nu>x<slices>/`. The density,
+the stream counts and the caustic classes come from one PS-DTFE run (`--ps-stack`) that sweeps the box along the axis: it
+holds 32 to 96 planes in memory, tessellates each partition when the sweep reaches it, cuts every tetrahedron once and
+writes a plane as soon as nothing that still comes can reach it, tens of times faster than the window runs below. The slices
+equal a full exact grid's to float rounding (densities a few parts in 1e7 at most), the counts and classes are its own. A
+sweep neither reads nor writes the tessellation cache, so Explore's first exact zoom afterwards builds it.
+
+The other fields, `--favor speed`, a `--partition` or a `--slices-per-run` of your own, and `--window-runs`
+(or `LAMINA_STACK_SWEEP=0`) take PS-DTFE runs of a few slices each instead, with
+`--grid-window` over the tessellation cache, skipping the partitions that never reach them; so does a stack for whose
+planes the memory is too small. Every window equals the full exact grid's cells. By default a run takes as
 many slices as fit in 45% of the memory (and 75% of what is free at the start; about 44 slices of 4096^2 on 64 GB, at
 most 128): each partition then loads once for all of them, and the stack stores one run's slices while the next run
 computes. With `--favor accuracy` the slices per run change no streams or caustic pixel and almost no density

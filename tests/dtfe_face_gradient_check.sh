@@ -25,6 +25,7 @@ rm -rf "$TMP"; mkdir -p "$TMP"
 OBJ="$DTFE_OBJ"
 GPU=0
 [ -n "$(gpu_backend_of "$OBJ")" ] && GPU=1
+export LAMINA_STD_SWEEP=0    # the partitioned way's face gradient (the sweep's own suite: tests/dtfe_sweep_test.py)
 # pass / fail (FAIL=1 on a failure): tests/lib.sh
 
 C=(--grid 64 --periodic --padding 12 --field density_a divergence_a shear_a)

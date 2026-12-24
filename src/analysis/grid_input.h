@@ -52,6 +52,28 @@ OutputInput find_output(const std::string& path, const InputOverrides& ov);
 // by the header's rho_bar, as FieldSet.density(units='mean').
 Grid<float> read_density(const OutputInput& in, int k);
 
+// read_density(in, 1)'s values one plane at a time, by any number of threads at once and without the rest of the grid: a
+// cubic 3D grid set. What the stored values are divided by (read_density's rule: every 997th of all of them) is taken from
+// eight planes to begin with and checked by settled() against all: false where it was another (then used from there on: read
+// the planes again), and it throws as read_density where there is none. Call it once every plane was read.
+class DensityPlanes {
+public:
+    explicit DensityPlanes(const OutputInput& in);
+    ~DensityPlanes();
+    DensityPlanes(const DensityPlanes&) = delete;
+    DensityPlanes& operator=(const DensityPlanes&) = delete;
+    int64_t n() const { return n_; }
+    void read(int64_t plane, float* out);        // n x n values
+    bool settled();
+
+private:
+    std::string path_;
+    int fd_ = -1, bytes_ = 4;
+    int64_t n_ = 0;
+    double rho_bar_ = 0.0, scale_ = 1.0;
+    std::vector<double> sum_;                    // of each plane's samples
+};
+
 // The mean density (rho/rho_bar) along the first axis over the planes i0 .. i1 - 1 (periodic), n x n: the map of a slab,
 // read without the rest of the grid. 3D grid sets only.
 std::vector<float> read_density_slab(const OutputInput& in, int64_t i0, int64_t i1);

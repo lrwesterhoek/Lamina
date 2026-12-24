@@ -60,6 +60,18 @@ public:
     template <class FactorAt>
     Grid<float> filtered_at(FactorAt factor_at, bool last = false);
 
+    // Multiply every mode by factor(k0, k1, k2) (as for filtered), in place: what is derived from here on is of the
+    // filtered grid, without a transform there and back.
+    template <class Factor>
+    void apply(Factor factor);
+
+    // The spectrum as it is, interleaved, mode (i, j, l) at 2 ((i n1 + j) (n/2 + 1) + l), and an axis's wave numbers
+    const R* modes() const {
+        need_spectrum();
+        return spec_.data();
+    }
+    const std::vector<R>& wave_numbers_of(int axis) const { return kv_[size_t(axis)]; }
+
     // Measure the wave numbers in units of 'd' from now on (the spectrum itself is unchanged).
     void set_spacing(double d);
 
@@ -115,6 +127,22 @@ Grid<float> SpectrumT<R>::filtered(Factor factor, bool last) {
         return dim_ == 3 ? factor(kv_[0][size_t(i)], kv_[1][size_t(j)], kv_[2][size_t(l)])
                          : factor(kv_[0][size_t(i)], kv_[2][size_t(l)], R(0));
     }, last);
+}
+
+template <class R>
+template <class Factor>
+void SpectrumT<R>::apply(Factor factor) {
+    need_spectrum();
+#pragma omp parallel for schedule(static)
+    for (int64_t i = 0; i < n0_; i++)
+        for (int64_t j = 0; j < nmid_; j++)
+            for (int64_t l = 0; l < h_; l++) {
+                const R f = dim_ == 3 ? factor(kv_[0][size_t(i)], kv_[1][size_t(j)], kv_[2][size_t(l)])
+                                      : factor(kv_[0][size_t(i)], kv_[2][size_t(l)], R(0));
+                const size_t m = size_t(mode(i, j, l));
+                spec_[2 * m] *= f;
+                spec_[2 * m + 1] *= f;
+            }
 }
 
 template <class R>

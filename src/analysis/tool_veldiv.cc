@@ -28,6 +28,8 @@
 #include "npstats.h"
 #include "numpy_ops.h"
 #include "spectral.h"
+#include "pairwise_omp.h"
+#include "smooth3d.h"
 #include "table_io.h"
 #include "tools.h"
 #include "theory.h"
@@ -78,10 +80,52 @@ struct MaskedStream {
         return f(at++);
     }
 };
-template <class T, class F>
-MaskedStream<T, F> masked(const std::vector<uint8_t>& mask, F f) {
-    return MaskedStream<T, F>{mask, f, 0};
-}
+
+// A mask with the cells counted by blocks, so that a sum over them can start at any of them: numpy's pairwise sum of the
+// masked array, its upper levels on parallel tasks (the same tree of additions, so the same sum).
+struct Masked {
+    static constexpr int64_t kBlock = 1 << 16;
+    const std::vector<uint8_t>& mask;
+    std::vector<int64_t> before;                     // the masked cells before each block, and all of them
+    explicit Masked(const std::vector<uint8_t>& m) : mask(m), before((m.size() + kBlock - 1) / kBlock + 1, 0) {
+        const int64_t blocks = int64_t(before.size()) - 1, cells = int64_t(m.size());
+#pragma omp parallel for schedule(static)
+        for (int64_t b = 0; b < blocks; b++)
+            for (int64_t i = b * kBlock; i < std::min(cells, (b + 1) * kBlock); i++) before[size_t(b) + 1] += mask[size_t(i)];
+        for (int64_t b = 0; b < blocks; b++) before[size_t(b) + 1] += before[size_t(b)];
+    }
+    int64_t count() const { return before.back(); }
+    size_t cell(int64_t rank) const {                // of the masked cell with this many before it
+        const size_t b = size_t(std::upper_bound(before.begin(), before.end(), rank) - before.begin()) - 1;
+        size_t i = b * size_t(kBlock);
+        for (int64_t left = rank - before[b];; i++)
+            if (mask[i] && left-- == 0) return i;
+    }
+    template <class T, class F>
+    T part(const F& f, int64_t rank, int64_t n, int depth) const {
+        if (depth <= 0 || n <= 4096) {
+            if (n == 0) return T(0);
+            MaskedStream<T, F> next{mask, f, cell(rank)};
+            return pairwise_stream<T>(n, next);
+        }
+        int64_t n2 = n / 2;
+        n2 -= n2 % 8;
+        T a = 0, b = 0;
+#pragma omp task shared(a, f)
+        a = part<T>(f, rank, n2, depth - 1);
+        b = part<T>(f, rank + n2, n - n2, depth - 1);
+#pragma omp taskwait
+        return a + b;
+    }
+    template <class T, class F>
+    T sum(const F& f) const {
+        T out = 0;
+#pragma omp parallel
+#pragma omp single
+        out = part<T>(f, 0, count(), 6);
+        return out;
+    }
+};
 
 template <class T>
 struct Analysis {
@@ -93,11 +137,9 @@ struct Analysis {
 
 // compute_regression: sum(d v) / sum(d^2) over the masked cells, both sums numpy's pairwise ones in T
 template <class T>
-T slope_over(const std::vector<uint8_t>& mask, int64_t count, const std::vector<T>& d, const std::vector<T>& v) {
-    auto dv = masked<T>(mask, [&](size_t i) { return T(d[i] * v[i]); });
-    const T num = pairwise_stream<T>(count, dv);
-    auto dd = masked<T>(mask, [&](size_t i) { return T(d[i] * d[i]); });
-    const T den = pairwise_stream<T>(count, dd);
+T slope_over(const Masked& mask, const std::vector<T>& d, const std::vector<T>& v) {
+    const T num = mask.sum<T>([&](size_t i) { return T(d[i] * v[i]); });
+    const T den = mask.sum<T>([&](size_t i) { return T(d[i] * d[i]); });
     return T(num / den);
 }
 
@@ -114,41 +156,41 @@ Analysis<T> analyse(const std::vector<T>& d, const std::vector<T>& v, double thr
         full[size_t(i)] = std::fabs(x) > thr;
         lin[size_t(i)] = full[size_t(i)] && x >= tlo && x <= thi;
     }
-    for (size_t i = 0; i < cells; i++) {
-        out.n_full += full[i];
-        out.n_lin += lin[i];
+    {
+        const Masked in_full(full);
+        out.n_full = in_full.count();
+        out.slope_full = slope_over(in_full, d, v);
     }
-    out.slope_full = slope_over(full, out.n_full, d, v);
     full.clear();
     full.shrink_to_fit();
-    out.slope = slope_over(lin, out.n_lin, d, v);
+    const Masked in(lin);
+    out.n_lin = in.count();
+    out.slope = slope_over(in, d, v);
     const int64_t m = out.n_lin;
     if (m > 2) {
         // pearsonr in T: the means, the deviations scaled by their largest, the norms, the dot product
-        auto xs = masked<T>(lin, [&](size_t i) { return d[i]; });
-        const T xmean = T(pairwise_stream<T>(m, xs) / T(m));
-        auto ys = masked<T>(lin, [&](size_t i) { return v[i]; });
-        const T ymean = T(pairwise_stream<T>(m, ys) / T(m));
+        const T xmean = T(in.sum<T>([&](size_t i) { return d[i]; }) / T(m));
+        const T ymean = T(in.sum<T>([&](size_t i) { return v[i]; }) / T(m));
         T xmax = 0, ymax = 0;
-        for (size_t i = 0; i < cells; i++)
+#pragma omp parallel for schedule(static) reduction(max : xmax, ymax)
+        for (int64_t c = 0; c < int64_t(cells); c++) {
+            const size_t i = size_t(c);
             if (lin[i]) {
                 xmax = std::max(xmax, T(std::fabs(T(d[i] - xmean))));
                 ymax = std::max(ymax, T(std::fabs(T(v[i] - ymean))));
             }
-        auto xx = masked<T>(lin, [&](size_t i) { const T s = T(T(d[i] - xmean) / xmax); return T(s * s); });
-        const T normx = T(xmax * T(std::sqrt(pairwise_stream<T>(m, xx))));
-        auto yy = masked<T>(lin, [&](size_t i) { const T s = T(T(v[i] - ymean) / ymax); return T(s * s); });
-        const T normy = T(ymax * T(std::sqrt(pairwise_stream<T>(m, yy))));
-        auto xy = masked<T>(lin, [&](size_t i) {
-            return T(T(T(d[i] - xmean) / normx) * T(T(v[i] - ymean) / normy));
-        });
-        out.pearson = std::clamp(double(pairwise_stream<T>(m, xy)), -1.0, 1.0);
+        }
+        const T xx = in.sum<T>([&](size_t i) { const T s = T(T(d[i] - xmean) / xmax); return T(s * s); });
+        const T normx = T(xmax * T(std::sqrt(xx)));
+        const T yy = in.sum<T>([&](size_t i) { const T s = T(T(v[i] - ymean) / ymax); return T(s * s); });
+        const T normy = T(ymax * T(std::sqrt(yy)));
+        const T xy = in.sum<T>([&](size_t i) { return T(T(T(d[i] - xmean) / normx) * T(T(v[i] - ymean) / normy)); });
+        out.pearson = std::clamp(double(xy), -1.0, 1.0);
         // np.std(v - slope d), numpy's two passes in T
         const T sl = out.slope;
-        auto rs = masked<T>(lin, [&](size_t i) { return T(v[i] - T(sl * d[i])); });
-        const T rmean = T(pairwise_stream<T>(m, rs) / T(m));
-        auto r2 = masked<T>(lin, [&](size_t i) { const T e = T(T(v[i] - T(sl * d[i])) - rmean); return T(e * e); });
-        out.rms = double(T(std::sqrt(T(pairwise_stream<T>(m, r2) / T(m)))));
+        const T rmean = T(in.sum<T>([&](size_t i) { return T(v[i] - T(sl * d[i])); }) / T(m));
+        const T r2 = in.sum<T>([&](size_t i) { const T e = T(T(v[i] - T(sl * d[i])) - rmean); return T(e * e); });
+        out.rms = double(T(std::sqrt(T(r2 / T(m)))));
     }
     // sample_scatter_data: the regime's points, or default_rng(seed).choice(m, sample, replace=False) of them
     std::vector<int64_t> pick;
@@ -164,15 +206,18 @@ Analysis<T> analyse(const std::vector<T>& d, const std::vector<T>& v, double thr
     std::sort(order.begin(), order.end());
     out.sample_delta.resize(pick.size());
     out.sample_div.resize(pick.size());
-    int64_t rank = -1;
-    size_t next = 0;
-    for (size_t i = 0; i < cells && next < order.size(); i++) {
-        if (!lin[i]) continue;
-        rank++;
-        while (next < order.size() && order[next].first == rank) {
-            out.sample_delta[order[next].second] = double(d[i]);
-            out.sample_div[order[next].second] = double(v[i]);
-            next++;
+#pragma omp parallel for schedule(dynamic, 64)
+    for (int64_t b = 0; b < int64_t(in.before.size()) - 1; b++) {
+        size_t next = size_t(std::lower_bound(order.begin(), order.end(), std::pair<int64_t, size_t>{in.before[size_t(b)], 0}) - order.begin());
+        int64_t rank = in.before[size_t(b)] - 1;
+        for (size_t i = size_t(b * Masked::kBlock); next < order.size() && order[next].first < in.before[size_t(b) + 1]; i++) {
+            if (!lin[i]) continue;
+            rank++;
+            while (next < order.size() && order[next].first == rank) {
+                out.sample_delta[order[next].second] = double(d[i]);
+                out.sample_div[order[next].second] = double(v[i]);
+                next++;
+            }
         }
     }
     return out;
@@ -201,7 +246,8 @@ void smooth(std::vector<T>& v, int64_t n, double sigma) {
     g.dim = 3;
     g.n0 = g.n1 = g.n2 = n;
     g.v = std::move(v);
-    gaussian_filter(g, sigma, Edge::wrap);
+    if constexpr (std::is_same_v<T, float>) gaussian_smooth(g, sigma, Edge::wrap);     // (gaussian_filter's bits, sooner)
+    else gaussian_filter(g, sigma, Edge::wrap);
     v = std::move(g.v);
 }
 
@@ -336,7 +382,7 @@ int run_veldiv(int argc, char** argv) {
             std::vector<T> v = load_divergence(tag);
             // the contrast: (rho - mean) / mean with numpy's mean of the grid, in T
             std::vector<T> d = fs.density_mean_as<T>();
-            const T mean = T(pairwise_sum<T, T>(d.data(), int64_t(d.size())) / T(d.size()));
+            const T mean = T(pairwise_parallel<T>([&](int64_t i) { return d[size_t(i)]; }, int64_t(d.size())) / T(d.size()));
 #pragma omp parallel for schedule(static)
             for (int64_t i = 0; i < int64_t(d.size()); i++) d[size_t(i)] = T(T(d[size_t(i)] - mean) / mean);
             smooth(d, n, sigma);

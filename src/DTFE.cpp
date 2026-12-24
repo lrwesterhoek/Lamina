@@ -62,6 +62,7 @@
 #include "ps_globals_record.h"
 #include "fixed_units.h"
 #include "run_progress.h"
+#include "engine_note.h"
 #include "partition_checkpoint.h"
 #include "web_fields.h"
 #ifdef PHASE_SPACE
@@ -71,6 +72,7 @@
 #endif
 #include "io/io.h"
 #include "CGAL_triangulation/ps_deposit_params.h"
+#include "CGAL_triangulation/ps_flat_partition.h"
 
 
 using namespace std;
@@ -239,10 +241,14 @@ struct DTFE_State {
 };
 
 #include "dtfe/ps_partition_plan.cc"
+static int dtfeParallelThreads(User_options const &userOptions);
+#include "dtfe/std_sweep_run.cc"
 #include "dtfe/setup.cc"
 
 #ifdef PHASE_SPACE
 #include "dtfe/ps_partition_setup.cc"
+#include "dtfe/ps_flat_select.cc"
+#include "dtfe/ps_stack_run.cc"
 #include "dtfe/ps_partition_loop.cc"
 #include "dtfe/ps_partitioned_run.cc"
 #include "dtfe/ps_cell_stream_maps.cc"
@@ -318,6 +324,30 @@ void DTFE(vector<Particle_data> *allParticles,
           Quantities *uQuantities,
           Quantities *aQuantities)
 {
+#if NO_DIM==3 && !defined(PHASE_SPACE)
+    if ( userOptions.sweepOptions() and samples.empty() and stdSweepFits( userOptions, allParticles->size() ) )   // the whole box in one sweep, no partitions
+    {
+        userOptions.stdSweep = true;
+        DTFE_State sweep = DTFE_setup( allParticles, samples, userOptions );
+        bool const made = stdSweepRun( sweep, userOptions, aQuantities );
+        userOptions.stdSweep = false;
+        if ( made )
+        {
+            dtfeFinishFields( sweep, userOptions, uQuantities, aQuantities );
+            return;
+        }
+        *allParticles = std::move( sweep.particles );
+    }
+    if ( not userOptions.gpuGivenUp.empty() )   // the GPU after all: its lines replace the header's
+    {
+        userOptions.useMetal = userOptions.gpuPicked = true;
+        userOptions.deviceLine = std::move( userOptions.gpuGivenUp );
+        userOptions.gpuGivenUp.clear();
+        MESSAGE::Message corrected( userOptions.verboseLevel );
+        corrected << "The GPU takes the run after all; in place of the lines above:\n\t '_a' interpolation     : " << userOptions.deviceLine
+                  << "\n" << userOptions.runModeLine() << MESSAGE::Flush;
+    }
+#endif
     DTFE_State state = DTFE_setup( allParticles, samples, userOptions );
 
     // approxPSD: compute velocity-space density g_i for all particles before
@@ -346,6 +376,14 @@ void DTFE(vector<Particle_data> *allParticles,
     psCellStreamsBegin( state, userOptions );   // --ps-cell-streams on the Delaunay path (before the periodic copies)
 #endif
     psLagrangianPeriodicSetup( state, userOptions, lagBoxGlobal, hasLagrangianPeriodicCopies );
+#endif
+
+#if defined(PHASE_SPACE) && NO_DIM==3
+    if ( not userOptions.psStackFile.empty() )   // --ps-stack: slices into a stack's files, no grid of the run's own
+    {
+        userOptions.psStackStatus = psStackRun( state, userOptions, lagBoxGlobal, hasLagrangianPeriodicCopies );
+        return;
+    }
 #endif
 
     // arbitrary-point evaluation (--sample-points), both binaries: load the query points and

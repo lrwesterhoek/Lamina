@@ -67,7 +67,6 @@ const std::vector<std::pair<std::string, int>>& mean_field_defaults();
 // What one 'lamina meanfield' pass writes and stages (tool_meanfield_write.cc; the disk plan asks it before the run,
 // disk_plan.h): the defaults when 'defaults' less those the run wrote itself ('run_wrote', a face-gradient run), the
 // extras' fields ('extras': extra_fields' names), less those a stamp vouches for ('have'). Throws for an unknown extra.
-// 'run_gradient': the gradient family (grad_names) is made from the run's own gradient grid: nothing staged for it.
 struct MeanFieldWork {
     std::vector<std::string> grad_names, helm_names, den_names;   // by pass: the gradient's, the Helmholtz split's, the density's
     int comps = 0;          // the components written, each an n^3 cube in the velocity grid's precision
@@ -76,8 +75,7 @@ struct MeanFieldWork {
     std::vector<std::string> names() const;   // the passes' order
 };
 MeanFieldWork mean_field_work(bool defaults, const std::vector<std::string>& run_wrote,
-                              const std::vector<std::string>& extras, const std::map<std::string, std::string>& have,
-                              bool run_gradient = false);
+                              const std::vector<std::string>& extras, const std::map<std::string, std::string>& have);
 
 // The coarse copies (io.COARSE_LEVELS, coarse_mode, coarse_dir, coarse_files).
 inline const std::vector<int> kCoarseLevels{512, 256};

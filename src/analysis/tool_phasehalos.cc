@@ -18,6 +18,7 @@
 #include <cmath>
 #include <cstdio>
 #include <filesystem>
+#include <future>
 #include <fstream>
 #include <iostream>
 #include <iterator>
@@ -25,7 +26,9 @@
 #include <string>
 #include <vector>
 
+#include <fcntl.h>
 #include <omp.h>
+#include <unistd.h>
 
 #include "cli.h"
 #include "fieldset.h"
@@ -62,30 +65,40 @@ bool increasing(const std::vector<double>& v, size_t at_least) {
     return true;
 }
 
-// a raw n^3 grid of float32 or float64 values (by its size) as float32
+// a raw n^3 grid of float32 or float64 values (by its size) as float32, its parts read side by side
 std::vector<float> read_raw(const std::string& path, int64_t n) {
-    const uintmax_t cells = uintmax_t(n) * uintmax_t(n) * uintmax_t(n), size = fs::file_size(path);
-    std::vector<float> out(static_cast<size_t>(cells));
-    std::ifstream f(path, std::ios::binary);
-    if (!f) throw std::runtime_error("cannot read " + path);
-    if (size == cells * 4) {
-        for (uintmax_t at = 0; at < cells && f;) {               // (a single read stops at 2 GB on Windows)
-            const uintmax_t take = std::min<uintmax_t>(uintmax_t(1) << 28, cells - at);
-            f.read(reinterpret_cast<char*>(out.data() + at), std::streamsize(take * 4));
-            at += take;
-        }
-    } else if (size == cells * 8) {
-        std::vector<double> buf(size_t(1) << 22);
-        for (uintmax_t at = 0; at < cells;) {
-            const uintmax_t take = std::min<uintmax_t>(buf.size(), cells - at);
-            f.read(reinterpret_cast<char*>(buf.data()), std::streamsize(take * 8));
-            for (uintmax_t i = 0; i < take; i++) out[size_t(at + i)] = float(buf[size_t(i)]);
-            at += take;
-        }
-    } else {
+    const int64_t cells = n * n * n, size = int64_t(fs::file_size(path));
+    if (size != cells * 4 && size != cells * 8)
         throw std::runtime_error(path + " is no " + std::to_string(n) + "^3 grid of float32 or float64 values");
+    const int fd = ::open(path.c_str(), O_RDONLY);
+    if (fd < 0) throw std::runtime_error("cannot read " + path);
+    std::vector<float> out(static_cast<size_t>(cells));
+    const int64_t part = int64_t(1) << 21;
+    bool bad = false;
+    auto read = [&](void* to, int64_t at, int64_t bytes) {
+        for (int64_t got = 0; got < bytes;) {
+            const ssize_t r = ::pread(fd, static_cast<char*>(to) + got, size_t(bytes - got), off_t(at + got));
+            if (r <= 0) return false;
+            got += r;
+        }
+        return true;
+    };
+#pragma omp parallel reduction(|| : bad)
+    {
+        std::vector<double> buf(size == cells * 8 ? size_t(part) : 0);
+#pragma omp for schedule(dynamic, 1)
+        for (int64_t at = 0; at < cells; at += part) {
+            const int64_t take = std::min(part, cells - at);
+            if (buf.empty()) {
+                bad = !read(&out[size_t(at)], 4 * at, 4 * take) || bad;
+                continue;
+            }
+            bad = !read(buf.data(), 8 * at, 8 * take) || bad;
+            for (int64_t i = 0; i < take; i++) out[size_t(at + i)] = float(buf[size_t(i)]);
+        }
     }
-    if (!f) throw std::runtime_error(path + ": short read");
+    ::close(fd);
+    if (bad) throw std::runtime_error(path + ": short read");
     return out;
 }
 
@@ -299,6 +312,7 @@ int run_phase_halos(int argc, char** argv) {
     hr.want_radius = true;
     h5::quiet();
     try {
+        StageClock clock;
         const OutputInput in = find_output(path, ov);
         if (in.kind != "grids" || in.dim != 3 || !in.frame.periodic) {
             say("lamina phase-halos: " + in.root + ": the halos need a periodic 3D box of grids");
@@ -347,6 +361,7 @@ int run_phase_halos(int argc, char** argv) {
         say("lamina phase-halos: snapshot " + so.snap_s + ": " + std::to_string(nh) + " of " + std::to_string(hs.size()) +
             " " + hs.kind + " (" + hs.source + ") with at least " + std::to_string(min_particles) + " particles");
 
+        clock.mark("catalogue");
         // the stream classes of the cells: 0 single-stream, 1 + b the multi-stream bin b
         const size_t nsb = stream_edges.size() + 2;
         std::vector<float> S = read_raw(sp, n);
@@ -393,8 +408,8 @@ int run_phase_halos(int argc, char** argv) {
         std::vector<int64_t> bin_cells(nsb, 0), class_cells(kClasses, 0);
         std::vector<double> bin_mass(nsb, 0.0), class_mass(kClasses, 0.0);
         double total_mass = 0;
+        std::vector<float> den = read_raw(in.density_path, n);
         {
-            const std::vector<float> den = read_raw(in.density_path, n);
             const int nt = omp_get_max_threads();
             std::vector<std::vector<double>> bm(size_t(nt), std::vector<double>(nsb, 0.0)), cm(size_t(nt), std::vector<double>(kClasses, 0.0));
             std::vector<std::vector<int64_t>> bc(size_t(nt), std::vector<int64_t>(nsb, 0)), cc(size_t(nt), std::vector<int64_t>(kClasses, 0));
@@ -425,6 +440,7 @@ int run_phase_halos(int argc, char** argv) {
             for (double m : bin_mass) total_mass += m;
         }
 
+        clock.mark("grids");
         // the halos: their centre's cell, the stream count within R200 and the profiles around them
         const size_t nx = size_t(x_bins);
         std::vector<double> x_edges(nx + 1), x_mid(nx);
@@ -516,6 +532,7 @@ int run_phase_halos(int argc, char** argv) {
                 }
             }
         }
+        clock.mark("shells");
         // the log-spaced profiles of the stream count and of the grid's density (rho / its mean) for the slopes: means
         // over points on a sphere at each bin's radius (a Fibonacci lattice, about two points per cell area, 32 to
         // 20000), trilinear in the grids; bins inside half a cell are left out
@@ -542,7 +559,6 @@ int run_phase_halos(int argc, char** argv) {
             return steepest_point(lnx, savgol_derivative(y, dlnx, sg_window, sg_order), sp_min);
         };
         if (nlh) {
-            const std::vector<float> den = read_raw(in.density_path, n);
             double den_sum = 0;
 #pragma omp parallel for reduction(+ : den_sum) schedule(static)
             for (size_t i = 0; i < cells; i++) den_sum += double(den[i]);
@@ -593,8 +609,9 @@ int run_phase_halos(int argc, char** argv) {
             }
         }
         for (size_t q = 0; q < nh; q++) boundary[q] = boundary_method == "steepest" ? sp_streams[q] : boundary_frac[q];
-        S.clear();
-        S.shrink_to_fit();
+        std::vector<float>().swap(S);
+        std::vector<float>().swap(den);
+        clock.mark("log profiles");
         // per mass bin: the centres in the stream bins and classes, by number and by mass
         std::vector<int64_t> h_bin_count(NM * nsb, 0), h_class_count(NM * kClasses, 0);
         std::vector<double> h_bin_mass(NM * nsb, 0.0), h_class_mass(NM * kClasses, 0.0);
@@ -660,6 +677,7 @@ int run_phase_halos(int argc, char** argv) {
             stack(mem, &st_mean[row * nx * 3], &st_multi[row * nx * 3], &st_boundary[row * 3]);
         }
 
+        clock.mark("stacks");
         // the accretion rates, the stacks per Gamma bin, the rank correlation with the boundary, More et al.'s R_sp
         const size_t NG = gamma_edges.size() + 1;
         std::vector<double> gamma(nh, kNan), ac_mean(NG * nx * 3, kNan), ac_multi(NG * nx * 3, kNan),
@@ -936,17 +954,27 @@ int run_phase_halos(int argc, char** argv) {
                 const int nt = omp_get_max_threads();
                 std::vector<std::vector<int64_t>> tb(size_t(nt), std::vector<int64_t>(nsb * 2, 0)),
                     tc(size_t(nt), std::vector<int64_t>(kClasses * 2, 0));
+                // the next block is read while this one is counted
+                auto block = [&, nt](int64_t off) {
+                    omp_set_num_threads(nt);      // (a thread of its own takes every core else)
+                    return parts->stored_coordinates(off, std::min(particle_block, n_part - off));
+                };
+                std::future<SnapshotParticles::Stored> next = std::async(std::launch::async, block, int64_t(0));
+                const double unit = parts->factor();
                 for (int64_t off = 0; off < n_part; off += particle_block) {
                     const int64_t take = std::min(particle_block, n_part - off);
-                    const std::vector<double> xyz = parts->coordinates(off, take, take);
+                    const SnapshotParticles::Stored xyz = next.get();
+                    if (off + take < n_part) next = std::async(std::launch::async, block, off + take);
 #pragma omp parallel
                     {
                         const size_t t = size_t(omp_get_thread_num());
 #pragma omp for schedule(static)
                         for (int64_t i = 0; i < take; i++) {
                             int64_t c[3];
+                            double x[3];
                             for (int a = 0; a < 3; a++) {
-                                double f = std::fmod(xyz[size_t(3 * i + a)] / box_h, 1.0);
+                                x[a] = xyz.at(size_t(3 * i + a)) * unit;
+                                double f = std::fmod(x[a] / box_h, 1.0);
                                 if (f < 0) f += 1.0;
                                 c[a] = std::min<int64_t>(n - 1, int64_t(f * double(n)));
                             }
@@ -955,7 +983,6 @@ int run_phase_halos(int argc, char** argv) {
                             tb[t][size_t(sbin[idx]) * 2 + out_of]++;
                             if (have_class) tc[t][size_t(cclass[idx]) * 2 + out_of]++;
                             if (nrh && !in_satellite(off + i)) {     // the shells of the halos about it
-                                const double* x = &xyz[size_t(3 * i)];
                                 int64_t hcix[3];
                                 for (int a = 0; a < 3; a++) {
                                     double f = std::fmod(x[a] / box_h, 1.0);
@@ -1000,6 +1027,7 @@ int run_phase_halos(int argc, char** argv) {
                     " in " + std::to_string(n_groups) + " FoF groups)");
             }
         }
+        clock.mark("accretion and particles");
         const double f_single_vol = double(bin_cells[0]) / double(cells);
         const double f_single_mass = total_mass > 0 ? bin_mass[0] / total_mass : kNan;
         const double f_out_fof_cat = box_mass > 0 && std::isfinite(fof_mass_cat) ? 1.0 - fof_mass_cat / box_mass : kNan;
@@ -1180,7 +1208,7 @@ int run_phase_halos(int argc, char** argv) {
                 O.dk_sp3[row * 3] = ds.x;
                 O.dk_smin[row] = ds.slope;
                 std::vector<double> bdk(static_cast<size_t>(n_boot), kNan);
-#pragma omp parallel for schedule(dynamic, 4)
+#pragma omp parallel for schedule(dynamic, 1)
                 for (int b = 0; b < n_boot; b++) {
                     std::vector<double> yb(nl, kNan);
                     for (size_t j = 0; j < nl; j++) {
@@ -1196,6 +1224,7 @@ int run_phase_halos(int argc, char** argv) {
             }
         }
 
+        clock.mark("splashback stacks");
         // the table
         TableWriter tw(out);
         tw.attr("format", "lamina-phase-halos-1");

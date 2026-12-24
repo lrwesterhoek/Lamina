@@ -21,6 +21,26 @@ struct Grid {
     void release() { std::vector<T>().swap(v); }
 };
 
+// v := n zeros, the memory mapped by every thread: a vector's own fill maps a large grid's pages on one, which takes
+// longer than reading the grid.
+template <class T>
+void large_zeros(std::vector<T>& v, int64_t n) {
+    std::vector<T>().swap(v);
+    v.reserve(static_cast<size_t>(n));
+    volatile char* const p = reinterpret_cast<volatile char*>(v.data());
+    const int64_t bytes = n * int64_t(sizeof(T));
+#pragma omp parallel for schedule(static) if (bytes > (int64_t(1) << 26))
+    for (int64_t at = 0; at < bytes; at += 4096) p[at] = 0;
+    v.resize(static_cast<size_t>(n));
+}
+template <class T>
+Grid<T> large_grid(int dim, int64_t n0, int64_t n1, int64_t n2) {
+    Grid<T> g;
+    g.dim = dim, g.n0 = n0, g.n1 = n1, g.n2 = n2;
+    large_zeros(g.v, g.size());
+    return g;
+}
+
 // A periodic (n, n, n, 3) grid of vectors (the velocity in km/s), C order with the component last.
 struct VecGrid {
     int64_t n = 0;

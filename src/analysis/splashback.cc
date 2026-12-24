@@ -231,13 +231,15 @@ bool solve(std::vector<double>& a, std::vector<double>& b, int n) {
 }
 }  // namespace
 
-double dk14_rho(double x, const DK14& p) {
-    const auto& v = p.v;
-    const double inner = v[0] * std::exp(-2.0 / v[3] * (std::pow(x / v[1], v[3]) - 1.0));
-    const double trans = std::pow(1.0 + std::pow(x / v[2], v[4]), -v[5] / v[4]);
-    const double T = v[6] * std::pow(x / 5.0, -v[7]);
+// the three factors with a power of the radius, and the profile from them
+static double dk14_inner(double x, const DK14& p) { return std::exp(-2.0 / p.v[3] * (std::pow(x / p.v[1], p.v[3]) - 1.0)); }
+static double dk14_trans(double x, const DK14& p) { return std::pow(1.0 + std::pow(x / p.v[2], p.v[4]), -p.v[5] / p.v[4]); }
+static double dk14_outer(double x, const DK14& p) { return std::pow(x / 5.0, -p.v[7]); }
+static double dk14_rho_of(const DK14& p, double e, double trans, double o) {
+    const double inner = p.v[0] * e, T = p.v[6] * o;
     return inner * trans + 1.0 + 1.0 / (1.0 / T + 1.0 / kOuterCap);
 }
+double dk14_rho(double x, const DK14& p) { return dk14_rho_of(p, dk14_inner(x, p), dk14_trans(x, p), dk14_outer(x, p)); }
 
 double dk14_slope(double x, const DK14& p) {
     const auto& v = p.v;
@@ -279,11 +281,22 @@ DK14Fit dk14_fit(const std::vector<double>& lnx, const std::vector<double>& lnrh
             if (fixed[size_t(i)]) p.v[size_t(i)] = start.v[size_t(i)];
         return p;
     };
-    auto residuals = [&](const std::array<double, 8>& t, std::vector<double>& r) {
+    // the residuals at t, and the three factors at each radius; 'known' has them for a point that differs from t in
+    // parameter 'moved' alone, so that only the factor it enters is worked out again
+    struct Factors {
+        std::vector<double> inner, trans, outer;
+    };
+    const size_t radii = size_t(m);
+    auto sized = [&] { return Factors{std::vector<double>(radii), std::vector<double>(radii), std::vector<double>(radii)}; };
+    auto residuals = [&](const std::array<double, 8>& t, std::vector<double>& r, Factors& f, const Factors* known, int moved) {
         const DK14 p = make(t);
         double c = 0;
         for (int j = 0; j < m; j++) {
-            const double v = (std::log(dk14_rho(X[size_t(j)], p)) - Y[size_t(j)]) * W[size_t(j)];
+            const size_t i = size_t(j);
+            f.inner[i] = !known || moved == 1 || moved == 3 ? dk14_inner(X[i], p) : known->inner[i];
+            f.trans[i] = !known || moved == 2 || moved == 4 || moved == 5 ? dk14_trans(X[i], p) : known->trans[i];
+            f.outer[i] = !known || moved == 7 ? dk14_outer(X[i], p) : known->outer[i];
+            const double v = (std::log(dk14_rho_of(p, f.inner[i], f.trans[i], f.outer[i])) - Y[i]) * W[i];
             r[size_t(j)] = v;
             c += v * v;
         }
@@ -303,8 +316,9 @@ DK14Fit dk14_fit(const std::vector<double>& lnx, const std::vector<double>& lnrh
     double best_cost = std::numeric_limits<double>::infinity();
     const size_t um = static_cast<size_t>(m), un = static_cast<size_t>(nf);
     std::vector<double> r(um), rp(um), rm(um), J(um * un), A(un * un), g(un);
+    Factors here = sized(), there = sized();        // at t, at the point tried
     for (auto t : starts) {
-        double cost = residuals(t, r), lambda = 1e-3;
+        double cost = residuals(t, r, here, nullptr, -1), lambda = 1e-3;
         for (int it = 0; it < 300 && std::isfinite(cost); it++) {
             for (int a = 0; a < nf; a++) {            // the Jacobian by central differences
                 const int i = fr[size_t(a)];
@@ -312,8 +326,8 @@ DK14Fit dk14_fit(const std::vector<double>& lnx, const std::vector<double>& lnrh
                 auto tp = t, tm = t;
                 tp[size_t(i)] += h;
                 tm[size_t(i)] -= h;
-                residuals(tp, rp);
-                residuals(tm, rm);
+                residuals(tp, rp, there, &here, i);
+                residuals(tm, rm, there, &here, i);
                 for (int j = 0; j < m; j++) J[size_t(j * nf + a)] = (rp[size_t(j)] - rm[size_t(j)]) / (2 * h);
             }
             for (int a = 0; a < nf; a++) {
@@ -340,12 +354,13 @@ DK14Fit dk14_fit(const std::vector<double>& lnx, const std::vector<double>& lnrh
                     const int i = fr[size_t(a)];
                     tn[size_t(i)] = clampi(t[size_t(i)] + d[size_t(a)], i);
                 }
-                const double cn = residuals(tn, rp);
+                const double cn = residuals(tn, rp, there, nullptr, -1);
                 if (cn < cost) {
                     const double rel = (cost - cn) / std::max(cost, 1e-300);
                     t = tn;
                     cost = cn;
                     r = rp;
+                    std::swap(here, there);
                     lambda = std::max(lambda / 3.0, 1e-9);
                     stepped = true;
                     if (rel < 1e-12) it = 1 << 20;   // converged

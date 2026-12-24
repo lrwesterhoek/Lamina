@@ -421,10 +421,9 @@ int run_halo_assembly(int argc, char** argv) {
                 say("lamina halo-assembly: " + in.root + ": the tidal web does not fit in 60% of the RAM; give --memory-gb or --web none");
                 return 1;
             }
-            Grid<float> den = read_density(in, kp);
             web_coarsen = kp;
-            web_grid = den.n0;
-            const TidalFrame tf = tidal_at(den, box, web_smooth_mpc, hpos);
+            web_grid = in.n / kp;
+            const TidalFrame tf = density_environment(in, kp, box, {}, web_smooth_mpc, hpos).tidal;
             tidal_ev = tf.ev;
             for (size_t q = 0; q < nh; q++) wclass[q] = int8_t(web_class(&tf.ev[q * 3], lambda_th));
         } else if (web == "caustic") {

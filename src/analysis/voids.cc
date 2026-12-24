@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <cmath>
 #include <limits>
+#include <memory>
 #include <numeric>
 #include <stdexcept>
 
@@ -10,10 +11,14 @@
 #include <gsl/gsl_matrix.h>
 #include <gsl/gsl_vector.h>
 
+#include "local_extrema.h"
 #include "ndfilter.h"
 #include "numpy_ops.h"
+#include "pairwise_omp.h"
 #include "shells.h"
+#include "smooth3d.h"
 #include "spectral.h"
+#include "spectrum3d.h"
 #include "util.h"
 
 namespace lamina {
@@ -200,6 +205,151 @@ std::vector<Cell> recentre_cells(const Grid<float>& field, const std::vector<Cel
     return out;
 }
 
+// out[k] = one value of gaussian_filter's pass over 'n' lines side by side, rows[t] the lines' values at t - s1 from it
+void weigh_rows(const float* const* rows, const std::vector<double>& w, int64_t n, bool fma, std::vector<double>& acc, float* out) {
+    const int64_t s1 = int64_t(w.size()) / 2;
+    acc.resize(static_cast<size_t>(n));
+    double* const a = acc.data();
+    for (int64_t k = 0; k < n; k++) a[k] = double(rows[s1][k]) * w[size_t(s1)];
+    for (int64_t j = s1; j >= 1; j--) {
+        const float* const lo = rows[s1 - j];
+        const float* const hi = rows[s1 + j];
+        const double wj = w[size_t(s1 - j)];
+        if (fma) for (int64_t k = 0; k < n; k++) a[k] = std::fma(double(lo[k]) + double(hi[k]), wj, a[k]);
+        else for (int64_t k = 0; k < n; k++) a[k] = a[k] + (double(lo[k]) + double(hi[k])) * wj;
+    }
+    for (int64_t k = 0; k < n; k++) out[k] = float(a[k]);
+}
+
+// recentre_cells(gaussian_filter(raw, sigma), ...) of a 3D grid, the smoothing worked in the search balls alone, a plane
+// of a ball at a time (each pass rounded to float32 as the filter's, so the values are the filter's)
+std::vector<Cell> recentre_smoothed(const Grid<float>& raw, double sigma, const std::vector<Cell>& cells,
+                                    const std::vector<double>& search, const Frame& fr) {
+    std::vector<Cell> out = cells;
+    const int64_t n = fr.n;
+    const std::vector<double> w = sigma > 0 ? gaussian_weights(sigma) : std::vector<double>{1.0};
+    const int64_t s1 = int64_t(w.size()) / 2;
+    const Edge edge = fr.periodic ? Edge::wrap : Edge::reflect;
+    const bool fma = scipy_fma();
+#pragma omp parallel
+    {
+        std::vector<float> in, first, second, line, third;
+        std::vector<const float*> rows(w.size());
+        std::vector<double> acc;
+#pragma omp for schedule(dynamic, 1)
+        for (size_t v = 0; v < cells.size(); v++) {
+            const double r = std::isfinite(search[v]) ? std::min(search[v], 0.25 * double(n)) : 0.0;
+            if (!(r >= 1.0)) continue;
+            const double rad = py_round(r, 1);
+            const int64_t most = int64_t(std::floor(rad * rad + 1e-9)), m = int64_t(std::floor(rad + 1e-9));
+            const Cell& c0 = cells[v];
+            // the smoothed plane c0[0] + di over |dj|, |dk| <= h: third[(dj + h) (2 h + 1) + dk + h]
+            auto plane = [&](int64_t di, int64_t h) {
+                const int64_t side = 2 * h + 1, wide = side + 2 * s1;
+                in.resize(size_t(int64_t(w.size()) * wide));
+                first.resize(size_t(wide * wide));
+                second.resize(size_t(side * wide));
+                third.resize(size_t(side * side));
+                for (int64_t j = 0; j < wide; j++) {
+                    const int64_t y = extend_index(c0[1] + j - h - s1, n, edge);
+                    for (int64_t t = -s1; t <= s1; t++) {
+                        const float* const from = &raw.v[size_t(raw.idx(extend_index(c0[0] + di + t, n, edge), y, 0))];
+                        float* const to = &in[size_t((t + s1) * wide)];
+                        const int64_t z0 = c0[2] - h - s1;
+                        if (z0 >= 0 && z0 + wide <= n) std::copy_n(from + z0, wide, to);
+                        else for (int64_t k = 0; k < wide; k++) to[k] = from[extend_index(z0 + k, n, edge)];
+                        rows[size_t(t + s1)] = to;
+                    }
+                    weigh_rows(rows.data(), w, wide, fma, acc, &first[size_t(j * wide)]);
+                }
+                for (int64_t j = 0; j < side; j++) {
+                    for (int64_t t = 0; t <= 2 * s1; t++) rows[size_t(t)] = &first[size_t((j + t) * wide)];
+                    weigh_rows(rows.data(), w, wide, fma, acc, &second[size_t(j * wide)]);
+                }
+                for (int64_t j = 0; j < side; j++) {
+                    for (int64_t t = 0; t <= 2 * s1; t++) rows[size_t(t)] = &second[size_t(j * wide + t)];
+                    weigh_rows(rows.data(), w, side, fma, acc, &third[size_t(j * side)]);
+                }
+            };
+            auto root = [](int64_t q) {                  // the largest whole number whose square is at most q
+                int64_t a = int64_t(std::sqrt(double(q)));
+                while (a * a > q) a--;
+                while ((a + 1) * (a + 1) <= q) a++;
+                return a;
+            };
+            plane(0, 0);
+            float best = third[0];                       // the offset (0, 0, 0) comes first
+            int64_t best_s = 0;
+            Cell bestc = c0;
+            for (int64_t di = -m; di <= m; di++) {
+                const int64_t x = c0[0] + di;
+                if (di * di > most || (!fr.periodic && (x < 0 || x >= n))) continue;
+                const int64_t h = root(most - di * di), side = 2 * h + 1;
+                plane(di, h);
+                for (int64_t dj = -h; dj <= h; dj++) {
+                    const int64_t y = c0[1] + dj;
+                    if (!fr.periodic && (y < 0 || y >= n)) continue;
+                    int64_t k0 = -root(most - di * di - dj * dj), k1 = -k0;
+                    if (!fr.periodic) k0 = std::max(k0, -c0[2]), k1 = std::min(k1, n - 1 - c0[2]);
+                    const float* const row = &third[size_t((dj + h) * side + h)];
+                    int any = 0;
+                    for (int64_t k = k0; k <= k1; k++) any |= row[k] <= best;
+                    if (!any) continue;
+                    for (int64_t dk = k0; dk <= k1; dk++) {
+                        const int64_t sq = di * di + dj * dj + dk * dk;
+                        // nearer wins a tie; at the same distance the earlier offset (this loop's order) already holds it
+                        if (sq && (row[dk] < best || (row[dk] == best && sq < best_s))) {
+                            best = row[dk];
+                            best_s = sq;
+                            bestc = {py_mod(x, n), py_mod(y, n), py_mod(c0[2] + dk, n)};
+                        }
+                    }
+                }
+            }
+            out[v] = bestc;
+        }
+    }
+    return out;
+}
+
+// The maxima (box of 'footprint') of the potential of the smoothed contrast. Without the modes that the smoothing left
+// empty first; where a cell is within that potential's rounding of being a maximum or of not being one, with all of them.
+// spec: the contrast's transform with every mode, used up, when there is one.
+void potential_maxima_of(const Grid<float>& delta_s, double sigma, const Frame& fr, double rho_bar, int footprint, Fourier3D* spec,
+                         Extrema& out) {
+    const int64_t n0 = delta_s.n0, n1 = delta_s.n1, n2 = delta_s.n2, n = delta_s.size();
+    out.field = "potential";
+    out.kind = "maxima";
+    out.coords.clear(), out.values.clear();
+    std::unique_ptr<float[]> phi(new float[size_t(n)]);         // (every value written: no zero fill)
+    const float all = -std::numeric_limits<float>::infinity();
+    bool sure = false;
+    if (sigma > 0 && !spec) {
+        const double left = potential_of_smoothed(delta_s, sigma, fr.cell_mpc, rho_bar, phi.get());
+        float top = 0;
+#pragma omp parallel for schedule(static) reduction(max : top)
+        for (int64_t i = 0; i < n; i++) top = std::max(top, std::fabs(phi[size_t(i)]));
+        // (two values, each off by at most a few times what was left out, and by its rounding)
+        const float slack = 2 * (float(8 * left) + std::numeric_limits<float>::epsilon() * top);
+        std::vector<Cell> near;
+        sure = find_box_extrema<true>(phi.get(), n0, n1, n2, footprint, Edge::wrap, all, near, slack);
+        for (const Cell& c : near)
+            sure = sure && box_extremum<true>(phi.get(), n0, n1, n2, c, footprint, Edge::wrap) &&
+                   box_extremum<true>(phi.get(), n0, n1, n2, c, footprint, Edge::wrap, -slack);
+        if (sure) out.coords = std::move(near);
+    }
+    if (!sure) {
+        if (spec) potential_of(*spec, n0, n1, n2, fr.cell_mpc, rho_bar, phi.get(), true);
+        else potential_of_smoothed(delta_s, 0.0, fr.cell_mpc, rho_bar, phi.get());
+        if (!find_box_extrema<true>(phi.get(), n0, n1, n2, footprint, Edge::wrap, all, out.coords)) {
+            Grid<float> g(3, n0, n1, n2);
+            std::copy_n(phi.get(), n, g.v.data());
+            out.coords = local_extrema(g, footprint, true, true);
+        }
+    }
+    for (const Cell& c : out.coords) out.values.push_back(phi[size_t((c[0] * n1 + c[1]) * n2 + c[2])]);
+}
+
 }  // namespace
 
 VoidSettings python_settings() {
@@ -229,7 +379,8 @@ void SymmetricEigen::solve(const double* h, std::array<double, 3>& ev, std::arra
 
 float density_contrast_inplace(Grid<float>& rho) {
     const int64_t n = rho.size();
-    const float mean = pairwise_sum<float, float>(rho.v.data(), n) / float(n);
+    const float* const v = rho.v.data();
+    const float mean = pairwise_parallel<float>([v](int64_t i) { return v[i]; }, n) / float(n);
     if (mean == 0.0f) return mean;
 #pragma omp parallel for schedule(static)
     for (int64_t i = 0; i < n; i++) rho.v[size_t(i)] = (rho.v[size_t(i)] - mean) / mean;
@@ -237,6 +388,15 @@ float density_contrast_inplace(Grid<float>& rho) {
 }
 
 std::vector<Cell> local_extrema(const Grid<float>& field, int footprint, bool periodic, bool maxima) {
+    if (field.dim == 3) {
+        std::vector<Cell> found;
+        const Edge edge = periodic ? Edge::wrap : Edge::reflect;
+        const float far = std::numeric_limits<float>::infinity();
+        const float* f = field.v.data();
+        if (maxima ? find_box_extrema<true>(f, field.n0, field.n1, field.n2, footprint, edge, -far, found)
+                   : find_box_extrema<false>(f, field.n0, field.n1, field.n2, footprint, edge, far, found))
+            return found;
+    }
     Grid<float> box = field;
     box_extremum_filter(box, footprint, periodic ? Edge::wrap : Edge::reflect, maxima);
     // the cells in C order: each plane's own list, joined in plane order
@@ -450,7 +610,7 @@ std::vector<uint8_t> distinct_voids(const std::vector<Cell>& coords, const std::
 void smooth_catalogue_field(Grid<float>& g, double sigma, const Frame& fr, const std::string& smoothing) {
     if (smoothing != "fourier" && smoothing != "real") throw std::invalid_argument("unknown smoothing " + smoothing);
     if (smoothing == "fourier" && fr.periodic && g.dim == 3) gaussian_filter_fourier(g, sigma);
-    else gaussian_filter(g, sigma, fr.periodic ? Edge::wrap : Edge::reflect);
+    else gaussian_smooth(g, sigma, fr.periodic ? Edge::wrap : Edge::reflect);
 }
 
 VoidCatalogue build_void_catalogue(Grid<float>& rho, const Frame& fr, const VoidSettings& s,
@@ -460,6 +620,14 @@ VoidCatalogue build_void_catalogue(Grid<float>& rho, const Frame& fr, const Void
     cat.settings = s;
     const int dim = fr.dim;
     StageClock clock;
+    // the raw density, kept for the raw radii (the float32 transforms' larger memory reads it again instead)
+    const bool measures_raw = s.raw && reload;
+    Grid<float> raw;
+    if (measures_raw && dim == 3 && s.hessian == "double") {
+        raw = large_grid<float>(dim, rho.n0, rho.n1, rho.n2);
+#pragma omp parallel for schedule(static)
+        for (int64_t i = 0; i < rho.size(); i++) raw.v[size_t(i)] = rho.v[size_t(i)];
+    }
     // the smoothed density contrast, in place
     cat.density_mean = density_contrast_inplace(rho);
     clock.mark("contrast");
@@ -483,16 +651,21 @@ VoidCatalogue build_void_catalogue(Grid<float>& rho, const Frame& fr, const Void
             if (potential_maxima && dim == 3) phi = potential(spec, fr.cell_mpc, double(cat.density_mean));
         };
         if (s.hessian == "double" && dim == 3) {
-            // the six second derivatives at the minima only (SpectrumT::hessian_at): about one inverse transform's
-            // work instead of six; the potential then transforms the spectrum itself: no work copy of it at all
-            SpectrumD spec(delta_s);
-            const std::vector<double> h6 = spec.hessian_at(cand);
+            // the six second derivatives at the minima only, as sums over the lines and planes through them (of very many
+            // minima, a light smoothing's, by transforms)
+            std::unique_ptr<Fourier3D> spec;
+            const std::vector<double> h6 = hessian_at_cells(delta_s, cand, &spec);
             static constexpr int kAb[6][2] = {{0, 0}, {0, 1}, {0, 2}, {1, 1}, {1, 2}, {2, 2}};
             for (size_t i = 0; i < nc; i++)
                 for (int c = 0; c < 6; c++)
                     H[i * 9 + size_t(kAb[c][0] * 3 + kAb[c][1])] = H[i * 9 + size_t(kAb[c][1] * 3 + kAb[c][0])] =
                         h6[i * 6 + size_t(c)];
-            if (potential_maxima) phi = potential(spec, fr.cell_mpc, double(cat.density_mean), true);
+            clock.mark("hessian");
+            if (potential_maxima) {
+                potential_maxima_of(delta_s, s.smoothing == "real" ? s.sigma_cells : 0.0, fr, double(cat.density_mean), s.footprint, spec.get(),
+                                    *potential_maxima);
+                clock.mark("potential_maxima");
+            }
         } else if (s.hessian == "double") {
             SpectrumD spec(delta_s);
             spectral(spec);
@@ -500,7 +673,7 @@ VoidCatalogue build_void_catalogue(Grid<float>& rho, const Frame& fr, const Void
             Spectrum spec(delta_s);
             spectral(spec);
         }   // the transform's memory is freed before the potential's maxima are searched
-        clock.mark("hessian");
+        if (!(s.hessian == "double" && dim == 3)) clock.mark("hessian");
         if (phi.size()) {
             potential_maxima->field = "potential";
             potential_maxima->kind = "maxima";
@@ -668,13 +841,15 @@ VoidCatalogue build_void_catalogue(Grid<float>& rho, const Frame& fr, const Void
     cat.rc_capped.assign(nv, 0);
     cat.rc_rule.assign(nv, 0);
     cat.rc_coords = cat.coords;
-    if (s.raw && reload) {
+    if (measures_raw) {
         std::vector<size_t> rows;
         for (size_t i = 0; i < nv; i++)
             if (cat.well_resolved[i]) rows.push_back(i);
         if (!rows.empty()) {
-            Grid<float> raw = reload();
-            clock.mark("reload");
+            if (!raw.size()) {
+                raw = reload();
+                clock.mark("reload");
+            }
             std::vector<Cell> cells;
             for (size_t i : rows) cells.push_back(cat.coords[i]);
             const RawRadii base = raw_radii(raw, cells, fr, s);
@@ -689,9 +864,11 @@ VoidCatalogue build_void_catalogue(Grid<float>& rho, const Frame& fr, const Void
             }
             if (s.recentre) {
                 // raw_radius.recentred_radii_cells: search half the uncentred radius (else half the crossing R_v)
-                Grid<float> smoothed = raw;
-                gaussian_filter(smoothed, s.rc_smooth_cells, fr.periodic ? Edge::wrap : Edge::reflect);
-                clock.mark("recentre_smooth");
+                Grid<float> smoothed;                    // (2D; in 3D only the search balls are smoothed)
+                if (dim != 3) {
+                    smoothed = raw;
+                    gaussian_filter(smoothed, s.rc_smooth_cells, fr.periodic ? Edge::wrap : Edge::reflect);
+                }
                 const size_t m = rows.size();
                 std::vector<int8_t> rule(m, 0);
                 std::vector<double> search(m, kNaN);
@@ -711,7 +888,8 @@ VoidCatalogue build_void_catalogue(Grid<float>& rho, const Frame& fr, const Void
                         ac.push_back(cur[t]);
                         as.push_back(search[t]);
                     }
-                    const std::vector<Cell> nw = recentre_cells(smoothed, ac, as, fr);
+                    const std::vector<Cell> nw = dim == 3 ? recentre_smoothed(raw, s.rc_smooth_cells, ac, as, fr)
+                                                          : recentre_cells(smoothed, ac, as, fr);
                     std::vector<size_t> moved;
                     std::vector<Cell> mc;
                     for (size_t u = 0; u < active.size(); u++)

@@ -31,6 +31,7 @@
 #include "bricks.h"
 #include "derived_cube.h"
 #include "fieldset.h"
+#include "half_smooth.h"
 #include "line_filter.h"
 #include "line_sums.h"
 #include "npstats.h"
@@ -82,6 +83,14 @@ struct SmoothKey {
         return file == o.file && name == o.name && component == o.component && sigma == o.sigma && factor == o.factor;
     }
 };
+struct Smooth3d {
+    std::vector<float> full;                       // every cell, or
+    std::shared_ptr<const HalfSmoothed> half;      // ... the way there from half of them a side (half_smooth.h), or
+    bool none = false;                             // ... no cell a number, as one of the grid's is none
+    int64_t n = 0;
+    size_t size() const { return none ? 0 : half ? size_t(HalfSmoothed::kept_bytes(n)) / sizeof(float) : full.size(); }
+};
+using Smooth = std::shared_ptr<const Smooth3d>;
 // a window of neighbouring z-planes of a grid not kept whole (grids._PLANE_WIN): raw bytes (n, n, w, ncomp)
 using RawChars = std::vector<char, Unset<char>>;
 struct Window {
@@ -114,7 +123,7 @@ std::list<std::pair<CubeKey, Bytes>>& g_cubes = *new std::list<std::pair<CubeKey
 // smoothed ones
 std::list<std::pair<std::string, std::shared_ptr<const CompCube>>>& g_comp =
     *new std::list<std::pair<std::string, std::shared_ptr<const CompCube>>>;
-std::list<std::pair<SmoothKey, Floats>>& g_smooth = *new std::list<std::pair<SmoothKey, Floats>>;   // the same budget as g_cubes, dropped after them
+std::list<std::pair<SmoothKey, Smooth>>& g_smooth = *new std::list<std::pair<SmoothKey, Smooth>>;   // the same budget as g_cubes, dropped after them
 uint64_t g_drop_gen = 0;                            // bumped by drop_cubes (grids._DROP_GEN)
 std::list<Window>& g_windows = *new std::list<Window>;                        // the last ones used at the end
 std::set<std::pair<std::string, int64_t>>& g_windows_making = *new std::set<std::pair<std::string, int64_t>>;
@@ -1129,6 +1138,15 @@ std::shared_ptr<const CubeBytes> mapped_grid(const std::string& path, int64_t nb
     return m;
 }
 
+std::shared_ptr<const CubeBytes> unread_grid(const std::string& path, int64_t nbytes) {
+    if (auto c = kept_cube(path); c && int64_t(c->size()) >= nbytes && !c->lost()) return c;
+    std::shared_ptr<CubeBytes> m = CubeBytes::map(path, nbytes);
+#ifndef _WIN32
+    if (m) ::madvise(const_cast<char*>(m->data()), m->size(), MADV_RANDOM);
+#endif
+    return m;
+}
+
 // ------------------------------------------------------------------------------------------------ mapped cubes
 CubeBytes::CubeBytes(std::vector<char> v) : own_(std::move(v)) {
     p_ = own_.data();
@@ -1565,6 +1583,13 @@ std::vector<double> raw_plane(const OutputSet& o, const FieldFile& ff, int axis,
     out = plane_of_window(wd, n, ff.ncomp, bytes, index);
     if (key) keep_window(wd);
     return out;
+}
+
+std::optional<std::vector<double>> quick_plane(const OutputSet& o, const FieldFile& ff, int axis, int64_t index) {
+    if (o.dim != 3 || axis != 2 || index < 0 || index >= o.n || cube_kept(ff.path)) return raw_plane(o, ff, axis, index);
+    if (const auto w = quick_window(o, ff, o.n * o.n * o.n * ff.ncomp * o.bytes, index))
+        return plane_of_window(*w, o.n, ff.ncomp, o.bytes, index);
+    return std::nullopt;
 }
 
 std::vector<double> component_values(const OutputSet& o, const std::string& name, const std::vector<double>& arr_in,
@@ -2520,20 +2545,26 @@ std::vector<Plane> slices(const OutputSet& o, const std::string& name, int axis,
     return out;
 }
 
+namespace {
+Smooth smoothed3d(const OutputSet& o, const std::string& name, const std::string& component, double sigma);
+}
+
 Plane map_plane(const OutputSet& o, const std::string& name, int axis, int64_t index, const std::string& component,
                 const std::string& gradient, double smooth_sigma, bool smooth3d, std::optional<bool> wrap) {
     if (smooth3d && smooth_sigma > 0 && smooth3d_kind(o, name, gradient).empty()) {
         if (!smoothed3d_kept(o, name, component, smooth_sigma)) {
-            const std::string why = smooth3d_why(o, name, gradient);
+            const std::string why = smooth3d_why(o, name, gradient, false, smooth_sigma);
             if (!why.empty())
                 throw Smooth3DRefused("Not smoothed in 3D: " + why + ". Untick 3D beside Smoothing to see the map.");
         }
-        const auto cube = smoothed3d_cube(o, name, component, smooth_sigma);
         const int64_t n = o.n;
         if (axis < 0 || axis > 2 || index < 0 || index >= n)
             throw std::runtime_error("plane " + std::to_string(index) + " outside 0.." + std::to_string(n - 1));
+        const Smooth cube = smoothed3d(o, name, component, smooth_sigma);
         Plane p = make_plane(n, n);
-        plane_of_cube(cube->data(), n, axis, index, 1.0, p.v);
+        if (cube->none) std::fill(p.v.begin(), p.v.end(), std::numeric_limits<double>::quiet_NaN());
+        else if (cube->half) cube->half->plane(axis, index, p.v);
+        else plane_of_cube(cube->full.data(), n, axis, index, 1.0, p.v);
         return p;
     }
     Plane p = slice(o, name, axis, index, component, gradient);
@@ -3043,7 +3074,7 @@ namespace {
 // same to 10^-13; the transforms' time does not grow with the width: with NEON the sums are the faster way up to seven
 // cells, else up to a few. false: not such a width, or a cell that is not finite (the transforms spread it over the
 // whole cube at every width)
-bool gauss3d_direct(float* v, int64_t n0, int64_t n1, int64_t n2, double sigma, bool wrap) {
+bool gauss3d_direct(float* v, int64_t n0, int64_t n1, int64_t n2, double sigma, bool wrap, double least = 2.5) {
     const int R = int(std::ceil(sigma * std::sqrt(2.0 * std::log(1e15))));
     const char* env = std::getenv("LAMINA_DIRECT_SMOOTH");            // (checks: 0 never, else up to this many cells)
 #ifdef __aarch64__
@@ -3052,7 +3083,7 @@ bool gauss3d_direct(float* v, int64_t n0, int64_t n1, int64_t n2, double sigma, 
     constexpr double kMost = 3.5;
 #endif
     const double most = env && *env ? std::atof(env) : kMost;
-    if (!(sigma >= 2.5) || sigma > most || 2 * R + 1 > (wrap ? 1 : 2) * std::min({n0, n1, n2})) return false;
+    if (!(sigma >= least) || sigma > (least < 2.5 ? std::max(most, 2.5) : most) || 2 * R + 1 > (wrap ? 1 : 2) * std::min({n0, n1, n2})) return false;
     std::atomic<bool> finite{true};
     parallel_for(n0, 1, [&](int64_t i) {
         const float* p = v + i * n1 * n2;
@@ -3109,9 +3140,9 @@ bool gauss3d_direct(float* v, int64_t n0, int64_t n1, int64_t n2, double sigma, 
 }
 }  // namespace
 
-void gauss3d(std::vector<float>& cube, int64_t n0, int64_t n1, int64_t n2, double sigma, bool wrap) {
+void gauss3d(float* v, int64_t n0, int64_t n1, int64_t n2, double sigma, bool wrap) {
     if (!(sigma > 0) || n0 < 1 || n1 < 1 || n2 < 1) return;
-    if (gauss3d_direct(cube.data(), n0, n1, n2, sigma, wrap)) return;
+    if (gauss3d_direct(v, n0, n1, n2, sigma, wrap)) return;
     using Filter = LineFilter<double>;
     constexpr int64_t P = Filter::P;
     // a line of m values; mirrored (an open box) it is transformed as m values and their mirror image: 2m. Double
@@ -3127,7 +3158,6 @@ void gauss3d(std::vector<float>& cube, int64_t n0, int64_t n1, int64_t n2, doubl
         return Filter(M, g);
     };
     const Filter f0 = filter_of(n0), f1 = filter_of(n1), f2 = filter_of(n2);
-    float* const v = cube.data();
     // 'lines' lines of m values side by side (line l at base + l, its values 'stride' apart), P at a time
     auto across = [&](const Filter& f, double* x, double* work, float* base, int64_t m, int64_t stride, int64_t lines) {
         const int64_t M = f.size();
@@ -3184,6 +3214,11 @@ void gauss3d(std::vector<float>& cube, int64_t n0, int64_t n1, int64_t n2, doubl
     });
 }
 
+void gauss3d_corners(float* v, int64_t n, double sigma, bool wrap) {
+    if (sigma < 2.5 && gauss3d_direct(v, n, n, n, sigma, wrap, 0.5)) return;
+    gauss3d(v, n, n, n, sigma, wrap);
+}
+
 std::string smooth3d_kind(const OutputSet& o, const std::string& name, const std::string& gradient, bool hires) {
     const auto derived = o.derived_fields();
     const bool is_derived =
@@ -3210,23 +3245,36 @@ std::string smooth3d_kind(const OutputSet& o, const std::string& name, const std
     return "";
 }
 
-double smooth3d_need(const OutputSet& o, const std::string& name) {
+namespace {
+// is a Gaussian of sigma cells made through half the cells a side (LAMINA_HALF_SMOOTH=0: never)
+bool half_smooths(const OutputSet& o, double sigma) {
+    const char* env = std::getenv("LAMINA_HALF_SMOOTH");
+    return !(env && std::string(env) == "0") && HalfSmoothed::fits(o.n, sigma);
+}
+}  // namespace
+
+double smooth3d_need(const OutputSet& o, const std::string& name, double sigma) {
     const FieldFile* f = o.file(name);
     if (!f) return 0.0;
+    if (half_smooths(o, sigma)) {                 // (and a layer of the file on each thread)
+        const double layer = cube_kept(f->path) || (f->ncomp == 1 && o.bytes == 4) ? 0.0 : double(o.n) * double(o.n) * f->ncomp * o.bytes;
+        return HalfSmoothed::need(o.n, omp_get_max_threads()) + omp_get_max_threads() * layer + 2 * kSmooth3dChunk;
+    }
     const double cells = double(o.n) * double(o.n) * double(o.n);
     const double raw = cube_kept(f->path) ? 0.0 : cells * f->ncomp * o.bytes;
     const double values = (f->ncomp > 1 || is_curl_field(name) || o.bytes > 4) ? 8.0 * cells : 0.0;
     return raw + values + 4.0 * cells + 2 * kSmooth3dChunk;
 }
 
-std::string smooth3d_why(const OutputSet& o, const std::string& name, const std::string& gradient, bool hires) {
+std::string smooth3d_why(const OutputSet& o, const std::string& name, const std::string& gradient, bool hires, double sigma) {
     const std::string why = smooth3d_kind(o, name, gradient, hires);
     if (!why.empty()) return why;
-    if (4.0 * double(o.n) * double(o.n) * double(o.n) > double(budget_now()))
+    if ((half_smooths(o, sigma) ? double(HalfSmoothed::kept_bytes(o.n)) : 4.0 * double(o.n) * double(o.n) * double(o.n)) >
+        double(budget_now()))
         return g_capped ? "while a job runs Explore keeps no cube this large, so every layer would be smoothed again"
                         : "the smoothed cube is larger than the memory Explore keeps for grids, so every layer would be "
                           "smoothed again";
-    const double need = smooth3d_need(o, name);
+    const double need = smooth3d_need(o, name, sigma);
     if (need > 0) {
         const double free_b = available_memory_bytes();
         if (free_b > 0 && need / 1e9 > free_b / 1e9 - kSmooth3dHeadroomGB) {
@@ -3259,33 +3307,66 @@ bool smoothed3d_kept(const OutputSet& o, const std::string& name, const std::str
     return std::any_of(g_smooth.begin(), g_smooth.end(), [&](const auto& e) { return e.first == *key; });
 }
 
-std::shared_ptr<const std::vector<float>> smoothed3d_cube(const OutputSet& o, const std::string& name,
-                                                          const std::string& component, double sigma) {
-    const FieldFile* f = o.file(name);
-    const auto key = smooth_key(o, name, component, sigma);
-    if (!f || !key) throw std::runtime_error((f ? f->path : name) + " cannot be read");
-    {
-        std::lock_guard<std::mutex> l(g_lock);
-        for (auto it = g_smooth.begin(); it != g_smooth.end(); ++it)
-            if (it->first == *key) {
-                g_smooth.splice(g_smooth.end(), g_smooth, it);
-                return g_smooth.back().second;
-            }
-    }
-    const int64_t n = o.n, cells = n * n * n, nbytes = cells * f->ncomp * o.bytes;
-    Bytes raw = cached_cube(f->path, nbytes, std::nullopt);
-    if (!raw) raw = std::make_shared<const CubeBytes>(read_bytes(f->path, 0, nbytes));
-    auto cube = std::make_shared<std::vector<float>>(static_cast<size_t>(cells));
+namespace {
+// the smoothed cube through half the cells a side, an x-layer at a time from the grid in memory or its file (never the
+// whole grid beside it); null when a cell is no finite number
+std::shared_ptr<const HalfSmoothed> half_smoothed(const OutputSet& o, const std::string& name, const std::string& component,
+                                                  double sigma, const FieldFile& f) {
+    const int64_t n = o.n, values = n * n * f.ncomp, bytes = values * o.bytes;
+    const Bytes kept = kept_cube(f.path);
+    std::optional<ReadFd> file;
+    if (!kept) file.emplace(f.path);
+    const bool plain = f.ncomp == 1 && !is_curl_field(name);
+    auto half = HalfSmoothed::make(n, sigma, o.wraps(), plain ? o.velocity_factor(name) : 1.0,
+                                   [&](int64_t i, std::vector<float>& own, std::vector<char>& raw) -> const float* {
+        const char* src = kept ? kept->data() + i * bytes : nullptr;
+        if (plain && o.bytes == 4) {
+            if (src) return reinterpret_cast<const float*>(src);
+            own.resize(size_t(n * n));
+            file->read(reinterpret_cast<char*>(own.data()), bytes, i * bytes);
+            return own.data();
+        }
+        if (!src) {
+            raw.resize(size_t(bytes));
+            file->read(raw.data(), bytes, i * bytes);
+            src = raw.data();
+        }
+        own.resize(size_t(n * n));
+        if (plain) {
+            for (int64_t k = 0; k < n * n; k++) own[size_t(k)] = float(value_at(src, k, o.bytes));
+            return own.data();
+        }
+        const int64_t chunk = int64_t(1) << 15;
+        for (int64_t s = 0; s < n * n; s += chunk) {        // a vector's or tensor's component: the map's values first
+            const int64_t k = std::min(chunk, n * n - s);
+            std::vector<double> part(size_t(k * f.ncomp));
+            for (int64_t q = 0; q < k * f.ncomp; q++) part[size_t(q)] = value_at(src, s * f.ncomp + q, o.bytes);
+            const auto vals = component_values(o, name, part, k, component);
+            for (int64_t q = 0; q < k; q++) own[size_t(s + q)] = float(vals[size_t(q)]);
+        }
+        return own.data();
+    });
+    check_lost(f.path, kept);
+    return half;
+}
+
+// ... or every cell of it: the whole grid in memory
+std::vector<float> full_smoothed(const OutputSet& o, const std::string& name, const std::string& component, double sigma,
+                                 const FieldFile& f) {
+    const int64_t n = o.n, cells = n * n * n, nbytes = cells * f.ncomp * o.bytes;
+    Bytes raw = cached_cube(f.path, nbytes, std::nullopt);
+    if (!raw) raw = std::make_shared<const CubeBytes>(read_bytes(f.path, 0, nbytes));
+    std::vector<float> cube(static_cast<size_t>(cells));
     // (the whole-grid conversions on every core, a plane or a chunk each: 1.5-3.5 s of a velocity's first 3D-smoothed
     // 1024^3 map on one thread before; each value is made as before, so the same cube)
-    float* const dst = cube->data();
+    float* const dst = cube.data();
     const char* const src = raw->data();
-    if (f->ncomp == 1 && !is_curl_field(name)) {
+    if (f.ncomp == 1 && !is_curl_field(name)) {
         const int64_t per = n * n;
         parallel_for(n, 4, [&](int64_t p) {
             for (int64_t i = p * per; i < (p + 1) * per; i++) dst[i] = float(value_at(src, i, o.bytes));
         });
-        gauss3d(*cube, n, n, n, sigma, o.wraps());
+        gauss3d(cube, n, n, n, sigma, o.wraps());
         const double factor = o.velocity_factor(name);
         if (factor != 1.0) {
             const float ff = float(factor);
@@ -3297,16 +3378,35 @@ std::shared_ptr<const std::vector<float>> smoothed3d_cube(const OutputSet& o, co
         const int64_t chunk = int64_t(1) << 15;      // (each thread's own arrays: in its cache, not in smooth3d_need's count)
         parallel_for((cells + chunk - 1) / chunk, 1, [&](int64_t c) {
             const int64_t s = c * chunk, k = std::min(chunk, cells - s);
-            std::vector<double> part(size_t(k * f->ncomp));
-            for (int64_t i = 0; i < k * f->ncomp; i++) part[size_t(i)] = value_at(src, s * f->ncomp + i, o.bytes);
+            std::vector<double> part(size_t(k * f.ncomp));
+            for (int64_t i = 0; i < k * f.ncomp; i++) part[size_t(i)] = value_at(src, s * f.ncomp + i, o.bytes);
             const auto vals = component_values(o, name, part, k, component);
             for (int64_t i = 0; i < k; i++) dst[s + i] = float(vals[size_t(i)]);
         });
         raw.reset();
-        gauss3d(*cube, n, n, n, sigma, o.wraps());
+        gauss3d(cube, n, n, n, sigma, o.wraps());
     }
-    std::shared_ptr<const std::vector<float>> out = cube;
-    const int64_t bytes = cells * int64_t(sizeof(float));
+    return cube;
+}
+
+// the whole cube of a field's component in the map's units, smoothed in 3D, kept within the budget
+Smooth smoothed3d(const OutputSet& o, const std::string& name, const std::string& component, double sigma) {
+    const FieldFile* f = o.file(name);
+    const auto key = smooth_key(o, name, component, sigma);
+    if (!f || !key) throw std::runtime_error((f ? f->path : name) + " cannot be read");
+    {
+        std::lock_guard<std::mutex> l(g_lock);
+        for (auto it = g_smooth.begin(); it != g_smooth.end(); ++it)
+            if (it->first == *key) {
+                g_smooth.splice(g_smooth.end(), g_smooth, it);
+                return g_smooth.back().second;
+            }
+    }
+    auto out = std::make_shared<Smooth3d>();
+    out->n = o.n;
+    if (half_smooths(o, sigma)) out->half = half_smoothed(o, name, component, sigma, *f), out->none = !out->half;
+    else out->full = full_smoothed(o, name, component, sigma, *f);
+    const int64_t bytes = int64_t(out->size() * sizeof(float));
     std::lock_guard<std::mutex> l(g_lock);
     g_smooth.remove_if([&](const auto& e) { return e.first.file.path == key->file.path && !(e.first.file == key->file); });
     if (bytes <= budget_now()) {
@@ -3315,6 +3415,7 @@ std::shared_ptr<const std::vector<float>> smoothed3d_cube(const OutputSet& o, co
     }
     return out;
 }
+}  // namespace
 
 // ------------------------------------------------------------------------------------------------ full loads
 namespace {

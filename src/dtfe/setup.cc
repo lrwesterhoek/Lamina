@@ -100,6 +100,10 @@ bool psInMemoryPlan(User_options const &userOptions, size_t const N, PSMemoryPla
 #endif
 
 
+#if defined(PHASE_SPACE) && NO_DIM==3
+static size_t psStackPartitions(size_t const N);   // (dtfe/ps_stack_run.cc)
+#endif
+
 // Common DTFE setup: optional random/subsampled particles, consistency checks, velocity-derivative
 // selection, and region/partition extraction. Mutates userOptions (averageDensity, region).
 DTFE_State DTFE_setup(vector<Particle_data> *allParticles,
@@ -241,7 +245,26 @@ DTFE_State DTFE_setup(vector<Particle_data> *allParticles,
 #else
     bool const latticeRun = false;
 #endif
-    if ( not latticeRun )
+#if defined(PHASE_SPACE) && NO_DIM==3
+    bool const stackRun = not userOptions.psStackFile.empty();
+    if ( stackRun )   // (it plans its own memory: dtfe/ps_stack_run.cc)
+    {
+        userOptions.partition.assign( size_t(NO_DIM), psStackPartitions( nParticles ) );
+        userOptions.partitionOn = userOptions.partitionGiven = true;
+        userOptions.partNo = -1;
+    }
+#else
+    bool const stackRun = userOptions.stdSweep;   // (standard DTFE's sweep plans its own memory too)
+#if NO_DIM==3 && !defined(PHASE_SPACE)
+    if ( stackRun and userOptions.autoTuneReport )
+    {
+        std::printf( "%s\n", stdSweepPlan( userOptions, nParticles ).line().c_str() );
+        std::fflush( stdout );
+        std::exit( 0 );
+    }
+#endif
+#endif
+    if ( not latticeRun and not stackRun )
     {
         bool gpuActive = false;
 #if defined(PS_GPU)

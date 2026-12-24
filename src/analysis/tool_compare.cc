@@ -7,16 +7,17 @@
 // '--prefix-a' is the reference (sampled), '--prefix-b' the candidate (exact). The numbers are those of the Python
 // tool this replaced (compare_deposits.py): numpy's pairwise sums, linear-interpolation percentiles.
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstdio>
-#include <functional>
 #include <iostream>
 #include <string>
 #include <vector>
 
 #include "cli.h"
 #include "fieldset.h"
-#include "numpy_ops.h"
+#include "order_stats.h"
+#include "pairwise_omp.h"
 #include "tools.h"
 #include "util.h"
 
@@ -26,59 +27,45 @@ namespace {
 
 constexpr double kEmpty = 1e-12;   // a cell at or below this is empty: the tessellation is space-filling
 
-// numpy's pairwise sum of value(i), i < n, without the array.
-double pairwise(const std::function<double(int64_t)>& value, int64_t lo, int64_t n) {
-    if (n < 8) {
-        double r = 0;
-        for (int64_t i = 0; i < n; i++) r += value(lo + i);
-        return r;
-    }
-    if (n <= 128) {
-        double r[8];
-        for (int j = 0; j < 8; j++) r[j] = value(lo + j);
-        int64_t i = 8;
-        for (; i < n - (n % 8); i += 8)
-            for (int j = 0; j < 8; j++) r[j] += value(lo + i + j);
-        double res = ((r[0] + r[1]) + (r[2] + r[3])) + ((r[4] + r[5]) + (r[6] + r[7]));
-        for (; i < n; i++) res += value(lo + i);
-        return res;
-    }
-    int64_t n2 = n / 2;
-    n2 -= n2 % 8;
-    return pairwise(value, lo, n2) + pairwise(value, lo + n2, n - n2);
-}
-
 // (T float or double: a float32 grid's values widened to double one by one, the same numbers as from a double copy)
 template <class T>
 double mean_of(const std::vector<T>& v) {
-    return v.empty() ? NAN : pairwise_sum<T, double>(v.data(), int64_t(v.size())) / double(v.size());
+    const int64_t n = int64_t(v.size());
+    return n ? pairwise_parallel<double>([&](int64_t i) { return double(v[size_t(i)]); }, n) / double(n) : NAN;
 }
 double std_of(const std::vector<double>& v) {
     const double m = mean_of(v);
-    return std::sqrt(pairwise([&](int64_t i) { const double d = v[size_t(i)] - m; return d * d; }, 0,
-                              int64_t(v.size())) / double(v.size()));
+    auto square = [&](int64_t i) {
+        const double d = v[size_t(i)] - m;
+        return d * d;
+    };
+    return std::sqrt(pairwise_parallel<double>(square, int64_t(v.size())) / double(v.size()));
+}
+
+// The values f(i) of the i < n that take(i) holds for, in order.
+template <class Take, class F>
+std::vector<double> where(int64_t n, const Take& take, const F& f) {
+    constexpr int64_t kBlock = int64_t(1) << 18;
+    const int64_t blocks = (n + kBlock - 1) / kBlock;
+    std::vector<int64_t> at(size_t(blocks) + 1, 0);
+#pragma omp parallel for schedule(static)
+    for (int64_t b = 0; b < blocks; b++)
+        for (int64_t i = b * kBlock; i < std::min(n, (b + 1) * kBlock); i++) at[size_t(b) + 1] += bool(take(i));
+    for (int64_t b = 0; b < blocks; b++) at[size_t(b) + 1] += at[size_t(b)];
+    std::vector<double> out(size_t(at.back()));
+#pragma omp parallel for schedule(static)
+    for (int64_t b = 0; b < blocks; b++) {
+        int64_t to = at[size_t(b)];
+        for (int64_t i = b * kBlock; i < std::min(n, (b + 1) * kBlock); i++)
+            if (take(i)) out[size_t(to++)] = double(f(i));
+    }
+    return out;
 }
 
 // The k-th smallest value (k < v.size()), v reordered.
 double kth(std::vector<double>& v, size_t k) {
     std::nth_element(v.begin(), v.begin() + std::ptrdiff_t(k), v.end());
     return v[k];
-}
-// numpy's percentile (linear), several q at once; v reordered.
-std::vector<double> percentiles(std::vector<double>& v, const std::vector<double>& qs) {
-    std::vector<double> out;
-    const double n1 = double(v.size() - 1);
-    for (double q : qs) {
-        const double vi = (q / 100.0) * n1;
-        const size_t lo = size_t(std::floor(vi));
-        const double t = vi - double(lo);
-        const double a = kth(v, lo);
-        double b = a;
-        if (lo + 1 < v.size()) b = *std::min_element(v.begin() + std::ptrdiff_t(lo) + 1, v.end());
-        const double diff = b - a;
-        out.push_back(t >= 0.5 ? b - diff * (1.0 - t) : a + diff * t);   // numpy's _lerp
-    }
-    return out;
 }
 double median_of(std::vector<double> v) {
     const size_t n = v.size(), k = n / 2;
@@ -109,18 +96,32 @@ std::string pad_right(const std::string& s, size_t w) { return s.size() >= w ? s
 template <class T>
 void summarize(const std::string& name, const std::vector<T>& a, const std::vector<T>& b,
                const std::vector<char>* mask = nullptr) {
-    std::vector<double> r;
-    for (size_t i = 0; i < a.size(); i++) {
-        if (mask && !(*mask)[i]) continue;
-        const double ai = double(a[i]), bi = double(b[i]);
-        if (std::fabs(ai) > kEmpty && std::fabs(bi) > kEmpty) r.push_back(std::fabs(bi - ai) / std::fabs(ai));
-    }
-    if (r.empty()) {
+    auto value = [&](int64_t i, double& r) {
+        if (mask && !(*mask)[size_t(i)]) return false;
+        const double ai = double(a[size_t(i)]), bi = double(b[size_t(i)]);
+        if (!(std::fabs(ai) > kEmpty && std::fabs(bi) > kEmpty)) return false;
+        r = std::fabs(bi - ai) / std::fabs(ai);
+        return true;
+    };
+    const OrderStatistics<double, decltype(value)> r(int64_t(a.size()), value);
+    if (!r.size()) {
         std::cout << "  " << pad_right(name, 22) << " (no cells in mask)" << std::endl;
         return;
     }
-    const double mx = *std::max_element(r.begin(), r.end());
-    const auto p = percentiles(r, {50, 90, 99});
+    double p[3], place[3];                                // numpy's percentile (linear)
+    std::vector<int64_t> ks{r.size() - 1};
+    for (int k = 0; k < 3; k++) {
+        place[k] = (std::array<double, 3>{50, 90, 99}[size_t(k)] / 100.0) * double(r.size() - 1);
+        ks.push_back(int64_t(std::floor(place[k])));
+    }
+    const std::vector<std::array<double, 2>> v = r.at(ks);
+    const double mx = v[0][0];
+    for (int k = 0; k < 3; k++) {
+        const double t = place[k] - std::floor(place[k]);
+        const auto [x, y] = v[size_t(k) + 1];
+        const double diff = y - x;
+        p[k] = t >= 0.5 ? y - diff * (1.0 - t) : x + diff * t;   // numpy's _lerp
+    }
     std::cout << "  " << pad_right(name, 22) << " median " << fmt("%8.2e", p[0]) << "   p90 " << fmt("%8.2e", p[1])
               << "   p99 " << fmt("%8.2e", p[2]) << "   max " << fmt("%8.2e", mx) << std::endl;
 }
@@ -128,17 +129,18 @@ void summarize(const std::string& name, const std::vector<T>& a, const std::vect
 // mean |neighbour difference| along one axis of an n^3 grid (numpy's np.abs(np.diff(d, axis)).mean())
 template <class T>
 double diff_mean(const std::vector<T>& d, int64_t n, int axis) {
-    const int64_t m = n - 1;
-    int64_t dims[3] = {n, n, n};
-    dims[axis] = m;
-    const int64_t total = dims[0] * dims[1] * dims[2];
-    const int64_t step = axis == 0 ? n * n : axis == 1 ? n : 1;
-    auto value = [&](int64_t k) {
-        const int64_t i = k / (dims[1] * dims[2]), j = (k / dims[2]) % dims[1], l = k % dims[2];
-        const int64_t at = (i * n + j) * n + l;
-        return std::fabs(double(d[size_t(at + step)]) - double(d[size_t(at)]));
+    if (n < 2) return 0;
+    const int64_t total = (n - 1) * n * n, step = axis == 0 ? n * n : axis == 1 ? n : 1;
+    // the k-th difference's cell: k, and past every run of n - 1 lines (cells) one more line (cell); the division by the
+    // run's length as a product (k times the length is far below 2^64)
+    const uint64_t run = axis == 0 ? uint64_t(total) + 1 : uint64_t((n - 1) * step), inverse = run > 1 ? ~uint64_t(0) / run + 1 : 0;
+    const T* const v = d.data();
+    auto value = [=](int64_t k) {
+        const int64_t lines = run > 1 ? int64_t((static_cast<unsigned __int128>(inverse) * uint64_t(k)) >> 64) : k;
+        const int64_t at = axis == 0 ? k : k + step * lines;
+        return std::fabs(double(v[at + step]) - double(v[at]));
     };
-    return pairwise(value, 0, total) / double(total);
+    return pairwise_parallel<double>(value, total) / double(total);
 }
 
 }  // namespace
@@ -194,14 +196,14 @@ int run_compare(int argc, char** argv) {
                       << fmt("%.2e", std::fabs(mb - ma)) << "\n" << std::endl;
 
             int64_t za = 0, zb = 0;
-            std::vector<double> b_where_a_empty, a_where_b_empty;
-            for (size_t i = 0; i < da.size(); i++) {
-                const bool ea = da[i] <= kEmpty, eb = db[i] <= kEmpty;
-                za += ea;
-                zb += eb;
-                if (ea && !eb) b_where_a_empty.push_back(db[i]);
-                if (eb && !ea) a_where_b_empty.push_back(da[i]);
-            }
+            const int64_t cells = int64_t(da.size());
+            auto empty = [](const std::vector<T>& d, int64_t i) { return d[size_t(i)] <= kEmpty; };
+#pragma omp parallel for schedule(static) reduction(+ : za, zb)
+            for (int64_t i = 0; i < cells; i++) za += empty(da, i), zb += empty(db, i);
+            const std::vector<double> b_where_a_empty = where(cells, [&](int64_t i) { return empty(da, i) && !empty(db, i); },
+                                                              [&](int64_t i) { return db[size_t(i)]; });
+            const std::vector<double> a_where_b_empty = where(cells, [&](int64_t i) { return empty(db, i) && !empty(da, i); },
+                                                              [&](int64_t i) { return da[size_t(i)]; });
             std::cout << "EMPTY CELLS (rho <= 1e-12) -- a space-filling tessellation admits none\n"
                       << "  A " << pad_left(thousands(za), 12) << " (" << fmt("%6.3f", 100.0 * double(za) / size)
                       << "%)      B " << pad_left(thousands(zb), 12) << " (" << fmt("%6.3f", 100.0 * double(zb) / size) << "%)"
@@ -216,7 +218,9 @@ int run_compare(int argc, char** argv) {
 
             std::vector<char> voids(da.size()), shell(da.size()), over(da.size());
             int64_t nvoid = 0;
-            for (size_t i = 0; i < da.size(); i++) {
+#pragma omp parallel for schedule(static) reduction(+ : nvoid)
+            for (int64_t c = 0; c < cells; c++) {
+                const size_t i = size_t(c);
                 voids[i] = da[i] < void_cut;
                 nvoid += voids[i];
                 shell[i] = da[i] > 0.8 && da[i] < 1.25;
@@ -236,9 +240,10 @@ int run_compare(int argc, char** argv) {
                       << pad_left("B/A", 8) << std::endl;
             for (double t : {0.05, 0.1, 0.2, 0.3, 0.5}) {
                 int64_t ca = 0, cb = 0;
-                for (size_t i = 0; i < da.size(); i++) {
-                    ca += da[i] < t;
-                    cb += db[i] < t;
+#pragma omp parallel for schedule(static) reduction(+ : ca, cb)
+                for (int64_t i = 0; i < cells; i++) {
+                    ca += da[size_t(i)] < t;
+                    cb += db[size_t(i)] < t;
                 }
                 const double fa_ = double(ca) / size, fb_ = double(cb) / size;
                 const double ratio = fa_ > 0 ? fb_ / fa_ : NAN;
@@ -250,13 +255,9 @@ int run_compare(int argc, char** argv) {
             std::cout << "SMOOTHNESS (sampling noise shows up as cell-to-cell scatter)" << std::endl;
             for (const auto& [tag, d] : {std::pair<std::string, const std::vector<T>*>{"A", &da}, {"B", &db}}) {
                 const double lap = diff_mean(*d, n, 0) + diff_mean(*d, n, 1) + diff_mean(*d, n, 2);
-                std::vector<double> vm;
-                if (nvoid) {
-                    for (size_t i = 0; i < d->size(); i++)
-                        if (voids[i]) vm.push_back((*d)[i]);
-                } else {
-                    vm.assign(d->begin(), d->end());
-                }
+                const std::vector<T>& grid = *d;
+                const std::vector<double> vm = where(cells, [&](int64_t i) { return !nvoid || voids[size_t(i)]; },
+                                                     [&](int64_t i) { return grid[size_t(i)]; });
                 std::cout << "  " << tag << ": mean |neighbour difference| " << fmt("%.5f", lap / 3.0)
                           << "   void-interior scatter (std/mean) " << fmt("%.5f", std_of(vm) / std::max(mean_of(vm), 1e-30))
                           << std::endl;

@@ -18,6 +18,7 @@
 #include "critical.h"
 #include "grid_input.h"
 #include "ndfilter.h"
+#include "smooth3d.h"
 #include "spectral.h"
 #include "tools.h"
 #include "util.h"
@@ -73,7 +74,7 @@ int run_critical(int argc, char** argv) {
         ("footprint", po::value(&footprint), "the box of the extrema rule (cells; default: the void catalogue's)")
         ("gradient-threshold", po::value(&grad_threshold), "thesis: a saddle's gradient, as a fraction of the largest")
         ("python", po::bool_switch(&python), "thesis: float32 spectral derivatives, as the Python pipeline")
-        ("no-persistence", po::bool_switch(&no_persistence), "morse: skip the persistence (4 bytes per cell)")
+        ("no-persistence", po::bool_switch(&no_persistence), "morse: skip the persistence")
         ("estimator", po::value(&estimator), "ps | dtfe for a snapshot folder (default: PS-DTFE when present)")
         ("box", po::value(&box_mpc), "a cubic box from 0 to this many Mpc, when the output does not say")
         ("cache-dir", po::value(&cache_dir), "keep the result here and reuse it while the grid and settings match")
@@ -141,10 +142,10 @@ int run_critical(int argc, char** argv) {
             fmt_g(sigma, 4) + " cells = " + fmt_g(sigma_mpc, 4) + " Mpc, " + method);
         StageClock clock;
         // progress lines for the app ('lamina critical: progress 0.42 smooth'): each step's share of the whole,
-        // measured on 512^3 and 1024^3 grids (the Mac's and the cloud's), the steps done so far summed
+        // measured on 512^3 grids, the steps done so far summed
         const std::vector<std::pair<std::string, double>> share = {
-            {"read", 0.14}, {"smooth", 0.27}, {"classify", 0.06}, {"polish", 0.005}, {"minima pairs", 0.24},
-            {"maxima pairs", 0.24}, {"boxes", 0.01}, {"split", 0.005}, {"write", 0.03}};
+            {"read", 0.28}, {"smooth", 0.45}, {"classify", 0.13}, {"polish", 0.01}, {"minima pairs", 0.01},
+            {"maxima pairs", 0.01}, {"boxes", 0.02}, {"split", 0.05}, {"write", 0.04}};
         const auto t_start = std::chrono::steady_clock::now();
         auto progress = [&](const char* step) {
             double f = 0;
@@ -162,7 +163,7 @@ int run_critical(int argc, char** argv) {
             g = read_density(in, 1);
             progress("read");
             const float rho_mean = density_contrast_inplace(g);
-            gaussian_filter(g, sigma, periodic ? Edge::wrap : Edge::reflect);
+            gaussian_smooth(g, sigma, periodic ? Edge::wrap : Edge::reflect);
             if (field == "potential") {
                 SpectrumD spec(g);
                 g.release();
@@ -172,7 +173,7 @@ int run_critical(int argc, char** argv) {
             g = read_field(in, field, 1);
             if (g.n0 == 0) return say("lamina critical: " + in.root + " has no " + field + " grid"), 1;
             progress("read");
-            gaussian_filter(g, sigma, periodic ? Edge::wrap : Edge::reflect);
+            gaussian_smooth(g, sigma, periodic ? Edge::wrap : Edge::reflect);
         }
         clock.mark("smooth");
         progress("smooth");

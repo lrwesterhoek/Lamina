@@ -60,7 +60,8 @@ constexpr double kSurviveFrac = 0.5;      // the shared fraction that makes a de
 constexpr double kSplitFrac = 0.25;       // the fraction each of >= 2 descendants needs for a split
 constexpr double kFateMaxSigma = 15.0;    // membership spheres capped at this many smoothing lengths
 constexpr int64_t kDenseMax = 50'000'000; // link counts in a dense table up to this many (progenitor, descendant) cells
-constexpr int64_t kThreadDenseMax = 1'000'000;   // ... one per thread up to this many
+constexpr int64_t kThreadDenseMax = 4'000'000;   // ... one per thread up to this many
+constexpr int64_t kBlock = 1 << 16;       // particles a thread takes at a time
 const std::vector<std::string> kClasses{"survive", "merge", "split", "vanish", "unresolved"};
 enum : int8_t { kSurvive = 0, kMerge = 1, kSplit = 2, kVanish = 3, kUnresolved = 4 };
 const char* kLinkFormat = "lamina-fate-link-1";
@@ -73,6 +74,7 @@ const double kHalfBox = 0.5 * kFullBox;
 
 // np.mod(x, 1.0) (npy_divmod's remainder)
 inline double np_mod1(double x) {
+    if (x >= 0.0 && x < 1.0) return x + 0.0;    // (-0.0 becomes 0.0, as below)
     double m = std::fmod(x, 1.0);
     if (m != 0.0) {
         if (m < 0.0) m += 1.0;
@@ -108,15 +110,36 @@ struct ParticleFile {
             throw std::runtime_error(p + ": PartType1/Coordinates is not (" + std::to_string(n) + ", 3)");
         if (!(box > 0)) throw std::runtime_error(p + ": Header BoxSize is not positive");
     }
-    // particles lo .. lo + cnt: ids, and their positions as fractions of the box (np.mod 1) in frac (cnt x 3)
-    void read(int64_t lo, int64_t cnt, std::vector<uint64_t>& id, std::vector<double>& frac) const {
-        id.resize(size_t(cnt));
-        frac.resize(size_t(cnt) * 3);
-        h5::read_rows(ids, hsize_t(lo), hsize_t(cnt), H5T_NATIVE_UINT64, id.data());
-        h5::read_rows(pos, hsize_t(lo), hsize_t(cnt), H5T_NATIVE_DOUBLE, frac.data());
-        for (double& v : frac) v = np_mod1(v / box);
+    // particles lo .. lo + cnt
+    void read(int64_t lo, int64_t cnt, struct ParticleChunk& c) const;
+};
+
+// Some particles as read: their ids and positions (float32 positions kept so, the file's own bytes; else doubles).
+struct ParticleChunk {
+    std::vector<uint64_t> ids;
+    std::vector<float> x4;
+    std::vector<double> x8;
+    double box = 1;
+    // particle p's position as fractions of the box (np.mod 1)
+    void frac(int64_t p, double* f) const {
+        const size_t q = size_t(p) * 3;
+        for (size_t a = 0; a < 3; a++) f[a] = np_mod1((x4.empty() ? x8[q + a] : double(x4[q + a])) / box);
     }
 };
+
+void ParticleFile::read(int64_t lo, int64_t cnt, ParticleChunk& c) const {
+    c.box = box;
+    c.ids.resize(size_t(cnt));
+    h5::read_rows(ids, hsize_t(lo), hsize_t(cnt), H5T_NATIVE_UINT64, c.ids.data());
+    const h5::Id type = h5::type_of(pos);
+    if (h5::is_float(type) && h5::type_size(type) == 4) {
+        c.x4.resize(size_t(cnt) * 3);
+        h5::read_rows(pos, hsize_t(lo), hsize_t(cnt), H5T_NATIVE_FLOAT, c.x4.data());
+    } else {
+        c.x8.resize(size_t(cnt) * 3);
+        h5::read_rows(pos, hsize_t(lo), hsize_t(cnt), H5T_NATIVE_DOUBLE, c.x8.data());
+    }
+}
 
 // ------------------------------------------------------------------ spheres and their cell lists
 struct Spheres {
@@ -126,8 +149,8 @@ struct Spheres {
 };
 
 // Which spheres can reach each of G^3 cells (the sphere, a hair wider than the box's wrap needs, meets the cell),
-// each cell's list in sphere order. G: cells about half the median radius wide, coarser while the lists would exceed
-// 64M entries.
+// each cell's list in sphere order: sphere v as v, or as ~v when the whole cell is inside it (no distance to work out).
+// G: cells about a quarter of the median radius wide, coarser while the lists would exceed 64M entries.
 struct SphereCells {
     int64_t G = 1;
     std::vector<int64_t> start;
@@ -135,10 +158,13 @@ struct SphereCells {
 
     static constexpr double kMargin = 1e-9;
 
-    // the cells along one axis a sphere at c of radius r can meet, with the distance from c to each (0 inside)
-    static void axis(double c, double r, int64_t G, std::vector<int64_t>& cell, std::vector<double>& dist) {
+    // the cells along one axis a sphere at c of radius r can meet, with the distance from c to each (0 inside) and to
+    // its far side
+    static void axis(double c, double r, int64_t G, std::vector<int64_t>& cell, std::vector<double>& dist,
+                     std::vector<double>& far) {
         cell.clear();
         dist.clear();
+        far.clear();
         const int64_t lo = int64_t(std::floor((c - r - kMargin) * double(G)));
         const int64_t hi = int64_t(std::floor((c + r + kMargin) * double(G)));
         const bool all = hi - lo + 1 >= G;
@@ -150,6 +176,7 @@ struct SphereCells {
             d = std::min(d, 1.0 - d);
             cell.push_back(w);
             dist.push_back(std::max(0.0, d - 0.5 / double(G)));
+            far.push_back(std::min(0.5, d + 0.5 / double(G)));
         }
     }
 
@@ -175,12 +202,12 @@ struct SphereCells {
         if (!rs.empty()) {
             std::nth_element(rs.begin(), rs.begin() + rs.size() / 2, rs.end());
             const double med = rs[rs.size() / 2];
-            G = std::clamp<int64_t>(int64_t(std::floor(2.0 / med)), 1, 128);
+            G = std::clamp<int64_t>(int64_t(std::floor(4.0 / med)), 1, 128);
             while (G > 4 && entries(s, G) > 64'000'000) G /= 2;
         }
         std::vector<int64_t> count(size_t(G * G * G) + 1, 0);
         std::vector<int64_t> cx, cy, cz;
-        std::vector<double> dx, dy, dz;
+        std::vector<double> dx, dy, dz, fx, fy, fz;
         std::vector<int64_t> fill;
         for (int pass = 0; pass < 2; pass++) {
             if (pass == 1) {
@@ -192,10 +219,11 @@ struct SphereCells {
             for (size_t v = 0; v < s.size(); v++) {
                 const double r = s.r[v];
                 if (!(r > 0)) continue;
-                axis(s.c[v][0], r, G, cx, dx);
-                axis(s.c[v][1], r, G, cy, dy);
-                axis(s.c[v][2], r, G, cz, dz);
+                axis(s.c[v][0], r, G, cx, dx, fx);
+                axis(s.c[v][1], r, G, cy, dy, fy);
+                axis(s.c[v][2], r, G, cz, dz, fz);
                 const double reach = (r + kMargin) * (r + kMargin);
+                const double whole = r > kMargin ? (r - kMargin) * (r - kMargin) : -1.0;
                 for (size_t i = 0; i < cx.size(); i++)
                     for (size_t j = 0; j < cy.size(); j++) {
                         const double dxy = dx[i] * dx[i] + dy[j] * dy[j];
@@ -204,7 +232,8 @@ struct SphereCells {
                             if (dxy + dz[k] * dz[k] > reach) continue;
                             const size_t cell = size_t((cx[i] * G + cy[j]) * G + cz[k]);
                             if (pass == 0) count[cell]++;
-                            else list[size_t(fill[cell]++)] = int32_t(v);
+                            else list[size_t(fill[cell]++)] =
+                                fx[i] * fx[i] + fy[j] * fy[j] + fz[k] * fz[k] <= whole ? ~int32_t(v) : int32_t(v);
                         }
                     }
             }
@@ -217,20 +246,76 @@ struct SphereCells {
     }
 };
 
-// One chunk's member pairs: chunk particle index and sphere, in particle order (then sphere order).
-struct ChunkPairs {
-    std::vector<int64_t> idx;
-    std::vector<int32_t> v;
-};
+// The values of 'parts' in ascending order (parts is emptied): spread into ranges of 'id', which rises with the value,
+// each range sorted by one thread.
+template <class K, class Id>
+void sort_parts(std::vector<std::vector<K>>& parts, std::vector<K>& out, const Id& id) {
+    const int64_t np = int64_t(parts.size());
+    size_t total = 0;
+    uint64_t lo = std::numeric_limits<uint64_t>::max(), hi = 0;
+#pragma omp parallel for schedule(dynamic) reduction(+ : total) reduction(min : lo) reduction(max : hi)
+    for (int64_t t = 0; t < np; t++) {
+        total += parts[size_t(t)].size();
+        for (const K& k : parts[size_t(t)]) lo = std::min(lo, uint64_t(id(k))), hi = std::max(hi, uint64_t(id(k)));
+    }
+    out.resize(total);
+    if (!total) return;
+    int shift = 0;
+    while (((hi - lo) >> shift) >= 4096) shift++;
+    const size_t nb = size_t((hi - lo) >> shift) + 1;
+    std::vector<std::vector<size_t>> at(size_t(np), std::vector<size_t>(nb, 0));
+#pragma omp parallel for schedule(dynamic)
+    for (int64_t t = 0; t < np; t++)
+        for (const K& k : parts[size_t(t)]) at[size_t(t)][size_t((id(k) - lo) >> shift)]++;
+    std::vector<size_t> start(nb + 1, 0);
+    size_t sum = 0;
+    for (size_t b = 0; b < nb; b++) {
+        start[b] = sum;
+        for (auto& a : at) {
+            const size_t n = a[b];
+            a[b] = sum;
+            sum += n;
+        }
+    }
+    start[nb] = sum;
+#pragma omp parallel for schedule(dynamic)
+    for (int64_t t = 0; t < np; t++) {
+        for (const K& k : parts[size_t(t)]) out[at[size_t(t)][size_t((id(k) - lo) >> shift)]++] = k;
+        std::vector<K>().swap(parts[size_t(t)]);
+    }
+#pragma omp parallel
+    {
+        std::vector<K> own;
+        std::vector<size_t> to;
+#pragma omp for schedule(dynamic)
+        for (int64_t b = 0; b < int64_t(nb); b++) {
+            K* const x = out.data() + start[size_t(b)];
+            const size_t n = start[size_t(b) + 1] - start[size_t(b)], ids = size_t(1) << std::min(shift, 40);
+            if (ids > 4 * n) {
+                std::sort(x, x + n);
+                continue;
+            }
+            // few ids for the values: placed by counting, then each id's own
+            const uint64_t mask = uint64_t(ids) - 1;
+            to.assign(ids + 1, 0);
+            for (size_t i = 0; i < n; i++) to[size_t((id(x[i]) - lo) & mask) + 1]++;
+            for (size_t i = 0; i < ids; i++) to[i + 1] += to[i];
+            own.assign(x, x + n);
+            for (const K& k : own) x[to[size_t((id(k) - lo) & mask)]++] = k;
+            for (size_t i = 0, a = 0; i < ids; a = to[i++])
+                if (to[i] - a > 1) std::sort(x + a, x + to[i]);
+        }
+    }
+}
 
-// lagrangian._pairs_of_chunk: the members (within the radius, periodic) of every sphere among the chunk's particles;
-// exclusive: each particle to the sphere whose centre is nearest in units of its radius, spheres from n_s on ranked
-// behind every one before (a pool's unfollowed minima behind its followed voids), one pair per ID.
-ChunkPairs chunk_pairs(const std::vector<uint64_t>& ids, const std::vector<double>& frac, const Spheres& s,
-                       const SphereCells& sc, bool exclusive, int64_t n_s) {
-    const int64_t m = int64_t(ids.size());
-    const int nt = omp_get_max_threads();
-    std::vector<ChunkPairs> part(static_cast<size_t>(nt));
+// The members (within the radius, periodic) of every sphere among a chunk's particles: use(thread, particle, spheres,
+// how many) for each particle inside any, its spheres ascending (lagrangian._pairs_of_chunk). Exclusive: each particle
+// to the sphere whose centre is nearest in units of its radius, spheres from n_s on ranked behind every one before (a
+// pool's unfollowed minima behind its followed voids), one pair per ID.
+template <class Use>
+void chunk_members(const ParticleChunk& pc, const Spheres& s, const SphereCells& sc, bool exclusive, int64_t n_s,
+                   const Use& use) {
+    const int64_t m = int64_t(pc.ids.size()), blocks = (m + kBlock - 1) / kBlock;
     std::vector<float> best_q;
     std::vector<int32_t> best_v;
     if (exclusive) {
@@ -239,23 +324,31 @@ ChunkPairs chunk_pairs(const std::vector<uint64_t>& ids, const std::vector<doubl
     }
 #pragma omp parallel
     {
-        ChunkPairs& mine = part[size_t(omp_get_thread_num())];
-#pragma omp for schedule(static)
-        for (int64_t p = 0; p < m; p++) {
-            const double* f = &frac[size_t(p) * 3];
-            double t[3];
-            for (int a = 0; a < 3; a++) t[a] = np_mod1(f[a]);    // the tree's own np.mod of the fractions
-            const size_t cell = sc.cell_of(t);
-            for (int64_t q = sc.start[cell]; q < sc.start[cell + 1]; q++) {
-                const int32_t v = sc.list[size_t(q)];
-                const double r = s.r[size_t(v)];
-                double d2 = 0.0;
-                for (int a = 0; a < 3; a++) {
-                    const double r1 = box_dist(t[a] - s.c[size_t(v)][size_t(a)]);
-                    d2 += r1 * r1;
-                }
-                if (!(d2 <= r * r)) continue;
-                if (exclusive) {
+        const int thread = omp_get_thread_num();
+        std::vector<int32_t> in;
+#pragma omp for schedule(dynamic)
+        for (int64_t b = 0; b < blocks; b++)
+            for (int64_t p = b * kBlock; p < std::min(m, (b + 1) * kBlock); p++) {
+                double f[3], t[3];
+                pc.frac(p, f);
+                for (int a = 0; a < 3; a++) t[a] = np_mod1(f[a]);    // the tree's own np.mod of the fractions
+                const size_t cell = sc.cell_of(t);
+                in.clear();
+                for (int64_t q = sc.start[cell]; q < sc.start[cell + 1]; q++) {
+                    const int32_t e = sc.list[size_t(q)], v = e < 0 ? ~e : e;
+                    const double r = s.r[size_t(v)];
+                    if (e >= 0) {
+                        double d2 = 0.0;
+                        for (int a = 0; a < 3; a++) {
+                            const double r1 = box_dist(t[a] - s.c[size_t(v)][size_t(a)]);
+                            d2 += r1 * r1;
+                        }
+                        if (!(d2 <= r * r)) continue;
+                    }
+                    if (!exclusive) {
+                        in.push_back(v);
+                        continue;
+                    }
                     double d[3];
                     for (int a = 0; a < 3; a++) {
                         d[a] = f[a] - s.c[size_t(v)][size_t(a)];
@@ -267,51 +360,46 @@ ChunkPairs chunk_pairs(const std::vector<uint64_t>& ids, const std::vector<doubl
                         best_q[size_t(p)] = qv;
                         best_v[size_t(p)] = v;
                     }
-                } else {
-                    mine.idx.push_back(p);
-                    mine.v.push_back(v);
                 }
+                if (!in.empty()) use(thread, p, in.data(), in.size());
             }
-        }
     }
-    ChunkPairs out;
-    if (!exclusive) {
-        size_t tot = 0;
-        for (const auto& x : part) tot += x.idx.size();
-        out.idx.reserve(tot);
-        out.v.reserve(tot);
-        for (auto& x : part) {
-            out.idx.insert(out.idx.end(), x.idx.begin(), x.idx.end());
-            out.v.insert(out.v.end(), x.v.begin(), x.v.end());
-            std::vector<int64_t>().swap(x.idx);
-            std::vector<int32_t>().swap(x.v);
-        }
-        return out;
+    if (!exclusive) return;
+    // one pair per ID: an ID held by two particles of the chunk (a hand-made input) keeps the nearest sphere over both
+    std::vector<std::vector<uint64_t>> held(static_cast<size_t>(omp_get_max_threads()));
+#pragma omp parallel
+    {
+        std::vector<uint64_t> mine;
+#pragma omp for schedule(static)
+        for (int64_t p = 0; p < m; p++)
+            if (best_v[size_t(p)] >= 0) mine.push_back(pc.ids[size_t(p)]);
+        held[size_t(omp_get_thread_num())] = std::move(mine);
     }
+    std::vector<uint64_t> sid;
+    sort_parts(held, sid, [](uint64_t id) { return id; });
+    const bool twice = std::adjacent_find(sid.begin(), sid.end()) != sid.end();
     std::vector<int64_t> has;
+    has.reserve(sid.size());
     for (int64_t p = 0; p < m; p++)
         if (best_v[size_t(p)] >= 0) has.push_back(p);
-    // one pair per ID: an ID held by two particles of the chunk (a hand-made input) keeps the nearest sphere over both
-    std::vector<uint64_t> sid(has.size());
-    for (size_t i = 0; i < has.size(); i++) sid[i] = ids[size_t(has[i])];
-    std::sort(sid.begin(), sid.end());
-    if (std::adjacent_find(sid.begin(), sid.end()) != sid.end()) {
+    if (twice) {
         std::stable_sort(has.begin(), has.end(), [&](int64_t a, int64_t b) {
-            const uint64_t ia = ids[size_t(a)], ib = ids[size_t(b)];
+            const uint64_t ia = pc.ids[size_t(a)], ib = pc.ids[size_t(b)];
             if (ia != ib) return ia < ib;
             if (best_q[size_t(a)] != best_q[size_t(b)]) return best_q[size_t(a)] < best_q[size_t(b)];
             return best_v[size_t(a)] < best_v[size_t(b)];
         });
         std::vector<int64_t> keep;
         for (size_t i = 0; i < has.size(); i++)
-            if (i == 0 || ids[size_t(has[i])] != ids[size_t(has[i - 1])]) keep.push_back(has[i]);
+            if (i == 0 || pc.ids[size_t(has[i])] != pc.ids[size_t(has[i - 1])]) keep.push_back(has[i]);
         has.swap(keep);
-        std::sort(has.begin(), has.end());
     }
-    out.idx = has;
-    out.v.resize(has.size());
-    for (size_t i = 0; i < has.size(); i++) out.v[i] = best_v[size_t(has[i])];
-    return out;
+#pragma omp parallel
+    {
+        const int thread = omp_get_thread_num();
+#pragma omp for schedule(static)
+        for (int64_t i = 0; i < int64_t(has.size()); i++) use(thread, has[size_t(i)], &best_v[size_t(has[size_t(i)])], size_t(1));
+    }
 }
 
 // ------------------------------------------------------------------ member sets and links
@@ -323,48 +411,69 @@ struct MemberSet {
     std::vector<int64_t> n_members;
     int64_t n_particles = 0;
     bool ready = false;
+    // where the ids of each range of 2^shift begin
+    std::vector<int64_t> first;
+    int shift = 0;
+
+    void index() {
+        const int64_t n = int64_t(ids.size());
+        if (!n) return;
+        auto range = [&](int64_t i) { return int64_t((ids[size_t(i)] - ids[0]) >> shift); };
+        // (an id is any 64-bit number: a range of 2^63 or more is no int64)
+        for (shift = 0; (ids[size_t(n - 1)] - ids[0]) >> shift > uint64_t(2 * n);) shift++;
+        first.assign(size_t(range(n - 1)) + 2, n);
+        first[0] = 0;
+#pragma omp parallel for schedule(static)
+        for (int64_t i = 1; i < n; i++)
+            for (int64_t b = range(i - 1) + 1; b <= range(i); b++) first[size_t(b)] = i;
+    }
+    // the entries of an id: [first, last)
+    std::pair<int64_t, int64_t> find(uint64_t id) const {
+        if (ids.empty() || id < ids.front() || id > ids.back()) return {0, 0};
+        const size_t b = size_t((id - ids[0]) >> shift);
+        if (!shift) return {first[b], first[b + 1]};
+        const auto r = std::equal_range(ids.begin() + first[b], ids.begin() + first[b + 1], id);
+        return {r.first - ids.begin(), r.second - ids.begin()};
+    }
 };
 
-// Collects (id, void) pairs and sorts them: one packed key while every id fits 32 bits, else pairs.
-struct PairCollector {
+// What one thread gathers in a pass: the members of each sphere counted, and (id, void) pairs, as one packed key where
+// the id fits 32 bits.
+struct alignas(128) Gathered {      // (threads write theirs side by side)
+    std::vector<int64_t> n;
     std::vector<uint64_t> keys;
     std::vector<std::pair<uint64_t, int32_t>> wide;
-    bool packed = true;
     void add(uint64_t id, int32_t v) {
-        if (packed && id >= (uint64_t(1) << 32)) {
-            for (uint64_t k : keys) wide.emplace_back(k >> 32, int32_t(k & 0xFFFFFFFFu));
-            std::vector<uint64_t>().swap(keys);
-            packed = false;
-        }
-        if (packed) keys.push_back((id << 32) | uint64_t(uint32_t(v)));
+        if (id < (uint64_t(1) << 32)) keys.push_back((id << 32) | uint64_t(uint32_t(v)));
         else wide.emplace_back(id, v);
     }
-    MemberSet sorted(size_t k, int64_t n_particles) {
-        MemberSet m;
-        m.n_particles = n_particles;
-        m.n_members.assign(k, 0);
-        if (packed) {
-            std::sort(keys.begin(), keys.end());
-            m.ids.resize(keys.size());
-            m.voids.resize(keys.size());
-            for (size_t i = 0; i < keys.size(); i++) {
-                m.ids[i] = keys[i] >> 32;
-                m.voids[i] = int32_t(keys[i] & 0xFFFFFFFFu);
-            }
-            std::vector<uint64_t>().swap(keys);
-        } else {
-            std::sort(wide.begin(), wide.end());
-            for (const auto& [id, v] : wide) {
-                m.ids.push_back(id);
-                m.voids.push_back(v);
-            }
-            std::vector<std::pair<uint64_t, int32_t>>().swap(wide);
-        }
-        for (int32_t v : m.voids) m.n_members[size_t(v)]++;
-        m.ready = true;
-        return m;
-    }
 };
+
+// Every thread's pairs as one member set of k voids
+MemberSet member_set(std::vector<Gathered>& own, size_t k, int64_t n_particles) {
+    std::vector<std::vector<uint64_t>> keys;
+    std::vector<std::vector<std::pair<uint64_t, int32_t>>> wide;
+    for (Gathered& g : own) keys.push_back(std::move(g.keys)), wide.push_back(std::move(g.wide));
+    std::vector<uint64_t> key;
+    std::vector<std::pair<uint64_t, int32_t>> pair;
+    sort_parts(keys, key, [](uint64_t x) { return x >> 32; });
+    sort_parts(wide, pair, [](const std::pair<uint64_t, int32_t>& x) { return x.first; });
+    MemberSet m;
+    m.n_particles = n_particles;
+    m.n_members.assign(k, 0);
+    const int64_t nk = int64_t(key.size()), nw = int64_t(pair.size());     // (every wide id is above every packed one)
+    m.ids.resize(size_t(nk + nw));
+    m.voids.resize(size_t(nk + nw));
+#pragma omp parallel for schedule(static)
+    for (int64_t i = 0; i < nk + nw; i++) {
+        m.ids[size_t(i)] = i < nk ? key[size_t(i)] >> 32 : pair[size_t(i - nk)].first;
+        m.voids[size_t(i)] = i < nk ? int32_t(key[size_t(i)] & 0xFFFFFFFFu) : pair[size_t(i - nk)].second;
+    }
+    for (int32_t v : m.voids) m.n_members[size_t(v)]++;
+    m.index();
+    m.ready = true;
+    return m;
+}
 
 // Shared member counts between k_a progenitors and k_b descendants (sparse, keys prog * k_b + desc ascending).
 struct Link {
@@ -396,13 +505,19 @@ struct LinkAcc {
             tm.resize(size_t(nt));
         }
     }
-    void add(int t, int64_t key) {
-        if (per_thread) td[size_t(t)][size_t(key)]++;
-        else if (dense) {
+    // one particle in progenitor a and in each of the descendants in[0..n)
+    void add(int t, int64_t a, const int32_t* in, size_t n) {
+        if (per_thread) {
+            int64_t* const row = &td[size_t(t)][size_t(a * k_b)];
+            for (size_t i = 0; i < n; i++) row[in[i]]++;
+        } else if (dense) {
+            int64_t* const row = &shared[size_t(a * k_b)];
+            for (size_t i = 0; i < n; i++) {
 #pragma omp atomic
-            shared[size_t(key)]++;
+                row[in[i]]++;
+            }
         } else {
-            tm[size_t(t)][key]++;
+            for (size_t i = 0; i < n; i++) tm[size_t(t)][a * k_b + int64_t(in[i])]++;
         }
     }
     void finish(Link& lk) {
@@ -454,47 +569,30 @@ PassResult particle_pass(const ParticleFile& pf, const Spheres& s, bool exclusiv
     const int nt = omp_get_max_threads();
     std::vector<LinkAcc> accs;
     for (const MemberSet* a : progs) accs.emplace_back(int64_t(a->n_members.size()), k, nt);
-    std::vector<int64_t> n_desc(size_t(k), 0);
-    PairCollector kept;
+    std::vector<Gathered> own(static_cast<size_t>(nt));
     PassResult res;
-    std::vector<uint64_t> ids;
-    std::vector<double> frac;
+    ParticleChunk pc;
     for (int64_t lo = 0; lo < pf.n; lo += chunk) {
         const int64_t cnt = std::min(chunk, pf.n - lo);
-        pf.read(lo, cnt, ids, frac);
+        pf.read(lo, cnt, pc);
         res.n_particles += cnt;
-        const ChunkPairs cp = chunk_pairs(ids, frac, s, sc, exclusive, n_s);
-        res.n_pairs += int64_t(cp.idx.size());
-        for (int32_t v : cp.v) n_desc[size_t(v)]++;
-        if (keep)
-            for (size_t i = 0; i < cp.idx.size(); i++)
-                if (cp.v[i] < keep_below) kept.add(ids[size_t(cp.idx[i])], cp.v[i]);
-        if (progs.empty() || cp.idx.empty()) continue;
-        // the pairs grouped by particle (they come in particle order): each particle looked up once per set
-        std::vector<int64_t> gstart{0};
-        for (size_t i = 1; i < cp.idx.size(); i++)
-            if (cp.idx[i] != cp.idx[i - 1]) gstart.push_back(int64_t(i));
-        gstart.push_back(int64_t(cp.idx.size()));
-        const int64_t ng = int64_t(gstart.size()) - 1;
-        for (size_t j = 0; j < progs.size(); j++) {
-            const MemberSet& a = *progs[j];
-            LinkAcc& acc = accs[j];
-#pragma omp parallel
-            {
-                const int t = omp_get_thread_num();
-#pragma omp for schedule(dynamic, 4096)
-                for (int64_t g = 0; g < ng; g++) {
-                    const uint64_t id = ids[size_t(cp.idx[size_t(gstart[size_t(g)])])];
-                    const auto r = std::equal_range(a.ids.begin(), a.ids.end(), id);
-                    for (auto it = r.first; it != r.second; ++it) {
-                        const int64_t pa = int64_t(a.voids[size_t(it - a.ids.begin())]);
-                        for (int64_t i = gstart[size_t(g)]; i < gstart[size_t(g) + 1]; i++)
-                            acc.add(t, pa * k + int64_t(cp.v[size_t(i)]));
-                    }
-                }
+        chunk_members(pc, s, sc, exclusive, n_s, [&](int thread, int64_t p, const int32_t* in, size_t n) {
+            Gathered& g = own[size_t(thread)];
+            if (g.n.empty()) g.n.assign(size_t(k), 0);
+            const uint64_t id = pc.ids[size_t(p)];
+            for (size_t i = 0; i < n; i++) g.n[size_t(in[i])]++;
+            if (keep)
+                for (size_t i = 0; i < n; i++)
+                    if (in[i] < keep_below) g.add(id, in[i]);
+            for (size_t j = 0; j < progs.size(); j++) {
+                const auto [a, b] = progs[j]->find(id);
+                for (int64_t e = a; e < b; e++) accs[j].add(thread, int64_t(progs[j]->voids[size_t(e)]), in, n);
             }
-        }
+        });
     }
+    std::vector<int64_t> n_desc(size_t(k), 0);
+    for (const Gathered& g : own)
+        for (size_t v = 0; v < g.n.size(); v++) n_desc[v] += g.n[v], res.n_pairs += g.n[v];
     for (size_t j = 0; j < progs.size(); j++) {
         Link lk;
         accs[j].finish(lk);
@@ -503,7 +601,7 @@ PassResult particle_pass(const ParticleFile& pf, const Spheres& s, bool exclusiv
         lk.n_desc_sample = n_s;
         res.links.push_back(std::move(lk));
     }
-    if (keep) res.kept = kept.sorted(size_t(std::min(keep_below, k)), res.n_particles);
+    if (keep) res.kept = member_set(own, size_t(std::min(keep_below, k)), res.n_particles);
     return res;
 }
 

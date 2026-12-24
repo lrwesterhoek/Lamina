@@ -133,6 +133,7 @@ struct MapResult {
     // drawn first with this plane's own colours while the whole cube's range (a pass over the velocity grid) is found
     // in the background (provisional_first); the map is drawn again once it is known
     bool provisional = false;
+    std::string read_from;              // the grid files the plane was read from, as they were then (sources_of)
     std::optional<ex::Arrows> arrows;
     std::optional<ct::MapLines> lines;
     std::vector<ContourLayer> layers;   // the contour lines: per level a path in image pixels, its colour, width, dash
@@ -355,6 +356,21 @@ public:
         }
         kept_.emplace_back(key, std::move(p));
     }
+    // the last map's planes as its range takes them, smoothed, one after the other: another clip or scale of the same
+    // map only counts them again (key: the planes' and the smoothing; not kept while a job runs)
+    struct Smoothed {
+        std::shared_ptr<const double[]> v;
+        size_t n = 0;
+    };
+    Smoothed smoothed(const std::string& key) {
+        std::lock_guard<std::mutex> l(m_);
+        return key == smoothed_key_ ? smoothed_ : Smoothed{};
+    }
+    void put_smoothed(const std::string& key, const Smoothed& s) {
+        std::lock_guard<std::mutex> l(m_);
+        if (capped_ || int64_t(s.n * sizeof(double)) > int64_t(1e9)) smoothed_ = {}, smoothed_key_.clear();
+        else smoothed_ = s, smoothed_key_ = key;
+    }
     // a job's start, memory pressure: let go of them all; the bytes held (what a range pass still using one keeps
     // stays until it is done)
     void cap(bool on) { capped_ = on; }      // a job runs (job_started .. job_ended): the smaller limit
@@ -363,7 +379,9 @@ public:
         int64_t b = 0;
         for (const auto& e : kept_)
             for (const auto& x : *e.second) b += int64_t(x.v.size() * sizeof(double));
+        b += int64_t(smoothed_.n * sizeof(double));
         kept_.clear();
+        smoothed_ = {}, smoothed_key_.clear();
         return b;
     }
 
@@ -371,6 +389,8 @@ private:
     std::mutex m_;
     std::atomic<bool> capped_{false};
     std::list<std::pair<std::string, Planes>> kept_;
+    Smoothed smoothed_;
+    std::string smoothed_key_;
 };
 RangePlanes& g_range_planes = *new RangePlanes;
 
@@ -418,36 +438,43 @@ std::pair<double, double> whole_cube_range(const MapRequest& q, double sigma,
             pkey += "|" + f + ":" + std::to_string(int64_t(st.st_mtime)) + "." +
                     std::to_string(int64_t(st.st_size));
     }
-    std::shared_ptr<const std::vector<ex::Plane>> got = g_range_planes.get(pkey);
-    if (!got) {
-        got = std::make_shared<const std::vector<ex::Plane>>(
-            ex::slices(o, q.field, o.dim == 2 ? 2 : 0, planes, q.component, q.gradient, true, also));
-        g_range_planes.put(pkey, got);
-    }
-    const qint64 t_read = clk.elapsed();
-    size_t total = 0;
-    std::vector<size_t> at;
-    for (const ex::Plane& p : *got) at.push_back(total), total += p.v.size();
-    // (not zero-filled first: every value is written below, the pages touched by the threads that write them)
-    const std::unique_ptr<double[]> all(new double[total]);
-    // the planes smoothed side by side (one a thread), each into its place: a whole periodic plane above a few cells
-    // by FFT (its cost does not grow with the width; the range differs at rounding level from the direct sums')
-    const bool fft = sigma > ex::kRangeFftAbove && o.wraps() && !std::getenv("LAMINA_NO_RANGE_FFT");
-#pragma omp parallel for schedule(dynamic)
-    for (size_t k = 0; k < got->size(); k++) {
-        const ex::Plane& src = (*got)[k];
-        double* dst = all.get() + at[k];
-        if (!(sigma > 0)) {
-            std::copy(src.v.begin(), src.v.end(), dst);
-            continue;
+    char width[40];
+    std::snprintf(width, sizeof width, "|%.17g", sigma);
+    RangePlanes::Smoothed all = g_range_planes.smoothed(pkey + width);
+    qint64 t_read = 0;
+    if (!all.v) {
+        std::shared_ptr<const std::vector<ex::Plane>> got = g_range_planes.get(pkey);
+        if (!got) {
+            got = std::make_shared<const std::vector<ex::Plane>>(
+                ex::slices(o, q.field, o.dim == 2 ? 2 : 0, planes, q.component, q.gradient, true, also));
+            g_range_planes.put(pkey, got);
         }
-        if (fft && ex::smooth_periodic_fft(src.v.data(), src.n0, src.n1, sigma, dst)) continue;
-        ex::Plane p = src;
-        ex::smooth(p, sigma, o.wraps());
-        std::copy(p.v.begin(), p.v.end(), dst);
+        t_read = clk.elapsed();
+        std::vector<size_t> at;
+        for (const ex::Plane& p : *got) at.push_back(all.n), all.n += p.v.size();
+        // (not zero-filled first: every value is written below, the pages touched by the threads that write them)
+        const std::shared_ptr<double[]> to(new double[all.n]);
+        // the planes smoothed side by side (one a thread), each into its place: a whole periodic plane above a few cells
+        // by FFT (its cost does not grow with the width; the range differs at rounding level from the direct sums')
+        const bool fft = sigma > ex::kRangeFftAbove && o.wraps() && !std::getenv("LAMINA_NO_RANGE_FFT");
+#pragma omp parallel for schedule(dynamic)
+        for (size_t k = 0; k < got->size(); k++) {
+            const ex::Plane& src = (*got)[k];
+            double* dst = to.get() + at[k];
+            if (!(sigma > 0)) {
+                std::copy(src.v.begin(), src.v.end(), dst);
+                continue;
+            }
+            if (fft && ex::smooth_periodic_fft(src.v.data(), src.n0, src.n1, sigma, dst)) continue;
+            ex::Plane p = src;
+            ex::smooth(p, sigma, o.wraps());
+            std::copy(p.v.begin(), p.v.end(), dst);
+        }
+        all.v = to;
+        g_range_planes.put_smoothed(pkey + width, all);
     }
     const qint64 t_smooth = clk.elapsed();
-    const auto r = ex::value_range(all.get(), int64_t(total), q.log, q.clip, 100.0 - q.clip, q.symmetric, true);
+    const auto r = ex::value_range(all.v.get(), int64_t(all.n), q.log, q.clip, 100.0 - q.clip, q.symmetric, true);
     if (times)
         std::fprintf(stderr, "range %s: planes %lld ms, smoothed %lld ms, range %lld ms\n", q.field.c_str(),
                      (long long)t_read, (long long)(t_smooth - t_read), (long long)(clk.elapsed() - t_smooth));
@@ -528,6 +555,31 @@ bool same_map(const MapRequest& a, const MapRequest& b) {
     return same_picture(a, c);
 }
 
+// ... its colours, range and arrows aside too: the two maps are made from one plane of values. (Not a single hi-res
+// plane: whether its points file changed since is looked at each time)
+bool same_plane(const MapRequest& a, const MapRequest& b) {
+    if (!a.hires.empty() && !ex::is_stack(a.hires)) return false;
+    MapRequest c = b;
+    c.cmap = a.cmap, c.range_mode = a.range_mode, c.clip = a.clip, c.log = a.log, c.symmetric = a.symmetric;
+    c.arrows = a.arrows, c.fixed = a.fixed, c.zoom_stretch = a.zoom_stretch, c.preview_range = a.preview_range;
+    return same_map(a, c);
+}
+
+// the files a map's values come from, as they are now (a hi-res plane, a zoom: '', known by their own)
+std::string sources_of(const MapRequest& q) {
+    std::string s;
+    if (ex::is_stack(q.hires))
+        for (const std::string& f : ex::stack_files(q.hires, q.field)) s += ex::file_identity(f).value_or(f + ": gone") + ";";
+    if (!q.out || !q.hires.empty() || q.zoom) return s;
+    for (const ex::OutputSet* o : {q.out.get(), q.other.get()})
+        if (o)
+            for (const std::string& f : ex::source_files(*o, q.field, q.gradient))
+                s += ex::file_identity(f).value_or(f + ": gone") + ";";
+    return s;
+}
+// the map 'o' can be drawn again as 'q' off the values it was made from (map_redone)
+bool redoable(const MapResult& o, const MapRequest& q) { return same_plane(q, o.req) && o.read_from == sources_of(q); }
+
 // the picture's shown part shrunk by area to its pixels on the canvas
 void shrink_for(MapResult& r, const CanvasGeom& geom) {
     if (geom.size.isEmpty()) return;
@@ -548,7 +600,7 @@ std::shared_ptr<MapResult> map_again(const MapResult& o, const MapRequest& q) {
     r->w = o.w, r->h = o.h, r->lo = o.lo, r->hi = o.hi, r->nodata = o.nodata;
     r->compared = o.compared, r->cube_range = o.cube_range, r->cell = o.cell, r->shown_field = o.shown_field;
     r->hires = o.hires, r->cell1 = o.cell1, r->range_note = o.range_note, r->arrows = o.arrows, r->note = o.note;
-    r->log_scale = o.log_scale, r->sym = o.sym;
+    r->log_scale = o.log_scale, r->sym = o.sym, r->read_from = o.read_from;
     if (same_picture(o.req, q)) r->prep.scaled = o.prep.scaled, r->prep.src = o.prep.src, r->prep.size = o.prep.size;
     else shrink_for(*r, q.geom);
     r->contours_pending = q.contours;
@@ -558,15 +610,16 @@ std::shared_ptr<MapResult> map_again(const MapResult& o, const MapRequest& q) {
 bool picture_of(const std::shared_ptr<MapResult>& r, const MapRequest& q, bool with_contours,
                 const std::atomic<bool>* halt = nullptr);
 
-// the final picture of a map first drawn in provisional colours (provisional_first): its plane as made then (read
-// and smoothed once), coloured in the range now found
-std::shared_ptr<MapResult> map_recoloured(const MapResult& o, const MapRequest& q, bool with_contours) {
+// a map in other colours than one made before from the same plane (same_plane), read and smoothed once: the final
+// picture of a map first drawn in provisional colours (provisional_first), or a change of its colours
+std::shared_ptr<MapResult> map_recoloured(const MapResult& o, const MapRequest& q, bool with_contours,
+                                          const std::atomic<bool>* halt = nullptr) {
     auto r = std::make_shared<MapResult>();
     r->req = q;
     r->plane = o.plane;
     r->cell = o.cell, r->cell1 = o.cell1, r->hires = o.hires, r->note = o.note, r->compared = o.compared;
-    r->shown_field = o.shown_field;
-    picture_of(r, q, with_contours);
+    r->shown_field = o.shown_field, r->read_from = o.read_from;
+    if (!picture_of(r, q, with_contours, halt)) return nullptr;
     return r;
 }
 
@@ -580,6 +633,7 @@ std::shared_ptr<MapResult> make_map(const MapRequest& q, bool with_contours = tr
     auto r = std::make_shared<MapResult>();
     r->req = q;
     r->shown_field = q.field;
+    r->read_from = sources_of(q);
     const ex::OutputSet& o = *q.out;
     const double sigma = q.smooth_mpc > 0 ? q.smooth_mpc / cell_of(o, o.n) : 0.0;
     const bool slab = q.thickness > 1 && o.dim == 3 && q.hires.empty();
@@ -843,6 +897,20 @@ std::optional<ContourPart> trace_contours(const MapResult& rr, const MapRequest&
     return out;
 }
 
+// a map made from one drawn before off the same plane (same_plane): as it was with its own lines, or in its colours
+// (null: 'halt' was raised meanwhile)
+std::shared_ptr<MapResult> map_redone(const MapResult& o, const MapRequest& q, bool with_contours = true,
+                                      const std::atomic<bool>* halt = nullptr) {
+    if (o.provisional || !same_map(q, o.req)) return map_recoloured(o, q, with_contours, halt);
+    auto r = map_again(o, q);
+    if (q.contours && with_contours) {
+        auto part = trace_contours(*r, q, halt);
+        if (!part) return nullptr;
+        part->apply(*r);
+    }
+    return r;
+}
+
 }  // namespace
 
 
@@ -947,6 +1015,16 @@ public:
         }
     }
 
+    // the plane of 'q' as made before in other colours, or with other contour lines (want() keeps them): null without one
+    std::shared_ptr<const MapResult> before(const MapRequest& q) {
+        std::shared_ptr<const MapResult> r;
+        {
+            std::lock_guard<std::mutex> l(m_);
+            if (const auto it = old_.find(place(q)); it != old_.end()) r = it->second.first;
+        }
+        return r && redoable(*r, q) ? r : nullptr;
+    }
+
     // the worker's map: from the window (waiting while a thread makes it), else made here and kept
     std::shared_ptr<MapResult> make(const MapRequest& q) {
         const auto key = std::make_pair(family(q), place(q));
@@ -965,7 +1043,8 @@ public:
         }
         std::shared_ptr<MapResult> r;
         try {
-            r = make_map(q);
+            const std::shared_ptr<const MapResult> from = before(q);
+            r = from ? map_redone(*from, q) : make_map(q);
         } catch (...) {
             std::lock_guard<std::mutex> l(m_);
             making_.erase(key);
@@ -1037,9 +1116,28 @@ public:
         grid_ = q.hires.empty();
         mf_ = grid_ && q.out && q.out->computes_mean_field(q.field, q.gradient);
         window_fetched_ = false;
-        for (auto it = kept_.begin(); it != kept_.end();)          // another field, colours, stack: a new window
-            if (it->first.first != fam) {
+        // another field or stack: a new window. Other colours or contour lines only: the planes made stay, and each is
+        // drawn again from its values when its turn comes
+        auto same = [&](const MapResult& r) {
+            MapRequest t = q;
+            t.index = r.req.index, t.stack_index = r.req.stack_index;
+            return same_plane(r.req, t);
+        };
+        for (auto it = old_.begin(); it != old_.end();)
+            if (!same(*it->second.first)) {
                 total_ -= it->second.second;
+                it = old_.erase(it);
+            } else {
+                ++it;
+            }
+        for (auto it = kept_.begin(); it != kept_.end();)
+            if (it->first.first != fam) {
+                if (!std::getenv("LAMINA_NO_RECOLOUR") && same(*it->second.first)) {
+                    drop_old(it->first.second);
+                    old_[it->first.second] = it->second;
+                } else {
+                    total_ -= it->second.second;
+                }
                 it = kept_.erase(it);
             } else {
                 ++it;
@@ -1062,7 +1160,7 @@ public:
 
     void clear() {
         std::lock_guard<std::mutex> l(m_);
-        kept_.clear(), failed_.clear();
+        kept_.clear(), old_.clear(), failed_.clear();
         total_ = 0, plane_bytes_ = 0, largest_ = 0;
         has_target_ = false;
         last_fam_.clear();
@@ -1073,7 +1171,7 @@ public:
         std::lock_guard<std::mutex> l(m_);
         return json::object{{"made", made_},     {"hits", hits_},   {"kept", int64_t(kept_.size())},
                             {"reach", reach()},  {"budget", budget_}, {"bytes", total_},
-                            {"pressure", pressure_events_}};
+                            {"pressure", pressure_events_}, {"redone", redone_}, {"old", int64_t(old_.size())}};
     }
 
     // macOS's memory-pressure event (choice 42): half the window on a warning, the nearest planes only when critical
@@ -1106,8 +1204,15 @@ private:
         for (const auto& L : r.layers) n += int64_t(L.path.elementCount()) * 24;
         return n;
     }
+    void drop_old(int64_t place) {
+        const auto it = old_.find(place);
+        if (it == old_.end()) return;
+        total_ -= it->second.second;
+        old_.erase(it);
+    }
     void keep(const std::pair<std::string, int64_t>& key, const std::shared_ptr<MapResult>& r) {
         const int64_t nb = bytes_of(*r);
+        if (key.first == last_fam_) drop_old(key.second);
         if (auto it = kept_.find(key); it != kept_.end()) total_ -= it->second.second;
         kept_[key] = {r, nb};
         total_ += nb;
@@ -1125,12 +1230,20 @@ private:
     }
     void trim() {                         // the farthest from the plane shown go first
         bool dropped = false;
-        while (double(total_) > room() && kept_.size() > 1) {
+        while (double(total_) > room() && kept_.size() + old_.size() > 1) {
             auto far = kept_.end();
             int64_t fd = -1;
             for (auto it = kept_.begin(); it != kept_.end(); ++it) {
                 const int64_t d = it->first.first != last_fam_ ? INT64_MAX : std::llabs(it->first.second - last_k_);
                 if (d > fd) fd = d, far = it;
+            }
+            int64_t od = -1, op = 0;                 // (those in other colours first of two as far)
+            for (const auto& e : old_)
+                if (const int64_t d = std::llabs(e.first - last_k_); d > od) od = d, op = e.first;
+            if (od >= fd) {
+                drop_old(op);
+                dropped = true;
+                continue;
             }
             if (fd <= 1) break;
             total_ -= far->second.second;
@@ -1224,7 +1337,8 @@ private:
                         fetch.erase(std::remove_if(fetch.begin(), fetch.end(),
                                                    [&](int64_t k) {
                                                        const auto kk = std::make_pair(last_fam_, k);
-                                                       return k < 0 || k >= n_ || kept_.count(kk) || failed_.count(kk);
+                                                       return k < 0 || k >= n_ || kept_.count(kk) || failed_.count(kk) ||
+                                                              old_.count(k);
                                                    }),
                                     fetch.end());
                         fetching_ = !fetch.empty();
@@ -1256,12 +1370,14 @@ private:
                 }
             }
             std::shared_ptr<MapResult> r;
+            const std::shared_ptr<const MapResult> from = before(q);
             try {
-                r = make_map(q, true, halt.get());
+                r = from ? map_redone(*from, q, true, halt.get()) : make_map(q, true, halt.get());
             } catch (const std::exception&) {
             }
             {
                 std::lock_guard<std::mutex> l(m_);
+                if (from && r) redone_++;
                 const bool current = same_values(q, target_);      // (not of an output read again since: Refresh)
                 if (!r && *halt) {
                 } else if (!r) {
@@ -1298,6 +1414,8 @@ private:
     int64_t ahead_z_ = -1;                           // a z-plane whose window is to be read ahead (-1: none)
     std::pair<std::string, int64_t> asked_z_{"", -1};                    // ... the last one asked for
     std::map<std::pair<std::string, int64_t>, std::pair<std::shared_ptr<MapResult>, int64_t>> kept_;
+    std::map<int64_t, std::pair<std::shared_ptr<MapResult>, int64_t>> old_;     // by place: the same values in the colours
+                                                     // (or with the contour lines) shown before, until made anew
     std::set<std::pair<std::string, int64_t>> making_, failed_;
     MapRequest target_;
     bool has_target_ = false, stop_ = false;
@@ -1311,7 +1429,7 @@ private:
     std::string last_fam_;
     int64_t last_k_ = 0, n_ = 0;
     int dir_ = 0;
-    int64_t total_ = 0, made_ = 0, hits_ = 0, pressure_events_ = 0;
+    int64_t total_ = 0, made_ = 0, redone_ = 0, hits_ = 0, pressure_events_ = 0;
     int64_t plane_bytes_ = 0, largest_ = 0;          // the last plane kept; the largest since the window last moved
     double budget_ = 0, full_budget_ = 0;
     std::vector<std::thread> threads_;
@@ -1470,18 +1588,23 @@ private:
                 const ex::ForegroundCompute computing;      // (the passes ahead on the CPU wait too)
                 if (ahead_ && StackAhead::grid(q)) ahead_->turn_to(q);
                 if (last_ && !last_->provisional && !std::getenv("LAMINA_NO_MAP_AGAIN") && same_map(q, last_->req) &&
+                    last_->read_from == sources_of(q) &&
                     (q.contours != last_->req.contours || q.detail != last_->req.detail || !same_picture(q, last_->req))) {
                     r = map_again(*last_, q);       // (only its lines or the part shown change: the map as it was)
                     again = true;
                     if (q.contours && !later) trace_contours(*r, q)->apply(*r);
                 }
                 if (!r && !stack && ahead_ && StackAhead::grid(q)) r = ahead_->kept(q);     // (made ahead)
-                if (!r && !stack && last_ && last_->provisional && same_picture(q, last_->req) &&
-                    !std::getenv("LAMINA_NO_RECOLOUR") && kept_cube_range(q)) {
-                    std::optional<StackAhead::Foreground> busy;
-                    if (ahead_) busy.emplace(*ahead_);
-                    r = map_recoloured(*last_, q, !later);      // (its range found: the same plane, its colours)
+                // the same values as the last map (in colours for now until its range was found; or its colours changed),
+                // or as a plane made ahead in the colours before: only drawn again
+                std::shared_ptr<const MapResult> from;
+                if (!r && !stack && !std::getenv("LAMINA_NO_RECOLOUR")) {
+                    if (last_ && redoable(*last_, q)) from = last_;
+                    else if (ahead_ && StackAhead::grid(q)) from = ahead_->before(q);
                 }
+                auto make = [&](const MapRequest& w, bool lines) {
+                    return from ? map_redone(*from, w, lines) : make_map(w, lines);
+                };
                 std::optional<std::pair<double, double>> colours;
                 if (!r && !stack && provisional_first(q, &colours)) {     // colours at hand first
                     std::optional<StackAhead::Foreground> busy;
@@ -1489,7 +1612,7 @@ private:
                     MapRequest first = q;
                     if (colours) first.preview_range = colours;
                     else first.range_mode = "slice";
-                    r = make_map(first, false);
+                    r = make(first, false);
                     r->req = q;
                     r->provisional = true;
                     r->range_note = colours ? "the nearest smoothing's until this one's is found"
@@ -1497,9 +1620,9 @@ private:
                 }
                 if (!r && !stack && ahead_) {
                     const StackAhead::Foreground busy(*ahead_);     // (the planes ahead wait: this one first)
-                    r = make_map(q, !later);
+                    r = make(q, !later);
                 }
-                if (!r) r = stack ? ahead_->make(q) : make_map(q, !later);
+                if (!r) r = stack ? ahead_->make(q) : make(q, !later);
             } catch (const ex::Smooth3DRefused& e) {
                 why = e.what();
             } catch (const std::exception& e) {
@@ -1785,6 +1908,7 @@ ExploreControls::ExploreControls(ExploreView* view, std::function<std::string()>
         grid_follow_.reset();
         view_->canvas->set_panel_labels({});
         view_->canvas->set_links({}, {}, {});
+        view_->canvas->set_contours({}, {});     // (else drawn once more for the canvas beside the bar)
         view_->colorbar->show();
         shown_.reset();                          // the map again, drawn anew
         previewing_ = false;
@@ -2112,10 +2236,11 @@ int64_t ExploreControls::job_started(bool heavy) {
     // the caps first: a reader or 3D worker that finishes in between stores nothing uncapped
     ex::vol::cap_volumes(true);
     g_range_planes.cap(true);
+    cap_grid_memo(true);
     int64_t freed = ex::cap_cubes(true);            // (drops every cube, the GPU's kept grids too)
     freed += ex::vol::drop_volumes();
     freed += ex::flow::drop_flow_grids();
-    freed += g_range_planes.clear();
+    freed += g_range_planes.clear() + drop_grid_memo();
     if (ahead_) ahead_->clear();
     if (heavy && voids_) voids_->stop_search();
     if (heavy && crit_) crit_->stop_ahead();
@@ -2128,6 +2253,7 @@ void ExploreControls::job_ended() {
     ex::cap_cubes(false);
     ex::vol::cap_volumes(false);
     g_range_planes.cap(false);
+    cap_grid_memo(false);
     // the output's grids loaded ahead again, now that they fit (nothing else would start it before the next map)
     QTimer::singleShot(0, this, [this] {
         if (loader_ && loader_->idle()) preload_next();
@@ -2135,7 +2261,8 @@ void ExploreControls::job_ended() {
 }
 
 int64_t ExploreControls::memory_pressure(bool critical) {
-    int64_t freed = ex::flow::drop_flow_grids() + ex::vol::drop_volumes() + g_range_planes.clear();
+    int64_t freed = ex::flow::drop_flow_grids() + ex::vol::drop_volumes() + g_range_planes.clear() +
+                    drop_grid_memo();
     if (critical) {
         freed += ex::drop_cubes();
         if (ahead_) ahead_->clear();
@@ -3080,7 +3207,7 @@ void ExploreControls::sync_controls() {
         std::snprintf(b, sizeof b, "σ = %.2f cells", smooth_->value() / cell);
         smooth_note_->setText(QString::fromUtf8(b));
     } else smooth_note_->clear();
-    const std::string why3d = ex::smooth3d_why(o, name, gradient(), hires);
+    const std::string why3d = ex::smooth3d_why(o, name, gradient(), hires, o.box ? smooth_->value() / cell : smooth_->value());
     smooth3d_->setEnabled(why3d.empty() && thickness_->value() <= 1);
     smooth3d_->setToolTip(qs(why3d.empty() ? "Smooth the whole cube in 3D (the voids' own field) instead of the plane "
                                              "in 2D" : "Smoothing in 3D: " + why3d + "."));
@@ -3538,6 +3665,7 @@ bool ExploreControls::lines_pending() const { return shown_ && shown_->contours_
 
 // the map shown with its contour lines still to come, as a saved figure or a test needs them: traced here, now
 void ExploreControls::finish_lines() {
+    if (grid_->shown()) grid_->finish_lines();
     if (!shown_ || !shown_->contours_pending) return;
     // the worker traces them when no newer map was asked for: its lines waited for, not traced a second time here
     QElapsedTimer t;
@@ -4042,6 +4170,7 @@ bool ExploreControls::wait_drawn(int ms) {
         QApplication::processEvents(ms > 0 ? QEventLoop::WaitForMoreEvents : QEventLoop::AllEvents);
     }
     finish_lines();                     // (the map's contour lines as a test reads them: not left to the worker)
+    view_->canvas->finish_strokes();
     return true;
 }
 
@@ -4304,6 +4433,7 @@ bool ExploreControls::grid_on() const { return grid_ && grid_->shown(); }
 
 GridContext ExploreControls::grid_context() const {
     GridContext c;
+    c.geom = view_->canvas->geom();
     c.current = current_;
     for (const auto& [t, o] : outputs_) c.outputs.push_back(o);
     c.field = ss(field_->currentData().toString());
@@ -4353,6 +4483,8 @@ void ExploreControls::grid_shown(std::shared_ptr<GridResult> r) {
     pic_key_.clear();
     view_->canvas->set_image(r->rgb, r->w, r->h, axes, false);
     view_->canvas->set_contours(r->contours, {});
+    view_->canvas->set_prepared(r->prep);
+    if (r->lines_pending && !first_look_) first_look_ = std::chrono::steady_clock::now();
     view_->canvas->set_arrows(std::nullopt);
     view_->canvas->set_overlay_frame(std::nullopt);
     if (r->voids.outlines.empty() && r->voids.marks.empty()) view_->canvas->set_voids(std::nullopt);
@@ -4715,7 +4847,7 @@ void ExploreControls::write_grid_bundle(const std::string& folder, const json::o
         const GridSavePanel& sp = *g.save[k];
         if (!first) first = &sp;
         const std::string name = "panel" + std::to_string(k) + ".npy";
-        save::write_npy(folder + "/" + name, sp.values, sp.n1, sp.n0);
+        save::write_npy(folder + "/" + name, sp.values(), sp.n1, sp.n0);
         save::Frame f;
         f.w = g.tile, f.h = g.tile, f.ox = sp.x0, f.oy = sp.y0, f.ext = sp.ext;
         const std::vector<ContourLayer> mine(g.contours.begin() + std::ptrdiff_t(sp.contours_begin),
@@ -4778,6 +4910,7 @@ void ExploreControls::write_grid_bundle(const std::string& folder, const json::o
         GridRequest q = g.req;
         q.max_tile = int64_t(1) << 30;
         q.enlarge = false;
+        q.geom = {};
         if (opts.at("kind").as_string() != "full") q.merged = true;
         const GridResult full = make_grid(q);
         save::write_npy_rgb(folder + "/rgb.npy", full.rgb, full.h, full.w);
@@ -4817,6 +4950,7 @@ void ExploreControls::save_to(const std::string& path, const std::string& how,
     auto screen = [this](const std::string& p) {
         const bool busy = view_->busy->isVisible();          // the busy line is not part of the picture
         view_->busy->hide();
+        view_->canvas->finish_strokes();                     // (contour lines a thread still strokes)
         const bool ok = save::save_png(view_->canvas->grab().toImage(), p);
         view_->busy->setVisible(busy);
         return ok;

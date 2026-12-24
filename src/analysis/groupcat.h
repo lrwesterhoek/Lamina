@@ -13,6 +13,8 @@
 #include <utility>
 #include <vector>
 
+#include "h5util.h"
+
 namespace lamina {
 
 // A file a reader needs is not there or cannot be opened (groupcat.py's FileNotFoundError / IOError): the caller skips
@@ -64,6 +66,14 @@ public:
     // (step = length / max_particles + 1) above max_particles; empty for length 0. Throws DataMissing when the chunks
     // end early or one cannot be opened.
     std::vector<double> coordinates(int64_t offset, int64_t length, int64_t max_particles);
+    // The same positions, every one, as the snapshot stores them (float32, or float64) to be multiplied by factor().
+    struct Stored {
+        std::vector<float> f;
+        std::vector<double> d;       // (filled where the snapshot's are float64)
+        double at(size_t i) const { return d.empty() ? double(f[i]) : d[i]; }
+    };
+    Stored stored_coordinates(int64_t offset, int64_t length);
+    double factor() const { return h_rescale_; }
     // The dark matter particles of all the files (each header read once). Throws DataMissing when one cannot be opened.
     int64_t total();
     // The velocities of the same particles as the snapshot stores them (km/s over sqrt(a): times sqrt(a) the peculiar
@@ -75,9 +85,14 @@ private:
     // rows [offset, offset + length) of PartType1/<field> across the files into dst (what: 0 double x 3, 1 float x 3,
     // 2 uint64)
     void read_field(const std::string& field, int what, int64_t offset, int64_t length, void* dst);
+    bool stored_float32();             // the Coordinates of the first file that has them
+    hid_t open(size_t k);              // file k, the last one opened kept open
     std::vector<std::string> files_;
+    h5::Id last_;
+    size_t last_at_ = 0;
     std::vector<int64_t> count_;      // particles per file, -1 until its header is read
     double h_rescale_ = 1.0;
+    int f32_ = -1;                     // stored_float32(), -1 until asked
 };
 
 struct HaloShape {
@@ -89,5 +104,7 @@ struct HaloShape {
 // box of box_ckpc_h), summed particle by particle as numpy's mean over the first axis, its eigenvectors with the sign
 // that makes the largest component positive. NaN ratios where a = 0, a NaN triaxiality where a = c.
 HaloShape shape_from_coords(const std::vector<double>& coords, const double center[3], double box_ckpc_h);
+// The same from the offsets from the center (nearest image), (n, 3).
+HaloShape shape_from_offsets(const std::vector<double>& d);
 
 }  // namespace lamina

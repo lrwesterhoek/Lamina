@@ -10,6 +10,7 @@
 #include <array>
 #include <functional>
 #include <limits>
+#include <memory>
 #include <optional>
 #include <string>
 #include <vector>
@@ -107,7 +108,10 @@ struct ContourKey {
     }
 };
 ContourKey contour_key(const CanvasGeom& g, int w, int h, double aspect);
-QImage stroke_contours(const std::vector<ContourLayer>& layers, const ContourKey& key, int threads = 0);
+// 'part': only these device pixels of the layer (null: all of it), the same as the whole layer has there
+QImage stroke_contours(const std::vector<ContourLayer>& layers, const ContourKey& key, int threads = 0,
+                       const QRect& part = {});
+QImage clear_layer(QSize size);            // a layer without a stroke
 // the shown part of an RGB picture shrunk by area to the screen's pixels (null: no shrinking needed)
 QImage shrink_shown(const uint8_t* rgb, int w, int h, const QRect& src, QSize size);
 struct CanvasPrep {                        // made by the map worker for the canvas
@@ -126,6 +130,7 @@ struct PanelLabel {                        // a figure grid panel's text, inside
 class MapCanvas : public QWidget {
 public:
     explicit MapCanvas(QWidget* parent = nullptr);
+    ~MapCanvas() override;
     // the picture: w x h RGB, rows top to bottom (x along the plane's first remaining axis, y its second, upward)
     // keep_view: the view zoom stays (as fractions of the picture) when the size is the same, or with any_size at all
     void set_image(std::vector<uint8_t> rgb, int w, int h, const Axes& axes, bool keep_view = true,
@@ -134,6 +139,9 @@ public:
     void set_contours(std::vector<ContourLayer> layers, std::vector<ContourLabel> labels);
     // what a map worker made for this canvas (used where it matches the canvas's size and view)
     void set_prepared(const CanvasPrep& prep);
+    // the contour layer for the canvas as it is, now (a picture of the window; else a thread strokes many lines again
+    // when the canvas's size or view changes, the layer as it was shown stretched meanwhile)
+    void finish_strokes();
     CanvasGeom geom() const;
     void set_arrows(std::optional<ArrowLayer> arrows);
     void set_voids(std::optional<VoidLayer> voids);
@@ -215,6 +223,7 @@ private:
     void draw_links(QPainter& p, const QRectF& t);
     std::optional<QRectF> band_rect(const QPointF& pos) const;   // the rectangle dragged out to 'pos' (view coords)
     void set_view(std::array<double, 4> v);
+    ContourKey stroke_key() const;                      // the contour layer's for the canvas as it is
 
     std::vector<uint8_t> rgb_;
     int w_ = 0, h_ = 0;
@@ -228,6 +237,9 @@ private:
     std::vector<ContourLabel> labels_;
     QImage contour_layer_;                              // contours_ stroked for contour_key_
     ContourKey contour_key_;
+    struct Stroker;                                     // the thread that strokes them again
+    std::unique_ptr<Stroker> stroker_;
+    size_t contour_points_ = 0;
     std::optional<ArrowLayer> arrows_;
     QImage arrow_pic_;                       // the arrows drawn at arrow_pic_t_, arrow_pic_f_ (null: not yet)
     QRectF arrow_pic_t_, arrow_pic_f_;

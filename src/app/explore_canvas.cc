@@ -18,6 +18,8 @@
 #include <algorithm>
 #include <atomic>
 #include <cmath>
+#include <condition_variable>
+#include <mutex>
 #include <thread>
 
 #include "../analysis/explore_view.h"
@@ -30,6 +32,7 @@ namespace ex = lamina::explore;
 namespace {
 constexpr double kContourAlpha = 0.7;                   // contours.ALPHA: the layer laid over the map
 constexpr double kArrowLength = 0.9;                    // a unit vector: 0.9 of a block
+constexpr size_t kStrokeLater = 30000;                   // contour points: more are stroked again by a thread
 constexpr int kMinViewPx = 8;                           // the view zoom shows at least this many picture pixels
 constexpr double kMarginLeft = 54, kMarginBottom = 34, kMarginTop = 6, kMarginRight = 10;
 
@@ -37,6 +40,71 @@ QString num_text(double v, const std::vector<double>& ticks) { return QString::f
 }  // namespace
 
 // ------------------------------------------------------------------------------------------------ MapCanvas
+// Strokes the contour layer for another canvas size or view, off the screen's thread: only the last one asked for
+struct MapCanvas::Stroker {
+    struct Job {
+        std::vector<ContourLayer> layers;
+        ContourKey key;
+        uint64_t lines = 0;                  // of which contour lines (set_contours)
+    };
+    explicit Stroker(MapCanvas* c) : canvas(c), thread([this] { loop(); }) {}
+    ~Stroker() {
+        {
+            std::lock_guard<std::mutex> l(m);
+            stop = true;
+        }
+        cv.notify_all();
+        thread.join();
+    }
+    // (a layer already on its way is not asked for again)
+    void ask(const std::vector<ContourLayer>& layers, const ContourKey& key) {
+        std::lock_guard<std::mutex> l(m);
+        if (asked && *asked == std::make_pair(lines, key)) return;
+        asked = std::make_pair(lines, key);
+        next = Job{layers, key, lines};
+        cv.notify_all();
+    }
+    void loop() {
+        for (;;) {
+            Job j;
+            {
+                std::unique_lock<std::mutex> l(m);
+                cv.wait(l, [this] { return stop || next; });
+                if (stop) return;
+                j = std::move(*next);
+                next.reset();
+            }
+            const QImage img = stroke_contours(j.layers, j.key);
+            std::lock_guard<std::mutex> l(m);
+            if (stop) return;
+            QMetaObject::invokeMethod(
+                canvas,
+                [this, img, key = j.key, of = j.lines] {
+                    if (of != lines) return;                    // (other lines by now)
+                    {
+                        std::lock_guard<std::mutex> l(m);
+                        if (asked && *asked == std::make_pair(of, key)) asked.reset();
+                    }
+                    if (canvas->contour_layer_.isNull() || !(canvas->contour_key_ == canvas->stroke_key())) {
+                        canvas->contour_layer_ = img, canvas->contour_key_ = key;
+                        canvas->update();
+                    }
+                },
+                Qt::QueuedConnection);
+        }
+    }
+    MapCanvas* canvas;
+    uint64_t lines = 0;                      // (the screen's thread alone) counts the contour lines set
+    std::mutex m;
+    std::condition_variable cv;
+    std::optional<Job> next;
+    std::optional<std::pair<uint64_t, ContourKey>> asked;
+    bool stop = false;
+    std::thread thread;                      // (last: it uses all the others)
+};
+
+MapCanvas::~MapCanvas() = default;
+
 MapCanvas::MapCanvas(QWidget* parent) : QWidget(parent) {
     setMouseTracking(true);
     setMinimumSize(320, 260);
@@ -100,6 +168,9 @@ void MapCanvas::set_contours(std::vector<ContourLayer> layers, std::vector<Conto
     contours_ = std::move(layers);
     labels_ = std::move(labels);
     contour_layer_ = QImage();
+    contour_points_ = 0;
+    for (const auto& c : contours_) contour_points_ += size_t(c.path.elementCount());
+    if (stroker_) stroker_->lines++;
     update();
 }
 
@@ -604,6 +675,24 @@ void MapCanvas::draw_critical(QPainter& p, const QRectF& t) {
     p.restore();
 }
 
+ContourKey MapCanvas::stroke_key() const {
+    const double r = devicePixelRatioF();
+    ContourKey key;
+    key.dev = QSize(int(width() * r), int(height() * r));
+    key.dpr = r, key.pt = logicalDpiY() / 72.0;
+    key.t = target(), key.f = full(key.t), key.w = w_, key.h = h_;
+    return key;
+}
+
+void MapCanvas::finish_strokes() {
+    if (contours_.empty() || w_ <= 0) return;
+    const ContourKey key = stroke_key();
+    if (!contour_layer_.isNull() && contour_key_ == key) return;
+    contour_layer_ = stroke_contours(contours_, key);
+    contour_key_ = key;
+    update();
+}
+
 void MapCanvas::draw_contours(QPainter& p, const QRectF& t) {
     if (contours_.empty() && labels_.empty()) return;
     const QRectF f = full(t);
@@ -613,19 +702,29 @@ void MapCanvas::draw_contours(QPainter& p, const QRectF& t) {
     // stroked opaque on a layer, laid over the map at contours.ALPHA (a translucent pen would darken every joint); the
     // layer is kept while the canvas's size and view hold (a map worker may have made it already)
     if (!contours_.empty()) {
-        const double r = devicePixelRatioF();
-        ContourKey key;
-        key.dev = QSize(int(width() * r), int(height() * r));
-        key.dpr = r, key.pt = logicalDpiY() / 72.0;
-        key.t = t, key.f = f, key.w = w_, key.h = h_;
-        if (contour_layer_.isNull() || !(contour_key_ == key)) {
+        const ContourKey key = stroke_key();
+        const bool stale = contour_layer_.isNull() || !(contour_key_ == key);
+        const bool later = stale && contour_points_ > kStrokeLater && !std::getenv("LAMINA_NO_STROKE_THREAD");
+        if (later) {
+            if (!stroker_) stroker_ = std::make_unique<Stroker>(this);
+            stroker_->ask(contours_, key);
+        } else if (stale) {
             contour_layer_ = stroke_contours(contours_, key);
             contour_key_ = key;
         }
-        p.save();
-        p.setOpacity(kContourAlpha);
-        p.drawImage(QPointF(0, 0), contour_layer_);
-        p.restore();
+        if (!contour_layer_.isNull()) {
+            p.save();
+            p.setOpacity(kContourAlpha);
+            if (later) {                     // the layer as it was, moved with the picture until its own is there
+                const QRectF& o = contour_key_.f;
+                p.setRenderHint(QPainter::SmoothPixmapTransform, true);
+                p.translate(key.f.left(), key.f.top());
+                p.scale(key.f.width() / std::max(1e-9, o.width()), key.f.height() / std::max(1e-9, o.height()));
+                p.translate(-o.left(), -o.top());
+            }
+            p.drawImage(QPointF(0, 0), contour_layer_);
+            p.restore();
+        }
     }
     if (labels_.empty()) return;
     QFont font = p.font();
@@ -1049,12 +1148,19 @@ ContourKey contour_key(const CanvasGeom& g, int w, int h, double aspect) {
     return k;
 }
 
-QImage stroke_contours(const std::vector<ContourLayer>& layers, const ContourKey& key, int threads) {
+QImage clear_layer(QSize size) {
+    // (filled by one thread: calloc's untouched pages, first written by the threads that stroke, cost more than this)
+    QImage layer(size, QImage::Format_ARGB32_Premultiplied);
+    layer.fill(Qt::transparent);
+    return layer;
+}
+
+QImage stroke_contours(const std::vector<ContourLayer>& layers, const ContourKey& key, int threads, const QRect& part) {
     // the same pixels from the outlines' cells (stroke_fill.h): no walk of a tile's lines per pool of cells
     static const bool qt_only = std::getenv("LAMINA_QT_STROKES") != nullptr;      // (checks: the tiles below)
     if (!qt_only && !layers.empty() && !key.dev.isEmpty()) {
-        QImage layer(key.dev, QImage::Format_ARGB32_Premultiplied);
-        layer.fill(Qt::transparent);
+        const QRect of = part.isNull() ? QRect(QPoint(0, 0), key.dev) : part & QRect(QPoint(0, 0), key.dev);
+        QImage layer = clear_layer(of.size());
         QTransform to_canvas, to_device;
         to_canvas.translate(key.f.left(), key.f.top());
         to_canvas.scale(key.f.width() / std::max(1, key.w), key.f.height() / std::max(1, key.h));
@@ -1077,11 +1183,12 @@ QImage stroke_contours(const std::vector<ContourLayer>& layers, const ContourKey
             s.end_line();
         }
         if (all) {
-            fill_strokes(layer, to_device, painter_clip(to_device, key.t), sets, threads);
+            fill_strokes(layer, to_device, painter_clip(to_device, key.t), sets, threads, of.topLeft());
             layer.setDevicePixelRatio(key.dpr);
             return layer;
         }
     }
+    if (!part.isNull()) return stroke_contours(layers, key, threads).copy(part & QRect(QPoint(0, 0), key.dev));
     const QSize size = key.dev;
     const double dpr = key.dpr, pt = key.pt;
     const QRectF clip = key.t;

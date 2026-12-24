@@ -77,7 +77,9 @@ Id open_file(const std::string& path, unsigned flags) {
 }
 
 Id create_file(const std::string& path, bool exclusive) {
-    return Id(check(H5Fcreate(path.c_str(), exclusive ? H5F_ACC_EXCL : H5F_ACC_TRUNC, H5P_DEFAULT, H5P_DEFAULT),
+    Id fcpl(check(H5Pcreate(H5P_FILE_CREATE), "Unable to make a property list"));
+    H5Pset_obj_track_times(fcpl, 0);   // the root group holds no creation time: the same run gives the same bytes
+    return Id(check(H5Fcreate(path.c_str(), exclusive ? H5F_ACC_EXCL : H5F_ACC_TRUNC, fcpl, H5P_DEFAULT),
                     "Unable to create file " + path));
 }
 

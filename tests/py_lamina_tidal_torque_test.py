@@ -468,6 +468,20 @@ def t_options():
     check_stacks(t)
 
 
+def t_threads():
+    """The same table at one thread and at four (the odd grid too, where no mode is its own opposite but k = 0)."""
+    for grid in ("0", "45"):
+        t = []
+        for n in ("1", "4"):
+            lamina("-o", TMP / f"threads{n}.h5", "--min-particles", "100", "--min-count", "4", "--n-boot", "20", "--grid", grid,
+                   "--threads", n)
+            t.append(read_table(TMP / f"threads{n}.h5"))
+        assert t[0].keys() == t[1].keys()
+        for k in t[0]:
+            a, b = np.asarray(t[0][k]), np.asarray(t[1][k])
+            assert a.dtype == b.dtype and a.tobytes() == b.tobytes() if a.dtype != object else (a == b).all(), k
+
+
 def t_refusals():
     for args, words in ((("--halos", "subhalos"), "--halos"), (("--tidal-from", "x"), "--tidal-from"),
                         (("--mass", "subhalo"), "--mass subhalo"), (("--grid", "4"), "--grid"),
@@ -504,6 +518,7 @@ check("defaults: halos, final and initial spins, inertia, the velocities' tidal 
 check("a nearly quadratic potential: the tidal-torque expansion gives j_IC", t_smooth_field)
 check("raw chunks and an h-free combined_ics.hdf5; IDs far apart", t_layouts)
 check("options: the density's contrast on another grid, centrals, mass bins, factors, seed", t_options)
+check("the same table at 1 and 4 threads, on an even and on an odd grid", t_threads)
 check("bad arguments, missing or foreign initial conditions refused", t_refusals)
 check("plot_tidal_torque.py draws the table", t_plot)
 raise SystemExit(summary())

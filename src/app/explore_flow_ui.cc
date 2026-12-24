@@ -77,9 +77,9 @@ const char* kColourTip =
 const char* kResTip =
     "How finely the flow lines read the velocity: each snapshot's velocity grid averaged to at most this many cells a "
     "side. The quick default is coarse but every snapshot fits in memory, so scrolling is quick. Finer follows "
-    "narrower filaments but each snapshot is larger: a 1024³ velocity grid is 12.9 GB, read from disk (about 13 s "
-    "from the internal disk), and path lines and streaklines then hold two snapshots at a time and read them again "
-    "for each new slice. Seeds by mass come from the quick grid's density. Particle paths use the particles, not "
+    "narrower filaments but each snapshot is larger: a 1024³ velocity grid is 12.9 GB. At the grid's own cells each "
+    "snapshot is read whole the first time only (about 13 s from the internal disk: its fastest speed sets the lines' "
+    "steps); after that only the parts that the lines pass are read. Seeds by mass come from the quick grid's density. Particle paths use the particles, not "
     "these grids";
 const char* kSeedsTip =
     "Where path lines start. By mass: drawn in proportion to the density over the slice (each of count² equal shares "
@@ -235,12 +235,15 @@ void FlowPanel::set_output(std::shared_ptr<const ex::OutputSet> o, const fl::Out
                       fmt("%.2f GB", gb) + "), read once and kept";
             } else {
                 const bool slow = gb > 4.0;
+                const bool parts = out_ && fl::flow_in_place(out_, L);    // the grid's own cells, off its file
                 label = cube + (L >= top ? " (the grid's own)" : "") + fmt(" · %.1f GB a snapshot", gb) +
-                        (slow ? " · slow" : " · slower");
+                        (!slow ? " · slower" : parts ? " · slow the first time" : " · slow");
                 tip = "Each snapshot's velocity at " + cube + " cells: " + fmt("%.1f GB", gb) +
                       " a snapshot, read from disk the first time (about 1 s per GB from the internal disk, longer "
                       "from an external one). " +
-                      (slow ? "Path lines and streaklines then hold two snapshots at a time and read them again "
+                      (parts ? "After that only the parts that the lines pass are read: a small share of the file for "
+                               "each new slice."
+                       : slow ? "Path lines and streaklines then hold two snapshots at a time and read them again "
                               "whenever the slice or the view changes; streamlines keep their one snapshot."
                             : "Every snapshot of a run is kept in memory, so the next slice is quick.");
             }

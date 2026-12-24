@@ -9,6 +9,9 @@ cd "$ROOT" || exit 1
 source "${SCRIPT_DIR}/precision.sh"     # LAMINA_TEST_PRECISION=double: the double pair
 # the gradient route's environment pin: the runs below name their route by flag, and P14 checks the binary's default
 unset LAMINA_FACE_GRADIENT
+# the tetrahedron-by-tetrahedron engine (windows, the GPU, '--per-tet-gradient'), so that every route's bytes can be compared;
+# P21 holds the shared-face engine, the default of an Exact run on the CPU, to it
+export LAMINA_MESH_DEPOSIT=0
 precision_require "${PS_BIN}"
 [ -x "${PS_BIN}" ] || { echo "FAIL: ${PS_BIN} is not built"; exit 1; }
 TMP="${LAMINA_TEST_TMP}/ps_face_gradient_check"
@@ -39,6 +42,7 @@ for amp in 0.6 2.0; do
     run "b$amp" "pan_$amp" OMP_NUM_THREADS=1 LAMINA_DEPOSIT_THREADS=1 -- --per-tet-gradient
     run "f$amp" "pan_$amp" OMP_NUM_THREADS=1 LAMINA_DEPOSIT_THREADS=1 -- --face-gradient
 done
+for amp in 0.6 2.0; do run "m$amp" "pan_$amp" LAMINA_MESH_DEPOSIT=1 -- --face-gradient; done
 echo ">> determinism (10 threads, slab mode), --partition 2 2 2, a one-cell --grid-window"
 run t10  pan_2.0 OMP_NUM_THREADS=1 LAMINA_DEPOSIT_THREADS=10 -- --face-gradient
 run slab pan_2.0 OMP_NUM_THREADS=1 LAMINA_DEPOSIT_THREADS=6 LAMINA_DEPOSIT_SLABS=1 -- --face-gradient
@@ -158,6 +162,18 @@ out(good, what)
 g = np.fromfile(f"{tmp}/f2.0.a_velGradStreams", dtype=dt).reshape(-1, 9)
 out(np.array_equal((g[:, 0] + g[:, 4]) + g[:, 8], np.fromfile(f"{tmp}/f2.0.a_velDivStreams", dtype=dt)),
     "P15 the trace of '.a_velGradStreams' is '.a_velDivStreams' (byte-identical)")
+# P21: every grid of the shared-face engine; each to its own rms, the caustics' cells included
+bad, worst = [], 0.0
+for amp in ("0.6", "2.0"):
+    for s in ("a_den", "a_vel", "a_velGrad", "a_velDiv", "a_velShear", "a_velVort", "a_massFluxDiv",
+              "a_velGradStreams", "a_velDivStreams", "a_velShearStreams", "a_velVortStreams"):
+        a, c = rd(f"f{amp}.{s}"), rd(f"m{amp}.{s}")
+        # (a pancake has no vorticity: rounding, on the gradient's scale)
+        scale = np.sqrt((rd(f"f{amp}.a_velGrad{'Streams' if 'Streams' in s else ''}" if "Vort" in s else f"f{amp}.{s}") ** 2).mean())
+        d = np.abs(a - c).max() / scale if a.size == c.size and a.size else 1.0
+        worst = max(worst, d)
+        if d > 2e-5: bad.append(f"{amp} {s} {d:.2g}")
+out(not bad, f"P21 the shared-face engine's grids against the cell-by-cell ones: at most {worst:.2g} of each one's rms {bad or ''}")
 # P5
 p = rd("part.a_velDiv")
 e, m = np.abs(p - f).max() / rmsf, abs(p.mean()) / rmsf
@@ -581,7 +597,7 @@ EOF
     if ! precision_double; then   # the hook's shares are fixed-point words: the single build (ps_fixed_moments_check.sh F5)
         run nc pan_2.0 OMP_NUM_THREADS=1 LAMINA_TEST_NAN_SHARE=50 -- --face-gradient
         run ng pan_2.0 OMP_NUM_THREADS=1 LAMINA_TEST_NAN_SHARE=50 -- --face-gradient --gpu
-        drops() { sed -n 's/.*face mass flux (--face-gradient) grid \([0-9][0-9]*\).*/\1/p' "$TMP/$1.log" | head -1; }
+        drops() { sed -n 's/.*face mass flux (--face-gradient[^)]*) grid \([0-9][0-9]*\).*/\1/p' "$TMP/$1.log" | head -1; }
         dc="$(drops nc)"; dg="$(drops ng)"
         if ! gpu_walked ng; then
             fail "P12 the NaN hook: the --gpu run did not deposit on the GPU or skipped the face walk (see $TMP/ng.log)"

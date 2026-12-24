@@ -267,6 +267,7 @@ int run_void_halos(int argc, char** argv) {
     ov.estimator = estimator;
     h5::quiet();
     try {
+        StageClock clock;
         const OutputInput in = find_output(path, ov);
         if (in.kind != "grids" || in.dim != 3 || !in.frame.periodic) {
             say("lamina void-halos: " + in.root + ": the halos need a periodic 3D box of grids");
@@ -324,6 +325,7 @@ int run_void_halos(int argc, char** argv) {
             std::to_string(hs.size()) + " " + hs.kind + " (" + hs.source + ") with at least " +
             std::to_string(min_particles) + " particles (" + fmt_g(double(min_particles) * mp, 3) + " Msun)");
 
+        clock.mark("halos");
         // the voids
         CatalogueResult cr;
         try {
@@ -379,6 +381,7 @@ int run_void_halos(int argc, char** argv) {
             n_hmf_radius += std::isfinite(RH[t]);
         }
 
+        clock.mark("voids");
         // the shells
         Shells s;
         s.nx = size_t(x_bins);
@@ -502,6 +505,7 @@ int run_void_halos(int argc, char** argv) {
             if (std::isfinite(best)) halo_xh[q] = best;
         }
 
+        clock.mark("halos in shells");
         // the matter in the same shells, and the voids' union within --hmf-x R, from the density grid
         const int kp = blocks_that_fit(in, o, 5.0);
         if (!kp) {
@@ -515,7 +519,7 @@ int run_void_halos(int argc, char** argv) {
             ng = density.n0;
             cell = box / double(ng);
             std::vector<uint8_t> inside(size_t(density.size()), 0);
-#pragma omp parallel for schedule(dynamic, 2)
+#pragma omp parallel for schedule(dynamic, 1)
             for (size_t v = 0; v < nv; v++) {
                 const double rc = std::max(x_out * R[v], std::isfinite(RH[v]) ? hmf_x * RH[v] : 0.0) / cell;
                 double cg[3];
@@ -526,33 +530,64 @@ int run_void_halos(int argc, char** argv) {
                     hi[a] = int64_t(std::ceil(cg[a] + rc));
                 }
                 auto wrapi = [&](int64_t i) { return ((i % ng) + ng) % ng; };
+                const double reach2 = rc * cell * rc * cell * (1.0 + 1e-9);
+                std::vector<double> dist, sum(s.nx + 1, 0.0);
+                std::vector<int32_t> shell;
+                std::vector<int64_t> num(s.nx + 1, 0);
                 for (int64_t i = lo[0]; i <= hi[0]; i++) {
                     const double di = (double(i) + 0.5 - cg[0]) * cell;
                     const int64_t wi = wrapi(i);
                     for (int64_t j = lo[1]; j <= hi[1]; j++) {
                         const double dj = (double(j) + 0.5 - cg[1]) * cell;
                         const int64_t wj = wrapi(j);
-                        for (int64_t k = lo[2]; k <= hi[2]; k++) {
-                            const double dk = (double(k) + 0.5 - cg[2]) * cell;
-                            const double d = std::sqrt(di * di + dj * dj + dk * dk), x = d / R[v];
-                            const bool in_hmf = d < hmf_x * RH[v];     // false for a NaN radius
-                            if (x >= x_out && !in_hmf) continue;
-                            const int64_t idx = density.idx(wi, wj, wrapi(k));
-                            if (x < x_max) {
-                                const size_t sh = std::min(s.nx - 1, size_t(x / x_max * double(s.nx)));
-                                s.msum[v * s.nx + sh] += double(density.v[size_t(idx)]);
-                                s.mcells[v * s.nx + sh]++;
-                            }
-                            if (in_hmf) {
+                        const double left = reach2 - di * di - dj * dj;      // the cells of the row within reach
+                        if (left < 0) continue;
+                        const double half = std::sqrt(left) / cell + 1e-6;
+                        const int64_t k0 = std::max(lo[2], int64_t(std::ceil(cg[2] - 0.5 - half))),
+                                      k1 = std::min(hi[2], int64_t(std::floor(cg[2] - 0.5 + half)));
+                        const int64_t nk = k1 - k0 + 1;
+                        if (nk <= 0) continue;
+                        // each cell's distance and shell (the last one: beyond x_max), then the sums in the row's order
+                        if (dist.size() < size_t(nk)) dist.resize(size_t(nk)), shell.resize(size_t(nk));
+                        const double ij2 = di * di + dj * dj, Rv = R[v], first = cg[2];
+                        const int32_t out = int32_t(s.nx);
+                        double* ds = dist.data();
+                        int32_t* sh = shell.data();
+#pragma omp simd
+                        for (int64_t t = 0; t < nk; t++) {
+                            const double dk = (double(int32_t(t + k0)) + 0.5 - first) * cell;
+                            const double d = std::sqrt(ij2 + dk * dk), x = d / Rv;
+                            const int32_t at = int32_t(std::min(x, x_max) / x_max * double(out));
+                            ds[t] = d;
+                            sh[t] = x < x_max ? std::min(out - 1, at) : out;
+                        }
+                        const int64_t row = density.idx(wi, wj, 0);
+                        int64_t z = wrapi(k0);
+                        for (int64_t t = 0; t < nk; t++) {
+                            sum[size_t(sh[t])] += double(density.v[size_t(row + z)]);
+                            num[size_t(sh[t])]++;
+                            z = z + 1 == ng ? 0 : z + 1;
+                        }
+                        if (!std::isfinite(RH[v])) continue;
+                        const double within = hmf_x * RH[v];
+                        z = wrapi(k0);
+                        for (int64_t t = 0; t < nk; t++) {
+                            if (ds[t] < within) {
 #pragma omp atomic write
-                                inside[size_t(idx)] = 1;
+                                inside[size_t(row + z)] = 1;
                             }
+                            z = z + 1 == ng ? 0 : z + 1;
                         }
                     }
+                }
+                for (size_t sh = 0; sh < s.nx; sh++) {
+                    s.msum[v * s.nx + sh] = sum[sh];
+                    s.mcells[v * s.nx + sh] = num[sh];
                 }
             }
             for (uint8_t b : inside) union_cells += b;
         }
+        clock.mark("matter in shells");
         const double union_volume = double(union_cells) * cell * cell * cell;
 
         // the halo mass function inside the voids' union against the box (a mass below one particle's, which some
@@ -611,9 +646,10 @@ int run_void_halos(int argc, char** argv) {
             std::vector<int64_t> draws;
             rng.below(n, int64_t(n_boot) * n, draws);
             std::vector<StackValues> boots(static_cast<size_t>(n_boot));
-            std::vector<size_t> pick(static_cast<size_t>(n));
+#pragma omp parallel for schedule(dynamic, 1)
             for (int q = 0; q < n_boot; q++) {
-                for (int64_t k = 0; k < n; k++) pick[size_t(k)] = mem[size_t(draws[size_t(q * n + k)])];
+                std::vector<size_t> pick(static_cast<size_t>(n));
+                for (int64_t k = 0; k < n; k++) pick[size_t(k)] = mem[size_t(draws[size_t(int64_t(q) * n + k)])];
                 boots[size_t(q)] = stack_of(s, pick);
             }
             auto put = [&](std::vector<double>& dst, size_t at, double value, auto get) {
@@ -634,6 +670,7 @@ int run_void_halos(int argc, char** argv) {
             for (size_t m = 0; m < NM; m++) put(st_fit, b * NM + m, full.fit[m], [&](const StackValues& sv) { return sv.fit[m]; });
         }
 
+        clock.mark("stacks");
         // the table
         TableWriter tw(out);
         tw.attr("format", "lamina-void-halos-1");

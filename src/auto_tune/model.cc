@@ -15,6 +15,13 @@ constexpr double kStdVertexBytes = 16. + 24. + 48. + kTetsPerVertex * 72.;
 // finished tessellation. Fitted on the 27 partitions of a 256^3 Zel'dovich box at 512^3, 6 threads, with freed memory handed back
 // (main.cpp dtfeAllocatorReexec); TNG partitions inserting in parallel are not measured. (Standard DTFE: std_plan.cc stdInsertBytes.)
 constexpr double kParInsertBytes = 250.;
+// PS-DTFE's flat partitions (ps_flat_partition.h), per point of the padded box, which reaches kFlatPadding mean spacings beyond the
+// partition (dtfe/ps_flat_select.cc: 3, and 3.9 where that proves too little): while the points are tessellated (the points 64 B, 6.24
+// cells of 64 B, the tetrahedra read off them), and what stays through the deposit. Fitted with '--max-concurrent 1' on a
+// 128^3 box of cosmological displacements (measured 750 and 230)
+constexpr double kFlatBuildBytes = 800., kFlatMeshBytes = 260., kFlatPadding = 3.9;
+// ... and from this many particles on they take a split below kAutoMinN too: they cost a third of one domain's CGAL cells
+constexpr double kFlatMinN = 2.5e5;
 // the PS GPU deposit's flat arrays per tetrahedron: the 16-float record (64 B), the mass and the finite-cell ordinal
 // (4 B each)
 constexpr double kGpuTetBytes = 72.;

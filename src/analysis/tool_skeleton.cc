@@ -15,8 +15,11 @@
 #include <filesystem>
 #include <iostream>
 #include <limits>
+#include <memory>
+#include <new>
 #include <sstream>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include <omp.h>
@@ -26,6 +29,7 @@
 #include "grid_input.h"
 #include "npstats.h"
 #include "numpy_ops.h"
+#include "pairwise_omp.h"
 #include "shells.h"
 #include "spectral.h"
 #include "table_io.h"
@@ -49,6 +53,17 @@ constexpr int kShellDirs = 200;                            // skeleton.void_shel
 constexpr int kTop = 10;
 const double kNan = std::numeric_limits<double>::quiet_NaN();
 
+// (a vector's values left unset: every one is written before it is read, by the threads that use them)
+template <class T>
+struct Unset : std::allocator<T> {
+    template <class U>
+    struct rebind { using other = Unset<U>; };
+    template <class U>
+    void construct(U* p) { ::new (static_cast<void*>(p)) U; }
+    template <class U, class... A>
+    void construct(U* p, A&&... a) { ::new (static_cast<void*>(p)) U(std::forward<A>(a)...); }
+};
+
 // The density (rho/rho_bar) in the grid's own precision: a float32 grid held as float32 (half the memory), each value
 // read widened to double, the numbers a double copy gives.
 struct Density {
@@ -56,8 +71,7 @@ struct Density {
     std::vector<double> d;
     double operator[](size_t i) const { return f.empty() ? d[i] : double(f[i]); }
     double total() const {                                 // numpy's pairwise sum, in double
-        return f.empty() ? pairwise_sum<double>(d.data(), int64_t(d.size()))
-                         : pairwise_sum<float, double>(f.data(), int64_t(f.size()));
+        return pairwise_parallel<double>([this](int64_t i) { return (*this)[size_t(i)]; }, int64_t(f.size() + d.size()));
     }
 };
 
@@ -84,21 +98,16 @@ struct Components {
     std::vector<uint32_t> label;
 };
 
-uint32_t find_root(std::vector<uint32_t>& p, uint32_t x) {
-    while (p[x] != x) {
-        p[x] = p[p[x]];
-        x = p[x];
-    }
-    return x;
-}
+// Blocks of one size, whatever the thread count
+constexpr int64_t kBlock = int64_t(1) << 18;
 
+// (a union-find whose cells point to smaller ones: a component's root is its first cell in C order)
 Components components(const std::vector<uint8_t>& mask, int64_t n, int connectivity, const Density* den,
                       bool want_labels) {
     const size_t cells = mask.size();
     if (cells >= size_t(std::numeric_limits<uint32_t>::max()))
         throw std::runtime_error("the skeleton's components need a grid below 1625^3 cells");
-    std::vector<uint32_t> parent(cells);
-    for (size_t i = 0; i < cells; i++) parent[i] = uint32_t(i);
+    std::vector<uint32_t, Unset<uint32_t>> parent(cells);
     // the forward half of the neighbourhood: 6 -> 3 offsets, 18 -> 9, 26 -> 13
     std::vector<std::array<int, 3>> offs;
     for (int a = -1; a <= 1; a++)
@@ -109,36 +118,75 @@ Components components(const std::vector<uint8_t>& mask, int64_t n, int connectiv
                 const int key = a * 9 + b * 3 + c;
                 if (key > 0) offs.push_back({a, b, c});
             }
-    for (int64_t i = 0; i < n; i++)
-        for (int64_t j = 0; j < n; j++)
+    uint32_t* const p = parent.data();
+    auto root = [p](uint32_t x) {
+        while (p[x] != x) {
+            p[x] = p[p[x]];
+            x = p[x];
+        }
+        return x;
+    };
+    // layer i joined within itself (step 0) or to the next one (step 1)
+    auto join = [&](int64_t i, int step) {
+        const int64_t ii = (i + step) % n;
+        for (int64_t j = 0; j < n; j++) {
+            const uint8_t* const row = mask.data() + (i * n + j) * n;
             for (int64_t k = 0; k < n; k++) {
+                if (!row[k]) continue;
                 const size_t at = size_t((i * n + j) * n + k);
-                if (!mask[at]) continue;
                 for (const auto& o : offs) {
-                    const int64_t ii = (i + o[0] + n) % n, jj = (j + o[1] + n) % n, kk = (k + o[2] + n) % n;
+                    if (o[0] != step) continue;
+                    const int64_t jj = (j + o[1] + n) % n, kk = (k + o[2] + n) % n;
                     const size_t bt = size_t((ii * n + jj) * n + kk);
                     if (!mask[bt]) continue;
-                    const uint32_t ra = find_root(parent, uint32_t(at)), rb = find_root(parent, uint32_t(bt));
-                    if (ra != rb) parent[std::max(ra, rb)] = std::min(ra, rb);
+                    const uint32_t ra = root(uint32_t(at)), rb = root(uint32_t(bt));
+                    if (ra != rb) p[std::max(ra, rb)] = std::min(ra, rb);
                 }
             }
-    // compact ids in the order of each component's first cell; sizes and masses in C order
-    constexpr uint32_t kNone = std::numeric_limits<uint32_t>::max();
-    std::vector<uint32_t> id(cells, kNone);
-    std::vector<int64_t> count;
-    std::vector<double> mass;
+        }
+    };
+    // a slab of layers a thread, its cells joined to each other alone; then the slabs' faces in turn
+    const int64_t slabs = std::min<int64_t>(n, std::max(1, omp_get_max_threads()));
+#pragma omp parallel for schedule(static, 1)
+    for (int64_t q = 0; q < slabs; q++) {
+        const int64_t i0 = n * q / slabs, i1 = n * (q + 1) / slabs;
+        for (size_t c = size_t(i0 * n * n); c < size_t(i1 * n * n); c++) p[c] = uint32_t(c);
+        for (int64_t i = i0; i < i1; i++) {
+            join(i, 0);
+            if (i + 1 < i1) join(i, 1);
+        }
+    }
+    for (int64_t q = 0; q < slabs; q++) join(n * (q + 1) / slabs - 1, 1);
+    // compact ids in the order of each component's first cell, its root: 'id' of a cell of the mask
+    const int64_t blocks = (int64_t(cells) + kBlock - 1) / kBlock;
+    std::vector<uint32_t> first(size_t(blocks) + 1, 0);
+#pragma omp parallel for schedule(static)
+    for (int64_t b = 0; b < blocks; b++)
+        for (size_t i = size_t(b * kBlock); i < std::min(cells, size_t((b + 1) * kBlock)); i++) first[size_t(b) + 1] += mask[i] && p[i] == i;
+    for (int64_t b = 0; b < blocks; b++) first[size_t(b) + 1] += first[size_t(b)];
+    std::vector<uint32_t, Unset<uint32_t>> id(cells);
+#pragma omp parallel for schedule(static)
+    for (int64_t b = 0; b < blocks; b++) {
+        uint32_t next = first[size_t(b)];
+        for (size_t i = size_t(b * kBlock); i < std::min(cells, size_t((b + 1) * kBlock)); i++)
+            if (mask[i] && p[i] == i) id[i] = next++;
+    }
+#pragma omp parallel for schedule(static)
+    for (int64_t b = 0; b < blocks; b++)
+        for (size_t i = size_t(b * kBlock); i < std::min(cells, size_t((b + 1) * kBlock)); i++) {
+            if (!mask[i] || p[i] == i) continue;
+            uint32_t x = p[i];
+            while (p[x] != x) x = p[x];
+            id[i] = id[x];
+        }
+    std::vector<uint32_t, Unset<uint32_t>>().swap(parent);
+    // sizes, and masses in C order
+    std::vector<int64_t> count(size_t(first.back()), 0);
+    std::vector<double> mass(den ? count.size() : 0, 0.0);
     for (size_t i = 0; i < cells; i++) {
         if (!mask[i]) continue;
-        const uint32_t r = find_root(parent, uint32_t(i));
-        if (id[r] == kNone) {
-            id[r] = uint32_t(count.size());
-            count.push_back(0);
-            if (den) mass.push_back(0.0);
-        }
-        const uint32_t c = id[r];
-        count[c]++;
-        if (den) mass[c] += (*den)[i];
-        if (want_labels) id[i] = c;               // a non-root cell's slot is never a root's: its compact id
+        count[id[i]]++;
+        if (den) mass[id[i]] += (*den)[i];
     }
     std::vector<size_t> order(count.size());
     for (size_t q = 0; q < order.size(); q++) order[q] = q;
@@ -152,86 +200,100 @@ Components components(const std::vector<uint8_t>& mask, int64_t n, int connectiv
         std::vector<uint32_t> rank(count.size());
         for (size_t q = 0; q < order.size(); q++) rank[order[q]] = uint32_t(q + 1);
         out.label.assign(cells, 0);
-        for (size_t i = 0; i < cells; i++)
-            if (mask[i]) out.label[i] = rank[id[i]];
+#pragma omp parallel for schedule(static)
+        for (int64_t i = 0; i < int64_t(cells); i++)
+            if (mask[size_t(i)]) out.label[size_t(i)] = rank[id[size_t(i)]];
     }
     return out;
 }
 
 // The exact periodic squared Euclidean distance (in cells) of every cell to the nearest set cell of the mask; -1 where
-// the mask is empty. Felzenszwalb & Huttenlocher's lower envelope per axis, the line's images one box either side.
-std::vector<int64_t> periodic_edt(const std::vector<uint8_t>& mask, int64_t n) {
-    constexpr int64_t kInf = std::numeric_limits<int64_t>::max();
-    const size_t cells = mask.size();
-    std::vector<int64_t> d(cells, kInf);
-    // axis 2: the 1D periodic distance
-#pragma omp parallel for schedule(static)
-    for (int64_t line = 0; line < n * n; line++) {
-        const size_t base = size_t(line * n);
-        // forward then backward over two turns of the ring
-        std::vector<int64_t> best(size_t(n), kInf);
-        int64_t last = -1;
-        for (int64_t k = 0; k < 2 * n; k++) {
-            const int64_t kk = k % n;
-            if (mask[base + size_t(kk)]) last = k;
-            if (last >= 0) best[size_t(kk)] = std::min(best[size_t(kk)], k - last);
-        }
-        last = -1;
-        for (int64_t k = 2 * n - 1; k >= 0; k--) {
-            const int64_t kk = k % n;
-            if (mask[base + size_t(kk)]) last = k;
-            if (last >= 0) best[size_t(kk)] = std::min(best[size_t(kk)], last - k);
-        }
-        for (int64_t k = 0; k < n; k++) {
-            const int64_t b = best[size_t(k)];
-            d[base + size_t(k)] = b == kInf ? kInf : b * b;
-        }
-    }
-    // axes 1 and 0: the lower envelope of the parabolas f(q) + (x - q)^2 over the line's three images
-    for (int axis = 1; axis >= 0; axis--) {
-        const int64_t stride = axis == 1 ? n : n * n;
+// the mask is empty. Felzenszwalb & Huttenlocher's lower envelope per axis. A line's lowest value holds its own cell, and
+// nothing beyond it can be nearer than it is: once round the ring from there to its image is the whole envelope.
+using Squares = std::vector<int32_t, Unset<int32_t>>;     // (at most 3 (n/2)^2, n < 1625)
+Squares periodic_edt(const std::vector<uint8_t>& mask, int64_t n) {
+    constexpr int32_t kInf = std::numeric_limits<int32_t>::max();
+    constexpr int64_t kLines = 16;                         // side by side: a cache line of each row
+    Squares d(mask.size());
 #pragma omp parallel
-        {
-            std::vector<int64_t> f(static_cast<size_t>(n)), v(static_cast<size_t>(3 * n));
-            std::vector<double> z(size_t(3 * n + 1));
+    {
+        std::vector<int32_t> f(size_t(kLines * n)), g(size_t(n + 1)), v(size_t(n + 1));
+        std::vector<double> z(size_t(n + 2));
+        // axis 2: the 1D periodic distance, forward then backward over two turns of the ring
 #pragma omp for schedule(static)
-            for (int64_t line = 0; line < n * n; line++) {
-                // the line along 'axis' through the other two coordinates
-                const int64_t a = line / n, b = line % n;
-                const int64_t base = axis == 1 ? a * n * n + b : a * n + b;
-                bool any = false;
-                for (int64_t q = 0; q < n; q++) {
-                    f[size_t(q)] = d[size_t(base + q * stride)];
-                    any = any || f[size_t(q)] != kInf;
+        for (int64_t line = 0; line < n * n; line++) {
+            const uint8_t* const m = mask.data() + line * n;
+            int32_t* const to = d.data() + line * n;
+            int64_t last = -1;
+            for (int64_t k = n - 1; k >= 0 && last < 0; k--)
+                if (m[k]) last = k;
+            if (last < 0) {
+                std::fill_n(to, n, kInf);
+                continue;
+            }
+            int64_t near = last - n;                       // the last set cell before the line, one turn back
+            for (int64_t k = 0; k < n; k++) {
+                if (m[k]) near = k;
+                to[k] = int32_t(k - near);
+            }
+            for (int64_t k = 0; k < n; k++)
+                if (m[k]) {
+                    near = k + n;
+                    break;
                 }
-                if (!any) continue;
-                int64_t k = -1;
-                for (int64_t qq = -n; qq < 2 * n; qq++) {
-                    const int64_t fq = f[size_t((qq % n + n) % n)];
-                    if (fq == kInf) continue;
-                    double s = 0;
-                    while (k >= 0) {
-                        const int64_t p = v[size_t(k)], fp = f[size_t((p % n + n) % n)];
-                        s = double((fq + qq * qq) - (fp + p * p)) / double(2 * qq - 2 * p);
-                        if (s <= z[size_t(k)]) k--;
-                        else break;
-                    }
-                    k++;
-                    v[size_t(k)] = qq;
-                    z[size_t(k)] = k == 0 ? -std::numeric_limits<double>::infinity() : s;
-                    z[size_t(k + 1)] = std::numeric_limits<double>::infinity();
-                }
-                int64_t j = 0;
-                for (int64_t x = 0; x < n; x++) {
-                    while (z[size_t(j + 1)] < double(x)) j++;
-                    const int64_t p = v[size_t(j)], dx = x - p;
-                    d[size_t(base + x * stride)] = dx * dx + f[size_t((p % n + n) % n)];
-                }
+            for (int64_t k = n - 1; k >= 0; k--) {
+                if (m[k]) near = k;
+                const int32_t e = std::min(to[k], int32_t(near - k));
+                to[k] = e * e;
             }
         }
+        // axes 1 and 0: the lower envelope of the parabolas f(q) + (x - q)^2
+        for (int axis = 1; axis >= 0; axis--) {
+            const int64_t stride = axis == 1 ? n : n * n;
+#pragma omp for schedule(static)
+            for (int64_t a = 0; a < n; a++)
+                for (int64_t b0 = 0; b0 < n; b0 += kLines) {
+                    const int64_t have = std::min(kLines, n - b0);
+                    int32_t* const base = d.data() + (axis == 1 ? a * n * n : a * n) + b0;
+                    for (int64_t q = 0; q < n; q++)
+                        for (int64_t l = 0; l < have; l++) f[size_t(l * n + q)] = base[q * stride + l];
+                    for (int64_t l = 0; l < have; l++) {
+                        int32_t* const line = f.data() + l * n;
+                        const int64_t low = std::min_element(line, line + n) - line;
+                        if (line[low] == kInf) continue;
+                        std::copy(line + low, line + n, g.begin());
+                        std::copy(line, line + low + 1, g.begin() + (n - low));
+                        int64_t k = -1;
+                        for (int64_t q = 0; q <= n; q++) {
+                            const int64_t fq = g[size_t(q)];
+                            if (fq == kInf) continue;
+                            double s = 0;
+                            while (k >= 0) {
+                                const int64_t p = v[size_t(k)];
+                                s = double((fq + q * q) - (g[size_t(p)] + p * p)) / double(2 * q - 2 * p);
+                                if (s <= z[size_t(k)]) k--;
+                                else break;
+                            }
+                            k++;
+                            v[size_t(k)] = int32_t(q);
+                            z[size_t(k)] = k == 0 ? -std::numeric_limits<double>::infinity() : s;
+                            z[size_t(k + 1)] = std::numeric_limits<double>::infinity();
+                        }
+                        int64_t j = 0;
+                        for (int64_t x = 0; x < n; x++) {
+                            while (z[size_t(j + 1)] < double(x)) j++;
+                            const int64_t p = v[size_t(j)], at = x + low;
+                            line[at < n ? at : at - n] = int32_t((x - p) * (x - p) + g[size_t(p)]);
+                        }
+                    }
+                    for (int64_t q = 0; q < n; q++)
+                        for (int64_t l = 0; l < have; l++) base[q * stride + l] = f[size_t(l * n + q)];
+                }
+        }
+#pragma omp for schedule(static)
+        for (int64_t i = 0; i < int64_t(d.size()); i++)
+            if (d[size_t(i)] == kInf) d[size_t(i)] = -1;
     }
-    for (auto& x : d)
-        if (x == kInf) x = -1;
     return d;
 }
 
@@ -268,7 +330,7 @@ std::vector<double> shell_fraction(const std::vector<uint8_t>& mask, int64_t n,
 
 // skeleton.nearest_wall_distance from the distance transform: per centre cell the distance to the nearest sheet cell
 // (0 on the sheet), NaN and 'bounded' beyond the cut-out
-void wall_distance(const std::vector<int64_t>& edt, int64_t n, const std::vector<std::array<int64_t, 3>>& cells,
+void wall_distance(const Squares& edt, int64_t n, const std::vector<std::array<int64_t, 3>>& cells,
                    int64_t cutout, std::vector<double>& dist, std::vector<uint8_t>& bounded) {
     const double bound = double(std::max<int64_t>(1, cutout));
     dist.assign(cells.size(), kNan);
@@ -419,19 +481,31 @@ int run_skeleton(int argc, char** argv) {
         // the fractions (skeleton.fractions): volume = cells / N, mass = the masked density's sum / the box's
         std::vector<std::string> groups, names;
         std::vector<double> vol, mass;
-        std::vector<double> gather;
+        std::vector<double, Unset<double>> gather;
         auto fraction = [&](const std::string& g, const std::string& name, auto&& in_mask) {
-            int64_t c = 0;
-            gather.clear();
-            for (size_t i = 0; i < cells; i++)
-                if (in_mask(i)) {
-                    c++;
-                    if (have_den) gather.push_back(den[i]);
+            const int64_t blocks = (int64_t(cells) + kBlock - 1) / kBlock;
+            std::vector<int64_t> at(size_t(blocks) + 1, 0);
+#pragma omp parallel for schedule(static)
+            for (int64_t b = 0; b < blocks; b++) {
+                int64_t in = 0;
+                for (size_t i = size_t(b * kBlock); i < std::min(cells, size_t((b + 1) * kBlock)); i++) in += in_mask(i);
+                at[size_t(b) + 1] = in;
+            }
+            for (int64_t b = 0; b < blocks; b++) at[size_t(b) + 1] += at[size_t(b)];
+            const int64_t c = at.back();
+            if (have_den) {                              // the mask's densities in C order, for numpy's sum of them
+                if (int64_t(gather.size()) < c) gather = decltype(gather)(size_t(c));
+#pragma omp parallel for schedule(static)
+                for (int64_t b = 0; b < blocks; b++) {
+                    double* to = gather.data() + at[size_t(b)];
+                    for (size_t i = size_t(b * kBlock); i < std::min(cells, size_t((b + 1) * kBlock)); i++)
+                        if (in_mask(i)) *to++ = den[i];
                 }
+            }
             groups.push_back(g);
             names.push_back(name);
             vol.push_back(double(c) / double(cells));
-            mass.push_back(have_den && tot > 0 ? pairwise_sum<double>(gather.data(), int64_t(gather.size())) / tot : kNan);
+            mass.push_back(have_den && tot > 0 ? pairwise_parallel<double>([&](int64_t i) { return gather[size_t(i)]; }, c) / tot : kNan);
         };
         const char* excl[5] = {"none", "k=0", "k=1", "k=2", "k=3"};
         for (int k = -1; k <= 3; k++) fraction("exclusive", excl[k + 1], [&](size_t i) { return kmax[i] == k; });
@@ -442,7 +516,7 @@ int run_skeleton(int argc, char** argv) {
         fraction("cumulative", "sheet", [&](size_t i) { return kmax[i] >= 1; });
         fraction("cumulative", "line", [&](size_t i) { return kmax[i] >= 2; });
         fraction("cumulative", "node", [&](size_t i) { return kmax[i] == 3; });
-        std::vector<double>().swap(gather);
+        decltype(gather)().swap(gather);
         t.attr_strings("fraction_groups", groups);
         t.attr_strings("fraction_names", names);
         t.f64("fraction_volume", vol);
@@ -457,7 +531,8 @@ int run_skeleton(int argc, char** argv) {
         for (const char* name : {"sheet", "line", "node"}) {
             const int lo = std::string(name) == "sheet" ? 1 : std::string(name) == "line" ? 2 : 3;
             std::vector<uint8_t> m(cells);
-            for (size_t i = 0; i < cells; i++) m[i] = kmax[i] >= lo;
+#pragma omp parallel for schedule(static)
+            for (int64_t i = 0; i < int64_t(cells); i++) m[size_t(i)] = kmax[size_t(i)] >= lo;
             const Components c = components(m, n, connectivity, dp, false);
             int64_t sum = 0;
             for (int64_t x : c.cells) sum += x;
@@ -502,7 +577,8 @@ int run_skeleton(int argc, char** argv) {
                 // the masks the metrics use: the fold and the sheet (denser than --sheet-min-density, components of
                 // --min-component cells and --min-component-mass of the mass)
                 std::vector<uint8_t> sheet(cells);
-                for (size_t i = 0; i < cells; i++) sheet[i] = kmax[i] >= 1;
+#pragma omp parallel for schedule(static)
+                for (int64_t i = 0; i < int64_t(cells); i++) sheet[size_t(i)] = kmax[size_t(i)] >= 1;
                 if (sheet_min_density > 0) {
                     if (!have_den) throw std::runtime_error("--sheet-min-density needs the density grid");
                     const float thr = float(sheet_min_density);
@@ -561,7 +637,7 @@ int run_skeleton(int argc, char** argv) {
                     r.push_back(rc);
                 }
                 const std::vector<double> dirs = shell_directions(kShellDirs, 3);
-                const std::vector<int64_t> edt = periodic_edt(sheet, n);
+                const Squares edt = periodic_edt(sheet, n);
                 const std::vector<double> vfold = shell_fraction(fold, n, centres, r, shells, dirs);
                 const std::vector<double> vsheet = shell_fraction(sheet, n, centres, r, shells, dirs);
                 std::vector<double> dist;
@@ -638,7 +714,8 @@ int run_skeleton(int argc, char** argv) {
                     z("sheet", vsheet, ns);
                     z("dist_r", dist_r, nd);
                     int64_t cf = 0, cs = 0;
-                    for (size_t i = 0; i < cells; i++) cf += fold[i], cs += sheet[i];
+#pragma omp parallel for schedule(static) reduction(+ : cf, cs)
+                    for (int64_t i = 0; i < int64_t(cells); i++) cf += fold[size_t(i)], cs += sheet[size_t(i)];
                     t.attr("null_draws", int64_t(null_draws));
                     t.attr("null_seed", int64_t(null_seed));
                     t.attr("box_fold_volume", double(cf) / double(cells));

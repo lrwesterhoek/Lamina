@@ -74,6 +74,8 @@ Tuning and diagnostic variables of the programs, for comparisons and profiling; 
 | `LAMINA_PARTICLE_STORE_GB` | PS-DTFE: the most of the particle store's copies on disk at a time (a round), in GB; the initial positions come on top | the disk's room |
 | `LAMINA_PARTICLE_STORE_SAMPLE` | PS-DTFE: about how many particles stand for all of them in the plans of a run with the particle store | 16000000 |
 | `LAMINA_DEPOSIT_SLABS`, `LAMINA_DEPOSIT_NSLABS` | PS-DTFE's CPU deposit in slabs along x (`1` forces, `0` forbids); their number | automatic |
+| `LAMINA_SWEEP_TASK` | standard DTFE's sweep: about how many particles a task tessellates (the same grids to rounding) | 200000 |
+| `LAMINA_SWEEP_WRITE` | standard DTFE's sweep: `0` keeps its grids in memory and writes them at the end (the same bytes) | writes as it goes |
 | `LAMINA_TRIANGULATION_THREADS` | forces the parallel insert with this many threads (`1`: sequential) | the rule |
 | `LAMINA_OVERLAP` | the look-ahead: `1` forces it, `0` forbids it | with a GPU deposit |
 | `LAMINA_GPU_ITEMS` | `0`: the GPU's per-tetrahedron kernels instead of the item kernels (for comparisons) | on |
@@ -89,7 +91,8 @@ Tuning and diagnostic variables of the programs, for comparisons and profiling; 
 | `LAMINA_MAP_TIMES` | `1`: Explore prints for each map it makes the ms of its plane and of its picture (stderr; changes no output) | off |
 | `LAMINA_QT_STROKES` | `1`: Explore's contour lines are filled by Qt's painter, not by the app's own filler (slower; the same pixels, but dashed lines start their dashes afresh where they come back into the picture) | off |
 | `LAMINA_CACHED_READ` | how Explore reads planes off a grid that the system holds in memory: `1` copies them, `0` maps the file (the same values) | 1 on macOS, else 0 |
-| `LAMINA_DIRECT_SMOOTH` | Explore's 3D smoothing sums the neighbours up to this width in cells and uses Fourier transforms above it; `0`: always transforms (the same map to 1e-6 of each cell) | 7 on ARM (arm64), else 3.5 |
+| `LAMINA_HALF_SMOOTH` | `0`: Explore's 3D smoothing of 3.3 cells and more goes over every cell, not through a grid of half the cells a side (the same map to 1e-6 of each cell, 1e-5 below 3.7 cells) | on |
+| `LAMINA_DIRECT_SMOOTH` | where Explore's 3D smoothing goes over every cell, it sums the neighbours up to this width in cells and uses Fourier transforms above it; `0`: always transforms (the same map to 1e-6 of each cell) | 7 on ARM (arm64), else 3.5 |
 | `LAMINA_TIMING` | `1`: `./lamina voids` (and the tools that build catalogues) prints the seconds of each stage, `timing <stage> <s>` on stderr (changes no output) | off |
 
 Test hooks, set only by the suites: `LAMINA_TEST_EXACT_R3D=1` (the exact deposit clips with r3d instead of the projection),

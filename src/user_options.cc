@@ -25,6 +25,7 @@
 
 #include <algorithm>
 #include <fstream>
+#include <sstream>
 #include <cstdio>
 #include <cstring>
 #include <cmath>
@@ -718,6 +719,11 @@ void User_options::addOptions(po::options_description &allOptions,
                     "of thousands of streams overlap. A map along z costs the least with a few cells in depth ('--grid N N "
                     "M' with a small M). Takes 32 B per cell of the pass's grid while it deposits. Implies '--exact' and "
                     "'--ps-no-diagnostics'.")
+            ("ps-stack", po::value<std::string>(&(this->psStackFile)), "PS-DTFE (3D, periodic, '--exact', 'density_a' alone, with or without "
+                    "'--ps-caustics'): instead of grid files, a stack of the '--grid' grid's planes written straight into the files of a "
+                    "'lamina stack' folder, in one sweep of the box with only some 64 planes in memory. The file names the planes, the "
+                    "pixels and the files; 'lamina stack --method exact' writes it. Exit status 4: this run's options or memory leave "
+                    "the sweep no way, nothing was written.")
             ("ps-tet-touch", po::bool_switch(&(this->psTetTouch)), "PS-DTFE with the exact deposit: also write the "
                     "tetrahedron-touch count '.tetTouch' in a whole-box run (4 B per cell at the run's peak). A '--grid-window' "
                     "run writes it without this; every other output is the same either way. Ignored, with a "
@@ -746,7 +752,7 @@ void User_options::addOptions(po::options_description &allOptions,
                     "By default the parallel insert runs for tessellations of at least a million points when more than one "
                     "core is free for it (LAMINA_TRIANGULATION_THREADS=N sets the count). It takes more memory (the auto-tuner "
                     "books it), and its vertex order varies from run to run, so float sums in that order move at rounding; "
-                    "in the single-precision build standard DTFE's exact grids and every PS-DTFE grid stay byte-identical. "
+                    "in the single-precision build standard DTFE's exact grids stay byte-identical. "
                     "'--sequential-triangulation' keeps the reproducible insert.")
             ("sequential-triangulation", po::bool_switch(&(this->sequentialTriangulation)), "both binaries: insert the particles one by one in spatial-sort order, bit-reproducible from run to run, "
                     "instead of the default rule (see '--parallel-triangulation'). LAMINA_TRIANGULATION_THREADS=1 does the "
@@ -959,6 +965,34 @@ void User_options::shortHelp( char *progName )
 }
 
 
+
+
+// The run log's run mode line (resolveRunMode, applyRunMode): what it set and why, on every run -- the threads (an
+// OMP_NUM_THREADS kept, a '--max-concurrent' that raised them), the GPU buffers of a GPU run, gentle's nice.
+std::string User_options::runModeLine() const
+{
+    RunModeState const &rm = runModeState();
+    std::ostringstream line;
+    line << "\t run mode               : " << runModeName( this->runMode ) << " (" << this->runModeSource << "; ";
+    if ( this->coreBudgetNote.rfind( "kept:", 0 ) == 0 )
+        line << rm.ompDefault << " threads (" << this->coreBudgetNote << ")";
+    else
+        line << this->coreBudget << " of " << rm.ompDefault << " threads"
+             << ( this->coreBudgetNote.empty() ? std::string() : " (" + this->coreBudgetNote + ")" );
+#if defined(PS_GPU)
+    bool const gpuBuffers = this->psUseMetal;
+#elif defined(DTFE_GPU)
+    bool const gpuBuffers = this->useMetal;
+#else
+    bool const gpuBuffers = false;   // (this build has no GPU path)
+#endif
+    if ( gpuBuffers )
+        line << "; GPU buffers up to " << std::lround( rm.gpuTargetSec * 1000. ) << " ms";
+    if ( not this->priorityNote.empty() )
+        line << "; " << this->priorityNote;
+    line << ")\n";
+    return line.str();
+}
 
 
 // Print the options the program will use.
@@ -1258,29 +1292,7 @@ void User_options::printOptions()
 #else
         message << "\t triangulation          : sequential insertion (this build has no parallel insert: TBB=auto/1 or TBB_STD=1 with the tbb library)\n";
 #endif
-    // the run mode (resolveRunMode, applyRunMode): what it set and why, on every run -- the threads (an
-    // OMP_NUM_THREADS kept, a '--max-concurrent' that raised them), the GPU buffers of a GPU run, gentle's nice
-    {
-        RunModeState const &rm = runModeState();
-        message << "\t run mode               : " << runModeName( this->runMode ) << " (" << this->runModeSource << "; ";
-        if ( this->coreBudgetNote.rfind( "kept:", 0 ) == 0 )
-            message << rm.ompDefault << " threads (" << this->coreBudgetNote << ")";
-        else
-            message << this->coreBudget << " of " << rm.ompDefault << " threads"
-                    << ( this->coreBudgetNote.empty() ? std::string() : " (" + this->coreBudgetNote + ")" );
-#if defined(PS_GPU)
-        bool const gpuBuffers = this->psUseMetal;
-#elif defined(DTFE_GPU)
-        bool const gpuBuffers = this->useMetal;
-#else
-        bool const gpuBuffers = false;   // (this build has no GPU path)
-#endif
-        if ( gpuBuffers )
-            message << "; GPU buffers up to " << std::lround( rm.gpuTargetSec * 1000. ) << " ms";
-        if ( not this->priorityNote.empty() )
-            message << "; " << this->priorityNote;
-        message << ")\n";
-    }
+    message << this->runModeLine();
 #ifdef PHASE_SPACE
     // the GPU share of a GPU run: 'auto', the default, where it is resolved (DTFE.cpp psResolveGpuShare: the exact
     // deposit of a build with the 3D GPU deposit); 'mixed' or a number given on any GPU run
@@ -1774,6 +1786,29 @@ std::string User_options::faceGradientBlocker(po::variables_map const &vm) const
 // '--grid' (no '--redshift-cone', no '--serve'); at most one scalar component; averaging method 1; in PS-DTFE no
 // '--ps-caustic-cusps'. A pass can still take the CPU (the 2^32-cell limit: avg1GpuUsable, psGpuEligible), with a warning
 // and a counted fall-back. Keep in step with those guards.
+// The sweep makes the exact averages of the density, the velocity and its face gradient, or of a scalar, over the whole periodic box
+// on the CPU: nothing asked for may need the partitions or CGAL's tessellation. LAMINA_STD_SWEEP=0: never.
+bool User_options::sweepOptions() const
+{
+#if NO_DIM==3 && !defined(PHASE_SPACE)
+    if ( not std::is_same<Real, float>::value or Env::integer( "LAMINA_STD_SWEEP", 1 ) == 0 ) return false;
+    Field a = this->aField, u = this->uField;
+    if ( not this->DTFE or this->method != 1 or not this->exactAverage or this->useMetal or not this->periodic or this->regionOn
+         or this->redshiftConeOn or this->userDefinedSampling or u.selected() or this->partitionGiven or this->partNo >= 0
+         or this->psServe or this->psResume or not this->psSamplePointsFile.empty() or not this->tessellationCacheDir.empty()
+         or this->Voronoi or this->approxPSD or this->poisson != 0 or this->randomSample >= Real(0.) )
+        return false;
+    bool const gradient = a.velocity_gradient or a.selectedVelocityDerivatives();
+    if ( not ( a.density or a.velocity or gradient or a.scalar ) or a.triangulation or a.velocity_std or a.velocity_dispersion
+         or a.scalar_gradient or a.selectedExactExtras() )
+        return false;
+    if ( gradient and not this->faceGradient ) return false;
+    return not ( a.scalar and ( a.velocity or gradient ) );   // (one linear field beside the density)
+#else
+    return false;
+#endif
+}
+
 bool User_options::gpuPathRuns(po::variables_map const &vm) const
 {
 #ifdef GPU_PATH_BUILT
@@ -2907,6 +2942,21 @@ void User_options::readOptions(int argc, char *argv[], bool getFileNames, bool s
     if ( not (this->uField.selected() or this->uField.triangulation or this->aField.selected() or this->aField.triangulation) )
         throwError( "No valid field interpolation quantities were selected for the computation. The program cannot continue since it does not compute anything." );
     
+#ifndef PHASE_SPACE
+    // the sweep on the CPU is faster than partition by partition on the GPU: it goes before a GPU that nobody asked for
+    if ( this->useMetal and this->gpuPicked )
+    {
+        this->useMetal = false;
+        if ( this->sweepOptions() )
+        {
+            this->gpuPicked = false;
+            this->gpuGivenUp = this->deviceLine;
+            this->deviceLine = "CPU (the default: the whole box in one sweep; --gpu deposits its partitions on the GPU)";
+        }
+        else this->useMetal = true;
+    }
+#endif
+
     this->applyRunMode();   // the run mode's levers, before any thread exists (after readPartitionOptions: maxConcurrentOn)
     
     if ( showOptions and not this->listOutputs )   // ('--list-outputs' prints its plan alone)

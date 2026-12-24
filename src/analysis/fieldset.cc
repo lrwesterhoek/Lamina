@@ -1,9 +1,11 @@
 #include "fieldset.h"
 #include "../env_knobs.h"
 #include "../field_table.h"
+#include "grid.h"
 #include "manifest.h"
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -317,8 +319,7 @@ std::vector<std::string> MeanFieldWork::names() const {
 }
 
 MeanFieldWork mean_field_work(bool defaults, const std::vector<std::string>& run_wrote,
-                              const std::vector<std::string>& extras, const std::map<std::string, std::string>& have,
-                              bool run_gradient) {
+                              const std::vector<std::string>& extras, const std::map<std::string, std::string>& have) {
     MeanFieldWork w;
     auto ncomp = [](const std::string& nm) {
         for (const auto& [f, k] : mean_field_defaults())
@@ -339,9 +340,7 @@ MeanFieldWork mean_field_work(bool defaults, const std::vector<std::string>& run
                 : x == "velocity_curl_free" || x == "velocity_rotational" ? w.helm_names
                                                                           : w.den_names);
     }
-    // the stage: the nine g_ab of the gradient pass (none when they come from the run's own gradient grid), else one
-    // output's components (the tidal tensor's six at most)
-    w.staged_cubes = w.grad_names.empty() || run_gradient ? 0 : 9;
+    // the stage: one output's components (the tidal tensor's six at most); the gradient pass stages nothing
     for (const auto& nm : w.helm_names) w.staged_cubes = std::max(w.staged_cubes, ncomp(nm));
     for (const auto& nm : w.den_names)
         if (nm != "momentum") w.staged_cubes = std::max(w.staged_cubes, ncomp(nm));
@@ -758,41 +757,35 @@ std::vector<T> FieldSet::load_as(const std::string& name, bool scaled) const {
     const int item = dtype_bytes(name);
     if (sizeof(T) < size_t(item)) fail(p + ": a float64 grid, not read as float32");
     const int64_t n = grid_n(), count = n * n * n * field_info(name)->ncomp;
+    if (!std::ifstream(p, std::ios::binary)) fail("cannot open " + p);
     std::vector<T> out;
-    out.resize(size_t(count));
-    FILE* f = std::fopen(p.c_str(), "rb");
-    if (!f) fail("cannot open " + p);
+    large_zeros(out, count);
     const float fac = scaled ? scale_factor32(name) : 1.0f;
-    if (sizeof(T) == size_t(item)) {
-        // the file's own type: straight into the result, then the factor in that type (float32: v * fac in float32)
-        const int64_t chunk = int64_t(1) << 24;
-        for (int64_t at = 0; at < count; at += chunk) {
-            const int64_t m = std::min(chunk, count - at);
-            if (std::fread(out.data() + at, sizeof(T), size_t(m), f) != size_t(m)) {
-                std::fclose(f);
-                fail(p + ": shorter than " + std::to_string(count) + " values");
+    const bool own_type = sizeof(T) == size_t(item);
+    const int64_t chunk = int64_t(1) << 21;              // values a thread reads at a time
+    std::atomic<bool> cut{false};
+#pragma omp parallel
+    {
+        std::ifstream f(p, std::ios::binary);
+        std::vector<float> buf;
+#pragma omp for schedule(dynamic, 1)
+        for (int64_t c = 0; c < (count + chunk - 1) / chunk; c++) {
+            if (cut) continue;
+            const int64_t at = c * chunk, m = std::min(chunk, count - at);
+            if (!own_type) buf.resize(size_t(m));
+            char* const to = own_type ? reinterpret_cast<char*>(out.data() + at) : reinterpret_cast<char*>(buf.data());
+            if (!f.seekg(std::streamoff(at) * item) || !f.read(to, std::streamsize(m) * item)) {
+                cut = true;
+                continue;
             }
+            // the factor in the file's type (float32: v * fac in float32), then widened where the result is double
+            if (!own_type)
+                for (int64_t i = 0; i < m; i++) out[size_t(at + i)] = T(fac != 1.0f ? buf[size_t(i)] * fac : buf[size_t(i)]);
+            else if (fac != 1.0f)
+                for (int64_t i = 0; i < m; i++) out[size_t(at + i)] = out[size_t(at + i)] * T(fac);
         }
-        std::fclose(f);
-        if (fac != 1.0f) {
-            const T tf = T(fac);
-#pragma omp parallel for schedule(static)
-            for (int64_t i = 0; i < count; i++) out[size_t(i)] = out[size_t(i)] * tf;
-        }
-        return out;
     }
-    // a float32 file widened to double
-    const int64_t chunk = 1 << 22;
-    std::vector<float> buf(static_cast<size_t>(chunk));
-    for (int64_t at = 0; at < count; at += chunk) {
-        const int64_t m = std::min(chunk, count - at);
-        if (std::fread(buf.data(), sizeof(float), size_t(m), f) != size_t(m)) {
-            std::fclose(f);
-            fail(p + ": shorter than " + std::to_string(count) + " values");
-        }
-        for (int64_t i = 0; i < m; i++) out[size_t(at + i)] = T(fac != 1.0f ? buf[size_t(i)] * fac : buf[size_t(i)]);
-    }
-    std::fclose(f);
+    if (cut) fail(p + ": shorter than " + std::to_string(count) + " values");
     return out;
 }
 template std::vector<float> FieldSet::load_as<float>(const std::string&, bool) const;
@@ -823,9 +816,11 @@ std::vector<T> FieldSet::density_mean_as() const {
     if (conv == "physical") {
         if (dtype_bytes("density") == 4) {
             const float rb = float(meta.rho_bar);
-            for (auto& x : raw) x = T(float(x) / rb);
+#pragma omp parallel for schedule(static)
+            for (int64_t i = 0; i < int64_t(raw.size()); i++) raw[size_t(i)] = T(float(raw[size_t(i)]) / rb);
         } else {
-            for (auto& x : raw) x = T(double(x) / meta.rho_bar);
+#pragma omp parallel for schedule(static)
+            for (int64_t i = 0; i < int64_t(raw.size()); i++) raw[size_t(i)] = T(double(raw[size_t(i)]) / meta.rho_bar);
         }
     }
     return raw;

@@ -16,6 +16,7 @@ Usage:  python3 tests/py_lamina_explore_hires_test.py   (needs make lamina; exit
 import json
 import os
 import subprocess
+import threading
 import time
 from pathlib import Path
 
@@ -427,6 +428,43 @@ def t_qt_preview():
     return f"{len(previews)} previews on the way, pictures at {drawn}"
 
 
+def t_qt_rewritten():
+    """A stack written again while it is shown: new colours over it draw the new values, on the slice shown and on the
+    ones made ahead (the planes kept in the colours before are not drawn again from the old file)."""
+    build()
+    sx, folder = stack_data("pointeval_stack_x"), SNAPDIR / "pointeval_stack_x"
+    old = np.fromfile(folder / "density.f32", "<f4")
+    seen = TMP / "rewritten.png"
+    seen.unlink(missing_ok=True)
+
+    def rewrite():
+        end = time.time() + 120
+        while not seen.exists() and time.time() < end:
+            time.sleep(0.02)
+        (old * np.float32(3.0)).tofile(folder / "density.f32")
+
+    writer = threading.Thread(target=rewrite)
+    writer.start()
+    try:
+        before, *after = app(
+            {"set": {"field": "density"}}, {"set": {"hires": sx}}, {"set": {"axis": 0}}, {"set": {"index": 5}, "dump": True},
+            {"sleep": 700}, {"grab": str(seen)}, {"sleep": 2500},
+            {"set": {"cmap": "viridis"}, "dump": True}, {"set": {"index": 6}, "dump": True}, {"set": {"clip": 2.0}, "dump": True},
+            {"set": {"index": 5}, "dump": True})
+    finally:
+        writer.join()
+        old.tofile(folder / "density.f32")
+    want = {5: 3.0 * map_plane(before)}
+    for d in after:
+        k = d["hires"]["stack_index"]
+        if k not in want:
+            want[k] = map_plane(d)
+            ref = 3.0 * old.reshape(10, 20, 24)[k]
+            assert sorted(np.round(want[k].ravel(), 4)) == sorted(np.round(ref.ravel().astype(float), 4)), k
+        np.testing.assert_allclose(map_plane(d), want[k], rtol=1e-6)
+    return f"slices {[d['hires']['stack_index'] for d in after]} drawn from the new file"
+
+
 if __name__ == "__main__":
     check("point-evaluated planes = explore.pts_plane (every field, y-plane turned to the grid's order)", t_pts_planes)
     check("slab mean over the sampling planes (41), partial edge blocks (44)", t_pts_slab_blocks)
@@ -436,4 +474,5 @@ if __name__ == "__main__":
     check("true cut shape (38), sampled range (40), column copy", t_stack_reviewed)
     check("the Qt tab: menu, stack along and across its axis, read-ahead, slab plane, Make column copy", t_qt)
     check("a stack scrolled faster than its planes are made: quick previews, never back, the full plane last", t_qt_preview)
+    check("a stack written again while it is shown: new colours draw the new values", t_qt_rewritten)
     raise SystemExit(summary())

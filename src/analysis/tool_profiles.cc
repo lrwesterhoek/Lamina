@@ -274,10 +274,12 @@ int run_profiles(int argc, char** argv) {
             return 1;
         }
         const double cell = in.frame.cell_mpc * kp;
+        StageClock clock;
         Grid<float> density = read_density(in, kp);
         VecGrid velocity = has_vel ? read_velocity(in, kp) : VecGrid{};
         Grid<float> single = has_single ? read_single_fraction(in, kp) : Grid<float>{};
         n_grid = density.n0;
+        clock.mark("read");
         // centres and radii in cells of the profile grid (an R_eff stays float32 as numpy divides it)
         std::vector<std::array<double, 3>> centres(rows.size());
         std::vector<double> r_mpc(rows.size()), r_cells(rows.size());
@@ -293,6 +295,7 @@ int run_profiles(int argc, char** argv) {
         if (velocity.n) pg.velocity = &velocity;
         if (single.size()) pg.single = &single;
         m.prof = profile_grids(pg, centres, r_cells, bins, points);
+        clock.mark("shells");
         const Profiles& prof = m.prof;
         const size_t np_ = prof.rows();
         m.index.resize(np_);
@@ -321,10 +324,12 @@ int run_profiles(int argc, char** argv) {
                 rc[t] = r_cells[local];
             }
             m.interior = interior_single_fraction(single, cc, rc, m.interior_x);
-            double s = 0;
-            for (float v : single.v) s += v;
+            double s = 0;                         // (fractions of kp^3: exact in any order)
+#pragma omp parallel for reduction(+ : s) schedule(static)
+            for (int64_t i = 0; i < single.size(); i++) s += double(single.v[size_t(i)]);
             m.single_box = s / double(single.v.size());
         }
+        clock.mark("interior");
         velocity.release();
         m.sigma_mpc = cr.sigma_mpc;
         m.box_mpc = in.full_box_mpc;

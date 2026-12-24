@@ -150,7 +150,8 @@ def main():
         return float(found.group(1)) if found else 0.0
     for split in ((), ("--partition", "2", "1", "1", "--max-concurrent", "1")):
         a, b = planned("--exact", *split), planned("--ps-map", *split)
-        check(f"M8 the memory plan books its sums, {'split' if split else 'one domain'}", a > 0 and 2.5 < b - a < 3.5, f"{a} GB, {b} GB with it, for 120 million cells")
+        check(f"M8 the memory plan books its sums, {'split' if split else 'one domain'}", a > 0 and b > 3.84 and 1.5 < b - a < 4.5,   # (and the exact run's flat tessellation takes less)
+              f"{a} GB, {b} GB with it, for 120 million cells")
     print("-" * 60 + f"\nRESULT: {'PASS' if not failed else f'FAIL ({failed})'}")
     sys.exit(bool(failed))
 

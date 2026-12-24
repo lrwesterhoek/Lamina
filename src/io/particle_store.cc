@@ -294,6 +294,7 @@ static std::string particleStoreRefusal(User_options const &u)
     if ( u.inputFileType != 105 ) return "the input is no Gadget HDF5 snapshot";
     if ( u.psElements != "delaunay" or u.psLatticeIds ) return "a lattice run reads its particles onto their sites";
     if ( u.psServe ) return "a server keeps its tessellation";
+    if ( not u.psStackFile.empty() ) return "a sweep for a stack needs them all at hand";
     if ( u.interlace ) return "'--interlace' takes the particles twice";
     if ( u.regionOn or u.poisson != 0 or u.randomSample >= Real(0.) or u.transformToRedshiftSpaceOn or u.redshiftConeOn )
         return "the particles are selected or changed after they are read";

@@ -26,6 +26,7 @@
 
 #include <memory>
 #include "triangulation_common.h"
+#include "../engine_note.h"
 #include <atomic>
 #include <thread>
 #if defined(PARALLEL_TRIANGULATION)
@@ -139,6 +140,7 @@ bool buildTessellation(vector<Particle_data> *p,
                         << MESSAGE::Flush;
             }
 #endif
+            engineNote::tessellation( "cached Delaunay" );
             // only NOW are the particles redundant -- on a miss they are the triangulation's input
             vector<Particle_data>().swap(*p);
             // (PS-DTFE: the file holds the canonical vertex order -- the save below follows psVertexOrderPass)
@@ -157,6 +159,7 @@ bool buildTessellation(vector<Particle_data> *p,
     if ( not tessellationLoaded )
     {
     t.start();
+    engineNote::tessellation( "CGAL Delaunay" );
     delaunayTriangulation( &dt, p, userOptions.verboseLevel,
                            userOptions.psParallelTriangulation || Env::isSet( "LAMINA_TRIANGULATION_THREADS" ),
                            userOptions.parallelTriangulationForced || Env::isSet( "LAMINA_TRIANGULATION_THREADS" ) );
@@ -208,7 +211,7 @@ void DTFE_interpolation(vector<Particle_data> *p,
 
     Timer t;
 #ifdef PHASE_SPACE
-    if ( not userOptions.psTessellationPrebuilt )   // the partition look-ahead built it already (below)
+    if ( not userOptions.psTessellationPrebuilt and not userOptions.psFlat )   // the partition look-ahead built it already (below)
 #else
     if ( not userOptions.stdTessellationPrebuilt )  // the standard loop's look-ahead built it already (below)
 #endif
@@ -259,6 +262,7 @@ void DTFE_interpolation(vector<Particle_data> *p,
     // reduced once by psPointEvalFinalize() (called from DTFE()).
     if ( psPointEvalActive() )
     {
+        engineNote::deposit( "points" );
         t.start();
 #ifdef PHASE_SPACE
         interpolatePoints_phaseSpace( dt, userOptions );
@@ -273,6 +277,7 @@ void DTFE_interpolation(vector<Particle_data> *p,
     {
         MESSAGE::Message message( userOptions.verboseLevel );
         message << "\nAssigning Voronoi volume densities to grid using NGP ... " << MESSAGE::Flush;
+        engineNote::deposit( "nearest particle" );
         t.start();
 
         size_t const *nGrid = &(userOptions.gridSize[0]);
@@ -348,6 +353,7 @@ void DTFE_interpolation(vector<Particle_data> *p,
         else
             throwError( "PS-DTFE currently only supports regular grid interpolation (no redshift cone or user-defined sampling)." );
 #else
+        engineNote::deposit( "points" );
         if ( not userOptions.redshiftConeOn and not userOptions.userDefinedSampling )   // interpolate on a regular grid
             interpolateGrid( dt, userOptions, uQuantities );
         else if ( userOptions.redshiftConeOn and not userOptions.userDefinedSampling )  // interpolate on a redshift cone grid
@@ -370,6 +376,7 @@ void DTFE_interpolation(vector<Particle_data> *p,
         else
             throwError( "PS-DTFE averaged fields support only regular-grid interpolation (no redshift cone or user-defined sampling)." );
 #else
+        if ( userOptions.redshiftConeOn or userOptions.userDefinedSampling or userOptions.method!=1 ) engineNote::deposit( "samples" );
         if ( not userOptions.redshiftConeOn and not userOptions.userDefinedSampling )   // interpolate on a regular grid
         {
             if ( userOptions.method==1 )

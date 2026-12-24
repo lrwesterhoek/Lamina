@@ -247,6 +247,7 @@ public:
     std::vector<Step> steps() const;
     std::string stack_dir(int64_t snap) const;
     int64_t stack_bytes() const;
+    bool stack_sweeps() const;                       // one PS-DTFE run makes the whole stack ('lamina stack' run_sweep)
     int64_t stack_slices_per_run() const;
     int64_t stack_run_bytes() const;
     struct StackRow {

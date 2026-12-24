@@ -25,7 +25,7 @@ Quality (Exact or Fast), under PS-DTFE's Exact on a GPU build the Exact deposit 
 Accuracy: the CPU alone), the Grid (a button per usual size, 512 to 4096, or any size) and the Machine use (Gentle,
 Balanced or Performance) and shows the commands its choices stand for, which it can export as a bash script or a
 SLURM job ([cluster.md](cluster.md#jobs-from-the-app)). The Grids tab's *Output* writes the run scripts' *Grid files* or a *Slice stack*: the same grid's *Exact cell
-averages* a few slices at a time (`./lamina stack --method exact --grid N` into `<snapdir>/exact_stack_z<N>x<N>/`), or
+averages* slice by slice (`./lamina stack --method exact --grid N` into `<snapdir>/exact_stack_z<N>x<N>/`), or
 its *Point values* at the pixel centres from the snapshot's tessellation (`--method point`, into
 `<snapdir>/pointeval_stack_z<N>x<N>/`), so a 4096^3 field needs a few GB of memory, with its own fields (density, stream
 count and caustics by default), after a check of the free disk. A stopped stack continues where it was, a tick adds its
@@ -129,7 +129,7 @@ div = fs.load("divergence", mean_field=True)    # div<v> for both estimators
 An exact phase-space run takes the face gradient: it writes the mean flow's gradient, divergence, shear and vorticity
 itself, from the tessellation (all four are in the default `FIELDS`), and the stream average of each stream's own
 derivatives only where the *Stream-average twins* ticks of the Grids and Pipeline tabs ask (`PS_STREAM_TWINS`, none
-by default; with none no stream average is deposited, which is faster; a twin takes its field's size again on disk).
+by default; with none no stream average is deposited, which is a little faster; a twin takes its field's size again on disk).
 The *Density-weighted* ticks (`PS_DENSITY_WEIGHTED`, none by default) add the velocity with each stream weighted by its
 density, Σρ_s v_s / Σρ_s (Hahn, Angulo & Abel 2015; the run's own velocity weighs the streams at a point equally), and
 its divergence, shear and vorticity: `.a_velRho` is the cell's momentum over its mass, the derivatives come from the
@@ -148,9 +148,8 @@ them is still computed from the velocity, one plane at a time (at 1024^3 every p
 velocity grid). For older runs, the Runs tab's *Write mean-field grids* queues the same job, or run it by hand (only
 the fields not written yet are written; for a face-gradient run only those its `FIELDS` left out). A pipeline rerun
 does not recompute a snapshot only because its grids lack the gradient and vorticity (the default `FIELDS` since 17
-Dec): the Runs tab's *Write mean-field grids* (`lamina meanfield`) makes them. A 1024^3 float32 output takes about 17 GB of memory while they are written,
-77 GB of disk beside it (18 cubes), and for a while 39 GB in the temporary folder (`--stage-dir`), where the nine
-velocity derivatives wait.
+Dec): the Runs tab's *Write mean-field grids* (`lamina meanfield`) makes them. A 1024^3 float32 output takes about 14 GB of
+memory while they are written and 77 GB of disk beside it (18 cubes).
 
 ```bash
 ./lamina meanfield /path/to/data/TNG100/TNG100-3-Dark/snapdir_099/ps_output1024
@@ -240,7 +239,11 @@ range instead. Contour lines on a large map are first traced on at most 256 bloc
 drew), then at the screen's detail; `LAMINA_NO_QUICK_LINES=1` traces only the second. Switching the contours on or
 off keeps the map as it is and only traces or drops its lines (`LAMINA_NO_MAP_AGAIN=1` makes the map afresh).
 The second drawing of a map first shown in colours at hand colours the same plane again rather than reading and
-smoothing it afresh (`LAMINA_NO_RECOLOUR=1` makes it afresh). A smoothed range's 16 planes are smoothed by one 2D
+smoothing it afresh, and so do new colours, a new clip or scale and the planes made ahead before them
+(`LAMINA_NO_RECOLOUR=1` makes them afresh). The figure grid keeps what its panels were made from (up to 2 GB, a 32nd of
+the memory at most: the planes, their ranges, coloured tiles and contour lines), so a change of one panel makes that one
+again (`LAMINA_NO_GRID_MEMO=1`: all of them). When the canvas changes its size or view, a thread strokes the contour
+lines again while the ones shown are stretched (`LAMINA_NO_STROKE_THREAD=1`: on the screen's own thread). A smoothed range's 16 planes are smoothed by one 2D
 FFT each when the smoothing is wider than 2.5 cells on a periodic box (the cost no longer grows with the width; the
 range differs from the direct sums' at rounding level; `LAMINA_NO_RANGE_FFT=1` sums directly), and the range's
 percentiles take one pass over the values. A z-plane of a large grid (over 2 GB) not held in memory whose file
@@ -360,10 +363,14 @@ choice shows a snapshot's size (a 1024³ velocity grid is 12.9 GB). At the grid'
 files where they lie, with no copy: the grid Explore already holds, else the file memory-mapped and read through once,
 its pages the system's file cache, which macOS gives back under memory pressure (`LAMINA_NO_MMAP=1` reads a private
 copy instead; the lines are the same bit for bit).
-While every snapshot of a path line fits in a third of the RAM they are all held; past that, path lines and streaklines
-hold only the two snapshots around the time being stepped and read the others as the lines get there (the same lines
-bit for bit; every snapshot's fastest speed, which sets the steps, is read first and kept in `flow/vmax`), so each new
-slice reads them again. Seeds by mass take the quick grid's density. The progress line names the snapshot being read
+Every snapshot's fastest speed sets the steps: the first time it is found in one pass over the whole file and kept in
+`flow/vmax`. From then on only the parts of the file that the lines pass are read, a small share of it (at 1024³ some
+tens to hundreds of MB of the 12.9 GB for a new slice), and streamlines read only the two planes of cells about the
+slice; on a z slice those lie in every row of the file, which is then read whole once unless it is in memory or has a
+fast-read copy (`LAMINA_NO_BLOCK_READS=1` reads the files whole; the lines are the same bit for bit). At a resolution between
+the quick one and the grid's own the averaged grids are held while every snapshot of a path line fits in a third of the
+RAM; past that, path lines and streaklines hold only the two snapshots around the time being stepped and read the others
+as the lines get there, so each new slice reads them again. Seeds by mass take the quick grid's density. The progress line names the snapshot being read
 and the seconds so far. `LAMINA_FLOW_N` sets the quick level (tests).
 
 *Particle paths* draw the simulation's own dark-matter particles instead of the mean flow: those within half a grid

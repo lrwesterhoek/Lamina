@@ -9,7 +9,7 @@
 //   thesis: the thesis's rule (dtfelib.critical.find_critical_points): minima and maxima are the cells equal to their
 //           footprint box's extremum; saddles are cells whose |gradient| (spectral) is below a fraction of the largest
 //           and smallest in their footprint box, typed by the spectral Hessian's negative eigenvalues there.
-// Persistence (morse): the grid's cells taken in order of value and joined into basins (6 neighbours, union-find, the
+// Persistence (morse): the grid's cells taken in order of value and joined into basins (14 neighbours, union-find, the
 // elder rule): a basin born at a minimum dies at the cell where it first touches an older (deeper) one, its persistence
 // the difference; the same from the top for maxima. Births are exactly the minima (maxima) and merges exactly the
 // 1-saddles (2-saddles) of the rule above, so the pairs are exact. 1-saddles paired with 2-saddles (loops) stay NaN.
@@ -53,7 +53,7 @@ struct Options {
     double gradient_threshold = 0.1;  // thesis: a saddle's |gradient| as a fraction of the largest
     bool periodic = true;
     bool python_precision = false;    // thesis: float32 spectral derivatives (as numpy), else double
-    bool persistence = true;          // morse: rank minima/1-saddles and maxima/2-saddles by persistence (4 B/cell)
+    bool persistence = true;          // morse: rank minima/1-saddles and maxima/2-saddles by persistence
     bool log_persistence = false;     // morse: a strong extremum (never split) by ln(1 + v) persistence (the density)
     double smooth_cells = 0;          // morse: the Gaussian smoothing applied, in cells (the partner radius grows with it)
     // called as each step ends (morse: "classify", "polish", "minima pairs", "maxima pairs", "boxes", "split")

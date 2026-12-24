@@ -84,6 +84,7 @@ std::shared_ptr<const PointStack> open_stack(const std::string& data);   // kept
 std::string stack_kind(const PointStack& st);                 // 'exact stack' | 'point stack'
 std::string stack_field_of(const std::string& field);         // Explore field -> the stack's ('' none)
 std::vector<std::string> stack_explore_fields(const PointStack& st);
+std::vector<std::string> stack_files(const std::string& data, const std::string& field);   // what a plane is read from
 // the output's snapshot folders: its own, then the same snapshot's under each root (<root>/<family>/<sim>/snapdir_NNN
 // or <root>/<sim>/snapdir_NNN)
 std::vector<std::string> snapshot_dirs(const OutputSet& o, const std::vector<std::string>& roots = {});

@@ -8,6 +8,7 @@
 #include <gsl/gsl_matrix.h>
 #include <omp.h>
 
+#include "point_env.h"
 #include "shells.h"
 #include "spectral.h"
 #include "void_stats.h"
@@ -171,39 +172,37 @@ Cell cell_of(const std::array<double, 3>& p, double box, int64_t n) {
     return c;
 }
 
-}  // namespace
+// A grid for sample_periodic that takes down the cells it reads, or gives them the values found for them since.
+struct AskedCells {
+    int dim = 3;
+    int64_t n = 0;
+    std::vector<Cell>* asked = nullptr;
+    const float* values = nullptr;
+    int64_t extent(int) const { return n; }
+    double operator()(int64_t x, int64_t y, int64_t z) const {
+        if (!asked) return double(*next++);
+        asked->push_back({x, y, z});
+        return 0.0;
+    }
+    mutable const float* next = values;
+};
+std::vector<double> trilinear(const std::vector<std::array<double, 3>>& pos_mpc, double box_mpc, const AskedCells& g) {
+    std::vector<double> out(pos_mpc.size());
+    for (size_t i = 0; i < pos_mpc.size(); i++) {
+        double f[3];
+        for (int a = 0; a < 3; a++) f[a] = pos_mpc[i][size_t(a)] / box_mpc;
+        out[i] = sample_periodic(g, f);
+    }
+    return out;
+}
 
-TidalFrame tidal_at(Grid<float>& density, double box_mpc, double smooth_mpc,
-                    const std::vector<std::array<double, 3>>& pos_mpc) {
-    if (density.dim != 3 || density.n0 != density.n1 || density.n0 != density.n2)
-        throw std::runtime_error("the tidal tensor needs a cubic 3D grid");
-    const int64_t n = density.n0;
-    const double cell = box_mpc / double(n);
-    for (float& v : density.v) v -= 1.0f;            // the contrast
-    Grid<float> phi;
-    {
-        SpectrumD s(density, cell);
-        density.release();
-        const double s2 = smooth_mpc * smooth_mpc;
-        // phi_k = -W(k) delta_k / k^2 (k = 0: 0), so that d_a d_b phi = IFT[k_a k_b / k^2 W delta]
-        phi = s.filtered([&](double k0, double k1, double k2) {
-            const double k2s = k0 * k0 + k1 * k1 + k2 * k2;
-            return k2s > 0 ? -std::exp(-0.5 * k2s * s2) / k2s : 0.0;
-        }, true);
-    }
-    std::vector<Cell> cells(pos_mpc.size());
-    for (size_t i = 0; i < pos_mpc.size(); i++) cells[i] = cell_of(pos_mpc[i], box_mpc, n);
-    std::vector<double> h;
-    {
-        SpectrumD sp(phi, cell);
-        phi.release();
-        h = sp.hessian_at(cells);
-    }
+TidalFrame eigen_frames(const std::vector<double>& h) {
+    const size_t n = h.size() / 6;
     TidalFrame t;
-    t.ev.resize(cells.size() * 3);
-    t.evec.resize(cells.size() * 9);
+    t.ev.resize(n * 3);
+    t.evec.resize(n * 9);
 #pragma omp parallel for schedule(static)
-    for (size_t i = 0; i < cells.size(); i++) {
+    for (size_t i = 0; i < n; i++) {
         double ev[3], vec[3][3];
         sym3_eigen(&h[i * 6], ev, vec);
         for (int k = 0; k < 3; k++) {
@@ -214,62 +213,145 @@ TidalFrame tidal_at(Grid<float>& density, double box_mpc, double smooth_mpc,
     return t;
 }
 
-std::vector<double> smoothed_density_at(Grid<float>& density, double box_mpc, double smooth_mpc,
-                                        const std::vector<std::array<double, 3>>& pos_mpc) {
-    const double cell = box_mpc / double(density.n0);
-    if (smooth_mpc > 0) gaussian_filter_fourier(density, smooth_mpc / cell);
-    std::vector<double> out(pos_mpc.size());
-#pragma omp parallel for schedule(static)
-    for (size_t i = 0; i < pos_mpc.size(); i++) {
-        double f[3];
-        for (int a = 0; a < 3; a++) f[a] = pos_mpc[i][size_t(a)] / box_mpc;
-        out[i] = sample_periodic(density, f);
+// the tidal tensor (00, 01, 02, 11, 12, 22) by the whole grid's transform: a filter that reaches the smallest scales
+std::vector<double> tidal_by_transform(Grid<float>& density, double box_mpc, double smooth_mpc, const std::vector<Cell>& cells) {
+    for (float& v : density.v) v -= 1.0f;            // the contrast
+    SpectrumD s(density, box_mpc / double(density.n0));
+    density.release();
+    const double s2 = smooth_mpc * smooth_mpc;
+    // phi_k = -W(k) delta_k / k^2 (k = 0: 0), so that d_a d_b phi = IFT[k_a k_b / k^2 W delta]
+    s.apply([&](double k0, double k1, double k2) {
+        const double k2s = k0 * k0 + k1 * k1 + k2 * k2;
+        return k2s > 0 ? -std::exp(-0.5 * k2s * s2) / k2s : 0.0;
+    });
+    return s.hessian_at(cells);
+}
+
+}  // namespace
+
+DensityEnvironment density_environment(const OutputInput& in, int k, double box_mpc, const std::vector<double>& smooth_mpc,
+                                       double tidal_mpc, const std::vector<std::array<double, 3>>& pos_mpc) {
+    if (in.dim != 3) throw std::runtime_error("the environment of a density needs a cubic 3D grid");
+    const int64_t n = in.n / k;
+    const bool transform = tidal_mpc > 0 && !tidal_modes_fit(n, box_mpc, tidal_mpc);
+    const double low = transform ? 0.0 : tidal_mpc;  // the radius taken from the low modes
+    std::vector<Cell> cells(pos_mpc.size()), corners;
+    for (size_t i = 0; i < pos_mpc.size(); i++) cells[i] = cell_of(pos_mpc[i], box_mpc, n);
+    if (!smooth_mpc.empty()) trilinear(pos_mpc, box_mpc, AskedCells{3, n, &corners});
+    CellEnvironment ce;
+    Grid<float> den;
+    if (k > 1 || in.kind != "grids" || transform) den = read_density(in, k);
+    if (den.size()) {
+        if (low > 0 || !smooth_mpc.empty()) ce = environment_at(planes_of(den), box_mpc, smooth_mpc, corners, low, cells);
+    } else {
+        DensityPlanes planes(in);
+        const GridPlanes g{planes.n(), [&](int64_t i, float* buf) {
+            planes.read(i, buf);
+            return static_cast<const float*>(buf);
+        }};
+        do ce = environment_at(g, box_mpc, smooth_mpc, corners, low, cells);
+        while (!planes.settled());
     }
+    DensityEnvironment out;
+    for (const std::vector<float>& v : ce.smooth) out.smooth.push_back(trilinear(pos_mpc, box_mpc, AskedCells{3, n, nullptr, v.data()}));
+    if (tidal_mpc > 0) out.tidal = eigen_frames(transform ? tidal_by_transform(den, box_mpc, tidal_mpc, cells) : ce.tidal);
     return out;
 }
 
-IterShape iterative_shape(const std::vector<double>& xyz, const double centre[3], double box, double r0,
-                          const ShapeSpec& spec) {
+namespace {
+
+constexpr int64_t kBlocks = 64;              // the sums' blocks of particles
+constexpr int kSide = 8;                     // blocks summed side by side
+
+// The offsets of the particles with lo <= |x|^2 < hi, by block in their order: eight blocks side by side, x[24 i + 8 a +
+// l] the component a of the i-th such particle of block l of eight, the shorter blocks filled up with zeros (a particle at
+// the centre is in no region).
+struct SideBySide {
+    double lo = 0, hi = -1;
+    std::vector<double> x[kBlocks / kSide];
+    size_t len[kBlocks / kSide] = {};
+
+    void take(const HaloOffsets& p, double from, double below) {
+        lo = from, hi = below;
+        const size_t n = p.size(), per = (n + size_t(kBlocks) - 1) / size_t(kBlocks);
+        std::vector<uint32_t> in(per);
+        for (size_t g = 0; g < size_t(kBlocks / kSide); g++) {
+            std::vector<double>& v = x[g];
+            v.clear();
+            len[g] = 0;
+            for (size_t l = 0; l < size_t(kSide); l++) {
+                const size_t i0 = std::min(n, (g * size_t(kSide) + l) * per), i1 = std::min(n, i0 + per);
+                size_t m = 0;
+                for (size_t i = i0; i < i1; i++) {
+                    in[m] = uint32_t(i - i0);
+                    m += size_t(int(p.r2[i] >= lo) & int(p.r2[i] < hi));
+                }
+                if (m > len[g]) {
+                    len[g] = m;
+                    if (v.size() < m * 3 * size_t(kSide)) v.resize(m * 3 * size_t(kSide), 0.0);
+                }
+                for (size_t q = 0; q < m; q++)
+                    for (size_t a = 0; a < 3; a++) v[(3 * q + a) * size_t(kSide) + l] = p.d[3 * (i0 + in[q]) + a];
+            }
+        }
+    }
+};
+
+// The sums over the particles of a region (r2_lo <= r_ell^2 < r2_hi) of w x_a x_b (00, 01, 02, 11, 12, 22) and of 1.
+template <bool Reduced>
+std::array<double, 7> shape_sums(const SideBySide& s, const double E[3][3], double iq2, double is2, double a2, double r2_lo,
+                                 double r2_hi) {
+    std::array<double, 7> tot{};
+    const double e00 = E[0][0], e01 = E[0][1], e02 = E[0][2], e10 = E[1][0], e11 = E[1][1], e12 = E[1][2], e20 = E[2][0],
+                 e21 = E[2][1], e22 = E[2][2];
+    for (int g = 0; g < kBlocks / kSide; g++) {
+        double acc[7][kSide] = {};
+        const double* x = s.x[g].data();
+        for (size_t i = 0; i < s.len[g]; i++, x += 3 * kSide) {
+#pragma omp simd
+            for (int l = 0; l < kSide; l++) {
+                const double x0 = x[l], x1 = x[kSide + l], x2 = x[2 * kSide + l];
+                const double p0 = e00 * x0 + e01 * x1 + e02 * x2, p1 = e10 * x0 + e11 * x1 + e12 * x2,
+                             p2 = e20 * x0 + e21 * x1 + e22 * x2;
+                const double r2 = p0 * p0 + p1 * p1 * iq2 + p2 * p2 * is2;
+                const bool in = (r2 < r2_hi) & (r2 >= r2_lo) & (r2 > 0);
+                const double w = Reduced ? a2 / r2 : 1.0;    // reduced: 1 / (r_ell / a)^2
+                const double w0 = w * x0, w1 = w * x1, w2 = w * x2;
+                acc[0][l] += in ? w0 * x0 : 0.0;
+                acc[1][l] += in ? w0 * x1 : 0.0;
+                acc[2][l] += in ? w0 * x2 : 0.0;
+                acc[3][l] += in ? w1 * x1 : 0.0;
+                acc[4][l] += in ? w1 * x2 : 0.0;
+                acc[5][l] += in ? w2 * x2 : 0.0;
+                acc[6][l] += in ? 1.0 : 0.0;
+            }
+        }
+        for (int l = 0; l < kSide; l++)
+            for (int k = 0; k < 7; k++) tot[size_t(k)] += acc[k][l];
+    }
+    return tot;
+}
+
+}  // namespace
+
+IterShape iterative_shape(const HaloOffsets& p, double r0, const ShapeSpec& spec) {
     IterShape out;
-    const int64_t n = int64_t(xyz.size() / 3);
     const int64_t min_particles = spec.min_particles;
-    if (!(r0 > 0) || !std::isfinite(r0) || n < min_particles) return out;
-    std::vector<double> d(static_cast<size_t>(3 * n));
-    for (int64_t i = 0; i < n; i++)
-        for (int a = 0; a < 3; a++) d[size_t(3 * i + a)] = min_image(xyz[size_t(3 * i + a)] - centre[a], box);
+    if (!(r0 > 0) || !std::isfinite(r0) || int64_t(p.size()) < min_particles) return out;
     double q = 1, s = 1, a_major = r0;
     double E[3][3] = {{1, 0, 0}, {0, 1, 0}, {0, 0, 1}};
     // the shell's bounds in r_ell / a (the major semi-axis stays r0)
     const double lo2 = spec.shell ? std::pow(10.0, -spec.shell_dex) : 0.0, hi2 = spec.shell ? std::pow(10.0, spec.shell_dex) : 1.0;
-    constexpr int64_t kBlocks = 64;
-    const int64_t per = (n + kBlocks - 1) / kBlocks;
+    const bool grows = !spec.shell && spec.keep_volume;
+    SideBySide near;
     for (int it = 1; it <= spec.max_iter; it++) {
-        std::vector<std::array<double, 7>> part(static_cast<size_t>(kBlocks));   // 6 tensor sums + the count
         const double a2 = a_major * a_major, iq2 = 1.0 / (q * q), is2 = 1.0 / (s * s);
         const double r2_lo = lo2 * a2, r2_hi = hi2 * a2;
-#pragma omp parallel for schedule(static)
-        for (int64_t b = 0; b < kBlocks; b++) {
-            std::array<double, 7> acc{};
-            for (int64_t i = b * per; i < std::min(n, (b + 1) * per); i++) {
-                const double* x = &d[size_t(3 * i)];
-                double p[3];
-                for (int k = 0; k < 3; k++) p[k] = E[k][0] * x[0] + E[k][1] * x[1] + E[k][2] * x[2];
-                const double r2 = p[0] * p[0] + p[1] * p[1] * iq2 + p[2] * p[2] * is2;
-                if (!(r2 < r2_hi) || !(r2 >= r2_lo) || !(r2 > 0)) continue;
-                const double w = spec.reduced ? a2 / r2 : 1.0;   // reduced: 1 / (r_ell / a)^2
-                acc[0] += w * x[0] * x[0];
-                acc[1] += w * x[0] * x[1];
-                acc[2] += w * x[0] * x[2];
-                acc[3] += w * x[1] * x[1];
-                acc[4] += w * x[1] * x[2];
-                acc[5] += w * x[2] * x[2];
-                acc[6] += 1;
-            }
-            part[size_t(b)] = acc;
-        }
-        std::array<double, 7> tot{};
-        for (const auto& p : part)
-            for (int k = 0; k < 7; k++) tot[size_t(k)] += p[size_t(k)];
+        // |x| <= r_ell <= |x| / s, taken with room for rounding, and for the next passes' s and a
+        const double from = r2_lo * s * s * (1 - 1e-9), below = r2_hi * (1 + 1e-9);
+        if (!(near.lo <= from) || !(near.hi >= below)) near.take(p, 0.5 * from, grows ? 1.5 * below : below);
+        const std::array<double, 7> tot = spec.reduced ? shape_sums<true>(near, E, iq2, is2, a2, r2_lo, r2_hi)
+                                                       : shape_sums<false>(near, E, iq2, is2, a2, r2_lo, r2_hi);
         out.iterations = it;
         out.n_used = int64_t(tot[6]);
         if (out.n_used < min_particles) {
@@ -296,36 +378,46 @@ IterShape iterative_shape(const std::vector<double>& xyz, const double centre[3]
             out.converged = true;
             return out;
         }
-        if (!spec.shell && spec.keep_volume && q > 0 && s > 0) a_major = r0 / std::cbrt(q * s);
+        if (grows && q > 0 && s > 0) a_major = r0 / std::cbrt(q * s);
     }
     return out;
 }
 
-double power_convergence_radius(const std::vector<double>& xyz, const double centre[3], double box, double r200,
-                                double weight) {
-    const size_t n = xyz.size() / 3;
+double power_convergence_radius(const HaloOffsets& p, double r200, double weight) {
+    const size_t n = p.size();
     if (!(r200 > 0) || n == 0 || !(weight > 0)) return std::nan("");
-    std::vector<double> r(n);
+    std::vector<double> r;                       // those out to R200: r[i] with N(<= r[i]) = weight (i + 1) once sorted
+    r.reserve(n);
+    size_t inside = 0;
     for (size_t i = 0; i < n; i++) {
-        double d2 = 0;
-        for (int a = 0; a < 3; a++) {
-            const double dd = min_image(xyz[3 * i + size_t(a)] - centre[a], box);
-            d2 += dd * dd;
-        }
-        r[i] = std::sqrt(d2);
+        const double x = std::sqrt(p.r2[i]);
+        inside += x < r200;
+        if (x <= r200) r.push_back(x);
     }
-    std::sort(r.begin(), r.end());
-    const double n200 = weight * double(std::lower_bound(r.begin(), r.end(), r200) - r.begin());
+    const double n200 = weight * double(inside);
     if (!(n200 > 1)) return std::nan("");
-    double r_conv = 0;
-    for (size_t i = 0; i < n; i++) {
+    auto relaxed = [&](size_t i) {               // kappa < 1
         const double N = weight * double(i + 1);
-        if (!(r[i] > 0)) continue;
-        if (r[i] > r200) break;
         const double kappa = N > 1 ? std::sqrt(N * n200) / (8.0 * std::log(N)) * std::pow(r[i] / r200, 1.5) : 0.0;
-        if (kappa < 1) r_conv = r[i];
+        return kappa < 1;
+    };
+    // kappa grows with N from N = e^2 on, and with r: the last particle with kappa < 1 by halving, only the half that
+    // holds it put in order
+    size_t lo = 0, hi = r.size();                // (relaxed below lo, not from hi on)
+    while (lo < hi && weight * double(lo + 1) < 8.0) lo++;
+    const size_t first = lo;
+    std::nth_element(r.begin(), r.begin() + ptrdiff_t(lo), r.end());
+    while (lo < hi) {
+        const size_t mid = lo + (hi - lo) / 2;
+        std::nth_element(r.begin() + ptrdiff_t(lo), r.begin() + ptrdiff_t(mid), r.begin() + ptrdiff_t(hi));
+        if (relaxed(mid)) lo = mid + 1;
+        else hi = mid;
     }
-    return r_conv;
+    if (lo > first) return *std::max_element(r.begin() + ptrdiff_t(first), r.begin() + ptrdiff_t(lo));
+    std::sort(r.begin(), r.begin() + ptrdiff_t(first));
+    for (size_t i = first; i-- > 0;)
+        if (r[i] > 0 && relaxed(i)) return r[i];
+    return 0.0;
 }
 
 }  // namespace lamina

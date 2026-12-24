@@ -7,7 +7,7 @@ pair (one displacement field added to and taken from a 32^3 lattice) with NumPy 
   * the cross-correlation (-1 on large scales), the spherical model's constants, the volume above each mass.
   * voids: spheres put on anti-halos match them, ones elsewhere do not; the overlaps by counting grid points.
   * history: two twin folders, the same particles in an earlier snapshot.
-  * the same table with 1 and 4 threads; refusals (not a mirror, another time or box, no lattice).
+  * the same table with 1 and 4 threads, and with other first IDs; refusals (not a mirror, another time or box, no lattice).
   * plot_anti_halos.py draws the table.
 Usage:  python3 tests/py_lamina_anti_halos_test.py      (exit 0 = pass; needs ./lamina, h5py, numpy, scipy)"""
 import os
@@ -341,6 +341,18 @@ rc4, _ = run(A, B, "-o", TMP / "t4.h5", *args, threads=4)
 t1, t4 = table(TMP / "t1.h5"), table(TMP / "t4.h5")
 bad = [k for k in t1 if not np.array_equal(t1[k], t4[k], equal_nan=np.asarray(t1[k]).dtype.kind == "f")]
 check("the same table with 1 and 4 threads", rc1 == rc4 == 0 and not bad, str(bad))
+for first in (0, 70000):                            # IDs from another first one (the files above: 1), the second in 64 bits
+    for name, x in (("a", xa[1.0]), ("b", xb[1.0])):
+        write(TMP / f"{name}{first}.hdf5", x, 1.0, shuffle=3, ids=np.arange(N ** 3) + first - 1)
+    if first:
+        with h5py.File(TMP / f"a{first}.hdf5", "r+") as f:
+            ids = f["PartType1/ParticleIDs"][:].astype(np.uint64)
+            del f["PartType1/ParticleIDs"]
+            f["PartType1/ParticleIDs"] = ids
+    rc, log = run(TMP / f"a{first}.hdf5", TMP / f"b{first}.hdf5", "-o", TMP / "first.h5", *args)
+    e = table(TMP / "first.h5") if rc == 0 else {}
+    bad = [k for k in e if k[0] != "@" and "strain" not in k and not np.array_equal(e[k], t1[k], equal_nan=np.asarray(e[k]).dtype.kind == "f")]
+    check(f"IDs from {first}: the same table", bool(e) and not bad, f"{bad} {log[-300:]}")
 rc, log = run(A, A, "-o", TMP / "bad.h5")
 check("a run against itself is refused as no mirror", rc == 1 and "mirror" in log and not (TMP / "bad.h5").exists(), log[-300:])
 rc, log = run(A / "output/snapshot_001.hdf5", B / "output/snapshot_000.hdf5", "-o", TMP / "bad.h5")

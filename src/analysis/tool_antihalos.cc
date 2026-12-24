@@ -12,13 +12,14 @@
 // twin's clusters, voids in the mirror). One HDF5 table (-o); plot_anti_halos.py draws it.
 #include <algorithm>
 #include <array>
-#include <atomic>
 #include <cmath>
 #include <cstdio>
 #include <filesystem>
+#include <future>
 #include <iostream>
 #include <limits>
 #include <map>
+#include <memory>
 #include <numeric>
 #include <random>
 #include <string>
@@ -28,6 +29,7 @@
 #include <omp.h>
 
 #include "cli.h"
+#include "counting_order.h"
 #include "fof.h"
 #include "h5util.h"
 #include "halo_env.h"
@@ -77,33 +79,60 @@ Lattice read_lattice(const std::string& file) {
     s.n = int(std::lround(std::cbrt(double(np))));
     if (hsize_t(s.n) * hsize_t(s.n) * hsize_t(s.n) != np)
         throw std::runtime_error(file + ": " + std::to_string(np) + " particles, not a cubic lattice's (a lamina twin snapshot is needed)");
-    const hsize_t chunk = 1 << 22;
-    std::vector<uint64_t> ids(size_t(std::min(chunk, np)));
-    std::vector<float> xb(3 * ids.size());
-    uint64_t lo_id = UINT64_MAX;
-    for (hsize_t lo = 0; lo < np; lo += chunk) {
-        const hsize_t m = std::min(chunk, np - lo);
-        h5::read_rows(di, lo, m, H5T_NATIVE_UINT64, ids.data());
-        lo_id = std::min(lo_id, *std::min_element(ids.begin(), ids.begin() + std::ptrdiff_t(m)));
-    }
+    // one thread reads the next rows while the others put the last ones in place. A site the IDs leave empty stays NaN:
+    // np consecutive IDs without a gap are the lattice's, whichever the first of them is
+    const hsize_t chunk = std::min<hsize_t>(1 << 22, np);
     s.x.resize(size_t(3 * np));
-    std::vector<uint8_t> seen(size_t(np), 0);
+#pragma omp parallel for schedule(static)
+    for (int64_t i = 0; i < int64_t(3 * np); i++) s.x[size_t(i)] = std::numeric_limits<float>::quiet_NaN();
+    const bool narrow = H5Tget_size(h5::Id(H5Dget_type(di))) <= 4;     // read as stored, not widened by HDF5
+    struct Rows {
+        std::vector<uint64_t> wide;
+        std::vector<uint32_t> id;
+        std::vector<float> x;
+        hsize_t lo = 0, n = 0;
+    } buf[2];
+    for (Rows& r : buf) {
+        r.x.resize(3 * size_t(chunk));
+        if (narrow) r.id.resize(size_t(chunk));
+        else r.wide.resize(size_t(chunk));
+    }
+    auto read = [&, team = omp_get_max_threads()](Rows* r, hsize_t lo) {
+        omp_set_num_threads(team);        // (a thread of its own takes every core else)
+        r->lo = lo;
+        r->n = lo < np ? std::min(chunk, np - lo) : 0;
+        if (!r->n) return;
+        h5::read_rows(di, lo, r->n, narrow ? H5T_NATIVE_UINT32 : H5T_NATIVE_UINT64, narrow ? static_cast<void*>(r->id.data()) : r->wide.data());
+        h5::read_rows(dx, lo, r->n, H5T_NATIVE_FLOAT, r->x.data());
+    };
     const float fbox = float(s.box);
-    for (hsize_t lo = 0; lo < np; lo += chunk) {
-        const hsize_t m = std::min(chunk, np - lo);
-        h5::read_rows(di, lo, m, H5T_NATIVE_UINT64, ids.data());
-        h5::read_rows(dx, lo, m, H5T_NATIVE_FLOAT, xb.data());
-        for (hsize_t i = 0; i < m; i++) {
-            const uint64_t q = ids[i] - lo_id;
-            if (q >= np || seen[q]) throw std::runtime_error(file + ": the IDs are not a lattice's (i n + j) n + k");
-            seen[q] = 1;
-            for (int d = 0; d < 3; d++) {
-                float v = xb[3 * i + hsize_t(d)];
+    uint64_t lo_id = UINT64_MAX, hi_id = 0;
+    const uint64_t guess = 1;             // the first ID of Gadget's files
+    read(&buf[0], 0);
+    for (int now = 0; buf[now].n; now = 1 - now) {
+        const Rows& r = buf[now];
+        std::future<void> next = std::async(std::launch::async, read, &buf[1 - now], r.lo + r.n);
+#pragma omp parallel for schedule(static) reduction(min : lo_id) reduction(max : hi_id)
+        for (int64_t i = 0; i < int64_t(r.n); i++) {
+            const uint64_t id = narrow ? uint64_t(r.id[size_t(i)]) : r.wide[size_t(i)];
+            lo_id = std::min(lo_id, id);
+            hi_id = std::max(hi_id, id);
+            uint64_t q = id - guess;
+            if (q >= np) q = id < guess ? np - 1 : q % np;
+            for (size_t d = 0; d < 3; d++) {
+                float v = r.x[3 * size_t(i) + d];
                 if (!(v >= 0.f && v < fbox)) v -= fbox * std::floor(v / fbox);
-                s.x[3 * q + size_t(d)] = v >= 0.f && v < fbox ? v : 0.f;
+                s.x[3 * q + d] = v >= 0.f && v < fbox ? v : 0.f;
             }
         }
+        next.get();
     }
+    int64_t empty = 0;
+#pragma omp parallel for schedule(static) reduction(+ : empty)
+    for (int64_t i = 0; i < int64_t(np); i++) empty += std::isnan(s.x[size_t(3 * i)]);
+    if (empty || hi_id - lo_id != np - 1) throw std::runtime_error(file + ": the IDs are not a lattice's (i n + j) n + k");
+    const uint64_t shift = lo_id >= guess ? (lo_id - guess) % np : np - 1;     // where the first ID went
+    if (shift) std::rotate(s.x.begin(), s.x.begin() + std::ptrdiff_t(3 * shift), s.x.end());
     return s;
 }
 
@@ -139,14 +168,8 @@ struct Members {
 };
 Members members_of(const std::vector<int32_t>& label, size_t ngroups) {
     Members m;
-    m.start.assign(ngroups + 1, 0);
-    for (int32_t g : label)
-        if (g >= 0) m.start[size_t(g) + 1]++;
-    std::partial_sum(m.start.begin(), m.start.end(), m.start.begin());
-    m.list.resize(size_t(m.start.back()));
-    std::vector<int64_t> at(m.start.begin(), m.start.end() - 1);
-    for (size_t i = 0; i < label.size(); i++)
-        if (label[i] >= 0) m.list[size_t(at[size_t(label[i])]++)] = uint32_t(i);
+    counting_order(int64_t(label.size()), int64_t(ngroups), m.start, [&](int64_t i) { return int64_t(label[size_t(i)]); },
+                   [&](int64_t n) { m.list.resize(size_t(n)); }, [&](int64_t at, int64_t i) { m.list[size_t(at)] = uint32_t(i); });
     return m;
 }
 
@@ -163,68 +186,208 @@ void sample_point(int64_t c, int64_t g, double step, double* p) {
     }
 }
 
+inline int64_t wrap_index(int64_t i, int64_t n) { return i < 0 ? i + n : i >= n ? i - n : i; }
+
 // The grid of labels: for one point in every cell of a g^3 grid the group of the particle nearest to it (periodic)
 std::vector<int32_t> nearest_label_grid(const std::vector<float>& x, double box, const std::vector<int32_t>& label, int64_t g) {
     const int64_t np = int64_t(x.size() / 3);
     const int64_t nc = std::max<int64_t>(4, int64_t(std::cbrt(double(np))));   // about one particle a cell
     const double cs = box / double(nc);
     auto c1 = [&](float v) { return std::min(nc - 1, int64_t(double(v) / cs)); };
-    std::vector<uint32_t> start(size_t(nc * nc * nc) + 1, 0), order(static_cast<size_t>(np));
-    for (int64_t i = 0; i < np; i++)
-        start[size_t((c1(x[size_t(3 * i)]) * nc + c1(x[size_t(3 * i) + 1])) * nc + c1(x[size_t(3 * i) + 2])) + 1]++;
-    std::partial_sum(start.begin(), start.end(), start.begin());
+    // the particles in cell order, their positions beside them: by x plane, then each plane by its (y, z) cells
+    struct Particle {
+        float x[3];
+        uint32_t i;
+    };
+    const std::unique_ptr<Particle[]> ps(new Particle[size_t(np)]);
+    const std::unique_ptr<uint32_t[]> start(new uint32_t[size_t(nc * nc * nc) + 1]);
     {
-        std::vector<uint32_t> at(start.begin(), start.end() - 1);
-        for (int64_t i = 0; i < np; i++)
-            order[at[size_t((c1(x[size_t(3 * i)]) * nc + c1(x[size_t(3 * i) + 1])) * nc + c1(x[size_t(3 * i) + 2]))]++] = uint32_t(i);
-    }
-    std::vector<float> xs(x.size());          // the positions in cell order, read cell after cell below
-#pragma omp parallel for schedule(static)
-    for (int64_t t = 0; t < np; t++)
-        for (size_t d = 0; d < 3; d++) xs[size_t(3 * t) + d] = x[3 * size_t(order[size_t(t)]) + d];
-    std::vector<int32_t> out(size_t(g * g * g));
-    auto wrap = [&](int64_t i) { return i < 0 ? i + nc : i >= nc ? i - nc : i; };
-#pragma omp parallel for schedule(dynamic, 1)
-    for (int64_t i = 0; i < g; i++)
-        for (int64_t j = 0; j < g; j++)
-            for (int64_t k = 0; k < g; k++) {
-                double p[3];
-                sample_point((i * g + j) * g + k, g, box / double(g), p);
-                int64_t c[3];
-                double edge = cs;             // to the nearest face of the point's own cell
-                for (int d = 0; d < 3; d++) {
-                    c[d] = std::min(nc - 1, int64_t(p[d] / cs));
-                    const double fr = p[d] - double(c[d]) * cs;
-                    edge = std::min({edge, fr, cs - fr});
+        const std::unique_ptr<uint32_t[]> by_x(new uint32_t[size_t(np)]);
+        std::vector<int64_t> plane;
+        counting_order(np, nc, plane, [&](int64_t i) { return c1(x[size_t(3 * i)]); }, [](int64_t) {},
+                       [&](int64_t at, int64_t i) { by_x[size_t(at)] = uint32_t(i); });
+#pragma omp parallel
+        {
+            std::vector<uint32_t> at(size_t(nc * nc)), cell;
+#pragma omp for schedule(dynamic, 1)
+            for (int64_t ix = 0; ix < nc; ix++) {
+                const size_t lo = size_t(plane[size_t(ix)]), n = size_t(plane[size_t(ix) + 1]) - lo;
+                cell.resize(n);
+                std::fill(at.begin(), at.end(), 0u);
+                for (size_t t = 0; t < n; t++) {
+                    const float* p = &x[3 * size_t(by_x[lo + t])];
+                    at[cell[t] = uint32_t(c1(p[1]) * nc + c1(p[2]))]++;
                 }
-                double best = std::numeric_limits<double>::max();
-                uint32_t who = 0;
-                for (int64_t s = 0; s <= nc / 2; s++) {   // shells of cells until no nearer particle can be left
-                    if (s > 0) {
-                        const double safe = double(s - 1) * cs + edge;
-                        if (best <= safe * safe) break;
-                    }
-                    for (int64_t dx = -s; dx <= s; dx++)
-                        for (int64_t dy = -s; dy <= s; dy++) {
-                            const bool face = std::abs(dx) == s || std::abs(dy) == s;
-                            for (int64_t dz = -s; dz <= s; dz += face || s == 0 ? 1 : 2 * s) {
-                                const size_t cc = size_t((wrap(c[0] + dx) * nc + wrap(c[1] + dy)) * nc + wrap(c[2] + dz));
-                                for (uint32_t t = start[cc]; t < start[cc + 1]; t++) {
-                                    double d2 = 0.;
-                                    for (size_t d = 0; d < 3; d++) {
-                                        const double e = min_image(double(xs[3 * size_t(t) + d]) - p[d], box);
-                                        d2 += e * e;
-                                    }
-                                    if (d2 < best || (d2 == best && order[t] < who)) {
-                                        best = d2;
-                                        who = order[t];
-                                    }
-                                }
-                            }
-                        }
+                uint32_t* first = &start[size_t(ix * nc * nc)];
+                uint32_t sum = uint32_t(lo);
+                for (size_t c = 0; c < at.size(); c++) {
+                    const uint32_t here = at[c];
+                    first[c] = at[c] = sum;
+                    sum += here;
                 }
-                out[size_t((i * g + j) * g + k)] = label[who];
+                for (size_t t = 0; t < n; t++) {
+                    const uint32_t i = by_x[lo + t];
+                    ps[at[cell[t]]++] = {{x[3 * size_t(i)], x[3 * size_t(i) + 1], x[3 * size_t(i) + 2]}, i};
+                }
             }
+        }
+        start[size_t(nc * nc * nc)] = uint32_t(np);
+    }
+    std::vector<int32_t> out(size_t(g * g * g));
+    const double inv = 1. / cs, eps = 1e-9 * cs, half_box = 0.5 * box;      // eps: a cell's faces are not exact
+    const int64_t half = nc / 2;
+    struct Found {
+        double d2 = std::numeric_limits<double>::max();
+        uint32_t at = 0;                      // its place in ps
+    };
+    // the particle nearest to p, cell by cell about it; best: one to start from
+    auto nearest = [&](const double* p, Found best) {
+        int64_t c[2];
+        double fr[2];
+        for (int d = 0; d < 2; d++) {
+            c[d] = std::min(nc - 1, int64_t(p[d] / cs));
+            fr[d] = p[d] - double(c[d]) * cs;
+        }
+        auto look = [&](uint32_t lo, uint32_t hi) {
+            for (uint32_t t = lo; t < hi; t++) {
+                double d2 = 0.;
+                for (int d = 0; d < 3; d++) {
+                    double e = double(ps[t].x[d]) - p[d];
+                    e = e > half_box ? e - box : e < -half_box ? e + box : e;
+                    d2 += e * e;
+                }
+                if (d2 < best.d2 || (d2 == best.d2 && ps[t].i < ps[best.at].i)) best = {d2, t};
+            }
+        };
+        look(best.at, best.at + 1);
+        // the distance from the point to a column of cells this many cells away along x or y
+        auto gap = [&](int64_t s, double f) { return s == 0 ? 0. : std::max(0., (s > 0 ? double(s) * cs - f : f - double(s + 1) * cs) - eps); };
+        const double side = std::min({fr[0], cs - fr[0], fr[1], cs - fr[1]}) - eps;
+        for (int64_t s = 0; s <= half; s++) {  // rings of columns until no nearer particle can be left
+            if (s > 0) {
+                const double safe = double(s - 1) * cs + side;
+                if (safe > 0 && best.d2 <= safe * safe) break;
+            }
+            for (int64_t dx = -s; dx <= s; dx++) {
+                const double gx = gap(dx, fr[0]), gx2 = gx * gx;
+                if (gx2 > best.d2) continue;
+                for (int64_t dy = -s; dy <= s; dy += std::abs(dx) == s || s == 0 ? 1 : 2 * s) {
+                    const double gy = gap(dy, fr[1]), left = best.d2 - gx2 - gy * gy;
+                    if (left < 0) continue;
+                    // the column's cells within reach
+                    const double reach = std::sqrt(left) + eps;
+                    const int64_t zlo = int64_t(std::floor((p[2] - reach) * inv)), zhi = int64_t(std::floor((p[2] + reach) * inv));
+                    const uint32_t* col = &start[size_t((wrap_index(c[0] + dx, nc) * nc + wrap_index(c[1] + dy, nc)) * nc)];
+                    if (zhi - zlo >= nc - 1) look(col[0], col[nc]);
+                    else {
+                        look(col[std::max<int64_t>(zlo, 0)], col[std::min(zhi + 1, nc)]);
+                        if (zlo < 0) look(col[zlo + nc], col[nc]);
+                        if (zhi >= nc) look(col[0], col[zhi + 1 - nc]);
+                    }
+                }
+            }
+        }
+        return best;
+    };
+    // Points of a block of cells share their candidates, the particles within a few cells of the block: quick where these
+    // are few. A dense block is halved once; what is still dense, blocks at the box's edge and points with nothing that near
+    // go one by one.
+    const int64_t side = std::max<int64_t>(2, 4 * g / nc), nb = (g + side - 1) / side;
+    const double step = box / double(g);
+    constexpr int64_t kFew = 320;
+    struct Near {
+        alignas(64) double x[3][kFew];
+        alignas(64) double d2[kFew];
+        uint32_t at[kFew];
+        int64_t n;
+        double face[3][2];                    // the box of cells they fill
+    };
+    auto gather = [&](Near& c, const int64_t* b0, const int64_t* b1, int64_t margin) {
+        int64_t lo[3], hi[3];
+        c.n = 0;
+        for (int d = 0; d < 3; d++) {
+            lo[d] = int64_t(std::floor(double(b0[d]) * step * inv)) - margin;
+            hi[d] = int64_t(std::floor(double(b1[d]) * step * inv - 1e-6)) + margin;
+            if (lo[d] < 0 || hi[d] >= nc || 2 * (hi[d] - lo[d] + 1) >= nc) return false;
+            c.face[d][0] = double(lo[d]) * cs + eps;
+            c.face[d][1] = double(hi[d] + 1) * cs - eps;
+        }
+        for (int64_t x0 = lo[0]; x0 <= hi[0]; x0++)
+            for (int64_t y0 = lo[1]; y0 <= hi[1]; y0++) {
+                const uint32_t* col = &start[size_t((x0 * nc + y0) * nc)];
+                const uint32_t from = col[lo[2]], to = col[hi[2] + 1];
+                if (c.n + int64_t(to - from) > kFew) return false;
+                for (uint32_t t = from; t < to; t++, c.n++) {
+                    for (int d = 0; d < 3; d++) c.x[d][c.n] = double(ps[t].x[d]);
+                    c.at[c.n] = t;
+                }
+            }
+        return c.n > 0;
+    };
+    // the nearest of the candidates; false when a particle beyond their cells could be nearer
+    auto among = [&](Near& c, const double* p, Found& best) {
+        const double px = p[0], py = p[1], pz = p[2];
+        const int64_t n = c.n;
+        double least = std::numeric_limits<double>::max();
+#pragma omp simd reduction(min : least)
+        for (int64_t t = 0; t < n; t++) {
+            const double ex = c.x[0][t] - px, ey = c.x[1][t] - py, ez = c.x[2][t] - pz;
+            const double d2 = ex * ex + ey * ey + ez * ez;
+            c.d2[t] = d2;
+            least = std::min(least, d2);
+        }
+        const double nearest_d2 = least;
+        double ties = 0.;
+#pragma omp simd reduction(+ : ties)
+        for (int64_t t = 0; t < n; t++) ties += c.d2[t] == nearest_d2 ? 1. : 0.;
+        int64_t first = 0;
+        while (first + 1 < n && c.d2[first] != nearest_d2) first++;
+        best = {least, c.at[first]};
+        for (int64_t t = first + 1; ties > 1. && t < n; t++)
+            if (c.d2[t] == least && ps[c.at[t]].i < ps[best.at].i) best.at = c.at[t];
+        double face = std::numeric_limits<double>::max();
+        for (int d = 0; d < 3; d++) face = std::min({face, p[d] - c.face[d][0], c.face[d][1] - p[d]});
+        return face > 0. && least < face * face;
+    };
+#pragma omp parallel
+    {
+        const std::unique_ptr<Near> near(new Near);
+        uint32_t last = 0;                    // the last point's particle: a first guess for the next one
+        auto fill = [&](const int64_t* b0, const int64_t* b1, bool few) {
+            for (int64_t i = b0[0]; i < b1[0]; i++)
+                for (int64_t j = b0[1]; j < b1[1]; j++)
+                    for (int64_t k = b0[2]; k < b1[2]; k++) {
+                        double p[3];
+                        sample_point((i * g + j) * g + k, g, step, p);
+                        Found best;
+                        best.at = last;
+                        if (!few || !among(*near, p, best)) best = nearest(p, best);
+                        last = best.at;
+                        out[size_t((i * g + j) * g + k)] = label[ps[last].i];
+                    }
+        };
+#pragma omp for collapse(2) schedule(dynamic, 16)
+        for (int64_t bi = 0; bi < nb; bi++)
+            for (int64_t bj = 0; bj < nb; bj++)
+                for (int64_t bk = 0; bk < nb; bk++) {
+                    const int64_t b0[3] = {bi * side, bj * side, bk * side};
+                    const int64_t b1[3] = {std::min(g, b0[0] + side), std::min(g, b0[1] + side), std::min(g, b0[2] + side)};
+                    if (gather(*near, b0, b1, 2)) {
+                        fill(b0, b1, true);
+                        continue;
+                    }
+                    for (int h = 0; h < 8; h++) {
+                        int64_t h0[3], h1[3];
+                        for (int d = 0; d < 3; d++) {
+                            const int64_t mid = std::min(b1[d], b0[d] + side / 2);
+                            h0[d] = h >> (2 - d) & 1 ? mid : b0[d];
+                            h1[d] = h >> (2 - d) & 1 ? b1[d] : mid;
+                        }
+                        if (h0[0] < h1[0] && h0[1] < h1[1] && h0[2] < h1[2]) fill(h0, h1, gather(*near, h0, h1, 1));
+                    }
+                }
+    }
+
     return out;
 }
 
@@ -328,27 +491,48 @@ double spherical_void_density(double delta_l) {
 }
 
 // cloud-in-cell density contrast on an m^3 mesh, padded for an in-place transform; the weights are added as integers,
-// so the sum does not depend on the order of the threads
+// so the sum does not depend on the order. x: in lattice order, n^3 sites
 std::vector<float> contrast_mesh(const std::vector<float>& x, double box, int64_t m) {
     const int64_t np = int64_t(x.size() / 3), nz = 2 * (m / 2 + 1);
-    std::vector<std::atomic<int64_t>> w(size_t(m * m * m));
+    const std::unique_ptr<int64_t[]> w(new int64_t[size_t(m * m * m)]);
     const double scale = 1073741824.;     // 2^30 a particle
+    auto cell = [&](float v, double* f) {
+        const double u = double(v) / box * double(m) - 0.5, fl = std::floor(u);
+        *f = u - fl;
+        return (int64_t(fl) + m) % m;
+    };
+    // the planes of the mesh that each run of lattice neighbours reaches: a thread fills planes of its own, from the runs
+    // that come near them
+    const int64_t run = std::max<int64_t>(256, np / 4096), nrun = (np + run - 1) / run, ns = std::min<int64_t>(m, 2 * omp_get_max_threads());
+    std::vector<uint8_t> near(size_t(nrun * ns), 0);
+    std::vector<int32_t> slab(static_cast<size_t>(m));
+    for (int64_t s = 0; s < ns; s++) std::fill(slab.begin() + s * m / ns, slab.begin() + (s + 1) * m / ns, int32_t(s));
 #pragma omp parallel for schedule(static)
-    for (int64_t i = 0; i < int64_t(w.size()); i++) w[size_t(i)].store(0, std::memory_order_relaxed);
-#pragma omp parallel for schedule(static)
-    for (int64_t i = 0; i < np; i++) {
-        int64_t lo[3], hi[3];
-        double f[3];
-        for (size_t d = 0; d < 3; d++) {
-            const double u = double(x[size_t(3 * i) + d]) / box * double(m) - 0.5, fl = std::floor(u);
-            f[d] = u - fl;
-            lo[d] = (int64_t(fl) + m) % m;
-            hi[d] = (lo[d] + 1) % m;
+    for (int64_t r = 0; r < nrun; r++)
+        for (int64_t i = r * run; i < std::min(np, (r + 1) * run); i++) {
+            double f;
+            const int64_t lo = cell(x[size_t(3 * i)], &f);
+            near[size_t(r * ns + slab[size_t(lo)])] = near[size_t(r * ns + slab[size_t(lo + 1 == m ? 0 : lo + 1)])] = 1;
         }
-        for (int c = 0; c < 8; c++) {
-            const double v = (c & 1 ? f[0] : 1. - f[0]) * (c & 2 ? f[1] : 1. - f[1]) * (c & 4 ? f[2] : 1. - f[2]);
-            const int64_t at = ((c & 1 ? hi[0] : lo[0]) * m + (c & 2 ? hi[1] : lo[1])) * m + (c & 4 ? hi[2] : lo[2]);
-            w[size_t(at)].fetch_add(int64_t(std::llround(v * scale)), std::memory_order_relaxed);
+#pragma omp parallel for schedule(dynamic, 1)
+    for (int64_t s = 0; s < ns; s++) {
+        std::fill(&w[size_t(s * m / ns * m * m)], &w[0] + (s + 1) * m / ns * m * m, int64_t(0));
+        for (int64_t r = 0; r < nrun; r++) {
+            if (!near[size_t(r * ns + s)]) continue;
+            for (int64_t i = r * run; i < std::min(np, (r + 1) * run); i++) {
+                double f[3];
+                const int64_t x0 = cell(x[size_t(3 * i)], &f[0]), x1 = x0 + 1 == m ? 0 : x0 + 1;
+                const bool in0 = slab[size_t(x0)] == s, in1 = slab[size_t(x1)] == s;
+                if (!in0 && !in1) continue;
+                const int64_t y0 = cell(x[size_t(3 * i) + 1], &f[1]), z0 = cell(x[size_t(3 * i) + 2], &f[2]);
+                const int64_t y1 = y0 + 1 == m ? 0 : y0 + 1, z1 = z0 + 1 == m ? 0 : z0 + 1;
+                for (int c = 0; c < 8; c++) {
+                    if (!(c & 1 ? in1 : in0)) continue;
+                    const double v = (c & 1 ? f[0] : 1. - f[0]) * (c & 2 ? f[1] : 1. - f[1]) * (c & 4 ? f[2] : 1. - f[2]) * scale;
+                    const int64_t whole = int64_t(v);
+                    w[size_t(((c & 1 ? x1 : x0) * m + (c & 2 ? y1 : y0)) * m + (c & 4 ? z1 : z0))] += whole + (v - double(whole) >= 0.5);
+                }
+            }
         }
     }
     const double to_rho = double(m) * double(m) * double(m) / double(np) / scale;
@@ -357,7 +541,7 @@ std::vector<float> contrast_mesh(const std::vector<float>& x, double box, int64_
     for (int64_t i = 0; i < m; i++)
         for (int64_t j = 0; j < m; j++)
             for (int64_t k = 0; k < m; k++)
-                out[size_t((i * m + j) * nz + k)] = float(double(w[size_t((i * m + j) * m + k)].load(std::memory_order_relaxed)) * to_rho - 1.);
+                out[size_t((i * m + j) * nz + k)] = float(double(w[size_t((i * m + j) * m + k)]) * to_rho - 1.);
     return out;
 }
 
@@ -379,6 +563,11 @@ CrossSpectrum cross_spectrum(const std::vector<float>& xa, const std::vector<flo
     while (edge.back() < double(nk)) edge.push_back(edge.back() * std::pow(10., 1. / 12.));
     edge.back() = double(nk) + 0.5;
     const size_t nb = edge.size() - 1;
+    std::vector<double> sinc(static_cast<size_t>(m));
+    for (int64_t i = 0; i < m; i++) {
+        const double t = M_PI * double(i <= nk ? i : i - m) / double(m);
+        sinc[size_t(i)] = t == 0. ? 1. : std::sin(t) / t;
+    }
     std::vector<std::array<double, 5>> plane(size_t(m) * nb, std::array<double, 5>{});   // per plane, summed in order
 #pragma omp parallel for schedule(static)
     for (int64_t i = 0; i < m; i++)
@@ -388,8 +577,7 @@ CrossSpectrum cross_spectrum(const std::vector<float>& xa, const std::vector<flo
                 const double q = std::sqrt(ki * ki + kj * kj + kl * kl);
                 if (q < edge[0] || q >= edge[nb]) continue;
                 const size_t bin = size_t(std::upper_bound(edge.begin(), edge.end(), q) - edge.begin()) - 1;
-                auto sinc = [&](double k) { const double t = M_PI * k / double(m); return t == 0. ? 1. : std::sin(t) / t; };
-                const double win = std::pow(sinc(ki) * sinc(kj) * sinc(kl), 4);     // the cloud-in-cell window squared
+                const double win = std::pow(sinc[size_t(i)] * sinc[size_t(j)] * sinc[size_t(l)], 4);     // the cloud-in-cell window squared
                 const size_t c = size_t((i * m + j) * nz + l) * 2;
                 const double ar = a[c], ai = a[c + 1], br = b[c], bi = b[c + 1], w = l == 0 || l == nk ? 1. : 2.;
                 auto& s = plane[size_t(i) * nb + bin];
@@ -419,10 +607,18 @@ CrossSpectrum cross_spectrum(const std::vector<float>& xa, const std::vector<flo
 std::vector<float> slab_image(const std::vector<float>& x, double box, int axis, double at, double depth, int64_t m) {
     std::vector<int64_t> count(size_t(m * m), 0);
     const size_t u = axis == 0 ? 1 : 0, v = axis == 2 ? 1 : 2;
-    for (size_t i = 0; i < x.size() / 3; i++) {
-        if (std::fabs(min_image(double(x[3 * i + size_t(axis)]) - at, box)) >= 0.5 * depth) continue;
-        const int64_t a = std::min(m - 1, int64_t(double(x[3 * i + u]) / box * double(m))), b = std::min(m - 1, int64_t(double(x[3 * i + v]) / box * double(m)));
-        count[size_t(a * m + b)]++;
+#pragma omp parallel
+    {
+        std::vector<int64_t> mine(count.size(), 0);
+#pragma omp for schedule(static)
+        for (int64_t t = 0; t < int64_t(x.size() / 3); t++) {
+            const size_t i = size_t(t);
+            if (std::fabs(min_image(double(x[3 * i + size_t(axis)]) - at, box)) >= 0.5 * depth) continue;
+            const int64_t a = std::min(m - 1, int64_t(double(x[3 * i + u]) / box * double(m))), b = std::min(m - 1, int64_t(double(x[3 * i + v]) / box * double(m)));
+            mine[size_t(a * m + b)]++;
+        }
+#pragma omp critical
+        for (size_t c = 0; c < count.size(); c++) count[c] += mine[c];
     }
     const double mean = double(x.size() / 3) * depth / box / double(m * m);
     std::vector<float> out(count.size());
@@ -484,12 +680,21 @@ Overlap best_overlap(const std::vector<int32_t>& lab, int64_t g, const std::vect
             const double rest = rg * rg - (double(i) - u[0]) * (double(i) - u[0]) - (double(j) - u[1]) * (double(j) - u[1]);
             if (rest < 0) continue;
             const double hz = std::sqrt(rest);
-            for (int64_t k = int64_t(std::ceil(u[2] - hz)); double(k) <= u[2] + hz; k++) {
-                auto w = [&](int64_t t) { return ((t % g) + g) % g; };
+            auto w = [&](int64_t t) { return ((t % g) + g) % g; };
+            const int32_t* row = &lab[size_t((w(i) * g + w(j)) * g)];
+            int64_t k = int64_t(std::ceil(u[2] - hz)), at = w(k), run = 0;
+            int32_t of = -1;                               // the label of the last 'run' cells
+            for (; double(k) <= u[2] + hz; k++, at = at + 1 == g ? 0 : at + 1) {
                 total++;
-                const int32_t l = lab[size_t((w(i) * g + w(j)) * g + w(k))];
-                if (l >= 0) in[l]++;
+                const int32_t l = row[at];
+                if (l != of) {
+                    if (of >= 0) in[of] += run;
+                    of = l;
+                    run = 0;
+                }
+                run++;
             }
+            if (of >= 0) in[of] += run;
         }
     Overlap o;
     int64_t any = 0;

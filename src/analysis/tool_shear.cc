@@ -16,9 +16,11 @@
 // the cube's statistics as attributes.
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cmath>
 #include <cstdio>
 #include <filesystem>
+#include <fstream>
 #include <functional>
 #include <iostream>
 #include <limits>
@@ -37,6 +39,8 @@
 #include "ndfilter.h"
 #include "npstats.h"
 #include "numpy_ops.h"
+#include "order_stats.h"
+#include "smooth3d.h"
 #include "spectral.h"
 #include "table_io.h"
 #include "tools.h"
@@ -71,23 +75,36 @@ void products(const std::array<T, 9>& S, SymmetricEigen& eig, T& mag, T& tri) {
     tri = std::fabs(den) > T(1e-12) ? (s1 - s2) / den : T(0);
 }
 
-// T of a traceless symmetric tensor from its eigenvalues in closed form (the trigonometric solution of the cubic, in
-// double): for the cube, where a solver per cell would cost ~5x as much. Agrees with the solver's T to ~1e-12, to
-// ~1e-8 where two eigenvalues nearly coincide (T itself is ill-conditioned there).
-template <class T>
-T triaxiality_closed(T xx, T xy, T xz, T yy, T yz) {
-    const double a = double(xx), b = double(yy), c = -(a + b), d = double(xy), e = double(xz), f = double(yz);
-    const double p2 = (a * a + b * b + c * c) + 2.0 * (d * d + e * e + f * f);
-    if (!(p2 > 0)) return T(0);
-    const double p = std::sqrt(p2 / 6.0);
-    // det(S / p) / 2
-    const double A = a / p, B = b / p, C = c / p, D = d / p, E = e / p, F = f / p;
-    const double r = 0.5 * (A * (B * C - F * F) - D * (D * C - F * E) + E * (D * F - B * E));
-    const double phi = std::acos(std::clamp(r, -1.0, 1.0)) / 3.0;
-    const double s1 = 2.0 * p * std::cos(phi), s3 = 2.0 * p * std::cos(phi + 2.0943951023931957);  // 2 pi / 3
-    const double s2 = -(s1 + s3);
-    const T den = T(s1) - T(s3);
-    return std::fabs(den) > T(1e-12) ? (T(s1) - T(s2)) / den : T(0);
+// T of traceless symmetric tensors from their eigenvalues in closed form, in double, kCells at a time: for the cube,
+// where a solver per cell would cost ~50x as much. In units of 2 p (p the tensor's size, r = det(S / p) / 2) the
+// eigenvalues are the roots of 4 x^3 - 3 x = r. For |r| the largest root x lies in [cos 30 deg, 1], where two of
+// Newton's steps from a cubic (4e-5 off) reach the last bit; the other two are -x/2 -+ h, h^2 = (3/4) (1 - x^2) with
+// 1 - x = (1 - |r|) / (2 x + 1)^2, so nothing cancels where they nearly coincide. A negative r is the same tensor
+// turned round. T is the solver's to ~1e-12, to ~1e-8 where two eigenvalues nearly coincide (T itself is
+// ill-conditioned there); 0 where the largest and the smallest differ by no more than 1e-12, as in products().
+constexpr int kCells = 8;
+typedef double Cells __attribute__((vector_size(8 * kCells)));
+inline void root(Cells& v) {
+    for (int k = 0; k < kCells; k++) v[k] = std::sqrt(v[k]);
+}
+inline void triaxiality_closed(const Cells& a, const Cells& d, const Cells& e, const Cells& b, const Cells& f,
+                               Cells& tri) {
+    const Cells zero{}, one = zero + 1.0, c = -(a + b);
+    const Cells p2 = ((a * a + b * b + c * c) + 2.0 * (d * d + e * e + f * f)) * (1.0 / 6.0);
+    Cells p = p2;
+    root(p);
+    const Cells det = a * (b * c - f * f) - d * (d * c - f * e) + e * (d * f - b * e);
+    const Cells r = 0.5 * det / (p2 * p);                  // (0 / 0 of an empty tensor: T = 0 below)
+    Cells u = r < zero ? -r : r;
+    u = u < one ? u : one;
+    Cells x = 0.8660663295331918 + u * (0.16533035022084486 + u * (-0.04069119742288585 + u * 0.009319683897480502));
+    for (int k = 0; k < 2; k++) x -= ((4.0 * x * x - 3.0) * x - u) / (12.0 * x * x - 3.0);
+    Cells h = (1.0 - u) * (1.0 + x);
+    root(h);
+    h *= 0.86602540378443865 / (2.0 * x + 1.0);
+    const Cells den = 1.5 * x + h;                         // (s1 - s3) / 2 p
+    const Cells t = (r < zero ? 2.0 * h : 1.5 * x - h) / den;
+    tri = 2.0 * p * den > zero + 1e-12 ? t : zero;
 }
 
 template <class T>
@@ -117,9 +134,9 @@ struct Shear {
             mean_field_components(fs.field_path("velocity"), n, fs.meta.box_mpc, bytes, "shear",
                                   [&](int c, const void* cube) {
                                       const T* x = static_cast<const T*>(cube);
-                                      std::vector<T> pl(plane);
-                                      for (int64_t i = 0; i < n; i++) {
-                                          std::copy(x + size_t(i) * plane, x + size_t(i + 1) * plane, pl.data());
+#pragma omp parallel for schedule(static)
+                                      for (int64_t i = 0; i < n; i++) {    // (each i its own slots of the slabs)
+                                          std::vector<T> pl(x + size_t(i) * plane, x + size_t(i + 1) * plane);
                                           scale(pl.data(), plane);
                                           if (keep) out[size_t(c)]->take_plane(i, pl.data());
                                           if (cubes)
@@ -129,15 +146,20 @@ struct Shear {
                                   });
             return out;
         }
-        FILE* f = std::fopen(file.c_str(), "rb");
-        if (!f) throw std::runtime_error("cannot read " + file);
+        if (!std::ifstream(file, std::ios::binary)) throw std::runtime_error("cannot read " + file);
+        std::atomic<bool> cut{false};
+#pragma omp parallel
+        {
+        std::ifstream f(file, std::ios::binary);
         std::vector<T> buf(plane * size_t(ncomp));
         std::vector<std::vector<T>> pl(static_cast<size_t>(ncomp), std::vector<T>(plane));
+#pragma omp for schedule(dynamic, 1)
         for (int64_t i = 0; i < n; i++) {
-            if (std::fread(buf.data(), sizeof(T), buf.size(), f) != buf.size()) {
-                std::fclose(f);
-                throw std::runtime_error("cannot read " + file + " (shorter than " + std::to_string(n) + "^3 x " +
-                                         std::to_string(ncomp) + ")");
+            if (cut) continue;
+            const std::streamoff bytes_a_plane = std::streamoff(buf.size() * sizeof(T));
+            if (!f.seekg(std::streamoff(i) * bytes_a_plane) || !f.read(reinterpret_cast<char*>(buf.data()), bytes_a_plane)) {
+                cut = true;
+                continue;
             }
             for (int c = 0; c < ncomp; c++) {
                 T* a = pl[size_t(c)].data();
@@ -164,7 +186,10 @@ struct Shear {
                 (*cubes)[4].v[at + q] = T(0.5) * (G[5] + G[7]);
             }
         }
-        std::fclose(f);
+        }
+        if (cut)
+            throw std::runtime_error("cannot read " + file + " (shorter than " + std::to_string(n) + "^3 x " +
+                                     std::to_string(ncomp) + ")");
         return out;
     }
 
@@ -239,23 +264,56 @@ struct CubeStats {
     int64_t cells = 0;
 };
 
-// The five components smoothed over the whole periodic cube at sigma (scipy's gaussian_filter, mode 'wrap'), then
-// per cell |S| (as on the slices) and T (triaxiality_closed); the cubes are used up (|S| and T are left in the first two). Sums
-// in double, plane by plane, then over the planes (the same numbers for any thread count); std as numpy's (ddof 0);
+// The components smoothed over the whole periodic cube at sigma (scipy's gaussian_filter, mode 'wrap')
+template <class T>
+void smooth_cubes(std::vector<Grid<T>>& c, double sigma) {
+    for (auto& g : c) {
+        if constexpr (sizeof(T) == 4) gaussian_smooth(g, sigma, Edge::wrap);      // (gaussian_filter's bits, sooner)
+        else gaussian_filter(g, sigma, Edge::wrap);
+    }
+}
+
+// The middle slices of a cube: out[d] normal to axis d, as midslices.h's smoothed_slices gives them
+template <class T>
+std::array<std::vector<T>, 3> middle_slices(const Grid<T>& g) {
+    const int64_t n = g.n0, p = n / 2;
+    std::array<std::vector<T>, 3> out;
+    for (auto& o : out) o.resize(size_t(n * n));
+#pragma omp parallel for schedule(static)
+    for (int64_t i = 0; i < n; i++)
+        for (int64_t j = 0; j < n; j++) {
+            out[0][size_t(i * n + j)] = g(p, i, j);
+            out[1][size_t(i * n + j)] = g(i, p, j);
+            out[2][size_t(i * n + j)] = g(i, j, p);
+        }
+    return out;
+}
+
+// Of the five smoothed components, per cell |S| (as on the slices) and T (triaxiality_closed); the cubes are used up
+// (|S| and T are left in the first two). Sums in double, plane by plane, then over the planes (the same numbers for any thread count); std as numpy's (ddof 0);
 // the percentile by numpy's linear rule.
 template <class T>
-CubeStats cube_stats(std::vector<Grid<T>>& c, double sigma, int64_t n) {
-    for (auto& g : c) gaussian_filter(g, sigma, Edge::wrap);
+CubeStats cube_stats(std::vector<Grid<T>>& c, int64_t n) {
     const size_t plane = size_t(n * n), cells = c[0].v.size();
+    T* g[5];
+    for (int k = 0; k < 5; k++) g[k] = c[size_t(k)].v.data();
 #pragma omp parallel for schedule(static)
-    for (int64_t ii = 0; ii < int64_t(cells); ii++) {
-        const size_t i = size_t(ii);
-        const T xx = c[0].v[i], xy = c[1].v[i], xz = c[2].v[i], yy = c[3].v[i], yz = c[4].v[i];
-        const T zz = -(xx + yy);
-        const T q[9] = {xx * xx, xy * xy, xz * xz, xy * xy, yy * yy, yz * yz, xz * xz, yz * yz, zz * zz};
-        const T sum = ((q[0] + q[1]) + (q[2] + q[3])) + ((q[4] + q[5]) + (q[6] + q[7])) + q[8];   // as products()
-        c[0].v[i] = std::sqrt(sum);
-        c[1].v[i] = triaxiality_closed(xx, xy, xz, yy, yz);
+    for (int64_t row = 0; row < n * n; row++) {
+        const size_t first = size_t(row * n);
+        for (size_t at = first; at < first + size_t(n); at += kCells) {
+            const int m = int(std::min(size_t(kCells), first + size_t(n) - at));
+            Cells S[5] = {}, tri;                                   // xx, xy, xz, yy, yz
+            for (int k = 0; k < 5; k++)
+                for (int i = 0; i < m; i++) S[k][i] = double(g[k][at + size_t(i)]);
+            triaxiality_closed(S[0], S[1], S[2], S[3], S[4], tri);
+            for (int i = 0; i < m; i++) {
+                const size_t q = at + size_t(i);
+                const T xx = g[0][q], xy = g[1][q], xz = g[2][q], yy = g[3][q], yz = g[4][q], zz = -(xx + yy);
+                const T s[9] = {xx * xx, xy * xy, xz * xz, xy * xy, yy * yy, yz * yz, xz * xz, yz * yz, zz * zz};
+                g[0][q] = std::sqrt(((s[0] + s[1]) + (s[2] + s[3])) + ((s[4] + s[5]) + (s[6] + s[7])) + s[8]);
+                g[1][q] = T(tri[i]);                                // (|S| summed as products() does)
+            }
+        }
     }
     for (size_t k = 2; k < c.size(); k++) std::vector<T>().swap(c[k].v);
     const std::vector<T>&M = c[0].v, &Tr = c[1].v;
@@ -299,9 +357,17 @@ CubeStats cube_stats(std::vector<Grid<T>>& c, double sigma, int64_t n) {
     const double q = 0.995 * double(cells - 1);
     const size_t lo = size_t(std::floor(q));
     const double frac = q - double(lo);
-    std::nth_element(v.begin(), v.begin() + long(lo), v.end());
-    const double a = double(v[lo]);
-    const double b = lo + 1 < cells ? double(*std::min_element(v.begin() + long(lo) + 1, v.end())) : a;
+    double a = std::nan(""), b = a;
+    if (lo + 1 < cells && std::isfinite(out.mean_mag)) {
+        auto value = [&](int64_t i, T& x) { return x = v[size_t(i)], true; };
+        const std::array<double, 2> two =
+            OrderStatistics<T, decltype(value)>(int64_t(cells), value).at({int64_t(lo)})[0];
+        a = two[0], b = two[1];
+    } else {
+        std::nth_element(v.begin(), v.begin() + long(lo), v.end());
+        a = double(v[lo]);
+        b = lo + 1 < cells ? double(*std::min_element(v.begin() + long(lo) + 1, v.end())) : a;
+    }
     out.p995_mag = frac >= 0.5 ? b - (b - a) * (1.0 - frac) : a + (b - a) * frac;
     std::vector<T>().swap(v);
     return out;
@@ -313,10 +379,24 @@ void write_table(const std::string& out, const FieldSet& fs, Shear<T>& sh, int64
     const int64_t r = std::max(radius_of(sigmas[0]), radius_of(sigmas.back()));
     std::vector<Grid<T>> cubes;
     if (cube)
-        for (int k = 0; k < 5; k++) cubes.emplace_back(3, n, n, n);
+        for (int k = 0; k < 5; k++) cubes.push_back(large_grid<T>(3, n, n, n));
+    StageClock clock;
     auto sl = sh.slabs(n, r, cube ? &cubes : nullptr);
-    const auto comp = sh.smoothed(sl, cube ? &cubes : nullptr, n, r, sigmas);
-    sl.clear();
+    clock.mark("components");
+    std::vector<std::vector<std::array<std::vector<T>, 3>>> comp;
+    if (sh.slabs_from_cubes(cube)) {
+        // the maps' slices from the slabs their small sigma needs; the statistics' are the smoothed cubes' own
+        comp.resize(1);
+        if (sigmas.size() > 1) comp.push_back(std::move(sh.smoothed(sl, &cubes, n, radius_of(sigmas[1]), {sigmas[1]})[0]));
+        clock.mark("slices");
+        smooth_cubes(cubes, sigmas[0]);
+        for (const auto& c : cubes) comp[0].push_back(middle_slices(c));
+        clock.mark("cube_smooth");
+    } else {
+        comp = sh.smoothed(sl, cube ? &cubes : nullptr, n, r, sigmas);
+        sl.clear();
+        clock.mark("slices");
+    }
     TableWriter t(out);
     const char* names[2] = {"stats", "maps"};
     for (size_t k = 0; k < sigmas.size(); k++) {
@@ -356,8 +436,10 @@ void write_table(const std::string& out, const FieldSet& fs, Shear<T>& sh, int64
     }
     CubeStats cs;
     if (cube) {
-        cs = cube_stats(cubes, sigmas[0], n);
+        if (!sh.slabs_from_cubes(cube)) smooth_cubes(cubes, sigmas[0]);
+        cs = cube_stats(cubes, n);
         cubes.clear();
+        clock.mark("cube_statistics");
     }
     t.attr("format", kFormat);
     t.attr("snapdir", snapdir);
@@ -487,9 +569,9 @@ int run_shear(int argc, char** argv) {
         }
         const bool cube = stats == "cube";
         if (cube) {
-            // the five cubes and the slabs held beside them (one component's for the 5-component shear, nine of the
-            // 9-component gradient)
-            const double slab = 3.0 * double(2 * radius_of(std::max(sigma_stats, sigma_maps)) + 1) * double(n) *
+            // the five cubes and the slabs held beside them (one component's of the maps' sigma for the 5-component
+            // shear, nine of the 9-component gradient)
+            const double slab = 3.0 * double(2 * radius_of(ncomp == 5 ? sigma_maps : std::max(sigma_stats, sigma_maps)) + 1) * double(n) *
                                 double(n) * double(bytes);
             const double need = 5.0 * double(n) * double(n) * double(n) * double(bytes) + (ncomp == 5 ? 1 : 9) * slab;
             const double avail = available_memory_bytes();

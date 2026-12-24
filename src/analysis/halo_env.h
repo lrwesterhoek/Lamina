@@ -87,27 +87,29 @@ VoidSpheres void_spheres(const VoidCatalogue& cat, double box, const std::string
 void nearest_voids(const VoidSpheres& v, const std::vector<std::array<double, 3>>& pos, double box,
                    std::vector<int64_t>& index, std::vector<double>& x);
 
-// The density contrast's tidal tensor at points: T_ab = d_a d_b phi with nabla^2 phi = delta, delta the contrast of
-// 'density' (rho / rho_bar) smoothed by a Gaussian of smooth_mpc (0: unsmoothed), at the cell holding each point (box
-// fractions from Mpc; a periodic box of side box_mpc). Eigenvalues descending (lambda_1 >= lambda_2 >= lambda_3: e_1 the
-// direction of fastest collapse, e_3 of slowest, a filament's axis), trace = the smoothed contrast. 'density' is used
-// up (its memory goes to the transforms). Memory: two double spectra of the grid in turn and one float32 potential.
+// An output's density at points, in blocks of k^3 cells (read_density), 'smooth' and 'tidal' in one pass over the grid
+// (point_env.h: a plane a thread in memory, not the grid):
+//   smooth[r][point]: rho / rho_bar smoothed by a Gaussian of smooth_mpc[r] (scipy's gaussian_filter, periodic; 0: as it
+//     is), trilinear at the point;
+//   tidal (tidal_mpc > 0): the contrast's tidal tensor T_ab = d_a d_b phi with nabla^2 phi = delta, delta smoothed by a
+//     Gaussian of tidal_mpc, at the cell holding each point. Eigenvalues descending (lambda_1 >= lambda_2 >= lambda_3: e_1
+//     the direction of fastest collapse, e_3 of slowest, a filament's axis), trace = the smoothed contrast.
+// Positions in Mpc in the periodic box of side box_mpc.
 struct TidalFrame {
     std::vector<double> ev;      // (n, 3)
     std::vector<double> evec;    // (n, 3, 3): evec[(i * 3 + k) * 3 + a] = component a of eigenvector k (unit)
 };
-TidalFrame tidal_at(Grid<float>& density, double box_mpc, double smooth_mpc,
-                    const std::vector<std::array<double, 3>>& pos_mpc);
+struct DensityEnvironment {
+    std::vector<std::vector<double>> smooth;
+    TidalFrame tidal;
+};
+DensityEnvironment density_environment(const OutputInput& in, int k, double box_mpc, const std::vector<double>& smooth_mpc,
+                                       double tidal_mpc, const std::vector<std::array<double, 3>>& pos_mpc);
 
 // The web class of a tidal eigenvalue triple: the number of eigenvalues above lambda_th (0 void, 1 sheet, 2 filament,
 // 3 knot); -1 for a NaN triple.
 int web_class(const double* ev3, double lambda_th);
 extern const char* const kWebNames[4];
-
-// The density smoothed by a Gaussian of smooth_mpc (scipy's gaussian_filter, periodic, in Fourier space), trilinear at
-// each point (Mpc). 'density' is smoothed in place.
-std::vector<double> smoothed_density_at(Grid<float>& density, double box_mpc, double smooth_mpc,
-                                        const std::vector<std::array<double, 3>>& pos_mpc);
 
 // The eigen-decomposition of a symmetric 3x3 matrix given as (00, 01, 02, 11, 12, 22): eigenvalues descending, unit
 // eigenvectors (vec[k] = eigenvector k) with the sign that makes the largest component positive.
@@ -124,9 +126,15 @@ double abs_cos(const double* v, const double* w);
 // s)^(1/3)) or its major semi-axis kept at r0; or (shell) the ellipsoidal shell r0 10^(-shell_dex/2) <= r_ell < r0
 // 10^(shell_dex/2), its major semi-axis kept: the local shape at r0, which Zemp et al. recommend (the enclosed shape
 // mixes in every smaller radius). The weight: 1 (unweighted, Zemp et al.'s choice: the reduced tensor's 1 / r_ell^2
-// makes shapes rounder) or a^2 / r_ell^2 (reduced, Allgood et al.). xyz: (n, 3) positions in the units of box and r0,
-// periodic about 'centre'. NaN shape when fewer than min_particles fall inside. Sums in fixed blocks: the same at any
-// thread count.
+// makes shapes rounder) or a^2 / r_ell^2 (reduced, Allgood et al.). NaN shape when fewer than min_particles fall inside.
+// The sums are those of 64 blocks of the particles, each in the particles' order, then of the blocks: here eight blocks
+// side by side, without the particles that cannot fall inside (a particle's r_ell lies between |x| and |x| / s). One
+// thread: a caller has many shapes to share out.
+struct HaloOffsets {
+    std::vector<double> d;       // (n, 3): the particles' offsets from the halo's centre, nearest image
+    std::vector<double> r2;      // (n): |d|^2
+    size_t size() const { return r2.size(); }
+};
 struct IterShape {
     double q = std::nan(""), s = std::nan(""), triaxiality = std::nan(""), major = std::nan("");   // major semi-axis
     double axes[3][3] = {{std::nan(""), std::nan(""), std::nan("")}, {std::nan(""), std::nan(""), std::nan("")},
@@ -141,23 +149,12 @@ struct ShapeSpec {
     int max_iter = 100;
     int64_t min_particles = 50;
 };
-IterShape iterative_shape(const std::vector<double>& xyz, const double centre[3], double box, double r0, const ShapeSpec& spec);
-// the enclosed reduced tensor (Allgood et al. 2006)
-inline IterShape iterative_shape(const std::vector<double>& xyz, const double centre[3], double box, double r0,
-                                 bool keep_volume, double tol = 1e-3, int max_iter = 100, int64_t min_particles = 50) {
-    ShapeSpec sp;
-    sp.keep_volume = keep_volume;
-    sp.tol = tol;
-    sp.max_iter = max_iter;
-    sp.min_particles = min_particles;
-    return iterative_shape(xyz, centre, box, r0, sp);
-}
+IterShape iterative_shape(const HaloOffsets& p, double r0, const ShapeSpec& spec);
 
 // Power et al. (2003, eq. 20) convergence radius of a halo's particles: the largest radius r where kappa(r) = (sqrt(200)
 // / 8) N / ln N (rho_bar(r) / rho_crit)^(-1/2) = sqrt(N N200) / (8 ln N) (r / R200)^(3/2) is below 1 (the two-body
 // relaxation time there shorter than the age; N = N(<r), N200 = N(<R200) of these particles, 'weight' particles each).
-// xyz as for iterative_shape; NaN without R200 or particles.
-double power_convergence_radius(const std::vector<double>& xyz, const double centre[3], double box, double r200,
-                                double weight = 1.0);
+// NaN without R200 or particles.
+double power_convergence_radius(const HaloOffsets& p, double r200, double weight = 1.0);
 
 }  // namespace lamina

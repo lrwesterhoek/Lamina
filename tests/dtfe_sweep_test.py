@@ -1,0 +1,352 @@
+#!/usr/bin/env python3
+"""Standard DTFE's sweep of the whole periodic box (src/CGAL_triangulation/std_sweep.h: its own tessellation, the
+tetrahedra cut by their shared faces, the grids written plane by plane) against the partitioned way it replaces
+(LAMINA_STD_SWEEP=0: CGAL's tessellation, every tetrahedron cut by the cells), which shares none of that code.
+
+  W1  Poisson points of unequal mass: every field, to float rounding
+  W2  a perfect lattice whose planes are the grid's own, and one between them: every face lies along a grid line
+  W3  dense clumps in an almost empty box: the empty cells beside them too
+  W4  particles at one place: their masses together, none lost (the partitioned way drops one of two)
+  W5  a box and a grid of three different sides
+  W6  a scalar, the density alone, the velocity alone: the same bytes as in the run of all
+  W7  the bytes do not depend on the threads, nor on whether the grids are written as they are made
+  W8  tasks of other sizes: to float rounding
+  W9  a run killed half way leaves no output under its name; the next one takes the leftovers away
+  W10 what the sweep does not make goes the partitioned way
+  W11 tetrahedra that reach over the box's face past the planes that wait for them: a void there, an empty half of the box, a
+      lattice off the face, a dense cube in a sparse box; against the old way or the same particles moved by whole cells
+  W12 '--interlace' (two passes that need their grids), as the old way
+  W13 an output folder that goes away in the meantime, or was never there: the grids are in the rescue folder
+  W14 very uneven particles: the memory stays near the plan
+  W15 halos with cores far smaller than a cell: a coarse grid is the average of a fine one
+  W16 less memory than the fastest way wants: fewer planes at once, the same grids
+
+Usage: tests/dtfe_sweep_test.py [--no-build] [--edges]
+"""
+import os
+import re
+import shutil
+import signal
+import struct
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+import h5py
+import numpy as np
+
+ROOT = Path(__file__).resolve().parent.parent
+TMP = Path(os.environ.get("LAMINA_TEST_TMP", "/tmp/dtfe-tests")) / "dtfe_sweep"
+BIN = ROOT / "DTFE"
+ALL = ["density_a", "velocity_a", "gradient_a", "divergence_a", "shear_a", "vorticity_a"]
+SUFFIX = {"density_a": "a_den", "velocity_a": "a_vel", "gradient_a": "a_velGrad", "divergence_a": "a_velDiv",
+          "shear_a": "a_velShear", "vorticity_a": "a_velVort", "scalar_a": "a_scalar"}
+SWEPT = "in one sweep along x"
+failed = 0
+
+
+def check(label, ok, note=""):
+    global failed
+    failed += not ok
+    print(f"  {'PASS' if ok else 'FAIL'} {label}{' (' + note + ')' if note else ''}", flush=True)
+
+
+def velocity(x, side):
+    return 100 * np.sin(2 * np.pi * (x / side)[:, [1, 2, 0]]) + 30 * np.cos(4 * np.pi * x / side)
+
+
+def write(name, x, side, mass=None, of=None):
+    """DTFE's own binary input (--input-format 121): the number, the box, positions, weights, velocities (those at 'of')."""
+    side = np.broadcast_to(np.asarray(side, float), 3)
+    x = np.mod(x, side).astype("<f4")
+    x[x >= side.astype("<f4")] = 0
+    mass = np.ones(len(x)) if mass is None else mass
+    with open(TMP / name, "wb") as f:
+        f.write(struct.pack("<i", len(x)))
+        np.array([v for s in side for v in (0, s)], "<f4").tofile(f)
+        for a in (x, mass, velocity(x.astype(float) if of is None else of, side)):
+            np.asarray(a, "<f4").tofile(f)
+    return name
+
+
+def command(snap, out, grid, fields, more=(), padding=15):
+    grid = [grid] if np.isscalar(grid) else grid
+    kind = [] if snap.endswith(".hdf5") else ["--input-format", "121"]
+    return [str(BIN), snap, out, "--grid", *map(str, grid), "--padding", str(padding), "--periodic", "--mpc-unit", "1", *kind,
+            "--field", *fields, "--exact", *more]
+
+
+def run(snap, out, grid, fields=ALL, sweep=True, more=(), env=None, padding=15):
+    e = {k: v for k, v in os.environ.items() if k != "LAMINA_STD_SWEEP"}
+    e.update({} if sweep else {"LAMINA_STD_SWEEP": "0"}, **(env or {}))
+    for f in TMP.glob(out + ".*"):
+        f.unlink()
+    r = subprocess.run(command(snap, out, grid, fields, more, padding), cwd=TMP, env=e, capture_output=True, text=True)
+    (TMP / (out + ".log")).write_text(r.stdout + r.stderr)
+    if r.returncode:
+        print(r.stdout[-3000:], r.stderr[-3000:])
+        sys.exit(f"FAIL: DTFE stopped with {r.returncode} ({out})")
+    return r.stdout + r.stderr
+
+
+def grid_of(out, field):
+    return np.fromfile(TMP / f"{out}.{SUFFIX[field]}", "<f4").astype(float)
+
+
+def same_bytes(a, b, fields=ALL):
+    return all((TMP / f"{a}.{SUFFIX[f]}").read_bytes() == (TMP / f"{b}.{SUFFIX[f]}").read_bytes() for f in fields)
+
+
+def close(label, a, b, tol, fields=ALL, relative=None):
+    """Every field of run b within 'tol' of run a's rms in every cell; the density also within 'relative' of itself."""
+    worst = {}
+    for f in fields:
+        u, v = grid_of(a, f), grid_of(b, f)
+        worst[f] = np.abs(u - v).max() / np.sqrt(np.mean(u * u)) if u.shape == v.shape else np.inf
+    note = ", ".join(f"{f[:-2]} {w:.1e}" for f, w in worst.items())
+    ok = max(worst.values()) < tol
+    if relative and "density_a" in fields:
+        u, v = grid_of(a, "density_a"), grid_of(b, "density_a")
+        r = (np.abs(u - v) / np.maximum(u, 1e-30)).max()
+        ok, note = ok and r < relative, note + f"; density of itself {r:.1e}"
+    check(label, ok, note)
+
+
+def edges():
+    """W11 to W14 (alone with '--edges')."""
+    rng = np.random.default_rng(6)
+    side = 100.0
+    poisson = write("poisson.bin", rng.uniform(0, side, (60000, 3)), side, rng.uniform(0.5, 2, 60000))
+    lattice = np.stack(np.meshgrid(*[np.arange(24)] * 3, indexing="ij"), -1).reshape(-1, 3) * side / 24
+    big = write("big.bin", rng.uniform(0, side, (600000, 3)), side)
+
+    def no_fallback(label, log):
+        check(label, SWEPT in log and "does not take this run" not in log)
+
+    def moved(label, points, grid, cells, tol, env=None, mass=None):
+        """The points against themselves moved along x by 'cells' of the grid's cells, the grid rolled back."""
+        points = np.round(points * 2 ** 14) / 2 ** 14 % side     # (moved without rounding)
+        write("moved0.bin", points, side, mass, points)
+        write("moved1.bin", points + [cells * side / grid, 0, 0], side, mass, points)
+        no_fallback(f"W11 {label}: one sweep", run("moved0.bin", "m0", grid, env=env) + run("moved1.bin", "m1", grid, env=env))
+        worst = {}
+        for f in ALL:
+            u, v = (grid_of(o, f).reshape(grid, grid, grid, -1) for o in ("m0", "m1"))
+            worst[f] = np.abs(np.roll(v, -cells, 0) - u).max() / np.sqrt(np.mean(u * u))
+        mean = grid_of("m0", "density_a").mean()
+        check(f"W11 {label}: as the same points moved by {cells} cells", max(worst.values()) < tol and abs(mean - 1) < 1e-7,
+              ", ".join(f"{f[:-2]} {w:.1e}" for f, w in worst.items()) + f"; mean density 1 {mean - 1:+.1e}")
+
+    hole = rng.uniform(0, side, (60000, 3))
+    centre = np.array([2.0, 50.0, 50.0])
+    d = (hole - centre + side / 2) % side - side / 2
+    hole = hole[(d ** 2).sum(1) > 28.0 ** 2]
+    hole[:, 0] = hole[:, 0].astype("f4")
+    for size in ("200000", "4000"):
+        moved(f"a void across the face, tasks of {size}", hole, 64, 32, 1e-4, env={"LAMINA_SWEEP_TASK": size})
+    write("hole.bin", hole, side)
+    run("hole.bin", "h0", 64, sweep=False, padding=40)     # (at 15 the old way's partition misses particles across the void)
+    for threads in ("1", "2", "4"):
+        for size in ("200000", "4000"):
+            run("hole.bin", "h" + threads + size, 64, env={"OMP_NUM_THREADS": threads, "LAMINA_SWEEP_TASK": size})
+            check(f"W11 ... the same bytes with {threads} thread(s), tasks of {size}", same_bytes("h1" + size, "h" + threads + size))
+        close(f"W11 ... against the old way, {threads} thread(s)", "h0", "h" + threads + "4000", 1e-5, relative=1e-5)
+    half = rng.uniform(0, 1, (40000, 3)) * [16, side, side] + [42, 0, 0]
+    moved("particles in a sixth of the box only", half, 50, 25, 1e-4)
+    moved("... in tasks of 4000", half, 50, 25, 1e-4, env={"LAMINA_SWEEP_TASK": "4000"})
+    centred = lattice + side / 48
+    write("centred.bin", centred, side)
+    no_fallback("W11 a lattice half a spacing off the face: one sweep", run("centred.bin", "l2", 96))
+    d = grid_of("l2", "density_a")
+    check("W11 ... whose density is 1 everywhere", np.abs(d - 1).max() < 2e-6, f"{np.abs(d - 1).max():.1e}")
+    cube = np.concatenate([rng.uniform(0, 10, (100000, 3)) + [88, 40, 40], rng.uniform(0, side, (8000, 3))])
+    weight = np.concatenate([np.full(100000, 0.01), np.full(8000, 1.0)])
+    moved("a dense cube in a sparse box", cube, 50, 25, 1e-4, mass=weight)
+    moved("... in tasks of 4000", cube, 50, 25, 1e-4, env={"LAMINA_SWEEP_TASK": "4000"}, mass=weight)
+
+    run(poisson, "i0", 40, ["density_a"], sweep=False, more=["--interlace"])
+    check("W12 --interlace in sweeps", SWEPT in run(poisson, "i1", 40, ["density_a"], more=["--interlace"]))
+    close("W12 --interlace", "i0", "i1", 1e-5, ["density_a"], 1e-5)
+
+    away, gone, rescue = TMP / "away", TMP / "gone", TMP / "tmp"
+    for folder in (away, gone, rescue):
+        shutil.rmtree(folder, ignore_errors=True)
+    away.mkdir(), rescue.mkdir()
+    p = subprocess.Popen(command(big, "away/r", 96, ["density_a", "velocity_a"]), cwd=TMP, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
+                         env=dict(os.environ, OMP_NUM_THREADS="1", LAMINA_SWEEP_TASK="20000", LAMINA_OUTPUT_WAIT="0", TMPDIR=str(rescue)))
+    t0 = time.time()
+    while time.time() - t0 < 120 and p.poll() is None and not list(away.glob("*.unfinished.*")):
+        time.sleep(0.02)
+    away.rename(gone)
+    said = p.communicate()[0]
+    run(big, "r", 96, ["density_a", "velocity_a"], env={"LAMINA_SWEEP_TASK": "20000"})
+    found = {f.name: f for f in rescue.rglob("r.a_*")}
+    check("W13 the output folder went away: the run says 3 and the grids are in the rescue folder", p.returncode == 3 and set(found) == {"r.a_den", "r.a_vel"}
+          and all(f.read_bytes() == (TMP / n).read_bytes() for n, f in found.items()), f"exit {p.returncode}, {sorted(found)}")
+    shutil.rmtree(rescue), rescue.mkdir()
+    p = subprocess.run(command(big, "never/r", 96, ["density_a", "velocity_a"]), cwd=TMP, capture_output=True, text=True,
+                       env=dict(os.environ, LAMINA_SWEEP_TASK="20000", LAMINA_OUTPUT_WAIT="0", TMPDIR=str(rescue)))
+    found = {f.name: f for f in rescue.rglob("r.a_*")}
+    check("W13 ... and so for a folder that was never there", p.returncode == 3 and set(found) == {"r.a_den", "r.a_vel"}
+          and all(f.read_bytes() == (TMP / n).read_bytes() for n, f in found.items()), f"exit {p.returncode}, {sorted(found)}")
+
+    def peak(log):
+        return float(re.search(r"peak memory \(RSS\) *: *([0-9.]+) GB", re.sub(r"\x1b\[[0-9;]*m", "", log))[1])
+
+    lone = np.concatenate([rng.uniform(0, 1, (64000, 3)) * [48, side, side], [[75.0, 50.0, 50.0]]])
+    write("lone.bin", lone, side)
+    gb = peak(run("lone.bin", "u0", 32, ["density_a"], env={"OMP_NUM_THREADS": "2"}))
+    check("W14 one particle alone in half the box: no copies of all the others", gb < 0.7, f"{gb:.2f} GB")
+    crowd = np.concatenate([rng.uniform(0, 10, (1500000, 3)) + [45, 45, 45], rng.uniform(0, side, (100000, 3))])
+    write("crowd.bin", crowd, side)
+    gb = peak(run("crowd.bin", "u1", 64, ["density_a", "velocity_a"], env={"OMP_NUM_THREADS": "2"}))
+    check("W14 a crowd in a thousandth of the box", gb < 3, f"{gb:.2f} GB")
+
+    rng = np.random.default_rng(3)
+    halos = rng.uniform(0, side, (192000, 3))
+    for h, centre in enumerate(rng.uniform(0, side, (120, 3))):       # (as many particles in every decade of radius, down to 2e-4 cells)
+        way = rng.normal(size=(1100, 3))
+        halos[1100 * h:1100 * (h + 1)] = centre + 1e-3 * 2000 ** rng.uniform(0, 1, (1100, 1)) * way / np.linalg.norm(way, axis=1)[:, None]
+    write("halos.bin", halos, side)
+    run("halos.bin", "h0", 48, ["density_a", "velocity_a", "gradient_a"])
+    run("halos.bin", "h1", 24, ["density_a", "velocity_a", "gradient_a"])
+    fine, coarse = grid_of("h0", "density_a").reshape((24, 2) * 3).mean((1, 3, 5)), grid_of("h1", "density_a").reshape((24,) * 3)
+    worst = np.abs(coarse / fine - 1).max()
+    check("W15 dense small halos: the cells of a coarse grid are the averages of a fine one's", worst < 1e-5, f"{worst:.1e}; densities {fine.min():.2g} to {fine.max():.2g}")
+
+
+def main():
+    if not BIN.exists():
+        sys.exit("FAIL: ./DTFE is not built")
+    TMP.mkdir(parents=True, exist_ok=True)
+    if "--edges" in sys.argv:
+        edges()
+        print(f"RESULT: {'FAIL' if failed else 'OK'}")
+        return 1 if failed else 0
+    rng = np.random.default_rng(5)
+    side = 100.0
+
+    x = rng.uniform(0, side, (60000, 3))
+    m = rng.uniform(0.5, 2, len(x))
+    poisson = write("poisson.bin", x, side, m)
+    log = run(poisson, "p1", 40)
+    check("W1 the run is one sweep", SWEPT in log)
+    check("W1 (the old way is not)", SWEPT not in run(poisson, "p0", 40, sweep=False))
+    close("W1 Poisson points, unequal masses", "p0", "p1", 1e-5, relative=1e-5)
+    mean = grid_of("p1", "density_a").mean()
+    check("W1 the mass adds up", abs(mean - 1) < 1e-7, f"mean density 1 {mean - 1:+.1e}")
+
+    lattice = np.stack(np.meshgrid(*[np.arange(24)] * 3, indexing="ij"), -1).reshape(-1, 3) * side / 24
+    write("lattice.bin", lattice, side)
+    for grid in (24, 48, 32):
+        run("lattice.bin", "l0", grid, sweep=False)
+        run("lattice.bin", "l1", grid)
+        close(f"W2 a 24^3 lattice on a {grid}^3 grid", "l0", "l1", 1e-5, relative=1e-5)
+        d = grid_of("l1", "density_a")
+        check(f"W2 ... whose density is 1 everywhere on {grid}^3", np.abs(d - 1).max() < 2e-6, f"{np.abs(d - 1).max():.1e}")
+
+    c = rng.uniform(0, side, (12, 3))
+    clumps = np.concatenate([c[rng.integers(0, 12, 40000)] + rng.standard_t(1.5, (40000, 3)) * 0.05,
+                             rng.uniform(0, side, (4000, 3))])
+    write("clumps.bin", clumps, side)
+    run("clumps.bin", "c0", 48, sweep=False)
+    run("clumps.bin", "c1", 48)
+    d = grid_of("c0", "density_a")
+    close(f"W3 dense clumps (densities {d.min():.2g} to {d.max():.2g})", "c0", "c1", 1e-4, relative=1e-5)
+
+    y = x.copy()
+    y[1000:1400] = y[:400]
+    y[2000:2010] = y[0]
+    write("doubles.bin", y, side, m)
+    log = run("doubles.bin", "d1", 40)
+    mean = grid_of("d1", "density_a").mean()
+    check("W4 particles at one place: no mass lost", abs(mean - 1) < 1e-7, f"mean density 1 {mean - 1:+.1e}")
+    check("W4 ... and the run says how many", "at another one's place" in log)
+
+    sides = np.array([100.0, 60.0, 37.0])
+    write("slab.bin", rng.uniform(0, 1, (50000, 3)) * sides, sides)
+    run("slab.bin", "s0", [48, 30, 20], sweep=False)
+    check("W5 (one sweep)", SWEPT in run("slab.bin", "s1", [48, 30, 20]))
+    close("W5 a box of 100 x 60 x 37 on 48 x 30 x 20 cells", "s0", "s1", 1e-5, relative=1e-5)
+
+    with h5py.File(TMP / "scalar.hdf5", "w") as f:
+        h = f.create_group("Header").attrs
+        n = np.array([0, len(x), 0, 0, 0, 0])
+        for k, v in dict(NumPart_ThisFile=n, NumPart_Total=n, NumPart_Total_HighWord=0 * n, MassTable=0.0 * n, Time=1.0, Redshift=0.0,
+                         BoxSize=side, NumFilesPerSnapshot=1, Omega0=0.3, OmegaLambda=0.7, HubbleParam=0.7).items():
+            h[k] = v
+        g = f.create_group("PartType1")
+        g["Coordinates"], g["Velocities"] = x, velocity(x, side).astype("f4")
+        g["ParticleIDs"], g["Masses"] = np.arange(1, len(x) + 1), m.astype("f4")
+        g["Tracer"] = (3 + np.sin(2 * np.pi * x[:, 0] / side)).astype("f4")
+    scalar = ["--scalar-dataset", "Tracer"]
+    both = ["density_a", "scalar_a"]
+    run("scalar.hdf5", "k0", 40, both, sweep=False, more=scalar)
+    check("W6 a scalar in one sweep", SWEPT in run("scalar.hdf5", "k1", 40, both, more=scalar))
+    close("W6 a scalar", "k0", "k1", 1e-5, both)
+    run(poisson, "pd", 40, ["density_a"])
+    run(poisson, "pv", 40, ["velocity_a"])
+    run(poisson, "pw", 40, ["density_a", "velocity_a"])
+    close("W6 the density alone", "p1", "pd", 1e-5, ["density_a"], 1e-6)
+    close("W6 the velocity alone", "p1", "pv", 1e-5, ["velocity_a"])
+    close("W6 both without derivatives", "p1", "pw", 1e-5, ["density_a", "velocity_a"], 1e-6)
+
+    for threads in ("1", "3"):
+        run(poisson, "pt", 40, env={"OMP_NUM_THREADS": threads})
+        check(f"W7 the same bytes with {threads} thread(s)", same_bytes("p1", "pt"))
+    run(poisson, "pm", 40, env={"LAMINA_SWEEP_WRITE": "0"})
+    check("W7 the same bytes from grids in memory", same_bytes("p1", "pm"))
+    for size in ("3000", "17000"):
+        run(poisson, "ps", 40, env={"LAMINA_SWEEP_TASK": size})
+        close(f"W8 tasks of {size} particles", "p1", "ps", 1e-5, relative=1e-5)
+
+    big = write("big.bin", rng.uniform(0, side, (600000, 3)), side)
+    for f in TMP.glob("killed.*"):
+        f.unlink()
+    p = subprocess.Popen(command(big, "killed", 128, ALL), cwd=TMP, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                         env=dict(os.environ, OMP_NUM_THREADS="1", LAMINA_SWEEP_TASK="20000"))
+    t0 = time.time()
+    while time.time() - t0 < 120 and p.poll() is None and not list(TMP.glob("killed.*.unfinished.*")):
+        time.sleep(0.05)
+    time.sleep(1.0)
+    p.send_signal(signal.SIGKILL)
+    p.wait()
+    left = sorted(f.name for f in TMP.glob("killed.*"))
+    grids = [f for f in left if f.split(".")[1].startswith("a_")]
+    check("W9 a killed run leaves only unfinished grids", bool(grids) and all(".unfinished." in f for f in grids),
+          " ".join(f for f in left if ".unfinished." not in f) or f"{len(grids)} unfinished")
+    run(big, "killed2", 32, ["density_a"])
+    subprocess.run(command(big, "killed", 128, ["density_a"]), cwd=TMP, stdout=subprocess.DEVNULL, check=True)
+    left = sorted(f.name for f in TMP.glob("killed.*") if ".unfinished." in f.name)
+    check("W9 the next run of that name takes them away", not left and (TMP / "killed.a_den").exists(), " ".join(left))
+
+    for label, more, env in (("--partition 2 2 2", ["--partition", "2", "2", "2"], {}), ("--sampled", ["--sampled"], {}),
+                             ("a region", ["--region", "0", "0.5", "0", "0.5", "0", "0.5"], {}), ("LAMINA_STD_SWEEP=0", [], {"LAMINA_STD_SWEEP": "0"})):
+        cmd = [c for c in command(poisson, "o", 24, ["density_a"], more) if not (label == "--sampled" and c == "--exact")]
+        r = subprocess.run(cmd, cwd=TMP, env=dict(os.environ, **env), capture_output=True, text=True)
+        check(f"W10 {label}: not the sweep", r.returncode == 0 and SWEPT not in r.stdout + r.stderr, "" if r.returncode == 0 else (r.stdout + r.stderr)[-300:])
+
+    small = {"LAMINA_MEM_BUDGET_GB": "0.05"}
+    check("W10 more memory than the budget: not the sweep", SWEPT not in run(poisson, "o", 40, ["density_a"], env=small))
+    check("W10 ... unless LAMINA_STD_SWEEP=1 asks for it", SWEPT in run(poisson, "o", 40, ["density_a"], env={**small, "LAMINA_STD_SWEEP": "1"}))
+
+    edges()
+
+    # (after W14: a program's peak counts from this one's own)
+    # a long box of 1.1 million particles, of whose planes the budget holds 65 of the 95 that the fastest way wants
+    points = rng.uniform(0, 1, (1080000, 3)) * [300, 60, 60]
+    long = write("long.bin", points, (300, 60, 60))
+    free = {"LAMINA_RAM_GB": "64", "LAMINA_FREE_GB": "64", "OMP_NUM_THREADS": "4", "LAMINA_SWEEP_TASK": "12000"}
+    held = []
+    for out, budget in (("s1", "8"), ("s2", "0.47")):
+        log = run(long, out, (300, 180, 180), env={**free, "LAMINA_MEM_BUDGET_GB": budget})
+        held.append(int(re.search(r"at most (\d+) planes", log).group(1)) if SWEPT in log else 999)
+    check("W16 with less memory the box's slabs are made one after the other", held[1] < 0.8 * held[0], f"{held[0]} and {held[1]} planes at once")
+    close("W16 ... the same grids", "s1", "s2", 1e-5)
+    print(f"RESULT: {'FAIL' if failed else 'OK'}")
+    return 1 if failed else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

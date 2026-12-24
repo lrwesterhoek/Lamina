@@ -11,8 +11,10 @@
 
 #include <omp.h>
 
+#include "local_extrema.h"
 #include "ndfilter.h"
 #include "numpy_ops.h"
+#include "pairwise_omp.h"
 #include "spectral.h"
 
 namespace lamina::critical {
@@ -159,26 +161,6 @@ bool solve3(const double A[3][3], const double b[3], double x[3]) {
 
 int index_of(const std::array<double, 3>& e) { return int(e[0] < 0) + int(e[1] < 0) + int(e[2] < 0); }
 
-// whether the point at 'cell' is the minimum (maximum) of the box of fp cells a side around it, with the edge's
-// extension: local_extrema's rule (its box filter equals the point there) for one point, without filtering the grid
-bool box_extremum_at(const Grid<float>& f, const Cell& c, int fp, bool periodic, bool maximum) {
-    const int64_t lo = fp / 2, hi = fp - 1 - lo;
-    const Edge e = periodic ? Edge::wrap : Edge::reflect;
-    const float v = f(c[0], c[1], c[2]);
-    for (int64_t a = -lo; a <= hi; a++) {
-        const int64_t i = extend_index(c[0] + a, f.n0, e);
-        for (int64_t b = -lo; b <= hi; b++) {
-            const int64_t j = extend_index(c[1] + b, f.n1, e);
-            const float* row = &f.v[size_t((i * f.n1 + j) * f.n2)];
-            for (int64_t d = -lo; d <= hi; d++) {
-                const float w = row[extend_index(c[2] + d, f.n2, e)];
-                if (maximum ? w > v : w < v) return false;
-            }
-        }
-    }
-    return true;
-}
-
 bool has_nan(const Grid<float>& f) {
     bool any = false;
 #pragma omp parallel for schedule(static) reduction(|| : any)
@@ -229,156 +211,194 @@ struct Pairs {
     std::unordered_map<int64_t, std::vector<double>> death;           // saddle -> the persistences of the pairs it closes
 };
 
-// 0-dimensional persistence over the triangulation's edges: the sublevel sets (up = false: minima with 1-saddles) or
-// the superlevel sets (maxima with 2-saddles), the elder rule. The same pairs as a sweep over all points in order, found
-// without one: every point descends (ascends) to its extremum along its steepest edge, the basins' boundary edges give
-// each pair of touching basins its lowest pass (the edge's higher end), and the passes joined in order (union-find on
-// the extrema, the elder rule) are the merges of the sweep.
-// every point's steepest step down (Up: up) along the triangulation's edges, itself at an extremum: lab[c]
-template <bool Up>
-void steepest(const Grid<float>& f, bool periodic, int32_t* lab) {
-    const int64_t n1 = f.n1, n2 = f.n2;
-    const float* v = f.v.data();
-    auto key = [v](int64_t c) { return (uint64_t(sort_key(v[c])) << 32) | uint64_t(c); };
-#pragma omp parallel for schedule(static)
-    for (int64_t r = 0; r < f.n0 * n1; r++) {
-        const RowNeighbours rn(f, r / n1, r % n1, periodic);
-        bool inside = true;
-        for (int p = 0; p < 14; p++) inside = inside && rn.base[p] >= 0;
-        auto one = [&](int64_t k, auto&& at) {
-            const int64_t c = r * n2 + k;
-            int64_t best = c;
-            uint64_t kb = key(c);
-            for (int p = 0; p < 14; p++) {
-                const int64_t m = at(p, k);
-                if (m < 0) continue;
-                const uint64_t km = key(m);
-                if (Up ? km > kb : km < kb) best = m, kb = km;
+// What one pass over the grid's points gives: each point's lower link (the neighbours ranked below it) and upper link.
+struct Links {
+    std::array<std::vector<int64_t>, 4> points;    // the critical points by kind, in grid order (a multiple saddle repeated)
+    // (0: of the sublevel sets, 1: of the superlevel sets; the edge points of a grid with edges included)
+    std::array<std::vector<int64_t>, 2> ends;      // the minima; the maxima
+    std::array<std::vector<int64_t>, 2> joins;     // the points whose lower (upper) link has two components or more
+};
+
+// order-preserving int32 of a float: sort_key's order
+inline int32_t signed_key(float v) {
+    int32_t s;
+    std::memcpy(&s, &v, 4);
+    return s ^ ((s >> 31) & 0x7fffffff);
+}
+
+Links links(const Grid<float>& f, bool per) {
+    const int64_t n0 = f.n0, n1 = f.n1, n2 = f.n2, plane = n1 * n2;
+    const std::vector<uint8_t>& comp = component_table();
+    // what a lower link makes of an inner point: 1: anything to note
+    std::vector<uint8_t> note(comp.size(), 0);
+    for (uint32_t low = 0; low < note.size(); low++) note[low] = comp[low] != 1 || comp[~low & 0x3fff] != 1;
+    std::vector<Links> planes(static_cast<size_t>(n0));
+#pragma omp parallel
+    {
+        // the keys of three planes at a time, the lower links of a row
+        std::vector<int32_t> keys(size_t(3 * plane));
+        int64_t held[3] = {-1, -1, -1};
+        std::vector<uint32_t> low(static_cast<size_t>(n2));
+        auto keys_of = [&](int64_t i) -> const int32_t* {
+            int32_t* const to = keys.data() + (i % 3) * plane;
+            if (held[i % 3] != i) {
+                const float* const v = f.v.data() + i * plane;
+                for (int64_t q = 0; q < plane; q++) to[q] = signed_key(v[q]);
+                held[i % 3] = i;
             }
-            lab[c] = int32_t(best);
+            return to;
         };
-        auto edge = [&](int p, int64_t k) { return rn.at(p, k); };
-        if (!inside || n2 < 3) {
-            for (int64_t k = 0; k < n2; k++) one(k, edge);
-            continue;
+#pragma omp for schedule(static)
+        for (int64_t i = 0; i < n0; i++) {
+            Links& pl = planes[size_t(i)];
+            const bool inner_plane = i > 0 && i < n0 - 1;
+            const int32_t* key[3] = {};
+            if (inner_plane)
+                for (int d = 0; d < 3; d++) key[d] = keys_of(i - 1 + d);
+            for (int64_t j = 0; j < n1; j++) {
+                const RowNeighbours rn(f, i, j, per);
+                const int64_t row = (i * n1 + j) * n2;
+                auto take = [&](int64_t c, uint32_t lower, uint32_t upper, bool inside) {
+                    if (!lower) pl.ends[0].push_back(c);
+                    if (!upper) pl.ends[1].push_back(c);
+                    if (comp[lower] > 1) pl.joins[0].push_back(c);
+                    if (comp[upper] > 1) pl.joins[1].push_back(c);
+                    if (!inside) return;
+                    if (!lower) pl.points[0].push_back(c);
+                    else if (!upper) pl.points[3].push_back(c);
+                    else {
+                        for (int m = comp[lower] - 1; m > 0; m--) pl.points[1].push_back(c);
+                        for (int m = comp[upper] - 1; m > 0; m--) pl.points[2].push_back(c);
+                    }
+                };
+                const bool inner_row = per || (i > 0 && i < n0 - 1 && j > 0 && j < n1 - 1);
+                auto one = [&](int64_t k) {
+                    const int64_t c = row + k;
+                    const uint64_t me = rank_key(f, c);
+                    uint32_t lower = 0, there = 0;
+                    for (int p = 0; p < 14; p++) {
+                        const int64_t m = rn.at(p, k);
+                        if (m < 0) continue;
+                        there |= 1u << p;
+                        if (rank_key(f, m) < me) lower |= 1u << p;
+                    }
+                    take(c, lower, ~lower & there, inner_row && (per || (k > 0 && k < n2 - 1)));
+                };
+                if (!inner_plane || j == 0 || j == n1 - 1 || n2 < 3) {
+                    for (int64_t k = 0; k < n2; k++) one(k);
+                    continue;
+                }
+                one(0);
+                // the points between: a neighbour's index is above or below the point's all along the row, so a tie of
+                // values is decided by the neighbour's direction
+                const int32_t* const me = key[1] + j * n2;
+                std::fill(low.begin(), low.end(), 0u);
+                for (int p = 0; p < 14; p++) {
+                    const int32_t* const nb = key[1 + kF.off[p][0]] + (j + kF.off[p][1]) * n2 + kF.off[p][2];
+                    const int before = p >= 7;             // (the negative offsets)
+                    const uint32_t bit = 1u << p;
+                    uint32_t* const to = low.data();
+                    if (before)
+                        for (int64_t k = 1; k < n2 - 1; k++) to[k] |= nb[k] <= me[k] ? bit : 0u;
+                    else
+                        for (int64_t k = 1; k < n2 - 1; k++) to[k] |= nb[k] < me[k] ? bit : 0u;
+                }
+                for (int64_t k = 1; k < n2 - 1; k++)
+                    if (note[low[size_t(k)]]) take(row + k, low[size_t(k)], ~low[size_t(k)] & 0x3fff, inner_row);
+                one(n2 - 1);
+            }
         }
-        int64_t start[14];
-        for (int p = 0; p < 14; p++) start[p] = rn.base[p] + rn.dk[p];
-        one(0, edge);
-        for (int64_t k = 1; k < n2 - 1; k++) one(k, [&](int p, int64_t kk) { return start[p] + kk; });
-        one(n2 - 1, edge);
+    }
+    Links out;
+    auto join = [&](auto member) {
+        for (const Links& pl : planes) {
+            auto& to = member(out);
+            const auto& from = member(pl);
+            to.insert(to.end(), from.begin(), from.end());
+        }
+    };
+    for (size_t t = 0; t < 4; t++) join([t](auto& l) -> auto& { return l.points[t]; });
+    for (size_t t = 0; t < 2; t++) {
+        join([t](auto& l) -> auto& { return l.ends[t]; });
+        join([t](auto& l) -> auto& { return l.joins[t]; });
+    }
+    return out;
+}
+
+// the extremum that the steepest way down (up) from point c ends in
+int64_t follow(const Grid<float>& f, bool periodic, bool up, int64_t c) {
+    for (;;) {
+        const RowNeighbours rn(f, c / (f.n1 * f.n2), (c / f.n2) % f.n1, periodic);
+        int64_t best = c;
+        uint64_t kb = rank_key(f, c);
+        for (int p = 0; p < 14; p++) {
+            const int64_t m = rn.at(p, c % f.n2);
+            if (m < 0) continue;
+            const uint64_t km = rank_key(f, m);
+            if (up ? km > kb : km < kb) best = m, kb = km;
+        }
+        if (best == c) return c;
+        c = best;
     }
 }
 
-Pairs basins(const Grid<float>& f, bool periodic, bool up) {
-    const int64_t n = f.size(), n0 = f.n0, n1 = f.n1, n2 = f.n2;
+// 0-dimensional persistence over the triangulation's edges: the sublevel sets (up = false: minima with 1-saddles) or
+// the superlevel sets (maxima with 2-saddles), the elder rule. The same pairs as a sweep over all points in order, found
+// without one: parts of a sublevel set meet only at a point whose lower link has several components, each of them in the
+// part of the minimum it descends to. So those points alone, in order, join the minima their components lead to
+// (union-find on the extrema, the elder rule).
+Pairs pair_up(const Grid<float>& f, bool periodic, bool up, const std::vector<int64_t>& ends, std::vector<int64_t> joins) {
     auto before = [&](int64_t a, int64_t b) {         // a comes first in the sweep
         const uint64_t ka = rank_key(f, a), kb = rank_key(f, b);
         return up ? ka > kb : ka < kb;
     };
-    // the steepest step of every point (itself at an extremum), then pointer jumping to the extremum
-    std::unique_ptr<int32_t[]> lab_mem(new int32_t[size_t(n)]);     // (every value written below: no zero fill)
-    int32_t* const lab = lab_mem.get();
-    if (up) steepest<true>(f, periodic, lab);
-    else steepest<false>(f, periodic, lab);
-    for (bool changed = true; changed;) {
-        changed = false;
-#pragma omp parallel for schedule(static) reduction(|| : changed)
-        for (int64_t c = 0; c < n; c++) {
-            const int32_t l = lab[c], ll = lab[l];
-            if (ll != l) {
-                lab[c] = ll;
-                changed = true;
+    std::sort(joins.begin(), joins.end(), before);
+    std::vector<std::vector<int64_t>> reach(joins.size());   // the extrema each point's components lead to
+#pragma omp parallel for schedule(dynamic, 64)
+    for (size_t q = 0; q < joins.size(); q++) {
+        const int64_t c = joins[q];
+        const RowNeighbours rn(f, c / (f.n1 * f.n2), (c / f.n2) % f.n1, periodic);
+        uint32_t set = 0;
+        for (int p = 0; p < 14; p++) {
+            const int64_t m = rn.at(p, c % f.n2);
+            if (m >= 0 && before(m, c)) set |= 1u << p;
+        }
+        while (set) {
+            uint32_t seen = set & (~set + 1u), front = seen;
+            int first = 0;
+            while (!(seen & (1u << first))) first++;
+            while (front) {
+                uint32_t next = 0;
+                for (int p = 0; p < 14; p++)
+                    if (front & (1u << p)) next |= kF.adj[p];
+                front = next & set & ~seen;
+                seen |= front;
             }
+            set &= ~seen;
+            reach[q].push_back(follow(f, periodic, up, rn.at(first, c % f.n2)));
         }
     }
-    // the lowest pass between each pair of touching basins: (basins) -> the pass point
-    std::unordered_map<uint64_t, int64_t> pass;
-#pragma omp parallel
-    {
-        std::unordered_map<uint64_t, int64_t> mine;
-        uint64_t last_key = ~uint64_t(0);
-        int64_t* last = nullptr;                      // (a map's elements stay put when it grows)
-#pragma omp for schedule(static)
-        for (int64_t r = 0; r < n0 * n1; r++) {
-            const RowNeighbours rn(f, r / n1, r % n1, periodic);
-            for (int64_t k = 0; k < n2; k++) {
-                const int64_t c = r * n2 + k;
-                const int32_t lc = lab[c];
-                for (int p = 0; p < 7; p++) {             // each edge once: the positive offsets
-                    const int64_t m = rn.at(p, k);
-                    if (m < 0 || lab[m] == lc) continue;
-                    const int32_t lm = lab[m];
-                    const uint64_t key = lc < lm ? (uint64_t(uint32_t(lc)) << 32) | uint32_t(lm)
-                                                 : (uint64_t(uint32_t(lm)) << 32) | uint32_t(lc);
-                    const int64_t w = before(c, m) ? m : c;     // the edge enters the sublevel set at its later end
-                    if (key != last_key) {
-                        auto it = mine.find(key);
-                        if (it == mine.end()) {
-                            last = &mine.emplace(key, w).first->second;
-                            last_key = key;
-                            continue;
-                        }
-                        last = &it->second;
-                        last_key = key;
-                    }
-                    if (before(w, *last)) *last = w;
-                }
-            }
-        }
-#pragma omp critical
-        for (const auto& [key, w] : mine) {
-            auto it = pass.find(key);
-            if (it == pass.end()) pass.emplace(key, w);
-            else if (before(w, it->second)) it->second = w;
-        }
-    }
-    std::vector<std::tuple<int64_t, int64_t, int64_t>> order;     // (pass point, basin a, basin b)
-    order.reserve(pass.size());
-    for (const auto& [key, w] : pass) order.emplace_back(w, int64_t(key >> 32), int64_t(key & 0xffffffffu));
-    std::sort(order.begin(), order.end(), [&](const auto& x, const auto& y) {
-        return std::get<0>(x) != std::get<0>(y) ? before(std::get<0>(x), std::get<0>(y))
-                                                 : std::make_pair(std::get<1>(x), std::get<2>(x)) <
-                                                       std::make_pair(std::get<1>(y), std::get<2>(y));
-    });
     std::unordered_map<int64_t, int64_t> parent;                   // extremum -> extremum (union-find)
+    for (int64_t e : ends) parent.emplace(e, e);
     auto root = [&](int64_t x) {
-        auto it = parent.find(x);
-        while (it != parent.end() && it->second != x) {
-            x = it->second;
-            it = parent.find(x);
-        }
+        while (parent.at(x) != x) x = parent[x] = parent.at(parent.at(x));
         return x;
     };
     Pairs out;
-    for (const auto& [w, a, b] : order) {
-        int64_t ra = root(a), rb = root(b);
-        if (ra == rb) continue;
-        if (before(rb, ra)) std::swap(ra, rb);                     // ra the elder: rb dies at w
-        const double p = std::fabs(double(f.v[size_t(w)]) - double(f.v[size_t(rb)]));
-        out.birth[rb] = {p, w};
-        out.death[w].push_back(p);
-        parent[rb] = ra;
-        parent.emplace(ra, ra);
-        // compress the path of a (cheap: few extrema)
-        for (int64_t x = a; x != ra;) {
-            const int64_t nx = parent.count(x) ? parent[x] : x;
-            if (nx == x) break;
-            parent[x] = ra;
-            x = nx;
+    for (size_t q = 0; q < joins.size(); q++) {
+        const int64_t w = joins[q];
+        for (size_t u = 1; u < reach[q].size(); u++) {
+            int64_t ra = root(reach[q][0]), rb = root(reach[q][u]);
+            if (ra == rb) continue;
+            if (before(rb, ra)) std::swap(ra, rb);                 // ra the elder: rb dies at w
+            const double p = std::fabs(double(f.v[size_t(w)]) - double(f.v[size_t(rb)]));
+            out.birth[rb] = {p, w};
+            out.death[w].push_back(p);
+            parent[rb] = ra;
         }
     }
-    std::vector<std::vector<int64_t>> roots(static_cast<size_t>(omp_get_max_threads()));
-#pragma omp parallel
-    {
-        auto& mine = roots[size_t(omp_get_thread_num())];
-#pragma omp for schedule(static)
-        for (int64_t c = 0; c < n; c++)
-            if (lab[c] == c) mine.push_back(c);
-    }
-    for (const auto& rs : roots)                      // (thread order = cell order under a static schedule)
-        for (int64_t c : rs)
-            if (!out.birth.count(c)) out.birth[c] = {std::numeric_limits<double>::infinity(), -1};
+    for (int64_t c : ends)
+        if (!out.birth.count(c)) out.birth[c] = {std::numeric_limits<double>::infinity(), -1};
     return out;
 }
 
@@ -390,47 +410,8 @@ Result find_morse(const Grid<float>& f, const Options& o) {
     // maximum; otherwise lower components - 1 1-saddles and upper components - 1 2-saddles (Alexander duality on the
     // link's sphere), so the alternating sum is exactly the Euler characteristic. Each saddle of multiplicity m is m
     // points at the same place.
-    std::vector<std::array<std::vector<int64_t>, 4>> per_plane(size_t(f.n0));
-    const std::vector<uint8_t>& comp = component_table();
-#pragma omp parallel for schedule(dynamic, 1)
-    for (int64_t i = 0; i < f.n0; i++) {
-        auto& pl = per_plane[size_t(i)];
-        if (!per && (i == 0 || i == f.n0 - 1)) continue;
-        for (int64_t j = 0; j < f.n1; j++) {
-            if (!per && (j == 0 || j == f.n1 - 1)) continue;
-            const RowNeighbours rn(f, i, j, per);
-            auto one = [&](int64_t k, auto&& at) {
-                const int64_t c = (i * f.n1 + j) * f.n2 + k;
-                const uint64_t me = rank_key(f, c);
-                uint16_t lower = 0;
-                for (int p = 0; p < 14; p++)
-                    if (rank_key(f, at(p, k)) < me) lower = uint16_t(lower | (1u << p));
-                const uint16_t upper = uint16_t(~lower & 0x3fff);
-                if (!lower) pl[0].push_back(c);
-                else if (!upper) pl[3].push_back(c);
-                else {
-                    for (int m = comp[lower] - 1; m > 0; m--) pl[1].push_back(c);
-                    for (int m = comp[upper] - 1; m > 0; m--) pl[2].push_back(c);
-                }
-            };
-            auto edge = [&](int p, int64_t k) { return rn.at(p, k); };
-            int64_t start[14];
-            for (int p = 0; p < 14; p++) start[p] = rn.base[p] + rn.dk[p];
-            auto inner = [&](int p, int64_t k) { return start[p] + k; };
-            if (f.n2 < 3) {
-                if (per)
-                    for (int64_t k = 0; k < f.n2; k++) one(k, edge);
-                continue;
-            }
-            if (per) one(0, edge);
-            for (int64_t k = 1; k < f.n2 - 1; k++) one(k, inner);
-            if (per) one(f.n2 - 1, edge);
-        }
-    }
-    std::array<std::vector<int64_t>, 4> at_cells;
-    for (auto& pl : per_plane)
-        for (int t = 0; t < 4; t++) at_cells[size_t(t)].insert(at_cells[size_t(t)].end(), pl[size_t(t)].begin(), pl[size_t(t)].end());
-    per_plane.clear();
+    const Links found = links(f, per);
+    const std::array<std::vector<int64_t>, 4>& at_cells = found.points;
     if (o.step) o.step("classify");
     Result r;
     for (int t = 0; t < 4; t++) {
@@ -442,7 +423,7 @@ Result find_morse(const Grid<float>& f, const Options& o) {
     if (o.step) o.step("polish");
     if (o.persistence) {
         for (const bool up : {false, true}) {
-            const Pairs pp = basins(f, per, up);
+            const Pairs pp = pair_up(f, per, up, found.ends[up], found.joins[up]);
             const int ext = up ? 3 : 0, sad = up ? 2 : 1;
             for (size_t q = 0; q < at_cells[size_t(ext)].size(); q++) {
                 const auto it = pp.birth.find(at_cells[size_t(ext)][q]);
@@ -496,7 +477,11 @@ Result find_morse(const Grid<float>& f, const Options& o) {
         for (int t : {0, 3}) {
             auto& pts = r.points[size_t(t)];
 #pragma omp parallel for schedule(dynamic, 16)
-            for (size_t q = 0; q < pts.size(); q++) pts[q].box_extremum = box_extremum_at(f, pts[q].cell, o.footprint, per, t == 3);
+            for (size_t q = 0; q < pts.size(); q++) {
+                const Edge e = per ? Edge::wrap : Edge::reflect;
+                pts[q].box_extremum = t == 3 ? box_extremum<true>(f.v.data(), f.n0, f.n1, f.n2, pts[q].cell, o.footprint, e)
+                                             : box_extremum<false>(f.v.data(), f.n0, f.n1, f.n2, pts[q].cell, o.footprint, e);
+            }
         }
     } else if (o.footprint > 0)
         for (int t : {0, 3}) {
@@ -590,46 +575,6 @@ Result find_thesis(const Grid<float>& f, const Options& o) {
     return r;
 }
 
-}  // namespace
-
-namespace {
-// pairwise_sum's sum (numpy's) of get(0 .. n-1), the same tree of additions: its upper levels on parallel tasks
-template <class S, class F>
-S pairwise_of(const F& get, int64_t at, int64_t n, int depth) {
-    if (n < 8) {
-        S r = 0;
-        for (int64_t i = 0; i < n; i++) r += get(at + i);
-        return r;
-    }
-    if (n <= 128) {
-        S r[8];
-        for (int j = 0; j < 8; j++) r[j] = get(at + j);
-        int64_t i = 8;
-        for (; i < n - (n % 8); i += 8)
-            for (int j = 0; j < 8; j++) r[j] += get(at + i + j);
-        S res = ((r[0] + r[1]) + (r[2] + r[3])) + ((r[4] + r[5]) + (r[6] + r[7]));
-        for (; i < n; i++) res += get(at + i);
-        return res;
-    }
-    int64_t n2 = n / 2;
-    n2 -= n2 % 8;
-    if (depth <= 0) return pairwise_of<S>(get, at, n2, 0) + pairwise_of<S>(get, at + n2, n - n2, 0);
-    S a = 0, b = 0;
-#pragma omp task shared(a)
-    a = pairwise_of<S>(get, at, n2, depth - 1);
-    b = pairwise_of<S>(get, at + n2, n - n2, depth - 1);
-#pragma omp taskwait
-    return a + b;
-}
-
-template <class S, class F>
-S pairwise_parallel(const F& get, int64_t n) {
-    S out = 0;
-#pragma omp parallel
-#pragma omp single
-    out = pairwise_of<S>(get, 0, n, 6);
-    return out;
-}
 }  // namespace
 
 void mean_std(const Grid<float>& g, double& mean, double& std_dev) {

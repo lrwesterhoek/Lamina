@@ -337,6 +337,37 @@ inline TetDeformation analyzeTet(double const Ax[NO_DIM][NO_DIM],
 }
 
 
+#if NO_DIM==3
+/* classifyTet's bits without the eigenvalues, for a tetrahedron the arithmetic is sure of; else classifyTet. The characteristic
+   polynomial l^3 - p l^2 + q l - r has three real roots or one by the sign of its discriminant. With three, as many are
+   negative as 1, p, q, r changes sign (Descartes' rule, exact where every root is real); with one, its sign is r's. Two roots within
+   DEGENERACY_REL_TOL of the largest size s and both below UMBILIC_ZERO_BAND s make the discriminant at most 16 (tol s^3)^2 and
+   |r| at most (band^2) s^3, and s is at most |p|/3 + 2 sqrt(-a/3). */
+inline CausticMask quickClassifyTet(double const Ax[3][3], double const Lag[3][3])
+{
+    double const c00 = Lag[1][1]*Lag[2][2] - Lag[1][2]*Lag[2][1], c01 = Lag[0][2]*Lag[2][1] - Lag[0][1]*Lag[2][2], c02 = Lag[0][1]*Lag[1][2] - Lag[0][2]*Lag[1][1];
+    double const c10 = Lag[1][2]*Lag[2][0] - Lag[1][0]*Lag[2][2], c11 = Lag[0][0]*Lag[2][2] - Lag[0][2]*Lag[2][0], c12 = Lag[0][2]*Lag[1][0] - Lag[0][0]*Lag[1][2];
+    double const c20 = Lag[1][0]*Lag[2][1] - Lag[1][1]*Lag[2][0], c21 = Lag[0][1]*Lag[2][0] - Lag[0][0]*Lag[2][1], c22 = Lag[0][0]*Lag[1][1] - Lag[0][1]*Lag[1][0];
+    double const det = Lag[0][0]*c00 + Lag[0][1]*c10 + Lag[0][2]*c20, inv = 1. / det;
+    double const m00 = ( c00*Ax[0][0] + c01*Ax[1][0] + c02*Ax[2][0] ) * inv, m01 = ( c00*Ax[0][1] + c01*Ax[1][1] + c02*Ax[2][1] ) * inv, m02 = ( c00*Ax[0][2] + c01*Ax[1][2] + c02*Ax[2][2] ) * inv;
+    double const m10 = ( c10*Ax[0][0] + c11*Ax[1][0] + c12*Ax[2][0] ) * inv, m11 = ( c10*Ax[0][1] + c11*Ax[1][1] + c12*Ax[2][1] ) * inv, m12 = ( c10*Ax[0][2] + c11*Ax[1][2] + c12*Ax[2][2] ) * inv;
+    double const m20 = ( c20*Ax[0][0] + c21*Ax[1][0] + c22*Ax[2][0] ) * inv, m21 = ( c20*Ax[0][1] + c21*Ax[1][1] + c22*Ax[2][1] ) * inv, m22 = ( c20*Ax[0][2] + c21*Ax[1][2] + c22*Ax[2][2] ) * inv;
+    double const p = m00 + m11 + m22;
+    double const q = ( m00*m11 - m01*m10 ) + ( m00*m22 - m02*m20 ) + ( m11*m22 - m12*m21 );
+    double const r = m00*( m11*m22 - m12*m21 ) - m01*( m10*m22 - m12*m20 ) + m02*( m10*m21 - m11*m20 );
+    double const a = q - p*p/3., b = -2.*p*p*p/27. + p*q/3. - r;
+    double const a3 = 4.*a*a*a, b2 = 27.*b*b, disc = -a3 - b2, scale = std::max( std::fabs( a3 ), b2 );
+    double const size = std::fabs( p )/3. + 2.*std::sqrt( std::fabs( a )/3. ), cube = size*size*size;
+    double const lag = std::max( std::max( std::fabs( Lag[0][0] ) + std::fabs( Lag[0][1] ) + std::fabs( Lag[0][2] ), std::fabs( Lag[1][0] ) + std::fabs( Lag[1][1] ) + std::fabs( Lag[1][2] ) ),
+                                 std::fabs( Lag[2][0] ) + std::fabs( Lag[2][1] ) + std::fabs( Lag[2][2] ) );
+    bool const sound = std::fabs( det ) > 1e-6 * lag*lag*lag && std::fabs( r ) > 1e-9 * cube && std::fabs( disc ) > 1e-7 * scale;
+    if ( !( sound && ( disc < 0. || disc > 1.7e-5 * cube*cube || std::fabs( r ) > 0.0626 * cube ) ) ) return classifyTet( Ax, Lag );
+    int const three = int( p < 0. ) + int( ( p < 0. ) != ( q < 0. ) ) + int( ( q < 0. ) != ( r < 0. ) ), one = int( r < 0. );
+    return CausticMask( BIT_COLLAPSE_0 << ( disc > 0. ? three : one ) );
+}
+#endif
+
+
 /* The A3 (cusp) indicator: 'self' is the tetrahedron's deformation, 'dq' the Lagrangian offsets of the neighbours from its
  * centroid and 'dLambda' their critical eigenvalue minus its own. The gradient g of lambda_c is the least-squares solution of
  * dq . g = dLambda; the cusp condition is |g . v_c| << |g|. False unless the tet is BOTH near its fold and tangent there. */

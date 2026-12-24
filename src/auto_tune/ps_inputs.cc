@@ -457,4 +457,5 @@ struct AutoTunePSInputs
                                      // stream average's divergence (autoTuneFaceOutputBytes)
     double copyCell = 0.;            // one CPU deposit thread's private copy per sub-grid cell
     double threadScratch = 0.;       // the deposit threads' per-tetrahedron sample lists, in all
+    bool flat = false;               // a split's partitions are tessellated and deposited without CGAL's structures (psFlatWanted)
 };

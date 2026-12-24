@@ -195,14 +195,40 @@ shows as fields, in the run's precision and cell order:
 
 ## Device
 
-On a `METAL=1` build standard DTFE puts its Exact average on the GPU, and PS-DTFE its Fast (sampled) deposit;
+Standard DTFE makes the Exact grids of a whole periodic box on the CPU, in [one sweep](#standard-dtfe-in-one-sweep). On a
+`METAL=1` build its other Exact runs go to the GPU, and so does PS-DTFE's Fast (sampled) deposit;
 standard DTFE's Fast average and point evaluation stay on the CPU. PS-DTFE's Exact deposit stays on the CPU unless
 asked: its geometry is in double there, while the GPU's float32 clipping can put a few percent of a thin caustic
 tetrahedron's share in the neighbouring cell (measured on TNG100-3, 17 Dec 2026). `--gpu` or `LAMINA_GPU=1` asks for
 the GPU, `LAMINA_GPU=0` keeps the CPU. In an Exact PS-DTFE run split into partitions, `--gpu-share` sends a share of
 the partitions to the GPU and the rest to the free CPU cores at the same time; given without `--gpu` (other than `0`)
 it asks for the GPU too, which is what the launcher's Speed does (`auto`, the default with `--gpu`, splits only in
-`performance`). The run log names the device and why.
+`performance`). The run log names the device and why, and its `SUMMARY` starts with two lines for comparing run times:
+`engine`, what made the grids (as in `flat Delaunay, shared faces, CPU`), and `machine`, the processor, its cores and memory.
+
+## Phase-space DTFE's shared faces
+
+A CPU run of PS-DTFE with Exact averages of a periodic box cuts each face between two tetrahedra once, for both, and takes the
+rest of the grid from sums along its lines (engine `shared faces`; the tetrahedra come from the program's own Delaunay
+tessellation, `flat Delaunay`, the same ones as CGAL's). This holds for the density, the velocity, its face gradient, the
+derivatives' stream averages, the stream counts and the caustics. The other ways to run cut every tetrahedron by itself (engine
+`cell by cell`), several times slower, with the same grids to single-precision rounding: `--gpu` or a GPU share, `--grid-window`,
+the per-tetrahedron gradient, the dispersion, momentum, density-gradient and density-weighted fields, per-stream values,
+`--ps-halo-release`, `--ps-caustic-cusps`, the `-double` programs. Where a run needs one of those fields for one figure only, a
+run of its own for that field leaves the others fast. Fast averages (`--sampled`) are now the slower choice.
+
+## Standard DTFE in one sweep
+
+For a whole periodic box standard DTFE makes its Exact grids (density, velocity, its gradient, divergence, shear and
+vorticity, or a scalar) in one sweep along x instead of partition by partition: small groups of particles are tessellated and
+cut into the grid side by side, each face between two tetrahedra once for both, and a plane of the grid is written as soon as
+nothing more reaches it. The grids themselves are never in memory: the particles (41 bytes each) and the planes in the making
+are. With little free memory it makes the box's slabs one after the other, in smaller groups, for half the memory and some 15% more
+time, and if that is not enough on fewer threads. The result equals the partitioned run's to single-precision rounding and does not
+depend on the number of threads; groups of another size repeat it at rounding only. A run that needs more takes the partitions
+as before: `--partition`, `--gpu`, `--region`, a tessellation cache, the per-tetrahedron gradient, the dispersion, momentum and
+density-gradient fields, the `-double` programs, or a grid whose planes do not fit the memory budget even so (the run says so). A
+stopped sweep starts again from the beginning; it has no checkpoints.
 
 ## Run mode
 
@@ -213,15 +239,15 @@ single-precision grids (except through the GPU share) or of standard DTFE's sing
 
 ## Run times
 
-TNG100-3-Dark at z = 0 (94 million particles, 75 Mpc/h) on a 512^3 grid, on an M1 Max with 64 GB, default run
-mode, each program choosing its own plan:
+Measured on 24 December 2026 on an M1 Max with 64 GB, on the CPU, Exact averages, default run mode, each program choosing its
+own plan. TNG100-3-Dark has 94 million particles and TNG300-3-Dark 244 million, both at z = 0.
 
-| Program | Mode | Device | Wall time | Peak memory |
+| Program | Snapshot | Result | Wall time | Peak memory |
 |---|---|---|---|---|
-| `PS-DTFE` | Exact | GPU | 25 min 50 s | 34.1 GB |
-| `PS-DTFE` | Fast | GPU | 9 min 36 s | 26.2 GB |
-| `DTFE` | Exact | GPU | 7 min 9 s | 23.8 GB |
-| `DTFE` | Fast | CPU | 5 min 54 s | 30.4 GB |
+| `PS-DTFE` | TNG100-3-Dark | 1024³: density, velocity, streams | 5 min 11 s | 20 GB |
+| `PS-DTFE` | TNG300-3-Dark | 1024³: density, velocity, streams | 7 min 9 s | 32 GB |
+| `DTFE` | TNG300-3-Dark | 1024³: density, divergence | 6 min 32 s | 26 GB |
+| `lamina stack` | TNG100-3-Dark | 64 slices of 4096²: density, streams, caustics | 2 min 30 s | 35 GB |
 
 ## Memory and long runs
 
@@ -282,7 +308,9 @@ naming what differs, when the build, the inputs, the split or the command line c
 uninterrupted one byte for byte (PS-DTFE merged in index order, standard DTFE at the same thread count).
 
 **Reproducibility.** The single-precision Exact grids are fixed-point sums that do not depend on the order of the
-additions: the same at any thread count, on the CPU and the GPU. Fast grids, the unaveraged fields and the
+additions: the same at any thread count, and at rounding on the CPU and the GPU. PS-DTFE's shared faces add a small block of
+tetrahedra at a time before they round, so after a parallel insertion, whose order varies from run to run
+(`--parallel-triangulation`, by default from a million particles in one tessellation), they repeat at rounding only. Fast grids, the unaveraged fields and the
 `-double` programs follow the thread count at float rounding.
 
 ## Values at any points

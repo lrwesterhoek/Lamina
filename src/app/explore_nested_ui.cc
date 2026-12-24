@@ -354,6 +354,11 @@ void GridPanel::gz_attach(GridRequest& q) {
         gz_current_.insert(j.key);
         if (auto hit = gz_get(j.key)) {
             const ZoomShot& s = *hit->shot;
+            const std::string plane_of = p->field + "|" + p->component;
+            if (hit->plane && hit->plane_of == plane_of) {
+                p->evaluated = hit->plane;
+                continue;
+            }
             if (auto plane = zoom_field_plane(s, p->field, p->component)) {
                 const ex::OutputSet& o = *s.out;
                 const auto lo = o.lo(), len = o.length();
@@ -366,7 +371,8 @@ void GridPanel::gz_attach(GridRequest& q) {
                 ev->region = {frac(r.a0[0], r.rest[0]), frac(r.a0[1], r.rest[0]), frac(r.a1[0], r.rest[1]),
                               frac(r.a1[1], r.rest[1])};
                 ev->kind = s.exact ? "exact" : "point";
-                p->evaluated = std::move(ev);
+                hit->plane_of = plane_of, hit->plane = std::move(ev);
+                p->evaluated = hit->plane;
                 continue;
             }
             p->zoom_wait = false;                // its evaluation has no values of this field: the square magnified
@@ -434,7 +440,7 @@ void GridPanel::gz_trim() {
     const bool keep_current = shown_ && zoom_on();
     double held = 0;
     for (const auto& [k, v] : gz_store_)
-        if (!(keep_current && gz_current_.count(k))) held += v->bytes;
+        if (!(keep_current && gz_current_.count(k))) v->plane.reset(), held += v->bytes;
     for (auto it = gz_store_.begin(); it != gz_store_.end() && held > ex::kGzKeepBytes;) {
         if (keep_current && gz_current_.count(it->first)) {
             ++it;

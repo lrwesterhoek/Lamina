@@ -933,6 +933,13 @@ class RunSpec:
         again)."""
         return self.grid ** 3 * sum(STACK_BYTES[n] for n in self.stack_fields)
 
+    def stack_sweeps(self) -> bool:
+        """One PS-DTFE run makes the whole stack ('lamina stack' run_sweep): exact averages of the density, the stream
+        counts and the caustic classes on the CPU, with the split left to the program."""
+        m = self.mode()
+        return (self.stack_method == "exact" and job_partition(self) == 0 and m.favor != "speed" and not m.gpu
+                and set(self.stack_fields) <= {"density", "streams", "caustic"})
+
     def stack_slices_per_run(self) -> int:
         """The slices each PS-DTFE run of the stack takes ('lamina stack' exact_slices_per_run, from the memory)."""
         per_slice = self.grid ** 2 * ((STACK_CELL_BYTES["density"]
@@ -944,7 +951,7 @@ class RunSpec:
     def stack_run_bytes(self) -> int:
         """The grids a run writes into the stack folder before they are copied in (gone after each run); point values
         are written straight into the stack."""
-        if self.stack_method != "exact":
+        if self.stack_method != "exact" or self.stack_sweeps():     # (a sweep writes straight into the stack)
             return 0
         words = (2 + ("caustic" in self.stack_fields) + 3 * ("velocity" in self.stack_fields)
                  + 7 * ("dispTrace" in self.stack_fields) + 9 * ("velDiv" in self.stack_fields))
@@ -1087,8 +1094,9 @@ class RunSpec:
                                        f"{_size_gb(self.stack_run_bytes())} of grids into the stack folder before "
                                        "they are copied in, so the last runs may not fit"))
         if self.run_mode != "performance":
-            out.append(("info", f"Machine use {self.run_mode}: a whole stack runs for hours (4096³: a day or more); "
-                                "Performance gives it every core"))
+            long = ("a large stack is a long run" if self.stack_sweeps()
+                    else "a whole stack runs for hours (4096³: a day or more)")
+            out.append(("info", f"Machine use {self.run_mode}: {long}; Performance gives it every core"))
         return out + _busy_problems()
 
     def stack_estimate(self) -> str:
@@ -1097,7 +1105,8 @@ class RunSpec:
         n = len(set(self.snapshots))
         text = (f"slice stack {self.grid}³, {_size_gb(self.stack_bytes())} per snapshot"
                 + (" (+ its column copy)" if self.stack_columns else "")
-                + (f", {self.stack_slices_per_run()} slices per run" if self.stack_method == "exact"
+                + (", in one run" if self.stack_sweeps()
+                   else f", {self.stack_slices_per_run()} slices per run" if self.stack_method == "exact"
                    else ", point values"))
         if plan:
             need = sum(r["left"] + r["columns"] for r in plan)

@@ -1433,6 +1433,8 @@ static void psLatticeRun(DTFE_State &state, User_options &userOptions, Quantitie
     double massSum = 0.;
     for (size_t g = 0; g < aQuantities->density.size(); ++g) massSum += double( aQuantities->density[g] );
     double const secs = std::chrono::duration<double>( std::chrono::steady_clock::now() - t0 ).count();
+    engineNote::tessellation( "lattice" );
+    engineNote::deposit( sharedFaces ? "shared faces" : "cell by cell" );
     message << "PS-DTFE lattice run: " << nTets << " straight sub-tetrahedra (" << nRefined
             << " sub-cubes refined at folds, " << nFlat << " flat ones thickened), ";
     if ( sharedFaces ) message << "each face cut once, " << nPieces << " sums into cells, ";

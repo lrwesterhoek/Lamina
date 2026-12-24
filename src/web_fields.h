@@ -14,6 +14,7 @@ void computeDivergenceShearVorticity(Field &fields,
 
 // The traceless symmetric and the antisymmetric part of a stored velocity gradient ([j*NO_DIM+i] = dv_j/dx_i): the
 // shear and vorticity grids, and PS-DTFE's regular-part twins of them (Quantities::psStreamsTwinsCell)
+Real velocityDivergence(Pvector<Real,noGradComp> &velGrad);
 Pvector<Real,noShearComp> velocityShear(Pvector<Real,noGradComp> &velGrad);
 Pvector<Real,noVortComp> velocityVorticity(Pvector<Real,noGradComp> &velGrad);
 

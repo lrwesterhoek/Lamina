@@ -4,8 +4,8 @@
 // Hessian's negative eigenvalues), the Hessian's eigenvalues on the three middle slices (eigen_slices), the contrast and
 // the potential on those slices (delta_slices, phi_slices), the potential's maxima (phi_maxima) and, with --tidal, the
 // tidal tensor's eigen-frame at every void of the output's catalogue (plot_tidal_correlation.tidal_frame_at). The
-// derivatives come from FFTW (double precision under the default rules, float32 with --python, as Python), so they
-// agree with numpy's to the transform's rounding; everything else is numpy's arithmetic. One HDF5 table, next to the
+// derivatives come from double precision transforms (spectrum3d.h; FFTW's float32 ones with --python, as Python), so
+// they agree with numpy's to the transform's rounding; everything else is numpy's arithmetic. One HDF5 table, next to the
 // grids (else in the cache folder), reused while the grid and the settings are the same.
 #include <array>
 #include <cmath>
@@ -25,7 +25,10 @@
 #include "grid_input.h"
 #include "ndfilter.h"
 #include "numpy_ops.h"
+#include "pairwise_omp.h"
+#include "smooth3d.h"
 #include "spectral.h"
+#include "spectrum3d.h"
 #include "table_io.h"
 #include "tools.h"
 #include "util.h"
@@ -52,29 +55,14 @@ std::string gfmt(double v, int digits = 6) {
 // rounded to float32 (numpy's _mean / _var with an intp count), the deviations squared in float32
 void mean_std(const Grid<float>& g, double& mean, double& std_dev) {
     const int64_t n = g.size();
-    const float m = float(double(pairwise_sum<float, float>(g.v.data(), n)) / double(n));
-    std::vector<float> d(static_cast<size_t>(n));
-#pragma omp parallel for schedule(static)
-    for (int64_t i = 0; i < n; i++) {
+    const float m = float(double(pairwise_parallel<float>([&](int64_t i) { return g.v[size_t(i)]; }, n)) / double(n));
+    auto square = [&](int64_t i) {
         const float x = g.v[size_t(i)] - m;
-        d[size_t(i)] = x * x;
-    }
-    const float var = float(double(pairwise_sum<float, float>(d.data(), n)) / double(n));
+        return x * x;
+    };
+    const float var = float(double(pairwise_parallel<float>(square, n)) / double(n));
     mean = double(m);
     std_dev = double(std::sqrt(var));
-}
-
-// the cells of a mask in C order
-std::vector<Cell> cells_of(const std::vector<uint8_t>& mask, const Grid<float>& like) {
-    std::vector<std::vector<Cell>> planes(size_t(like.n0));
-#pragma omp parallel for schedule(dynamic, 4)
-    for (int64_t i = 0; i < like.n0; i++)
-        for (int64_t j = 0; j < like.n1; j++)
-            for (int64_t k = 0; k < like.n2; k++)
-                if (mask[size_t(like.idx(i, j, k))]) planes[size_t(i)].push_back({i, j, k});
-    std::vector<Cell> out;
-    for (const auto& p : planes) out.insert(out.end(), p.begin(), p.end());
-    return out;
 }
 
 std::vector<uint8_t> mask_of(const std::vector<Cell>& cells, const Grid<float>& like) {
@@ -93,6 +81,35 @@ std::vector<double> hessian_at(S& spec, const std::vector<Cell>& cells) {
             for (size_t i = 0; i < cells.size(); i++) H[i * 9 + size_t(a * 3 + b)] = H[i * 9 + size_t(b * 3 + a)] = d2[i];
         }
     return H;
+}
+
+// spectral.h's double spectrum with our own transforms (spectrum3d.h), as far as the table asks for it
+struct OwnSpectrum {
+    explicit OwnSpectrum(const Grid<float>& grid) : g(grid) {}
+    const Grid<float>& g;
+    Grid<float> first_derivative(int a) {
+        Grid<float> d = large_grid<float>(3, g.n0, g.n1, g.n2);
+        slope_of(g, a, d.v.data());
+        return d;
+    }
+};
+
+std::vector<double> matrices(const std::vector<double>& h6) {
+    static constexpr int kAb[6][2] = {{0, 0}, {0, 1}, {0, 2}, {1, 1}, {1, 2}, {2, 2}};
+    const size_t n = h6.size() / 6;
+    std::vector<double> H(n * 9);
+#pragma omp parallel for schedule(static)
+    for (size_t i = 0; i < n; i++)
+        for (int c = 0; c < 6; c++)
+            H[i * 9 + size_t(kAb[c][0] * 3 + kAb[c][1])] = H[i * 9 + size_t(kAb[c][1] * 3 + kAb[c][0])] = h6[i * 6 + size_t(c)];
+    return H;
+}
+
+Grid<float> potential(OwnSpectrum& s, double cell_mpc, double rho_bar) {
+    Grid<float> phi = large_grid<float>(3, s.g.n0, s.g.n1, s.g.n2);
+    Fourier3D f(s.g);
+    potential_of(f, s.g.n0, s.g.n1, s.g.n2, cell_mpc, rho_bar, phi.v.data(), true);
+    return phi;
 }
 
 // eigenvalues (ascending, n x 3) and eigenvectors (n x 3 x 3, columns) of the matrices
@@ -129,6 +146,22 @@ std::vector<Cell> slice_cells(int64_t n, int d) {
     for (int64_t u = 0; u < n; u++)
         for (int64_t v = 0; v < n; v++) out.push_back(d == 0 ? Cell{m, u, v} : d == 1 ? Cell{u, m, v} : Cell{u, v, m});
     return out;
+}
+
+// the Hessian at 'cells', then in every cell of the three middle slices (slice_cells)
+template <class S>
+std::vector<double> hessian_at_and_on_slices(S& spec, std::vector<Cell> cells, int64_t n) {
+    for (int d = 0; d < 3; d++) {
+        const std::vector<Cell> sc = slice_cells(n, d);
+        cells.insert(cells.end(), sc.begin(), sc.end());
+    }
+    return hessian_at(spec, cells);
+}
+std::vector<double> hessian_at_and_on_slices(OwnSpectrum& s, const std::vector<Cell>& cells, int64_t) {
+    std::vector<double> h6 = hessian_at_cells(s.g, cells);
+    const std::vector<double> slices = hessian_on_middle_layers(s.g);
+    h6.insert(h6.end(), slices.begin(), slices.end());
+    return matrices(h6);
 }
 
 std::vector<double> values_at(const Grid<float>& g, const std::vector<Cell>& cells) {
@@ -213,7 +246,7 @@ std::string fields_table(const FieldsRequest& r) {
         // the smoothed contrast (pipeline.delta_smoothed) and the density's mean (SnapshotProducts.density_mean)
         Grid<float> delta = read_density(in, 1);
         const float rho_mean = density_contrast_inplace(delta);
-        gaussian_filter(delta, sigma, Edge::wrap);
+        gaussian_smooth(delta, sigma, Edge::wrap);
         clock.mark("smooth");
         double field_mean = 0, field_std = 0;
         mean_std(delta, field_mean, field_std);
@@ -252,29 +285,23 @@ std::string fields_table(const FieldsRequest& r) {
                 cand[size_t(i)] = gn < thr;
                 g2.v[size_t(i)] = gmax - g2.v[size_t(i)];         // inv
             }
-            Grid<float> top = g2;
-            box_extremum_filter(top, fp, Edge::wrap, true);
-#pragma omp parallel for schedule(static)
-            for (int64_t i = 0; i < g2.size(); i++)
-                cand[size_t(i)] = cand[size_t(i)] && g2.v[size_t(i)] == top.v[size_t(i)] && !is_min[size_t(i)] && !is_max[size_t(i)];
-            top.release();
+            std::vector<Cell> sad;
+            for (const Cell& c : local_extrema(g2, fp, true, true)) {
+                const size_t i = size_t(g2.idx(c[0], c[1], c[2]));
+                if (cand[i] && !is_min[i] && !is_max[i]) sad.push_back(c);
+            }
             g2.release();
-            const std::vector<Cell> sad = cells_of(cand, delta);
             cand.clear();
             cand.shrink_to_fit();
             clock.mark("saddles");
-            // the Hessian at the extrema, the saddle candidates and the three middle slices: one set of transforms
+            // the Hessian at the extrema, the saddle candidates and on the three middle slices
             std::vector<Cell> cells = minima;
             cells.insert(cells.end(), maxima.begin(), maxima.end());
             cells.insert(cells.end(), sad.begin(), sad.end());
             const size_t n_pts = cells.size();
-            for (int d = 0; d < 3; d++) {
-                const std::vector<Cell> sc = slice_cells(delta.n0, d);
-                cells.insert(cells.end(), sc.begin(), sc.end());
-            }
-            const std::vector<double> H = hessian_at(spec, cells);
+            const std::vector<double> H = hessian_at_and_on_slices(spec, cells, delta.n0);
             std::vector<double> ev;
-            eigen_all(H, cells.size(), ev, nullptr);
+            eigen_all(H, H.size() / 9, ev, nullptr);
             clock.mark("hessian");
             // the potential of the smoothed contrast (pipeline.phi: per Mpc, the density's mean as rho_bar)
             Grid<float> phi = potential(spec, cell, double(rho_mean));
@@ -288,7 +315,7 @@ std::string fields_table(const FieldsRequest& r) {
             Spectrum spec(delta);
             std::tie(saddles, n_pts, ev, phi) = run(spec);
         } else {
-            SpectrumD spec(delta);
+            OwnSpectrum spec(delta);
             std::tie(saddles, n_pts, ev, phi) = run(spec);
         }
         clock.mark("potential");
@@ -375,17 +402,7 @@ std::string fields_table(const FieldsRequest& r) {
                 Spectrum sp(phi);
                 H = hessian_at(sp, vc);
             } else {
-                // the six second derivatives at the voids only (SpectrumT::hessian_at, as the catalogue's own Hessian in
-                // voids.cc): about one inverse transform's work and no work copy, where six whole transforms took six
-                // (~25 -> ~8 s at 1024^3, 8 GB less); the same values to rounding (sums in another order)
-                SpectrumD sp(phi);
-                const std::vector<double> h6 = sp.hessian_at(vc);
-                static constexpr int kAb[6][2] = {{0, 0}, {0, 1}, {0, 2}, {1, 1}, {1, 2}, {2, 2}};
-                H.assign(vc.size() * 9, 0.0);
-                for (size_t i = 0; i < vc.size(); i++)
-                    for (int c = 0; c < 6; c++)
-                        H[i * 9 + size_t(kAb[c][0] * 3 + kAb[c][1])] = H[i * 9 + size_t(kAb[c][1] * 3 + kAb[c][0])] =
-                            h6[i * 6 + size_t(c)];
+                H = matrices(hessian_at_cells(phi, vc));      // the catalogue's own way (voids.cc)
             }
             std::vector<double> tev, tvec;
             eigen_all(H, vc.size(), tev, &tvec);

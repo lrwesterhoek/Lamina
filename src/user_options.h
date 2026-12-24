@@ -389,6 +389,13 @@ struct User_options
     int    psLatticeTiles;             // --ps-lattice-tiles T (0 = auto): with --ps-lattice-ids, IDs run tile by tile over T^3 tiles (N-GenIC/2LPTic with GlassTileFac T); 1 = plain order
     int    psCellStreams;              // --ps-cell-streams K: with lattice elements, each cell's streams (at most K) to .a_stream_n/.a_stream_rec (0 = off)
 #endif
+    std::string psStackFile;           // PS-DTFE --ps-stack: the stack of the grid's planes to make in one sweep (dtfe/ps_stack_run.cc)
+    int    psStackStatus = 0;          // ... and what became of it: the program's exit status
+    bool   outputsAsMade = false;      // main: only the output files are wanted, so a run may write them as it makes them and return no grids
+    bool   outputsWritten = false;     // ... and it did: the outputs are in their (staged) files, main only puts them in place
+    bool   sweepOptions() const;       // standard DTFE: whether these options are ones for the sweep of the whole box (dtfe/std_sweep_run.cc)
+    std::string gpuGivenUp;            // ... which goes before a GPU the program had picked: that GPU's device line, for when the sweep does not take the run
+    bool   stdSweep = false;           // ... the run goes in one sweep, so nothing plans partitions
     Real   averageDensity;// density normalization (computed as the box average if not given)
     // The same mean density in double (total mass / box volume, from the particles or the globals record), -1 when only
     // averageDensity is known (given on the command line, or an older globals record): the PS-DTFE tetrahedron masses and
@@ -436,6 +443,7 @@ struct User_options
     Box    lagrangianRegion; // unpadded Lagrangian partition region (PS-DTFE cell ownership check)
     double psLagAlphaRadius; // the --ps-alpha-shape cut in Lagrangian length (c x mean spacing, set for non-periodic runs; 0 = no cut)
     bool   psTessellationPrebuilt;   // set by psInterpolatePrebuilt (triangulation.cpp): the partition look-ahead built the tessellation already, so DTFE_interpolation skips buildTessellation
+    std::shared_ptr<struct PSFlatPartition> psFlat;   // PS-DTFE partition path: the partition without CGAL's structures (ps_flat_partition.h; psTessellationPrebuilt's part), null: none (internal)
     bool   psMayClearDT;     // set by the DTFE_interpolation overload that OWNS its triangulation: the last interpolateGrid_phaseSpace call may clear the DT right after its deposit. Never set when the caller keeps the triangulation (TRIANGULATION library API)
     bool   psSuppressGridStats; // PS-DTFE partition path: silence per-partition coverage/stream stats (each covers ~1/Npart of the grid); aggregate reported once after the loop
     bool   psCacheOnly = false;  // PS-DTFE partition path: the partition's particles were NOT selected because its cached tessellation's header matched: a load that then fails is an error, never an empty build (internal)
@@ -496,6 +504,7 @@ struct User_options
     void helpInformation( po::options_description &visibleOptions, char *progName ); // print the detailed help and exit
     void shortHelp( char *progName ); // print the summary help and exit
     void printOptions(); // print the resolved configuration the run will use
+    std::string runModeLine() const; // its run mode line, which a run that changes the device prints again
     void updateFullBox(Box &newBox); // set 'boxCoordinates' and recompute 'fullBoxOffset'/'fullBoxLength'
     void updateEntries(size_t const noTotalParticles,
                        bool userSampling);   // after reading input: update paddedBox/fullBoxOffset/fullBoxLength and error-check members

@@ -12,25 +12,24 @@
 // itself and is skipped, and a face-gradient PS run gets only the fields its FIELDS left out (it writes the mean
 // flow's own '.a_velDiv' ... from the tessellation).
 //
-// The transforms are FFTW's in the grid's own precision, the wave numbers numpy's 2 pi fftfreq(n, 1/n) / box with the
-// Nyquist mode zeroed and every spectral product formed in that precision; each g_ab is transformed back on its own
-// and staged in --stage-dir (9 cubes; default: the system's temporary folder), then one pass sums each field's
-// combination in double and stores it in the grid's precision, so the grids equal the Python tool's to the FFT's
-// rounding. Memory: the three velocity spectra and one work spectrum, about 4 cubes of the grid (17 GB at 1024^3),
-// checked against what is free first.
+// The derivatives are filters of the grid's lines (gradient_lines.h) in double, the wave numbers numpy's
+// 2 pi fftfreq(n, 1/n) / box with the Nyquist mode zeroed: the Python tool's three-dimensional transforms to their
+// rounding. Those along x are held in memory (3 cubes of the grid, 13 GB at 1024^3, checked against what is free
+// first); then an x-layer at a time each field's combination is summed in double, stored in the grid's precision and
+// written, on every thread, nothing staged.
 //
 // --extra writes the optional fields beside them (MEAN_FIELD_EXTRA; none by default; any output, standard DTFE too):
-// the Q-criterion and the helicity from the same staged gradient (and the velocity), the Helmholtz split from the
+// the Q-criterion and the helicity from the same gradient (and the velocity), the Helmholtz split from the
 // velocity's spectra, and from the density contrast delta = rho / <rho> - 1 the potential, tidal tensor, acceleration,
 // linear-theory velocity and density gradient (the snapshot's cosmology; spectral products in double, the inverse
 // Laplacian with the true wave numbers, the odd operators' i k with the Nyquist mode zeroed) and the momentum, cell by
-// cell. One output at a time: its components staged, then interleaved. The stamp records the density grid too, and
+// cell. One output at a time by three-dimensional transforms (FFTW's, in the grid's precision): its components staged
+// in --stage-dir (default: the system's temporary folder), then interleaved. The stamp records the density grid too, and
 // vouches for the density's extras only while it is unchanged (fieldset.h extra_fields).
 //
 // Each quantity from its best source: where the output holds the run's own gradient of the mean flow ('.a_velGrad'
 // of standard DTFE, or of a face-gradient PS run: exact cell averages from the tessellation), the gradient family
-// (a default the run left out, the Q-criterion, the helicity) is made from it cell by cell, with nothing transformed
-// or staged; the record names that grid and vouches for those fields only while it is unchanged, and a field of the
+// (a default the run left out, the Q-criterion, the helicity) is made from it cell by cell, with nothing transformed; the record names that grid and vouches for those fields only while it is unchanged, and a field of the
 // family made before from the spectral derivative is made again from it.
 #include <algorithm>
 #include <chrono>
@@ -45,7 +44,7 @@
 #include <map>
 #include <memory>
 #include <string>
-#include <tuple>
+#include <utility>
 #include <vector>
 
 #include <fftw3.h>
@@ -55,6 +54,8 @@
 #include "meanfield_fft.h"
 #include "cli.h"
 #include "fieldset.h"
+#include "gradient_lines.h"
+#include "grid_file.h"
 #include "spectral.h"
 #include "theory.h"
 #include "tools.h"
@@ -103,20 +104,22 @@ struct Stage {
 template <class R>
 void write_cube(Padded<R>& acc, R scale, const std::string& out) {
     const size_t n = acc.n;
-    FILE* f = std::fopen(out.c_str(), "wb");
-    if (!f) throw std::runtime_error("cannot write " + out);
-    std::vector<R> row(n);
-    try {
-        for (size_t i = 0; i < n; i++)
+    GridFile f(out, true);
+    ForEach each;
+#pragma omp parallel
+    {
+        std::vector<R> layer(n * n);
+        each.run(int64_t(n), [&](int64_t i) {
             for (size_t j = 0; j < n; j++) {
-                for (size_t l = 0; l < n; l++) row[l] = acc.real(i, j, l) * scale;
-                write_all(f, row.data(), n * sizeof(R), out);
+                const R* const from = &acc.real(size_t(i), j, 0);
+                R* const to = layer.data() + j * n;
+                for (size_t l = 0; l < n; l++) to[l] = from[l] * scale;
             }
-    } catch (...) {
-        std::fclose(f);
-        throw;
+            f.write(layer.data(), n * n * sizeof(R), size_t(i) * n * n * sizeof(R));
+        });
     }
-    if (std::fclose(f) != 0) throw std::runtime_error("cannot write " + out);
+    each.check();
+    f.close();
 }
 
 // Interleaves k staged cubes (n^3 values of R each) into the (n, n, n, k) grid file 'out', a slab of x-layers at a
@@ -202,187 +205,134 @@ std::vector<double> read_into(const std::string& path, size_t n, std::vector<std
     return sum;
 }
 
-// The velocity-gradient family: the default four, the Q-criterion and the helicity. The nine g_ab = d v_a / d x_b:
+// The velocity-gradient family: the default four, the Q-criterion and the helicity, from the nine g_ab = d v_a / d x_b:
 // the run's own gradient grid 'run_grad' when the output holds one (run_gradient_grid; N^3 x 9, the same order), else
-// each transformed back on its own and staged; then one pass over them (and, for the helicity, the velocity) writes
-// every field, summed in double, stored in R. Writes '<path>.partial' for each name.
+// the velocity's spectral derivatives (gradient_lines.h): those along x of the whole box first, held in memory, then an
+// x-layer at a time those along y and z. A few rows of a layer at a time every field is summed in double, stored in R
+// and written to its place in '<path>.partial', nothing staged.
 template <class R>
 void write_gradient_family(const std::string& vel_path, const std::string& run_grad, size_t n, double box,
-                           const std::string& tmp, const std::vector<std::string>& names,
-                           const std::map<std::string, std::string>& partial, double t0) {
-    std::vector<std::string> gpath(9);
-    if (run_grad.empty()) {
-        // the three velocity components, read in slabs straight into their padded transform arrays
-        std::vector<std::unique_ptr<Padded<R>>> spec;
-        for (int a = 0; a < 3; a++) spec.push_back(std::make_unique<Padded<R>>(n));
-        read_into<R>(vel_path, n, spec);
-        for (auto& sp : spec) {
-            auto plan = FFT<R>::r2c(n, sp->p);
-            FFT<R>::execute(plan);
-            FFT<R>::destroy(plan);
-        }
-        // i k per axis in R, as numpy's (1j * k).astype(complex): the imaginary part rounded to R
-        const auto k_full = wavenumbers(int64_t(n), box, false), k_half = wavenumbers(int64_t(n), box, true);
-        std::vector<R> ik_full(k_full.size()), ik_half(k_half.size());
-        for (size_t i = 0; i < k_full.size(); i++) ik_full[i] = R(k_full[i]);
-        for (size_t i = 0; i < k_half.size(); i++) ik_half[i] = R(k_half[i]);
-
-        Padded<R> acc(n);
-        auto c2r = FFT<R>::c2r(n, acc.p);
-        const size_t h = n / 2 + 1;
-        const R inv = R(1.0 / (double(n) * double(n) * double(n)));
-        for (int a = 0; a < 3; a++)
-            for (int b = 0; b < 3; b++) {
-                const R* sp = spec[size_t(a)]->p;
-#pragma omp parallel for schedule(static)
-                for (int64_t i = 0; i < int64_t(n); i++)
-                    for (size_t j = 0; j < n; j++)
-                        for (size_t l = 0; l < h; l++) {
-                            // spec_a * i k_b in R: (sr, si) * (0, k) = (-si k, sr k)
-                            const R kb = b == 0 ? ik_full[size_t(i)] : b == 1 ? ik_full[j] : ik_half[l];
-                            const size_t m = (size_t(i) * n + j) * h + l;
-                            const R sr = sp[2 * m], si = sp[2 * m + 1];
-                            acc.p[2 * m] = R(0) - si * kb;
-                            acc.p[2 * m + 1] = sr * kb;
-                        }
-                FFT<R>::execute(c2r);
-                const std::string out = tmp + "/g" + std::to_string(a) + std::to_string(b);
-                write_cube(acc, inv, out);
-                gpath[size_t(a * 3 + b)] = out;
-                char t[64];
-                std::snprintf(t, sizeof t, "%.0f", now_s() - t0);
-                std::cout << "  d v_" << "xyz"[a] << " / d " << "xyz"[b] << ": " << t << " s" << std::endl;
-            }
-        FFT<R>::destroy(c2r);
-        spec.clear();
-    }
-
-    // the fields from the staged g (or the run's gradient grid), a slab of x-layers at a time
+                           const std::vector<std::string>& names, const std::map<std::string, std::string>& partial,
+                           double t0) {
     enum Kind { kLinear, kQ, kHelicity };
     struct Out {
-        std::string name;
         Kind kind = kLinear;
-        std::vector<std::vector<std::tuple<int, int, double>>> terms;
+        std::vector<std::vector<Term>> terms;
         size_t k = 1;
-        FILE* f = nullptr;
+        GridFile file;
     };
     std::vector<Out> outs;
     bool need_v = false;
-    auto close_outs = [&] {
-        for (auto& q : outs)
-            if (q.f) std::fclose(q.f), q.f = nullptr;
-    };
     for (const auto& nm : names) {
-        Out o;
-        o.name = nm;
-        if (nm == "qcriterion") {
-            o.kind = kQ;
-        } else if (nm == "helicity") {
-            o.kind = kHelicity;
-            need_v = true;
-        } else {
-            for (const auto& comp : velgrad_terms(nm)) {
-                std::vector<std::tuple<int, int, double>> c;
-                for (const auto& t : comp) c.emplace_back(t.a, t.b, t.coef);
-                o.terms.push_back(c);
-            }
-            o.k = o.terms.size();
-        }
-        o.f = std::fopen(partial.at(nm).c_str(), "wb");
-        if (!o.f) {
-            close_outs();
-            throw std::runtime_error("cannot write " + partial.at(nm));
-        }
-        outs.push_back(std::move(o));
+        const Kind kind = nm == "qcriterion" ? kQ : nm == "helicity" ? kHelicity : kLinear;
+        need_v = need_v || kind == kHelicity;
+        auto terms = kind == kLinear ? velgrad_terms(nm) : std::vector<std::vector<Term>>{};
+        const size_t k = kind == kLinear ? terms.size() : 1;
+        outs.push_back({kind, std::move(terms), k, GridFile(partial.at(nm), true)});
     }
-    std::vector<FILE*> src;
-    auto close_src = [&] {
-        for (FILE* f : src) std::fclose(f);
-        src.clear();
+    const bool spectral = run_grad.empty();
+    if (spectral) need_v = true;
+    const GridFile grad = spectral ? GridFile() : GridFile(run_grad, false);
+    const GridFile vel = need_v ? GridFile(vel_path, false) : GridFile();
+    const size_t layer = n * n * 3;                    // the velocity's values in an x-layer
+    const GradientLines<R> lines{int64_t(n), box};
+    auto said = [&](const std::string& what) {
+        char t[64];
+        std::snprintf(t, sizeof t, ": %.0f s", now_s() - t0);
+        std::cout << "  " << what << t << std::endl;
     };
-    const size_t vsrc = run_grad.empty() ? 9 : 1;   // the velocity's place in src
-    try {
-        if (run_grad.empty()) {
-            for (const auto& p : gpath) {
-                FILE* f = std::fopen(p.c_str(), "rb");
-                if (!f) throw std::runtime_error("cannot read " + p);
-                src.push_back(f);
-            }
-        } else {
-            FILE* f = std::fopen(run_grad.c_str(), "rb");
-            if (!f) throw std::runtime_error("cannot read " + run_grad);
-            src.push_back(f);
-        }
-        if (need_v) {
-            FILE* f = std::fopen(vel_path.c_str(), "rb");
-            if (!f) throw std::runtime_error("cannot read " + vel_path);
-            src.push_back(f);
-        }
-        const size_t step = std::max<size_t>(1, kSlabBytes / (n * n * (run_grad.empty() ? 12 : 21) * sizeof(R)));
-        std::vector<std::vector<R>> g(9);
-        std::vector<R> v, slab, packed;
-        for (size_t s = 0; s < n; s += step) {
-            const size_t m = std::min(step, n - s), cells = m * n * n;
-            for (size_t c = 0; c < 9; c++) g[c].resize(cells);
-            if (run_grad.empty()) {
-                for (size_t c = 0; c < 9; c++)
-                    if (std::fread(g[c].data(), sizeof(R), cells, src[c]) != cells)
-                        throw std::runtime_error("cannot read " + gpath[c]);
-            } else {   // the run's grid: nine components side by side in each cell
-                packed.resize(cells * 9);
-                if (std::fread(packed.data(), sizeof(R), cells * 9, src[0]) != cells * 9)
-                    throw std::runtime_error("cannot read " + run_grad);
-#pragma omp parallel for schedule(static)
-                for (int64_t i = 0; i < int64_t(cells); i++)
-                    for (size_t c = 0; c < 9; c++) g[c][size_t(i)] = packed[size_t(i) * 9 + c];
-            }
-            if (need_v) {
-                v.resize(cells * 3);
-                if (std::fread(v.data(), sizeof(R), cells * 3, src[vsrc]) != cells * 3)
-                    throw std::runtime_error("cannot read " + vel_path);
-            }
-            for (auto& o : outs) {
-                const size_t k = o.k;
-                slab.resize(cells * k);
-#pragma omp parallel for schedule(static)
-                for (int64_t i = 0; i < int64_t(cells); i++) {
-                    const size_t ci = size_t(i);
-                    if (o.kind == kQ) {         // Q = (|Omega|^2 - |S|^2) / 2 = -tr(g g) / 2
-                        double q = 0.0;
-                        for (int a = 0; a < 3; a++)
-                            for (int b = 0; b < 3; b++) q += double(g[size_t(a * 3 + b)][ci]) * double(g[size_t(b * 3 + a)][ci]);
-                        slab[ci] = R(-0.5 * q);
-                    } else if (o.kind == kHelicity) {   // v . curl v, curl v = (g_zy - g_yz, g_xz - g_zx, g_yx - g_xy)
-                        auto G = [&](int a, int b) { return double(g[size_t(a * 3 + b)][ci]); };
-                        const double wx = G(2, 1) - G(1, 2), wy = G(0, 2) - G(2, 0), wz = G(1, 0) - G(0, 1);
-                        slab[ci] = R(double(v[ci * 3]) * wx + double(v[ci * 3 + 1]) * wy + double(v[ci * 3 + 2]) * wz);
+    AlignedArray<R> dx;
+    if (spectral) {
+        dx = AlignedArray<R>(n * layer);
+        ForEach each;
+#pragma omp parallel
+        each.run(int64_t(n), [&](int64_t i) { vel.read(dx.data() + size_t(i) * layer, layer * sizeof(R), size_t(i) * layer * sizeof(R)); });
+        each.check();
+        lines.along_x(dx.data());
+        said("the derivatives along x");
+    }
+
+    constexpr size_t kRows = 32;                       // of a layer at a time (a multiple of the lines of a transform)
+    static_assert(kRows % size_t(GradientLines<R>::P) == 0);
+    ForEach each;
+#pragma omp parallel
+    {
+        typename GradientLines<R>::Work work(lines);
+        std::vector<R> v(need_v ? layer : 0), dy(spectral ? layer : 0), dz(spectral ? kRows * n * 3 : 0),
+            packed(spectral ? 0 : kRows * n * 9);
+        std::vector<double> g(9 * n), sum(n);          // one row's g_ab, one after another
+        std::vector<std::vector<R>> made;
+        for (const auto& o : outs) made.emplace_back(kRows * n * o.k);
+        each.run(int64_t(n), [&](int64_t layer_i) {
+            const size_t i = size_t(layer_i);
+            if (need_v) vel.read(v.data(), layer * sizeof(R), i * layer * sizeof(R));
+            if (spectral) lines.along_y(v.data(), dy.data(), work);
+            for (size_t j0 = 0; j0 < n; j0 += kRows) {
+                const size_t rows = std::min(kRows, n - j0), row0 = (i * n + j0) * n;
+                if (spectral)
+                    lines.along_z(v.data(), int64_t(j0), int64_t(j0 + rows), dz.data(), work);
+                else
+                    grad.read(packed.data(), rows * n * 9 * sizeof(R), row0 * 9 * sizeof(R));
+                for (size_t q = 0; q < rows; q++) {
+                    const size_t j = j0 + q;
+                    if (spectral) {
+                        const R *const gx = dx.data() + i * layer + j * n * 3, *const gy = dy.data() + j * n * 3,
+                                *const gz = dz.data() + q * n * 3;
+                        for (size_t a = 0; a < 3; a++) {
+                            double *const g0 = g.data() + a * 3 * n, *const g1 = g0 + n, *const g2 = g1 + n;
+                            for (size_t l = 0; l < n; l++) {
+                                g0[l] = double(gx[l * 3 + a]);
+                                g1[l] = double(gy[l * 3 + a]);
+                                g2[l] = double(gz[l * 3 + a]);
+                            }
+                        }
                     } else {
-                        for (size_t c = 0; c < k; c++) {
-                            double val = 0.0;
-                            for (const auto& [a, b, coef] : o.terms[c]) val += coef * double(g[size_t(a * 3 + b)][ci]);
-                            slab[ci * k + c] = R(val);
+                        const R* const p = packed.data() + q * n * 9;
+                        for (size_t c = 0; c < 9; c++)
+                            for (size_t l = 0; l < n; l++) g[c * n + l] = double(p[l * 9 + c]);
+                    }
+                    const double* const s = sum.data();
+                    auto G = [&](int a, int b) { return g.data() + size_t(a * 3 + b) * n; };
+                    for (size_t f = 0; f < outs.size(); f++) {
+                        const Out& o = outs[f];
+                        R* const to = made[f].data() + q * n * o.k;
+                        if (o.kind == kQ) {                 // Q = (|Omega|^2 - |S|^2) / 2 = -tr(g g) / 2
+                            std::fill(sum.begin(), sum.end(), 0.0);
+                            for (int a = 0; a < 3; a++)
+                                for (int b = 0; b < 3; b++) {
+                                    const double *const p = G(a, b), *const t = G(b, a);
+                                    for (size_t l = 0; l < n; l++) sum[l] += p[l] * t[l];
+                                }
+                            for (size_t l = 0; l < n; l++) to[l] = R(-0.5 * s[l]);
+                        } else if (o.kind == kHelicity) {   // v . curl v, curl v = (g_zy - g_yz, g_xz - g_zx, g_yx - g_xy)
+                            const double *const zy = G(2, 1), *const yz = G(1, 2), *const xz = G(0, 2),
+                                         *const zx = G(2, 0), *const yx = G(1, 0), *const xy = G(0, 1);
+                            const R* const u = v.data() + j * n * 3;
+                            for (size_t l = 0; l < n; l++)
+                                to[l] = R(double(u[l * 3]) * (zy[l] - yz[l]) + double(u[l * 3 + 1]) * (xz[l] - zx[l]) +
+                                          double(u[l * 3 + 2]) * (yx[l] - xy[l]));
+                        } else {
+                            for (size_t c = 0; c < o.k; c++) {
+                                std::fill(sum.begin(), sum.end(), 0.0);
+                                for (const Term& t : o.terms[c]) {
+                                    const double* const p = G(t.a, t.b);
+                                    const double coef = t.coef;
+                                    for (size_t l = 0; l < n; l++) sum[l] += coef * p[l];
+                                }
+                                for (size_t l = 0; l < n; l++) to[l * o.k + c] = R(s[l]);
+                            }
                         }
                     }
                 }
-                write_all(o.f, slab.data(), slab.size() * sizeof(R), partial.at(o.name));
+                for (size_t f = 0; f < outs.size(); f++)
+                    outs[f].file.write(made[f].data(), rows * n * outs[f].k * sizeof(R), row0 * outs[f].k * sizeof(R));
             }
-        }
-    } catch (...) {
-        close_src();
-        close_outs();
-        throw;
+        });
     }
-    close_src();
-    for (auto& o : outs) {
-        std::fflush(o.f);
-        full_flush(o.f);
-        const int rc = std::fclose(o.f);
-        o.f = nullptr;
-        if (rc != 0) throw std::runtime_error("cannot write " + partial.at(o.name));
-    }
-    std::error_code ec;
-    for (const auto& p : gpath)
-        if (!p.empty()) fs::remove(p, ec);
+    each.check();
+    said("the fields");
+    for (auto& o : outs) o.file.finish();
+    said("on the disk");
 }
 
 // The wave numbers of one mode: kz (the Nyquist mode zeroed, numpy's: for the odd operators i k) and the true ones
@@ -620,7 +570,7 @@ bool gradient_family(const std::string& nm) {
 // a face-gradient PS run's (the exact cell average of the mean flow's gradient, from the tessellation's faces); ''
 // otherwise (a PS run without the face gradient stores the streams' average there, not the mean flow's). The gradient
 // family is then made from it cell by cell: the linear ones (divergence, shear, vorticity) are its exact cell
-// averages, and nothing is transformed or staged.
+// averages, and nothing is transformed.
 std::string run_gradient_grid(const FieldSet& fset, const std::string& est, int item) {
     try {
         if (!fset.has("gradient") || (est == "ps" && !fset.face_gradient())) return "";
@@ -699,7 +649,7 @@ std::string write_output(const std::string& root_in, const std::string& stage_di
                 ++it;
             }
         }
-    const MeanFieldWork work = mean_field_work(want_defaults, run_wrote, extras, have, !run_grad.empty());
+    const MeanFieldWork work = mean_field_work(want_defaults, run_wrote, extras, have);
     const std::vector<std::string>&grad_names = work.grad_names, &helm_names = work.helm_names,
                                   &den_names = work.den_names;
     const int comps = work.comps;
@@ -722,12 +672,15 @@ std::string write_output(const std::string& root_in, const std::string& stage_di
     if (grad_names.empty() && helm_names.empty() && den_names.empty())
         return root + ": up to date" + (skip.empty() ? "" : " (" + skip + ")");
 
-    // memory: the gradient pass (unless it reads the run's gradient grid) and the Helmholtz split hold the three
-    // velocity spectra and a work spectrum, the density's extras the density spectrum and a work spectrum
+    // memory: the gradient pass holds the three derivatives along x (unless it reads the run's gradient grid) and each
+    // thread's two layers, the Helmholtz split the three velocity spectra and a work spectrum, the density's extras the
+    // density spectrum and a work spectrum
     const double cube = double(n) * double(n) * double(n) * item;
     const double padded = double(n) * double(n) * double(n / 2 + 1) * 2.0 * double(item);
-    const bool velocity_spectra = (!grad_names.empty() && run_grad.empty()) || !helm_names.empty();
-    const double peak = (velocity_spectra ? 4.0 : den_names.empty() ? 0.0 : 2.0) * padded + 2.0 * double(kSlabBytes);
+    const double lines = grad_names.empty() ? 0.0
+                         : (run_grad.empty() ? 3.0 * cube : 0.0) + 6.0 * cube / double(n) * omp_get_max_threads();
+    const double peak = std::max(lines, (!helm_names.empty() ? 4.0 : den_names.empty() ? 0.0 : 2.0) * padded) +
+                        2.0 * double(kSlabBytes);
     double avail = available_memory_bytes();
     if (avail <= 0) avail = physical_memory_bytes();
     char b[256];
@@ -736,7 +689,7 @@ std::string write_output(const std::string& root_in, const std::string& stage_di
                       "Explore, or other programs)", peak / 1e9, avail / 1e9);
         throw std::runtime_error(root + b);
     }
-    // the stage: the nine g_ab of the gradient pass, else one output's components (mean_field_work)
+    // the stage: one output's components (mean_field_work)
     const int staged_cubes = work.staged_cubes;
     const std::string stage = stage_dir.empty() ? fs::temp_directory_path().generic_string() : stage_dir;
     const double staged = double(staged_cubes) * cube;
@@ -780,16 +733,18 @@ std::string write_output(const std::string& root_in, const std::string& stage_di
     std::error_code ec;
     clear_mean_field_stamp(vel);   // nothing old stays trusted while this writes
     try {
-        Stage tmp(stage);
+        std::unique_ptr<Stage> tmp;
+        if (staged_cubes > 0) tmp = std::make_unique<Stage>(stage);
+        const std::string tmp_dir = tmp ? tmp->dir : "";
         if (!grad_names.empty())
-            item == 8 ? write_gradient_family<double>(vel, run_grad, n, box, tmp.dir, grad_names, partial, t0)
-                      : write_gradient_family<float>(vel, run_grad, n, box, tmp.dir, grad_names, partial, t0);
+            item == 8 ? write_gradient_family<double>(vel, run_grad, n, box, grad_names, partial, t0)
+                      : write_gradient_family<float>(vel, run_grad, n, box, grad_names, partial, t0);
         if (!helm_names.empty())
-            item == 8 ? write_helmholtz<double>(vel, n, box, tmp.dir, helm_names, partial, t0)
-                      : write_helmholtz<float>(vel, n, box, tmp.dir, helm_names, partial, t0);
+            item == 8 ? write_helmholtz<double>(vel, n, box, tmp_dir, helm_names, partial, t0)
+                      : write_helmholtz<float>(vel, n, box, tmp_dir, helm_names, partial, t0);
         if (!den_names.empty())
-            item == 8 ? write_density_extras<double>(den, vel, n, box, cosmo, tmp.dir, den_names, partial, t0)
-                      : write_density_extras<float>(den, vel, n, box, cosmo, tmp.dir, den_names, partial, t0);
+            item == 8 ? write_density_extras<double>(den, vel, n, box, cosmo, tmp_dir, den_names, partial, t0)
+                      : write_density_extras<float>(den, vel, n, box, cosmo, tmp_dir, den_names, partial, t0);
         for (const auto& nm : names) put_in_place(partial[nm], paths.at(nm));
     } catch (...) {
         for (const auto& [nm, p] : partial) fs::remove(p, ec);
@@ -853,8 +808,8 @@ int run_meanfield(int argc, char** argv) {
     opts.add_options()("help,h", "this help")
         ("extra", po::value(&extra), "the optional fields to write too, space- or comma-separated (or all)")
         ("no-defaults", po::bool_switch(&no_defaults), "write only the --extra fields, not the default four")
-        ("stage-dir", po::value(&stage_dir), "where the velocity derivatives and components wait while the fields "
-                                              "are written (default: the temporary folder)")
+        ("stage-dir", po::value(&stage_dir), "where an optional field's components wait while it is written (default: "
+                                              "the temporary folder)")
         ("force", po::bool_switch(&force), "write grids that are up to date again");
     po::options_description hidden;
     hidden.add_options()("outputs", po::value(&outputs)->multitoken());

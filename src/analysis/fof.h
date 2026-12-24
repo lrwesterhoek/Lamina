@@ -14,7 +14,7 @@ struct FofGroups {
 };
 
 // x: (n, 3) positions in [0, box] (box itself taken as 0), link: the linking length in the same units. Memory beside x:
-// about 28 bytes a particle at the peak.
+// about 35 bytes a particle at the peak.
 FofGroups fof_groups(const std::vector<float>& x, double box, double link, int64_t min_particles);
 
 }  // namespace lamina

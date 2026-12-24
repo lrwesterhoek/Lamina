@@ -177,11 +177,15 @@ CatalogueResult catalogue_for(const OutputInput& in, const CatalogueOptions& o, 
     res.extrema.clear();
     if (!pm.coords.empty()) res.extrema.push_back(std::move(pm));
     if (!o.no_extrema) {
+        StageClock parts;   // (the pieces of field_extrema)
         Grid<float> div = read_field(in, "divergence", k);
+        parts.mark("read_divergence");
         if (div.size())
             res.extrema.push_back(smoothed_maxima(div, fr, s.sigma_cells, s.footprint, "velocity_divergence", 0.0f, s.smoothing));
         div.release();
+        parts.mark("divergence_maxima");
         Grid<float> st = read_field(in, "streams", k);
+        parts.mark("read_streams");
         if (st.size()) res.extrema.push_back(single_stream_regions(st, nullptr, fr, s.footprint, 2.0));
         clock.mark("field_extrema");
     }

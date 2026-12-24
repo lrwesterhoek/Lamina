@@ -505,7 +505,7 @@ def t_run_gradient():
         assert rc == 0 and "wrote output.a_velQ, output.a_velHelicity (" in out \
             and "the gradient family from the run's own output.a_velGrad" in out, out
         assert not list(stage.iterdir()), "nothing staged"
-        assert "d v_x / d x" not in out, out              # no transform
+        assert "the derivatives along x" not in out, out              # no transform
         q = np.fromfile(d / "output.a_velQ", np.float32).reshape(n, n, n)
         hel = np.fromfile(d / "output.a_velHelicity", np.float32).reshape(n, n, n)
         assert np.array_equal(q, q_ref(g)) and np.array_equal(hel, helicity_ref(v, g))
@@ -529,12 +529,12 @@ def t_run_gradient():
             np.zeros((n, n, n, k), np.float32).tofile(str(d / f"ps_face.a_{nm}"))
         np.zeros((n, n, n, 9), np.float32).tofile(str(d / "ps_face.a_velGradStreams"))   # (a twin: never read here)
         rc, out = tool_run([d / "ps_face", "--extra", "qcriterion", "--stage-dir", stage])   # no '.a_velGrad' yet
-        assert rc == 0 and "from the run's own" not in out and "d v_x / d x" in out, out
+        assert rc == 0 and "from the run's own" not in out and "the derivatives along x" in out, out
         assert "gradient" not in section("ps_face"), section("ps_face")
         g.tofile(str(d / "ps_face.a_velGrad"))
         rc, out = tool_run([d / "ps_face", "--extra", "qcriterion", "--stage-dir", stage])
         assert rc == 0 and "the gradient family from the run's own ps_face.a_velGrad; made again from it: " in out, out
-        assert "qcriterion" in out.split("made again from it: ")[1] and "d v_x / d x" not in out, out
+        assert "qcriterion" in out.split("made again from it: ")[1] and "the derivatives along x" not in out, out
         assert np.array_equal(np.fromfile(d / "ps_face.a_velQ", np.float32).reshape(n, n, n), q_ref(g))
         shear = np.fromfile(d / "ps_face.a_velShearMean", np.float32).reshape(n, n, n, 5)
         ref = cpp_shear(g.astype(np.float64).reshape(n, n, n, 3, 3))
@@ -547,7 +547,7 @@ def t_run_gradient():
         v.tofile(str(d / "ps_output.a_vel"))
         g.tofile(str(d / "ps_output.a_velGrad"))
         rc, out = tool_run([d / "ps_output", "--no-defaults", "--extra", "qcriterion", "--stage-dir", stage])
-        assert rc == 0 and "from the run's own" not in out and "d v_x / d x" in out, out
+        assert rc == 0 and "from the run's own" not in out and "the derivatives along x" in out, out
         assert not np.array_equal(np.fromfile(d / "ps_output.a_velQ", np.float32).reshape(n, n, n), q_ref(g))
         assert "gradient" not in section("ps_output")
     finally:

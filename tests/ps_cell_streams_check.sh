@@ -82,7 +82,8 @@ def streams(tag, cap=64):
     return ns, rec, np.repeat(np.arange(ns.size), np.minimum(ns, cap))
 ns, rec, cell = streams("box")
 den, st = grid("box"), grid("box", "a_streams")
-check("C1 the density grid is unchanged", np.array_equal(den, grid("plain")), "box run vs plain run")
+worst = np.max(np.abs(den - grid("plain")) / np.maximum(den, 1e-9))    # (the plain run cuts by faces, this one by tetrahedra)
+check("C1 the density grid is unchanged to rounding", worst < 1e-6, f"box run vs plain run: max rel {worst:.1e}")
 check("C1 records = kept streams", len(rec) == len(cell), f"{len(rec)} records")
 sd = np.bincount(cell, rec[:, 0], ns.size); sv = np.bincount(cell, rec[:, 1], ns.size)
 check("C1 stream densities add up", np.max(np.abs(sd - den) / np.maximum(den, 1e-9)) < 1e-5,

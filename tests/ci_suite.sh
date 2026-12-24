@@ -69,8 +69,8 @@ stage_build() {
     make lamina-app ARCH_FLAGS="$ARCH" -j"$JOBS"
 }
 
-# the suites that run the programs (also the double pass, but for face_sweep_check, interlacing_check, pm_force_check and
-# view_kernels_check, which read no precision)
+# the suites that run the programs (also the double pass, but for face_sweep_check, interlacing_check, pm_force_check,
+# view_kernels_check, smooth3d_check and dtfe_sweep_test, which read no precision)
 run_program_suites() {
     step "standard DTFE regression (stored reference)"; env -u LAMINA_TEST_REFERENCE_DIR "$PY" tests/run_tests.py
     step "standard DTFE Monte-Carlo average (unbiased, split-invariant)"; tests/dtfe_mc_average_check.sh --no-build
@@ -82,6 +82,10 @@ run_program_suites() {
     step "standard DTFE --face-gradient (== the per-tet gradient; threads, deposits, splits)"; tests/dtfe_face_gradient_check.sh --no-build
     # the run-wide fixed-point units: the exact '_a' grids byte-identical at any split (its CPU half; the GPU's SKIPs)
     step "standard DTFE split independence (run-wide units)"; tests/split_bytes_check.sh --no-build
+    if [ "${LAMINA_TEST_PRECISION:-single}" != double ]; then
+        step "standard DTFE in one sweep == partition by partition"; "$PY" tests/dtfe_sweep_test.py --no-build
+        step "PS-DTFE: its own tessellation and shared faces == CGAL, tetrahedron by tetrahedron"; "$PY" tests/ps_flat_partition_test.py
+    fi
     step "PS-DTFE --face-gradient (the mean flow: conservative, pancake folds, splits, window, dtfelib)"; tests/ps_face_gradient_check.sh --no-build
     # method 2, the redshift cone and the grid's point values: closed forms, other code paths and stored
     # golden values (the user-sampling part needs libDTFE: a SKIP line here, run by the variants stage)
@@ -133,6 +137,7 @@ run_program_suites() {
         step "interlacing (unit, 2D + 3D)";         tests/interlacing_check.sh
         step "the twin's particle-mesh force and its transforms (lamina twin --code pm) against double-precision FFTW"; tests/pm_force_check.sh
         step "Explore's line filters, line sums and derived fields against the plain formulas"; tests/view_kernels_check.sh
+        step "the void tools' smoothing, extrema, Hessian and potential against the plain ways"; tests/smooth3d_check.sh
     fi
     step "composite server split";              tests/serve_split_check.sh --no-build
     step "flat meshes (--flat-mesh): point values bit-identical without reloads"; tests/ps_flat_mesh_check.sh --no-build
@@ -209,6 +214,7 @@ stage_core() {
     step "fast-read copies (lamina bricks: the format's bytes, planes across bricks, the record, --keep-free)"; LAMINA_TEST_REQUIRED=1 "$PY" tests/py_bricks_test.py
     step "the marked correlations from lamina (lamina correlation == the old Python's curves and bands)"; LAMINA_TEST_REQUIRED=1 "$PY" tests/py_lamina_correlation_test.py
     step "the potential's maxima among the voids from lamina (lamina phi-voids == the old Python's match, bands and profile; the match by void radius)"; LAMINA_TEST_REQUIRED=1 "$PY" tests/py_lamina_phivoids_test.py
+    step "two grid sets of a snapshot against each other from lamina (lamina compare: every number numpy's, any thread count)"; LAMINA_TEST_REQUIRED=1 "$PY" tests/py_lamina_compare_test.py
     step "the velocity divergence against the contrast from lamina (lamina veldiv == the old Python's slopes, sample and planes)"; LAMINA_TEST_REQUIRED=1 "$PY" tests/py_lamina_veldiv_test.py
     step "the power spectrum from lamina (lamina spectrum == the old Python's P(k), intervals and linear theory; known spectra; cell window, Halofit, header cosmology)"; LAMINA_TEST_REQUIRED=1 "$PY" tests/py_lamina_spectrum_test.py
     step "the shear's magnitude and triaxiality from lamina (lamina shear == the old Python's middle slices; whole-cube statistics)"; LAMINA_TEST_REQUIRED=1 "$PY" tests/py_lamina_shear_test.py

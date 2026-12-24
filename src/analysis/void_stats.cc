@@ -280,12 +280,21 @@ std::vector<double> interior_single_fraction(const Grid<float>& single, const st
             double s = 0.0;
             int64_t cnt = 0;
             for (int64_t a = -h; a <= h; a++)
-                for (int64_t b = -h; b <= h; b++)
-                    for (int64_t d = -h; d <= h; d++) {
-                        if (!(double(a * a + b * b + d * d) <= lim)) continue;
-                        s += double(single(py_mod(c[0] + a, n), py_mod(c[1] + b, n), py_mod(c[2] + d, n)));
-                        cnt++;
+                for (int64_t b = -h; b <= h; b++) {
+                    // the row's cells within: a stretch about the centre, its wrapped parts in order
+                    const int64_t ab = a * a + b * b;
+                    if (!(double(ab) <= lim)) continue;
+                    int64_t e = std::min(h, int64_t(std::sqrt(lim - double(ab))));
+                    while (e < h && double(ab + (e + 1) * (e + 1)) <= lim) e++;
+                    while (e > 0 && !(double(ab + e * e) <= lim)) e--;
+                    const float* const row = &single.v[single.idx(py_mod(c[0] + a, n), py_mod(c[1] + b, n), 0)];
+                    for (int64_t d = -e; d <= e;) {
+                        const int64_t at = py_mod(c[2] + d, n), run = std::min(e + 1 - d, n - at);
+                        for (int64_t q = at; q < at + run; q++) s += double(row[q]);
+                        d += run;
                     }
+                    cnt += 2 * e + 1;
+                }
             out[size_t(i) * nx + j] = s / double(cnt);
         }
     }

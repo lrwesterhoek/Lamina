@@ -2,8 +2,10 @@
 #include "explore_runs.h"
 
 #include <QAbstractItemView>
+#include <QApplication>
 #include <QCheckBox>
 #include <QComboBox>
+#include <QElapsedTimer>
 #include <QHBoxLayout>
 #include <QHeaderView>
 #include <QLabel>
@@ -11,15 +13,21 @@
 #include <QPushButton>
 #include <QSignalBlocker>
 #include <QSpinBox>
+#include <QThread>
 #include <QTimer>
 #include <QTableWidget>
 #include <QVBoxLayout>
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <filesystem>
+#include <initializer_list>
+#include <list>
 #include <map>
+#include <mutex>
 #include <set>
 #include <tuple>
 
@@ -27,6 +35,8 @@
 #include "../analysis/explore_hires.h"
 #include "../analysis/explore_slice.h"
 #include "../analysis/explore_view.h"
+#include "../analysis/pointstack.h"
+#include "../analysis/util.h"
 #include "explore_zoom_ui.h"
 #include "wrap_row.h"
 
@@ -162,15 +172,216 @@ std::vector<double> turned(const std::vector<double>& plane, int64_t n0, int64_t
                     out[size_t(y * n0 + x)] = plane[size_t(x * n1 + (flip ? n1 - 1 - y : y))];
     return out;
 }
+
+// What the figure's panels were made from, kept for the next picture: a change of one panel (of the colours, the range,
+// the contour lines' detail) makes again only what depends on it, and panels of one plane (a nested zoom's steps) read
+// and smooth it once. Shared with Save figure's thread; the longest unused goes first. A key begins with the kind of
+// thing it names (plane|, range|, tile|, rgb|, lines|), always of one type.
+class GridMemo {
+public:
+    template <class T>
+    std::shared_ptr<const T> get(const std::string& key) {
+        std::lock_guard<std::mutex> l(m_);
+        const auto it = at_.find(key);
+        if (it == at_.end()) return nullptr;
+        kept_.splice(kept_.begin(), kept_, it->second);
+        return std::static_pointer_cast<const T>(it->second->what);
+    }
+    template <class T>
+    std::shared_ptr<const T> put(const std::string& key, std::shared_ptr<const T> what, size_t bytes) {
+        std::lock_guard<std::mutex> l(m_);
+        static const bool off = std::getenv("LAMINA_NO_GRID_MEMO") != nullptr;
+        if (off || capped_) return what;
+        if (const auto it = at_.find(key); it != at_.end()) drop(it->second);
+        kept_.push_front({key, what, int64_t(bytes + key.size()) + 256});
+        at_[key] = kept_.begin();
+        total_ += kept_.front().bytes;
+        const double most = std::min(2e9, lamina::physical_memory_bytes() / 32.0);
+        while (double(total_) > most && !kept_.empty()) drop(std::prev(kept_.end()));
+        return what;
+    }
+    void cap(bool on) {
+        std::lock_guard<std::mutex> l(m_);
+        capped_ = on;
+    }
+    int64_t clear() {
+        std::lock_guard<std::mutex> l(m_);
+        const int64_t b = total_;
+        kept_.clear(), at_.clear(), total_ = 0;
+        return b;
+    }
+
+private:
+    struct Entry {
+        std::string key;
+        std::shared_ptr<const void> what;
+        int64_t bytes = 0;
+    };
+    void drop(std::list<Entry>::iterator it) {
+        total_ -= it->bytes;
+        at_.erase(it->key);
+        kept_.erase(it);
+    }
+    std::mutex m_;
+    std::list<Entry> kept_;                          // the last used first
+    std::map<std::string, std::list<Entry>::iterator> at_;
+    int64_t total_ = 0;
+    bool capped_ = false;                            // a job runs: nothing is kept
+};
+GridMemo& g_grid_memo = *new GridMemo;
+
+// a panel's plane of values, as read and smoothed, or a square cut from one
+struct PanelPlane {
+    std::string id;                                  // its own, never given again: what is made from it goes by it
+    std::shared_ptr<const std::vector<double>> v;    // n0 x n1 (rows the first rest axis)
+    int64_t n0 = 0, n1 = 0;
+    std::array<double, 4> ext{0, 1, 0, 1};           // (a stack's plane: its extent, Mpc)
+    bool finite = false, positive = false;           // a finite value; one above zero
+    std::shared_ptr<const void> of;                  // what its key names by address, kept from being another's
+};
+std::shared_ptr<const PanelPlane> keep_plane(const std::string& key, std::shared_ptr<const std::vector<double>> v,
+                                             int64_t n0, int64_t n1, const std::array<double, 4>& ext,
+                                             std::shared_ptr<const void> of) {
+    static std::atomic<uint64_t> next{0};
+    auto p = std::make_shared<PanelPlane>();
+    p->id = "#" + std::to_string(++next) + "|";
+    p->n0 = n0, p->n1 = n1, p->ext = ext, p->of = std::move(of);
+    p->finite = std::any_of(v->begin(), v->end(), [](double x) { return std::isfinite(x); });
+    p->positive = std::any_of(v->begin(), v->end(), [](double x) { return std::isfinite(x) && x > 0; });
+    p->v = std::move(v);
+    const size_t bytes = p->v->size() * sizeof(double);
+    return g_grid_memo.put<PanelPlane>(key, p, bytes);
+}
+std::shared_ptr<const std::vector<double>> held(std::vector<double>&& v) {
+    return std::make_shared<const std::vector<double>>(std::move(v));
+}
+// numbers and names as one key (a number to its last bit)
+std::string key_of(std::initializer_list<double> x) {
+    std::string s;
+    char b[40];
+    for (const double v : x) std::snprintf(b, sizeof b, "%.17g|", v), s += b;
+    return s;
+}
+std::string address(const void* p) { return std::to_string(reinterpret_cast<uintptr_t>(p)) + "|"; }
+std::string files_now(const std::vector<std::string>& files) {
+    std::string s;
+    for (const auto& f : files) s += ex::file_identity(f).value_or(f + ": gone") + ";";
+    return s;
+}
+
+// a panel's contour lines on its tile (its top-left corner at 0, 0)
+struct PanelLines {
+    std::optional<ct::MapLines> m;                   // (nullopt: no level in the range; its own lines emptied:)
+    std::vector<std::vector<ct::Polyline>> tile;     // ... in the tile's pixels
+};
+struct PanelTile {
+    std::vector<uint8_t> rgb;
+    int64_t nodata = 0;
+};
+
+// a panel's contour lines stroked for the canvas: the layer's pixels where they lie
+struct PanelStrokes {
+    QImage part;
+    QPoint at;
+};
+// What the canvas shows of the picture, made here instead of on the screen's thread: the picture shrunk to its pixels,
+// and the contour layer (stroke_contours' pixels). Each panel's lines are stroked on their own and kept, so a change of
+// one panel strokes that one; where lines of two panels meet in a pixel (panels that touch) all are stroked together.
+// Returns the panels stroked anew.
+int prepare_canvas(GridResult& r) {
+    CanvasGeom g = r.req.geom;
+    if (g.size.isEmpty() || r.w <= 0 || r.h <= 0) return 0;
+    g.view = {0, 0, 1, 1};                           // (a new picture is shown whole)
+    const CanvasLayout L = canvas_layout(g, r.w, r.h, 1.0);
+    if (r.prep.scaled.isNull()) {
+        r.prep.src = L.src, r.prep.size = L.px;
+        r.prep.scaled = shrink_shown(r.rgb.data(), r.w, r.h, L.src, L.px);
+    }
+    if (r.contours.empty()) return 0;
+    const ContourKey key = contour_key(g, r.w, r.h, 1.0);
+    if (key.dev.isEmpty()) return 0;
+    const std::string canvas = key_of({double(key.dev.width()), double(key.dev.height()), key.dpr, key.pt, key.t.x(),
+                                       key.t.y(), key.t.width(), key.t.height(), key.f.x(), key.f.y(), key.f.width(),
+                                       key.f.height(), double(key.w), double(key.h)});
+    std::vector<std::shared_ptr<const PanelStrokes>> parts;
+    std::vector<std::pair<const GridSavePanel*, size_t>> anew;      // the panels not stroked yet, their place in 'parts'
+    for (const auto& sp : r.save) {
+        if (!sp || sp->contours_end == sp->contours_begin) continue;
+        parts.push_back(g_grid_memo.get<PanelStrokes>(sp->strokes_key + canvas));
+        if (!parts.back()) anew.push_back({&*sp, parts.size() - 1});
+    }
+    auto stroke = [&](const GridSavePanel& sp) {
+        const std::vector<ContourLayer> mine(r.contours.begin() + std::ptrdiff_t(sp.contours_begin),
+                                             r.contours.begin() + std::ptrdiff_t(sp.contours_end));
+        double wide = 0;
+        for (const auto& c : mine) wide = std::max(wide, std::max(0.6, c.width_pt * key.pt));
+        // (where its lines reach: a periodic plane's go half a cell past the tile)
+        double x0 = r.w, x1 = 0, y0 = r.h, y1 = 0;
+        for (const auto& c : mine)
+            for (int i = 0; i < c.path.elementCount(); i++) {
+                const auto e = c.path.elementAt(i);
+                x0 = std::min(x0, e.x), x1 = std::max(x1, e.x), y0 = std::min(y0, e.y), y1 = std::max(y1, e.y);
+            }
+        const double sx = key.f.width() / key.w * key.dpr, sy = key.f.height() / key.h * key.dpr;
+        const int m = int(std::ceil(wide * key.dpr)) + 3;
+        const QRect at = QRect(QPoint(int(std::floor(key.f.x() * key.dpr + x0 * sx)) - m,
+                                      int(std::floor(key.f.y() * key.dpr + y0 * sy)) - m),
+                               QPoint(int(std::ceil(key.f.x() * key.dpr + x1 * sx)) + m,
+                                      int(std::ceil(key.f.y() * key.dpr + y1 * sy)) + m))
+                             .intersected(QRect(QPoint(0, 0), key.dev));
+        auto s = std::make_shared<PanelStrokes>();
+        if (at.isValid()) s->part = stroke_contours(mine, key, 0, at), s->at = at.topLeft();
+        const size_t bytes = size_t(s->part.sizeInBytes());
+        return g_grid_memo.put<PanelStrokes>(sp.strokes_key + canvas, s, bytes);
+    };
+    // (one after the other: a nested zoom's first panel has nearly all of the lines)
+    for (const auto& [sp, k] : anew) parts[k] = stroke(*sp);
+    const int made = int(anew.size());
+    QImage layer = clear_layer(key.dev);
+    uchar* const bits = layer.bits();
+    const qsizetype stride = layer.bytesPerLine();
+    std::atomic<bool> apart{true};
+#pragma omp parallel for schedule(static)
+    for (int row = 0; row < key.dev.height(); row++) {
+        QRgb* const to = reinterpret_cast<QRgb*>(bits + row * stride);
+        for (const auto& p : parts) {
+            const int y = row - p->at.y();
+            if (y < 0 || y >= p->part.height()) continue;
+            const QRgb* from = reinterpret_cast<const QRgb*>(p->part.constScanLine(y));
+            QRgb* const at = to + p->at.x();
+            const int n = p->part.width();
+            uint32_t both = 0;                       // (no branch: a crowded map's rows are half strokes)
+            for (int x = 0; x < n; x++) both |= uint32_t(from[x] != 0) & uint32_t(at[x] != 0), at[x] |= from[x];
+            if (both) apart = false;
+        }
+    }
+    layer.setDevicePixelRatio(key.dpr);
+    r.prep.contours = apart ? layer : stroke_contours(r.contours, key);
+    r.prep.key = key;
+    return apart ? made : int(parts.size());
+}
 }  // namespace
 
-GridResult make_grid(const GridRequest& q) {
+void cap_grid_memo(bool on) { g_grid_memo.cap(on); }
+int64_t drop_grid_memo() { return g_grid_memo.clear(); }
+
+std::vector<double> GridSavePanel::values() const { return plane ? turned(*plane, n0, n1, false) : std::vector<double>{}; }
+
+GridResult make_grid(const GridRequest& q, const std::function<void(const GridResult&)>& before_lines,
+                     const std::atomic<bool>* newer) {
     GridResult r;
     r.req = q;
+    static const bool times = std::getenv("LAMINA_STEP_TIMES") != nullptr;
+    QElapsedTimer clk;
+    clk.start();
+    double t_planes = 0, t_range = 0, t_lines = 0, t_strokes = 0;       // (ms)
+    auto ms = [&] { return double(clk.nsecsElapsed()) / 1e6; };
     struct Item {
         GridPanelSpec p;
         int64_t idx = 0, n0 = 0, n1 = 0;
-        std::vector<double> plane, img;     // plane: n0 x n1 (rows the first rest axis); img: the picture, y up
+        std::shared_ptr<const PanelPlane> pl;   // n0 x n1 (rows the first rest axis)
+        std::vector<double> img;                // the picture, y up, once something is to be made from it
+        std::string lines_key;                  // what its contour lines are made from
         double lo = 0, hi = 1;
         bool log = false, sym = false, finite = false, hires = false, whole = true;
         std::string key;
@@ -180,9 +391,25 @@ GridResult make_grid(const GridRequest& q) {
         std::string shown;
         ex::Square region = ex::kZoomFull;
         std::optional<ex::Cells> cells;
+        std::vector<double>& picture() {
+            if (img.empty()) img = turned(*pl->v, n0, n1, true);
+            return img;
+        }
+        void take(std::shared_ptr<const PanelPlane> x) { pl = std::move(x), n0 = pl->n0, n1 = pl->n1; }
     };
     const auto& z = q.zoom;
     const bool evaluate = z && z->kind != "view";
+    // the colour range of some panels' values ('values': gathered only when it is not known yet)
+    auto range_of = [&](const std::vector<Item*>& its, bool log, bool sym, const auto& values) {
+        std::string key = "range|" + key_of({double(log), double(sym), q.clip});
+        for (const Item* i : its) key += i->pl->id;
+        auto kept = g_grid_memo.get<std::pair<double, double>>(key);
+        if (!kept)
+            kept = g_grid_memo.put<std::pair<double, double>>(
+                key, std::make_shared<const std::pair<double, double>>(
+                         ex::value_range(values(), log, q.clip, 100.0 - q.clip, sym, true)), sizeof(double) * 2);
+        return *kept;
+    };
     std::vector<std::optional<Item>> items;
     std::vector<ex::Square> regions;        // (nested zoom) each step's region, in fractions of its box
     for (size_t k = 0; k < q.panels.size(); k++) {
@@ -211,23 +438,30 @@ GridResult make_grid(const GridRequest& q) {
         }
         if (p->hires && o.dim == 3) {       // the map's hi-res slice stack, as the map shows it (smoothed in 2D, in Mpc)
             try {
-                ex::HiresPlane h = ex::stack_plane(p->hires->data, p->hires->k, p->field, p->component, axis);
-                const ex::HiresGeom& g = h.geom;
-                const double c0 = (g.e0[1] - g.e0[0]) / double(std::max<int64_t>(1, h.plane.n0));
-                const double c1 = (g.e1[1] - g.e1[0]) / double(std::max<int64_t>(1, h.plane.n1));
-                if (q.smooth_mpc > 0 && c0 > 0 && c1 > 0) {
-                    const auto lo = o.lo(), len = o.length();
-                    auto whole = [&](int a, const std::array<double, 2>& e) {
-                        const double L = len[size_t(a)];
-                        return o.box && std::abs(e[0] - lo[size_t(a)]) < 1e-6 * L &&
-                               std::abs(e[1] - lo[size_t(a)] - L) < 1e-6 * L;
-                    };
-                    ex::smooth2_fft(h.plane, q.smooth_mpc / c0, q.smooth_mpc / c1,
-                                    o.wraps() && whole(g.rest[0], g.e0) && whole(g.rest[1], g.e1), ex::kSmoothFftAbove);
+                const std::string key = "plane|stack|" + address(p->out.get()) + p->hires->data + "|" + p->field + "|" +
+                                        p->component + "|" + key_of({double(p->hires->k), double(axis), q.smooth_mpc}) +
+                                        files_now(ex::stack_files(p->hires->data, p->field));
+                it.pl = g_grid_memo.get<PanelPlane>(key);
+                if (!it.pl) {
+                    ex::HiresPlane h = ex::stack_plane(p->hires->data, p->hires->k, p->field, p->component, axis);
+                    const ex::HiresGeom& g = h.geom;
+                    const double c0 = (g.e0[1] - g.e0[0]) / double(std::max<int64_t>(1, h.plane.n0));
+                    const double c1 = (g.e1[1] - g.e1[0]) / double(std::max<int64_t>(1, h.plane.n1));
+                    if (q.smooth_mpc > 0 && c0 > 0 && c1 > 0) {
+                        const auto lo = o.lo(), len = o.length();
+                        auto whole = [&](int a, const std::array<double, 2>& e) {
+                            const double L = len[size_t(a)];
+                            return o.box && std::abs(e[0] - lo[size_t(a)]) < 1e-6 * L &&
+                                   std::abs(e[1] - lo[size_t(a)] - L) < 1e-6 * L;
+                        };
+                        ex::smooth2_fft(h.plane, q.smooth_mpc / c0, q.smooth_mpc / c1,
+                                        o.wraps() && whole(g.rest[0], g.e0) && whole(g.rest[1], g.e1), ex::kSmoothFftAbove);
+                    }
+                    it.pl = keep_plane(key, held(std::move(h.plane.v)), h.plane.n0, h.plane.n1,
+                                       {g.e0[0], g.e0[1], g.e1[0], g.e1[1]}, p->out);
                 }
-                it.n0 = h.plane.n0, it.n1 = h.plane.n1;
-                it.plane = std::move(h.plane.v);
-                it.ext = {g.e0[0], g.e0[1], g.e1[0], g.e1[1]};
+                it.take(it.pl);
+                it.ext = it.pl->ext;
                 it.hires = true;
                 it.whole = false;
             } catch (const std::exception&) {
@@ -237,9 +471,15 @@ GridResult make_grid(const GridRequest& q) {
         if (!it.hires) {
             const double cell = o.box ? o.length()[0] / double(o.n) : 1.0;
             const double sigma = q.smooth_mpc > 0 ? q.smooth_mpc / cell : 0.0;
-            ex::Plane pl = ex::map_plane(o, p->field, axis, it.idx, p->component, q.gradient, sigma, q.smooth3d);
-            it.n0 = pl.n0, it.n1 = pl.n1;
-            it.plane = std::move(pl.v);
+            const std::string key = "plane|grid|" + address(p->out.get()) + p->field + "|" + p->component + "|" +
+                                    q.gradient + "|" + key_of({double(axis), double(it.idx), sigma, double(q.smooth3d)}) +
+                                    files_now(ex::source_files(o, p->field, q.gradient));
+            auto kept = g_grid_memo.get<PanelPlane>(key);
+            if (!kept) {
+                ex::Plane pl = ex::map_plane(o, p->field, axis, it.idx, p->component, q.gradient, sigma, q.smooth3d);
+                kept = keep_plane(key, held(std::move(pl.v)), pl.n0, pl.n1, {}, p->out);
+            }
+            it.take(kept);
         }
         if (z) {                            // the square of the step before, in whole cells of this plane
             it.step = int(k);
@@ -251,15 +491,23 @@ GridResult make_grid(const GridRequest& q) {
                 const ex::Square reg = z->regions.at(k);
                 if (p->evaluated) {
                     const GridEvaluated& ev = *p->evaluated;
-                    it.plane = ev.plane;
-                    it.n0 = ev.n0, it.n1 = ev.n1;
+                    const std::string key = "plane|evaluated|" + address(p->evaluated.get());
+                    auto kept = g_grid_memo.get<PanelPlane>(key);
+                    if (!kept)
+                        kept = keep_plane(key, std::shared_ptr<const std::vector<double>>(p->evaluated, &ev.plane), ev.n0,
+                                          ev.n1, ev.ext, p->evaluated);
+                    it.take(kept);
                     it.shown = ev.kind;
                     it.ext = ev.ext;
                     it.region = ev.region;
                 } else {
                     const int res = std::min(z->res, 1024);
-                    it.plane = ex::sample_region(it.plane, it.n0, it.n1, reg, res);
-                    it.n0 = it.n1 = res;
+                    const std::string key = "plane|sampled|" + it.pl->id +
+                                            key_of({reg[0], reg[1], reg[2], reg[3], double(res)});
+                    auto kept = g_grid_memo.get<PanelPlane>(key);
+                    if (!kept)
+                        kept = keep_plane(key, held(ex::sample_region(*it.pl->v, it.n0, it.n1, reg, res)), res, res, {}, {});
+                    it.take(kept);
                     it.shown = p->zoom_wait ? "pending" : "magnified";
                     it.region = reg;
                 }
@@ -271,12 +519,18 @@ GridResult make_grid(const GridRequest& q) {
                 it.region = st.region;
                 it.cells = st.cells;
                 const auto c = *st.cells;
-                std::vector<double> crop(size_t((c[1] - c[0]) * (c[3] - c[2])));
-                for (int64_t i = c[0]; i < c[1]; i++)
-                    for (int64_t j = c[2]; j < c[3]; j++)
-                        crop[size_t((i - c[0]) * (c[3] - c[2]) + (j - c[2]))] = it.plane[size_t(i * it.n1 + j)];
-                it.plane = std::move(crop);
-                it.n0 = c[1] - c[0], it.n1 = c[3] - c[2];
+                const std::string key = "plane|crop|" + it.pl->id +
+                                        key_of({double(c[0]), double(c[1]), double(c[2]), double(c[3])});
+                auto kept = g_grid_memo.get<PanelPlane>(key);
+                if (!kept) {
+                    const std::vector<double>& from = *it.pl->v;
+                    std::vector<double> crop(size_t((c[1] - c[0]) * (c[3] - c[2])));
+                    for (int64_t i = c[0]; i < c[1]; i++)
+                        for (int64_t j = c[2]; j < c[3]; j++)
+                            crop[size_t((i - c[0]) * (c[3] - c[2]) + (j - c[2]))] = from[size_t(i * it.n1 + j)];
+                    kept = keep_plane(key, held(std::move(crop)), c[1] - c[0], c[3] - c[2], {}, {});
+                }
+                it.take(kept);
                 it.whole = false;
                 regions.push_back(st.region);
             }
@@ -287,15 +541,15 @@ GridResult make_grid(const GridRequest& q) {
                 it.ext = {e[0] + u[0] * w0, e[0] + u[1] * w0, e[2] + u[2] * w1, e[2] + u[3] * w1};
             }
         }
-        it.img = turned(it.plane, it.n0, it.n1, true);
         it.log = p->log;
         it.sym = o.diverging(p->field, p->component) && !it.log;
         if (!q.shared && !q.merged)         // (else from all of the quantity's panels, below)
-            std::tie(it.lo, it.hi) = ex::value_range(it.img, it.log, q.clip, 100.0 - q.clip, it.sym, true);
-        it.finite = std::any_of(it.img.begin(), it.img.end(), [&](double v) { return std::isfinite(v) && (!it.log || v > 0); });
+            std::tie(it.lo, it.hi) = range_of({&it}, it.log, it.sym, [&]() -> const std::vector<double>& { return it.picture(); });
+        it.finite = it.log ? it.pl->positive : it.pl->finite;
         it.key = quantity(*p, q.gradient);
         items.push_back(std::move(it));
     }
+    t_planes = ms();
     if (z) {                                // the steps into their cells: everything after works in reading order
         std::vector<std::optional<Item>> placed(items.size());
         for (size_t k = 0; k < items.size(); k++) placed[size_t(z->order.at(k))] = std::move(items[k]);
@@ -306,19 +560,23 @@ GridResult make_grid(const GridRequest& q) {
         std::map<std::string, std::vector<Item*>> groups;
         for (auto& it : items)
             if (it) groups[it->key].push_back(&*it);
-        for (auto& [k, its] : groups) {
+        for (auto& group : groups) {
+            const std::vector<Item*>& its = group.second;
             std::vector<double> pool;
-            size_t all = 0;
-            for (Item* i : its) all += i->img.size();
-            pool.reserve(all);
-            for (Item* i : its)
-                if (i->finite || its.size() == 1) pool.insert(pool.end(), i->img.begin(), i->img.end());
-            if (pool.empty())
-                for (Item* i : its) pool.insert(pool.end(), i->img.begin(), i->img.end());
-            const auto [lo, hi] = ex::value_range(pool, its[0]->log, q.clip, 100.0 - q.clip, its[0]->sym, true);
+            const auto [lo, hi] = range_of(its, its[0]->log, its[0]->sym, [&]() -> const std::vector<double>& {
+                size_t all = 0;
+                for (Item* i : its) all += i->pl->v->size();
+                pool.reserve(all);
+                for (Item* i : its)
+                    if (i->finite || its.size() == 1) pool.insert(pool.end(), i->picture().begin(), i->picture().end());
+                if (pool.empty())
+                    for (Item* i : its) pool.insert(pool.end(), i->picture().begin(), i->picture().end());
+                return pool;
+            });
             for (Item* i : its) i->lo = lo, i->hi = hi;
         }
     }
+    t_range = ms() - t_planes;
     // the tiles: every panel coloured, resampled to one tile size (nearest), thin white gaps unless merged (a nested
     // zoom's: room for its lines)
     int64_t big = 0;
@@ -348,25 +606,42 @@ GridResult make_grid(const GridRequest& q) {
         }
         Item& it = *items[k];
         const ex::OutputSet& o = *it.p.out;
-        std::vector<double> src = std::move(it.img);
-        int64_t sh = it.n1, sw = it.n0;      // the picture's rows (y) and columns (x)
-        if (it.hires) shrink(src, sh, sw, T, it.p.field == "caustic");   // a 4096^2 plane on a 1024 tile: its block means
-        std::vector<double> sub;
-        if (sh == T && sw == T) {
-            sub = std::move(src);
-        } else {
-            sub.resize(size_t(T) * size_t(T));
+        const std::string tile_key = it.pl->id + key_of({double(T), double(it.hires)});
+        const std::string on_range = key_of({it.lo, it.hi, double(it.log), double(it.sym), q.clip});
+        if (q.contours && ct::why_not(it.p.field, it.p.cmap).empty())
+            it.lines_key = "lines|" + tile_key + on_range +
+                           key_of({double(it.p.out->wraps() && it.whole), double(q.detail)});
+        auto c = g_grid_memo.get<PanelTile>("rgb|" + tile_key + on_range + it.p.cmap);
+        if (!c) {
+            auto sub = g_grid_memo.get<std::vector<double>>("tile|" + tile_key);
+            if (!sub) {
+                std::vector<double> src = std::move(it.picture());
+                int64_t sh = it.n1, sw = it.n0;      // the picture's rows (y) and columns (x)
+                if (it.hires) shrink(src, sh, sw, T, it.p.field == "caustic");   // a 4096^2 plane on a 1024 tile: its block means
+                std::vector<double> t;
+                if (sh == T && sw == T) {
+                    t = std::move(src);
+                } else {
+                    t.resize(size_t(T) * size_t(T));
 #pragma omp parallel for schedule(static) if (T >= 256)
-            for (int y = 0; y < T; y++) {
-                const int64_t sy = int64_t(y) * sh / T;
-                for (int x = 0; x < T; x++) sub[size_t(y) * size_t(T) + size_t(x)] = src[size_t(sy * sw + int64_t(x) * sw / T)];
+                    for (int y = 0; y < T; y++) {
+                        const int64_t sy = int64_t(y) * sh / T;
+                        for (int x = 0; x < T; x++) t[size_t(y) * size_t(T) + size_t(x)] = src[size_t(sy * sw + int64_t(x) * sw / T)];
+                    }
+                }
+                const size_t bytes = t.size() * sizeof(double);
+                sub = g_grid_memo.put<std::vector<double>>("tile|" + tile_key, held(std::move(t)), bytes);
             }
+            auto k = ex::colorize(*sub, it.p.cmap, it.log, q.clip, 100.0 - q.clip, it.sym,
+                                  std::pair<double, double>{it.lo, it.hi}, true);
+            const size_t bytes = k.rgb.size();
+            c = g_grid_memo.put<PanelTile>("rgb|" + tile_key + on_range + it.p.cmap,
+                                           std::make_shared<const PanelTile>(PanelTile{std::move(k.rgb), k.nodata}), bytes);
         }
-        const auto c = ex::colorize(sub, it.p.cmap, it.log, q.clip, 100.0 - q.clip, it.sym,
-                                    std::pair<double, double>{it.lo, it.hi}, true);
-        nodata += c.nodata;
+        it.img = {};
+        nodata += c->nodata;
         for (int y = 0; y < T; y++)
-            std::copy_n(c.rgb.begin() + std::ptrdiff_t(size_t(y) * size_t(T) * 3), size_t(T) * 3,
+            std::copy_n(c->rgb.begin() + std::ptrdiff_t(size_t(y) * size_t(T) * 3), size_t(T) * 3,
                         r.rgb.begin() + std::ptrdiff_t((size_t(y0 + y) * size_t(W) + size_t(x0)) * 3));
         std::string label = panel_label(it.p, diff, q.gradient);
         std::string saved_label = label;
@@ -409,7 +684,7 @@ GridResult make_grid(const GridRequest& q) {
         {                                    // what Save figure draws of this panel
             GridSavePanel sp;
             sp.n0 = it.n0, sp.n1 = it.n1, sp.n = o.n;
-            sp.values = turned(it.plane, it.n0, it.n1, false);
+            sp.plane = it.pl->v;
             sp.lo = it.lo, sp.hi = it.hi, sp.log = it.log, sp.cmap = it.p.cmap, sp.dim = o.dim;
             sp.names = {std::string(1, "xyz"[it.rest[0]]), std::string(1, "xyz"[it.rest[1]])};
             sp.box = bool(o.box);
@@ -430,48 +705,12 @@ GridResult make_grid(const GridRequest& q) {
                                   (unit.empty() ? "" : " [" + unit + "]");
             sp.hubble = o.hubble();
             sp.x0 = x0, sp.y0 = y0;
-            sp.contours_begin = r.contours.size();
             sp.voids = std::move(mpc_voids);
             sp.step = it.step;
             sp.zoom_shown = it.shown;
             sp.region = it.region;
             r.save.push_back(std::move(sp));
         }
-        if (q.contours) {                    // each panel's lines on its final range, scaled to its tile
-            ct::TraceOptions t;
-            t.target = T;
-            t.periodic = it.p.out->wraps() && it.whole;
-            t.diverging = it.sym;
-            t.min_px = 6.0;
-            if (auto m = ct::map_lines(it.plane, it.n0, it.n1, it.p.field, it.lo, it.hi, it.log, it.p.cmap, false,
-                                       q.detail, t)) {
-                const auto il = ct::image_lines(*m, double(T) / double(it.n0), double(T) / double(it.n1));
-                for (size_t lv = 0; lv < il.size(); lv++) {
-                    const auto& cc = m->colours[lv];
-                    ContourLayer L;
-                    L.colour = QColor::fromRgbF(float(cc[0]), float(cc[1]), float(cc[2]));
-                    L.width_pt = m->styles[lv].width;
-                    L.dashed = m->styles[lv].dashed;
-                    for (const auto& ln : il[lv]) {
-                        if (ln.pts.empty()) continue;
-                        L.path.moveTo(x0 + ln.pts[0][0], y0 + ln.pts[0][1]);
-                        for (size_t i = 1; i < ln.pts.size(); i++) L.path.lineTo(x0 + ln.pts[i][0], y0 + ln.pts[i][1]);
-                        if (ln.closed) L.path.closeSubpath();
-                    }
-                    r.contours.push_back(std::move(L));
-                    r.save.back()->levels.push_back(m->levels[lv]);
-                }
-                const double s0 = double(T) / double(it.n0), s1 = double(T) / double(it.n1);
-                for (const auto& l : m->labels) {
-                    const auto& cc = m->colours[l.level];
-                    r.save.back()->labels.push_back({x0 + (l.i + 0.5) * s0, y0 + (double(it.n1) - l.j - 0.5) * s1,
-                                                     l.angle, qs(l.text),
-                                                     QColor::fromRgbF(float(cc[0]), float(cc[1]), float(cc[2])),
-                                                     m->levels[l.level]});
-                }
-            }
-        }
-        r.save.back()->contours_end = r.contours.size();
     }
     if (z) {                                 // the squares and the lines to the panels that show them
         std::vector<std::optional<ex::Square>> regs(items.size());
@@ -524,6 +763,88 @@ GridResult make_grid(const GridRequest& q) {
                 break;
             }
     }
+    // each panel's contour lines on its final range, scaled to its tile; 'before_lines': shown without them meanwhile,
+    // when some are to be made
+    std::vector<std::shared_ptr<const PanelLines>> lines(items.size());
+    bool all_known = true;
+    for (size_t k = 0; k < items.size(); k++)
+        if (items[k] && !items[k]->lines_key.empty()) {
+            lines[k] = g_grid_memo.get<PanelLines>(items[k]->lines_key);
+            all_known = all_known && lines[k];
+        }
+    if (!all_known && before_lines) {
+        r.lines_pending = true;
+        prepare_canvas(r);
+        before_lines(r);
+        r.lines_pending = false;
+    }
+    for (size_t k = 0; k < items.size(); k++) {
+        if (!items[k]) continue;
+        const Item& it = *items[k];
+        GridSavePanel& sp = *r.save[k];
+        sp.contours_begin = sp.contours_end = r.contours.size();
+        if (it.lines_key.empty()) continue;
+        auto& ln = lines[k];
+        if (!ln) ln = g_grid_memo.get<PanelLines>(it.lines_key);      // (another panel's, traced just now)
+        if (!ln) {
+            const double t0 = ms();
+            ct::TraceOptions t;
+            t.target = T;
+            t.periodic = it.p.out->wraps() && it.whole;
+            t.diverging = it.sym;
+            t.min_px = 6.0;
+            t.cancel = newer;
+            auto made = std::make_shared<PanelLines>();
+            made->m = ct::map_lines(*it.pl->v, it.n0, it.n1, it.p.field, it.lo, it.hi, it.log, it.p.cmap, false,
+                                    q.detail, t);
+            if (newer && newer->load()) {
+                r.lines_pending = true;
+                return r;                    // (left: another picture is asked for)
+            }
+            size_t bytes = 0;
+            if (made->m) {
+                made->tile = ct::image_lines(*made->m, double(T) / double(it.n0), double(T) / double(it.n1));
+                made->m->lines.clear();
+                for (const auto& lv : made->tile)
+                    for (const auto& l : lv) bytes += l.pts.size() * sizeof(ct::Point) + sizeof l;
+            }
+            r.traced++;
+            t_lines += ms() - t0;
+            ln = g_grid_memo.put<PanelLines>(it.lines_key, made, bytes);
+        }
+        if (!ln->m) continue;
+        const ct::MapLines& m = *ln->m;
+        const auto colours = ct::colours(m.levels, it.lo, it.hi, it.p.cmap);
+        for (size_t lv = 0; lv < ln->tile.size(); lv++) {
+            const auto& cc = colours[lv];
+            ContourLayer L;
+            L.colour = QColor::fromRgbF(float(cc[0]), float(cc[1]), float(cc[2]));
+            L.width_pt = m.styles[lv].width;
+            L.dashed = m.styles[lv].dashed;
+            for (const auto& l : ln->tile[lv]) {
+                if (l.pts.empty()) continue;
+                L.path.moveTo(sp.x0 + l.pts[0][0], sp.y0 + l.pts[0][1]);
+                for (size_t i = 1; i < l.pts.size(); i++) L.path.lineTo(sp.x0 + l.pts[i][0], sp.y0 + l.pts[i][1]);
+                if (l.closed) L.path.closeSubpath();
+            }
+            r.contours.push_back(std::move(L));
+            sp.levels.push_back(m.levels[lv]);
+        }
+        const double s0 = double(T) / double(it.n0), s1 = double(T) / double(it.n1);
+        for (const auto& l : m.labels) {
+            const auto& cc = colours[l.level];
+            sp.labels.push_back({sp.x0 + (l.i + 0.5) * s0, sp.y0 + (double(it.n1) - l.j - 0.5) * s1, l.angle, qs(l.text),
+                                 QColor::fromRgbF(float(cc[0]), float(cc[1]), float(cc[2])), m.levels[l.level]});
+        }
+        sp.contours_end = r.contours.size();
+        sp.strokes_key = "strokes|" + it.lines_key + it.p.cmap + "|" + key_of({double(sp.x0), double(sp.y0)});
+    }
+    t_strokes = ms();
+    r.stroked = prepare_canvas(r);
+    t_strokes = ms() - t_strokes;
+    if (times)
+        std::fprintf(stderr, "figure grid: planes %.0f ms, ranges %.0f ms, lines %.0f ms (%d panels), drawn %.0f ms (%d), all "
+                     "%.0f ms\n", t_planes, t_range, t_lines, r.traced, t_strokes, r.stroked, ms());
     return r;
 }
 
@@ -649,7 +970,7 @@ GridPanel::~GridPanel() {
     gz_join();
     {
         std::lock_guard<std::mutex> l(m_);
-        stop_ = true;
+        stop_ = newer_ = true;
     }
     cv_.notify_all();
     thread_.join();
@@ -1061,7 +1382,10 @@ std::optional<GridRequest> GridPanel::request() const {
     q.smooth3d = c.smooth3d;
     if (q.smooth3d)
         for (const auto& p : q.panels)
-            if (p && p->field == c.field && !ex::smooth3d_why(*p->out, p->field, c.gradient).empty()) q.smooth3d = false;
+            if (p && p->field == c.field) {
+                const double cell = p->out->box ? p->out->length()[0] / double(p->out->n) : 1.0;
+                if (!ex::smooth3d_why(*p->out, p->field, c.gradient, false, q.smooth_mpc / cell).empty()) q.smooth3d = false;
+            }
     q.shared = shared_->isChecked();
     q.zoom = zoom_request(rows, cols, q.axis);
     q.merged = merge_->isChecked() && merge_->isEnabled() && !q.zoom;
@@ -1138,16 +1462,18 @@ void GridPanel::leave() {
         toggle_->setChecked(false);
         toggle_->setText("Show the grid");
     }
-    serial_++;                                   // a picture in flight is not shown
+    left_ = serial_++;                           // a picture in flight is not shown
     if (on_leave) on_leave();
 }
 
 void GridPanel::submit(GridRequest q) {
     q.serial = ++serial_;
+    q.geom = context_().geom;
     submitted_ = q.serial;
     {
         std::lock_guard<std::mutex> l(m_);
         pending_ = std::move(q);
+        newer_ = true;
     }
     busy_ = true;
     cv_.notify_all();
@@ -1162,63 +1488,86 @@ void GridPanel::loop() {
             if (stop_) return;
             q = std::move(*pending_);
             pending_.reset();
+            newer_ = false;
         }
         auto r = std::make_shared<GridResult>();
         try {
-            *r = make_grid(q);
+            // (without its lines while they are made; a nested zoom's squares are dragged on the whole picture)
+            std::function<void(const GridResult&)> first;
+            if (!q.zoom && !std::getenv("LAMINA_NO_QUICK_LINES"))
+                first = [this](const GridResult& f) { show_picture(std::make_shared<GridResult>(f)); };
+            *r = make_grid(q, first, &newer_);
         } catch (const std::exception& e) {
             r->req = q;
             r->error = e.what();
         }
-        QMetaObject::invokeMethod(
-            this,
-            [this, r] {
-                bool more;
-                {
-                    std::lock_guard<std::mutex> l(m_);
-                    more = pending_.has_value();
-                }
-                if (r->req.serial != serial_) {          // a newer one follows (or the grid was left)
-                    // still busy while a newer request is on its way: the worker may have taken it already (no longer
-                    // pending), and a test reading the grid then saw this stale picture's panels with the newer
-                    // request's notes (the Linux CI's t_qt_grid_point: 'magnified' beside 'point values in 0.0 s')
-                    busy_ = more || r->req.serial < submitted_;
-                    return;
-                }
-                busy_ = more;
+        if (!r->lines_pending) show_picture(r);        // (else cut short for a newer one)
+    }
+}
+
+// (the worker's thread) a picture made: shown by the screen's thread
+void GridPanel::show_picture(std::shared_ptr<GridResult> r) {
+    QMetaObject::invokeMethod(
+        this,
+        [this, r] {
+            bool more;
+            {
+                std::lock_guard<std::mutex> l(m_);
+                more = pending_.has_value();
+            }
+            if (r->req.serial != serial_) {          // a newer one follows (or the grid was left)
+                // still busy while a newer request is on its way: the worker may have taken it already (no longer
+                // pending), and a test reading the grid then saw this stale picture's panels with the newer
+                // request's notes (the Linux CI's t_qt_grid_point: 'magnified' beside 'point values in 0.0 s')
+                busy_ = more || r->req.serial < submitted_;
+                // (while the slice is stepped each picture shows as it comes; not a nested zoom's, whose squares are
+                // evaluated for the newest)
+                if (!shown_ || r->req.serial <= left_ || r->req.zoom || !r->error.empty()) return;
+            } else {
+                busy_ = more || r->lines_pending;
                 if (!shown_) return;
-                if (!r->error.empty()) {
-                    state_->setText(qs("⚠ could not compose the grid: " + r->error));
-                    leave();
-                    return;
-                }
-                last_ = r;
-                const int n = r->shown;
-                int hires = 0;
-                std::string hi_text;
-                for (const auto& p : r->panels)
-                    if (p && p->hires) hires++;
-                if (hires) {
-                    for (const auto& p : r->req.panels)
-                        if (p && p->hires) {
-                            try {
-                                const auto st = ex::open_stack(p->hires->data);
-                                const std::string what =
-                                    fmt("%lld×%lld ", (long long)st->nu, (long long)st->nv) + ex::stack_kind(*st);
-                                hi_text = hires < n ? fmt("; %d on the hi-res slice (", hires) + what + ")"
-                                                    : "; on the hi-res slice (" + what + ")";
-                            } catch (const std::exception&) {
-                            }
-                            break;
+            }
+            if (!r->error.empty()) {
+                state_->setText(qs("⚠ could not compose the grid: " + r->error));
+                leave();
+                return;
+            }
+            last_ = r;
+            const int n = r->shown;
+            int hires = 0;
+            std::string hi_text;
+            for (const auto& p : r->panels)
+                if (p && p->hires) hires++;
+            if (hires) {
+                for (const auto& p : r->req.panels)
+                    if (p && p->hires) {
+                        try {
+                            const auto st = ex::open_stack(p->hires->data);
+                            const std::string what =
+                                fmt("%lld×%lld ", (long long)st->nu, (long long)st->nv) + ex::stack_kind(*st);
+                            hi_text = hires < n ? fmt("; %d on the hi-res slice (", hires) + what + ")"
+                                                : "; on the hi-res slice (" + what + ")";
+                        } catch (const std::exception&) {
                         }
-                }
-                state_->setText(qs(fmt("%d panel%s", n, n == 1 ? "" : "s") +
-                                   (r->req.position_text.empty() ? "" : " at " + r->req.position_text) + hi_text +
-                                   (r->req.zoom ? "; drag a square on a panel and the next one shows it" : "") +
-                                   "; ← → step the slice for every panel, the slider and the colours apply too"));
-                if (on_result) on_result(r);
-            },
-            Qt::QueuedConnection);
+                        break;
+                    }
+            }
+            state_->setText(qs(fmt("%d panel%s", n, n == 1 ? "" : "s") +
+                               (r->req.position_text.empty() ? "" : " at " + r->req.position_text) + hi_text +
+                               (r->req.zoom ? "; drag a square on a panel and the next one shows it" : "") +
+                               "; ← → step the slice for every panel, the slider and the colours apply too"));
+            if (on_result) on_result(r);
+        },
+        Qt::QueuedConnection);
+}
+
+// the lines of the picture shown, when still being made, waited for (Save figure draws what is shown)
+void GridPanel::finish_lines() {
+    QElapsedTimer t;
+    t.start();
+    while (shown_ && busy_ && last_ && last_->lines_pending && t.elapsed() < 120000) {
+        QApplication::processEvents(QEventLoop::AllEvents, 5);
+        QThread::msleep(1);
     }
 }
 
@@ -1274,6 +1623,7 @@ json::object GridPanel::dump() const {
             panels.push_back(o);
         }
         d["panels"] = panels;
+        d["traced"] = r.traced;
         d["size"] = json::array{r.w, r.h, r.tile, r.gap};
         json::array labels;
         for (const auto& l : r.labels) labels.push_back(json::value(ss(l.text)));

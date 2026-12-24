@@ -1651,6 +1651,16 @@ int64_t RunSpec::stack_bytes() const {
     return grid * grid * grid * b;
 }
 
+bool RunSpec::stack_sweeps() const {
+    // ('lamina stack' sweep_wanted, with the options stack_command gives it)
+    if (stack_method != "exact" || job_partition(*this) > 0) return false;
+    const QualityMode m = mode();
+    if (m.favor == "speed" || (m.gpu && *m.gpu)) return false;
+    for (const auto& n : stack_fields)
+        if (n != "density" && n != "streams" && n != "caustic") return false;
+    return true;
+}
+
 int64_t RunSpec::stack_slices_per_run() const {
     double cell = stack_cell_bytes("density");
     for (const auto& n : stack_fields)
@@ -1670,7 +1680,7 @@ int64_t RunSpec::stack_slices_per_run() const {
 }
 
 int64_t RunSpec::stack_run_bytes() const {
-    if (stack_method != "exact") return 0;
+    if (stack_method != "exact" || stack_sweeps()) return 0;       // (a sweep writes straight into the stack)
     const int64_t words = 2 + contains(stack_fields, "caustic") + 3 * contains(stack_fields, "velocity") +
                           7 * contains(stack_fields, "dispTrace") + 9 * contains(stack_fields, "velDiv");
     return 2 * stack_slices_per_run() * grid * grid * 4 * words;   // (two runs' grids at once: one stored, one written)
@@ -1858,8 +1868,9 @@ Problems RunSpec::stack_problems() const {
     }
     if (run_mode != "performance")
         out.emplace_back("info", "Machine use " + run_mode +
-                                     ": a whole stack runs for hours (4096\xC2\xB3: a day or more); Performance gives it "
-                                     "every core");
+                                     (stack_sweeps() ? ": a large stack is a long run; Performance gives it every core"
+                                                     : ": a whole stack runs for hours (4096\xC2\xB3: a day or more); "
+                                                       "Performance gives it every core"));
     return with_busy();
 }
 
@@ -1869,7 +1880,8 @@ std::string RunSpec::stack_estimate() const {
     const size_t n = std::set<int64_t>(snapshots.begin(), snapshots.end()).size();
     std::string text = "slice stack " + std::to_string(grid) + kCube + ", " + size_gb(double(stack_bytes())) +
                        " per snapshot" + (stack_columns ? " (+ its column copy)" : "") +
-                       (stack_method == "exact" ? ", " + std::to_string(stack_slices_per_run()) + " slices per run"
+                       (stack_sweeps()          ? std::string(", in one run")
+                        : stack_method == "exact" ? ", " + std::to_string(stack_slices_per_run()) + " slices per run"
                                                 : std::string(", point values"));
     const std::string sep = "   \xC2\xB7   ";
     if (!plan.empty()) {

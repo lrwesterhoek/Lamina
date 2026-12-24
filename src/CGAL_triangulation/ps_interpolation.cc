@@ -11,6 +11,7 @@
  * --grid-window and --ps-caustic-cusps. In 2D --ps-caustics gives parity + collapse multiplicity k = 0..2. */
 
 #include "triangulation_common.h"
+#include "../engine_note.h"
 
 #include <algorithm>
 #include <atomic>
@@ -204,6 +205,12 @@ static size_t const PS_NOT_IN_WINDOW = size_t(-1);
 #include "exact_sweep.h"
 #include "exact_proj.h"
 #include "map_sweep.h"
+#include "mesh_deposit.h"
+#include "flat_delaunay.h"
+#include "ps_flat_partition.h"
+#include "cell_chunks.h"
+#include "ps_vertex_order.h"
+#include "../ps_point_eval.h"
 #endif
 #include "ps_cpu_profile.h"   // LAMINA_CPU_PROFILE: the deposit loop's counters, in every dimension
 
@@ -214,6 +221,8 @@ static size_t const PS_NOT_IN_WINDOW = size_t(-1);
 #include "ps_interpolation/fx_state.cc"
 #include "ps_interpolation/pass_setup.cc"
 #include "ps_interpolation/cpu_threads.cc"
+#include "ps_interpolation/flat_partition.cc"
+#include "ps_interpolation/mesh_pass.cc"
 #include "ps_interpolation/pass_close.cc"
 #include "ps_interpolation/gpu_deposit.cc"
 
@@ -275,6 +284,9 @@ void interpolateGrid_phaseSpace(DT &dt,
     noTotalCells = dt.number_of_faces();
 #elif NO_DIM==3
     noTotalCells = dt.number_of_finite_cells();
+    // a partition without CGAL's structures (ps_flat_partition.h): dt is empty but for the cells the mesh pass puts there
+    PSFlatPartition *const flat = userOptions.psFlat.get();
+    if ( flat ) noTotalCells = flat->mesh.tets() + flat->left.size() / 4;
 #endif
 
     // psUseSubgrid: store only the Eulerian bbox of cells this partition touches (the same filter as the scatter). The box may
@@ -298,6 +310,7 @@ void interpolateGrid_phaseSpace(DT &dt,
     uint64_t const *const cellOrd = windowLoad ? windowLoad->ord.data() : nullptr;
     PSPassCtx const passCtx{ dt, userOptions, quantities, field, message, boxCoordinates, nGrid, dx, nSub, noTotalCells,
                              windowMode, subOrigin, subDims, noTotalCellsFile, cellOrd };
+    if ( windowLoad && userOptions.psFlat ) throwError( "internal: a flat partition with a window load." );
     psSubgridBox( passCtx, psKeptCells );
     size_t subTotal = 1; for (int d = 0; d < NO_DIM; ++d) subTotal *= subDims[d];
     if ( Env::flag( "LAMINA_AUTO_TUNE_DEBUG" ) )   // the sub-grid the planner's span estimate books
@@ -368,7 +381,7 @@ void interpolateGrid_phaseSpace(DT &dt,
         for (DT::Finite_vertices_iterator vit = dt.finite_vertices_begin(); vit != dt.finite_vertices_end(); ++vit)
             vit->info().psDegree() = -1;
     }
-    else if ( psVertexMass )
+    else if ( psVertexMass && !userOptions.psFlat )   // (a flat partition has them)
         fullDegreePass();
     // (the lazy degrees themselves: lazyDegrees in psGpuExtractAndDeposit)
 
@@ -632,6 +645,9 @@ void interpolateGrid_phaseSpace(DT &dt,
         }
     }
     if ( !metalDeposited ) fx.kept = &keptList;   // (the bound walk below builds it)
+#if NO_DIM==3
+    if ( flat ) { preBounds = flat->bounds; preWalked = true; }
+#endif
     psCpuFixedUnits( passCtx, gridsCtx, metalDeposited, fx, psVertexMass, preWalked ? &preBounds : nullptr );
     fx.kept = nullptr;
     psDebugFxBoundsCheck( passCtx, fx, metalDeposited, psVertexMass );
@@ -703,6 +719,23 @@ void interpolateGrid_phaseSpace(DT &dt,
     PSLayoutCtx const layoutCtx{ nDepThreads, slabMode, dynamicTeam, teamGrows, nSlabs, slabXLo, slabXHi, slabTetLists,
                                  slabTets, slabFirst };
     psDepositThreadMode( passCtx, layoutCtx, metalDeposited, accBytes, massAudit, deferredOrd );
+#if NO_DIM==3
+    // The shared-face deposit (mesh_pass.cc) takes the pass where it can make every sum asked for; the loop below then deposits
+    // only the tetrahedra it left out, by the kept list's way in
+    PSMeshPass meshPass;
+    if ( psMeshEligible( passCtx, gridsCtx, fx, metalDeposited, massAudit, slabMode ) && accBytes == 0. )
+    {
+        psMeshDeposit( passCtx, gridsCtx, fx, psVertexMass, nDepThreads, teamGrows, meshPass, flat );
+        keptList.cells.swap( meshPass.left );
+        keptList.nDegenerate = meshPass.nDegenerate;
+        keptList.valid = true;
+        dynamicTeam = true;
+    }
+    else if ( flat ) throwError( "internal: a grid pass of a flat partition that the shared-face deposit cannot make (psFlatWanted)." );
+    engineNote::deposit( meshPass.on ? "shared faces" : userOptions.psMap ? "map" : psExact ? "cell by cell" : "samples", metalDeposited );
+#else
+    engineNote::deposit( psExact ? "cell by cell" : "samples", metalDeposited );
+#endif
     psSlabBinning( passCtx, layoutCtx, metalDeposited, deferredOrd );
 #if NO_DIM==3
     // --ps-map (map_sweep.h): sums of its own stand in for the mass and multiplicity words. (A pass without those, a mass with

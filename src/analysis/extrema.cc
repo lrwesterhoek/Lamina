@@ -2,10 +2,13 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstring>
 #include <limits>
+#include <memory>
 #include <numeric>
 #include <stdexcept>
 
+#include "local_extrema.h"
 #include "ndfilter.h"
 #include "util.h"
 
@@ -87,6 +90,120 @@ void nearest1d(const uint8_t* x, int64_t n, bool periodic, uint32_t* d2) {
         int64_t a = d2[i] == kNone ? b : std::min<int64_t>(int64_t(d2[i]), b);
         d2[i] = uint32_t(a * a);
     }
+}
+
+// ---- the squared distances of a 3D grid in 16 bits, for sources nearer than 256 cells
+constexpr uint16_t kFar = 65535;                 // that far or farther, or no source at all
+constexpr int64_t kTile = 32;                    // columns side by side
+
+// t^2 for t < 256, then kFar; and the same turned round, its last value 1^2
+struct Squares {
+    std::vector<uint16_t> up, down;
+    explicit Squares(int64_t n) : up(static_cast<size_t>(n) + 1), down(static_cast<size_t>(n) + 1) {
+        for (int64_t t = 0; t <= n; t++) up[size_t(t)] = t < 256 ? uint16_t(t * t) : kFar;
+        for (int64_t t = 0; t < n; t++) down[size_t(t)] = up[size_t(n - t)];
+    }
+};
+
+// nearest1d in 16 bits: the gaps between set cells (bytes 0 or 1) filled from the squares
+void nearest1d_16(const uint8_t* x, int64_t n, bool periodic, const Squares& sq, uint16_t* d2) {
+    auto next = [&](int64_t from) {
+        const void* p = from < n ? std::memchr(x + from, 1, size_t(n - from)) : nullptr;
+        return p ? int64_t(static_cast<const uint8_t*>(p) - x) : n;
+    };
+    const int64_t first = next(0);
+    if (first == n) {
+        std::fill_n(d2, n, kFar);
+        return;
+    }
+    std::fill_n(d2, n, uint16_t(0));
+    int64_t last = first;
+    for (int64_t p = first + 1; p < n; p++) {
+        if (x[p]) {
+            last = p;
+            continue;
+        }
+        const int64_t q = next(p);                       // the cells p .. q - 1 between two set ones
+        if (q == n) break;
+        const int64_t half = (q - p + 1) / 2, rest = q - p - half;
+        std::copy_n(&sq.up[1], half, d2 + p);
+        std::copy_n(&sq.down[size_t(n - rest)], rest, d2 + p + half);
+        last = p = q;
+    }
+    // before the first and after the last set cell
+    const int64_t gap = periodic ? first + n - last : 0;
+    for (int64_t k = last + 1; k < n; k++) d2[k] = sq.up[size_t(periodic ? std::min(k - last, gap - (k - last)) : k - last)];
+    for (int64_t k = 0; k < first; k++) d2[k] = sq.up[size_t(periodic ? std::min(first - k, gap - (first - k)) : first - k)];
+}
+
+// One more axis of the squared distance: out[k] = min over o of f[line i + o][k] + o^2 for k < cols of line i, the lines
+// S values apart, zeros after a line up to a whole tile. The offsets go outwards until o^2 passes a tile's largest
+// value: every line farther away is larger.
+void lower_16(const uint16_t* f, int64_t S, int64_t lines, int64_t i, int64_t cols, bool periodic, uint16_t* out) {
+    const int64_t reach = std::min<int64_t>(255, periodic ? lines / 2 : lines - 1);
+    for (int64_t k0 = 0; k0 < cols; k0 += kTile) {
+        uint16_t cur[kTile];
+        std::copy_n(f + i * S + k0, kTile, cur);
+        int64_t ask = 1;                                     // the offset at which to look at the largest value again
+        for (int64_t o = 1; o <= reach; o++) {
+            if (o == ask) {
+                uint16_t top = 0;
+                for (int64_t t = 0; t < kTile; t++) top = cur[t] > top ? cur[t] : top;
+                if (top <= o * o) break;
+                ask = o + 1 + o / 4;
+            }
+            const uint16_t oo = uint16_t(o * o), most = uint16_t(kFar - oo);       // (no sum passes kFar)
+            for (const int64_t at : {i - o, i + o}) {
+                if (!periodic && (at < 0 || at >= lines)) continue;
+                const uint16_t* const row = f + (at < 0 ? at + lines : at >= lines ? at - lines : at) * S + k0;
+                for (int64_t t = 0; t < kTile; t++) {
+                    const uint16_t a = row[t] < most ? row[t] : most, b = uint16_t(a + oo);
+                    cur[t] = cur[t] < b ? cur[t] : b;
+                }
+            }
+        }
+        std::copy_n(cur, std::min(kTile, cols - k0), out + k0);
+    }
+}
+
+// The squared distances to the nearest cell where row_mask(line, bytes) sets a line's bytes, into d2 (n0 n1 n2 values).
+// false where one is 256 cells or more (or there is no source): distance_to gives those.
+template <class RowMask>
+bool distance2_16(int64_t n0, int64_t n1, int64_t n2, bool periodic, const RowMask& row_mask, uint16_t* d2) {
+    constexpr int64_t kCols = 256, kPad = 32;
+    const int64_t blocks = (n2 + kCols - 1) / kCols, s = kCols + kPad, S = n2 + kPad;
+    const Squares squares(n2);
+    int far = 0;
+#pragma omp parallel reduction(| : far)
+    {
+        std::vector<uint8_t> mask(static_cast<size_t>(n2));
+        std::vector<uint16_t> in(size_t(std::max(n1 * S, n0 * s)));
+#pragma omp for schedule(dynamic, 1)                              // each layer along axis 2 and 1
+        for (int64_t i = 0; i < n0; i++) {
+            for (int64_t j = 0; j < n1; j++) {
+                row_mask(i * n1 + j, mask.data());
+                nearest1d_16(mask.data(), n2, periodic, squares, &in[size_t(j * S)]);
+                std::fill_n(&in[size_t(j * S + n2)], kPad, uint16_t(0));
+            }
+            for (int64_t j = 0; j < n1; j++) lower_16(in.data(), S, n1, j, n2, periodic, d2 + (i * n1 + j) * n2);
+        }
+#pragma omp for schedule(dynamic, 4)                              // then along axis 0, a block of columns together
+        for (int64_t q = 0; q < n1 * blocks; q++) {
+            const int64_t j = q / blocks, k0 = (q % blocks) * kCols, w = std::min(kCols, n2 - k0);
+            for (int64_t i = 0; i < n0; i++) {
+                std::copy_n(d2 + (i * n1 + j) * n2 + k0, w, &in[size_t(i * s)]);
+                std::fill_n(&in[size_t(i * s + w)], kPad, uint16_t(0));
+            }
+            for (int64_t i = 0; i < n0; i++) {
+                uint16_t* const out = d2 + (i * n1 + j) * n2 + k0;
+                lower_16(in.data(), s, n0, i, w, periodic, out);
+                uint16_t top = 0;
+                for (int64_t k = 0; k < w; k++) top = std::max(top, out[k]);
+                far |= top == kFar;
+            }
+        }
+    }
+    return !far;
 }
 
 }  // namespace
@@ -175,31 +292,54 @@ Grid<float> distance_to(const Grid<uint8_t>& source, bool periodic) {
 Extrema single_stream_regions(const Grid<float>& streams, const Grid<float>* hidden, const Frame& fr, int footprint,
                               double min_radius_cells) {
     StageClock clock;   // (LAMINA_TIMING=1: the stages' times)
-    Grid<uint8_t> multi(streams.dim, streams.n0, streams.n1, streams.n2);
-    const int64_t cells = multi.size();
-#pragma omp parallel for schedule(static)
-    for (int64_t c = 0; c < cells; c++) {
-        const size_t i = size_t(c);
-        bool single = std::fabs(streams.v[i] - 1.0f) <= 1e-3f;
-        if (hidden) single = single && ((int(std::nearbyint(hidden->v[i])) & 1) == 0);
-        multi.v[i] = single ? 0 : 1;
-    }
-    clock.mark("single_stream_mask");
-    Grid<float> dist = distance_to(multi, fr.periodic);
-    multi.release();
-    clock.mark("single_stream_distance");
+    // the bytes of one line of the last axis: 1 for a multi-stream cell
+    auto line_mask = [&](int64_t line, uint8_t* m) {
+        const int64_t n = streams.dim == 3 ? streams.n2 : streams.n1;
+        const float* const s = streams.v.data() + line * n;
+        for (int64_t k = 0; k < n; k++) m[k] = !(std::fabs(s[k] - 1.0f) <= 1e-3f);
+        if (!hidden) return;
+        const float* const h = hidden->v.data() + line * n;
+        for (int64_t k = 0; k < n; k++) m[k] = m[k] | uint8_t(int(std::nearbyint(h[k])) & 1);
+    };
     Extrema out;
     out.field = "single_stream";
     out.kind = "regions";
     std::vector<Cell> cand;
-    for (const Cell& c : local_extrema(dist, footprint, fr.periodic, true)) {
-        const float r = dist(c[0], c[1], fr.dim == 3 ? c[2] : 0);
-        if (std::isfinite(r) && double(r) >= min_radius_cells) cand.push_back(c);
+    std::vector<float> radius;
+    bool done = false;
+    if (streams.dim == 3) {
+        const int64_t n0 = streams.n0, n1 = streams.n1, n2 = streams.n2;
+        std::unique_ptr<uint16_t[]> d2(new uint16_t[size_t(streams.size())]);     // (every value written: no zero fill)
+        done = distance2_16(n0, n1, n2, fr.periodic, line_mask, d2.get());
+        clock.mark("single_stream_distance");
+        if (done) {
+            // (the squares' order is the distances', whose float32 values differ: they are below 2^16)
+            const double least = std::floor(std::max(min_radius_cells, 0.0) * std::max(min_radius_cells, 0.0) * (1 - 1e-6));
+            std::vector<Cell> all;
+            done = find_box_extrema<true>(d2.get(), n0, n1, n2, footprint, fr.periodic ? Edge::wrap : Edge::reflect,
+                                          uint16_t(std::min(least, 65535.0)), all);
+            for (const Cell& c : all) {
+                const float r = float(std::sqrt(double(d2[size_t((c[0] * n1 + c[1]) * n2 + c[2])])));
+                if (double(r) >= min_radius_cells) cand.push_back(c), radius.push_back(r);
+            }
+        }
+    }
+    if (!done) {
+        Grid<uint8_t> multi(streams.dim, streams.n0, streams.n1, streams.n2);
+        const int64_t len = streams.dim == 3 ? streams.n2 : streams.n1, lines = multi.size() / std::max<int64_t>(1, len);
+#pragma omp parallel for schedule(static)
+        for (int64_t l = 0; l < lines; l++) line_mask(l, &multi.v[size_t(l * len)]);
+        const Grid<float> dist = distance_to(multi, fr.periodic);
+        cand.clear(), radius.clear();
+        for (const Cell& c : local_extrema(dist, footprint, fr.periodic, true)) {
+            const float r = dist(c[0], c[1], fr.dim == 3 ? c[2] : 0);
+            if (std::isfinite(r) && double(r) >= min_radius_cells) cand.push_back(c), radius.push_back(r);
+        }
     }
     clock.mark("single_stream_candidates");
     std::vector<size_t> order(cand.size());
     std::iota(order.begin(), order.end(), size_t(0));
-    auto rad = [&](size_t i) { return dist(cand[i][0], cand[i][1], fr.dim == 3 ? cand[i][2] : 0); };
+    auto rad = [&](size_t i) { return radius[i]; };
     std::stable_sort(order.begin(), order.end(), [&](size_t a, size_t b) { return rad(a) > rad(b); });
     const double n = double(fr.n);
     auto within = [&](const Cell& c, size_t k) {

@@ -18,7 +18,24 @@ static inline void psSubgridBox(PSPassCtx const &passCtx, size_t &psKeptCells)
         psKeptCells = 0;
         std::vector<char> touched[NO_DIM];
         for (int d = 0; d < NO_DIM; ++d) touched[d].assign(nGrid[d], char(0));
-        PS_FOREACH_FINITE_CELL
+#if NO_DIM==3
+        if ( PSFlatPartition const *const flat = userOptions.psFlat.get() )
+        {   // (its tetrahedra left their marks: psFlatTessellate)
+            psKeptCells = flat->mesh.tets() + flat->left.size() / 4;
+            for (int d = 0; d < NO_DIM; ++d)
+            {
+                long const n = long( nGrid[d] ), zero = n + n / 2;
+                long in = 0;
+                for (long g = 0; g < long( flat->touched[d].size() ); ++g)
+                {
+                    in += flat->touched[d][size_t(g)];
+                    if ( in > 0 ) touched[d][size_t( ( g - zero + 2 * n ) % n )] = char(1);
+                }
+                for (size_t g = 0; g < nGrid[d]; ++g) if ( flat->touchedLeft[d][g] ) touched[d][g] = char(1);
+            }
+        }
+#endif
+        PS_FOREACH_FINITE_CELL   // (none in a flat partition's triangulation)
         {
             Cell_handle cell = itC;
             PSCellGeometry geo;   // dummy/ownership/hull/degeneracy filters (no inverse check here)
@@ -532,7 +549,11 @@ static inline void psCpuFixedUnits(PSPassCtx const &passCtx, PSGridsCtx const &g
         quantities->density.assign( totalGrid, Real(0.) );   // the float (double build: double) accumulator
     else if ( !metalDeposited && field.density )
     {
+#if NO_DIM==3
+        double const bound = userOptions.psFlat ? userOptions.psFlat->massBound : psVertexMassBound( dt, userOptions );
+#else
         double const bound = psVertexMassBound( dt, userOptions );
+#endif
         float scale = 0.f;
         if ( psMassFixedScale( bound, scale ) )
         {
@@ -557,7 +578,8 @@ static inline void psCpuFixedUnits(PSPassCtx const &passCtx, PSGridsCtx const &g
             for (int g = 0; g < PS_FX_CPU_N; ++g)
             {
                 if ( !fxSel[g] || ( g == PS_FX_DW && massFxOn ) ) continue;
-                float const scale = fx.unit( g, fb.B[g] );
+                bool const byFaces = g == PS_FX_GRAD && fx.face && !passCtx.windowMode && Env::tristate( "LAMINA_MESH_DEPOSIT" ) != 0;
+                float const scale = fx.unit( g, byFaces ? fb.gradBound() : fb.B[g] );
                 if ( scale > 0.f ) fx.start( g, scale );
                 else fx.ensureReal( g );
             }

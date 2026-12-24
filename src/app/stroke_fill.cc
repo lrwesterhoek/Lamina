@@ -434,8 +434,9 @@ bool fills_strokes(const QImage& img, const QTransform& to_device, const QPen& p
            (thin || pen.widthF() * std::max(to_device.m11(), to_device.m22()) > 1.0);
 }
 
-void fill_strokes(QImage& img, const QTransform& tr, const QRect& clip, const std::vector<StrokeSet>& sets, int threads) {
-    const QRect box = clip & QRect(QPoint(0, 0), img.size());
+void fill_strokes(QImage& img, const QTransform& tr, const QRect& clip, const std::vector<StrokeSet>& sets, int threads,
+                  QPoint at) {
+    const QRect box = clip & QRect(at, img.size());
     if (box.isEmpty() || sets.empty()) return;
     if (threads <= 0) threads = int(std::max(1u, std::min(32u, std::thread::hardware_concurrency())));
     const double scale = tr.type() <= QTransform::TxTranslate ? 1.0 : std::max(std::fabs(tr.m11()), std::fabs(tr.m22()));
@@ -475,7 +476,7 @@ void fill_strokes(QImage& img, const QTransform& tr, const QRect& clip, const st
             if (lo >= hi) return;
             const uint32_t colour = colours[set];
             cells.sweep(lo, hi, [&](int x, int y, int n, uint32_t coverage) {
-                blend(reinterpret_cast<uint32_t*>(bits + y * stride) + x, n, colour, coverage);
+                blend(reinterpret_cast<uint32_t*>(bits + (y - at.y()) * stride) + (x - at.x()), n, colour, coverage);
             });
             lo = INT64_MAX, hi = INT64_MIN;
         };

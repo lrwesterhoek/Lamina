@@ -44,6 +44,7 @@
 #include "shells.h"
 #include "spectral.h"
 #include "splashback.h"
+#include "stage_sums.h"
 #include "sublink.h"
 #include "table_io.h"
 #include "tools.h"
@@ -289,42 +290,108 @@ bool mergers(const SubLinkTrees::Rows& R, int64_t row, double min_ratio, const s
     return true;
 }
 
+// ------------------------------------------------------------------ the particles
+constexpr int64_t kBatchBytes = int64_t(3) << 29;   // the particles held at a time: 1.5 GB (and one halo's more)
+
+// One halo at one snapshot, its particles read.
+struct HaloParticles {
+    size_t track = 0, at = 0;                          // the halo and its place on the branch
+    std::shared_ptr<const SnapshotParticles::Stored> x;
+    int64_t first = 0;                                 // the snapshot's particle x begins at
+    double factor = 1.0;
+    int64_t off = 0, len = 0, step = 1;                // the subhalo's particles, every step-th measured
+    int64_t goff = 0, glen = 0, gstep = 1;             // its group's (glen 0: not read)
+    HaloOffsets p;
+    double r0 = 0;                                     // R200c, a satellite: its farthest particle
+    bool draw = false;
+    double at_axis(int64_t particle, int a) const { return x->at(size_t(3 * (particle - first) + a)) * factor; }
+    HaloOffsets offsets(int64_t from, int64_t count, int64_t every, const double centre[3], double box) const {
+        HaloOffsets o;
+        const int64_t m = (count - 1) / every + 1;
+        o.d.resize(size_t(3 * m));
+        o.r2.resize(size_t(m));
+        for (int64_t i = 0; i < m; i++) {
+            double r2 = 0;
+            for (int a = 0; a < 3; a++) {
+                const double dd = min_image(at_axis(from + i * every, a) - centre[a], box);
+                o.d[size_t(3 * i + a)] = dd;
+                r2 += dd * dd;
+            }
+            o.r2[size_t(i)] = r2;
+        }
+        return o;
+    }
+};
+
 // ------------------------------------------------------------------ the environment
-// A grid file mapped read-only, holding n^3 values of 4 or 8 bytes (np.fromfile's check: a size that is not is no grid).
-class MappedGrid {
+// A grid file of n^3 values of 4 or 8 bytes (np.fromfile's check: a size that is not is no grid).
+class GridFile {
 public:
-    MappedGrid(const std::string& path, int64_t n, int bytes) : n_(n), bytes_(bytes) {
-        const int fd = ::open(path.c_str(), O_RDONLY);
-        if (fd < 0) throw DataMissing("cannot read " + path);
+    GridFile(const std::string& path, int64_t n, int bytes) : path_(path), cells_(n * n * n), bytes_(bytes) {
+        fd_ = ::open(path.c_str(), O_RDONLY);
+        if (fd_ < 0) throw DataMissing("cannot read " + path);
         struct stat st;
-        if (::fstat(fd, &st) != 0 || uint64_t(st.st_size) != uint64_t(n) * uint64_t(n) * uint64_t(n) * uint64_t(bytes)) {
-            ::close(fd);
+        if (::fstat(fd_, &st) != 0 || uint64_t(st.st_size) != uint64_t(cells_) * uint64_t(bytes)) {
+            ::close(fd_);
             throw DataMissing(path + ": not a " + std::to_string(n) + "^3 grid");
         }
-        size_ = size_t(st.st_size);
-        map_ = ::mmap(nullptr, size_, PROT_READ, MAP_SHARED, fd, 0);
-        ::close(fd);
-        if (map_ == MAP_FAILED) {
-            map_ = nullptr;
-            throw DataMissing("cannot map " + path);
+    }
+    ~GridFile() { ::close(fd_); }
+    GridFile(const GridFile&) = delete;
+    GridFile& operator=(const GridFile&) = delete;
+    int bytes() const { return bytes_; }
+    template <class T>
+    void read(int64_t at, int64_t count, T* out) const {
+        char* dst = reinterpret_cast<char*>(out);
+        const int64_t size = count * int64_t(sizeof(T));
+        for (int64_t got = 0; got < size;) {
+            const ssize_t r = ::pread(fd_, dst + got, size_t(size - got), off_t(at * int64_t(sizeof(T)) + got));
+            if (r <= 0) throw DataMissing("cannot read " + path_);
+            got += r;
         }
     }
-    ~MappedGrid() {
-        if (map_) ::munmap(map_, size_);
+    // numpy's mean of the values, in their own type: pairwise_sum's halves down to 2^20 values each read and summed by a
+    // thread, then added as it adds them
+    template <class T>
+    double mean() const {
+        std::vector<std::pair<int64_t, int64_t>> parts;
+        const std::function<void(int64_t, int64_t)> split = [&](int64_t at, int64_t n) {
+            if (n <= kPart) return void(parts.emplace_back(at, n));
+            const int64_t half = n / 2 - n / 2 % 8;
+            split(at, half);
+            split(at + half, n - half);
+        };
+        split(0, cells_);
+        std::vector<T> sums(parts.size());
+        bool bad = false;
+#pragma omp parallel
+        {
+            std::vector<T> buf(static_cast<size_t>(kPart));
+#pragma omp for schedule(dynamic, 1)
+            for (size_t p = 0; p < parts.size(); p++) try {
+                read(parts[p].first, parts[p].second, buf.data());
+                sums[p] = pairwise_sum<T, T>(buf.data(), parts[p].second);
+            } catch (const std::exception&) {
+#pragma omp atomic write
+                bad = true;
+            }
+        }
+        if (bad) throw DataMissing("cannot read " + path_);
+        size_t next = 0;
+        const std::function<T(int64_t)> add = [&](int64_t n) {
+            if (n <= kPart) return sums[next++];
+            const int64_t half = n / 2 - n / 2 % 8;
+            const T a = add(half), b = add(n - half);
+            return T(a + b);
+        };
+        return double(add(cells_)) / double(cells_);
     }
-    MappedGrid(const MappedGrid&) = delete;
-    MappedGrid& operator=(const MappedGrid&) = delete;
-    int64_t n() const { return n_; }
-    int bytes() const { return bytes_; }
-    const float* f32() const { return static_cast<const float*>(map_); }
-    const double* f64() const { return static_cast<const double*>(map_); }
-    double at(int64_t i) const { return bytes_ == 8 ? f64()[i] : double(f32()[i]); }
 
 private:
-    int64_t n_ = 0;
-    int bytes_ = 4;
-    void* map_ = nullptr;
-    size_t size_ = 0;
+    static constexpr int64_t kPart = int64_t(1) << 20;
+    std::string path_;
+    int64_t cells_ = 0;
+    int bytes_ = 4, fd_ = -1;
 };
 
 // A periodic n^3 view for sample_periodic: value(flat index).
@@ -369,19 +436,24 @@ bool sample_environment(const std::string& snapdir, const fs::path& sim_root, in
     std::vector<double> got(m, std::nan(""));
     try {
         if (fs.has("density")) {               // rho / rho_bar through the grid's own mean (mass conservation)
-            const MappedGrid g(fs.field_path("density"), n, fs.dtype_bytes("density"));
-            const int64_t cells = n * n * n;
+            const GridFile g(fs.field_path("density"), n, fs.dtype_bytes("density"));
             if (g.bytes() == 4) {
-                const float* p = g.f32();
-                const float m32 = float(double(pairwise_sum<float, float>(p, cells)) / double(cells));
+                const float m32 = float(g.mean<float>());
                 const bool div = double(m32) > 0;
-                const auto gv = view(n, [&](int64_t i) { return div ? double(p[i] / m32) : double(p[i]); });
+                const auto gv = view(n, [&](int64_t i) {
+                    float v;
+                    g.read(i, 1, &v);
+                    return div ? double(v / m32) : double(v);
+                });
                 for (size_t k = 0; k < m; k++) got[k] = sample_periodic(gv, frac[k].data());
             } else {
-                const double* p = g.f64();
-                const double mean = pairwise_sum<double, double>(p, cells) / double(cells);
+                const double mean = g.mean<double>();
                 const bool div = mean > 0;
-                const auto gv = view(n, [&](int64_t i) { return div ? p[i] / mean : p[i]; });
+                const auto gv = view(n, [&](int64_t i) {
+                    double v;
+                    g.read(i, 1, &v);
+                    return div ? v / mean : v;
+                });
                 for (size_t k = 0; k < m; k++) got[k] = sample_periodic(gv, frac[k].data());
             }
         }
@@ -535,8 +607,11 @@ int run_halos(int argc, char** argv) {
     const bool tidal = tidal_smooth > 0;
     const size_t P = size_t(images);
     if (threads > 0) omp_set_num_threads(threads);
+    fftw_threads(omp_get_max_threads());          // the catalogues it builds: their transforms threaded, as lamina voids
     if (!data_root.empty()) ::setenv("LAMINA_DATA_ROOT", data_root.c_str(), 1);
     h5::quiet();
+    StageSums stages;                                 // (LAMINA_TIMING=1)
+    using Span = StageSums::Span;
 
     fs::path root;
     std::unique_ptr<SubLinkTrees> ts;
@@ -544,6 +619,7 @@ int run_halos(int argc, char** argv) {
     double hubble = 0, box_h = 0;
     std::map<int64_t, double> ztab;
     try {
+        const Span span(stages, "open");
         sim = require_sim(sim);
         root = sim_dir(sim);
         tree_dir = SubLinkTrees::find_dir(root.generic_string());
@@ -569,6 +645,7 @@ int run_halos(int argc, char** argv) {
     std::vector<int64_t> not_found;
     std::vector<std::pair<int64_t, std::string>> lost;    // (position among the asked, line) of those not tracked
     try {
+        const Span span(stages, "branches and trees");
         std::vector<int64_t> raw_ids;
         for (int64_t s : subhalos) raw_ids.push_back(start_snap * kSubLinkRawFactor + s);
         const auto nodes = ts->find(raw_ids);
@@ -790,7 +867,8 @@ int run_halos(int argc, char** argv) {
         return 1;
     }
 
-    // the shapes, one snapshot at a time (its catalogue's lengths read once for every halo there)
+    // the shapes: the snapshots read one after another (HDF5 on this thread, a catalogue's lengths once for every halo
+    // there), as many at a time as fit in kBatchBytes, their halos then shared out over the threads
     ShapeSpec it_spec, sr_spec;                           // the R200c ellipsoid; the shape against radius
     it_spec.reduced = shape_weight == "reduced";
     it_spec.keep_volume = shape_keep == "volume";
@@ -800,64 +878,63 @@ int run_halos(int argc, char** argv) {
     sr_spec = it_spec;
     sr_spec.shell = shape_region == "shell";
     sr_spec.shell_dex = shape_shell_dex;
-    try {
-        std::map<int64_t, std::vector<std::pair<size_t, size_t>>, std::greater<int64_t>> at_snap;
-        for (size_t w = 0; w < tracks.size(); w++)
-            for (size_t i = 0; i < tracks[w].snap.size(); i++) at_snap[tracks[w].snap[i]].push_back({w, i});
-        for (const auto& [s, list] : at_snap) {
-            std::vector<int64_t> sids;
-            for (const auto& [w, i] : list) sids.push_back(tracks[w].subfind_id[i]);
-            std::vector<std::pair<int64_t, int64_t>> ranges, granges;
+    std::vector<HaloParticles> batch;
+    auto measure_batch = [&]() {
+        std::string error;                                // (an exception must not leave a parallel region)
+        auto guarded = [&](auto&& work) {
             try {
-                ranges = subhalo_particle_ranges(root, s, sids, P ? &granges : nullptr);
-            } catch (const DataMissing&) {
-                for (const auto& [w, i] : list) tracks[w].shape_missing[i] = 1;
-                continue;
+                work();
+            } catch (const std::exception& e) {
+#pragma omp critical(lamina_halos)
+                if (error.empty()) error = e.what();
             }
-            std::unique_ptr<SnapshotParticles> parts;
-            bool no_parts = false;
-            for (size_t q = 0; q < list.size(); q++) {
-                Track& t = tracks[list[q].first];
-                const size_t i = list[q].second;
-                const auto [off, len] = ranges[q];
-                if (len == 0) continue;                       // no particles: too few for a tensor
-                if (no_parts) {
-                    t.shape_missing[i] = 1;
-                    continue;
-                }
-                std::vector<double> xyz;
-                try {
-                    if (!parts) parts = std::make_unique<SnapshotParticles>(snapdir_path(sim, int(s)), s);
-                    xyz = parts->coordinates(off, len, max_particles);
-                } catch (const DataMissing&) {
-                    if (!parts) no_parts = true;
-                    t.shape_missing[i] = 1;
-                    continue;
-                }
-                if (int64_t(xyz.size() / 3) < kMinShapeParticles) continue;
-                const HaloShape sh = shape_from_coords(xyz, t.pos[i].data(), box_h);
+        };
+        const size_t nb = batch.size();
+        Span span(stages, "mass tensors and convergence radii");
+#pragma omp parallel for schedule(dynamic, 1)
+        for (size_t b = 0; b < nb; b++)
+            guarded([&] {
+                HaloParticles& h = batch[b];
+                Track& t = tracks[h.track];
+                const size_t i = h.at;
+                h.p = h.offsets(h.off, h.len, h.step, t.pos[i].data(), box_h);
+                const HaloShape sh = shape_from_offsets(h.p.d);
                 t.b_over_a[i] = sh.b_over_a;
                 t.c_over_a[i] = sh.c_over_a;
                 t.triax[i] = sh.triaxiality;
                 t.axis0[i] = sh.axes[0];
-                for (int k = 0; k < 3; k++) t.axes_all[i][size_t(k)] = sh.axes[size_t(k)];
-                t.shape_done[i] = 1;
-                // R200c, a satellite: its farthest particle (ckpc/h)
-                double r0 = t.r200_raw[i];
-                if (!(r0 > 0)) {
-                    r0 = 0;
-                    for (size_t p = 0; p + 2 < xyz.size(); p += 3) {
-                        double d2 = 0;
-                        for (int a = 0; a < 3; a++) {
-                            const double dd = min_image(xyz[p + size_t(a)] - t.pos[i][size_t(a)], box_h);
-                            d2 += dd * dd;
-                        }
-                        r0 = std::max(r0, std::sqrt(d2));
-                    }
+                bool finite = true;                       // np.isfinite(axes[i]).all()
+                for (size_t k = 0; k < 3; k++) {
+                    t.axes_all[i][k] = sh.axes[k];
+                    for (double x : sh.axes[k]) finite = finite && std::isfinite(x);
                 }
-                if (shape_iter) {                             // from R200c (a satellite: its farthest particle)
-                    const IterShape it = iterative_shape(xyz, t.pos[i].data(), box_h, r0, it_spec);
-                    t.it_r0[i] = r0;
+                t.shape_done[i] = 1;
+                t.has_shape[i] = finite;
+                // R200c, a satellite: its farthest particle (ckpc/h)
+                h.r0 = t.r200_raw[i];
+                if (!(h.r0 > 0)) h.r0 = std::sqrt(*std::max_element(h.p.r2.begin(), h.p.r2.end()));
+                // below the convergence radius two-body relaxation has rounded the shapes (Power et al. 2003)
+                if (nr) t.r_conv[i] = power_convergence_radius(h.p, t.r200_raw[i], double(h.len) / double(h.p.size()));
+            });
+        span.end();
+        // the iterative shapes: within R200c, and against radius; the longest first
+        struct Shape { size_t halo; int radius; };        // radius -1: within R200c
+        std::vector<Shape> shapes;
+        for (size_t b = 0; b < nb; b++)
+            for (int r = shape_iter ? -1 : 0; r < int(nr); r++) shapes.push_back({b, r});
+        std::stable_sort(shapes.begin(), shapes.end(), [&](const Shape& a, const Shape& b) {
+            return batch[a.halo].p.size() > batch[b.halo].p.size();
+        });
+        Span iterating(stages, "iterative shapes");
+#pragma omp parallel for schedule(dynamic, 1)
+        for (size_t q = 0; q < shapes.size(); q++)
+            guarded([&] {
+                const HaloParticles& h = batch[shapes[q].halo];
+                Track& t = tracks[h.track];
+                const size_t i = h.at;
+                if (shapes[q].radius < 0) {               // from R200c (a satellite: its farthest particle)
+                    const IterShape it = iterative_shape(h.p, h.r0, it_spec);
+                    t.it_r0[i] = h.r0;
                     t.it_q[i] = it.q;
                     t.it_s[i] = it.s;
                     t.it_triax[i] = it.triaxiality;
@@ -867,80 +944,80 @@ int run_halos(int argc, char** argv) {
                     t.it_n[i] = it.n_used;
                     t.it_iter[i] = it.iterations;
                     t.it_conv[i] = it.converged;
+                    return;
                 }
-                bool finite = true;                           // np.isfinite(axes[i]).all()
-                for (const auto& v : sh.axes)
-                    for (double x : v) finite = finite && std::isfinite(x);
-                t.has_shape[i] = finite;
-                // the shape against radius
-                for (size_t r = 0; r < nr; r++) {
-                    const IterShape it = iterative_shape(xyz, t.pos[i].data(), box_h, shape_radii[r] * r0, sr_spec);
-                    const size_t k = i * nr + r;
-                    t.sr_q[k] = it.q;
-                    t.sr_s[k] = it.s;
-                    t.sr_major[k] = it.major;
-                    for (int b = 0; b < 3; b++)
-                        for (int a = 0; a < 3; a++) t.sr_axes[k * 9 + size_t(3 * b + a)] = it.axes[b][a];
-                    t.sr_n[k] = it.n_used;
-                    t.sr_conv[k] = it.converged;
+                const size_t r = size_t(shapes[q].radius), k = i * nr + r;
+                const IterShape it = iterative_shape(h.p, shape_radii[r] * h.r0, sr_spec);
+                t.sr_q[k] = it.q;
+                t.sr_s[k] = it.s;
+                t.sr_major[k] = it.major;
+                for (int b = 0; b < 3; b++)
+                    for (int a = 0; a < 3; a++) t.sr_axes[k * 9 + size_t(3 * b + a)] = it.axes[b][a];
+                t.sr_n[k] = it.n_used;
+                t.sr_conv[k] = it.converged;
+            });
+        iterating.end();
+        if (!error.empty()) throw std::runtime_error(error);
+        const Span drawing(stages, "images");
+        for (HaloParticles& h : batch) {                  // (the later snapshots first)
+            Track& t = tracks[h.track];
+            const size_t i = h.at;
+            // the frame: the latest snapshot's shape axes (the iterative ones when measured), right-handed
+            if (t.frame_snap < 0) {
+                const bool use_it = shape_iter && std::isfinite(t.it_q[i]);
+                if (use_it || t.has_shape[i]) {
+                    for (size_t b = 0; b < 2; b++)
+                        for (size_t a = 0; a < 3; a++) t.frame[b][a] = use_it ? t.it_axes[i][b][a] : t.axes_all[i][b][a];
+                    const auto& e0 = t.frame[0];
+                    const auto& e1 = t.frame[1];
+                    t.frame[2] = {e0[1] * e1[2] - e0[2] * e1[1], e0[2] * e1[0] - e0[0] * e1[2], e0[0] * e1[1] - e0[1] * e1[0]};
+                    t.frame_snap = t.snap[i];
+                    t.frame_source = use_it ? "iterative" : "mass tensor";
                 }
-                // below the convergence radius two-body relaxation has rounded the shapes (Power et al. 2003)
-                if (nr) t.r_conv[i] = power_convergence_radius(xyz, t.pos[i].data(), box_h, t.r200_raw[i],
-                                                               double(len) / double(xyz.size() / 3));
-                // the frame: the latest snapshot's shape axes (the iterative ones when measured), right-handed
-                if (t.frame_snap < 0) {
-                    const bool use_it = shape_iter && std::isfinite(t.it_q[i]);
-                    if (use_it || finite) {
-                        for (int b = 0; b < 2; b++)
-                            for (int a = 0; a < 3; a++)
-                                t.frame[size_t(b)][size_t(a)] = use_it ? t.it_axes[i][size_t(b)][size_t(a)] : sh.axes[size_t(b)][size_t(a)];
-                        const auto& e0 = t.frame[0];
-                        const auto& e1 = t.frame[1];
-                        t.frame[2] = {e0[1] * e1[2] - e0[2] * e1[1], e0[2] * e1[0] - e0[0] * e1[2], e0[0] * e1[1] - e0[1] * e1[0]};
-                        t.frame_snap = s;
-                        t.frame_source = use_it ? "iterative" : "mass tensor";
-                    }
-                }
-                if (!P || t.frame_snap < 0) continue;
+            }
+            h.p = HaloOffsets();
+            h.draw = P && t.frame_snap >= 0;
+        }
+#pragma omp parallel for schedule(dynamic, 1)
+        for (size_t b = 0; b < nb; b++) {
+            if (!batch[b].draw) continue;
+            guarded([&] {
+                const HaloParticles& h = batch[b];
+                Track& t = tracks[h.track];
+                const size_t i = h.at;
                 // the ellipsoids' shadows on the frame's planes
                 for (size_t r = 0; r < nr; r++) {
                     const size_t k = i * nr + r;
                     if (!std::isfinite(t.sr_q[k])) continue;
                     const double L[3] = {t.sr_major[k], t.sr_major[k] * t.sr_q[k], t.sr_major[k] * t.sr_s[k]};
                     double V[3][3];
-                    for (int b = 0; b < 3; b++)
-                        for (int a = 0; a < 3; a++) V[b][a] = t.sr_axes[k * 9 + size_t(3 * b + a)];
+                    for (int c = 0; c < 3; c++)
+                        for (int a = 0; a < 3; a++) V[c][a] = t.sr_axes[k * 9 + size_t(3 * c + a)];
                     shadows(L, V, t.frame, &t.sr_ell[k * 9]);
                 }
                 if (shape_iter && std::isfinite(t.it_q[i])) {
                     const double L[3] = {t.it_major[i], t.it_major[i] * t.it_q[i], t.it_major[i] * t.it_s[i]};
                     double V[3][3];
-                    for (int b = 0; b < 3; b++)
-                        for (int a = 0; a < 3; a++) V[b][a] = t.it_axes[i][size_t(b)][size_t(a)];
+                    for (int c = 0; c < 3; c++)
+                        for (int a = 0; a < 3; a++) V[c][a] = t.it_axes[i][size_t(c)][size_t(a)];
                     shadows(L, V, t.frame, &t.it_ell[i * 9]);
                 }
                 // the image: the FoF group's particles (a satellite: its host's) around the subhalo, in the frame
-                const double half = image_extent * (image_scale == "fixed" && t.r_ref > 0 ? t.r_ref : r0);
-                if (!(half > 0)) continue;
-                const auto [goff, glen] = granges[q];
-                std::vector<double> gx;
-                try {
-                    gx = glen == len && goff == off ? xyz : parts->coordinates(goff, glen, max_particles);
-                } catch (const DataMissing&) {
-                    continue;
-                }
-                const size_t got = gx.size() / 3;
-                if (!got) continue;
-                const float wgt = float(double(glen) / double(got));
+                const double half = image_extent * (image_scale == "fixed" && t.r_ref > 0 ? t.r_ref : h.r0);
+                if (!(half > 0) || h.glen <= 0) return;
+                const int64_t got = (h.glen - 1) / h.gstep + 1;
+                const float wgt = float(double(h.glen) / double(got));
                 float* im = &t.img[i * 3 * P * P];
                 const double scale = double(P) / (2 * half);
-                for (size_t p = 0; p < got; p++) {
+                const std::array<std::array<double, 3>, 3> F = t.frame;
+                const std::array<double, 3> c = t.pos[i];
+                for (int64_t p = 0; p < got; p++) {
                     double d[3], f[3];
-                    for (int a = 0; a < 3; a++) d[a] = min_image(gx[3 * p + size_t(a)] - t.pos[i][size_t(a)], box_h);
+                    for (int a = 0; a < 3; a++) d[a] = min_image(h.at_axis(h.goff + p * h.gstep, a) - c[size_t(a)], box_h);
                     bool in = true;
-                    for (int b = 0; b < 3; b++) {
-                        f[b] = t.frame[size_t(b)][0] * d[0] + t.frame[size_t(b)][1] * d[1] + t.frame[size_t(b)][2] * d[2];
-                        in = in && std::abs(f[b]) < half;
+                    for (size_t e = 0; e < 3; e++) {
+                        f[e] = F[e][0] * d[0] + F[e][1] * d[1] + F[e][2] * d[2];
+                        in = in && std::abs(f[e]) < half;
                     }
                     if (!in) continue;
                     for (int pl = 0; pl < 3; pl++) {
@@ -949,10 +1026,89 @@ int run_halos(int argc, char** argv) {
                         im[(size_t(pl) * P + iy) * P + ix] += wgt;
                     }
                 }
-                t.img_n[i] = glen;
+                t.img_n[i] = h.glen;
                 t.img_half[i] = half;
+            });
+        }
+        if (!error.empty()) throw std::runtime_error(error);
+        batch.clear();
+    };
+    try {
+        std::map<int64_t, std::vector<std::pair<size_t, size_t>>, std::greater<int64_t>> at_snap;
+        for (size_t w = 0; w < tracks.size(); w++)
+            for (size_t i = 0; i < tracks[w].snap.size(); i++) at_snap[tracks[w].snap[i]].push_back({w, i});
+        int64_t bytes = 0;                                // what the batch holds while it is measured
+        for (const auto& [s, list] : at_snap) {
+            std::vector<int64_t> sids;
+            for (const auto& [w, i] : list) sids.push_back(tracks[w].subfind_id[i]);
+            std::vector<std::pair<int64_t, int64_t>> ranges, granges;
+            try {
+                const Span span(stages, "particle ranges");
+                ranges = subhalo_particle_ranges(root, s, sids, P ? &granges : nullptr);
+            } catch (const DataMissing&) {
+                for (const auto& [w, i] : list) tracks[w].shape_missing[i] = 1;
+                continue;
+            }
+            std::unique_ptr<SnapshotParticles> parts;
+            bool no_parts = false;
+            std::map<std::pair<int64_t, int64_t>, std::shared_ptr<const SnapshotParticles::Stored>> held;
+            auto read = [&](int64_t off, int64_t len) {   // (satellites of one group share its particles)
+                auto& x = held[{off, len}];
+                if (!x) {
+                    x = std::make_shared<const SnapshotParticles::Stored>(parts->stored_coordinates(off, len));
+                    bytes += int64_t(x->f.size() * sizeof(float) + x->d.size() * sizeof(double));
+                }
+                return x;
+            };
+            for (size_t q = 0; q < list.size(); q++) {
+                Track& t = tracks[list[q].first];
+                const size_t i = list[q].second;
+                HaloParticles h;
+                h.track = list[q].first;
+                h.at = i;
+                std::tie(h.off, h.len) = ranges[q];
+                if (h.len == 0) continue;                 // no particles: too few for a tensor
+                if (no_parts) {
+                    t.shape_missing[i] = 1;
+                    continue;
+                }
+                h.step = h.len > max_particles ? h.len / max_particles + 1 : 1;
+                const int64_t used = (h.len - 1) / h.step + 1;
+                const Span span(stages, "particles read");
+                try {
+                    if (!parts) parts = std::make_unique<SnapshotParticles>(snapdir_path(sim, int(s)), s);
+                    h.factor = parts->factor();
+                    if (P && used >= kMinShapeParticles) {     // its group's particles, its own among them
+                        const auto [goff, glen] = granges[q];
+                        if (goff <= h.off && h.off + h.len <= goff + glen) {
+                            try {
+                                h.x = read(goff, glen);
+                                h.goff = h.first = goff;
+                                h.glen = glen;
+                                h.gstep = glen > max_particles ? glen / max_particles + 1 : 1;
+                            } catch (const DataMissing&) {     // (the group ends in a chunk that is not there: no image)
+                            }
+                        }
+                    }
+                    if (!h.x) {
+                        h.x = read(h.off, h.len);
+                        h.first = h.off;
+                    }
+                } catch (const DataMissing&) {
+                    if (!parts) no_parts = true;
+                    t.shape_missing[i] = 1;
+                    continue;
+                }
+                if (used < kMinShapeParticles) continue;
+                bytes += used * int64_t(4 * sizeof(double));   // (its offsets)
+                batch.push_back(std::move(h));
+                if (bytes < kBatchBytes) continue;
+                held.clear();
+                measure_batch();
+                bytes = 0;
             }
         }
+        measure_batch();
     } catch (const std::exception& e) {
         say(std::string("lamina halos: ") + e.what());
         return 1;
@@ -995,56 +1151,42 @@ int run_halos(int argc, char** argv) {
         }
     }
 
-    // the environment, one grid load per snapshot
+    // the environment: a snapshot's grid read here and by the additions below, one right after the other (from the disk once)
+    using Points = std::vector<std::pair<size_t, size_t>>;
+    const bool additions = (n_env || tidal || voids) && !tracks.empty();
     std::vector<int64_t> sampled, skipped;
-    if (!no_env && !tracks.empty()) {
-        EnvOptions eo;
-        eo.method = method;
-        eo.prefix = prefix;
-        eo.averaged = !raw;
-        std::map<int64_t, std::vector<std::pair<size_t, size_t>>, std::greater<int64_t>> at_snap;
-        for (Track& t : tracks) {
-            t.env_density.assign(t.snap.size(), std::nan(""));
-        }
-        for (size_t w = 0; w < tracks.size(); w++)
-            for (size_t i = 0; i < tracks[w].snap.size(); i++) at_snap[tracks[w].snap[i]].push_back({w, i});
+    std::map<int64_t, Points, std::greater<int64_t>> branch_at;
+    for (size_t w = 0; w < tracks.size(); w++)
+        for (size_t i = 0; i < tracks[w].snap.size(); i++) branch_at[tracks[w].snap[i]].push_back({w, i});
+    EnvOptions eo;
+    eo.method = method;
+    eo.prefix = prefix;
+    eo.averaged = !raw;
+    if (!no_env)
+        for (Track& t : tracks) t.env_density.assign(t.snap.size(), std::nan(""));
+    auto sample = [&](int64_t s, const Points& list) {
+        std::vector<std::array<double, 3>> pos;
+        for (const auto& [w, i] : list) pos.push_back(tracks[w].pos[i]);
+        std::vector<double> got;
+        const Span span(stages, "environment density");
+        if (!sample_environment(snapdir_path(sim, int(s)), root, s, pos, eo, got)) return skipped.push_back(s);
+        sampled.push_back(s);
+        for (size_t q = 0; q < list.size(); q++) tracks[list[q].first].env_density[list[q].second] = got[q];
+    };
+    if (!no_env && !additions) {
         try {
-            for (const auto& [s, list] : at_snap) {
-                std::vector<std::array<double, 3>> pos;
-                for (const auto& [w, i] : list) pos.push_back(tracks[w].pos[i]);
-                std::vector<double> got;
-                const std::string snapdir = snapdir_path(sim, int(s));
-                if (!sample_environment(snapdir, root, s, pos, eo, got)) {
-                    skipped.push_back(s);
-                    continue;
-                }
-                sampled.push_back(s);
-                for (size_t q = 0; q < list.size(); q++) {
-                    Track& t = tracks[list[q].first];
-                    const size_t i = list[q].second;
-                    t.env_density[i] = got[q];
-                }
-            }
+            for (const auto& [s, list] : branch_at) sample(s, list);
         } catch (const std::exception& e) {
             say(std::string("lamina halos: ") + e.what());
             return 1;
         }
-        if (!sampled.empty())
-            say("  environment sampled at " + std::to_string(sampled.size()) + " snapshots (" +
-                std::to_string(sampled.back()) + ".." + std::to_string(sampled.front()) + ")");
-        if (!skipped.empty())
-            say("  no field grids at " + std::to_string(skipped.size()) +
-                " snapshots -> environment NaN there (e.g. " + pylist(skipped, 6) + "...)");
-        if (sampled.empty())
-            say("lamina halos: WARNING: no field grids at any of the halos' snapshots: every environment column is NaN "
-                "(the snapshot folders hold no ps_output.* / output.* or sized ps_output1024.* set; --prefix names one)");
     }
 
     // the additions: the smoothed density, the tidal frame and the nearest void, one grid set per snapshot
     std::vector<int64_t> x_sampled, x_skipped, x_coarsen;
     std::vector<std::string> x_void_files;
     std::string alignment_shape = shape_iter ? "iterative" : "mass tensor";
-    if ((n_env || tidal || voids) && !tracks.empty()) {
+    if (additions) {
         CatalogueOptions co;
         co.smooth_mpc = void_smooth;
         co.cache_dir = void_cache;
@@ -1053,7 +1195,6 @@ int run_halos(int argc, char** argv) {
         InputOverrides ov;
         ov.estimator = method == "auto" ? "" : method;
         // per snapshot: the branch points, then the merger trees' nodes
-        using Points = std::vector<std::pair<size_t, size_t>>;
         std::map<int64_t, std::pair<Points, Points>, std::greater<int64_t>> at_snap;
         for (size_t w = 0; w < tracks.size(); w++) {
             for (size_t i = 0; i < tracks[w].snap.size(); i++) at_snap[tracks[w].snap[i]].first.push_back({w, i});
@@ -1062,6 +1203,14 @@ int run_halos(int argc, char** argv) {
         for (const auto& [s, both] : at_snap) {
             const Points& list = both.first;
             const Points& tlist = both.second;
+            if (!no_env && !list.empty()) {
+                try {
+                    sample(s, list);
+                } catch (const std::exception& e) {
+                    say(std::string("lamina halos: ") + e.what());
+                    return 1;
+                }
+            }
             std::string where = snapdir_path(sim, int(s));
             if (!prefix.empty()) {
                 std::string p = prefix;
@@ -1099,22 +1248,24 @@ int run_halos(int argc, char** argv) {
             std::string vfile;
             int64_t coarsen = 1;
             try {
-                for (size_t r = 0; r < n_env; r++) {
-                    const int k = blocks_that_fit(in, co, 16.0);
-                    if (!k) throw std::runtime_error("the smoothing does not fit in 60% of the RAM");
-                    coarsen = std::max<int64_t>(coarsen, k);
-                    Grid<float> den = read_density(in, k);
-                    const std::vector<double> v = smoothed_density_at(den, box, env_smooth[r], pos);
-                    for (size_t q = 0; q < m; q++) sm[q * n_env + r] = v[q];
-                }
-                if (tidal) {
-                    const int k = blocks_that_fit(in, co, 24.0);
-                    if (!k) throw std::runtime_error("the tidal tensor does not fit in 60% of the RAM");
-                    coarsen = std::max<int64_t>(coarsen, k);
-                    Grid<float> den = read_density(in, k);
-                    tf = tidal_at(den, box, tidal_smooth, pos);
+                // (the blocks of the transforms of the whole grid this was once done with: the grid of a table stays
+                // the same)
+                const int ks = n_env ? blocks_that_fit(in, co, 16.0) : 1, kt = tidal ? blocks_that_fit(in, co, 24.0) : 1;
+                if (!ks) throw std::runtime_error("the smoothing does not fit in 60% of the RAM");
+                if (!kt) throw std::runtime_error("the tidal tensor does not fit in 60% of the RAM");
+                coarsen = std::max(ks, kt);
+                if (n_env || tidal) {
+                    const Span span(stages, "additions: smoothed density and tidal tensor");
+                    const bool both = n_env && tidal && ks == kt;
+                    DensityEnvironment de;
+                    if (n_env) de = density_environment(in, ks, box, env_smooth, both ? tidal_smooth : 0.0, pos);
+                    if (tidal && !both) de.tidal = density_environment(in, kt, box, {}, tidal_smooth, pos).tidal;
+                    for (size_t r = 0; r < n_env; r++)
+                        for (size_t q = 0; q < m; q++) sm[q * n_env + r] = de.smooth[r][q];
+                    tf = std::move(de.tidal);
                 }
                 if (voids) {
+                    const Span span(stages, "additions: voids");
                     const CatalogueResult cr = catalogue_for(in, co, "lamina halos", say);
                     const VoidSpheres vs = void_spheres(cr.cat, box, void_sample, void_radius, void_definition, false, 1.0);
                     std::vector<int64_t> idx;
@@ -1186,6 +1337,19 @@ int run_halos(int argc, char** argv) {
                         }
                     }
                 }
+    }
+    if (!no_env && !tracks.empty()) {
+        if (!sampled.empty())
+            say("  environment sampled at " + std::to_string(sampled.size()) + " snapshots (" +
+                std::to_string(sampled.back()) + ".." + std::to_string(sampled.front()) + ")");
+        if (!skipped.empty())
+            say("  no field grids at " + std::to_string(skipped.size()) +
+                " snapshots -> environment NaN there (e.g. " + pylist(skipped, 6) + "...)");
+        if (sampled.empty())
+            say("lamina halos: WARNING: no field grids at any of the halos' snapshots: every environment column is NaN "
+                "(the snapshot folders hold no ps_output.* / output.* or sized ps_output1024.* set; --prefix names one)");
+    }
+    if (additions) {
         if (!x_sampled.empty())
             say("  environment additions at " + std::to_string(x_sampled.size()) + " snapshots (" +
                 std::to_string(x_sampled.back()) + ".." + std::to_string(x_sampled.front()) + ")");
@@ -1238,6 +1402,7 @@ int run_halos(int argc, char** argv) {
 
     // the table
     try {
+        const Span span(stages, "table");
         std::string tree_cosmo_source;                     // the cosmology of the tree's cosmic times
         const theory::Cosmo tree_cosmo = tree ? theory::snapshot_cosmology(snapdir_path(sim, int(start_snap)), &tree_cosmo_source)
                                               : theory::Cosmo{};
@@ -1382,8 +1547,13 @@ int run_halos(int argc, char** argv) {
                 tw.i64(pre + "tree_snap", t.tr_snap);
                 tw.f64(pre + "tree_redshift", t.tr_redshift);
                 std::vector<double> tt(t.tr_redshift.size(), std::nan(""));   // cosmic time: the diagram's axis
-                for (size_t q = 0; q < tt.size(); q++)
-                    if (std::isfinite(t.tr_redshift[q])) tt[q] = cosmic_time_gyr(1.0 / (1.0 + t.tr_redshift[q]), tree_cosmo);
+                std::map<int64_t, double> at;                                 // once a snapshot
+                for (size_t q = 0; q < tt.size(); q++) {
+                    if (!std::isfinite(t.tr_redshift[q])) continue;
+                    const auto [it, fresh] = at.emplace(t.tr_snap[q], 0.0);
+                    if (fresh) it->second = cosmic_time_gyr(1.0 / (1.0 + t.tr_redshift[q]), tree_cosmo);
+                    tt[q] = it->second;
+                }
                 tw.f64(pre + "tree_time_gyr", tt);
                 tw.i64(pre + "tree_desc", t.tr_desc);
                 tw.i64(pre + "tree_subfind", t.tr_subfind);

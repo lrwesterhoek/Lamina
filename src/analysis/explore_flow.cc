@@ -16,11 +16,13 @@
 #include <set>
 #include <sstream>
 #include <stdexcept>
+#include "../env_knobs.h"
 #include "../posix_compat.h"
 #include <cerrno>
 #include <thread>
 #include <omp.h>
 
+#include "block_reader.h"
 #include "explore_slice.h"
 #include "h5util.h"
 #include "numpy_ops.h"
@@ -434,28 +436,47 @@ FlowGrid::FlowGrid(std::vector<float> v_, int d_, int64_t m_, const std::vector<
     vp_ = v.data();
     rp_ = rho.empty() ? nullptr : rho.data();
     cells_ = int64_t(v.size()) / d;
-    finish(lo_, length_);
+    place(lo_, length_);
+    fastest();
 }
 
 FlowGrid::FlowGrid(std::shared_ptr<const CubeBytes> v_, float scale, std::shared_ptr<const CubeBytes> rho_, int d_,
                    int64_t m_, const std::vector<double>& lo_, const std::vector<double>& length_, double a_,
-                   bool periodic_, std::optional<double> z_, std::string source_)
+                   bool periodic_, std::optional<double> z_, std::string source_, std::unique_ptr<BlockReader> reader,
+                   std::optional<double> vmax_)
     : d(d_), m(m_), a(a_), z(z_), periodic(periodic_), source(std::move(source_)), map_v_(std::move(v_)),
-      map_rho_(std::move(rho_)), scale_(scale) {
+      map_rho_(std::move(rho_)), scale_(scale), reader_(std::move(reader)) {
     vp_ = reinterpret_cast<const float*>(map_v_->data());
     rp_ = map_rho_ ? reinterpret_cast<const float*>(map_rho_->data()) : nullptr;
     cells_ = 1;
     for (int k = 0; k < d; k++) cells_ *= m;
-    finish(lo_, length_);
+    place(lo_, length_);
+    if (vmax_) vmax = *vmax_;
+    else fastest();
 }
 
-void FlowGrid::finish(const std::vector<double>& lo_, const std::vector<double>& length_) {
+FlowGrid::FlowGrid(std::vector<float> v_, float scale, int axis, int64_t m_, const std::vector<double>& lo_,
+                   const std::vector<double>& length_, double a_, bool periodic_, std::optional<double> z_,
+                   std::string source_)
+    : v(std::move(v_)), d(3), m(m_), a(a_), z(z_), periodic(periodic_), source(std::move(source_)),
+      vmax(std::numeric_limits<double>::quiet_NaN()), scale_(scale), slab_(axis) {
+    vp_ = v.data();
+    cells_ = 2 * m * m;
+    place(lo_, length_);
+}
+
+FlowGrid::~FlowGrid() = default;
+
+void FlowGrid::place(const std::vector<double>& lo_, const std::vector<double>& length_) {
     for (int k = 0; k < d; k++) {
         lo[k] = lo_[k];
         length[k] = length_[k];
         h[k] = length[k] / double(m);
     }
-    // the fastest speed: a NaN anywhere makes it NaN (the largest of the rest otherwise); in parts side by side
+}
+
+// the fastest speed: a NaN anywhere makes it NaN (the largest of the rest otherwise); in parts side by side
+void FlowGrid::fastest() {
     const int64_t cells = cells_;
     const float* vv = vp_;
     const float sc = scale_;
@@ -489,7 +510,9 @@ void FlowGrid::finish(const std::vector<double>& lo_, const std::vector<double>&
     vmax = cells ? std::sqrt(best) : 0.0;
 }
 
-bool FlowGrid::lost() const { return (map_v_ && map_v_->lost()) || (map_rho_ && map_rho_->lost()); }
+bool FlowGrid::lost() const {
+    return (map_v_ && map_v_->lost()) || (map_rho_ && map_rho_->lost()) || (reader_ && reader_->failed());
+}
 
 std::vector<float> FlowGrid::values() const {
     std::vector<float> out(size_t(cells_ * d));
@@ -498,31 +521,42 @@ std::vector<float> FlowGrid::values() const {
 }
 
 namespace {
-// trilinear between cell centres of an (m,)*d grid of 'nc' values per cell, at one point; a periodic box wraps, else
-// edge cells
+// the two cells along axis 'q' whose centres a position lies between (a periodic box wraps, else edge cells); how far
+// it is from the first to the second
+inline double axis_cells(const FlowGrid& g, int q, double at, int64_t cell[2]) {
+    const int64_t m = g.m;
+    const double u = (at - g.lo[size_t(q)]) / g.h[size_t(q)] - 0.5;
+    const int64_t i0 = int64_t(std::floor(u));
+    for (int c = 0; c < 2; c++) {
+        int64_t idx = i0 + c;
+        if (g.periodic) {
+            if (idx < 0 || idx >= m) {
+                idx %= m;
+                if (idx < 0) idx += m;
+            }
+        } else {
+            idx = std::clamp<int64_t>(idx, 0, m - 1);
+        }
+        cell[c] = idx;
+    }
+    return u - double(i0);
+}
+
+// trilinear between cell centres of an (m,)*d grid of 'nc' values per cell, at one point
 inline void trilinear_at(const FlowGrid& g, const float* vals, int nc, const double* x, float scale, double* out) {
     const int d = g.d;
     const int64_t m = g.m;
     int64_t flat[3][2];                                     // (each axis' two cells, times its stride)
     double f[3];
     int64_t stride = 1;
-    for (int q = d - 1; q >= 0; q--, stride *= m) {
-        const double u = (x[q] - g.lo[size_t(q)]) / g.h[size_t(q)] - 0.5;
-        const double fl = std::floor(u);
-        const int64_t i0 = int64_t(fl);
-        f[q] = u - double(i0);
-        for (int c = 0; c < 2; c++) {
-            int64_t idx = i0 + c;
-            if (g.periodic) {
-                if (idx < 0 || idx >= m) {
-                    idx %= m;
-                    if (idx < 0) idx += m;
-                }
-            } else {
-                idx = std::clamp<int64_t>(idx, 0, m - 1);
-            }
-            flat[q][c] = idx * stride;
+    for (int q = d - 1; q >= 0; q--) {
+        f[q] = axis_cells(g, q, x[q], flat[q]);
+        if (q == g.slab()) {                                // (the two planes held: the cell below, the cell above)
+            flat[q][0] = 0, flat[q][1] = m * m;
+            continue;
         }
+        flat[q][0] *= stride, flat[q][1] *= stride;
+        stride *= m;
     }
     for (int q = 0; q < nc; q++) out[q] = 0.0;
     for (int corner = 0; corner < (1 << d); corner++) {
@@ -553,6 +587,39 @@ void FlowGrid::sample_one(const double* x, double* v) const { trilinear_at(*this
 
 std::vector<double> FlowGrid::sample_rho(const std::vector<double>& x) const {
     return rp_ ? trilinear(*this, rp_, 1, x) : std::vector<double>{};
+}
+
+void FlowGrid::forget() const {
+    if (reader_) reader_->forget();
+}
+
+void FlowGrid::prepare(const double* x, int64_t k, const std::atomic<bool>* cancel) const {
+    if (!reader_) return;
+    const int64_t cell = int64_t(d) * 4, last = cell - 1;
+    std::vector<int64_t> missing;
+#pragma omp parallel if (k >= 512)
+    {
+        std::vector<int64_t> mine;
+#pragma omp for schedule(static) nowait
+        for (int64_t p = 0; p < k; p++) {
+            const double* xp = x + p * d;
+            int64_t c[3][2];
+            bool ok = true;
+            for (int q = 0; q < d; q++) ok = ok && std::isfinite(xp[q]);
+            if (!ok) continue;                              // (a point lost to a NaN of the grid)
+            for (int q = 0; q < d; q++) axis_cells(*this, q, xp[q], c[q]);
+            for (int corner = 0; corner < (1 << d); corner++) {
+                int64_t at = 0;
+                for (int q = 0; q < d; q++) at = at * m + c[q][(corner >> (d - 1 - q)) & 1];
+                at *= cell;
+                if (reader_->wanted(at)) mine.push_back(at);
+                if (reader_->wanted(at + last)) mine.push_back(at + last);
+            }
+        }
+#pragma omp critical(lamina_flow_prepare)
+        missing.insert(missing.end(), mine.begin(), mine.end());
+    }
+    if (!missing.empty()) reader_->read(std::move(missing), cancel);
 }
 
 // the output's box wraps (its sidecar's 'periodic', true when it says nothing)
@@ -587,6 +654,18 @@ Source flow_source(const std::shared_ptr<const OutputSet>& o, int64_t at_most) {
         }
     }
     return {o, o->n / m, "the " + std::to_string(o->n) + (o->dim == 3 ? "³" : "²") + " grid"};
+}
+
+bool flow_in_place(const std::shared_ptr<const OutputSet>& o, int64_t at_most) {
+    // (off: LAMINA_NO_BLOCK_READS; and LAMINA_NO_MMAP, which has every grid read into memory)
+    if (::Env::flag("LAMINA_NO_BLOCK_READS") || ::Env::flag("LAMINA_NO_MMAP")) return false;
+    if (!o->file("velocity") || flow_level(o->n, at_most) <= settings().flow_n) return false;
+    const Source s = flow_source(o, at_most);
+    if (s.f != 1 || s.src->bytes != 4) return false;
+    int64_t cells = 1;
+    for (int q = 0; q < o->dim; q++) cells *= s.src->n;
+    struct stat st{};
+    return ::stat(s.src->file("velocity")->path.c_str(), &st) == 0 && int64_t(st.st_size) == cells * o->dim * 4;
 }
 
 std::string cache_dir() {
@@ -673,6 +752,46 @@ std::shared_ptr<const FlowGrid> read_flow_grid(const std::shared_ptr<const Outpu
                                                const std::string& path, const struct stat& st, const FieldFile* den,
                                                bool mass, const std::vector<int64_t>& shape, float fac, bool periodic,
                                                double a_grid, Progress* prog);
+
+// a flow grid's fastest speed in the user cache: the file it is kept in ('' without a velocity file) ...
+std::string vmax_file(const std::shared_ptr<const OutputSet>& o, const Source& s) {
+    const std::string path = s.src->file("velocity")->path;
+    struct stat st{};
+    if (::stat(path.c_str(), &st) != 0) return "";
+    const std::string k = path + "|" + std::to_string(int64_t(st.st_size)) + "|" + std::to_string(mtime_ns(st)) + "|" +
+                          std::to_string(s.src->n / s.f) + (settings().mass_weighted ? "|mass" : "") + "|" +
+                          std::to_string(o->velocity_factor("velocity"));
+    return cache_dir() + "/vmax/" + sha1_hex(k.data(), k.size()).substr(0, 20) + ".txt";
+}
+// ... read from there, and written there (and held here: a cache that cannot be written is no reason to read a grid
+// whole at each request)
+std::map<std::string, double>& vmax_held = *new std::map<std::string, double>;     // (under memo_mu)
+std::optional<double> kept_vmax(const std::string& file) {
+    if (file.empty()) return std::nullopt;
+    std::ifstream f(file);
+    double v = 0;
+    if (f >> v && std::isfinite(v) && v >= 0) return v;
+    std::lock_guard<std::mutex> lk(memo_mu);
+    const auto at = vmax_held.find(file);
+    return at == vmax_held.end() ? std::nullopt : std::optional<double>(at->second);
+}
+void keep_vmax(const std::string& file, double v) {
+    if (file.empty() || !std::isfinite(v)) return;
+    {
+        std::lock_guard<std::mutex> lk(memo_mu);
+        vmax_held[file] = v;
+    }
+    std::error_code ec;
+    fs::create_directories(fs::path(file).parent_path(), ec);
+    const std::string tmp = file + "." + std::to_string(::getpid()) + ".tmp";
+    {
+        std::ofstream f(tmp, std::ios::trunc);
+        f.precision(17);
+        f << v << "\n";
+    }
+    fs::rename(tmp, file, ec);
+    if (ec) fs::remove(tmp, ec);
+}
 }  // namespace
 
 std::shared_ptr<const FlowGrid> flow_grid(const std::shared_ptr<const OutputSet>& o, Progress* prog, int64_t at_most) {
@@ -693,12 +812,21 @@ std::shared_ptr<const FlowGrid> flow_grid(const std::shared_ptr<const OutputSet>
     const MemoKey key{path, int64_t(st.st_size), mtime_ns(st), m, z, settings().mass_weighted};
     {
         std::lock_guard<std::mutex> lk(memo_mu);
+        // (never a grid whose disk stopped answering: it may be back)
+        memo.remove_if([](const auto& e) { return e.second->lost(); });
         for (auto it = memo.begin(); it != memo.end(); ++it)
             if (it->first == key) {
                 auto hit = it->second;
                 memo.splice(memo.end(), memo, it);
                 return hit;
             }
+        // files held open that were written again, replaced or deleted since: let go, their disk space given back
+        memo.remove_if([](const auto& e) {
+            struct stat now{};
+            return e.second->owned_bytes() == 0 &&
+                   (::stat(e.first.path.c_str(), &now) != 0 || int64_t(now.st_size) != e.first.size ||
+                    mtime_ns(now) != e.first.mtime);
+        });
     }
     const int d = o->dim;
     std::vector<int64_t> shape(size_t(d), m);
@@ -707,9 +835,35 @@ std::shared_ptr<const FlowGrid> flow_grid(const std::shared_ptr<const OutputSet>
     const bool periodic = output_periodic(*o);
     const double a_grid = z ? 1.0 / (1.0 + *z) : 1.0;
     std::shared_ptr<const FlowGrid> grid;
-    // a grid at its own cells off float32 files (a flow resolution at the grid's size, or a small grid): used where
+    // a large grid at its own cells: the lines pass through a small part of its file, and only that part is read, once
+    // its fastest speed is known (that takes every cell: the file read whole here, the first time)
+    if (flow_in_place(o, at_most)) {
+        const std::string kept = vmax_file(o, s);
+        const std::optional<double> vmax = kept_vmax(kept);
+        const int64_t bytes = int64_t(st.st_size);
+        std::shared_ptr<const CubeBytes> mv;
+        if (vmax) {
+            mv = unread_grid(path, bytes);
+        } else {
+            LoadProgress lp;
+            if (prog) lp.cancel_too = &prog->cancel;
+            try {
+                mv = mapped_grid(path, bytes, &lp);
+            } catch (const LoadCancelled&) {
+                throw Cancelled();
+            }
+            check(prog);
+        }
+        if (auto reader = mv ? BlockReader::open(path, bytes) : nullptr) {
+            grid = std::make_shared<const FlowGrid>(std::move(mv), fac, nullptr, d, m, o->lo(), o->length(), a_grid,
+                                                    periodic, z, s.words, std::move(reader), vmax);
+            grid->read_through = !vmax;
+            if (!vmax && !grid->lost()) keep_vmax(kept, grid->vmax);
+        }
+    }
+    // a grid at its own cells off float32 files (a small grid; a large one that is not to be read in parts): used where
     // it lies -- mapped, or the cube cache's whole file -- rather than copied (a 1024^3 velocity grid is 12.9 GB)
-    if (s.f == 1 && s.src->bytes == 4) {
+    if (!grid && s.f == 1 && s.src->bytes == 4) {
         int64_t cells = 1;
         for (int q = 0; q < d; q++) cells *= m;
         if (int64_t(st.st_size) == cells * d * 4) {
@@ -740,11 +894,62 @@ std::shared_ptr<const FlowGrid> flow_grid(const std::shared_ptr<const OutputSet>
     const int64_t budget = flow_memo_bytes();
     auto total = [&] {
         int64_t t = 0;
-        for (const auto& [k2, g] : memo) t += g->nbytes();
+        for (const auto& [k2, g] : memo) t += g->held_bytes();
         return t;
     };
     while (memo.size() > 1 && total() > budget) memo.pop_front();
+    // (a grid read as the lines need it holds only its file open, and is made again in no time: the last few)
+    int64_t open = std::count_if(memo.begin(), memo.end(), [](const auto& e) { return e.second->fetches(); });
+    for (auto it = memo.begin(); open > 8 && it != memo.end();)
+        if (it->second->fetches()) it = memo.erase(it), open--;
+        else ++it;
     return grid;
+}
+
+// a z slice of a large grid lies in every row of its file: the file read through once (what the file cache can hold of
+// it serves the next slices), the grid then used where it lies
+static std::shared_ptr<const FlowGrid> whole_slice(const std::shared_ptr<const OutputSet>& o, const std::string& path,
+                                                   Progress* prog, int64_t at_most) {
+    const auto g = flow_grid(o, prog, at_most);
+    if (!g->fetches() || g->read_through) return g;
+    LoadProgress lp;
+    if (prog) lp.cancel_too = &prog->cancel;
+    try {
+        g->read_through = bool(mapped_grid(path, g->nbytes(), &lp));
+    } catch (const LoadCancelled&) {
+        throw Cancelled();
+    }
+    return g;
+}
+
+std::shared_ptr<const FlowGrid> flow_slice(const std::shared_ptr<const OutputSet>& o, int axis, double position,
+                                           Progress* prog, int64_t at_most) {
+    const std::string why = flow_why(o.get());
+    if (!why.empty()) throw std::invalid_argument(why);
+    if (o->dim != 3 || axis < 0 || axis > 2 || !flow_in_place(o, at_most)) return flow_grid(o, prog, at_most);
+    const Source s = flow_source(o, at_most);
+    const FieldFile& ff = *s.src->file("velocity");
+    const int64_t m = s.src->n, one = m * m * 3;
+    // (the grid's frame, as flow_grid makes it: which two planes of cells the slice lies between)
+    auto g = std::make_shared<FlowGrid>(std::vector<float>(size_t(2 * one)), float(o->velocity_factor("velocity")), axis,
+                                        m, o->lo(), o->length(), o->redshift ? 1.0 / (1.0 + *o->redshift) : 1.0,
+                                        output_periodic(*o), o->redshift, s.words);
+    int64_t cell[2];
+    axis_cells(*g, axis, position, cell);
+    for (int c = 0; c < 2; c++) {
+        check(prog);
+        if (c == 1 && cell[1] == cell[0]) {                  // (the edge of an open box)
+            std::copy_n(g->v.begin(), one, g->v.begin() + one);
+            break;
+        }
+        const auto plane = quick_plane(*s.src, ff, axis, cell[c]);
+        if (!plane) return whole_slice(o, ff.path, prog, at_most);
+        const double* from = plane->data();
+        float* to = g->v.data() + c * one;
+#pragma omp parallel for schedule(static)
+        for (int64_t i = 0; i < one; i++) to[i] = float(from[i]);      // (as the file holds them)
+    }
+    return g;
 }
 
 namespace {
@@ -811,33 +1016,10 @@ std::shared_ptr<const FlowGrid> read_flow_grid(const std::shared_ptr<const Outpu
 }  // namespace
 
 double flow_vmax(const std::shared_ptr<const OutputSet>& o, Progress* prog, int64_t at_most) {
-    const Source s = flow_source(o, at_most);
-    const std::string path = s.src->file("velocity")->path;
-    struct stat st{};
-    const int64_t m = s.src->n / s.f;
-    std::string file;
-    if (::stat(path.c_str(), &st) == 0) {
-        const std::string k = path + "|" + std::to_string(int64_t(st.st_size)) + "|" + std::to_string(mtime_ns(st)) +
-                              "|" + std::to_string(m) + (settings().mass_weighted ? "|mass" : "") + "|" +
-                              std::to_string(o->velocity_factor("velocity"));
-        file = cache_dir() + "/vmax/" + sha1_hex(k.data(), k.size()).substr(0, 20) + ".txt";
-        std::ifstream f(file);
-        double v = 0;
-        if (f >> v && std::isfinite(v) && v >= 0) return v;
-    }
+    const std::string file = vmax_file(o, flow_source(o, at_most));
+    if (const auto v = kept_vmax(file)) return *v;
     const double v = flow_grid(o, prog, at_most)->vmax;
-    if (!file.empty() && std::isfinite(v)) {
-        std::error_code ec;
-        fs::create_directories(fs::path(file).parent_path(), ec);
-        const std::string tmp = file + "." + std::to_string(::getpid()) + ".tmp";
-        {
-            std::ofstream f(tmp, std::ios::trunc);
-            f.precision(17);
-            f << v << "\n";
-        }
-        fs::rename(tmp, file, ec);
-        if (ec) fs::remove(tmp, ec);
-    }
+    keep_vmax(file, v);
     return v;
 }
 
@@ -979,11 +1161,12 @@ Flow::Flow(const std::vector<std::shared_ptr<const OutputSet>>& outs, const std:
 
 namespace {
 // a mapped grid whose disk stopped answering read zeros: the lines are not to be trusted
-void check_lost(const std::shared_ptr<const FlowGrid>& g) {
+void check_lost(const FlowGrid* g) {
     if (g && g->lost())
         throw std::runtime_error("the velocity grid (" + g->source +
                                  ")'s disk stopped answering while the lines were carried (unplugged?)");
 }
+void check_lost(const std::shared_ptr<const FlowGrid>& g) { check_lost(g.get()); }
 }  // namespace
 
 void Flow::ensure(double a0, double a1) const {
@@ -1056,7 +1239,7 @@ std::vector<double> Flow::steps(double a0, double a1) const {
 }
 
 std::vector<double> Flow::advance(const std::vector<double>& x, double from, double to,
-                                  std::vector<char>* alive) const {
+                                  std::vector<char>* alive, const std::atomic<bool>* cancel) const {
     ensure(from, to);
     const double da = to - from, h = 0.5 * da;
     // rate() at one point: the grids either side of the time and their weights
@@ -1093,12 +1276,39 @@ std::vector<double> Flow::advance(const std::vector<double>& x, double from, dou
     const At first = rate_at(from), middle = rate_at(from + 0.5 * da);
     std::vector<double> nx(x.size());
     const int64_t points = int64_t(x.size()) / d;
+    // (grids read as the lines need them: the cells round all the points first, then those round the points half way)
+    auto prepare = [&](const At& r, const std::vector<double>& at) {
+        for (const FlowGrid* g : {r.g0, r.g1}) {
+            if (!g || !g->fetches()) continue;
+            g->prepare(at.data(), points, cancel);
+            if (cancel && cancel->load()) throw Cancelled();
+            check_lost(g);                          // (before its pages are touched)
+        }
+    };
+    auto fetches = [](const At& r) { return (r.g0 && r.g0->fetches()) || (r.g1 && r.g1->fetches()); };
+    const bool two = fetches(first) || fetches(middle);
+    std::vector<double> half(two ? x.size() : 0);
+    if (two) {
+        prepare(first, x);
+#pragma omp parallel for schedule(static) if (points >= 128)
+        for (int64_t p = 0; p < points; p++) {
+            const double* xp = x.data() + p * d;
+            double k1[3];
+            first(xp, d, k1);
+            for (int q = 0; q < d; q++) half[size_t(p * d + q)] = xp[q] + h * k1[q];
+        }
+        prepare(middle, half);
+    }
 #pragma omp parallel for schedule(static) if (points >= 128)
     for (int64_t p = 0; p < points; p++) {
         const double* xp = x.data() + p * d;
         double mid[3], k1[3], k2[3];
-        first(xp, d, k1);
-        for (int q = 0; q < d; q++) mid[q] = xp[q] + h * k1[q];
+        if (two) {
+            for (int q = 0; q < d; q++) mid[q] = half[size_t(p * d + q)];
+        } else {
+            first(xp, d, k1);
+            for (int q = 0; q < d; q++) mid[q] = xp[q] + h * k1[q];
+        }
         middle(mid, d, k2);
         for (int q = 0; q < d; q++) nx[size_t(p * d + q)] = xp[q] + da * k2[q];
     }
@@ -1131,8 +1341,8 @@ Paths path_lines(const Flow& flow, const std::vector<double>& seeds, double a_se
     std::vector<char> alive(size_t(k), 1);
     std::vector<std::vector<double>> out{x};
     for (int64_t s = 0; s + 1 < L; s++) {
-        if (s % 50 == 0) check(prog);
-        x = flow.advance(x, st[s], st[s + 1], &alive);
+        check(prog);
+        x = flow.advance(x, st[s], st[s + 1], &alive, prog ? &prog->cancel : nullptr);
         if (rec.count(s + 1)) out.push_back(x);
     }
     Paths p;
@@ -1166,7 +1376,7 @@ Paths streak_lines(const Flow& flow, const std::vector<double>& seeds, double a_
         }
     std::vector<char> alive(size_t(k * R), 1);
     for (size_t s = 0; s + 1 < st.size(); s++) {
-        if (s % 50 == 0) check(prog);
+        check(prog);
         std::vector<int64_t> idx;
         for (int64_t i = 0; i < k * R; i++)
             if (born[i] <= st[s] + 1e-12) idx.push_back(i);
@@ -1177,7 +1387,7 @@ Paths streak_lines(const Flow& flow, const std::vector<double>& seeds, double a_
             for (int q = 0; q < d; q++) xm[j * d + q] = x[idx[j] * d + q];
             al[j] = alive[idx[j]];
         }
-        const auto nx = flow.advance(xm, st[s], st[s + 1], &al);
+        const auto nx = flow.advance(xm, st[s], st[s + 1], &al, prog ? &prog->cancel : nullptr);
         for (size_t j = 0; j < idx.size(); j++) {
             for (int q = 0; q < d; q++) x[idx[j] * d + q] = nx[j * d + q];
             alive[idx[j]] = al[j];
@@ -1926,7 +2136,7 @@ Result compute(const Request& req) {
     const auto& o = req.output;
     if (req.mode == "stream") {
         say(prog, "reading the velocity (" + level_words(o, req.resolution) + ")");
-        const auto g = flow_grid(o, prog, req.resolution);
+        const auto g = flow_slice(o, req.axis, req.position, prog, req.resolution);
         check(prog);
         Streamlines sl = even_streamlines(*g, req.axis, req.position, req.rest, req.lo, req.hi, req.count);
         check_lost(g);
@@ -1973,15 +2183,16 @@ Result compute(const Request& req) {
             const int64_t N = req.resolution;
             const size_t ns = run.size();
             // every snapshot held at once while they fit in a third of the RAM; else two at a time, read as the
-            // lines are carried (a 1024^3 velocity grid is 12.9 GB)
+            // lines are carried (a 1024^3 velocity grid is 12.9 GB). A grid read only where the lines pass holds none
             int64_t all = 0, two = 0;
             std::vector<int64_t> each;
-            for (const auto& b : run) each.push_back(flow_grid_bytes(b, N)), all += each.back();
+            for (const auto& b : run) each.push_back(flow_in_place(b, N) ? 0 : flow_grid_bytes(b, N)), all += each.back();
             std::sort(each.rbegin(), each.rend());
             two = each[0] + (each.size() > 1 ? each[1] : 0);
             double ram = physical_memory_bytes();
             if (!(ram > 0)) ram = double(int64_t(16) << 30);
-            const bool lazy = double(all) > (settings().hold_bytes > 0 ? double(settings().hold_bytes) : ram / 3);
+            const double most = settings().hold_bytes > 0 ? double(settings().hold_bytes) : ram / 3;
+            bool lazy = double(all) > most;
             if (lazy && double(two) > 0.6 * ram)
                 throw std::invalid_argument(fmt_gb(two) + " for two snapshots' velocity at " + level_words(o, N) +
                                             " is more than this machine's memory allows (" + fmt_gb(int64_t(ram)) +
@@ -1994,12 +2205,20 @@ Result compute(const Request& req) {
                 if (std::fabs(1.0 / (1.0 + *b->redshift) - a_now) < std::fabs(1.0 / (1.0 + *seed_out->redshift) - a_now))
                     seed_out = b;
             if (!lazy) {
-                for (size_t i = 0; i < ns; i++) {
+                double held = 0;
+                for (size_t i = 0; i < ns && !lazy; i++) {
                     say(prog, "reading the velocity at z = " + fixed2(*run[i]->redshift) + " (" + std::to_string(i + 1) +
                                   " of " + std::to_string(ns) + ", " + level_words(run[i], N) + ")");
                     grids.push_back(flow_grid(run[i], prog, N));
+                    grids.back()->forget();
+                    held += double(grids.back()->held_bytes());
                     check(prog);
+                    // (a grid that could not be used off its file after all: held in memory, too many of them)
+                    lazy = held > most && held > double(all);
                 }
+                if (lazy) grids.clear();
+            }
+            if (!lazy) {
                 flow_p = std::make_unique<Flow>(grids, cosmology(*o));
                 // the snapshot the seeds sit in: the one shown
                 seed_grid = grids[0];
@@ -2031,6 +2250,7 @@ Result compute(const Request& req) {
                                                                   " of " + std::to_string(ns) + ", " +
                                                                   level_words(b, N) + ", two held at a time)");
                                                     auto g = flow_grid(b, prog, N);
+                                                    g->forget();
                                                     check(prog);
                                                     return g;
                                                 });

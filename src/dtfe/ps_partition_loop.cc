@@ -18,6 +18,8 @@ struct PSPrepared
     bool skipped = false, cacheOnly = false, emptyPartition = true;
     User_options opt;
     vector<Particle_data> part;
+    bool flat = false;           // without CGAL's structures (dtfe/ps_flat_select.cc): its particles are selected in the deposit
+    vector<Particle_data> mine;  // ... from these, with the particles on disk
     std::shared_ptr<void> pre;   // the look-ahead's tessellation (psPrebuildTessellation); none: built in the deposit
     double seconds = 0.;         // the look-ahead's build time
 };

@@ -220,16 +220,15 @@ def nearest(pos, rows, centre, R):
 
 
 def tidal(pos, smooth=3.0):
-    """The tidal tensor's eigenvalues (descending) at the halo cells, by numpy FFTs as tidal_at forms them."""
-    delta = (SIM.rho - np.float32(1.0)).astype(np.float64)
+    """The tidal tensor's eigenvalues (descending) at the halo cells, by numpy FFTs in double."""
+    delta = SIM.rho.astype(np.float64) - 1.0
     cell = BOX / N
     k1 = 2 * np.pi * np.fft.fftfreq(N, d=cell)
     kx, ky, kz = np.meshgrid(k1, k1, k1, indexing="ij")
     k2 = kx ** 2 + ky ** 2 + kz ** 2
     with np.errstate(divide="ignore", invalid="ignore"):
         fac = np.where(k2 > 0, -np.exp(-0.5 * k2 * smooth * smooth) / k2, 0.0)
-    phi = np.fft.ifftn(np.fft.fftn(delta) * fac).real.astype(np.float32)
-    P = np.fft.fftn(phi.astype(np.float64))
+    P = np.fft.fftn(delta) * fac
     c = np.minimum(N - 1, np.floor(np.mod(pos / BOX, 1.0) * N).astype(int))
     ks = (kx, ky, kz)
     Hm = np.zeros((len(pos), 3, 3))
@@ -387,7 +386,7 @@ def t_default():
     close("r / R_v", t["halo_x"], x, rel=1e-6)
     assert (x < 1).sum() > 3 and (x > 1).sum() > 3, np.sort(x)
     ev = tidal(t["halo_pos_mpc"].astype(np.float64))
-    close("tidal eigenvalues", t["tidal_eigenvalues"], ev, rel=1e-4, atol=1e-6)
+    close("tidal eigenvalues", t["tidal_eigenvalues"], ev, rel=1e-9, atol=1e-12)
     web = (ev > 0).sum(axis=1)
     clear = np.all(np.abs(ev) > 1e-4, axis=1)
     same("web class", t["web_class"][clear], web[clear])

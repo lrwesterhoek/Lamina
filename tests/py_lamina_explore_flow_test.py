@@ -107,11 +107,11 @@ def build(tmp):
     return root, [str(c1), str(c2)]
 
 
-def lamina(args, reqs):
+def lamina(args, reqs, **env):
     if not LAMINA.is_file():
         raise Skip(f"{LAMINA} not built")
     p = subprocess.run([str(LAMINA), "explore", *args], input=json.dumps(reqs), capture_output=True, text=True,
-                       timeout=900)
+                       timeout=900, env=dict(os.environ, **env))
     assert p.returncode == 0, p.stderr[-2000:]
     return json.loads(p.stdout)
 
@@ -494,6 +494,32 @@ def t_resolution():
            f"{full['grids'][0]}"
 
 
+def t_in_place():
+    """A resolution above the quick one, grids at their own cells: the velocity files are read only where the lines pass
+    (block_reader.h) and streamlines take the two planes round their slice; every line equals the ones off the whole
+    files, the first time (the fastest speeds found) as well as later (kept)."""
+    rng = np.random.default_rng(43)
+    cache = TMP / "in_place_cache"
+    small = dict(flow_n=8, resolution=32, cache_dir=str(cache))
+    reqs = [dict(r, **small) for _ in range(3) for r in compute_requests(rng, ("stream", "path", "streak"))]
+    reqs = [r for r in reqs if r["mode"] == "stream" or r["other"]]
+    whole = lamina(ARGS, reqs, LAMINA_NO_BLOCK_READS="1")
+    shutil.rmtree(cache, ignore_errors=True)
+    first = lamina(ARGS, reqs)
+    kept = sorted(cache.glob("vmax/*.txt"))
+    assert kept, "the fastest speeds were not kept"
+    again = lamina(ARGS, reqs)
+    copied = lamina(ARGS, reqs, LAMINA_NO_MMAP="1")
+    lines = 0
+    for r, w, *others in zip(reqs, whole, first, again, copied):
+        assert "error" not in w, (r, w["error"])
+        for g in others:
+            assert g == w, (r, {k for k in w if g.get(k) != w[k]})
+        lines += len(w["lines"])
+    modes = {m: sum(r["mode"] == m for r in reqs) for m in ("stream", "path", "streak")}
+    return f"{lines} lines of {modes} requests identical read in parts, whole and without a mapping"
+
+
 # ---------------------------------------------------------------------- particle paths (matched by ID)
 P_H, P_OM, P_OL, P_BOX = 0.6774, 0.3089, 0.6911, 35000.0       # the merged files' h-free kpc box
 
@@ -679,6 +705,7 @@ def main():
     check("evenly spaced streamlines: follow the flow, keep apart, fill the window, close around a vortex", t_even_streamlines)
     check("path lines and streaklines with seeds and the flow grid by mass, offsets from the slice", t_paths_mass)
     check("the flow resolution: two snapshots at a time = all held; resolution above flow_n", t_resolution)
+    check("a grid at its own cells above the quick resolution, read only where the lines pass", t_in_place)
     check("particle paths: the slab's particles matched by ID through the snapshot files, Hermite curves in a", t_particles)
     raise SystemExit(summary())
 

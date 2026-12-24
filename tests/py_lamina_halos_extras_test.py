@@ -106,20 +106,20 @@ def smoothed(rho, radius):
     from scipy import ndimage
     if radius <= 0:
         return rho.astype(np.float64)
-    return ndimage.gaussian_filter(rho.astype(np.float64), radius / (BOX / N), mode="wrap")
+    return ndimage.gaussian_filter(rho.astype(np.float64), radius / (BOX / rho.shape[0]), mode="wrap")
 
 
 def tidal(rho, pos, smooth):
-    delta = (rho - np.float32(1.0)).astype(np.float64)
-    cell = BOX / N
-    k1 = 2 * np.pi * np.fft.fftfreq(N, d=cell)
+    n = rho.shape[0]
+    delta = rho.astype(np.float64) - 1.0
+    cell = BOX / n
+    k1 = 2 * np.pi * np.fft.fftfreq(n, d=cell)
     kx, ky, kz = np.meshgrid(k1, k1, k1, indexing="ij")
     k2 = kx ** 2 + ky ** 2 + kz ** 2
     with np.errstate(divide="ignore", invalid="ignore"):
         fac = np.where(k2 > 0, -np.exp(-0.5 * k2 * smooth * smooth) / k2, 0.0)
-    phi = np.fft.ifftn(np.fft.fftn(delta) * fac).real.astype(np.float32)
-    P = np.fft.fftn(phi.astype(np.float64))
-    c = np.minimum(N - 1, np.floor(np.mod(pos / BOX, 1.0) * N).astype(int))
+    P = np.fft.fftn(delta) * fac
+    c = np.minimum(n - 1, np.floor(np.mod(pos / BOX, 1.0) * n).astype(int))
     ks = (kx, ky, kz)
     Hm = np.zeros((len(pos), 3, 3))
     for a in range(3):
@@ -244,9 +244,9 @@ def check_extras(t, radii=(0.0, 2.0, 5.0), smooth=3.0, keep_volume=False, tol=1e
             p = grid_pos(t, pos[i:i + 1])
             f = p[0] / BOX
             want = [sample_periodic(smoothed(rho, r), f) for r in radii]
-            close(f"env_smooth {w} {s}", t[pre + "env_smooth"][i], want, rel=1e-5)
+            close(f"env_smooth {w} {s}", t[pre + "env_smooth"][i], want, rel=1e-7)      # (stored in float32)
             ev, vec = tidal(rho, p, smooth)
-            close(f"tidal eigenvalues {w} {s}", t[pre + "tidal_eigenvalues"][i], ev[0], rel=1e-4, atol=1e-6)
+            close(f"tidal eigenvalues {w} {s}", t[pre + "tidal_eigenvalues"][i], ev[0], rel=1e-9, atol=1e-12)
             ax = t[pre + "tidal_axes"][i]
             gaps = np.abs(np.diff(ev[0]))
             for k in range(3):
@@ -526,7 +526,7 @@ def t_evolution():
                 continue
             p = grid_pos(t, tp[q:q + 1])
             want = [sample_periodic(smoothed(GRIDS[sn], r), p[0] / BOX) for r in (0.0, 2.0, 5.0)]
-            close(f"tree env {w} {q}", t[pre + "tree_env_smooth"][q], want, rel=1e-5)
+            close(f"tree env {w} {q}", t[pre + "tree_env_smooth"][q], want, rel=1e-7)
             ev, _ = tidal(GRIDS[sn], p, 3.0)
             if np.all(np.abs(ev[0]) > 1e-4):
                 assert t[pre + "tree_web_class"][q] == int((ev[0] > 0).sum())
@@ -556,6 +556,54 @@ def t_evolution():
             assert q == 0, (w, keys)
         assert "halo0_sr_b_over_a" not in c
         same(f"positions {w}", c[pre + "pos_ckpc_h"], t[pre + "pos_ckpc_h"])
+
+
+def t_grids():
+    """The additions on other grids of the same density: physical units, float64, blocks averaged for a small memory, a
+    tidal filter that reaches the grid's Nyquist mode (the whole transform), a kernel wider than the box."""
+    sd = SIM.sim / f"snapdir_{hsim.SNAP:03d}"
+    import h5py
+    with h5py.File(sd / f"combined_{hsim.SNAP:03d}.hdf5", "r+") as f:
+        f["Header"].attrs["MassTable"] = np.array([0, 50.0, 0, 0, 0, 0])
+    rho_bar = 50.0 * len(SIM.particles) / BOX ** 3         # the snapshot header's, far enough from rho / rho_bar's 1
+    phys = (SIM.rho * np.float32(rho_bar)).astype(np.float32)
+    phys.tofile(sd / "phys.a_den")
+    wide = SIM.rho.astype(np.float64) * (1 + 1e-9)
+    wide.tofile(sd / "wide.a_den")
+    blocks = lambda k: SIM.rho.astype(np.float64).reshape(N // k, k, N // k, k, N // k, k).mean((1, 3, 5)).astype(np.float32)
+    runs = (("phys", ("--prefix", "phys"), None, phys / np.float32(rho_bar), phys / np.float32(rho_bar), 3.0, 1),
+            ("wide", ("--prefix", "wide"), None, wide.astype(np.float32), wide.astype(np.float32), 3.0, 1),
+            ("blocks", (), "4.001", blocks(2), blocks(2), 4.0, 2), ("blocks2", (), "4.0006", blocks(2), blocks(4), 7.0, 4),
+            ("nyquist", (), None, SIM.rho, SIM.rho, 2.0, 1))
+    for name, args, free, g_smooth, g_tidal, smooth, k in runs:
+        out = TMP / f"grid_{name}.h5"
+        if free:
+            os.environ["LAMINA_FREE_GB"] = free
+        try:
+            lamina("-o", out, "--n-halos", "4", "--env-smooth", "3", "9", "--tidal-smooth", smooth, *args)
+        finally:
+            os.environ.pop("LAMINA_FREE_GB", None)
+        t = read_table(out)
+        at = [int(s) for s in t["extras_sampled_snaps"]].index(hsim.SNAP)
+        assert t["extras_coarsen"][at] == k, (name, t["extras_coarsen"])
+        maps = [smoothed(g_smooth, r) for r in (3.0, 9.0)]
+        for w in range(4):
+            p = grid_pos(t, t[f"halo{w}_pos_ckpc_h"][:1])
+            close(f"{name}: env_smooth {w}", t[f"halo{w}_env_smooth"][0], [sample_periodic(g, p[0] / BOX) for g in maps], rel=1e-7)
+            ev, _ = tidal(g_tidal, p, smooth)
+            close(f"{name}: tidal eigenvalues {w}", t[f"halo{w}_tidal_eigenvalues"][0], ev[0], rel=1e-7, atol=1e-9)
+    with h5py.File(sd / f"combined_{hsim.SNAP:03d}.hdf5", "r+") as f:
+        f["Header"].attrs["MassTable"] = np.array([0, 1.0, 0, 0, 0, 0])
+
+
+def t_threads():
+    """The same file whatever the number of threads, with every k-th particle and satellites of one group too."""
+    ids = [int(i) for i in np.argsort(SIM.S["SubhaloLen"])[::-1][:6]]
+    for args in (("--n-halos", "6"), ("--max-particles", "1500", "--shape-weight", "reduced", "--shape-keep", "volume", "--subhalos", *ids)):
+        files = [TMP / f"threads{n}.h5" for n in (1, 4)]
+        for n, f in zip((1, 4), files):
+            lamina("-o", f, "--threads", n, *ALL, "--shape-radii", "0.3", "1", "--images", "24", "--tree", *args)
+        assert files[0].read_bytes() == files[1].read_bytes(), args
 
 
 def t_refusals():
@@ -601,6 +649,8 @@ check("--env-smooth, --tidal-smooth, --voids, --shape-iterative on the n most ma
 check("a satellite's iterative shape by the reduced tensor with the volume kept, one smoothing radius", t_options)
 check("--shape-radii, --images (frame, shadows, directions) and --tree (layout, environment at the nodes, cap)",
       t_evolution)
+check("the additions on grids in physical units, in float64, averaged over blocks and by the whole transform", t_grids)
+check("the same file at 1 and 4 threads", t_threads)
 check("bad arguments refused", t_refusals)
 check("plot_halo_tracking.py draws the environment along the branch and the evolution figures", t_script)
 raise SystemExit(summary())

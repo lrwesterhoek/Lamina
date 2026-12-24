@@ -10,6 +10,11 @@
 #   E6  stream counts above the cap (65535; lowered to 1 here) are stored capped and kept exactly in streams.u16.over:
 #       an exact stack's slices, rows and columns (also from the column copy) read the full grid's counts, and a point
 #       stack's read the counts of an uncapped run
+#   E7  one sweep of the box (the default for density, streams and caustic; E1-E6 name a '--slices-per-run', so they check
+#       the window runs) equals the full exact grid along z, x and y and in a sub-window, densities to float rounding and
+#       the counts and classes exactly; stopped after 7 slices and resumed, on one thread, or with other planes and
+#       partitions held it gives the same stack; counts above the cap go to the overflow file; a field it does not make,
+#       '--window-runs' and too little memory take the window runs
 # Usage: tests/pointeval_stack_check.sh [--no-build]
 
 set -euo pipefail
@@ -110,6 +115,40 @@ set -e
 die_on_failed_run "$rc6" "${TMP}/E6.log" "lamina stack"
 die_on_failed_run "$rc6q" "${TMP}/E6q.log" "lamina stack"
 agrep "E6 the log says how many counts went to the overflow file" "above 1 .exact in the .over file" "${TMP}/E6.log"
+echo ">> E7: exact stacks in one sweep"
+sweep() {  # $1 = name, rest = options and environment settings (NAME=value first)
+    local name="$1" env=(); shift
+    while [[ "${1:-}" == *=* && "$1" != -* ]]; do env+=("$1"); shift; done
+    set +e
+    env ${env[@]+"${env[@]}"} "${TOOL[@]}" --method exact "$@" -o "${TMP}/${name}" > "${TMP}/${name}.log" 2>&1
+    local rc=$?
+    set -e
+    die_on_failed_run "$rc" "${TMP}/${name}.log" "lamina stack"
+}
+SW="one PS-DTFE run for"
+sweep V --nu 64 --slices 32
+agrep "E7 the default is one sweep" "${SW} 32 slices" "${TMP}/V.log"
+sweep Vr --nu 64 --slices 32 --max-slices 7
+sweep Vr --nu 64 --slices 32
+agrep "E7 the second invocation sweeps the 25 slices left" "${SW} 25 slices" "${TMP}/Vr.log"
+sweep Vt OMP_NUM_THREADS=1 --nu 64 --slices 32
+sweep Vp LAMINA_STACK_PLANES=16 LAMINA_STACK_PARTITIONS=3 --nu 64 --slices 32
+sweep Vx --axis x --nu 64 --slices 32
+sweep Vy --axis y --nu 32 --slices 32 --window 50 100 25 75 --range 25 75
+sweep Vc LAMINA_STACK_STREAMS_CAP=1 --nu 64 --slices 32 --fields density streams
+agrep "E7 the log says how many counts went to the overflow file" "above 1 .exact in the .over file" "${TMP}/Vc.log"
+sweep Vw --nu 64 --slices 32 --window-runs --max-slices 2
+sweep Vm LAMINA_MEM_BUDGET_GB=0.01 --nu 64 --slices 32
+sweep Vq LAMINA_MEM_BUDGET_GB=0.001 --nu 64 --slices 32 --max-slices 1
+why="it would take"   # (the sweep is of the single-precision programs: the double ones always leave the stack to the window runs)
+[ "${LAMINA_TEST_PRECISION:-single}" != double ] || why="the options leave the sweep no way"
+agrep "E7 with too little memory the window runs make the stack" "the sweep cannot make this stack: ${why}" "${TMP}/Vm.log"
+agrep "E7 ... and where it does not even hold the particles they are not read" "the sweep cannot make this stack: it keeps all the particles" "${TMP}/Vq.log"
+check_ok "E7 --window-runs makes no sweep, nor do other fields" \
+    "$(! has "${TMP}/Vw.log" "${SW}" && ! has "${TMP}/E1a.log" "${SW}" && echo 1 || echo 0)"
+ref "${TMP}/refx" "32 64 64" --field density_a --ps-caustics
+ref "${TMP}/refy" "64 64 64" --field density_a --ps-caustics
+
 check_ok "E4 a window that does not tile the box is refused" "$([ "$rc4" -ne 0 ] && has "${TMP}/E4.log" "do not tile the box" && echo 1 || echo 0)"
 check_ok "E5 the point method refuses the exact stack's folder (exit 3)" "$([ "$rc5" -eq 3 ] && has "${TMP}/E5.log" "method: the folder has 'exact'" && echo 1 || echo 0)"
 check_ok "E5 a sidecar without 'method' goes on as a point stack" "$([ "$rcp2" -eq 0 ] && has "${TMP}/P2.log" "2/32 slices written" && echo 1 || echo 0)"
@@ -183,6 +222,43 @@ ok(f"E6 point: stored counts capped at 1, the {0 if qo is None else qo[0].size} 
    and all(np.array_equal(Q.slice("streams", k), P.slice("streams", k)) for k in range(2)))
 ok("E6 a stack without an overflow file reads its streams as stored (uint16)", E.overflow() is None
    and E.slice("streams", 0).dtype == np.uint16)
+def close(label, name, w, streams, cls):          # a sweep's stack against a full grid's cells
+    s = PointStack(tmp / name)
+    d = np.asarray(s.array("density"), dtype=np.float64)
+    err = float((np.abs(d - w) / np.maximum(w, 1e-3)).max())
+    n = int((np.asarray(s.array("streams")) != np.minimum(np.rint(streams), 65535)).sum())
+    c = int((np.asarray(s.array("caustic")) != (np.rint(cls).astype(np.int64) & 0xFF)).sum())
+    ok(f"E7 {label}: the full exact grid's cells (densities within {err:.1e}, {n} counts and {c} classes differ)",
+       s.complete and err < 1e-6 and n == 0 and c == 0)
+def same(label, a, b, names=("density", "streams", "caustic")):
+    a, b = PointStack(tmp / a), PointStack(tmp / b)
+    ok(f"E7 {label}", a.complete and b.complete and all(np.array_equal(a.array(n), b.array(n)) for n in names))
+close("along z", "V", want["density"], zyx(grid("ref", "a_streams", sh)), zyx(grid("ref", "causticClass", sh)))
+xs = (32, 64, 64)
+swap = lambda g: np.transpose(g, (0, 2, 1))                                                  # w = x, v = z, u = y
+close("along x", "Vx", *(swap(grid("refx", n, xs)) for n in ("a_den", "a_streams", "causticClass")))
+def ysub(g):                                                         # w = y 25..75 in 32 slices, the window's axes u, v
+    s = PointStack(tmp / "Vy")
+    u, v = s.side["u_axis"], s.side["v_axis"]
+    lo = {"u": 32, "v": 16}
+    cut = {u: slice(lo["u"], lo["u"] + 32), v: slice(lo["v"], lo["v"] + 32), "y": slice(16, 48)}
+    b = g[cut["x"], cut["y"], cut["z"]]
+    return np.transpose(b, (1, 2, 0) if u == "x" else (1, 0, 2))
+yall = [grid("refy", n, (64, 64, 64)) for n in ("a_den", "a_streams", "causticClass")]
+close("a window along y", "Vy", *(ysub(g) for g in yall))
+same("stopped and resumed: the same bytes", "V", "Vr")
+same("on one thread: the same bytes", "V", "Vt")
+p, q = np.asarray(PointStack(tmp / "V").array("density"), float), np.asarray(PointStack(tmp / "Vp").array("density"), float)
+ok("E7 with 16 planes and 27 partitions: the same to float rounding", np.allclose(p, q, rtol=3e-7, atol=0))
+same("... and the same counts and classes", "V", "Vp", ("streams", "caustic"))
+Vc = PointStack(tmp / "Vc")
+ok(f"E7 counts capped at 1, {Vc.overflow()[0].size} larger ones in the overflow file", Vc.complete
+   and np.asarray(Vc.array("streams")).max() == 1 and all(np.array_equal(Vc.slice("streams", k), true[k]) for k in range(32)))
+ok("E7 a sweep without larger counts leaves no overflow file", not (tmp / "V" / "streams.u16.over").exists())
+Vm = PointStack(tmp / "Vm")
+ok("E7 the stack made with too little memory is the window runs'", Vm.complete
+   and np.allclose(np.asarray(Vm.array("density"), float), np.asarray(E.array("density"), float), rtol=5e-7, atol=0)   # (other runs)
+   and np.array_equal(np.asarray(Vm.array("streams")), np.asarray(E.array("streams"))))
 sys.exit(1 if fails else 0)
 PY
 rc=$?

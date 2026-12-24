@@ -156,6 +156,16 @@ inline void gauss_block(const float* const* rows, const float* w, int R, int64_t
     for (int q = 0; q < kN; q++) s[q] += c * load(a + q * kF);
     std::memcpy(out, s, sizeof s);
 }
+template <int kN>
+inline void pair_block(const float* const* lo, const float* const* hi, const float* w, int R, int64_t t, float* out) {
+    VF s[kN] = {};
+    for (int m = R - 1; m >= 0; m--) {
+        const float *a = lo[m] + t, *b = hi[m] + t;
+        const VF c = VF{} + w[m];
+        for (int q = 0; q < kN; q++) s[q] += c * (load(a + q * kF) + load(b + q * kF));
+    }
+    std::memcpy(out, s, sizeof s);
+}
 }  // namespace
 
 void gauss_rows(const float* const* rows, const float* w, int R, int64_t n, int64_t count, float* out, int64_t ostride) {
@@ -170,6 +180,17 @@ void gauss_rows(const float* const* rows, const float* w, int R, int64_t n, int6
             for (int m = R; m > 0; m--) s += w[m] * (rows[j + R - m][t] + rows[j + R + m][t]);
             out[j * ostride + t] = s + w[0] * rows[j + R][t];
         }
+}
+
+void pair_rows(const float* const* lo, const float* const* hi, const float* w, int R, int64_t count, float* out) {
+    int64_t t = 0;
+    for (; t + kA * kF <= count; t += kA * kF) pair_block<kA>(lo, hi, w, R, t, out + t);
+    for (; t + kF <= count; t += kF) pair_block<1>(lo, hi, w, R, t, out + t);
+    for (; t < count; t++) {
+        float s = 0;
+        for (int m = R - 1; m >= 0; m--) s += w[m] * (lo[m][t] + hi[m][t]);
+        out[t] = s;
+    }
 }
 
 }  // namespace lamina

@@ -1130,6 +1130,82 @@ def t_lines_follow():
     return f"{len(got)} maps and their lines equal"
 
 
+AFRESH = {"LAMINA_NO_RECOLOUR": "1", "LAMINA_NO_MAP_AGAIN": "1", "LAMINA_NO_GRID_MEMO": "1", "LAMINA_NO_STROKE_THREAD": "1"}
+
+
+def same_picture(x, y):
+    """The same picture but for the edges of a label's letters, which Qt draws a little differently from run to run (a
+    few pixels, by up to 32 of 255 levels)."""
+    if x.shape != y.shape:
+        return False
+    d = np.abs(x - y).max(-1)
+    return d.max() <= 64 and (d > 8).sum() <= 40
+
+
+def grabbed(st, env, tag):
+    """The steps run, a picture of the map's part of the window after each: (the dumps, the pictures)."""
+    from PIL import Image
+    out = TMP / f"grabs_{tag}"
+    out.mkdir(exist_ok=True)
+    all_steps = []
+    for i, x in enumerate(st):
+        all_steps += [x, {"grab": str(out / f"{i:02d}.png")}]
+    dumps = [d for d in steps(*all_steps, env=env) if "outputs" in d]
+    pics = [np.asarray(Image.open(out / f"{i:02d}.png").convert("RGB")).astype(int) for i in range(len(st))]
+    # (not the left panel, nor the status line below: it tells what is loaded ahead)
+    return dumps, [p[:-24, 470:] for p in pics]
+
+
+def t_recoloured_ahead():
+    """New colours, clip, scale and contour lines over a map whose neighbours were made ahead: those planes are drawn
+    again from their values, and every map stepped to is the one made afresh."""
+    st = [{"tab": 5}, {"set": {"field": "velocity", "axis": 0, "index": 5, "smooth": 1.0}}, {"sleep": 1500}]
+    for change in ({"cmap": "magma"}, {"contours": True}, {"clip": 2.0}, {"log": True}, {"range_mode": "slice"},
+                   {"detail": 6}):
+        st += [{"set": change, "dump": True}, {"key": "Right", "dump": True}, {"sleep": 700}, {"key": "Left", "dump": True}]
+    quiet = {"LAMINA_NO_PRELOAD": "1"}
+    got, a = grabbed(st, quiet, "kept")
+    want, b = grabbed(st, {**quiet, **AFRESH, "LAMINA_NO_GRID_AHEAD": "1"}, "afresh")
+    assert len(got) == len(want) == 18, (len(got), len(want))
+    for g, w in zip(got, want):
+        assert g["map"] == w["map"], [k for k in w["map"] if g["map"].get(k) != w["map"][k]]
+    diff = [i for i, (x, y) in enumerate(zip(a, b)) if not same_picture(x, y)]
+    assert not diff, f"pictures differ after steps {[st[i] for i in diff]}"
+    redone = got[-1]["hires"]["ahead"]["redone"]
+    assert redone > 0 and want[-1]["hires"]["ahead"]["redone"] == 0, (redone, want[-1]["hires"]["ahead"])
+    return f"{len(got)} maps, {len(a)} pictures equal; {redone} planes made ahead drawn again"
+
+
+def t_grid_kept():
+    """The figure grid keeps what its panels were made from: a change makes again only what depends on it, and every
+    picture is the one with all the panels made afresh; its lines are stroked per panel, also for another window size."""
+    st = [{"tab": 5}, {"set": {"field": "density", "contours": True, "grid_layout": "2x2"}}, {"press": "grid_fill_f"},
+          {"set": {"grid_toggle": True}, "dump": True}]
+    moves = [{"grid_shared": False}, {"cmap": "magma"}, {"contours": False}, {"contours": True}, {"index": 4},
+             {"index": 5}, {"index": 4}, {"clip": 2.0}, {"smooth": 2.0}, {"grid_merge": True}, {"grid_merge": False},
+             {"detail": 6}, {"grid_shared": True}, {"smooth": 0.0}, {"grid_zoom": True}, {"cmap": "viridis"},
+             {"grid_zoom": False}, {"grid_toggle": False}, {"grid_toggle": True}]
+    st += [{"set": m, "dump": True} for m in moves] + [{"window": [1180, 900]}, {"key": "Right", "dump": True}]
+    quiet = {"LAMINA_NO_PRELOAD": "1", "LAMINA_NO_GRID_AHEAD": "1", "LAMINA_GPU_SUMS": "never"}
+    got, a = grabbed(st, quiet, "grid_kept")
+    want, b = grabbed(st, {**quiet, **AFRESH, "LAMINA_NO_QUICK_LINES": "1"}, "grid_afresh")
+    assert len(got) == len(want) == len(moves) + 2, (len(got), len(want))
+    traced, before = {}, {}
+    for m, g, w in zip([{}, *moves, {}], got, want):
+        g, w = g["grid"], w["grid"]
+        k = json.dumps(m)
+        traced[k], before[k] = g.pop("traced", None), w.pop("traced", None)
+        assert g == w, (m, [q for q in w if g.get(q) != w[q]])
+    diff = [i for i, (x, y) in enumerate(zip(a, b)) if not same_picture(x, y)]
+    assert not diff, f"pictures differ after steps {[st[i] for i in diff]}"
+    for m in ({"cmap": "magma"}, {"contours": True}, {"grid_merge": False}, {"grid_toggle": True}):
+        k = json.dumps(m)
+        assert traced[k] == 0 and before[k] > 0, (m, traced[k], before[k])
+    assert sum(filter(None, traced.values())) < sum(filter(None, before.values())) / 2, (traced, before)
+    return f"{len(a)} pictures equal; lines followed in {sum(filter(None, traced.values()))} panels, afresh in " \
+           f"{sum(filter(None, before.values()))}"
+
+
 check("the tab opens on the latest run's density, its plane and its whole-cube colours", t_open)
 check("Explore's state remembered across sessions (explore.py state / restore_state)", t_state)
 check("the left panel: one width on every tab, dragged once for all, nothing cut off at its narrowest", t_left_panel)
@@ -1163,5 +1239,7 @@ check("a z-plane of a grid not in memory previewed from its coarse copy, then th
 check("a job's start lets go of Explore's caches and caps them; memory pressure trims them", t_job_memory)
 check("whole-cube colour ranges kept between sessions, found again for a rewritten grid", t_kept_ranges)
 check("preload, slices and colour ranges ahead: the same maps and ranges as without", t_ahead)
+check("new colours, clip, scale or lines: the planes made ahead are drawn again, the same as made afresh", t_recoloured_ahead)
+check("the figure grid remakes only what a change touches, the same pictures as made afresh", t_grid_kept)
 check("after a job the output's grids are loaded ahead again (the same kept as before the job)", t_preload_after_job)
 raise SystemExit(summary())

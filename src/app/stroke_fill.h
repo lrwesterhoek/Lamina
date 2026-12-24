@@ -44,9 +44,10 @@ QRect painter_clip(const QTransform& to_device, const QRectF& r);
 // outlines too, as fillPath of QPainterPathStroker's stroke does), no rotation
 bool fills_strokes(const QImage& img, const QTransform& to_device, const QPen& pen, bool thin = false);
 
-// the sets drawn on 'img' in their order, inside 'clip' (device pixels), on 'threads' threads (0: all of the cores)
+// the sets drawn on 'img' in their order, inside 'clip' (device pixels), on 'threads' threads (0: all of the cores).
+// 'at': the device pixel that the image's first one is (an image of a part of the canvas gets that part's pixels)
 void fill_strokes(QImage& img, const QTransform& to_device, const QRect& clip, const std::vector<StrokeSet>& sets,
-                  int threads = 0);
+                  int threads = 0, QPoint at = {});
 
 // lamina-app --stroke-check N (tests/py_lamina_strokes_test.py): N pictures of random lines drawn by QPainter and by
 // fill_strokes, and N clip rectangles by both; prints how many differ, in how many pixels and by how much (of 255) at most

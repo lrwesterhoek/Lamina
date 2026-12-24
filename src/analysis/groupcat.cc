@@ -54,12 +54,26 @@ h5::Id open_or_missing(const std::string& path) {
     }
 }
 
+// A catalogue's files, the last few kept open (its columns are read a few rows at a time).
+struct CatFiles {
+    explicit CatFiles(const std::vector<std::string>& p) : paths(p) {}
+    hid_t open(size_t k) {
+        for (const auto& [at, id] : last)
+            if (at == k) return id;
+        h5::Id f = open_or_missing(paths[k]);
+        if (last.size() >= 8) last.erase(last.begin());
+        last.emplace_back(k, std::move(f));
+        return last.back().second;
+    }
+    std::vector<std::string> paths;
+    std::vector<std::pair<size_t, h5::Id>> last;
+};
+
 // One column of the catalogue, concatenated over its files as groupcat.load does (a file without the dataset adds no
 // rows): component 'comp' of each row (0 for a 1D column).
 class CatColumn {
 public:
-    CatColumn(const std::vector<std::string>& files, const std::string& path, int comp)
-        : files_(files), path_(path), comp_(comp) {}
+    CatColumn(CatFiles& files, const std::string& path, int comp) : files_(files), path_(path), comp_(comp) {}
     void count(size_t file, hid_t f) {
         if (rows_.size() <= file) rows_.resize(file + 1, 0);
         if (!h5::exists(f, path_) || !h5::is_dataset(f, path_)) return;
@@ -80,10 +94,9 @@ public:
         for (size_t k = 0; k < rows_.size() && n > 0; base += rows_[k], k++) {
             if (lo >= base + rows_[k]) continue;
             const int64_t a = lo - base, take = std::min(n, rows_[k] - a);
-            const h5::Id f = open_or_missing(files_[k]);
-            const h5::Id d = h5::open_dataset(f, path_);
+            const h5::Id d = h5::open_dataset(files_.open(k), path_);
             const int64_t w = int64_t(h5::shape_of(d).row_elems());
-            if (comp_ >= w) throw std::runtime_error(files_[k] + ": " + path_ + " has no component " + std::to_string(comp_));
+            if (comp_ >= w) throw std::runtime_error(files_.paths[k] + ": " + path_ + " has no component " + std::to_string(comp_));
             std::vector<int64_t> buf;
             for (int64_t q = 0; q < take; q += int64_t(kBlock)) {
                 const int64_t m = std::min<int64_t>(int64_t(kBlock), take - q);
@@ -102,7 +115,7 @@ public:
     }
 
 private:
-    std::vector<std::string> files_;
+    CatFiles& files_;
     std::string path_;
     int comp_ = 0;
     int64_t width_ = 1;
@@ -243,12 +256,11 @@ std::vector<std::pair<int64_t, int64_t>> satellite_particle_ranges(const fs::pat
     const std::vector<std::string> files = groupcat_files(root, snap);
     if (files.empty())
         throw DataMissing("no fof_subhalo_tab_" + nnn(snap) + ".*.hdf5 in " + (root / ("groups_" + nnn(snap))).generic_string());
-    CatColumn glen(files, "Group/GroupLenType", kDM), first(files, "Group/GroupFirstSub", 0),
-        nsub(files, "Group/GroupNsubs", 0), slen(files, "Subhalo/SubhaloLenType", kDM);
-    for (size_t k = 0; k < files.size(); k++) {
-        const h5::Id f = open_or_missing(files[k]);
-        for (CatColumn* c : {&glen, &first, &nsub, &slen}) c->count(k, f);
-    }
+    CatFiles cat(files);
+    CatColumn glen(cat, "Group/GroupLenType", kDM), first(cat, "Group/GroupFirstSub", 0), nsub(cat, "Group/GroupNsubs", 0),
+        slen(cat, "Subhalo/SubhaloLenType", kDM);
+    for (size_t k = 0; k < files.size(); k++)
+        for (CatColumn* c : {&glen, &first, &nsub, &slen}) c->count(k, cat.open(k));
     const int64_t ng = glen.size(), ns = slen.size();
     if (first.size() != ng || nsub.size() != ng)
         throw std::runtime_error("snapshot " + nnn(snap) + ": GroupFirstSub/GroupNsubs (" + std::to_string(first.size()) +
@@ -285,12 +297,11 @@ std::vector<std::pair<int64_t, int64_t>> subhalo_particle_ranges(const fs::path&
     const std::vector<std::string> files = groupcat_files(root, snap);
     if (files.empty())
         throw DataMissing("no fof_subhalo_tab_" + nnn(snap) + ".*.hdf5 in " + (root / ("groups_" + nnn(snap))).generic_string());
-    CatColumn grnr(files, "Subhalo/SubhaloGrNr", 0), slen(files, "Subhalo/SubhaloLenType", kDM),
-        glen(files, "Group/GroupLenType", kDM), first(files, "Group/GroupFirstSub", 0);
-    for (size_t k = 0; k < files.size(); k++) {
-        const h5::Id f = open_or_missing(files[k]);
-        for (CatColumn* c : {&grnr, &slen, &glen, &first}) c->count(k, f);
-    }
+    CatFiles cat(files);
+    CatColumn grnr(cat, "Subhalo/SubhaloGrNr", 0), slen(cat, "Subhalo/SubhaloLenType", kDM),
+        glen(cat, "Group/GroupLenType", kDM), first(cat, "Group/GroupFirstSub", 0);
+    for (size_t k = 0; k < files.size(); k++)
+        for (CatColumn* c : {&grnr, &slen, &glen, &first}) c->count(k, cat.open(k));
     const int64_t n_sub = grnr.size(), n_len = slen.size(), n_group = glen.size(), n_first = first.size();
     // per subhalo: its group, the group's first subhalo (groupcat.subhalo_particle_range's check)
     std::vector<int64_t> g(sids.size()), f0(sids.size());
@@ -358,11 +369,19 @@ SnapshotParticles::SnapshotParticles(const fs::path& snapdir, int64_t snap) {
     count_.assign(files_.size(), -1);
 }
 
+hid_t SnapshotParticles::open(size_t k) {
+    if (last_ < 0 || last_at_ != k) {
+        last_ = open_or_missing(files_[k]);
+        last_at_ = k;
+    }
+    return last_;
+}
+
 int64_t SnapshotParticles::total() {
     int64_t n = 0;
     for (size_t k = 0; k < files_.size(); k++) {
         if (count_[k] < 0) {
-            const h5::Id f = open_or_missing(files_[k]);
+            const hid_t f = open(k);
             count_[k] = h5::attr_ints(h5::open_group(f, "Header"), "NumPart_ThisFile").at(kDM);
         }
         n += count_[k];
@@ -377,7 +396,11 @@ void SnapshotParticles::read_field(const std::string& field, int what, int64_t o
     const hid_t type = what == 0 ? H5T_NATIVE_DOUBLE : what == 1 ? H5T_NATIVE_FLOAT : H5T_NATIVE_UINT64;
     unsigned char* out = static_cast<unsigned char*>(dst);
     for (size_t k = 0; k < files_.size() && remaining > 0; k++) {
-        const h5::Id f = open_or_missing(files_[k]);
+        if (count_[k] >= 0 && off >= count_[k]) {
+            off -= count_[k];
+            continue;
+        }
+        const hid_t f = open(k);
         if (count_[k] < 0) count_[k] = h5::attr_ints(h5::open_group(f, "Header"), "NumPart_ThisFile").at(kDM);
         const int64_t n = count_[k];
         if (off >= n) {
@@ -408,6 +431,31 @@ std::vector<uint64_t> SnapshotParticles::ids(int64_t offset, int64_t length) {
     return v;
 }
 
+bool SnapshotParticles::stored_float32() {
+    const std::string dset = "PartType" + std::to_string(kDM) + "/Coordinates";
+    for (size_t k = 0; k < files_.size(); k++) {
+        const hid_t f = open(k);
+        if (!h5::exists(f, dset)) continue;          // (a file without dark matter; read_field names one that should have it)
+        const h5::Id t = h5::type_of(h5::open_dataset(f, dset));
+        return h5::is_float(t) && h5::type_size(t) <= 4;
+    }
+    return false;
+}
+
+SnapshotParticles::Stored SnapshotParticles::stored_coordinates(int64_t offset, int64_t length) {
+    Stored s;
+    if (length <= 0) return s;
+    if (f32_ < 0) f32_ = stored_float32();
+    if (f32_) {
+        s.f.resize(size_t(3 * length));
+        read_field("Coordinates", 1, offset, length, s.f.data());
+    } else {
+        s.d.resize(size_t(3 * length));
+        read_field("Coordinates", 0, offset, length, s.d.data());
+    }
+    return s;
+}
+
 std::vector<double> SnapshotParticles::coordinates(int64_t offset, int64_t length, int64_t max_particles) {
     std::vector<double> xyz;
     if (length <= 0) return xyz;
@@ -428,14 +476,19 @@ std::vector<double> SnapshotParticles::coordinates(int64_t offset, int64_t lengt
 
 // ------------------------------------------------------------------ the shape
 HaloShape shape_from_coords(const std::vector<double>& coords, const double center[3], double box) {
-    const size_t m = coords.size() / 3;
+    std::vector<double> d(coords.size() / 3 * 3);
+    for (size_t i = 0; i < d.size(); i++) {
+        d[i] = coords[i] - center[i % 3];
+        d[i] -= box * std::nearbyint(d[i] / box);           // np.rint: ties to even
+    }
+    return shape_from_offsets(d);
+}
+
+HaloShape shape_from_offsets(const std::vector<double>& offsets) {
+    const size_t m = offsets.size() / 3;
     double t[3][3] = {{0, 0, 0}, {0, 0, 0}, {0, 0, 0}};
     for (size_t i = 0; i < m; i++) {
-        double d[3];
-        for (int a = 0; a < 3; a++) {
-            d[a] = coords[3 * i + size_t(a)] - center[a];
-            d[a] -= box * std::nearbyint(d[a] / box);       // np.rint: ties to even
-        }
+        const double* d = &offsets[3 * i];
         for (int a = 0; a < 3; a++)
             for (int b = 0; b < 3; b++) t[a][b] += d[a] * d[b];   // numpy's mean over axis 0: one row after another
     }

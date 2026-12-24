@@ -65,9 +65,21 @@ struct AutoTunePSPlanner : AutoTunePSInputs
         return peak;
     }
 
+    // A flat partition (kFlatBuildBytes): the larger of its tessellation and its deposit, whose grids follow one another as one
+    // domain's do (oneDomainPeak: the words, then each grid beside its own). No thread holds copies, and none inserts in parallel
+    bool flatLane(int n) const { return flat and partsOf( n ) > 1.; }
+    double flatPartitionBytes(int n) const
+    {
+        double const perAxis = std::cbrt( N ), k = std::min( kFlatPadding, std::max( double(u.psLagPadding), 1. ) );
+        double nPad = N / partsOf( n );
+        for (int d=0; d<NO_DIM; ++d) nPad *= 1. + 2. * k * double( isUserSplit( n ) ? userK[d] : n ) / perAxis;
+        return std::max( nPad * kFlatBuildBytes, nPad * kFlatMeshBytes + oneDomainPeak( subGridCells( n ), 0. ) );
+    }
+
     // per-partition bytes for an n^3 Lagrangian split
     double partitionBytes(int n) const
     {
+        if ( flatLane( n ) ) return flatPartitionBytes( n );
         double const nOwn = N / partsOf( n );
         double const fPad = padFactorOf( n );   // k spacings, or the Eulerian rule's floor of 0.3 partition widths
         double const nPad = nOwn * fPad;
@@ -234,6 +246,7 @@ struct AutoTunePSPlanner : AutoTunePSInputs
     // parallelInsertMinPoints padded points, or forced by the flag or by LAMINA_TRIANGULATION_THREADS). 0 elsewhere
     double parInsertBytes(int n, int inFlight) const
     {
+        if ( flatLane( n ) ) return 0.;
         double const padded = N / partsOf( n ) * padFactorOf( n );
         return autoTuneParallelInsert( u, padded, inFlight ) ? padded * kParInsertBytes : 0.;
     }
@@ -693,6 +706,7 @@ inline std::optional<AutoTuneReport> AutoTunePSPlanner::smallSetCase(int const u
                                                                       int const nGpuMin) const
 {
     char buf[512];
+    if ( flat and autoPart and N >= kFlatMinN and not Env::isSet( "LAMINA_AUTO_MINN" ) ) return std::nullopt;   // (the flat partitions' split)
     // A small particle set triangulates cheaply in one piece -- unless that piece's DEPOSIT does not fit:
     // on a very fine grid (1700^3 from 0.26M particles) one domain's sub-grid accumulators and the
     // deposit threads' private copies are tens of GB, and only a split shrinks them. Such a run takes

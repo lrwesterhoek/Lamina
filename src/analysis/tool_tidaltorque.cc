@@ -20,13 +20,16 @@
 #include <cmath>
 #include <cstdint>
 #include <filesystem>
+#include <future>
 #include <iostream>
 #include <limits>
+#include <memory>
 #include <numeric>
 #include <string>
 #include <utility>
 #include <vector>
 
+#include <fftw3.h>
 #include <omp.h>
 
 #include "cli.h"
@@ -80,16 +83,20 @@ struct Linear {
         }
         return sum / (3.0 * n);
     }
-    double growth(double a) const { return 2.5 * c.omega_m * e(a) * growth_integral(a); }   // D -> a early on
+    double growth(double a, double integral) const { return 2.5 * c.omega_m * e(a) * integral; }   // D -> a early on
     // f = dln D / dln a = dln E / dln a + 1 / (a^2 E^3 I)
-    double rate(double a) const {
+    double rate(double a) const { return rate(a, growth_integral(a)); }
+    double rate(double a, double integral) const {
         const double ok = 1.0 - c.omega_m - c.omega_l, e2 = e(a) * e(a);
         const double dlne = -(3.0 * c.omega_m / (a * a * a) + 2.0 * ok / (a * a)) / (2.0 * e2);
-        return dlne + 1.0 / (a * a * std::pow(e(a), 3.0) * growth_integral(a));
+        return dlne + 1.0 / (a * a * std::pow(e(a), 3.0) * integral);
     }
     double age(double a) const { return theory::age_gyr(a, c); }   // Gyr
     // a^2 dD/dt = a^2 H f D (km/s/Mpc): what the linear angular momentum grows with
-    double torque_growth(double a) const { return a * a * hubble(a) * rate(a) * growth(a); }
+    double torque_growth(double a) const {
+        const double integral = growth_integral(a);
+        return a * a * hubble(a) * rate(a, integral) * growth(a, integral);
+    }
 };
 
 // The scale factor where a growing table g (on ln a) reaches 'target' (linear in ln a between nodes); NaN outside.
@@ -117,6 +124,106 @@ double tophat(double x) {
     if (x < 1e-3) return 1.0 - x * x / 10.0;
     return 3.0 * (std::sin(x) - x * std::cos(x)) / (x * x * x);
 }
+
+// The tensor k_a k_b / k^2 W(k R) F (00, 01, 02, 11, 12, 22; W the top-hat's transform) of an n^3 grid's spectrum F at
+// the given cells, 6 float32 a cell: the inverse transform along the first axis of F W / k^2 times 1, k_0 and k_0^2, for
+// the planes that hold a cell, then these planes' transforms one by one (each in a thread's cache). Six whole
+// transforms give the same, in twice the time and more.
+std::vector<float> smoothed_tidal_at(const SpectrumD& s, int64_t n, double R, const std::vector<Cell>& cells) {
+    const int64_t h = n / 2 + 1;
+    const double* F = s.modes();
+    const std::vector<double>&k0 = s.wave_numbers_of(0), &k1 = s.wave_numbers_of(1), &k2 = s.wave_numbers_of(2);
+    std::vector<std::vector<size_t>> in(static_cast<size_t>(n));
+    for (size_t c = 0; c < cells.size(); c++) in[size_t(cells[c][0])].push_back(c);
+    std::vector<int64_t> planes;
+    for (int64_t i = 0; i < n; i++)
+        if (!in[size_t(i)].empty()) planes.push_back(i);
+    const int64_t np = int64_t(planes.size());
+    std::unique_ptr<double[]> A[3];
+    for (auto& a : A) a.reset(new double[size_t(2 * np * n * h)]);
+    std::vector<float> out(6 * cells.size());
+    const double scale = 1.0 / double(n * n * n);
+    struct Free {
+        void operator()(double* p) const { fftw_free(p); }
+    };
+    auto plane_buffer = [&] { return std::unique_ptr<double, Free>(fftw_alloc_real(size_t(2 * n * h))); };
+    fftw_plan along = nullptr, flat = nullptr;
+    plan_one_threaded([&] {
+        const auto b = plane_buffer();
+        fftw_complex* c = reinterpret_cast<fftw_complex*>(b.get());
+        const int len = int(n);
+        along = fftw_plan_many_dft(1, &len, int(h), c, nullptr, int(h), 1, c, nullptr, int(h), 1, FFTW_BACKWARD, FFTW_ESTIMATE);
+        flat = fftw_plan_dft_c2r_2d(len, len, c, b.get(), FFTW_ESTIMATE);
+    });
+    if (!along || !flat) throw std::runtime_error("FFTW could not plan the planes' transforms");
+#pragma omp parallel
+    {
+        const auto buf = plane_buffer();
+        double* b = buf.get();
+        std::vector<double> w(size_t(h * h));
+#pragma omp for schedule(dynamic, 1)
+        for (int64_t half = 0; half < h; half++) {        // k_1 and -k_1 have the same filter, and so have k_0 and -k_0
+            for (int64_t i = 0; i < h; i++)
+                for (int64_t l = 0; l < h; l++) {
+                    const double x = k0[size_t(i)], y = k1[size_t(half)], z = k2[size_t(l)], q = x * x + y * y + z * z;
+                    w[size_t(i * h + l)] = q > 0 ? tophat(std::sqrt(q) * R) / q : 0.0;
+                }
+            for (const int64_t j : {half, n - half}) {
+                if (j == n || (j != half && j < h)) continue;       // (0 and n / 2 are their own opposites)
+                for (int c = 0; c < 3; c++) {
+                    for (int64_t i = 0; i < n; i++) {
+                        const double x = k0[size_t(i)], kc = c == 0 ? 1.0 : c == 1 ? x : x * x;
+                        const double *f = F + 2 * ((i * n + j) * h), *wi = &w[size_t((i < h ? i : n - i) * h)];
+                        double* to = b + 2 * i * h;
+                        for (int64_t l = 0; l < h; l++) {
+                            const double v = wi[l] * kc;
+                            to[2 * l] = f[2 * l] * v;
+                            to[2 * l + 1] = f[2 * l + 1] * v;
+                        }
+                    }
+                    fftw_execute_dft(along, reinterpret_cast<fftw_complex*>(b), reinterpret_cast<fftw_complex*>(b));
+                    for (int64_t p = 0; p < np; p++)
+                        std::copy_n(b + 2 * planes[size_t(p)] * h, 2 * h, &A[c][size_t(2 * (p * n + j) * h)]);
+                }
+            }
+        }
+#pragma omp for schedule(dynamic, 1)
+        for (int64_t p = 0; p < np; p++)
+            for (int c = 0; c < 6; c++) {
+                const double* a = &A[c == 0 ? 2 : c < 3 ? 1 : 0][size_t(2 * p * n * h)];
+                for (int64_t j = 0; j < n; j++)
+                    for (int64_t l = 0; l < h; l++) {
+                        const double y = k1[size_t(j)], z = k2[size_t(l)];
+                        const double v = c == 0 ? 1.0 : c == 1 ? y : c == 2 ? z : c == 3 ? y * y : c == 4 ? y * z : z * z;
+                        const int64_t m = 2 * (j * h + l);
+                        b[m] = a[m] * v;
+                        b[m + 1] = a[m + 1] * v;
+                    }
+                fftw_execute_dft_c2r(flat, reinterpret_cast<fftw_complex*>(b), b);
+                for (const size_t q : in[size_t(planes[size_t(p)])])
+                    out[6 * q + size_t(c)] = float(b[cells[q][1] * 2 * h + cells[q][2]] * scale);
+            }
+    }
+    fftw_destroy_plan(along);
+    fftw_destroy_plan(flat);
+    return out;
+}
+
+// A grid for sample_periodic that takes down the cells it reads, or gives them one component of
+// the values found since.
+struct AskedCells {
+    int dim = 3;
+    int64_t n = 0;
+    std::vector<Cell>* asked = nullptr;
+    const float* values = nullptr;           // 6 a cell
+    int64_t extent(int) const { return n; }
+    double operator()(int64_t x, int64_t y, int64_t z) const {
+        if (!asked) return double(values[6 * read++]);
+        asked->push_back({x, y, z});
+        return 0.0;
+    }
+    mutable size_t read = 0;
+};
 
 double norm3(const double* v) { return std::sqrt(v[0] * v[0] + v[1] * v[1] + v[2] * v[2]); }
 double cos3(const double* v, const double* w) {
@@ -382,6 +489,7 @@ int run_tidal_torque(int argc, char** argv) {
     fftw_threads(omp_get_max_threads());
     h5::quiet();
     try {
+        StageClock clock;
         // ---- the snapshot, its halos and their particles
         fs::path p = fs::absolute(fs::path(path)).lexically_normal();
         std::error_code ec;
@@ -456,6 +564,7 @@ int run_tidal_torque(int argc, char** argv) {
             members + " with at least " + std::to_string(min_particles) + " particles, " + std::to_string(nsel) +
             " particles" + (no_central ? " (" + std::to_string(no_central) + " groups without a central left out)" : std::string()));
 
+        clock.mark("catalogue");
         // the final spins, and the members' IDs: halos read in offset order, consecutive ones in one read
         std::vector<size_t> order(nh);
         std::iota(order.begin(), order.end(), size_t(0));
@@ -487,6 +596,7 @@ int run_tidal_torque(int argc, char** argv) {
                 at = end;
             }
         }
+        clock.mark("members read");
         const IdLookup lookup(ids);
         std::vector<uint64_t>().swap(ids);
 
@@ -526,19 +636,34 @@ int run_tidal_torque(int argc, char** argv) {
             "), IDs by " + lookup.kind() + " table; initial " + tidal_from + " on " + std::to_string(ng) + "^3 cells");
         {
             const int nt = omp_get_max_threads();
-            std::vector<uint64_t> id;
-            std::vector<double> x;
-            std::vector<float> u;
+            struct Rows {
+                std::vector<uint64_t> id;
+                std::vector<double> x;
+                std::vector<float> u;
+            };
+            auto read = [&, nt](int64_t lo) {
+                omp_set_num_threads(nt);          // (a thread of its own takes every core else)
+                Rows r;
+                const int64_t n = std::min(kBlockRows, n_ic - lo);
+                r.id.resize(size_t(n));
+                r.x.resize(size_t(3 * n));
+                r.u.resize(size_t(3 * n));
+                h5::read_rows(did, hsize_t(lo), hsize_t(n), H5T_NATIVE_UINT64, r.id.data());
+                h5::read_rows(dpos, hsize_t(lo), hsize_t(n), H5T_NATIVE_DOUBLE, r.x.data());
+                h5::read_rows(dvel, hsize_t(lo), hsize_t(n), H5T_NATIVE_FLOAT, r.u.data());
+                return r;
+            };
+            // the next rows are read while these are worked on
+            std::future<Rows> next = std::async(std::launch::async, read, int64_t(0));
             std::vector<int32_t> c0;
             std::vector<float> w;
             for (int64_t lo = 0; lo < n_ic; lo += kBlockRows) {
                 const int64_t n = std::min(kBlockRows, n_ic - lo);
-                id.resize(size_t(n));
-                x.resize(size_t(3 * n));
-                u.resize(size_t(3 * n));
-                h5::read_rows(did, hsize_t(lo), hsize_t(n), H5T_NATIVE_UINT64, id.data());
-                h5::read_rows(dpos, hsize_t(lo), hsize_t(n), H5T_NATIVE_DOUBLE, x.data());
-                h5::read_rows(dvel, hsize_t(lo), hsize_t(n), H5T_NATIVE_FLOAT, u.data());
+                const Rows rows = next.get();
+                if (lo + n < n_ic) next = std::async(std::launch::async, read, lo + n);
+                const std::vector<uint64_t>& id = rows.id;
+                const std::vector<double>& x = rows.x;
+                const std::vector<float>& u = rows.u;
                 c0.resize(size_t(3 * n));
                 w.resize(size_t(3 * n));
 #pragma omp parallel for schedule(static) reduction(+ : dup)
@@ -604,13 +729,17 @@ int run_tidal_torque(int argc, char** argv) {
                 }
             }
         }
+        clock.mark("initial conditions");
         icf.close();
         // the halos with every member found
         std::vector<int64_t> missing(nh, 0);
         int64_t n_missing = 0;
+#pragma omp parallel for schedule(dynamic, 16) reduction(+ : n_missing)
         for (size_t q = 0; q < nh; q++) {
-            for (int64_t s = base[q]; s < base[q + 1]; s++) missing[q] += !matched[size_t(s)];
-            n_missing += missing[q];
+            int64_t none = 0;
+            for (int64_t s = base[q]; s < base[q + 1]; s++) none += !matched[size_t(s)];
+            missing[q] = none;
+            n_missing += none;
         }
         if (n_missing * 2 > nsel) {
             say("lamina tidal-torque: " + std::to_string(n_missing) + " of the halos' " + std::to_string(nsel) +
@@ -632,6 +761,7 @@ int run_tidal_torque(int argc, char** argv) {
         std::vector<double> r_lag(nh);
         std::vector<uint8_t> usable(nh, 0);
         int64_t n_incomplete = 0, n_wide = 0;
+#pragma omp parallel for schedule(dynamic, 1) reduction(+ : n_incomplete, n_wide)
         for (size_t q = 0; q < nh; q++) {
             const int64_t n = range[q].second;
             r_lag[q] = box * std::cbrt(3.0 * double(n) / (4.0 * kPi * double(n_ic)));
@@ -649,6 +779,7 @@ int run_tidal_torque(int argc, char** argv) {
         std::vector<float>().swap(lag_x);
         std::vector<float>().swap(lag_u);
 
+        clock.mark("patches");
         // ---- the initial contrast and its tidal tensor at each patch's centre, top-hat smoothed
         int64_t empty_cells = 0;
         Grid<float> delta(3, ng, ng, ng);
@@ -677,6 +808,7 @@ int run_tidal_torque(int argc, char** argv) {
             for (size_t c = 0; c < ncell; c++) delta.v[c] = float(double(gm[c]) / mean - 1.0);
         }
         std::vector<float>().swap(gm);
+        clock.mark("contrast");
         std::vector<double> factors{smooth_factor};
         factors.insert(factors.end(), scan.begin(), scan.end());
         const size_t nf = factors.size();
@@ -716,7 +848,6 @@ int run_tidal_torque(int argc, char** argv) {
         {
             SpectrumD s(delta, cell);
             delta.release();
-            const int comp[6][2] = {{0, 0}, {0, 1}, {0, 2}, {1, 1}, {1, 2}, {2, 2}};
             for (size_t j = 0; j < nlev; j++) {
                 std::vector<std::pair<size_t, double>> use;     // (halo * nf + factor, weight of this level)
                 for (size_t t = 0; t < nh * nf; t++) {
@@ -725,26 +856,38 @@ int run_tidal_torque(int argc, char** argv) {
                     if (size_t(lev[t]) + 1 == j && lw[t] > 0.0) use.push_back({t, lw[t]});
                 }
                 if (use.empty()) continue;
-                const double R = levels[j];
-                for (const auto& cb : comp) {
-                    const int ca = cb[0], cbb = cb[1];
-                    const Grid<float> T = s.filtered([&](double k0, double k1, double k2) {
-                        const double k2s = k0 * k0 + k1 * k1 + k2 * k2;
-                        if (!(k2s > 0)) return 0.0;
-                        const double kk[3] = {k0, k1, k2};
-                        return kk[ca] * kk[cbb] / k2s * tophat(std::sqrt(k2s) * R);
-                    });
-                    const int ci = &cb - comp;
+                auto place = [&](size_t u, double* f) {
+                    for (int a = 0; a < 3; a++) f[a] = lag[use[u].first / nf].centre[a] / box;
+                };
+                // the cells the samples read, the tensor there, then the samples
+                std::vector<Cell> cells;
+                std::vector<size_t> from;
+                AskedCells grid_at;
+                grid_at.n = ng;
+                grid_at.asked = &cells;
+                for (size_t u = 0; u < use.size(); u++) {
+                    double f[3];
+                    place(u, f);
+                    from.push_back(cells.size());
+                    sample_periodic(grid_at, f);
+                }
+                const std::vector<float> T = smoothed_tidal_at(s, ng, levels[j], cells);
 #pragma omp parallel for schedule(static)
-                    for (size_t u = 0; u < use.size(); u++) {
-                        const size_t t = use[u].first, q = t / nf;
-                        const double f[3] = {lag[q].centre[0] / box, lag[q].centre[1] / box, lag[q].centre[2] / box};
-                        tid[t * 6 + size_t(ci)] += use[u].second * sample_periodic(T, f);
+                for (int64_t i = 0; i < int64_t(use.size()); i++) {
+                    const size_t u = size_t(i), t = use[u].first;
+                    double f[3];
+                    place(u, f);
+                    for (size_t c = 0; c < 6; c++) {
+                        AskedCells found;
+                        found.n = ng;
+                        found.values = &T[6 * from[u] + c];
+                        tid[t * 6 + c] += use[u].second * sample_periodic(found, f);
                     }
                 }
             }
         }
 
+        clock.mark("tidal tensor");
         // ---- per halo: the predictions and the comparisons
         const double t_snap = lin.age(a0);
         std::vector<double> lna_tab, g_tab, age_tab;
@@ -752,9 +895,11 @@ int run_tidal_torque(int argc, char** argv) {
             const double l0 = std::log(a_ic), l1 = std::log(2.0);
             const int n = 1200;
             const double g_ic = lin.torque_growth(a_ic);
+            std::vector<double> all(size_t(n) + 1);
+#pragma omp parallel for schedule(static)
+            for (int i = 0; i <= n; i++) all[size_t(i)] = lin.torque_growth(std::exp(l0 + (l1 - l0) * double(i) / n)) / g_ic;
             for (int i = 0; i <= n; i++) {
-                const double l = l0 + (l1 - l0) * double(i) / n;
-                const double g = lin.torque_growth(std::exp(l)) / g_ic;
+                const double l = l0 + (l1 - l0) * double(i) / n, g = all[size_t(i)];
                 if (!g_tab.empty() && !(g > g_tab.back())) break;     // grows no more: the table ends
                 lna_tab.push_back(l);
                 g_tab.push_back(g);
@@ -892,6 +1037,7 @@ int run_tidal_torque(int argc, char** argv) {
             }
         }
 
+        clock.mark("comparisons");
         // ---- the table
         TableWriter tw(out);
         tw.attr("format", "lamina-tidal-torque-1");

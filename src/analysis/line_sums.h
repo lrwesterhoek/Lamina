@@ -16,6 +16,9 @@ void add_line_sums(const float* v, int64_t stride, int64_t rows, int64_t count, 
 // smallest weights (the last) first: for values of one sign a cell keeps its digits whatever its neighbours hold
 void gauss_rows(const float* const* rows, const float* w, int R, int64_t n, int64_t count, float* out, int64_t ostride);
 
+// out[t] = sum over m = R - 1 .. 0 of w[m] (lo[m][t] + hi[m][t]), for t < count: a kernel around the middle between two cells
+void pair_rows(const float* const* lo, const float* const* hi, const float* w, int R, int64_t count, float* out);
+
 // out[k][c] = sum over l of w[k][l] v[3 l + c], for c < 3 and k < sums (each by itself, as above)
 void dot_line_sums(const float* v, int64_t n, const double* const* w, double* const* out, int sums);
 

@@ -376,15 +376,14 @@ class Ref:
     def tidal_vectors(self, pos, smooth):
         """The tidal tensor's eigenvectors (e_1 first: the largest eigenvalue) at the host cells, numpy FFTs."""
         N, BOX = ss.N, self.box
-        delta = (self.sim.rho - np.float32(1.0)).astype(np.float64)
+        delta = self.sim.rho.astype(np.float64) - 1.0
         cell = BOX / N
         k1 = 2 * np.pi * np.fft.fftfreq(N, d=cell)
         kx, ky, kz = np.meshgrid(k1, k1, k1, indexing="ij")
         k2 = kx ** 2 + ky ** 2 + kz ** 2
         with np.errstate(divide="ignore", invalid="ignore"):
             fac = np.where(k2 > 0, -np.exp(-0.5 * k2 * smooth * smooth) / k2, 0.0)
-        phi = np.fft.ifftn(np.fft.fftn(delta) * fac).real.astype(np.float32)
-        P = np.fft.fftn(phi.astype(np.float64))
+        P = np.fft.fftn(delta) * fac
         c = np.minimum(N - 1, np.floor(np.mod(pos / BOX, 1.0) * N).astype(int))
         ks = (kx, ky, kz)
         Hm = np.zeros((len(pos), 3, 3))
@@ -582,8 +581,8 @@ def check_against(t, ref, stacks=True):
                      ("x_apo1", "x_apo1"), ("mu", "mu_infall"), ("m_sat_inf", "mass_infall_msun"),
                      ("m_host_inf", "host_mass_infall_msun"), ("eta", "eta"), ("xc", "xc"),
                      ("tau_dyn", "tau_dyn_gyr"), ("tau_bk", "tau_bk08_gyr"), ("c1", "cos_e1"), ("c3", "cos_e3")):
-        if col.startswith("cos"):            # the tidal tensor's FFTs: as close as lamina halo-assembly's suite has them
-            close(f"sat {col}", t[f"sat_{col}"], [o[key] for o in S], 1e-4, 1e-5)
+        if col.startswith("cos"):            # by eigenvectors, which two close eigenvalues leave less sharp
+            close(f"sat {col}", t[f"sat_{col}"], [o[key] for o in S], 1e-6, 1e-7)
         else:
             close(f"sat {col}", t[f"sat_{col}"], [o[key] for o in S], 1e-9)
     close("sat t since infall", t["sat_t_since_infall_gyr"], [ref.t_snap - o["t_inf"] for o in S], 1e-9, 1e-12)

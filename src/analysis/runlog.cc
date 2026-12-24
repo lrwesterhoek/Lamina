@@ -494,9 +494,10 @@ bool is_run_file(const std::string& name) {
     if (name.find(kProgressSuffix) != std::string::npos || name.find(kLockSuffix) != std::string::npos ||
         name.find(kCheckpointSuffix) != std::string::npos || ends_with(name, ".part.tmp"))
         return true;
-    size_t k = name.size();   // '\.part\.\d+$'
+    size_t k = name.size();   // '\.(part|unfinished)\.\d+$'
     while (k > 0 && is_digit(name[k - 1])) k--;
-    return k < name.size() && k >= 6 && name.compare(k - 6, 6, ".part.") == 0;
+    const std::string stem = name.substr(0, k);
+    return k < name.size() && (ends_with(stem, ".part.") || ends_with(stem, ".unfinished."));
 }
 
 std::string log_prefix(const std::string& name) {

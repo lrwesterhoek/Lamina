@@ -460,6 +460,65 @@ static void psPartitionedRun(DTFE_State &state, vector<Sample_point> &samples, U
     }
 #endif
 
+#if NO_DIM==3
+    // the partitions without CGAL's structures (ps_flat_partition.h), where the run's every sum allows it
+    double const flatSpacing = psLagMeanSpacing( Real(1.), state.options.psParticleStore ? double( state.options.psParticleStore->N )
+                                                           : double( state.particles.size() ), plan.eulerLen );
+    bool const flatRun = plan.periodicCopies and flatSpacing > 0. and psFlatWanted( state.options );
+    PSLagrangianBins flatBins;
+    std::mutex flatMutex;                      // (what the partitions tell: below)
+    double flatVolume = 0.;
+    int nFlat = 0, nFlatTries = 0, nFlatRefused = 0;
+    std::string flatRefusal;
+    if ( flatRun and not state.options.psParticleStore )
+    {
+        auto const t0 = std::chrono::steady_clock::now();
+#ifdef OPEN_MP
+        flatBins.build( state.particles, plan, dtfeOmpMax() );
+#else
+        flatBins.build( state.particles, plan, 1 );
+#endif
+        if ( userOptions.verboseLevel >= 3 )
+            message << "PS-DTFE: the particles binned by Lagrangian position in "
+                    << std::chrono::duration<double>( std::chrono::steady_clock::now() - t0 ).count() << " s.\n" << MESSAGE::Flush;
+    }
+    // a prepared flat partition's tessellation; where that path does not take it, its particles as for CGAL's
+    auto flatBuild = [&](int const pi, PSPrepared &P)
+    {
+        PSParticleStore *const store = state.options.psParticleStore.get();
+        std::string why;
+        int tries = 0;
+        if ( store != nullptr )
+        {
+            PSLagrangianBins bins;
+            bins.build( P.mine, plan, 1, store->N );
+            if ( bins.on ) P.opt.psFlat = psFlatPartition( P.mine, bins, plan, pi, flatSpacing, P.opt, why, tries );
+            else why = "no particles";
+        }
+        else P.opt.psFlat = psFlatPartition( state.particles, flatBins, plan, pi, flatSpacing, P.opt, why, tries );
+        if ( not P.opt.psFlat )
+        {
+            Box lagRegion, lagPadded;
+            plan.regions( pi, lagRegion, lagPadded );
+            findParticlesInBoxLagrangianPeriodic( store != nullptr ? P.mine : state.particles, &P.part, lagPadded, plan.eulerLen,
+                                                  plan.periodicCopies, 0, plan.selectionExtent(), store != nullptr ? store->N : 0 );
+            P.emptyPartition = P.part.empty();
+        }
+        vector<Particle_data>().swap( P.mine );
+        if ( Env::integer( "LAMINA_CPU_PROFILE", 0 ) != 0 and P.opt.psFlat )
+        {
+            PSFlatPartition const &F = *P.opt.psFlat;
+            std::fprintf( stderr, "PS-DTFE flat partition %d: %zu points (%d tries), %zu cells, %zu tets kept, %zu asked of the filter, %zu + %zu left; "
+                          "select %.2f s, tessellate %.2f s, cells %.2f s (%.2f + %.2f)\n", pi, F.n, tries, F.cells, F.mesh.tets(), F.nExact, F.nLeftFlat,
+                          F.nLeftWrapped, F.selectSec, F.delaunaySec, F.cellSec, F.ownSec, F.filterSec );
+        }
+        std::lock_guard<std::mutex> lock( flatMutex );
+        nFlatTries += tries;
+        if ( P.opt.psFlat ) { ++nFlat; flatVolume += P.opt.psFlat->lagVolume; }
+        else { ++nFlatRefused; if ( flatRefusal.empty() ) flatRefusal = why; }
+    };
+#endif
+
     auto prepare = [&](int const pi, bool const build, PSPrepared &P)
     {
         auto const t0 = std::chrono::steady_clock::now();
@@ -492,6 +551,15 @@ static void psPartitionedRun(DTFE_State &state, vector<Sample_point> &samples, U
         {   // its own particles from the disk, then the same selection on them (cached since the store was written: not needed)
             std::vector<Particle_data> mine;
             store->load( pi, P.cacheOnly ? nullptr : &mine );
+#if NO_DIM==3
+            if ( flatRun and not P.cacheOnly )
+            {
+                psUnwrapEulerian( mine, state.options );
+                P.flat = true;
+                P.mine.swap( mine );
+            }
+            else
+#endif
             if ( not P.cacheOnly )
             {
                 psUnwrapEulerian( mine, state.options );
@@ -499,13 +567,24 @@ static void psPartitionedRun(DTFE_State &state, vector<Sample_point> &samples, U
                                                       plan.selectionExtent(), store->N );
             }
         }
+#if NO_DIM==3
+        else if ( flatRun and not P.skipped and not P.cacheOnly and flatBins.on ) P.flat = true;
+#endif
         else if ( not P.skipped and not P.cacheOnly )
             findParticlesInBoxLagrangianPeriodic( state.particles, &P.part, lagPadded,
                                                   plan.eulerLen, plan.periodicCopies, 0, plan.selectionExtent() );
         // an empty (or skipped) partition builds nothing but still takes its turn in the ordered merge
-        P.emptyPartition = P.skipped or ( not P.cacheOnly and P.part.empty() );
+        P.emptyPartition = P.skipped or ( not P.cacheOnly and not P.flat and P.part.empty() );
         P.opt.psCacheOnly = P.cacheOnly;
-        if ( build and not P.emptyPartition )
+#if NO_DIM==3
+        if ( build and P.flat )
+        {
+            P.opt.verboseLevel = 0;
+            flatBuild( pi, P );
+            P.flat = false;
+        }
+#endif
+        if ( build and not P.emptyPartition and not P.opt.psFlat )
         {
             P.opt.verboseLevel = 0;   // the look-ahead thread is silent; the progress line reports it
             P.pre = psPrebuildTessellation( &P.part, P.opt );
@@ -515,6 +594,13 @@ static void psPartitionedRun(DTFE_State &state, vector<Sample_point> &samples, U
     auto deposit = [&](int const pi, PSPrepared &P, int const verbose)
     {
         Quantities temp_uQuantities, temp_aQuantities;
+#if NO_DIM==3
+        if ( P.flat )
+        {
+            P.opt.verboseLevel = verbose;
+            flatBuild( pi, P );
+        }
+#endif
         if ( not P.emptyPartition )
         {
             // per-partition options use the full Eulerian grid; only the master thread logs
@@ -551,6 +637,7 @@ static void psPartitionedRun(DTFE_State &state, vector<Sample_point> &samples, U
                 for (int d = 0; d < NO_DIM; ++d) oneCell = oneCell and P.opt.psWindowCropDims[d] == 1;
                 partCropLate[size_t(pi)] = oneCell ? 2 : 1;
             }
+            P.opt.psFlat.reset();
             partDevice[size_t(pi)] = P.opt.psUseMetal ? 1 : 0;
             partTets[size_t(pi)] = psWindowTetsTaken( true );
             // the partition's tessellation is gone (cleared after its last deposit, ps_interpolation.cc, or with
@@ -638,6 +725,22 @@ static void psPartitionedRun(DTFE_State &state, vector<Sample_point> &samples, U
                                      * ( state.options.psPartitionBytes - memoryGate.once ) );   // (once: in the plan's)
     }
     psReportLoopEnd( loop );
+#if NO_DIM==3
+    if ( nFlat + nFlatRefused > 0 )
+    {
+        message << MESSAGE::cDim() << "  flat tessellations: " << nFlat << " partition(s), "
+                << nFlatTries - nFlat - nFlatRefused << " padded again";
+        if ( nFlatRefused > 0 ) message << "; " << nFlatRefused << " by CGAL (" << flatRefusal << ")";
+        message << "\n" << MESSAGE::cReset() << MESSAGE::Flush;
+        // every point of the Lagrangian period is one tetrahedron's of one partition: their volumes add up to it
+        double period = 1.;
+        bool whole = nFlat == totalPartitions;
+        for (int d=0; d<NO_DIM; ++d) { period *= double( plan.eulerLen[d] ); whole = whole and plan.seamExact[d]; }
+        if ( whole and not ( std::fabs( flatVolume / period - 1. ) < 1.e-9 ) )
+            throwError( "PS-DTFE: the partitions' tetrahedra fill ", flatVolume / period, " of the Lagrangian volume instead of 1: the "
+                        "tessellation is incomplete. LAMINA_FLAT_PARTITION=0 runs with CGAL's; please report this." );
+    }
+#endif
 
     // every partition copied its own particles (tempPart); the global array is not needed by
     // the normalization, post-processing or write phases -- free its memory now

@@ -887,8 +887,8 @@ json::value slice_one(const std::vector<std::pair<std::string, std::shared_ptr<e
             const auto pv = ex::preview_output(o, name, grad, levels);
             return json::object{
                 {"kind", ex::smooth3d_kind(*o, name, grad)},
-                {"why", ex::smooth3d_why(*o, name, grad)},
-                {"need", o->has(name) ? json::value(ex::smooth3d_need(*o, name)) : json::value(nullptr)},
+                {"why", ex::smooth3d_why(*o, name, grad, false, sigma)},
+                {"need", o->has(name) ? json::value(ex::smooth3d_need(*o, name, sigma)) : json::value(nullptr)},
                 {"kept", ex::smoothed3d_kept(*o, name, comp, sigma)},
                 {"ready", ex::plane_ready(*o, name, axis, index.value_or(o->n / 2), grad,
                                           int64_t(num("min_bytes").value_or(double(ex::kPreviewMinBytes))))},

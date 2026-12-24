@@ -24,6 +24,7 @@
 /* Volume-averaged grid interpolation, method 1 (= sample points chosen inside the
    Delaunay cell, proportional to cell volume). */
 #include "triangulation_common.h"
+#include "../engine_note.h"
 #include "face_sweep.h"
 #include "../env_knobs.h"
 #include "../thread_count.h"
@@ -2187,6 +2188,7 @@ void interpolateGrid_averaged_1(DT &dt,
 #endif // DTFE_GPU_ACTIVE
 
 
+    engineNote::deposit( exactAvg ? "cell by cell" : "samples", metalDeposited );
     if ( not metalDeposited )
     {
     // The CPU loop runs on nT = exactAverageThreads() threads, for the exact and the Monte-Carlo average alike. The x

@@ -17,6 +17,9 @@
 #include "expansion.h"
 #include "explore_data.h"
 
+namespace lamina {
+class BlockReader;
+}
 namespace lamina::explore {
 class CubeBytes;
 }
@@ -77,10 +80,19 @@ public:
     FlowGrid(std::vector<float> v, int d, int64_t m, const std::vector<double>& lo, const std::vector<double>& length,
              double a, bool periodic, std::optional<double> z, std::string source, std::vector<float> rho = {});
     // a grid at its own cells used where its float32 files lie (mapped, or the cube cache's whole file): no copy. The
-    // raw velocity times 'scale' (a float product, as the copy's) is the peculiar km/s; 'rho' null without a density
+    // raw velocity times 'scale' (a float product, as the copy's) is the peculiar km/s; 'rho' null without a density.
+    // 'reader': the file is read as the lines need it (prepare), and 'vmax' was found before (else every cell's
+    // speed is looked at now)
     FlowGrid(std::shared_ptr<const CubeBytes> v, float scale, std::shared_ptr<const CubeBytes> rho, int d, int64_t m,
              const std::vector<double>& lo, const std::vector<double>& length, double a, bool periodic,
-             std::optional<double> z, std::string source);
+             std::optional<double> z, std::string source, std::unique_ptr<BlockReader> reader = nullptr,
+             std::optional<double> vmax = std::nullopt);
+    // the two planes of cells either side of one slice of a 3D grid, all that its streamlines pass through: 'v' is
+    // (2, m, m, 3) values, times 'scale' km/s, of the cells below the slice and of those above it. No fastest speed
+    // (vmax NaN), and only points on that slice may be asked for
+    FlowGrid(std::vector<float> v, float scale, int axis, int64_t m, const std::vector<double>& lo,
+             const std::vector<double>& length, double a, bool periodic, std::optional<double> z, std::string source);
+    ~FlowGrid();
     FlowGrid(const FlowGrid&) = delete;
     FlowGrid& operator=(const FlowGrid&) = delete;
     std::vector<float> v;                 // (m,)*d + (d,) peculiar km/s at cell centres lo + (i + 0.5) h (empty: mapped)
@@ -101,6 +113,15 @@ public:
     std::string source;                   // what it was read from, in words
     double vmax = 0;
     int64_t nbytes() const { return cells_ * (d + (rp_ ? 1 : 0)) * 4; }
+    // a grid read as the lines need it: it holds no memory, and before the cells round k positions are asked for,
+    // prepare() reads the parts of the file that hold them, side by side, until 'cancel' (any other grid: nothing to do)
+    bool fetches() const { return bool(reader_); }
+    int64_t held_bytes() const { return reader_ ? 0 : nbytes(); }
+    void prepare(const double* x, int64_t k, const std::atomic<bool>* cancel = nullptr) const;
+    void forget() const;                  // (the file cache may have let go of what was read: read it again)
+    // such a grid whose file was read through once (its fastest speed, a z slice's streamlines): not a second time
+    mutable std::atomic<bool> read_through{false};
+    int slab() const { return slab_; }    // the axis across the two planes held (-1: the whole grid)
     int64_t owned_bytes() const { return int64_t(v.size() + rho.size()) * 4; }   // (a mapped grid's pages are the file's)
     // the velocity at k positions (k*d Mpc): trilinear between cell centres; a periodic box wraps, else edge cells
     void sample_one(const double* x, double* v) const;                      // the velocity at one point (d values each)
@@ -108,12 +129,15 @@ public:
     std::vector<double> sample_rho(const std::vector<double>& x) const;     // the density there (empty: none)
 
 private:
-    void finish(const std::vector<double>& lo, const std::vector<double>& length);
+    void place(const std::vector<double>& lo, const std::vector<double>& length);
+    void fastest();
     std::shared_ptr<const CubeBytes> map_v_, map_rho_;
     const float* vp_ = nullptr;
     const float* rp_ = nullptr;
     float scale_ = 1.0f;
     int64_t cells_ = 0;
+    std::unique_ptr<BlockReader> reader_;
+    int slab_ = -1;
 };
 
 // the flow grid's cells a side for an n-cell grid: at most 'at_most' (0: settings().flow_n), a divisor of n
@@ -124,12 +148,19 @@ struct Source {
     std::string words;
 };
 Source flow_source(const std::shared_ptr<const OutputSet>& o, int64_t at_most = 0);
+// a resolution above the default at which the output's grid is used at its own cells, off its file: read as the lines
+// need it once its fastest speed is known (flow_vmax), and no memory held
+bool flow_in_place(const std::shared_ptr<const OutputSet>& o, int64_t at_most);
 std::string flow_why(const OutputSet* o, bool across = false);
 std::shared_ptr<const FlowGrid> flow_grid(const std::shared_ptr<const OutputSet>& o, Progress* prog = nullptr,
                                           int64_t at_most = 0);
 int64_t flow_grid_bytes(const std::shared_ptr<const OutputSet>& o, int64_t at_most = 0);   // its memory, before reading
-// the grid's fastest speed (FlowGrid::vmax), kept in the user cache once known (a large grid's path lines read their
-// snapshots one pair at a time, and their steps need every snapshot's speed first)
+// the output's velocity for the streamlines of one slice: flow_grid, or only the two planes either side of the slice
+// where that would read a large grid's file (flow_in_place) and they can be had without (quick_plane)
+std::shared_ptr<const FlowGrid> flow_slice(const std::shared_ptr<const OutputSet>& o, int axis, double position,
+                                           Progress* prog = nullptr, int64_t at_most = 0);
+// the grid's fastest speed (FlowGrid::vmax), kept in the user cache once known (the steps of path lines need every
+// snapshot's speed first; with it, a large grid's file is read only where the lines pass)
 double flow_vmax(const std::shared_ptr<const OutputSet>& o, Progress* prog = nullptr, int64_t at_most = 0);
 int64_t drop_flow_grids();                       // the flow grids and particle rows held: let go; the bytes they held (not
                                                  // mapped files')
@@ -159,7 +190,9 @@ public:
     std::vector<double> rate(const std::vector<double>& x, double a) const;
     std::vector<double> steps(double a0, double a1) const;
     // one midpoint step from a to b; 'alive' (one per position) is updated in a non-periodic box
-    std::vector<double> advance(const std::vector<double>& x, double a, double b, std::vector<char>* alive) const;
+    // 'cancel': given up between the reads of a grid read as the lines need it (Cancelled)
+    std::vector<double> advance(const std::vector<double>& x, double a, double b, std::vector<char>* alive,
+                                const std::atomic<bool>* cancel = nullptr) const;
     // lazy: the grids a step between a0 and a1 needs read, the others let go
     void ensure(double a0, double a1) const;
     bool lazy() const { return bool(load_); }

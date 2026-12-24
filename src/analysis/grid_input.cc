@@ -1,8 +1,10 @@
 #include "grid_input.h"
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <cstdio>
+#include <exception>
 #include <filesystem>
 #include <fstream>
 #include <functional>
@@ -143,27 +145,34 @@ int64_t side_of(uintmax_t size, int dim, int ncomp, int bytes) {
     return 0;
 }
 
-void read_at(FILE* f, uint64_t offset, void* dst, size_t bytes, const std::string& path) {
-    if (fseeko(f, off_t(offset), SEEK_SET) != 0 || fread(dst, 1, bytes, f) != bytes) fail("cannot read " + path);
-}
-
-// One file read plane by plane (planes along its slowest axis), values as double.
+// One file of planes (along its slowest axis), values as double. Any thread may read.
 struct PlaneFile {
     std::string path;
-    FILE* f = nullptr;
+    int fd = -1;
     int bytes = 4;                    // 4: float32, 8: float64, 2: uint16
     uint64_t plane_values = 0;
-    std::vector<unsigned char> raw;
     PlaneFile(const std::string& p, int b, uint64_t pv) : path(p), bytes(b), plane_values(pv) {
-        f = std::fopen(p.c_str(), "rb");
-        if (!f) fail("cannot open " + p);
-        raw.resize(size_t(pv) * size_t(b));
+        fd = ::open(p.c_str(), O_RDONLY);
+        if (fd < 0) fail("cannot open " + p);
     }
     ~PlaneFile() {
-        if (f) std::fclose(f);
+        if (fd >= 0) ::close(fd);
     }
-    void read(int64_t plane, std::vector<double>& out) {
-        read_at(f, uint64_t(plane) * plane_values * uint64_t(bytes), raw.data(), raw.size(), path);
+    PlaneFile(const PlaneFile&) = delete;
+    PlaneFile& operator=(const PlaneFile&) = delete;
+    // 'count' bytes from 'offset'; false when the file is too short or cannot be read
+    bool read_bytes(uint64_t offset, void* dst, size_t count) const {
+        for (size_t got = 0; got < count;) {
+            const ssize_t r = ::pread(fd, static_cast<char*>(dst) + got, std::min(count - got, size_t(1) << 30), off_t(offset + got));
+            if (r <= 0) return false;
+            got += size_t(r);
+        }
+        return true;
+    }
+    void read(int64_t plane, std::vector<double>& out) const {
+        thread_local std::vector<unsigned char> raw;
+        raw.resize(size_t(plane_values) * size_t(bytes));
+        if (!read_bytes(uint64_t(plane) * raw.size(), raw.data(), raw.size())) fail("cannot read " + path);
         out.resize(size_t(plane_values));
         if (bytes == 4) {
             const float* v = reinterpret_cast<const float*>(raw.data());
@@ -178,36 +187,79 @@ struct PlaneFile {
     }
 };
 
+// body(i) for i < n on every thread; the first exception of any is thrown on
+template <class Body>
+void each(int64_t n, const Body& body) {
+    std::exception_ptr first;
+    std::atomic<bool> failed{false};
+#pragma omp parallel for schedule(dynamic, 1)
+    for (int64_t i = 0; i < n; i++) {
+        if (failed) continue;
+        try {
+            body(i);
+        } catch (...) {
+#pragma omp critical(lamina_grid_input)
+            if (!failed.exchange(true)) first = std::current_exception();
+        }
+    }
+    if (first) std::rethrow_exception(first);
+}
+
+// A float32 file as it is into v, 'then(values, count)' called on each part read.
+template <class Then>
+void read_into(const PlaneFile& f, std::vector<float>& v, const Then& then) {
+    constexpr int64_t kPart = int64_t(1) << 21;      // values: 8 MB a read
+    const int64_t size = int64_t(v.size());
+    each((size + kPart - 1) / kPart, [&](int64_t p) {
+        float* const at = v.data() + p * kPart;
+        const int64_t count = std::min(kPart, size - p * kPart);
+        if (!f.read_bytes(uint64_t(p * kPart) * 4, at, size_t(count) * 4)) fail("cannot read " + f.path);
+        then(at, count);
+    });
+}
+template <class Then>
+Grid<float> read_whole(const PlaneFile& f, int dim, int64_t n, const Then& then) {
+    Grid<float> g = large_grid<float>(dim, n, n, dim == 3 ? n : 1);
+    read_into(f, g.v, then);
+    return g;
+}
+
 enum class Reduce { mean, any };   // any: a block is 1 where any of its cells is non-zero
 
-// Averages (or ORs) k^dim blocks of a grid whose planes (along axis 0 of the stored layout) come from 'plane', into a
-// grid of the output's frame; 'place' maps (plane, row, col) of the coarse stored layout to the output's (x, y, z).
+// Averages (or ORs) k^dim blocks of a grid whose planes (along axis 0 of the stored layout) come from 'plane' (called on
+// several threads), into a grid of the output's frame; 'place' maps (plane, row, col) of the coarse stored layout to the
+// output's (x, y, z).
 Grid<float> reduce_blocks(int dim, int64_t planes, int64_t rows, int64_t cols, int k, Reduce op,
                           const std::function<void(int64_t, std::vector<double>&)>& plane,
                           const std::function<Cell(int64_t, int64_t, int64_t)>& place, const Cell& out_dims) {
     const int64_t mp = planes / k, mr = dim == 3 ? rows / k : 1, mc = cols / k;
-    Grid<float> out(dim, out_dims[0], out_dims[1], out_dims[2]);
-    std::vector<double> acc(size_t(mr * mc)), buf;
+    Grid<float> out = large_grid<float>(dim, out_dims[0], out_dims[1], out_dims[2]);
     const double inv = 1.0 / std::pow(double(k), dim);
-    for (int64_t p = 0; p < mp; p++) {
-        std::fill(acc.begin(), acc.end(), 0.0);
+    each(mp, [&](int64_t p) {
+        thread_local std::vector<double> acc, buf;
+        acc.assign(size_t(mr * mc), 0.0);
         for (int64_t q = 0; q < k; q++) {
             plane(p * k + q, buf);
-            for (int64_t r = 0; r < mr * (dim == 3 ? k : 1); r++)
-                for (int64_t c = 0; c < mc * k; c++) {
-                    const double v = buf[size_t(r * cols + c)];
-                    double& a = acc[size_t((dim == 3 ? r / k : 0) * mc + c / k)];
-                    if (op == Reduce::mean) a += v;
-                    else if (v != 0.0) a = 1.0;
-                }
+            for (int64_t r = 0; r < mr * (dim == 3 ? k : 1); r++) {
+                const double* v = &buf[size_t(r * cols)];
+                double* a = &acc[size_t((dim == 3 ? r / k : 0) * mc)];
+                for (int64_t c = 0; c < mc; c++)
+                    for (int64_t t = 0; t < k; t++, v++) {
+                        if (op == Reduce::mean) a[c] += *v;
+                        else if (*v != 0.0) a[c] = 1.0;
+                    }
+            }
         }
-        for (int64_t r = 0; r < mr; r++)
+        for (int64_t r = 0; r < mr; r++) {
+            const Cell x0 = place(p, r, 0), x1 = place(p, r, mc > 1 ? 1 : 0);
+            float* const to = &out.v[size_t(out.idx(x0[0], x0[1], x0[2]))];
+            const int64_t step = out.idx(x1[0], x1[1], x1[2]) - out.idx(x0[0], x0[1], x0[2]);
             for (int64_t c = 0; c < mc; c++) {
                 const double a = acc[size_t(r * mc + c)];
-                const Cell x = place(p, r, c);
-                out(x[0], x[1], x[2]) = float(op == Reduce::mean ? (k == 1 ? a : a * inv) : a);
+                to[c * step] = float(op == Reduce::mean ? (k == 1 ? a : a * inv) : a);
             }
-    }
+        }
+    });
     return out;
 }
 
@@ -220,27 +272,32 @@ const json::object* stack_sidecar(const fs::path& dir, json::value& keep) {
 
 int axis_index(const std::string& a) { return a == "x" ? 0 : a == "y" ? 1 : 2; }
 
-// the convention: rho/rho_bar (mean ~1) or physical (mean ~rho_bar), from every 997th value as FieldSet does. Returns
-// what the stored values are divided by.
-double density_scale(const OutputInput& in, PlaneFile& f, uint64_t plane) {
-    double sum = 0.0;
-    int64_t cnt = 0;
-    std::vector<double> buf;
-    const int64_t total = in.n * int64_t(plane);
-    int64_t next = 0;
-    for (int64_t pl = 0; pl < in.n && next < total; pl++) {
-        const int64_t lo = pl * int64_t(plane), hi = lo + int64_t(plane);
-        if (next >= hi) continue;
-        f.read(pl, buf);
-        for (; next < hi; next += 997) {
-            sum += buf[size_t(next - lo)];
-            cnt++;
-        }
-    }
-    const double mean = cnt ? sum / double(cnt) : 1.0;
+double scale_of_mean(double mean, double rho_bar) {
     if (mean > 0.2 && mean < 5.0) return 1.0;
-    if (in.rho_bar > 0 && mean / in.rho_bar > 0.2 && mean / in.rho_bar < 5.0) return in.rho_bar;
+    if (rho_bar > 0 && mean / rho_bar > 0.2 && mean / rho_bar < 5.0) return rho_bar;
     fail("the density grid's mean " + std::to_string(mean) + " is neither rho/rho_bar (~1) nor a known rho_bar");
+}
+
+// the convention: rho/rho_bar (mean ~1) or physical (mean ~rho_bar), from the sum of every kSample'th value as FieldSet
+// does. Returns what the stored values are divided by.
+constexpr int64_t kSample = 997;
+double density_scale(const OutputInput& in, double sum, int64_t cnt) {
+    return scale_of_mean(cnt ? sum / double(cnt) : 1.0, in.rho_bar);
+}
+double density_scale(const OutputInput& in, const PlaneFile& f, uint64_t plane) {
+    const int64_t total = in.n * int64_t(plane);
+    std::vector<double> sample(size_t((total + kSample - 1) / kSample));
+    each(in.n, [&](int64_t pl) {
+        thread_local std::vector<double> buf;
+        const int64_t lo = pl * int64_t(plane), hi = lo + int64_t(plane);
+        int64_t next = (lo + kSample - 1) / kSample;
+        if (next * kSample >= hi) return;
+        f.read(pl, buf);
+        for (; next * kSample < hi; next++) sample[size_t(next)] = buf[size_t(next * kSample - lo)];
+    });
+    double sum = 0.0;
+    for (const double x : sample) sum += x;
+    return density_scale(in, sum, int64_t(sample.size()));
 }
 
 }  // namespace
@@ -498,16 +555,20 @@ Grid<float> read_density(const OutputInput& in, int k) {
     }
     const uint64_t plane = dim == 3 ? uint64_t(in.n * in.n) : uint64_t(in.n);
     PlaneFile f(in.density_path, in.bytes, plane);
-    const double scale = density_scale(in, f, plane);
-    if (k == 1 && in.bytes == 4 && scale == 1.0) {   // as stored: one read
-        Grid<float> g(dim, in.n, in.n, dim == 3 ? in.n : 1);
-        FILE* fp = std::fopen(in.density_path.c_str(), "rb");
-        if (!fp) fail("cannot open " + in.density_path);
-        const size_t got = std::fread(g.v.data(), 4, g.v.size(), fp);
-        std::fclose(fp);
-        if (got != g.v.size()) fail("cannot read " + in.density_path);
+    if (k == 1 && in.bytes == 4) {                   // as stored: one read
+        Grid<float> g = read_whole(f, dim, in.n, [](float*, int64_t) {});
+        double sum = 0.0;
+        int64_t cnt = 0;
+        for (int64_t i = 0; i < g.size(); i += kSample, cnt++) sum += double(g.v[size_t(i)]);
+        const double by = density_scale(in, sum, cnt);
+        if (by != 1.0) {                             // float32 / float32(rho_bar), as numpy's raw / rho_bar
+            const float fby = float(by);
+#pragma omp parallel for schedule(static)
+            for (int64_t i = 0; i < g.size(); i++) g.v[size_t(i)] = g.v[size_t(i)] / fby + 0.0f;
+        }
         return g;
     }
+    const double scale = density_scale(in, f, plane);
     const float fscale = float(scale);
     return reduce_blocks(dim, in.n, dim == 3 ? in.n : 1, in.n, k, Reduce::mean,
                          [&](int64_t pl, std::vector<double>& out) {
@@ -517,6 +578,60 @@ Grid<float> read_density(const OutputInput& in, int k) {
                          },
                          [&](int64_t pl, int64_t r, int64_t c) { return dim == 3 ? Cell{pl, r, c} : Cell{pl, c, 0}; },
                          dims);
+}
+
+DensityPlanes::DensityPlanes(const OutputInput& in) : path_(in.density_path), bytes_(in.bytes), n_(in.n), rho_bar_(in.rho_bar) {
+    if (in.kind != "grids" || in.dim != 3) fail(in.root + ": planes need a 3D grid set");
+    fd_ = ::open(path_.c_str(), O_RDONLY);
+    if (fd_ < 0) fail("cannot open " + path_);
+    sum_.assign(size_t(n_), 0.0);
+    std::vector<float> buf(size_t(n_ * n_));
+    double sum = 0.0;
+    int64_t cnt = 0;
+    const int64_t some = std::min<int64_t>(8, n_), np = n_ * n_;
+    for (int64_t t = 0; t < some; t++) {
+        const int64_t pl = t * n_ / some;
+        read(pl, buf.data());
+        sum += sum_[size_t(pl)];
+        cnt += ((pl + 1) * np + 996) / 997 - (pl * np + 996) / 997;
+    }
+    const double mean = cnt ? sum / double(cnt) : 1.0;
+    // (neither from so few: 1 for now, settled() has them all)
+    scale_ = rho_bar_ > 0 && !(mean > 0.2 && mean < 5.0) && mean / rho_bar_ > 0.2 && mean / rho_bar_ < 5.0 ? rho_bar_ : 1.0;
+}
+
+DensityPlanes::~DensityPlanes() {
+    if (fd_ >= 0) ::close(fd_);
+}
+
+void DensityPlanes::read(int64_t plane, float* out) {
+    const int64_t np = n_ * n_, first = plane * np;
+    std::vector<double> wide(bytes_ == 8 ? size_t(np) : 0);
+    char* dst = bytes_ == 8 ? reinterpret_cast<char*>(wide.data()) : reinterpret_cast<char*>(out);
+    const int64_t size = np * bytes_;
+    for (int64_t got = 0; got < size;) {
+        const ssize_t r = ::pread(fd_, dst + got, size_t(std::min<int64_t>(size - got, int64_t(1) << 30)), off_t(first * bytes_ + got));
+        if (r <= 0) fail("cannot read " + path_);
+        got += r;
+    }
+    double s = 0.0;                                   // the samples, as stored
+    for (int64_t q = (first + 996) / 997 * 997 - first; q < np; q += 997) s += bytes_ == 8 ? wide[size_t(q)] : double(out[q]);
+    sum_[size_t(plane)] = s;
+    if (bytes_ == 8)
+        for (int64_t q = 0; q < np; q++) out[q] = float(wide[size_t(q)]);
+    if (scale_ != 1.0) {
+        const float f = float(scale_);
+        for (int64_t q = 0; q < np; q++) out[q] = out[q] / f;
+    }
+}
+
+bool DensityPlanes::settled() {
+    double sum = 0.0;
+    for (double s : sum_) sum += s;
+    const double scale = scale_of_mean(sum / double((n_ * n_ * n_ + 996) / 997), rho_bar_);
+    if (scale == scale_) return true;
+    scale_ = scale;
+    return false;
 }
 
 std::vector<float> read_density_slab(const OutputInput& in, int64_t i0, int64_t i1) {
@@ -574,11 +689,31 @@ Grid<float> read_field(const OutputInput& in, const std::string& field, int k) {
             if (hb) hidden = std::make_unique<PlaneFile>(hp, hb, plane);
         }
     }
-    std::vector<double> hbuf;
+    if (k == 1 && bytes == 4 && (!hidden || hidden->bytes == 4)) {      // (as below, a part of the file at a time)
+        if (!streams)                                                   // (+ 0: a sum from 0 has no -0)
+            return read_whole(f, dim, in.n, [](float* v, int64_t count) {
+                for (int64_t i = 0; i < count; i++) v[i] = v[i] + 0.0f;
+            });
+        Grid<float> g = read_whole(f, dim, in.n, [](float* v, int64_t count) {
+            for (int64_t i = 0; i < count; i++) v[i] = std::fabs(v[i] - 1.0f) <= 1e-3f ? 1.0f : 2.0f;
+        });
+        if (hidden) {
+            constexpr int64_t kPart = int64_t(1) << 21;
+            each((g.size() + kPart - 1) / kPart, [&](int64_t p) {
+                thread_local std::vector<float> h;
+                h.resize(size_t(std::min(kPart, g.size() - p * kPart)));
+                if (!hidden->read_bytes(uint64_t(p * kPart) * 4, h.data(), h.size() * 4)) fail("cannot read " + hidden->path);
+                float* const v = g.v.data() + p * kPart;
+                for (size_t i = 0; i < h.size(); i++) v[i] = (int(std::nearbyint(h[i])) & 1) ? 2.0f : v[i];
+            });
+        }
+        return g;
+    }
     Grid<float> g = reduce_blocks(dim, in.n, dim == 3 ? in.n : 1, in.n, k, streams ? Reduce::any : Reduce::mean,
                                   [&](int64_t pl, std::vector<double>& out) {
                                       f.read(pl, out);
                                       if (!streams) return;
+                                      thread_local std::vector<double> hbuf;
                                       if (hidden) hidden->read(pl, hbuf);
                                       for (size_t i = 0; i < out.size(); i++) {
                                           // io.single_stream_mask: |s - 1| <= 1e-3 in float32, bit 1 of hidden clear
@@ -607,24 +742,30 @@ VecGrid read_velocity(const OutputInput& in, int k) {
     const float fac = float(std::pow(1.0 / (1.0 + in.redshift), 0.5));
     const int64_t n = in.n, m = n / k;
     out.n = m;
-    out.v.assign(size_t(m * m * m * 3), 0.0f);
+    large_zeros(out.v, m * m * m * 3);
     PlaneFile f(path, bytes, uint64_t(n * n * 3));
-    std::vector<double> buf, acc(size_t(m * m * 3));
+    if (k == 1 && bytes == 4) {
+        read_into(f, out.v, [fac](float* v, int64_t count) {
+            for (int64_t i = 0; i < count; i++) v[i] = v[i] * fac + 0.0f;
+        });
+        return out;
+    }
     const double inv = 1.0 / double(k * k * k);
-    for (int64_t p = 0; p < m; p++) {
-        std::fill(acc.begin(), acc.end(), 0.0);
+    each(m, [&](int64_t p) {
+        thread_local std::vector<double> buf, acc;
+        acc.assign(size_t(m * m * 3), 0.0);
         for (int64_t q = 0; q < k; q++) {
             f.read(p * k + q, buf);
-            for (int64_t r = 0; r < n; r++)
-                for (int64_t c = 0; c < n; c++)
-                    for (int a = 0; a < 3; a++) {
-                        const double raw = buf[size_t((r * n + c) * 3 + a)];
-                        const double v = bytes == 4 ? double(float(raw) * fac) : raw * double(fac);
-                        acc[size_t(((r / k) * m + c / k) * 3 + a)] += v;
-                    }
+            const double* raw = buf.data();
+            for (int64_t r = 0; r < n; r++) {
+                double* to = &acc[size_t((r / k) * m * 3)];
+                for (int64_t c = 0; c < m; c++, to += 3)
+                    for (int64_t t = 0; t < k; t++, raw += 3)
+                        for (int a = 0; a < 3; a++) to[a] += bytes == 4 ? double(float(raw[a]) * fac) : raw[a] * double(fac);
+            }
         }
         for (size_t i = 0; i < acc.size(); i++) out.v[size_t(p * m * m * 3) + i] = float(k == 1 ? acc[i] : acc[i] * inv);
-    }
+    });
     return out;
 }
 
@@ -666,9 +807,13 @@ Grid<float> read_single_fraction(const OutputInput& in, int k) {
         const int hb = side_of(hs, dim, 1, 4) == in.n ? 4 : side_of(hs, dim, 1, 8) == in.n ? 8 : 0;
         if (hb) hidden = std::make_unique<PlaneFile>(hp, hb, plane);
     }
-    std::vector<double> hbuf;
+    if (k == 1 && bytes == 4 && !hidden)
+        return read_whole(f, dim, in.n, [](float* v, int64_t count) {
+            for (int64_t i = 0; i < count; i++) v[i] = std::fabs(v[i] - 1.0f) <= 1e-3f ? 1.0f : 0.0f;
+        });
     return reduce_blocks(dim, in.n, dim == 3 ? in.n : 1, in.n, k, Reduce::mean,
                          [&](int64_t pl, std::vector<double>& out) {
+                             thread_local std::vector<double> hbuf;
                              f.read(pl, out);
                              if (hidden) hidden->read(pl, hbuf);
                              for (size_t i = 0; i < out.size(); i++) out[i] = single(out[i], hidden ? &hbuf[i] : nullptr);
@@ -686,6 +831,10 @@ Grid<float> read_stream_count(const OutputInput& in, int k) {
     const int bytes = side_of(size, dim, 1, 4) == in.n ? 4 : side_of(size, dim, 1, 8) == in.n ? 8 : 0;
     if (!bytes) fail(path + " does not match the density grid's size");
     PlaneFile f(path, bytes, dim == 3 ? uint64_t(in.n * in.n) : uint64_t(in.n));
+    if (k == 1 && bytes == 4)
+        return read_whole(f, dim, in.n, [](float* v, int64_t count) {
+            for (int64_t i = 0; i < count; i++) v[i] = v[i] + 0.0f;
+        });
     return reduce_blocks(dim, in.n, dim == 3 ? in.n : 1, in.n, k, Reduce::mean,
                          [&](int64_t pl, std::vector<double>& out) { f.read(pl, out); },
                          [&](int64_t pl, int64_t r, int64_t c) { return dim == 3 ? Cell{pl, r, c} : Cell{pl, c, 0}; },

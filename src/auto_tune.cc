@@ -20,6 +20,7 @@
 #include "message.h"
 // real width rather than a literal that would drift the next time a bit is added
 #include "CGAL_triangulation/ps_caustic_class.h"
+#include "CGAL_triangulation/ps_flat_partition.h"
 
 #ifndef PHASE_SPACE
 // the run's own split rules, defined in subpartition.h (compiled into DTFE.cpp, the only caller of the tuner)
@@ -507,6 +508,10 @@ AutoTuneReport autoTunePartitioning(User_options &u,
     in.normR           = normR;
     in.copyCell        = copyCell;
     in.threadScratch   = threadScratch;
+#if NO_DIM == 3
+    // (with a padding set below 3 spacings most partitions go to CGAL: ps_flat_partition.h)
+    in.flat            = not metalActive and nPts == 0 and u.psLagPadding >= Real(3.) and psFlatWanted( u );
+#endif
     AutoTunePSPlanner const planner{ in, u, report, message };
     return planner.choose();
 

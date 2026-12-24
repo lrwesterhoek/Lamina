@@ -902,10 +902,9 @@ int run_satellites(int argc, char** argv) {
                 say("lamina satellites: " + in.root + ": the tidal tensor does not fit in 60% of the RAM; give --memory-gb or --web none");
                 return 1;
             }
-            Grid<float> den = read_density(in, kp);
             web_coarsen = kp;
-            web_grid = den.n0;
-            const TidalFrame tf = tidal_at(den, box, web_smooth_mpc, hpos);
+            web_grid = in.n / kp;
+            const TidalFrame tf = density_environment(in, kp, box, {}, web_smooth_mpc, hpos).tidal;
             host_ev = tf.ev;
             host_evec = tf.evec;
         }

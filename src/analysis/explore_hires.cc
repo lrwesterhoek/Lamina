@@ -549,6 +549,17 @@ std::shared_ptr<const PointStack> open_stack(const std::string& data) {
 
 std::string stack_kind(const PointStack& st) { return st.method == "exact" ? "exact stack" : "point stack"; }
 
+std::vector<std::string> stack_files(const std::string& data, const std::string& field) {
+    try {
+        const std::string folder = open_stack(data)->path;
+        const StackField* sf = stack_field(stack_field_of(field));
+        return {folder + "/stack.json", folder + "/done.u8", folder + "/streams.u16.over",
+                folder + "/" + (sf ? sf->file : "")};
+    } catch (const std::exception&) {
+        return {data};                          // (gone, or not to be read)
+    }
+}
+
 std::string stack_field_of(const std::string& field) {
     const auto it = stack_map().find(field);
     return it == stack_map().end() ? "" : it->second;

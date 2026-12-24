@@ -6,7 +6,8 @@ synthetic lognormal field:
   * the default rules: the same gate without its largest-axis clause, on underdense minima only, half-depth semi-axes, the first ridge past R_v, the
     Hessian in double precision (also on an odd grid);
   * the catalogue file is reused, --json carries the Explore keys, --cache-dir writes nothing beside the data,
-    2D grids and regions with edges build.
+    2D grids and regions with edges build;
+  * the single-stream regions are those of a plain distance transform; one thread and four give the same file.
 Usage:  python3 tests/py_lamina_voids_test.py            (exit 0 = pass; ./lamina is built with 'make lamina')"""
 
 import json
@@ -387,6 +388,50 @@ def t_fourier_smoothing():
     assert oa.get("smoothing", "real") == "real" and "smoothed in real space" in p.stderr, (oa.get("smoothing"), p.stderr)
 
 
+def t_single_stream():
+    """The single-stream regions: the cells whose distance to the nearest multi-stream cell (periodic; cells with bit 1 of
+    the hidden streams count as multi-stream) is the largest of their box and at least 2, largest first, a centre inside a
+    kept region dropped; and every number of the catalogue the same on one thread and on four."""
+    import h5py
+    from scipy import ndimage
+    n = 40
+    d = TMP / "streams"
+    d.mkdir()
+    rho, r = _field(n, 3, 11), np.random.default_rng(12)
+    single = ndimage.gaussian_filter(r.standard_normal((n,) * 3), 2.5, mode="wrap") < 0.06
+    hidden = r.random((n,) * 3) < 0.0005
+    rho.tofile(d / "ps_output.a_den")
+    np.where(single, 1, 3).astype(np.float32).tofile(d / "ps_output.a_streams")
+    hidden.astype(np.float32).tofile(d / "ps_output.a_hidden_streams")
+    out = []
+    for th in ("1", "4"):
+        o = d / f"t{th}.h5"
+        p = subprocess.run([str(LAMINA), "voids", str(d / "ps_output.a_den"), "--box-mpc", "40", "--smooth-cells", "2.5", "--footprint",
+                            "5", "--threads", th, "-o", str(o), "--json"], capture_output=True, text=True, timeout=600)
+        assert p.returncode == 0, p.stderr
+        out.append((p.stdout, h5py.File(o, "r")))
+    assert out[0][0] == out[1][0], "the JSON depends on the number of threads"
+    names = []
+    out[0][1].visititems(lambda k, v: names.append(k) if isinstance(v, h5py.Dataset) else None)
+    for k in names:
+        assert out[0][1][k][()].tobytes() == out[1][1][k][()].tobytes(), k
+    wide = np.pad(single & ~hidden, n // 2, mode="wrap")
+    dist = ndimage.distance_transform_edt(wide)[(slice(n // 2, n // 2 + n),) * 3].astype(np.float32)
+    top = ndimage.maximum_filter(dist, 5, mode="wrap")
+    cand = np.argwhere((dist == top) & (dist >= 2))
+    rad = dist[tuple(cand.T)]
+    keep = []
+    for i in np.argsort(-rad, kind="stable"):
+        x = cand[keep] - cand[i]
+        x = x - n * np.rint(x / n)
+        if not len(keep) or not (np.sqrt((x ** 2).sum(1)) < rad[keep]).any():
+            keep.append(i)
+    e = out[0][1]["extrema"]
+    got = e[[k for k in e if "single_stream" in k][0]]
+    assert np.array_equal(got["coords"][()], cand[keep]) and len(keep) > 10, (len(got["coords"]), len(keep))
+    assert np.array_equal(got["radius_cells"][()], rad[keep]), "the regions' radii"
+
+
 if __name__ == "__main__":
     for name, fn in (("--python rebuilds the Python catalogue", t_python_rules),
                      ("default rules: underdense gate, half-depth axes, first ridge, double Hessian", t_default_rules),
@@ -396,6 +441,7 @@ if __name__ == "__main__":
                      ("the two gates: two files, never one for the other; --python's own", t_gate),
                      ("--status: absent, cached, stale after a rewrite, error; builds nothing", t_status),
                      ("2D grids and regions with edges", t_two_d_and_region),
-                     ("--smoothing fourier: the double-precision smoothing rounded once, its own catalogue", t_fourier_smoothing)):
+                     ("--smoothing fourier: the double-precision smoothing rounded once, its own catalogue", t_fourier_smoothing),
+                     ("the single-stream regions from the plain distances; the same on one thread and on four", t_single_stream)):
         check(name, fn, required=True)
     sys.exit(summary())

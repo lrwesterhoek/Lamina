@@ -43,6 +43,8 @@
 #include "ps_lattice_plan.h"
 #include "ps_particle_store.h"
 #include "run_progress.h"
+#include "engine_note.h"
+#include "auto_tune.h"
 #include "output_staging.h"
 #include "output_plan.h"
 #include "env_knobs.h"
@@ -356,25 +358,34 @@ try
     }
     else
     {
+        userOptions.outputsAsMade = true;
         DTFE( &particles, samplingCoordinates, userOptions, &uQuantities, &aQuantities );  // clears 'particles'
     }
 
 
 
-    phase << MESSAGE::banner("WRITING OUTPUT") << MESSAGE::Flush;
-    runProgressPhase( "writing" );
-    // every file goes to '<file>.part.<pid>' (or the rescue folder) and the set is renamed into place only
-    // after the last one is written: a kill here leaves the previous set intact (output_staging.h)
-    outputStageBegin( userOptions.outputFilename );
-    writeOutputData( uQuantities, aQuantities, userOptions );
-    int const exitStatus = outputStageCommit();   // 3: the outputs are in the rescue folder
-    if ( exitStatus == 0 )
-        runProgressFinish();
-    else
+    int exitStatus = userOptions.psStackStatus;
+    if ( userOptions.psStackFile.empty() )   // ('--ps-stack' has written its slices)
     {
-        runProgressPhase( "rescued" );
-        runProgressDisarm();   // returning from main runs the exit handler too, which would take this sidecar
+        phase << MESSAGE::banner("WRITING OUTPUT") << MESSAGE::Flush;
+        runProgressPhase( "writing" );
+        // every file goes to '<file>.part.<pid>' (or the rescue folder) and the set is renamed into place only
+        // after the last one is written: a kill here leaves the previous set intact (output_staging.h)
+        if ( not userOptions.outputsWritten )   // (the standard sweep writes its own as it goes: dtfe/std_sweep_run.cc)
+        {
+            outputStageBegin( userOptions.outputFilename );
+            writeOutputData( uQuantities, aQuantities, userOptions );
+        }
+        exitStatus = outputStageCommit();   // 3: the outputs are in the rescue folder
+        if ( exitStatus == 0 )
+            runProgressFinish();
+        else
+        {
+            runProgressPhase( "rescued" );
+            runProgressDisarm();   // returning from main runs the exit handler too, which would take this sidecar
+        }
     }
+    else runProgressFinish();
 
 
     // report peak RSS (to tune --max-concurrent / --partition to fit RAM) and total wall time
@@ -382,6 +393,9 @@ try
     {
         double const wallSec = std::chrono::duration<double>( std::chrono::steady_clock::now() - wallStart ).count();
         phase << MESSAGE::banner("SUMMARY");
+        std::cout << MESSAGE::cYellowD() << "   engine            : " << MESSAGE::cReset() << engineNote::engine() << "\n"
+                  << MESSAGE::cYellowD() << "   machine           : " << MESSAGE::cReset()
+                  << engineNote::machine( dtfeHardwareThreads(), autoTunePhysicalRAM() ) << "\n" << std::flush;
 
         // ru_maxrss units differ by platform (bytes on macOS, kilobytes on Linux); convert to GB accordingly
         struct rusage ru;

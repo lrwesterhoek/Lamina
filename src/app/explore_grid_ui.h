@@ -70,6 +70,7 @@ struct GridContext {
     std::string stack;
     int64_t stack_k = 0;
     double stack_pos = 0;              // the stack plane's place along the axis (Mpc)
+    CanvasGeom geom;                   // the canvas's size
 };
 
 struct GridHires {                     // a panel on the map's slice stack: its menu data and cell along the axis
@@ -115,6 +116,7 @@ struct GridRequest {
     bool enlarge = true;                // a small grid's tiles enlarged to >= 256 pixels (not in a full-resolution save)
     std::optional<GridZoom> zoom;       // the nested zoom (panels in step order)
     std::optional<double> at;           // the stack plane's place along the axis (Mpc) when the map shows a stack
+    CanvasGeom geom;                    // the canvas it is for (empty: none, a saved figure)
 };
 struct GridPanelInfo {                  // per panel shown (tests, the readout)
     std::string root, field, component;
@@ -130,7 +132,8 @@ struct GridPanelInfo {                  // per panel shown (tests, the readout)
     std::optional<std::array<int64_t, 4>> cells;      // ... its crop of the panel's plane
 };
 struct GridSavePanel {                 // what a saved figure draws of one panel (explore_save)
-    std::vector<double> values;         // [iy, ix] from the bottom, n1 x n0 (the plane as drawn)
+    std::shared_ptr<const std::vector<double>> plane;   // as drawn: n0 x n1, rows along the first plane axis
+    std::vector<double> values() const; // [iy, ix] from the bottom, n1 x n0
     int64_t n0 = 0, n1 = 0, n = 0;
     double lo = 0, hi = 1;
     bool log = false, box = false;
@@ -148,6 +151,7 @@ struct GridSavePanel {                 // what a saved figure draws of one panel
     std::vector<double> levels;                     // their levels (the bar's units)
     std::vector<ContourLabel> labels;               // their labels (picture pixels; only the saved figure draws them)
     int x0 = 0, y0 = 0;                             // its tile's top-left corner in the picture
+    std::string strokes_key;                        // what its contour layers are made from
 };
 struct GridResult {
     GridRequest req;
@@ -168,9 +172,18 @@ struct GridResult {
     std::optional<explore::ZoomLinks> links;        // the nested zoom's squares and lines (and the tiles: drags)
     std::vector<explore::ZoomPair> pairs;           // ... the squares per pair of panels (the saved figure)
     std::string error;
+    bool lines_pending = false;                     // shown while its contour lines are made
+    CanvasPrep prep;                                // what the canvas shows, made by the worker for its size
+    int traced = 0, stroked = 0;                    // the panels whose contour lines were followed, drawn anew (tests)
 };
 // the grid's picture (runs on a worker thread; throws on a file that cannot be read)
-GridResult make_grid(const GridRequest& q);
+// 'before_lines' gets the picture without its contour lines when some panel's are to be made
+// (raised 'newer': left without them, lines_pending)
+GridResult make_grid(const GridRequest& q, const std::function<void(const GridResult&)>& before_lines = {},
+                     const std::atomic<bool>* newer = nullptr);
+// what the last pictures' panels were made from is kept for the next one: let go of it (the bytes); 'on': keep nothing
+int64_t drop_grid_memo();
+void cap_grid_memo(bool on);
 // the cell of a panel's grid holding the map's place (choice 26), or its relative place when the place lies outside
 // that panel's box
 int64_t grid_index(const explore::OutputSet& o, int axis, double position, double rel);
@@ -215,6 +228,7 @@ public:
     std::function<void()> on_save, on_options;          // Save figure…, Options… (the Save options)
     std::optional<GridRequest> save_request() const { return request(); }
     std::shared_ptr<GridResult> last() const { return last_; }
+    void finish_lines();                                // the picture shown, when its contour lines are still to come
     boost::json::object dump() const;
     // grid_layout, grid_toggle, grid_shared, grid_merge, grid_fill_*, grid_zoom, grid_zoom_reset, grid_zoom_kind,
     // grid_zoom_res, grid_zoom_run, grid_zoom_cancel
@@ -241,6 +255,7 @@ private:
     std::optional<GridRequest> request() const;
     void submit(GridRequest q);
     void loop();
+    void show_picture(std::shared_ptr<GridResult> r);
     std::shared_ptr<const explore::OutputSet> by_root(const std::string& root) const;
 
     // ---- the nested zoom (explore_nested_ui.cc)
@@ -264,6 +279,10 @@ private:
     struct GzKept {                                     // a square's evaluation kept (its region as gridded)
         std::shared_ptr<const ZoomShot> shot;
         double bytes = 0;
+        // the plane last shown of it, "field|component": the same object while the panel shows that field, so that
+        // what the figure made from it is found again
+        std::string plane_of;
+        std::shared_ptr<const GridEvaluated> plane;
     };
     void build_zoom(QVBoxLayout* v);
     std::vector<std::optional<explore::Square>> zoom_rels(int n, int axis);
@@ -326,11 +345,13 @@ private:
     std::map<int, std::array<std::string, 3>> type_pref_;    // a row's chosen type: (prefix, estimator, root)
     uint64_t serial_ = 0;
     uint64_t submitted_ = 0;                            // the serial of the last request submitted
+    uint64_t left_ = 0;                                 // the last one's when the grid gave way: none up to it shows
     std::shared_ptr<GridResult> last_;
 
     std::mutex m_;
     std::condition_variable cv_;
     std::optional<GridRequest> pending_;
+    std::atomic<bool> newer_{false};                    // one is pending: the lines being made are left
     bool stop_ = false;
     std::thread thread_;
 };

@@ -766,6 +766,63 @@ def t_smooth3d_sums(tmp):
     return "at most %.1g (sums) and %.1g (transforms) of a cell off" % (worst["100"], worst["0"])
 
 
+def t_smooth3d_half(tmp):
+    """The same Gaussians through a grid of half the cells a side (widths of 3.3 cells and more): the plain transform's
+    cells to 1e-6 of each (1e-5 below 3.7 cells), of a density with a cluster beside voids and of a velocity's component,
+    on a periodic and an open box, at the faces too; a cell that is no number: no number in the map."""
+    rng = np.random.default_rng(6)
+    c = tmp / "s3h"
+    c.mkdir(parents=True, exist_ok=True)
+    (tmp / "nodata").mkdir(parents=True, exist_ok=True)
+    n = 104
+    d = np.exp(rng.normal(0, 2.0, (n,) * 3)).astype(np.float32)
+    d[30:33, 101:104, 0:3] = 3e6
+    d.tofile(c / "g.a_den")
+    v = rng.normal(0, 300, (n, n, n, 3)).astype(np.float32)
+    v.tofile(c / "g.a_vel")
+
+    def planes(reqs, **env):
+        pr = subprocess.run([str(LAMINA), "explore", "slice", "--root", str(tmp / "nodata"), "--dir", str(c)],
+                            capture_output=True, input=json.dumps(reqs), text=True, timeout=600, env={**os.environ, **env})
+        assert pr.returncode == 0, pr.stderr[-800:]
+        out = json.loads(pr.stdout)
+        assert not any("error" in q for q in out), [q.get("error") for q in out]
+        return [as_floats(q["values"]).reshape(n, n) for q in out]
+
+    worst = {}
+    for periodic in (True, False):
+        (c / "g.gui.json").write_text(json.dumps({"estimator": "ps", "box_mpc": [0, 52, 0, 52, 0, 52], "periodic": periodic}))
+        spectra = {}
+        for name, comp, x in (("density", "value", d), ("velocity", "x", v[..., 0])):
+            x = x.astype(float)
+            if not periodic:
+                for a in range(3):
+                    x = np.concatenate([x, np.flip(x, a)], a)
+            spectra[name, comp] = np.fft.rfftn(x)
+        for cells in (3.3, 3.7, 4.4, 5.0):
+            for (name, comp), sp in spectra.items():
+                m = sp.shape[0]
+                g = np.exp(-0.5 * (2 * np.pi * np.fft.fftfreq(m) * cells) ** 2)
+                want = np.fft.irfftn(sp * g[:, None, None] * g[None, :, None] * g[None, None, :m // 2 + 1], s=(m,) * 3, axes=(0, 1, 2))[:n, :n, :n]
+                reqs = [{"output": str(c / "g"), "name": name, "component": comp, "axis": a, "index": i, "gradient": "stored",
+                         "smooth": cells, "smooth3d": True} for a, i in ((0, 0), (0, 31), (1, 103), (2, 0), (2, 58))]
+                got, full = planes(reqs), planes(reqs, LAMINA_HALF_SMOOTH="0")
+                assert any((p != q).any() for p, q in zip(got, full)), "both the same way?"
+                for r, p in zip(reqs, got):
+                    w = np.take(want, r["index"], r["axis"])
+                    off = np.abs(p / w - 1).max() if name == "density" else np.abs(p - w).max() / np.abs(want).max()
+                    kind = "from 3.7 cells" if cells >= 3.7 else "below"
+                    worst[kind] = max(worst.get(kind, 0), off)
+                    assert off < (1e-6 if cells >= 3.7 else 1e-5), (periodic, cells, r, off)
+    d[7, 8, 9] = np.inf
+    d.tofile(c / "g.a_den")
+    r = {"output": str(c / "g"), "name": "density", "component": "value", "axis": 0, "index": 50, "gradient": "stored",
+         "smooth": 4.0, "smooth3d": True}
+    for env in ({}, {"LAMINA_HALF_SMOOTH": "0"}):
+        assert not np.isfinite(planes([r], **env)[0]).any(), env
+    return ", ".join(f"{k}: at most {x:.1g} off" for k, x in worst.items())
+
+
 def main():
     if not LAMINA.is_file():
         raise Skip("./lamina is not built (make lamina)")
@@ -783,6 +840,8 @@ def main():
           "not when LAMINA_NO_BRICKS is set or the grid changed since", lambda: t_bricks(TMP / "br"), required=True)
     check("smoothing in 3D by sums over the neighbours and by transforms: every cell to 1e-6 of itself",
           lambda: t_smooth3d_sums(TMP), required=True)
+    check("smoothing in 3D through half the cells a side: every cell to 1e-6 of itself from 3.7 cells on, 1e-5 from 3.3",
+          lambda: t_smooth3d_half(TMP), required=True)
     check("whole grids loaded in the background: mapped (no copy) or the map's component; the planes from them, a "
           "stopped load, a file cut short under its mapping (grids.full_load_plan / load_full)",
           lambda: t_full_load(TMP / "full"), required=True)

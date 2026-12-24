@@ -1061,6 +1061,18 @@ def t_missing():
             b.rename(a)
 
 
+def t_blocks():
+    """The particles read in blocks of another size: the same table."""
+    t = []
+    for k, extra in enumerate((("--threads", "4"), ("--threads", "4", "--particle-block", "7001"))):
+        lamina("-o", TMP / f"blocks{k}.h5", "--profile-min-cells", "0.3", "--n-boot", "20", "--min-count", "4", "--particles", "yes", *extra)
+        t.append(read_table(TMP / f"blocks{k}.h5"))
+    assert t[0].keys() == t[1].keys()
+    for k in t[0]:
+        a, b = np.asarray(t[0][k]), np.asarray(t[1][k])
+        assert a.dtype == b.dtype and (a.tobytes() == b.tobytes() if a.dtype != object else (a == b).all()), k
+
+
 def t_refusals():
     for args, words in ((("--streams", "x"), "--streams"), (("--particles", "maybe"), "--particles"),
                         (("--stream-edges", "0.5", "3"), "--stream-edges"), (("--stream-edges", "5", "3"), "--stream-edges"),
@@ -1107,6 +1119,7 @@ check("profiles in r / R200, the phase-space boundary and the stacks with bands"
 check("--accretion: Gamma, the stacks per Gamma bin, the rank correlation, More et al.'s splashback radius", t_accretion)
 check("options: cell streams, stream edges, centrals with R200m, mass edges, subhalos", t_options)
 check("halos from the trees", t_sources)
+check("the particles in smaller blocks: the same table", t_blocks)
 check("without the caustic grid or the particles; --particles yes / no", t_missing)
 check("bad arguments refused", t_refusals)
 check("plot_phase_halos.py draws the table", t_plot)

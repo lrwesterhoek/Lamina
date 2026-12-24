@@ -177,10 +177,7 @@ DiskPlan disk_plan(const std::vector<std::string>& run_cmd, const AfterSteps& af
         if (const ExtraField* f = extra_field(x); f && f->density) need_den = true;
     if ((defaults || !extras.empty()) && vel && vel->cells > 0 && vel->values > 0 && !(need_den && !den)) {
         const int64_t cube = vel->bytes / vel->values;   // one component's n^3 values
-        // the gradient family comes from the run's own gradient grid when it writes one of the mean flow (standard
-        // DTFE, or the face gradient): nothing staged for it (tool_meanfield_write.cc run_gradient_grid)
-        const bool run_gradient = find(".a_velGrad") && (face || !ps);
-        const MeanFieldWork w = mean_field_work(defaults, run_wrote, extras, {}, run_gradient);
+        const MeanFieldWork w = mean_field_work(defaults, run_wrote, extras, {});
         const auto paths = mean_field_paths(root + ".a_vel");
         for (const auto& nm : w.names()) plan.files.push_back({paths.at(nm), ncomp_of(nm) * cube, vel->sure, "meanfield", ""});
         if (w.staged_cubes > 0) {

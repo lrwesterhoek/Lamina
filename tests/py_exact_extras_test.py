@@ -161,8 +161,9 @@ def t_standard_identities():
     for b in BINS:
         run(b, snap, f"{b}plain", 32, fields=("density_a", "velocity_a"))
         run(b, snap, f"{b}with", 32)
-        for sfx in ("a_den", "a_vel"):
-            assert (TMP / f"{b}plain.{sfx}").read_bytes() == (TMP / f"{b}with.{sfx}").read_bytes(), (b, sfx)
+        # (without them the shared faces' deposit makes these two, with them the tetrahedra's own: the same to rounding)
+        for sfx, c in (("a_den", 1), ("a_vel", 3)):
+            assert rel(grid(f"{b}plain", sfx, 32, c), grid(f"{b}with", sfx, 32, c)) < 1e-6, (b, sfx)
     run("ps", snap, "pssplit", 32, extra=("--partition", "2", "2", "2"))
     for sfx in ("a_momentum", "a_denGrad"):
         assert rel(grid("pssplit", sfx, 32, 3), grid("pswith", sfx, 32, 3)) < 1e-5, sfx

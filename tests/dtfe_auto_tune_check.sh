@@ -7,6 +7,7 @@
 set -euo pipefail
 unset LAMINA_TRIANGULATION_THREADS   # the insert's own switch moves the plans: the suite sets none
 unset LAMINA_TEST_TUNE_UNIFORM    # (M sets it where it checks it)
+export LAMINA_STD_SWEEP=0         # (the plans of the partitioned runs; dtfe_sweep_test.py checks the sweep's)
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"

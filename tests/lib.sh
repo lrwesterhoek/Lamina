@@ -9,6 +9,8 @@ unset LAMINA_EXACT_AVERAGE
 # CPU unless '--gpu'), so both are pinned here, which also overrides a login export.
 export LAMINA_RUN_MODE=performance
 export LAMINA_GPU=0
+# Checkpoints from the first partition on: the suites that stop and resume runs are far shorter than the 5 minutes before a first one.
+export LAMINA_CHECKPOINT_EVERY=0
 
 # A python with numpy and a WORKING h5py: $PYTHON, else the probe in scripts/h5py_python.sh.
 source "$(dirname "${BASH_SOURCE[0]}")/../scripts/h5py_python.sh"
@@ -121,8 +123,9 @@ ps_checkpoint_dir() {
 }
 # key_of <output>: the settings key block of its checkpoint (the header is text; the grids follow it)
 key_of() { LC_ALL=C sed -n '/^key-begin$/,/^key-end$/p;/^header-end$/q' "$1.runlog.checkpoint/checkpoint" 2>/dev/null; }
-# mode_of <log>: the value of the header's 'run mode' line; share_of <log>: of its 'GPU share' line
-mode_of()  { LC_ALL=C sed -n 's/^[[:space:]]*run mode *: //p' "$1" | head -n 1; }
+# mode_of <log>: the value of the 'run mode' line (the last one: a later line replaces the header's); share_of <log>: of
+# the header's 'GPU share' line
+mode_of()  { LC_ALL=C sed -n 's/^[[:space:]]*run mode *: //p' "$1" | tail -n 1; }
 share_of() { LC_ALL=C sed -n 's/^[[:space:]]*GPU share *: //p' "$1" | head -n 1; }
 # no_checkpoint_why <child log> [folder]: for a kill case that found no checkpoint, the binary's own reason (its
 # 'could not be written' warning carries the room rule's 'only N GB free' text) and the volume's free space.
