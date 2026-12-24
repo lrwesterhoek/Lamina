@@ -21,6 +21,10 @@ void planInputHeader(User_options *userOptions);
 // (io/lattice_sites.cc). False: nothing done, readInputData takes the run.
 bool readLatticeSites(User_options *userOptions);
 
+// A '--ps-elements smooth' run: the smooth sheet through the snapshot's particles, on the sites of a lattice
+// (io/smooth_sites.cc). False: not such a run.
+bool readSmoothSites(User_options *userOptions);
+
 // Writes the requested unaveraged and volume-averaged fields to the output file(s).
 void writeOutputData(Quantities &uQuantities,
                      Quantities &aQuantities,

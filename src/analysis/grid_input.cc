@@ -323,6 +323,17 @@ std::string OutputInput::field_path(const std::string& field) const {
     return "";
 }
 
+std::vector<std::string> snapshot_files(const OutputInput& in) {
+    std::vector<std::string> files, there;
+    if (const auto side = read_json(in.root + ".gui.json"); side && side->is_object())
+        if (const json::value* file = side->as_object().if_contains("input_file"); file && file->is_string()) files.push_back(json::value_to<std::string>(*file));
+    files.push_back(first_combined_in(fs::path(in.root).parent_path().generic_string()));
+    std::error_code ec;
+    for (const std::string& f : files)
+        if (fs::is_regular_file(f, ec)) there.push_back(f);
+    return there;
+}
+
 OutputInput find_output(const std::string& path_in, const InputOverrides& ov) {
     OutputInput in;
     fs::path p = path_in;

@@ -236,6 +236,11 @@ JobTabs::MemoryFit JobTabs::memory_fit(const jobs::JobSpec& s, const json::objec
     return f;
 }
 
+// (the smooth sheet's memory grows with the cube of its sites)
+static void offer_fewer_sites(std::vector<std::string>& ways, const jobs::JobSpec& s) {
+    if (const double sites = jobs::job_smooth_sites(s); s.smooth() && sites != 1) ways.insert(ways.begin(), "fewer sites per spacing (More)");
+}
+
 std::vector<std::pair<std::string, std::string>> JobTabs::memory_lines(int job) {
     std::vector<std::pair<std::string, std::string>> out;
     std::string slower;                              // what of the settings makes the runs several times slower
@@ -278,7 +283,7 @@ std::vector<std::pair<std::string, std::string>> JobTabs::memory_lines(int job) 
     // the grids alone are too large for the memory, of one simulation and of several alike: said once
     auto grids_too_large = [&](const jobs::JobSpec& s, const json::object& plan, const MemoryFit& f, const std::string& folder) {
         const double grids = num_of(plan, "run_b");
-        if (f.fits || f.alone || !folder.empty() || !(grids > f.room * gb::kMemory) || s.estimator() != "ps") return false;
+        if (f.fits || f.alone || !folder.empty() || !(grids > f.room * gb::kMemory) || s.estimator() != "ps" || s.smooth()) return false;
         const std::pair<std::string, std::string> line{"warning", gb::memory(grids) + " of grids do not fit in " + gb::memory(f.room * gb::kMemory) +
                                                                       ": set a scratch folder (Settings) or choose Slice stack"};
         if (std::find(out.begin(), out.end(), line) == out.end()) out.push_back(line);
@@ -286,6 +291,7 @@ std::vector<std::pair<std::string, std::string>> JobTabs::memory_lines(int job) 
     };
     if (job == GRIDS && !spec.sim.empty() && !spec.is_stack()) {
         std::vector<std::string> ways = {"fewer fields"};
+        offer_fewer_sites(ways, spec);
         if (!spec.slice_plane.empty()) ways.push_back("a smaller hi-res slice");
         if (spec.scratch_dir.empty()) ways.push_back("a scratch folder (Settings)");
         const std::string instead = use_one_of(ways);
@@ -309,6 +315,7 @@ std::vector<std::pair<std::string, std::string>> JobTabs::memory_lines(int job) 
         const json::object* r = checked(custom, sub_key(jobs::detail::name_of(custom.input_file), 0, 0));
         if (!r) r = plan_of(plan_key(custom, "", std::nullopt));
         std::vector<std::string> ways = {"a smaller grid", "fewer fields"};
+        offer_fewer_sites(ways, custom);
         if (custom.scratch_dir.empty()) ways.push_back("a scratch folder (Settings)");
         if (r && num_of(*r, "predicted_gb") > 0)
             put(fit(custom, *r, "", custom.grid, custom.sample_points), "This run", use_one_of(ways));
@@ -326,6 +333,7 @@ std::vector<std::pair<std::string, std::string>> JobTabs::memory_lines(int job) 
             auto smaller = [&](int64_t n, int64_t nu) {
                 std::vector<std::string> ways = {"fewer fields"};
                 if (nu) ways.insert(ways.begin(), "fewer pixels");
+                offer_fewer_sites(ways, pipe);
                 if (pipe.scratch_dir.empty()) ways.push_back("a scratch folder (Settings)");
                 if (!nu) return use_one_of(ways);
                 for (int64_t k = nu / 2; k >= jobs::kAdaptiveMinNu; k /= 2) {
@@ -480,6 +488,8 @@ void JobTabs::sync_sizes(const std::string& tab) {
         box->setText(box->property("label").toString() + (bytes > 0 ? qs(" (" + gb::disk(bytes) + ")") : QString()));
         box->setToolTip(bytes > 0 ? sized_tip : tip);
     };
+    // (the box's words without a size: show())
+    w.keep_tess->setProperty("label", s.smooth() ? "Keep the smooth sheet for zooms" : "Keep a tessellation for zooms");
     const char* sized = own ? "Skipped when short of disk" : "Per snapshot; skipped when short of disk";
     show(w.keep_tess, "tessellation_b", "Skipped when short of disk", sized);
     show(w.brick_grids, "bricks_b", "From 512³; skipped when short of disk", sized);

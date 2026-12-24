@@ -20,7 +20,6 @@
 #include <cstdint>
 #include <cstdio>
 #include <filesystem>
-#include <fstream>
 #include <iostream>
 #include <limits>
 #include <numbers>
@@ -31,7 +30,6 @@
 #include <omp.h>
 
 #include "cli.h"
-#include "fieldset.h"
 #include "grid_input.h"
 #include "h5util.h"
 #include "npstats.h"
@@ -70,19 +68,7 @@ struct Snapshot {
 Snapshot snapshot_of(const OutputInput& in) {
     Snapshot s;
     s.cosmo = theory::snapshot_cosmology(in.root, &s.cosmo_source);
-    std::vector<std::string> files;
-    std::ifstream f(in.root + ".gui.json");
-    if (f) {
-        boost::system::error_code ec;
-        const std::string text((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
-        const boost::json::value v = boost::json::parse(text, ec);
-        if (!ec && v.is_object() && v.as_object().contains("input_file") && v.at("input_file").is_string())
-            files.push_back(boost::json::value_to<std::string>(v.at("input_file")));
-    }
-    files.push_back(first_combined_in(fs::path(in.root).parent_path().generic_string()));
-    for (const std::string& p : files) {
-        std::error_code ec;
-        if (!fs::is_regular_file(p, ec)) continue;
+    for (const std::string& p : snapshot_files(in)) {
         try {
             const h5::Id file = h5::open_file(p), hdr = h5::open_group(file, "Header");
             s.cosmo = theory::snapshot_cosmology(p, &s.cosmo_source);

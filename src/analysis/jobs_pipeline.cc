@@ -253,6 +253,7 @@ PipelineSpec::PipelineSpec() {
 void PipelineSpec::normalise() {
     if (quality.empty()) quality = kQualityDefault;
     advanced = advanced_object(clean_advanced(advanced, advanced_keys()));
+    prefix_of_quality(output_prefix, *this);
 }
 
 PipelineSpec PipelineSpec::from_dict(const json::object& d) {
@@ -676,6 +677,7 @@ Problems PipelineSpec::problems() const {
     for (auto& p : run_option_problems(*this)) out.push_back(p);
     for (auto& p : advanced_problems(*this)) out.push_back(p);
     if (slice) for (auto& p : slice_problems()) out.push_back(p);
+    for (auto& p : smooth_problems(*this, slice)) out.push_back(p);
     for (auto& p : ps_option_problems(*this)) out.push_back(p);
     bool bad_prefix = py_strip(output_prefix).empty();
     for (char c : output_prefix) bad_prefix = bad_prefix || c == '/' || py_space(c);
@@ -763,6 +765,7 @@ std::pair<std::vector<std::string>, Env> PipelineSpec::command() const {
     env.set("SCALAR_DATASET", "");
     env.update(ps_exact_env(m.deposit == "exact"));
     env.update(ps_run_env(*this));
+    env.update(smooth_env(*this));
     if (slice && planes > 1) env.set("THICKNESS", num(thickness));
     std::optional<std::vector<double>> w;
     try {

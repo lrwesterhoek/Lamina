@@ -1196,7 +1196,7 @@ int keep_tessellation_tool(int argc, char** argv) {
         return 0;
     }
     if (const std::string cells = ex::lattice_elements(*o); !cells.empty()) {      // (Explore's own is another one)
-        std::cout << "  Tessellation not kept: made with " << (cells == "lattice-linear" ? "lattice" : "curved") << " cells" << std::endl;
+        std::cout << "  Tessellation not kept: made with " << (cells == "lattice-linear" ? "lattice" : cells == "smooth" ? "smooth" : "curved") << " cells" << std::endl;
         return 0;
     }
     ex::ServerInputs in;

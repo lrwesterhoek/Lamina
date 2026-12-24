@@ -137,6 +137,7 @@ The app's own (a switch is off unless the default says otherwise):
 
 Test hooks, set only by the suites: `LAMINA_TEST_EXACT_R3D=1` (the exact deposit clips with r3d instead of the projection),
 `LAMINA_TEST_LATTICE_TETS=1` (curved cells are cut tetrahedron by tetrahedron, not face by face),
+`LAMINA_TEST_SHEET_BLOCKS` (the blocks per axis the smooth sheet is solved in),
 `LAMINA_TEST_NO_WINDOW_CROP=1` (each partition keeps the whole `--grid-window`), `LAMINA_TEST_CHECK_WINDOW_CROP`,
 `LAMINA_TEST_WALK`, `LAMINA_TEST_DEGREES` and `LAMINA_TEST_FX_BOUNDS` (internal consistency checks), `LAMINA_GPU_FAULT_AT`
 (a simulated GPU fault), `LAMINA_KEEP_TESS_FREE` (the share of the disk the tessellation kept for Explore leaves free),

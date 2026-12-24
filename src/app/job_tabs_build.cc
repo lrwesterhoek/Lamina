@@ -345,6 +345,14 @@ Collapsible* JobTabs::more_group(const std::string& tab, QLineEdit* extra) {
         wide = std::max(wide, row->control()->sizeHint().width());
         sh.machine.emplace_back(n.key, row);
     }
+    auto* sites = new AutoRow;
+    sites->set_choices(jobs::advanced_choices(spec, "smooth_sites"));
+    const char* more_sites = "More: a finer sheet, more memory";
+    set_tip(sites, more_sites);
+    sites->on_changed.push_back([this] { changed(); });
+    f->addRow(qs(jobs::advanced_row("smooth_sites")), sites);
+    if (QWidget* label = f->labelForField(sites)) set_tip(label, more_sites);
+    sh.machine.emplace_back("smooth_sites", sites);
     for (auto& [key, row] : sh.machine) row->control()->setMinimumWidth(wide);    // one column: the grey notes line up
     if (extra) f->addRow("Extra options", extra);
     sh.more = g;

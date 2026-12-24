@@ -157,6 +157,8 @@ User_options::User_options()
     psVertexMass = false;             // rho_bar * V_lag tet masses unless --ps-vertex-mass
     psFlatTets = false;               // tets flatter than the degeneracy tolerance are dropped unless --ps-flat-tets
     psElements = "delaunay";          // the Delaunay tessellation unless --ps-elements names a lattice element
+    psSmoothSites = 2.;               // --ps-smooth-sites
+    psStartsAsGiven = false;          // --ps-starts-as-given
     psSubdivide = 2;                  // --ps-subdivide
     psFoldLevels = 0;                 // --ps-fold-levels
     psCellStreams = 0;                // --ps-cell-streams
@@ -295,7 +297,7 @@ void User_options::addOptions(po::options_description &allOptions,
                     "Default: the input's.")
 #ifdef PHASE_SPACE
             ("ps-lagrangian-input", po::value<std::string>(&(this->lagrangianInputFilename)), "a Gadget snapshot (HDF5 or binary) with the initial positions, for an input without "
-                    "'InitialCoordinates'. '%i' in the name stands for the number of a split snapshot's file. The "
+                    "'InitialCoordinates' ('--ps-elements smooth' takes this file even so). '%i' in the name stands for the number of a split snapshot's file. The "
                     "particles are matched by ParticleIDs, so both need the same ones.")
             ("ps-flat-tets", po::bool_switch(&(this->psFlatTets)), "keep the tetrahedra that a fold squashed flat (|det| < 1e-6 edge^3), thickened to twice that, so "
                     "their mass stays where it lies. Otherwise they are dropped: their mass goes to the neighbours "
@@ -307,11 +309,18 @@ void User_options::addOptions(po::options_description &allOptions,
                     "  cubic = \tcurved cells of 3 x 3 x 3 spacings through 64 particles: closer on smooth fields, "
                     "worse in collapsed regions.\n"
                     "  lattice-linear = \tthe lattice cut into straight tetrahedra.\n"
-                    "The last three need a periodic box of n^3 particles that started near a cubic lattice, and take "
-                    "no '--partition', '--sample-points' or '--serve'.")
+                    "  smooth = \tcurved cells of the smoothest sheet through the particles, for few particles, a glass start "
+                    "(TNG) too. Needs an HDF5 snapshot of equal-mass particles.\n"
+                    "The three before it need a periodic box of n^3 particles that started near a cubic lattice. None of the four "
+                    "takes '--partition', '--sample-points' or '--serve'.")
+            ("ps-smooth-sites", po::value<double>(&(this->psSmoothSites))->default_value(2.), "with '--ps-elements smooth': lattice sites per particle spacing along each axis, 1 to 4 "
+                    "(default 2). The memory grows with the cube of it.")
+            ("ps-starts-as-given", po::bool_switch(&(this->psStartsAsGiven)), "with '--ps-elements smooth': leave the displacement that the initial positions hold already, such as "
+                    "TNG's at z = 127. Otherwise it is undone with their velocities.")
             ("ps-subdivide", po::value<int>(&(this->psSubdivide))->default_value(2), "with the lattice cells of '--ps-elements': straight sub-cubes per lattice spacing along each "
-                    "axis (default 2). The time grows with the cube of it.")
-            ("ps-fold-levels", po::value<int>(&(this->psFoldLevels))->default_value(0), "with '--ps-elements quadratic' or 'cubic': how many times a sub-cube that a fold crosses is "
+                    "axis (default 2; 'smooth' takes more by itself on a grid far finer than the particles). The time grows with the "
+                    "cube of it.")
+            ("ps-fold-levels", po::value<int>(&(this->psFoldLevels))->default_value(0), "with '--ps-elements quadratic', 'cubic' or 'smooth': how many times a sub-cube that a fold crosses is "
                     "halved again (default 0).")
             ("ps-lattice-ids", po::bool_switch(&(this->psLatticeIds)), "with '--ps-elements': each particle's lattice site from its ParticleID, ID - min(ID) = (i n + j) "
                     "n + k with i along x (N-GenIC's order), so no initial positions are needed. Gadget HDF5 only; "
@@ -1034,7 +1043,10 @@ void User_options::printOptions()
     if ( ( this->aField.selected() or this->uField.selected() ) and not this->deviceLine.empty() )
         message << "\t PS deposit             : " << this->deviceLine << "\n";
     // with the option only the rule is known here: the read decides, and readInputData says when the file is not read
-    if ( not this->lagrangianInputFilename.empty() )
+    if ( this->psElements == "smooth" and not this->lagrangianInputFilename.empty() )
+        message << "\t Lagrangian positions   : '" << this->lagrangianInputFilename
+                << "' (--ps-lagrangian-input, matched by ParticleIDs)\n";
+    else if ( not this->lagrangianInputFilename.empty() )
         message << "\t Lagrangian positions   : the snapshot's 'InitialCoordinates' when it has them, else '"
                 << this->lagrangianInputFilename << "' (--ps-lagrangian-input, matched by ParticleIDs)\n";
     else
@@ -2069,7 +2081,7 @@ void User_options::checkDirectoryOptions()
     {
         refuseICloud( "--tessellation-cache", this->tessellationCacheDir );
         struct stat st;
-        if ( not this->autoTuneReport and ( ::stat(this->tessellationCacheDir.c_str(), &st) != 0 or not S_ISDIR(st.st_mode) ) )   // (a report writes nothing there)
+        if ( not this->autoTuneReport and not this->listOutputs and ( ::stat(this->tessellationCacheDir.c_str(), &st) != 0 or not S_ISDIR(st.st_mode) ) )   // (neither writes there)
             throwError( "'--tessellation-cache ", this->tessellationCacheDir, "' is not an existing directory. Create it first (it must be on a local, non-synced volume with room for the tessellation)." );
         if ( this->poisson != 0 )
             throwError( "'--tessellation-cache' cannot be used with '--poisson': the particle positions are generated randomly each run, so a cached tessellation would not correspond to them." );
@@ -2191,8 +2203,15 @@ void User_options::checkPsDepositOptions(po::variables_map &vm)
     // lattice elements (--ps-elements, dtfe/ps_lattice_run.cc)
     if ( this->psElements != "delaunay" )
     {
-        if ( this->psElements != "quadratic" and this->psElements != "cubic" and this->psElements != "lattice-linear" )
-            throwError( "'--ps-elements' takes 'delaunay', 'quadratic', 'cubic' or 'lattice-linear', not '", this->psElements, "'." );
+        bool const smooth = this->psElements == "smooth";
+        if ( this->psElements != "quadratic" and this->psElements != "cubic" and this->psElements != "lattice-linear" and not smooth )
+            throwError( "'--ps-elements' takes 'delaunay', 'quadratic', 'cubic', 'lattice-linear' or 'smooth', not '", this->psElements, "'." );
+        if ( smooth and ( this->psLatticeIds or not vm["ps-lattice-tiles"].defaulted() ) )
+            throwError( "'--ps-elements smooth' takes the particles' own starting positions: drop '--ps-lattice-ids' and '--ps-lattice-tiles'." );
+        if ( smooth and not ( this->psSmoothSites >= 1. and this->psSmoothSites <= 4. ) )
+            throwError( "'--ps-smooth-sites' takes 1 to 4 sites a particle spacing." );
+        if ( not smooth and ( not vm["ps-smooth-sites"].defaulted() or this->psStartsAsGiven ) )
+            throwError( "'--ps-smooth-sites' and '--ps-starts-as-given' go with '--ps-elements smooth'." );
         if ( NO_DIM != 3 )
             throwError( "'--ps-elements ", this->psElements, "' is 3D only." );
         if ( not this->periodic )
@@ -2209,12 +2228,14 @@ void User_options::checkPsDepositOptions(po::variables_map &vm)
             throwError( "'--ps-elements ", this->psElements, "' takes each sub-tetrahedron's own velocity gradient: drop '",
                         this->faceGradientSource, "'." );
         if ( vm.count("partition") or vm.count("partition-index") or this->psServe
-             or not this->psSamplePointsFile.empty() or this->psCausticCusps or vm.count("ps-halo-release") )
+             or not this->psSamplePointsFile.empty() or this->psCausticCusps or vm.count("ps-halo-release")
+             or not this->psStackFile.empty() )
             throwError( "'--ps-elements ", this->psElements, "' cannot be combined with '--partition' (it works in x slabs "
-                        "of its own), '--partition-index', '--serve', '--sample-points', '--ps-caustic-cusps' or "
-                        "'--ps-halo-release'." );
+                        "of its own), '--partition-index', '--serve', '--sample-points', '--ps-caustic-cusps', "
+                        "'--ps-halo-release' or '--ps-stack'." );
         if ( this->psSubdivide < 1 or this->psSubdivide > 16 )
             throwError( "'--ps-subdivide' takes 1 to 16 sub-cubes per spacing." );
+        if ( smooth and vm["ps-subdivide"].defaulted() ) this->psSubdivide = 0;   // (as fine as the grid asks: ps_lattice_plan.h latticeCut)
         if ( this->psFoldLevels < 0 or this->psFoldLevels > 6 )
             throwError( "'--ps-fold-levels' takes 0 to 6." );
         if ( this->psCellStreams < 0 or this->psCellStreams > 1000000 )
@@ -2235,7 +2256,9 @@ void User_options::checkPsDepositOptions(po::variables_map &vm)
     {
         if ( not vm["ps-subdivide"].defaulted() or not vm["ps-fold-levels"].defaulted() or this->psLatticeIds
              or not vm["ps-lattice-tiles"].defaulted() )
-            throwError( "'--ps-subdivide', '--ps-fold-levels', '--ps-lattice-ids' and '--ps-lattice-tiles' go with '--ps-elements quadratic', 'cubic' or 'lattice-linear'." );
+            throwError( "'--ps-subdivide', '--ps-fold-levels', '--ps-lattice-ids' and '--ps-lattice-tiles' go with '--ps-elements quadratic', 'cubic' or 'lattice-linear' (the first two with 'smooth' too)." );
+        if ( not vm["ps-smooth-sites"].defaulted() or this->psStartsAsGiven )
+            throwError( "'--ps-smooth-sites' and '--ps-starts-as-given' go with '--ps-elements smooth'." );
         // '--ps-cell-streams' on the Delaunay tessellation (ps_cell_streams.h): the exact deposit's pieces, 3D
         if ( this->psCellStreams != 0 )
         {

@@ -312,6 +312,15 @@ void ChoiceRadios::set_value(const std::string& key) {
     radios_[i]->setChecked(true);
 }
 
+void ChoiceRadios::offer(const std::string& key, bool on) {
+    QRadioButton* b = button(key);
+    if (!b) return;
+    b->setVisible(on);
+    if (on || !b->isChecked()) return;
+    QSignalBlocker block(group_);
+    radios_[0]->setChecked(true);
+}
+
 QRadioButton* ChoiceRadios::button(const std::string& key) const {
     for (size_t k = 0; k < keys_.size(); k++)
         if (keys_[k] == key) return radios_[k];
@@ -462,6 +471,10 @@ void CheckDelegate::paint(QPainter* painter, const QStyleOptionViewItem& option,
 
 // ================================================================ AutoRow
 
+static bool same_value(const boost::json::value& a, const boost::json::value& b) {      // (3 and 3.0 are the same)
+    return a.is_number() && b.is_number() ? a.to_number<double>() == b.to_number<double>() : a == b;
+}
+
 AutoRow::AutoRow(int least, int most) : spin_(new QSpinBox), note_(new FormNote) {
     auto* row = new QHBoxLayout(this);
     flush(row);
@@ -473,15 +486,50 @@ AutoRow::AutoRow(int least, int most) : spin_(new QSpinBox), note_(new FormNote)
     row->addWidget(note_, 1);
 }
 
+AutoRow::AutoRow() : combo_(new QComboBox), note_(new FormNote) {
+    auto* row = new QHBoxLayout(this);
+    flush(row);
+    combo_->addItem("Automatic");
+    QObject::connect(combo_, qOverload<int>(&QComboBox::currentIndexChanged), this, [this](int) { emit_all(on_changed); });
+    row->addWidget(combo_);
+    row->addWidget(note_, 1);
+}
+
+QWidget* AutoRow::control() const { return spin_ ? static_cast<QWidget*>(spin_) : combo_; }
+
 boost::json::value AutoRow::value() const {
+    if (combo_) {
+        const int i = combo_->currentIndex();
+        return 0 <= i && i < int(values_.size()) ? values_[size_t(i)] : boost::json::value(nullptr);
+    }
     return spin_->value() == spin_->minimum() ? boost::json::value(nullptr) : boost::json::value(int64_t(spin_->value()));
 }
 
 void AutoRow::set_value(const boost::json::value& v) {
+    if (combo_) {
+        const auto it = std::find_if(values_.begin(), values_.end(), [&v](const auto& own) { return same_value(own, v); });
+        QSignalBlocker block(combo_);
+        combo_->setCurrentIndex(it == values_.end() ? 0 : int(it - values_.begin()));
+        return;
+    }
     const int target = v.is_null() ? spin_->minimum() : v.is_double() ? int(v.as_double()) : int(v.to_number<int64_t>());
     if (spin_->value() == target) return;
     QSignalBlocker block(spin_);
     spin_->setValue(target);
+}
+
+void AutoRow::set_choices(const std::vector<std::pair<boost::json::value, std::string>>& choices) {
+    bool same = choices.size() == values_.size();
+    for (size_t i = 0; same && i < choices.size(); i++) same = same_value(values_[i], choices[i].first);
+    if (same) return;
+    const boost::json::value keep = value();
+    {
+        QSignalBlocker block(combo_);
+        combo_->clear();
+        values_.clear();
+        for (const auto& [v, text] : choices) values_.push_back(v), combo_->addItem(qs(text));
+    }
+    set_value(keep);
 }
 
 void AutoRow::set_note(const QString& text) { note_->setText(text); }

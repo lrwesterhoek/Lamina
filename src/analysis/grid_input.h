@@ -48,6 +48,10 @@ struct InputOverrides {
 // reason when it is none of them.
 OutputInput find_output(const std::string& path, const InputOverrides& ov);
 
+// The snapshots on disk a grid set may be made from, the likeliest first: the file its run read (its .gui.json), then the
+// merged one beside the grids
+std::vector<std::string> snapshot_files(const OutputInput& in);
+
 // The density in rho/rho_bar, float32, averaged over k^3 blocks (k = 1: as stored). A physical-units grid is divided
 // by the header's rho_bar, as FieldSet.density(units='mean').
 Grid<float> read_density(const OutputInput& in, int k);

@@ -190,7 +190,7 @@ def close(a, b):
     return a == b
 
 
-NEWER = {"annihilation": "annihilation", "annihilation_same": "annihilationSame", "fold_class": "foldClass"}   # (made since: grids.py has none of them)
+NEWER = {"annihilation": "annihilation", "annihilation_same": "annihilationSame", "fold_class": "foldClass", "nexus_class": "nexusClass"}   # (made since: grids.py has none of them)
 
 
 def t_fields():

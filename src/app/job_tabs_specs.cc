@@ -102,6 +102,8 @@ bool machine_row(const jobs::JobSpec& s, const std::string& key) {
     const auto* c = dynamic_cast<const jobs::CustomSpec*>(&s);
     const bool stack = s.output() == "stack";
     if (key == "nsub") return s.estimator() == "ps" && s.quality == "fast" && !stack;
+    if (key == "smooth_sites") return s.smooth();
+    if (s.smooth() && (key == "partition" || key == "max_concurrent")) return false;
     if (key == "partition") return !stack && !(c && c->lattice());
     if (key == "max_concurrent") return !(stack && static_cast<const jobs::RunSpec&>(s).stack_method != "exact") && !(c && c->lattice());
     return true;
@@ -135,6 +137,7 @@ void JobTabs::load_shared(const std::string& tab) {
     const json::object* set = s.advanced.if_object();
     for (auto& [key, row] : w.machine) {
         const json::value* v = set ? set->if_contains(key) : nullptr;
+        if (key == "smooth_sites") row->set_choices(jobs::advanced_choices(s, key));
         row->set_value(v ? *v : json::value(nullptr));
     }
 }
@@ -142,18 +145,20 @@ void JobTabs::load_shared(const std::string& tab) {
 void JobTabs::read_shared(const std::string& tab) {
     jobs::JobSpec& s = tab_spec(tab);
     RunTabWidgets& w = shared_[tab];
+    w.quality->offer("smooth", s.estimator() == "ps" && s.dim() == 3);
     s.quality = s.output() == "stack" ? "exact" : w.quality->value();      // (a stack: its two methods are that choice)
     s.fields = checked_names(w.fields.checks);
     s.caustics = w.caustics->isChecked();
-    s.caustic_cusps = w.cusps->isChecked() && w.caustics->isChecked();
+    const bool smooth = s.smooth();                                         // (the rows that Smooth hides count as off)
+    s.caustic_cusps = w.cusps->isChecked() && w.caustics->isChecked() && !smooth;
     s.run_mode = w.run_mode->currentData().toString().isEmpty() ? "balanced" : ss(w.run_mode->currentData().toString());
     s.start_over = w.start_over->isChecked();
     s.keep_tess = w.keep_tess->isChecked();
     s.brick_grids = w.brick_grids->isChecked();
     s.mean_field_grids = true;
     s.mean_field_extra = words_of(w.mf_extra);
-    s.stream_twins = words_of(w.twins);
-    s.density_weighted = words_of(w.rho);
+    s.stream_twins = smooth ? "" : words_of(w.twins);
+    s.density_weighted = smooth ? "" : words_of(w.rho);
     json::object o;
     if (!s.own_precision() && s.output() != "stack" && w.precision->currentData().toString() == "double") o["precision"] = "double";
     for (const auto& [key, row] : w.machine)
@@ -283,9 +288,12 @@ void JobTabs::read_widgets() {
     read_shared("grids");
     s.grid = to_int(g.grid->text());
     s.output_prefix = text_of(g.prefix);
+    jobs::prefix_of_quality(s.output_prefix, s);
+    if (ss(g.prefix->text()) != s.output_prefix) g.prefix->setText(qs(s.output_prefix));
     s.plan_only = g.plan_only->isChecked();
     const QString plane = plane_combo_->currentData().toString();
-    if (there || plane == kNewSlice) s.slice_plane = plane == kNewSlice ? "" : ss(plane);
+    if (s.smooth()) s.slice_plane.clear();
+    else if (there || plane == kNewSlice) s.slice_plane = plane == kNewSlice ? "" : ss(plane);
     s.slice_vel_grad = vg_check_->isChecked();
     // ... as a Pipeline job
     jobs::PipelineSpec& p = pipe;
@@ -302,7 +310,7 @@ void JobTabs::read_widgets() {
     p.vel_grad = s.slice_vel_grad;
     p.plan_only = s.plan_only;
     p.force = false;
-    if (plane_combo_->findData(kNewSlice) >= 0) p.slice = plane == kNewSlice;      // (not on offer: as it was)
+    if (plane_combo_->findData(kNewSlice) >= 0) p.slice = plane == kNewSlice && !s.smooth();      // (not on offer: as it was)
     p.nu = to_int(p_nu_->currentText());
     p.adaptive = p_adaptive_->isChecked();
     p.axis = ss(p_axis_->currentData().toString());
@@ -317,10 +325,10 @@ void JobTabs::read_widgets() {
     RunTabWidgets& ow = shared_["custom"];
     c.estimator_ = o_ps_->isChecked() ? "ps" : "dtfe";
     c.elements = o_cells_->currentData().toString().isEmpty() ? "delaunay" : ss(o_cells_->currentData().toString());
+    c.dim_ = o_dim_->currentData().toInt() ? o_dim_->currentData().toInt() : 3;
     read_shared("custom");
     c.input_file = text_of(o_file_);
     c.input_type = o_type_->currentData().toLongLong() ? o_type_->currentData().toLongLong() : 105;
-    c.dim_ = o_dim_->currentData().toInt() ? o_dim_->currentData().toInt() : 3;
     c.precision = ss(ow.precision->currentData().toString());
     c.mpc_unit = o_unit_->value();
     c.periodic = o_periodic_->isChecked();
@@ -344,6 +352,9 @@ void JobTabs::read_widgets() {
     c.extra_args = text_of(o_extra_);
     c.output_dir = text_of(o_outdir_);
     c.output_name = text_of(ow.prefix);
+    jobs::prefix_of_quality(c.output_name, c);
+    if (ss(ow.prefix->text()) != c.output_name) ow.prefix->setText(qs(c.output_name));
+    if (c.smooth()) c.scalar_dataset.clear(), c.sample_points.clear(), c.halo_release_ = 0, c.flat_tets = false;      // (their rows are hidden)
     read_plots();
     pipe.maps = plots.options.as_object()[kSliceMaps];
 }

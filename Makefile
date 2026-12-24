@@ -586,10 +586,12 @@ flat_predicates.deps          = CGAL_triangulation/flat_predicates.cc CGAL_trian
 ps_point_eval.deps            = CGAL_triangulation/ps_point_eval.cc CGAL_triangulation/ps_point_eval_detail.h CGAL_triangulation/ps_point_flat.h $(TRIANG_HEADERS)
 ps_serve.deps                 = CGAL_triangulation/ps_serve.cc CGAL_triangulation/ps_point_eval_detail.h CGAL_triangulation/ps_point_flat.h $(TRIANG_HEADERS)
 ps_mean_streams.deps          = CGAL_triangulation/ps_mean_streams.cc $(TRIANG_HEADERS)
+# '--ps-elements smooth': the smooth sheet through the particles (it includes lamina's batched Fourier transform)
+smooth_sheet.deps             = smooth_sheet.cc smooth_sheet.h env_knobs.h analysis/batch_fft.cc analysis/batch_fft.h
 
 # The objects in link order (the order fixes the binaries' layout). build_info, kdtree2 and r3d have rules of their own.
 CC_STEMS     = user_options quantities NGP_interpolation CIC_interpolation TSC_interpolation PCS_interpolation SPH_interpolation interlacing random web_fields
-TRIANG_STEMS = unaveraged_interpolation averaged_interpolation_1 averaged_interpolation_2 ps_interpolation mesh_deposit lattice_faces point_raster flat_delaunay flat_predicates std_sweep pair_sums ps_point_eval ps_serve ps_mean_streams
+TRIANG_STEMS = unaveraged_interpolation averaged_interpolation_1 averaged_interpolation_2 ps_interpolation mesh_deposit lattice_faces point_raster flat_delaunay flat_predicates std_sweep pair_sums ps_point_eval ps_serve ps_mean_streams smooth_sheet
 PROGRAM_HEAD = DTFE triangulation main kdtree2 r3d
 PROGRAM_TAIL = $(CC_STEMS) scratch_alloc auto_tune input_output $(TRIANG_STEMS)
 LIBRARY_OBJS = $(call objs,$(OBJ_DIR),DTFE_l triangulation_l kdtree2_l r3d scratch_alloc_stub_l $(addsuffix _l,$(CC_STEMS) auto_tune input_output $(TRIANG_STEMS)))
@@ -612,8 +614,8 @@ $(foreach n,DTFE triangulation scratch_alloc_stub $(CC_STEMS) auto_tune input_ou
 FAST_FLOAT = -ffp-contract=fast -fno-rounding-math -fno-math-errno
 # (Windows keeps the stack to 16 bytes and gcc still spills 32-byte registers there with aligned moves: 16-byte ones instead)
 FAST_FLOAT += $(if $(filter windows,$(PLATFORM)),-mno-avx)
-$(foreach n,mesh_deposit lattice_faces point_raster flat_delaunay std_sweep pair_sums,$(OBJ_DIR)/$(n)$(OBJ_EXT) $(OBJ_DIR)/$(n)_l$(OBJ_EXT)): COMPILE_FLAGS += $(FAST_FLOAT)
-$(foreach n,mesh_deposit lattice_faces point_raster flat_delaunay std_sweep pair_sums,$(OBJ_DIR_PS)/$(n)$(OBJ_EXT)): COMPILE_FLAGS_PS += $(FAST_FLOAT)
+$(foreach n,mesh_deposit lattice_faces point_raster flat_delaunay std_sweep pair_sums smooth_sheet,$(OBJ_DIR)/$(n)$(OBJ_EXT) $(OBJ_DIR)/$(n)_l$(OBJ_EXT)): COMPILE_FLAGS += $(FAST_FLOAT)
+$(foreach n,mesh_deposit lattice_faces point_raster flat_delaunay std_sweep pair_sums smooth_sheet,$(OBJ_DIR_PS)/$(n)$(OBJ_EXT)): COMPILE_FLAGS_PS += $(FAST_FLOAT)
 
 # c-blosc (BLOSC, above): its flag for the snapshot reader only; the stamp, named by the mode, rebuilds it on a toggle
 $(OBJ_DIR)/input_output$(OBJ_EXT) $(OBJ_DIR)/input_output_l$(OBJ_EXT) $(OBJ_DIR_PS)/input_output$(OBJ_EXT): DTFE_INC += $(BLOSC_FLAGS)
@@ -693,7 +695,7 @@ library-build: set_directories set_directories_2 copy_headers $(LIBRARY_OBJS) $(
 # C++20, separate from the DTFE objects. -ffp-contract=off with every compiler: the smoothing and the sums keep
 # numpy/scipy's own rounding, so 'lamina voids --python' rebuilds the Python pipeline's catalogues.
 LAMINA_OBJ_DIR = ./o_lamina
-LAMINA_NAMES = lamina_main run_times voids extrema spectral smooth3d spectrum3d catalogue_io grid_input json_impl util fieldset pointstack tool_coarse bricks tool_bricks disk_plan run_plan manifest tool_manifest tool_field_table tool_columns tool_plane h5util tool_merge tool_demo tool_meanfield tool_meanfield_write tool_compare tool_stack query_client proc npstats void_stats void_source table_io tool_profiles tool_environment theory tool_population tool_shapes tool_fieldstats tool_skeleton tool_pointmaps tool_redshifts figstats tool_convergence tool_fate watershed tool_basins tool_voidtree tool_fields tool_correlation tool_phivoids tool_veldiv tool_spectrum tool_shear sublink groupcat tool_track tool_halos halocat tool_voidhalos halo_env halo_branches splashback tool_haloassembly tool_phasehalos tool_tidaltorque tool_satellites tool_slices tool_export tool_run runlog machine jobs jobs_up_to_date jobs_pipeline jobs_custom jobs_data jobs_plot tool_runs tool_runs_grids tool_job critical tool_critical jobrun jobqueue sim_jobs launcher_text jobs_find jobs_setup run_layout explore_data explore_view explore_slice explore_voids explore_contours explore_flow explore_zoom explore_server explore_hires explore_nested view3d volume3d caustic_skeleton tool_skeleton_mesh scene3d presets3d tool_view3d tess_cache tool_explore tool_twin tool_box_set expansion twin_pm pm_force batch_fft derived_cube line_sums half_smooth block_reader particle_rows fof tool_antihalos tool_streams tool_stream_velocities nearest_grid tool_foldclass quijote tool_quijote treepm treepm_gpu treepm_gpu_tree treepm_run zoom_ics halo_so point_env tool_zoom
+LAMINA_NAMES = lamina_main run_times voids extrema spectral smooth3d spectrum3d catalogue_io grid_input json_impl util fieldset pointstack tool_coarse bricks tool_bricks disk_plan run_plan manifest tool_manifest tool_field_table tool_columns tool_plane h5util tool_merge tool_demo tool_meanfield tool_meanfield_write tool_compare tool_stack query_client proc npstats void_stats void_source table_io tool_profiles tool_environment theory tool_population tool_shapes tool_fieldstats tool_skeleton tool_pointmaps tool_redshifts figstats tool_convergence tool_fate watershed tool_basins tool_voidtree tool_fields tool_correlation tool_phivoids tool_veldiv tool_spectrum tool_shear sublink groupcat tool_track tool_halos halocat tool_voidhalos halo_env halo_branches splashback tool_haloassembly tool_phasehalos tool_tidaltorque tool_satellites tool_slices tool_export tool_run runlog machine jobs jobs_up_to_date jobs_pipeline jobs_custom jobs_data jobs_plot tool_runs tool_runs_grids tool_job critical tool_critical jobrun jobqueue sim_jobs launcher_text jobs_find jobs_setup run_layout explore_data explore_view explore_slice explore_voids explore_contours explore_flow explore_zoom explore_server explore_hires explore_nested view3d volume3d caustic_skeleton tool_skeleton_mesh scene3d presets3d tool_view3d tess_cache tool_explore tool_twin tool_box_set expansion twin_pm pm_force batch_fft derived_cube line_sums half_smooth block_reader particle_rows fof tool_antihalos tool_streams tool_stream_velocities nearest_grid tool_foldclass quijote tool_quijote treepm treepm_gpu treepm_gpu_tree treepm_run zoom_ics halo_so point_env tool_zoom nexus_scales nexus tool_nexus
 LAMINA_OBJS = $(addprefix $(LAMINA_OBJ_DIR)/,$(addsuffix $(OBJ_EXT),$(LAMINA_NAMES)))
 LAMINA_OPENMP = $(if $(filter macos,$(PLATFORM)),-fopenmp=libomp,-fopenmp)
 LAMINA_FLAGS = $(if $(filter debug,$(BUILD_MODE)),-O0 -g3,-O3 -DNDEBUG) -std=c++20 $(LAMINA_OPENMP) -ffp-contract=off \
@@ -730,6 +732,8 @@ endif
 endif
 # the particle-mesh force and its transforms: fused multiply-adds where the CPU has them (nothing there copies NumPy's rounding)
 $(LAMINA_OBJ_DIR)/pm_force$(OBJ_EXT) $(LAMINA_OBJ_DIR)/batch_fft$(OBJ_EXT) $(LAMINA_OBJ_DIR)/line_sums$(OBJ_EXT): LAMINA_FLAGS += -ffp-contract=fast
+# the NEXUS+ signatures: these too, and square roots without errno (Windows: 16-byte registers, see FAST_FLOAT)
+$(LAMINA_OBJ_DIR)/nexus_scales$(OBJ_EXT): LAMINA_FLAGS += -ffp-contract=fast -fno-math-errno -fno-trapping-math $(if $(filter windows,$(PLATFORM)),-mno-avx)
 # the density's environment at points: double sums rounded to float32, or checked against the transforms
 $(LAMINA_OBJ_DIR)/point_env$(OBJ_EXT): LAMINA_FLAGS += -ffp-contract=fast
 

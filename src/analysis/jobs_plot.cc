@@ -753,6 +753,13 @@ std::vector<Step> PlotSpec::steps() const {
         } else if (key == "tidaltorque" || key == "satellites") {
             auto a = cat(cat(base, {"--sim", sim, "--snaps"}), snap_words);
             out.push_back(Step{name + nsn, cat(a, set_args(key)), env, "", ""});
+        } else if (key == "nexus") {
+            for (const auto n : snaps) {
+                auto a = cat(base, {"--sim", sim, "--snap", std::to_string(n)});
+                if (method != "auto") a.insert(a.end(), {"--estimator", method});
+                if (!prefix.empty()) a.insert(a.end(), {"--prefix", prefix});
+                out.push_back(Step{name + ", snapshot " + snap3(n), cat(a, set_args(key)), env, "", ""});
+            }
         } else if (key == "core") {
             const std::string mode = str(opt(key, "mode"));
             auto a = cat(base, {mode});

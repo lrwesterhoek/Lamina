@@ -59,7 +59,8 @@ const std::vector<std::pair<std::string, std::string>>& ps_fields() {
 }
 
 std::string quality_tip(const std::string& q) {
-    static const std::map<std::string, std::string> tips = {{"fast", "Noisier cell averages"}};
+    static const std::map<std::string, std::string> tips = {{"smooth", "Rounder shapes from few particles; slower"},
+                                                            {"fast", "Noisier cell averages"}};
     auto it = tips.find(q);
     return it == tips.end() ? "" : it->second;
 }

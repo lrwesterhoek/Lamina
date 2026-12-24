@@ -97,6 +97,7 @@ public:
     std::string value() const;
     void set_value(const std::string& key);
     QRadioButton* button(const std::string& key) const;
+    void offer(const std::string& key, bool on);      // a choice of some jobs only: hidden for the others, which fall back to the first
     const std::vector<QRadioButton*>& radios() const { return radios_; }
     Callbacks on_changed;
 
@@ -171,15 +172,19 @@ private:
 class AutoRow : public QWidget {
 public:
     AutoRow(int least, int most);
-    QSpinBox* control() const { return spin_; }
+    AutoRow();                                      // a few choices instead of a number: set_choices
+    QWidget* control() const;
     boost::json::value value() const;
     void set_value(const boost::json::value& v);    // the value shown already leaves the box alone
+    void set_choices(const std::vector<std::pair<boost::json::value, std::string>>& choices);    // (the first is Automatic)
     void set_note(const QString& text);
     Callbacks on_changed;
 
 private:
-    QSpinBox* spin_;
+    QSpinBox* spin_ = nullptr;
+    QComboBox* combo_ = nullptr;
     FormNote* note_;
+    std::vector<boost::json::value> values_{nullptr};
 };
 
 // Draws the tick boxes of a checkable list or table itself (the native macOS style paints the current row's only).

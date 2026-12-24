@@ -26,6 +26,52 @@ inline void latticeSiteOf(uint64_t const s, uint64_t const T, uint64_t const m, 
     idx[2] = tile % T * m + g % m;
 }
 
+// the particles' masses: their sum, the least and the largest (1 each where the run reads none, or for '--auto-tune-report'
+// where only a dataset has them)
+struct LatticeMasses { double total = 0., least = std::numeric_limits<double>::max(), most = 0.; };
+LatticeMasses latticeMasses(User_options const &u, std::vector<SnapshotSegment> const &segs, size_t const kRows)
+{
+    LatticeMasses M;
+    for (auto const &s : segs)
+    {
+        if ( not u.readParticleData[1] or s.mass != 0. or u.autoTuneReport )
+        {
+            double const mass = u.readParticleData[1] and s.mass != 0. ? double( Real( s.mass ) ) : 1.;
+            M.total += mass * double( s.rows );
+            M.least = std::min( M.least, mass ); M.most = std::max( M.most, mass );
+            continue;
+        }
+        H5Handle f( H5Fopen( s.file.c_str(), H5F_ACC_RDONLY, H5P_DEFAULT ), H5Fclose );
+        std::string const name = H5Lexists( f.id, ( s.group + "/Mass" ).c_str(), H5P_DEFAULT ) > 0 ? "Mass" : "Masses";
+        if ( H5Lexists( f.id, ( s.group + "/" + name ).c_str(), H5P_DEFAULT ) <= 0 )
+            throwError( "The header gives no common mass for '" + s.group + "' (MassTable = 0), but neither a 'Mass' nor a "
+                        "'Masses' dataset exists there." );
+        H5Handle d( H5Dopen2( f.id, ( s.group + "/" + name ).c_str(), H5P_DEFAULT ), H5Dclose );
+        std::vector<float> w;
+        for (hsize_t lo = 0; lo < s.rows; lo += kRows)
+        {
+            hsize_t const m = std::min<hsize_t>( kRows, s.rows - lo );
+            snapshotRows( d.id, lo, m, H5T_NATIVE_FLOAT, w, 1, s, name.c_str() );
+            for (float const x : w)
+            {
+                M.total += double( x );
+                M.least = std::min( M.least, double( x ) ); M.most = std::max( M.most, double( x ) );
+            }
+        }
+    }
+    return M;
+}
+
+// the box's mean density from the sum of the masses (averageDensity, subpartition.h)
+void latticeMeanDensity(User_options &u, double const total, MESSAGE::Message &message)
+{
+    double volume = 1.;
+    for (int d = 0; d < NO_DIM; ++d) volume *= double( u.boxCoordinates.coords[2*d+1] ) - double( u.boxCoordinates.coords[2*d] );
+    u.averageDensity = Real( total / double( u.boxCoordinates.volume() ) );
+    u.averageDensityExact = volume > 0. and total > 0. ? total / volume : -1.;
+    message << "Average density in the box: " << u.averageDensity << "\n" << MESSAGE::Flush;
+}
+
 } // namespace
 
 // True: 'userOptions' holds the box, the mean density, the particle count (psPresetN) and the particles on their sites
@@ -89,33 +135,7 @@ bool readLatticeSites(User_options *userOptions)
 
     // the mean density, as the general reader's particles give it (averageDensity, subpartition.h)
     size_t const kRows = size_t( 1 ) << 24;   // rows a block (0.5 GB for the three arrays)
-    if ( u.averageDensity < Real(0.) )
-    {
-        double total = 0.;
-        for (auto const &s : segs)
-        {
-            if ( not u.readParticleData[1] ) { total += double( s.rows ); continue; }
-            if ( s.mass != 0. or u.autoTuneReport ) { total += double( Real( s.mass != 0. ? s.mass : 1. ) ) * double( s.rows ); continue; }
-            H5Handle f( H5Fopen( s.file.c_str(), H5F_ACC_RDONLY, H5P_DEFAULT ), H5Fclose );
-            std::string const name = H5Lexists( f.id, ( s.group + "/Mass" ).c_str(), H5P_DEFAULT ) > 0 ? "Mass" : "Masses";
-            if ( H5Lexists( f.id, ( s.group + "/" + name ).c_str(), H5P_DEFAULT ) <= 0 )
-                throwError( "The header gives no common mass for '" + s.group + "' (MassTable = 0), but neither a 'Mass' nor a "
-                            "'Masses' dataset exists there." );
-            H5Handle d( H5Dopen2( f.id, ( s.group + "/" + name ).c_str(), H5P_DEFAULT ), H5Dclose );
-            std::vector<float> w;
-            for (hsize_t lo = 0; lo < s.rows; lo += kRows)
-            {
-                hsize_t const m = std::min<hsize_t>( kRows, s.rows - lo );
-                snapshotRows( d.id, lo, m, H5T_NATIVE_FLOAT, w, 1, s, name.c_str() );
-                for (float const x : w) total += double( x );
-            }
-        }
-        double volume = 1.;
-        for (int d = 0; d < NO_DIM; ++d) volume *= double( u.boxCoordinates.coords[2*d+1] ) - double( u.boxCoordinates.coords[2*d] );
-        u.averageDensity = Real( total / double( u.boxCoordinates.volume() ) );
-        u.averageDensityExact = volume > 0. and total > 0. ? total / volume : -1.;
-        message << "Average density in the box: " << u.averageDensity << "\n" << MESSAGE::Flush;
-    }
+    if ( u.averageDensity < Real(0.) ) latticeMeanDensity( u, latticeMasses( u, segs, kRows ).total, message );
     if ( u.autoTuneReport ) return true;
 
     MESSAGE::Message( MESSAGE::brief( u.verboseLevel ) )

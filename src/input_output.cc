@@ -250,6 +250,7 @@ static void noInitialPositions(User_options const &u)
 #include "io/snapshot_rows.cc"     // a snapshot's particles by blocks of rows, and an IC file's positions by ID
 #include "io/snapshot_stream.cc"   // readSnapshotStraight: an HDF5 snapshot straight into the particle list
 #include "io/lattice_sites.cc"     // readLatticeSites: a lattice run's particles straight onto their sites
+#include "io/smooth_sites.cc"      // readSmoothSites: the smooth sheet through the particles, on a lattice's sites
 #include "io/particle_store.cc"    // psOpenParticleStore: a partitioned run's particles kept on disk by partition
 
 
@@ -950,10 +951,11 @@ std::vector<OutputPlanFile> outputPlan(User_options const &userOptions)
 #ifdef PHASE_SPACE
     if ( not otherMethod )
     {
-        // each grid pass exports its stream count and hidden-stream flags (pass_close.cc psExportStreams)
-        bool const uPass = u.selected(), aPass = a.selected();
+        // each grid pass exports its stream count and hidden-stream flags (pass_close.cc psExportStreams); a lattice run
+        // (dtfe/ps_lattice_run.cc) the stream count alone
+        bool const uPass = u.selected(), aPass = a.selected(), lattice = userOptions.psElements != "delaunay";
         both( "streams", uPass, aPass );
-        if ( not userOptions.psNoDiagnostics and not userOptions.psPointValues ) both( "hidden_streams", uPass, aPass );
+        if ( not userOptions.psNoDiagnostics and not lattice and not userOptions.psPointValues ) both( "hidden_streams", uPass, aPass );
 
         // the '_a' pass's face sums and what the normalization makes of them (Quantities::psFaceGradientBegin; the
         // twins: DTFE_setup's mask)
@@ -970,10 +972,10 @@ std::vector<OutputPlanFile> outputPlan(User_options const &userOptions)
         if ( face and not userOptions.psNoMassFlux ) grid( "mass_flux_divergence", true );
 
         // one of each for the run, named without 'a_'
-        if ( userOptions.psExactDeposit and ( uPass or aPass ) and userOptions.psTetTouchOut() ) grid( "tet_touch", false );
+        if ( userOptions.psExactDeposit and ( uPass or aPass ) and userOptions.psTetTouchOut() and not lattice ) grid( "tet_touch", false );
         if ( userOptions.psCaustics and ( uPass or aPass ) )
         {
-            if ( not userOptions.psPointValues ) grid( "caustic_class", false, false, "written only where the deposit finds caustic strata" );
+            if ( not lattice and not userOptions.psPointValues ) grid( "caustic_class", false, false, "written only where the deposit finds caustic strata" );
             if ( not userOptions.psNoDiagnostics ) grid( "caustic", false );
         }
 

@@ -86,16 +86,17 @@ tetrahedra themselves, after PyPSI (Powell & Abel 2015):
 ## Curved cells on the particle lattice
 
 `--ps-elements quadratic` replaces PS-DTFE's Delaunay tessellation with the particles' own starting lattice, for
-simulations started from a cubic lattice (N-GenIC-style initial conditions). It cannot run on glass starts: TNG's
-z = 127 positions (TNG50-3, TNG100-3, TNG300-3 checked) are a glass, so TNG runs keep the Delaunay tessellation. Every
-block of 2 x 2 x 2 lattice spacings is one curved cell through its 27 particles (Hahn & Angulo 2016's tri-quadratic
-element), cut into straight tetrahedra (`--ps-subdivide m`, default 2, per spacing and axis) whose exact cell averages
-fill the grid. The mass stays exact. On test boxes it is as accurate as linear cells on 2 to 3 times the particles. The
-rms per-cell density error was 0.36 against 0.50 for the Delaunay run on a strongly multi-stream Zel'dovich box, 0.08
-against 0.19 on a smoother one, and 0.019 against 0.147 on crossed sine waves. `--ps-elements lattice-linear` cuts the
-lattice into straight tetrahedra instead, as a check of this path against the Delaunay one. `--ps-elements cubic` takes
-tri-cubic cells of 3 x 3 x 3 spacings through 64 particles (the last one or two of 2 spacings where n is no multiple of
-3), which takes about 20% longer than quadratic cells.
+simulations started from a cubic lattice (N-GenIC-style initial conditions). It cannot run on glass starts: TNG's z =
+127 positions (TNG50-3, TNG100-3, TNG300-3 checked) are a glass, so TNG runs keep the Delaunay tessellation or take
+[the smooth sheet](#the-smooth-sheet-for-runs-with-few-particles). Every block of 2 x 2 x 2 lattice spacings is one
+curved cell through its 27 particles (Hahn & Angulo 2016's tri-quadratic element), cut into straight tetrahedra
+(`--ps-subdivide m`, default 2, per spacing and axis) whose exact cell averages fill the grid. The mass stays exact. On
+test boxes it is as accurate as linear cells on 2 to 3 times the particles. The rms per-cell density error was 0.36
+against 0.50 for the Delaunay run on a strongly multi-stream Zel'dovich box, 0.08 against 0.19 on a smoother one, and
+0.019 against 0.147 on crossed sine waves. `--ps-elements lattice-linear` cuts the lattice into straight tetrahedra
+instead, as a check of this path against the Delaunay one. `--ps-elements cubic` takes tri-cubic cells of 3 x 3 x 3
+spacings through 64 particles (the last one or two of 2 spacings where n is no multiple of 3), which takes about 20%
+longer than quadratic cells.
 
 - It needs a periodic box of n^3 particles and `--exact` (or `--point-values`, [below](#values-at-the-cell-centres)).
   It writes `density_a` (with `.a_streams`), `velocity_a`, `gradient_a` and the divergence, shear and vorticity (each
@@ -178,6 +179,54 @@ tri-cubic cells of 3 x 3 x 3 spacings through 64 particles (the last one or two 
 - The run logs its progress every minute (share of the elements done, time left) and puts it in the progress
   sidecar as phase `lattice`.
 
+## The smooth sheet, for runs with few particles
+
+`--ps-elements smooth` joins the particles by smooth curves instead of straight tetrahedra. Where a run has few
+particles, as TNG's `-3` runs have in voids, the tetrahedra themselves show in the fields: flat facets of one density
+each, with jumps between them. The smooth sheet takes the displacement and the velocity as the most probable smooth
+fields through all the particles (kriging, for a field with the spectrum of a cosmological displacement), so it goes
+through the particles and bends between them. Inside a halo, where neighbours go their own ways, it misses them by about 5
+to 15% of the scatter of their displacements and 20 to 30% of that of their velocities. No smoothing is applied to the
+grid, and folds stay sharp. It takes any start that fills the box evenly, a glass too.
+
+```bash
+./PS-DTFE combined_099.hdf5 ps_smooth --periodic --mpc-unit 1000 --ps-elements smooth \
+    --ps-lagrangian-input combined_ics.hdf5 --field density_a velocity_a --grid 1024
+```
+
+It was tested on a simulation of 128^3 particles, spaced as in TNG100-3, against one of the same waves with 256^3 (288^3
+cells). The density of a void cell was off by 30% in the median instead of 41%, walls and dense cells improved by as
+much, and the divergence in voids was off by 2.1 instead of 2.5 km/s/Mpc. It adds no information: a feature smaller than
+about two particle spacings is a smooth guess. Four things come out worse than with the Delaunay tetrahedra: the volume
+of void cells that a fold touches (too small), the lowest single cells of a void, cells above 100 times the mean density,
+and velocities next to a fold.
+
+TNG100-3 at z = 0 on 1024^3 cells, against TNG100-2: the density of a void cell was off by 27% in the median instead of
+34%. The velocities in voids were as good in the median, but their rms error was 6.6 km/s instead of 3.1, all of it from the
+1.2% of void cells that a fold of the sheet reaches. The density alone took 35 minutes on a Mac with an M1 Max (6 threads),
+5 of them for the sheet, and 27 GB.
+
+- It needs a periodic cubic box, one kind of particles of equal mass, their velocities, HDF5 and the starting positions
+  (`--ps-lagrangian-input`, or the snapshot's own `InitialCoordinates`). It writes the fields of the curved cells above and
+  refuses what they refuse. The mass stays exact.
+- The starting positions are those before anything moved. Initial conditions hold the particles after their first
+  displacement (TNG at z = 127), so it is taken out again with their own velocities, in linear theory; without that
+  the voids of TNG at z = 0 would come out 6 to 8% too full. The log says how much was taken out, and a run stops when
+  the velocities do not fit the density that the positions show (another unit, say). `--ps-starts-as-given` leaves the
+  positions as they are, and `InitialCoordinates` in a snapshot are always taken so. With both at hand, the smooth
+  sheet reads the `--ps-lagrangian-input` file.
+- The sheet is read off on a lattice of `--ps-smooth-sites` sites a particle spacing (2; 1 to 4) and cut like the curved
+  cells (`--ps-subdivide`, 2). Memory goes as the cube of the sites: 24 bytes a site beside the solver's own, 18 GB for
+  TNG100-3 at 2. `--ps-smooth-sites 1.5` takes 0.42 of that and half the time, and `--ps-subdivide 1` cuts the time
+  of the deposit to a quarter; each keeps most of the gain. More than 2 of either brought nothing on a
+  whole box. On a grid far finer than the particles, as in a zoom, the straight pieces would show as faint ribs, so
+  without `--ps-subdivide` the sheet is cut finer there by itself, up to 16.
+- A box of more than 256 particles a side is solved in blocks that overlap by 8 spacings.
+- `--ps-caustics` makes the deposit 1.2 to 1.6 times as long and `dispersion_a` 1.8 times; `--ps-cell-streams` and
+  `--ps-fold-levels` several times, as with the curved cells.
+- `--tessellation-cache` keeps the sheet, and Explore's exact zoom cuts it again in the region, as it does curved cells.
+- `scripts/run_ps_dtfe.sh` makes it with `PS_ELEMENTS=smooth` (see [the knobs](tng.md#knobs)).
+
 ## Per-stream values on the Delaunay path
 
 `--ps-cell-streams K` also runs on the Delaunay tessellation, so it works on glass starts such as TNG's. It writes
@@ -255,6 +304,63 @@ python3 python/plot/plot_fold_class.py --output grids/ps_output --voids     # th
   compare boxes of one resolution only.
 - 256^3 particles take 2 s on 4 cloud cores. It needs about 50 bytes of memory a particle and 4 a grid cell (8 with
   `--voids`).
+
+## Node, filament, wall or void from the density (NEXUS+)
+
+`./lamina nexus <output>` sorts every cell of the box into the cosmic web by the shape of the density around it, after
+NEXUS+ (Cautun, van de Weygaert & Jones 2013). It looks with several smoothing lengths at once, so that thin and thick
+filaments are both found, and it finds its thresholds from the box itself. It needs only a density grid of a whole periodic
+box, from either program.
+
+```bash
+./lamina nexus grids/ps_output -o nexus.h5
+python3 python/plot/plot_nexus.py --output grids/ps_output          # its figures; --grid keeps the map too
+```
+
+In the app: *Cosmic web (NEXUS+)* in the Plots tab.
+
+- It writes `<output>.a_nexusClass` (0 void, 1 wall, 2 filament, 3 node), which Explore shows as *NEXUS+ class*, and prints
+  what each environment holds: its share of the volume and of the mass, its density, and how much of it is multi-stream
+  (cells with a mean count of 2 or more). The table (`-o`) has these too, with a slice and the curves behind the thresholds.
+- **Smoothing** (`--scales`): 0.5 to 4 Mpc/h in steps of √2, without those below a cell. For the filaments and walls the
+  logarithm of the density is smoothed, for the nodes the density itself. The second derivatives of the smoothed field give a
+  signature of each shape, and a cell keeps its largest over all lengths.
+- **Thresholds** (`--thresholds` to give them): a node's is the one at which half of the objects of 5·10¹³ M☉/h or more
+  are as dense as a halo that has just formed (`--delta`). A filament's and then a wall's is the signature at which the mass
+  they take changes most. That peak is broad: the program prints the range within 1% of its height.
+- **Least sizes**: `--min-node` in M☉/h, `--min-filament` and `--min-wall` in (Mpc/h)³ (10 each).
+- **Halos** (`--halos`): how many of each mass are in each environment, by the cell their centre is in, for halos of 100
+  particles or more. They come from the group catalogue. Where there is none they are friends-of-friends groups of the
+  snapshot, each at the densest cell one of its particles is in.
+- `lamina fold-class` asks another question: whether the matter itself has folded, particle by particle.
+
+Time and memory on 4 cores: 512³ cells 14 s and 3.6 GB, 1024³ two minutes and 12 GB (16 GB where there is room to keep the
+density in memory); on an M1 Max 1024³ takes 35 to 50 s. Friends-of-friends groups take up to 50 bytes a particle on top, 12 GB
+for TNG300-3. A box too large for the memory (`--memory-gb`) is averaged in blocks of 2³, 4³ or 8³ cells (`--coarsen`).
+
+On one 256³ grid and with the same thresholds, 99.8% of the cells get the class that the Julia codes NeoNEXUS and MMFNexus
+give them. Each with its own thresholds that is 98.3 and 95.9%, and those two agree in 95.7%. The shares today, for a DTFE
+density of 512³ particles and cells in a 200 Mpc/h box, beside those of the papers (Cautun et al. 2013, 2014; other
+simulations and cosmologies):
+
+| | node | filament | wall | void |
+|---|---|---|---|---|
+| mass: Lamina | 8.8% | 54.7% | 21.5% | 15.0% |
+| 2013 / 2014 | 8.0 / 11% | 51.3 / 50% | 24.0 / 24% | 16.7 / 15% |
+| volume: Lamina | 0.03% | 6.9% | 21.1% | 72.0% |
+| 2013 / 2014 | 0.03 / <0.1% | 4.4 / 6% | 16.8 / 18% | 78.8 / 77% |
+
+The volume of the filaments hangs on the settings more than their mass does. Compare it only between maps with the same
+`--scales`:
+
+- The widest length sets how thick the thickest filaments come out. With lengths up to 2, 2.8, 4 and 8 Mpc/h the filaments of
+  that box hold 4.0, 5.3, 6.9 and 10.6% of the volume, and 49, 52, 55 and 60% of the mass.
+- The peak behind each threshold is broad: within 1% of its height the filaments' volume runs from 6 to 10%. With thresholds of
+  0.22 and 0.33, where the curves are still at 98 and 95% of their peaks, the volumes are those of the 2013 paper.
+- A sharper density moves that peak. For the same box PS-DTFE's density gives 8.1% and cells half as wide 8.9%, at thresholds of
+  0.120 and 0.102 instead of 0.151; at 0.151 they give 6.2 and 5.5%. To compare two maps, give both the same `--thresholds`.
+- The size of the box does not matter: six boxes of 35 Mpc/h give 7.0% with a scatter of 0.5%. The cosmology of the 2013 paper
+  adds 0.5%.
 
 ## Device
 

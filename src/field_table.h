@@ -114,6 +114,9 @@ inline constexpr Row kRows[] = {
     // 'lamina fold-class' (analysis/tool_foldclass.cc); 3D only
     {"fold_class", kAux, "foldClass", 1, 1, true, -1, "mean", false, "", "lamina fold-class", "",
      "fold class (0 void, 1 wall, 2 filament, 3 halo)", false, false},
+    // 'lamina nexus' (analysis/tool_nexus.cc); 3D only
+    {"nexus_class", kAux, "nexusClass", 1, 1, false, -1, "mean", false, "", "lamina nexus", "",
+     "NEXUS+ class (0 void, 1 wall, 2 filament, 3 node)", false, false},
     // 'lamina meanfield': the mean field ∇⟨v⟩ of the '_a' velocity, after a PS-DTFE run (MEAN_FIELD_GRIDS)
     {"divergence", kMean, "velDivMean", 1, 1, false, 0.5, "mean", false, "", "lamina meanfield", "km/s/Mpc",
      "velocity divergence (mean field ∇⟨v⟩)", true, false},

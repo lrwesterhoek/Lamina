@@ -107,6 +107,17 @@ static json::array without_driver_extras(const json::array& a, bool& had) {
     return out;
 }
 
+// the arguments that decide the grids: of a smooth-sheet run, not where it keeps its sheet
+static json::array without_sheet_folder(const json::array& a) {
+    auto is = [](const json::value& v, const char* s) { return v.is_string() && v.as_string() == s; };
+    if (std::none_of(a.begin(), a.end(), [&](const json::value& v) { return is(v, "smooth"); })) return a;
+    json::array out;
+    for (size_t i = 0; i < a.size(); i++)
+        if (is(a[i], "--tessellation-cache")) i++;
+        else out.push_back(a[i]);
+    return out;
+}
+
 static bool record_holds(const std::vector<std::string>& cmd, std::string& why, bool loose, bool& record_had) {
     record_had = false;
     if (cmd.size() < 3) {
@@ -119,11 +130,13 @@ static bool record_holds(const std::vector<std::string>& cmd, std::string& why, 
         why = "no run record";
         return false;
     }
-    bool same = run->contains("arguments") && run->at("arguments") == json::value(record_arguments(cmd));
-    if (!same && loose && run->contains("arguments") && run->at("arguments").is_array()) {
+    const json::array want = without_sheet_folder(record_arguments(cmd));
+    bool same = false;
+    if (run->contains("arguments") && run->at("arguments").is_array()) {
+        const json::array ran = without_sheet_folder(run->at("arguments").as_array());
+        same = ran == want;
         bool want_had = false;
-        same = without_driver_extras(run->at("arguments").as_array(), record_had) ==
-               without_driver_extras(record_arguments(cmd), want_had);
+        if (!same && loose) same = without_driver_extras(ran, record_had) == without_driver_extras(want, want_had);
     }
     if (!same) {
         why = "the run's options differ";

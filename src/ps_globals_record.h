@@ -15,20 +15,12 @@
 #include "posix_compat.h"
 
 #include "canonical_path.h"
+#include "file_stamp.h"
 #include "user_options.h"
 
 namespace PSGlobals {
 
-// "<size>:<mtime>" -- the same stamp as tessellation_cache.h fileStamp
-inline std::string stamp(std::string const &path)
-{
-    if ( path.empty() ) return "absent";
-    struct stat st;
-    if ( ::stat( path.c_str(), &st ) != 0 ) return "missing";
-    std::ostringstream os;
-    os << (long long)st.st_size << ':' << (long long)st.st_mtime;
-    return os.str();
-}
+inline std::string stamp(std::string const &path) { return cacheFileStamp( path ); }
 
 inline std::string hexReal(double const v)
 {

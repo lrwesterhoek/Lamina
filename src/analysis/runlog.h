@@ -122,6 +122,8 @@ struct RunRecord {
     std::string merge() const;
     std::string run_mode() const;
     std::string method() const;            // method_text of its command
+    std::string word_after(const std::string& option) const;      // ... and the value of one of its options ('': not given)
+    bool smooth() const;                   // made on the smooth sheet
     std::string options_text() const;
     json::object settings() const;         // the Grids-tab settings the run used, as far as its command shows them
     std::string checkpoint_dir() const;

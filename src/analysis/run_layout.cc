@@ -372,6 +372,10 @@ json::object grid_settings(const Run& r, int own, const std::vector<std::string>
         o["lattice_sites"] = at("--ps-lattice-ids") ? "ids" : "positions";
         if (const std::string t = value("--ps-lattice-tiles"); all_digits(t)) o["lattice_tiles"] = std::stoll(t);
         if (const std::string s = value("--ps-subdivide"); all_digits(s)) o["subdivide"] = std::stoll(s);
+        if (elements == "smooth") {
+            if (const double s = std::strtod(value("--ps-smooth-sites").c_str(), nullptr); s > 0) o["smooth_sites"] = s;
+            if (at("--ps-starts-as-given")) o["starts_as_given"] = true;
+        }
     }
     std::string ics = r.folder + "/ics/ics.hdf5";       // (or another file given for them: a twin that shares another's)
     if (const std::string l = lamina_slashes(value("--ps-lagrangian-input")); lamina_is_abs(l) && is_file(l)) ics = l;

@@ -106,7 +106,7 @@ std::string method_of(const rl::RunRecord* r, const ex::OutputSet& o) {
         const rl::json::value* v = side.if_contains(k);
         return v && v->is_bool() ? double(v->as_bool()) : v && v->is_number() ? v->to_number<double>() : 0.0;
     };
-    const std::string quality = !logged ? text("quality") : r->exact() ? "exact" : "fast";
+    const std::string quality = !logged ? (text("elements") == "smooth" ? "smooth" : text("quality")) : r->smooth() ? "smooth" : r->exact() ? "exact" : "fast";
     std::vector<std::string> bits{name + (quality.empty() ? "" : " " + jobs::quality_name(quality))};
     if (est != "dtfe") {
         std::string elements = text("elements");

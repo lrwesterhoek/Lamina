@@ -101,6 +101,7 @@ public:
     // their edges (smoothing, contours); else they end there (smoothing mirrors)
     bool wraps() const;
     bool face_gradient() const;
+    std::string elements() const;                         // '--ps-elements' of its run ('' = the Delaunay tetrahedra)
     std::string gradient_family(const std::string& name, const std::string& gradient = "stored") const;
     bool from_velocity(const std::string& name, const std::string& gradient = "stored") const;
     // the mean-field grid of 'name' the pipeline ('lamina meanfield') wrote for this velocity grid, when it did (its
@@ -123,7 +124,7 @@ public:
 
 private:
     mutable std::optional<bool> ps_;
-    mutable std::optional<std::string> mf_reason_, scalar_ds_;
+    mutable std::optional<std::string> mf_reason_, scalar_ds_, elements_;
     mutable std::optional<std::pair<double, std::string>> scalar_units_;
     mutable std::optional<std::optional<double>> hubble_, header_h_;
     mutable std::optional<std::vector<std::pair<std::string, int>>> derived_;

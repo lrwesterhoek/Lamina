@@ -26,6 +26,12 @@ the caustics and the velocity dispersion of the streams. *Standard DTFE* needs t
 
 *Exact* gives each cell the average of the field over the cell. *Sampled* estimates it from points in the cell
 (*Samples per cell axis*) and has noise where there are few points.
+*Smooth* is for PS-DTFE in 3D with few particles. Straight tetrahedra show their edges there; Smooth lays the smoothest
+sheet through the particles instead and averages that over the cells. What lies between the particles is a smooth guess.
+It takes longer and more memory, less with fewer *Sites per spacing*, and has no hi-res slice, slice stack, cusps or
+sample points. A simulation's Smooth grids go beside the Exact ones, under the name `ps_smooth`; an own file's take the
+place of the Exact ones unless you give them another *Output prefix*
+([more](running.md#the-smooth-sheet-for-runs-with-few-particles)).
 
 *Output* > *Slice stack* writes a field slice by slice, for grids larger than the memory. A stopped stack goes on where
 it was. Explore shows it under *Hi-res slice*.

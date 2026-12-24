@@ -288,12 +288,14 @@ void JobTabs::fill_slices() {
     const bool was = loading_;
     loading_ = true;
     const std::string path = sim_path();
+    const QString before = plane_combo_->currentData().toString();
     plane_combo_->clear();
     plane_combo_->addItem("none", QString(""));
     if (spec.estimator() == "ps") plane_combo_->addItem("New slice", kNewSlice);
     for (const auto& p : path.empty() ? std::vector<std::string>{} : jobs::planes(path))
         plane_combo_->addItem(qs(jobs::detail::name_of(p) + "  (" + jobs::plane_shape(p) + ")"), qs(p));
-    const int made = plane_combo_->findData(kNewSlice), chosen = plane_combo_->findData(qs(spec.slice_plane));
+    const int made = plane_combo_->findData(kNewSlice), chosen = plane_combo_->findData(spec.smooth() ? before : qs(spec.slice_plane));
+    // (Smooth hides the row: its choice comes back with another quality)
     plane_combo_->setCurrentIndex(pipe.slice && made >= 0 ? made : std::max(chosen, 0));
     loading_ = was;
 }
@@ -792,7 +794,7 @@ void sync_fields(const std::map<std::string, QCheckBox*>& checks, bool ps) {
 }  // namespace
 
 void JobTabs::sync_grids_page() {
-    const bool ps = spec.estimator() == "ps", stack = spec.is_stack();
+    const bool ps = spec.estimator() == "ps", stack = spec.is_stack(), smooth = spec.smooth();
     RunTabWidgets& g = shared_["grids"];
     g.quality_form->setRowVisible(g.quality, !stack);
     g.quality_form->setRowVisible(output_pair_, ps);
@@ -800,8 +802,9 @@ void JobTabs::sync_grids_page() {
     sync_fields(g.fields.checks, ps);
     g.ps_group->setVisible(ps && !stack);
     g.cusps->setEnabled(spec.caustics);
+    g.cusps->setVisible(!smooth);
     stack_box_->setVisible(stack);
-    slice_group_->setVisible(!stack);
+    slice_group_->setVisible(!stack && !smooth);
     auto* f = static_cast<QFormLayout*>(slice_group_->layout());
     const QString chosen = plane_combo_->currentData().toString();
     const bool made = chosen == kNewSlice;
@@ -811,12 +814,12 @@ void JobTabs::sync_grids_page() {
     p_thick_->setEnabled(pipe.planes > 1);
     p_super_note_->setText(qs("= " + std::to_string(pipe.supersample * pipe.supersample) + " sample point" +
                               plural(pipe.supersample > 1 ? 2 : 1) + " per pixel"));
-    more_sims_group_->setVisible(ps && !stack && (made || chosen.isEmpty()) && p_sims_->count() > 0);     // (a slice is one simulation's)
+    more_sims_group_->setVisible(ps && !stack && (made || chosen.isEmpty() || smooth) && p_sims_->count() > 0);     // (a slice is one simulation's)
 }
 
 void JobTabs::sync_own_page() {
     const jobs::CustomSpec& c = custom;
-    const bool ps = c.estimator() == "ps", flat = c.dim() == 2, points = !c.sample_points.empty();
+    const bool ps = c.estimator() == "ps", flat = c.dim() == 2, points = !c.sample_points.empty(), smooth = c.smooth();
     RunTabWidgets& o = shared_["custom"];
     // the snapshot: what the file itself says needs no row, unless the job says otherwise
     const jobs::FileTells tells = jobs::file_tells(c.input_file);
@@ -826,10 +829,10 @@ void JobTabs::sync_own_page() {
     o_box_size_->setText(box > 0 ? qs("box " + jobs::mpc_text(box)) : QString());
     o_box_->setToolTip(qs(std::string("xlo xhi ylo yhi") + (flat ? "" : " zlo zhi") + " in the file's units, ≥ 0"));
     o_snap_form_->setRowVisible(o_alpha_, ps && !c.periodic);
-    o_snap_form_->setRowVisible(o_init_pos_, ps);
+    o_snap_form_->setRowVisible(o_init_pos_, ps && !smooth);
     o_snap_form_->setRowVisible(o_lag_box_, ps);
     o_lag_path_->setEnabled(c.lagrangian == "separate");
-    o_snap_form_->setRowVisible(o_scalar_, c.input_type == 105);
+    o_snap_form_->setRowVisible(o_scalar_, c.input_type == 105 && !smooth);
     // the grid
     o.grid_cells->setText(QString::fromUtf8(flat ? "² cells" : "³ cells"));
     if (auto* v = qobject_cast<const QIntValidator*>(o.grid->validator()))
@@ -840,10 +843,15 @@ void JobTabs::sync_own_page() {
     // PS-DTFE
     o.ps_group->setVisible(ps);
     o.cusps->setEnabled(c.caustics);
-    o_subdiv_->setVisible(c.lattice());
-    static_cast<QFormLayout*>(o.ps_group->layout())->setRowVisible(o_sites_, c.lattice());
+    o.cusps->setVisible(!smooth);
+    auto* options = static_cast<QFormLayout*>(o.ps_group->layout());
+    for (QWidget* w : std::vector<QWidget*>{o_halo_, o_cells_}) options->setRowVisible(row_of(options, w), !smooth);
+    options->setRowVisible(o_flat_, !smooth);
+    o_subdiv_->setVisible(c.lattice() && !smooth);
+    options->setRowVisible(o_sites_, c.lattice() && !smooth);
     o_cstreams_cap_->setEnabled(c.cell_streams > 0);
     // the sample points
+    o_points_box_->setVisible(!smooth);
     o_points_form_->setRowVisible(o_pvg_, points);
     for (QCheckBox* w : {o_pstream_, o_pids_}) o_points_form_->setRowVisible(w, ps && points);
 }
@@ -863,7 +871,7 @@ void JobTabs::sync_more(const std::string& tab) {
     f->setRowVisible(w.keep_tess, grids && three);
     f->setRowVisible(w.brick_grids, grids && three && !cut);
     f->setRowVisible(w.extra_box, grids && three && whole);
-    for (QWidget* box : {w.twins_box, w.rho_box}) f->setRowVisible(box, grids && ps && three && !lattice);
+    for (QWidget* box : {w.twins_box, w.rho_box}) f->setRowVisible(box, grids && ps && three && !lattice && !s.smooth());
     const bool built = jobs::binary_built(s.estimator(), "double", s.dim()), twice = w.precision->currentData().toString() == "double";
     f->setRowVisible(w.precision, grids && (built || twice));
     w.precision->setItemText(w.precision->findData(QString("double")), built ? "Double" : "Double (not built)");
@@ -891,7 +899,7 @@ std::string JobTabs::more_summary(const std::string& tab) const {
         if (!prefix.empty() && (tab == "custom" || s.estimator() == "ps")) parts.push_back("prefix " + prefix);
         if (s.start_over) parts.push_back("start over");
         if (sh.plan_only && sh.plan_only->isChecked()) parts.push_back("show only");
-        if (s.keep_tess) parts.push_back("keep a tessellation");
+        if (s.keep_tess) parts.push_back(s.smooth() ? "keep the smooth sheet" : "keep a tessellation");
         if (!s.brick_grids) parts.push_back("no fast-read copies");
         const bool ps = s.estimator() == "ps";
         if (const size_t n = jobs::words(s.mean_field_extra + (ps ? " " + s.stream_twins + " " + s.density_weighted : "")).size(); n)

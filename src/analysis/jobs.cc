@@ -144,11 +144,11 @@ void set_places(Places p) {
     g_places.repo = canonical_path(g_places.repo);
 }
 
-std::string quality_name(const std::string& q) { return q == "fast" ? "Sampled" : "Exact"; }
+std::string quality_name(const std::string& q) { return q == "fast" ? "Sampled" : q == "smooth" ? "Smooth" : "Exact"; }
 
 std::string advanced_row(const std::string& key) {
     static const std::map<std::string, std::string> m = {
-        {"gpu", "Device"}, {"nsub", "Samples per cell axis"}, {"face_gradient", "Velocity derivatives"},
+        {"gpu", "Device"}, {"nsub", "Samples per cell axis"}, {"smooth_sites", "Sites per spacing"}, {"face_gradient", "Velocity derivatives"},
         {"partition", "Partitions per axis"}, {"max_concurrent", "Tessellations at once"},
         {"mem_budget_gb", "Memory budget (GB)"}, {"parallel_triangulation", "Parallel tessellation"},
         {"ordered_merge", "Merge order"}, {"precision", "Precision"}};
@@ -156,7 +156,7 @@ std::string advanced_row(const std::string& key) {
 }
 std::string advanced_name(const std::string& key) {
     static const std::map<std::string, std::string> m = {
-        {"gpu", "Device"}, {"nsub", "Samples"}, {"face_gradient", "Velocity derivatives"},
+        {"gpu", "Device"}, {"nsub", "Samples"}, {"smooth_sites", "Sites per spacing"}, {"face_gradient", "Velocity derivatives"},
         {"partition", "Partitions"}, {"max_concurrent", "Tessellations at once"},
         {"mem_budget_gb", "Memory budget"}, {"parallel_triangulation", "Parallel tessellation"},
         {"ordered_merge", "Merge order"}, {"precision", "Precision"}};
@@ -260,8 +260,9 @@ std::optional<json::value> advanced_value(const std::string& key, const json::va
     else if (key == "partition") lo = 1, hi = 8;
     else if (key == "max_concurrent") lo = 1, hi = 16;
     else if (key == "mem_budget_gb") lo = 1, hi = 4096;
-    else return std::nullopt;
+    else if (key != "smooth_sites") return std::nullopt;
     const double x = *runlog::py_float(v);
+    if (key == "smooth_sites") return 1 <= x && x <= 4 ? std::optional<json::value>(x) : std::nullopt;
     if (!(lo <= x && x <= hi) || x != std::floor(x)) return std::nullopt;
     if (key == "mem_budget_gb") return json::value(x);
     return json::value(int64_t(x));
@@ -303,14 +304,24 @@ std::string refusal(const JobSpec& s, const std::string& key, const json::value&
         {"parallel_triangulation", "not for slice stacks"},
         {"ordered_merge", "not for slice stacks"},
         {"precision", "slice stacks are single precision"}};
+    static const std::map<std::string, std::string> smooth_refused = {
+        {"nsub", "Smooth uses no samples"},
+        {"partition", "not with Smooth"},
+        {"max_concurrent", "not with Smooth"},
+        {"face_gradient", "not with Smooth"},
+        {"parallel_triangulation", "not with Smooth"},
+        {"ordered_merge", "not with Smooth"}};
     const std::string est = s.estimator();
     const int dim = s.dim();
     const bool ps = est == "ps";
+    if (s.smooth() && smooth_refused.count(key)) return smooth_refused.at(key);
+    if (key == "smooth_sites" && !s.smooth()) return "Smooth only";
     if (stack_refused.count(key) && s.output() == "stack") return stack_refused.at(key);
     if (key == "max_concurrent" && one_run_stack(s)) return "the stack is made in one run";
     if (key == "gpu") {
         const auto named = s.extra_device_flags();
         if (is_false(value) && !named.count("--gpu")) return "";
+        if (s.smooth()) return "Smooth runs on the CPU";
         if (!named.empty()) return "set in Extra options";
         if (dim == 2) return "2D runs on the CPU";
         if (!job_gpu_built(s)) return "this build has no GPU";
@@ -415,6 +426,14 @@ std::string job_precision(const JobSpec& s) {
     return v ? std::string(v->as_string()) : "single";
 }
 bool job_gpu_built(const JobSpec& s) { return gpu_built(s.estimator(), job_precision(s), s.dim()); }
+double job_smooth_sites(const JobSpec& s) {
+    const auto v = passed(s, "smooth_sites");
+    return v ? *runlog::py_float(*v) : 0.0;
+}
+void prefix_of_quality(std::string& prefix, const JobSpec& s) {
+    if (prefix == "ps_output" && s.smooth()) prefix = "ps_smooth";
+    else if (prefix == "ps_smooth" && !s.smooth()) prefix = "ps_output";
+}
 int64_t job_partition(const JobSpec& s) {
     const auto v = passed(s, "partition");
     return v ? *runlog::py_int(*v) : 0;
@@ -460,6 +479,9 @@ std::vector<std::pair<json::value, std::string>> advanced_choices(const JobSpec&
         values.emplace_back(false);
         if (gpu) values.emplace_back(true);
         if (gpu && est == "ps" && dim != 2 && prec == "single") values.emplace_back(kDeviceMixed);
+    } else if (key == "smooth_sites") {
+        values = {1.0, 1.5, 3.0};
+        if (const double own = job_smooth_sites(s); own > 0 && own != 1.0 && own != 1.5 && own != 3.0) values.emplace_back(own);
     } else if (key == "face_gradient") {
         values = {true, false};
     } else if (key == "parallel_triangulation") {
@@ -484,6 +506,7 @@ std::vector<std::string> advanced_rows(const JobSpec& s) {
         bool shown = true;
         if (k == "gpu") shown = three;
         else if (k == "nsub") shown = ps;
+        else if (k == "smooth_sites") shown = s.smooth();
         else if (k == "face_gradient") shown = ps && three;
         else if (k == "parallel_triangulation") shown = ps && three;
         else if (k == "ordered_merge") shown = ps;
@@ -495,7 +518,7 @@ std::vector<std::string> advanced_rows(const JobSpec& s) {
 
 namespace {
 bool in_range_key(const std::string& k) {
-    return k == "nsub" || k == "partition" || k == "max_concurrent" || k == "mem_budget_gb";
+    return k == "nsub" || k == "smooth_sites" || k == "partition" || k == "max_concurrent" || k == "mem_budget_gb";
 }
 std::string value_words(const std::string& key, const json::value& v) {
     const std::string text = advanced_value_text(key, v);
@@ -533,6 +556,7 @@ std::string automatic_text(const JobSpec& s, const std::string& key, const json:
     const QualityMode m = other->mode();
     const std::string a = std::string(kAutomatic) + ": ";
     if (key == "nsub") return m.deposit == "exact" ? "Exact uses no samples" : a + std::to_string(m.nsub);
+    if (key == "smooth_sites") return a + "2";
     if (key == "max_concurrent" && one_run_stack(*other)) return refusal(*other, key, nullptr, m.deposit);
     if (key == "partition" || (key == "max_concurrent" && s.estimator() == "ps")) {
         const std::string n = planned_count(*other, key == "partition" ? "partition" : "mc", checks);
@@ -549,6 +573,13 @@ std::string automatic_text(const JobSpec& s, const std::string& key, const json:
 }
 
 void keep_run_count(JobSpec& s, const runlog::RunRecord& rec) {
+    if (s.smooth())
+        if (const auto sites = runlog::py_float(json::value(rec.word_after("--ps-smooth-sites"))); sites) {
+            json::object o = s.advanced.is_object() ? s.advanced.as_object() : json::object();
+            o["smooth_sites"] = *sites;
+            s.advanced = advanced_object(clean_advanced(o, s.advanced_keys()));
+            return;
+        }
     const auto n = rec.nsub();
     if (rec.estimator() != "ps" || rec.exact() || !n || !*n || !(1 <= *n && *n <= 6) || s.estimator() != "ps" ||
         adv_get(job_advanced(s), "nsub"))
@@ -579,6 +610,7 @@ bool face_gradient_applies(const JobSpec& s) {
     return m.deposit == "exact" && !(s.halo_release() > 0) && s.dim() == 3;
 }
 std::string face_gradient_env(const JobSpec& s) {
+    if (s.smooth()) return "";                                                 // (the sheet has a gradient of its own)
     if (!s.mode().face_gradient) return "0";
     return face_gradient_applies(s) ? "1" : "";
 }
@@ -613,9 +645,27 @@ Problems ps_option_problems(const JobSpec& s) {
     return out;
 }
 
+Problems smooth_problems(const JobSpec& s, bool slice) {
+    Problems out;
+    if (s.quality != "smooth") return out;
+    if (s.estimator() != "ps") return {{"error", "Smooth needs PS-DTFE"}};
+    if (slice) out.emplace_back("error", "Smooth takes no hi-res slice: choose Exact, or no slice");
+    if (s.caustic_cusps) out.emplace_back("error", "Smooth marks no cusps: untick them");
+    if (!s.density_weighted.empty()) out.emplace_back("error", "Smooth writes no density-weighted fields: untick them");
+    return out;
+}
+
+Env smooth_env(const JobSpec& s) {
+    Env env;
+    if (!s.smooth()) return env;
+    env.set("PS_ELEMENTS", "smooth");
+    if (const double sites = job_smooth_sites(s); sites > 0) env.set("PS_SMOOTH_SITES", g_text(sites));
+    return env;
+}
+
 Problems run_option_problems(const JobSpec& s) {
     Problems out;
-    if (!one_of(kQualities, s.quality)) out.emplace_back("error", "Quality: choose Exact or Sampled");
+    if (!one_of(kQualities, s.quality)) out.emplace_back("error", "Quality: choose Exact, Smooth or Sampled");
     if (!one_of(kRunModes, s.run_mode)) out.emplace_back("error", "Machine use: unknown value " + s.run_mode);
     if (const char* omp = std::getenv("OMP_NUM_THREADS"); omp && *omp)
         out.emplace_back("info", std::string("The environment fixes the threads at ") + omp + ", whatever the machine use");
@@ -648,7 +698,7 @@ Env run_option_env(const JobSpec& s) {
     if (!s.tess_cache.empty()) env.set("TESSELLATION_CACHE", expanded(s.tess_cache));
     if (s.is_custom()) return env;                                             // (CustomSpec::steps: the step after the run)
     env.update(after_run_env(s));
-    if (!s.stream_twins.empty() && s.estimator() == "ps") env.set("PS_STREAM_TWINS", s.stream_twins);
+    if (!s.stream_twins.empty() && s.estimator() == "ps" && !s.smooth()) env.set("PS_STREAM_TWINS", s.stream_twins);
     if (!s.density_weighted.empty() && s.estimator() == "ps")
         env.set("PS_DENSITY_WEIGHTED", s.density_weighted);
     return env;
@@ -1268,6 +1318,7 @@ void RunSpec::normalise() {
         if (contains(stack_fields, f.name)) known.push_back(f.name);
     stack_fields = known;
     advanced = advanced_object(clean_advanced(advanced, advanced_keys()));
+    prefix_of_quality(output_prefix, *this);
 }
 
 RunSpec RunSpec::from_dict(const json::object& d) {
@@ -1389,6 +1440,7 @@ std::string RunSpec::memory_key() const {
 }
 
 std::vector<std::string> JobSpec::run_fields() const {
+    if (smooth()) return fields;                                               // (the rest: 'lamina meanfield', after the run)
     const bool ps = estimator() == "ps";
     std::vector<std::string> out = ps ? fields : dtfe_fields(fields);
     const auto add = [&](const std::string& ticked, std::initializer_list<std::pair<const char*, const char*>> named) {
@@ -1426,6 +1478,7 @@ Problems RunSpec::problems() const {
         if (dtfe_fields(fields).empty())
             out.emplace_back("error", "Tick a field that standard DTFE has (dispersion needs PS-DTFE)");
     }
+    add(smooth_problems(*this, !slice_plane.empty()));
     if (estimator_ == "ps") {
         add(ps_option_problems(*this));
         if (!slice_plane.empty() && !is_file(slice_plane))
@@ -1502,6 +1555,7 @@ std::pair<std::vector<std::string>, Env> RunSpec::command() const {
     env.set("OUTPUT_PREFIX", output_prefix);
     env.update(ps_run_env(*this));
     env.update(ps_exact_env(m.deposit == "exact"));
+    env.update(smooth_env(*this));
     if (!slice_plane.empty()) {
         env.set("SAMPLE_POINTS", slice_plane);
         env.set("PTS_VEL_GRAD", slice_vel_grad ? "1" : "0");
@@ -1736,6 +1790,7 @@ Problems RunSpec::stack_problems() const {
     const auto ap = advanced_problems(*this);
     out.insert(out.end(), ap.begin(), ap.end());
     if (estimator_ != "ps") out.emplace_back("error", "Slice stacks need PS-DTFE");
+    if (quality == "smooth") out.emplace_back("error", "Slice stacks take no Smooth: choose Exact");
     if (quality == "fast" && stack_method == "exact")
         out.emplace_back("error", "Exact cell averages need Exact: choose it, or Point values");
     if (stack_fields.empty()) out.emplace_back("error", "Tick at least one stack field");

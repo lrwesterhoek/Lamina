@@ -35,7 +35,7 @@ struct PSLatticePlan
                              // 'grids' is a layer of them for each thread
     double perLayer = 0.;    // the sums of one x layer, with its per-stream records ('--ps-cell-streams'): ...
     double pieces = 0.;      // ... their number, a guess
-    double read = 0.;        // the reader's peak (the particle list's; 0: straight onto the sites)
+    double read = 0.;        // the reader's peak (the particle list's, or the smooth sheet's solver; 0: straight onto the sites)
     double budget = 0.;      // what the run plans to stay under
     double slab = 0.;        // ... of that for the sums (and the per-stream records), ...
     double room = 0.;        // '--ps-annihilation': bytes its layers may take
@@ -58,14 +58,34 @@ struct PSLatticePlan
 
 constexpr int kLatticeGroupMaxCut = 4;      // the elements go one by one above this '--ps-subdivide', and ...
 
+// the spacings an element is wide
+inline double latticeElement(User_options const &u) { return u.psElements == "cubic" ? 3. : u.psElements == "lattice-linear" ? 1. : 2.; }
+
+// the sub-cubes a spacing for 'n' sites a side: '--ps-subdivide', or with the smooth sheet, where that is not given (0), 2 and more on a
+// grid so fine that the constant density of each sub-tetrahedron would show as ribs: none is wider than 2.3 cells there (2 suffice up to 4.6 cells a site)
+inline int latticeCut(User_options const &u, double const n)
+{
+    if ( u.psSubdivide > 0 ) return u.psSubdivide;
+    double cells = 0.;   // a box side's, along the axis with the finest
+    for (int d = 0; d < 3; ++d)
+    {
+        // (a '--region' has the grid to itself: a share of the box, or its limits in Mpc)
+        double const box = u.regionMpcOn ? double( u.boxCoordinates.coords[2*d+1] ) - double( u.boxCoordinates.coords[2*d] ) : 1.;
+        double const part = u.regionOn ? ( double( u.region.coords[2*d+1] ) - double( u.region.coords[2*d] ) ) / box : 1.;
+        cells = std::max( cells, double( u.gridSize[d] ) / ( part > 0. ? part : 1. ) );
+    }
+    return int( std::min( 16., std::max( 2., std::ceil( cells / ( 2.3 * n ) - 1e-9 ) ) ) );
+}
+
 // ... else in groups, whose x spans are kept: 8 sub-cubes an axis, along x fewer on a fine grid, where each spans many cells
 inline void latticeGroup(User_options const &u, double const n, long group[3])
 {
-    double const cut = ( u.psElements == "cubic" ? 3. : u.psElements == "quadratic" ? 2. : 1. ) * u.psSubdivide;   // of an element
+    int const m = latticeCut( u, n );
+    double const cut = latticeElement( u ) * m;   // the sub-cubes of an element
     for (int d = 0; d < 3; ++d)
     {
-        double const cells = double( u.gridSize[d] ) / ( n * u.psSubdivide ), want = d == 0 ? std::min( 8., std::max( 4., 16. / cells ) ) : 8.;
-        group[d] = u.psSubdivide > kLatticeGroupMaxCut ? 1 : std::max( 1l, std::lround( want / cut ) );
+        double const cells = double( u.gridSize[d] ) / ( n * m ), want = d == 0 ? std::min( 8., std::max( 4., 16. / cells ) ) : 8.;
+        group[d] = m > kLatticeGroupMaxCut ? 1 : std::max( 1l, std::lround( want / cut ) );
     }
 }
 
@@ -75,7 +95,7 @@ inline PSLatticePlan psLatticePlan(User_options const &u, double const N, double
                                    double const spanBytes = -1.)
 {
     PSLatticePlan P;
-    double const n = std::cbrt( N ), len = u.psElements == "cubic" ? 3. : u.psElements == "quadratic" ? 2. : 1.;
+    double const n = std::cbrt( N ), len = latticeElement( u );
     double nx = 1., plane = 1.;
     for (int d = 0; d < NO_DIM; ++d)
     {
@@ -100,7 +120,7 @@ inline PSLatticePlan psLatticePlan(User_options const &u, double const N, double
         P.derived = 0.;
     }
     P.sites = N * siteBytes;
-    P.read = fromList ? N * 132. : 0.;
+    P.read = fromList ? N * 132. : u.psReadPeak;
     double const nE = std::ceil( n / len );
     if ( spanBytes >= 0. ) P.spans = spanBytes;
     else if ( nx < double( u.gridSize[0] ) or plane < double( u.gridSize[1] ) * double( u.gridSize[2] ) )
@@ -120,17 +140,18 @@ inline PSLatticePlan psLatticePlan(User_options const &u, double const N, double
     P.spans *= 2.;               // (and their order)
     double const sums = 2. + ( a.velocity or grad ? 3. : 0. ) + ( grad ? 9. : 0. ) + ( a.velocity_dispersion ? 10. : 0. );
     // (the records: a piece for each lattice cube in each cell that it reaches)
-    double const cubes = n * u.psSubdivide / std::cbrt( double( u.gridSize[0] ) * double( u.gridSize[1] ) * double( u.gridSize[2] ) );   // a cell's side
+    double const cubes = n * latticeCut( u, n ) / std::cbrt( double( u.gridSize[0] ) * double( u.gridSize[1] ) * double( u.gridSize[2] ) );   // a cell's side
     P.pieces = u.psCellStreams > 0 ? 2.9 * plane * std::pow( cubes + 1.25, 3. ) : 0.;      // (boxes of 42 Mpc at z = 0)
     P.perLayer = plane * ( sums * 8. + ( u.psCaustics ? 4. : 0. ) ) + P.pieces * kLatticeSRecHeld;
     double const ram = autoTunePhysicalRAM();
     P.budget = 0.7 * ram;
     if ( u.psAnnihilation )   // (no grid in memory: at most 8 planes' sub-tetrahedra, dtfe/ps_annihilation_run.cc)
     {
-        double const wide = std::max( 1., double( u.gridSize[0] ) / ( n * double( u.psSubdivide ) ) );
+        double const m = latticeCut( u, n );
+        double const wide = std::max( 1., double( u.gridSize[0] ) / ( n * m ) );
         P.grids = P.derived = 0.;
         // (twice the mean plane's: a cluster in the box, its long tetrahedra on several planes)
-        P.perLayer = 2. * 6. * std::pow( double( u.psSubdivide ), 3. ) * N / double( u.gridSize[0] ) * wide * 1.3 * 150.
+        P.perLayer = 2. * 6. * std::pow( m, 3. ) * N / double( u.gridSize[0] ) * wide * 1.3 * 150.
                    * plane / ( double( u.gridSize[1] ) * double( u.gridSize[2] ) );
         P.room = std::max( 2e8, P.budget - P.sites - P.spans );
         P.layers = 8;

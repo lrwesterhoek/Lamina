@@ -9,7 +9,7 @@
 # Defaults: 512^3 cells, the exact deposit, vertex masses, the caustics, the density, the velocity and its divergence
 #   and shear, the program's gradient route and GPU share. Every knob (environment) is in docs/tng.md's
 #   knob table; DRY_RUN=1 prints the commands and runs nothing, AUTO_TUNE_REPORT=1 prints the auto-tuner's report.
-# Outputs: <snapdir>/<OUTPUT_PREFIX>.* (default 'ps_output') beside <prefix>.runlog. A rerun moves the earlier run's
+# Outputs: <snapdir>/<OUTPUT_PREFIX>.* (default 'ps_output'; 'ps_smooth' with PS_ELEMENTS=smooth) beside <prefix>.runlog. A rerun moves the earlier run's
 #   files it did not write to <prefix>.superseded/; a killed partitioned run resumes from its checkpoint
 #   (LAMINA_RESUME=0 starts over); <prefix>.runlog.lock refuses a second driver on the snapshot.
 

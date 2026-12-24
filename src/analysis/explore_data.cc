@@ -9,6 +9,7 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <regex>
 #include <limits>
 #include <set>
 #include <sstream>
@@ -41,7 +42,7 @@ constexpr const char* kMenu[] = {
     "stream1_share", "annihilation", "annihilation_same", "velocity", "divergence", "vorticity", "shear", "gradient",
     "divergence_streams", "vorticity_streams", "shear_streams", "gradient_streams", "mass_flux_divergence",
     "velocity_rho", "divergence_rho", "vorticity_rho", "shear_rho",
-    "dispersion", "dispersion_tensor", "caustic", "caustic_class", "fold_class", "tet_touch", "scalar", "scalar_gradient",
+    "dispersion", "dispersion_tensor", "caustic", "caustic_class", "fold_class", "nexus_class", "tet_touch", "scalar", "scalar_gradient",
     "velocity_std", "qcriterion", "helicity", "velocity_curl_free", "velocity_rotational", "velocity_linear",
     "momentum", "potential", "acceleration", "tidal", "density_gradient"};
 constexpr bool menu_in_table() {
@@ -76,6 +77,7 @@ const std::map<std::string, std::string> kHelp = {
     {"annihilation", "Mean of (ρ/ρ̄)², pairs of streams included"},
     {"annihilation_same", "The part of each stream with itself"},
     {"fold_class", "Along how many axes the matter has crossed other matter"},
+    {"nexus_class", "By the shape of the density, over several smoothing lengths"},
 };
 const std::map<std::string, std::string> kUnits = [] {
     std::map<std::string, std::string> m;
@@ -694,6 +696,31 @@ bool OutputSet::face_gradient() const {
     return *face_;
 }
 
+// the cells a run was made with: its sidecar's (a Grids-tab run on a file), else the program call at the top of its run
+// log ('RUNNING: ... --ps-elements X ...': the batch drivers')
+std::string OutputSet::elements() const {
+    if (parent) return parent->elements();
+    if (elements_) return *elements_;
+    elements_ = "";
+    if (estimator_label() != "PS-DTFE") return *elements_;
+    if (const auto side = sidecar()) {
+        const json::value* e = side->if_contains("elements");
+        if (e && e->is_string()) elements_ = std::string(e->as_string());
+    } else {
+        std::ifstream in(root + ".runlog");
+        std::string line;
+        for (int k = 0; k < 400 && std::getline(in, line); k++) {
+            if (line.find("RUNNING:") == std::string::npos) continue;
+            static const std::regex el(R"(\s--ps-elements\s+(\S+))");
+            std::smatch m;
+            if (std::regex_search(line, m, el)) elements_ = m[1].str();
+            break;
+        }
+    }
+    if (*elements_ == "delaunay") elements_ = "";
+    return *elements_;
+}
+
 std::string OutputSet::gradient_family(const std::string& name, const std::string& gradient) const {
     if (!is_gradient_field(name)) return "";
     for (const auto& [nm, _] : derived_fields())
@@ -1018,10 +1045,10 @@ std::string method_label(const OutputSet& o) {
     if (!o.is_ps()) return "Standard DTFE";
     std::string s = o.estimator_label();
     const auto side = o.sidecar().value_or(json::object{});
-    const json::value* e = side.if_contains("elements");
-    const std::string el = e && e->is_string() ? std::string(e->as_string()) : "";
+    const std::string el = o.elements();
     if (el == "quadratic") s += ", curved cells";
     else if (el == "lattice-linear") s += ", straight cells";
+    else if (el == "smooth") s += " Smooth";
     if (truthy(side.if_contains("window"))) s += ", a window";
     return s;
 }
@@ -1218,7 +1245,7 @@ private:
                 number.clear();
                 if (!side) {                     // (which cells they were made with, nothing tells: not said)
                     implied = runs::grid_settings(*run, *own);
-                    for (const char* k : {"elements", "lattice_sites", "lattice_tiles", "subdivide"}) implied.erase(k);
+                    for (const char* k : {"elements", "lattice_sites", "lattice_tiles", "subdivide", "smooth_sites"}) implied.erase(k);
                 }
             }
         }

@@ -26,6 +26,7 @@ static void add_from_log(json::object& d, const runlog::RunRecord& rec) {
     log["output_dir"] = std::filesystem::path(rec.path).parent_path().generic_string();
     log["output_name"] = rec.prefix;
     const std::vector<std::string> words = runlog::shlex_split(rec.command).value_or(std::vector<std::string>{});
+    if (rec.smooth() && rec.has("--ps-starts-as-given")) log["starts_as_given"] = true;
     for (const auto& [option, key] : {std::pair{"--ps-lagrangian-input", "lagrangian_file"}, {"--ps-cell-streams", "cell_streams"},
                                       {"--ps-halo-release", "halo_release"}})
         if (const auto it = std::find(words.begin(), words.end(), option); it != words.end() && it + 1 != words.end()) log[key] = *(it + 1);
@@ -50,7 +51,7 @@ static bool settings_of(const json::object& side, const runlog::RunRecord& rec) 
     };
     // (the log's command has the words as given, without quotes: a path with spaces is looked for whole)
     return rec.command.find(" " + runlog::expand_user(c.input_file) + " ") != std::string::npos && c.estimator() == rec.estimator() &&
-           was.grid() == rec.grid() && was.has("--exact") == rec.exact() && sorted(was.fields()) == sorted(rec.fields());
+           was.grid() == rec.grid() && was.has("--exact") == rec.exact() && was.smooth() == rec.smooth() && sorted(was.fields()) == sorted(rec.fields());
 }
 
 void JobTabs::load_run_settings(const runlog::RunRecord& rec) {
@@ -65,10 +66,12 @@ void JobTabs::load_run_settings(const runlog::RunRecord& rec) {
         say(rec.prefix + ": too old, its settings cannot be read");
         return;
     }
-    const auto loaded = [&] {
+    const auto loaded = [&](bool in_custom) {
         char n3[24] = "";
         if (rec.snap) std::snprintf(n3, sizeof n3, " %03lld", static_cast<long long>(*rec.snap));
-        say("Loaded the settings of " + (rec.sim.empty() ? rec.prefix : rec.sim + n3 + " (" + rec.prefix + ")"));
+        const bool left = !in_custom && rec.smooth() && rec.has("--ps-starts-as-given");      // (Grids has no Extra options)
+        say("Loaded the settings of " + (rec.sim.empty() ? rec.prefix : rec.sim + n3 + " (" + rec.prefix + ")") +
+            (left ? ", but for its starting positions taken as given" : ""));
     };
     // a run on a file of one's own, wherever its outputs are: a twin's, a zoom's and a box's of a set too
     auto side = runlog::custom_settings(rec);
@@ -89,7 +92,7 @@ void JobTabs::load_run_settings(const runlog::RunRecord& rec) {
         load_into_widgets();
         set_current_tab(OWN);
         changed();
-        loaded();
+        loaded(true);
         return;
     }
     // a run log does not say which of its flags were chosen: the loaded job is the run's on Automatic, but for a sampled
@@ -111,7 +114,7 @@ void JobTabs::load_run_settings(const runlog::RunRecord& rec) {
     fill_sim_dependent();
     set_current_tab(GRIDS);
     changed();
-    loaded();
+    loaded(false);
 }
 
 // a twin's or zoom's length unit: 1 Mpc in its files' Mpc/h (its h), so its grids are in Mpc like every other simulation's

@@ -41,7 +41,7 @@ struct H5Handle
 // the segments of a snapshot (one file, or its '%i' files), with the first file's header; false: not HDF5
 inline bool snapshotSegments(std::string const &name, User_options const &u, Gadget_header &first, std::vector<SnapshotSegment> &out)
 {
-    Gadget_header h;
+    Gadget_header h{};
     bool const single = bfs::exists( name );
     std::string const file0 = single ? name : h.filename( name, 0 );
     if ( H5Fis_hdf5( file0.c_str() ) <= 0 ) return false;
@@ -50,18 +50,24 @@ inline bool snapshotSegments(std::string const &name, User_options const &u, Gad
     for (int i = 0; i < nf; ++i)
     {
         std::string const file = single ? name : h.filename( name, i );
-        Gadget_header fh;
+        Gadget_header fh{};
         HDF5_readGadgetHeader( file, &fh );
         H5File *f = HDF5_openReadOnly( file, "snapshot file" );
         bool const swift = HDF5_isSwift( f );
+        // (the header's int holds 2^31 particles at most)
+        std::vector<double> rows;
+        {
+            Group head = f->openGroup( "/Header" );
+            rows = HDF5_readAttributeWhole<double>( head, "NumPart_ThisFile", PredType::NATIVE_DOUBLE );
+        }
         delete f;
         for (int t = 0; t < 6; ++t)
         {
-            if ( not u.readParticleSpecies[t] or fh.npart[t] <= 0 ) continue;
+            if ( not u.readParticleSpecies[t] or not ( rows.at( size_t( t ) ) > 0. ) ) continue;
             SnapshotSegment s;
             s.file = file;
             s.group = "/PartType" + std::to_string( t );
-            s.rows = hsize_t( fh.npart[t] );
+            s.rows = hsize_t( rows[size_t( t )] );
             s.mass = fh.mass[t];
             s.swift = swift;
             s.time = fh.time;

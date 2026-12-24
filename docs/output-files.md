@@ -49,6 +49,7 @@ units, which run writes it, and how its coarse copy is made. A run's own list co
 | `.a_cellStreams`, `.a_cellStreamsMajor`, `.a_stream1Den`, `.a_stream2Den`, `.a_stream1Share` | With `--ps-cell-streams`: the [per-stream maps](running.md#per-stream-maps) Explore shows |
 | `.a_annihilation`, `.a_annihilationSame` | With `--ps-annihilation`, in place of the fields: the mean of the density squared in each cell, <rho^2>/rho_bar^2, and the part of it within single streams (docs/running.md#the-annihilation-signal) |
 | `.a_foldClass` | From `./lamina fold-class`: 0 void, 1 wall, 2 filament, 3 halo, by the axes along which the matter has crossed other matter (docs/running.md#void-wall-filament-or-halo-from-the-folds) |
+| `.a_nexusClass` | From `./lamina nexus`, for either program's density: 0 void, 1 wall, 2 filament, 3 node, by the density's shape over several smoothing lengths (docs/running.md#node-filament-wall-or-void-from-the-density-nexus) |
 
 How much of the volume is multi-stream: an averaged count (`.a_streams`) is the cell's volume-weighted mean, 1 + 2f
 where a fold of three streams fills a share f of the cell. Count the cells with 2 or more: at least about half of such a
@@ -212,9 +213,9 @@ the critical points' height pdf, fit and cdf, eigenvalue percentiles, tidal alig
 `./lamina shapes` (`plot_contour_filter`, `plot_shape_filter`, `plot_smoothing_comparison`: shape statistics,
 KDEs, contour levels, Gaussian fits, the GRF theory curves), `./lamina slices` (`plot_DTFE`, `plot_PS_DTFE`: the
 middle slices, arrows and their statistics), `./lamina skeleton` (`plot_caustic_skeleton`),
-`./lamina basins`, `./lamina void-tree`, `./lamina convergence --pair`, `./lamina anti-halos`, `./lamina fold-class` and
-`./lamina stream-velocities` (`plot_void_basins`, `plot_void_tree`, `plot_void_pairs`, `plot_fold_class`, `plot_stream_velocities`,
-`plot_anti_halos`: these keep their table beside the figures), `./lamina zoom --report` (`plot_zoom`: `cluster.json` in
+`./lamina basins`, `./lamina void-tree`, `./lamina convergence --pair`, `./lamina anti-halos`, `./lamina fold-class`,
+`./lamina nexus` and `./lamina stream-velocities` (`plot_void_basins`, `plot_void_tree`, `plot_void_pairs`, `plot_fold_class`,
+`plot_nexus`, `plot_stream_velocities`, `plot_anti_halos`: these keep their table beside the figures), `./lamina zoom --report` (`plot_zoom`: `cluster.json` in
 the zoom's folder),
 `./lamina pointmaps plane|stack` (`plot_pointeval*`: point-evaluated planes, a stack's slices and slab means), and
 `./lamina redshifts` (a simulation's snapshot -> redshift table, each snapshot folder's own header redshift and the

@@ -866,19 +866,28 @@ std::string method_text(int64_t partitions, bool tessellation_cache, const std::
     return out;
 }
 
+std::string RunRecord::word_after(const std::string& option) const {
+    const auto w = py_split(command);
+    const auto at = std::find(w.begin(), w.end(), option);
+    return at == w.end() || at + 1 == w.end() ? "" : *(at + 1);
+}
+bool RunRecord::smooth() const { return word_after("--ps-elements") == "smooth"; }
+
 std::string RunRecord::method() const {
     std::vector<std::string> others;
     const auto w = py_split(command);
     for (size_t i = 0; i < w.size(); i++)
-        for (const char* option : {"--ps-elements", "--ps-subdivide", "--ps-cell-streams", "--ps-per-stream", "--grid-window",
+        for (const char* option : {"--ps-elements", "--ps-smooth-sites", "--ps-subdivide", "--ps-cell-streams", "--ps-per-stream", "--grid-window",
                                    "--interlace", "--ngp", "--cic", "--tsc", "--pcs", "--sph", "--voronoi"}) {
             if (w[i] != option) continue;
             others.push_back(w[i]);
             while (i + 1 < w.size() && !starts_with(w[i + 1], "--")) others.push_back(w[++i]);
             break;
         }
-    // (a run that keeps its tessellation for Explore, '--flat-mesh', reads none: it goes as one without the folder)
-    return method_text(partition_groups(command).empty() ? 0 : partitions(), has("--tessellation-cache") && !has("--flat-mesh"), others);
+    // (a run that keeps its tessellation for Explore, '--flat-mesh', reads none: it goes as one without the folder, and so
+    // does one that keeps its smooth sheet there)
+    return method_text(partition_groups(command).empty() ? 0 : partitions(),
+                       has("--tessellation-cache") && !has("--flat-mesh") && !smooth(), others);
 }
 
 std::string RunRecord::options_text() const {
@@ -886,7 +895,7 @@ std::string RunRecord::options_text() const {
     if (older()) return "older version";
     std::vector<std::string> bits;
     const std::string est = estimator();
-    if (est == "ps" || est == "dtfe") bits.push_back(exact() ? "Exact" : "Sampled");
+    if (est == "ps" || est == "dtfe") bits.push_back(smooth() ? "Smooth" : exact() ? "Exact" : "Sampled");
     if (est == "ps") {
         const auto n = nsub();
         if (!exact() && n && *n) bits.push_back(std::to_string(*n) + " sample" + (*n != 1 ? "s" : "") + " per cell axis");
@@ -917,7 +926,7 @@ json::object RunRecord::settings() const {
     d["precision"] = precision();
     if (const auto g = grid(); g && *g) d["grid"] = *g;
     if (est == "ps") {
-        d["quality"] = exact() ? "exact" : "fast";
+        d["quality"] = smooth() ? "smooth" : exact() ? "exact" : "fast";
         d["face_gradient"] = !has("--per-tet-gradient");
         d["vertex_mass"] = has("--ps-vertex-mass");
         d["volume_weighted"] = volume_weighted();
@@ -1179,7 +1188,8 @@ void parse_text(RunRecord& rec, std::string_view t) {
     for (const char* words : {" particle data from the input file", " particles from '", " particles ("})
         if (!rec.particles) rec.particles = number_before(words);
     rec.points = number_before(" sample points from '");
-    rec.shortened = t.find("partitions are already in the checkpoint") != npos || t.find("--tessellation-cache hit") != npos;
+    rec.shortened = t.find("partitions are already in the checkpoint") != npos || t.find("--tessellation-cache hit") != npos ||
+                    t.find("Lattice cached:") != npos;
     // peak memory \(RSS\)\s*:\s*([\d.]+)\s*GB
     bool rss = false;
     rec.peak_rss_gb.reset();
@@ -1610,7 +1620,7 @@ std::vector<Note> stale_reasons(const RunRecord& rec) {
     if (auto n = attempt_note(rec)) out.push_back(*n);
     if (rec.older())
         out.emplace_back("warning", "Made by an older version: its settings cannot be read, run it again");
-    if (rec.estimator() == "ps" && rec.kind == "tng" && !rec.command.empty() && !rec.has("--ps-vertex-mass"))
+    if (rec.estimator() == "ps" && rec.kind == "tng" && !rec.command.empty() && !rec.has("--ps-vertex-mass") && !rec.smooth())
         out.emplace_back("warning", "Made without the particles' own tetrahedron masses: its density contrast is too low, run it again");
     return out;
 }

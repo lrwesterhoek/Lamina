@@ -236,12 +236,25 @@ DiskPlan disk_plan(const std::vector<std::string>& run_cmd, const AfterSteps& af
         }
         plan.files.insert(plan.files.end(), copies.begin(), copies.end());
     }
-    // the run's own compact copies or 'lamina explore keep-tessellation', in the folder Explore looks in
-    if (after.tessellation)
-        if (const auto cost = server_cost(run_cmd[1], ps))
+    // the run's own compact copies or 'lamina explore keep-tessellation', in the folder Explore looks in; a smooth sheet
+    // instead: its position and velocity at every site
+    if (after.tessellation) {
+        const auto given = [&](const char* option) {
+            const auto it = std::find(run_cmd.begin(), run_cmd.end(), option);
+            return it == run_cmd.end() || it + 1 == run_cmd.end() ? std::string() : *(it + 1);
+        };
+        int64_t bytes = 0;
+        if (given("--ps-elements") == "smooth") {
+            const std::string sites = given("--ps-smooth-sites");
+            if (const auto particles = snapshot_particles(run_cmd[1]))        // (smooth_sheet.cc sitesPerAxis)
+                bytes = 24 * int64_t(std::pow(2. * std::round(0.5 * std::cbrt(double(*particles)) * (sites.empty() ? 2. : std::strtod(sites.c_str(), nullptr))), 3));
+        } else if (const auto cost = server_cost(run_cmd[1], ps))
+            bytes = int64_t(cost->disk_bytes(true, compact_alone(ps, true, 3)));
+        if (bytes > 0)
             plan.files.push_back({(after.tessellation_dir.empty() ? explore::default_cache_dir(fs::path(root).parent_path().generic_string())
-                                                                  : after.tessellation_dir) + "/tessellation",
-                                  int64_t(cost->disk_bytes(true, compact_alone(ps, true, 3))), false, "tessellation", "left out when short of disk"});
+                                                                  : after.tessellation_dir) + "/tessellation", bytes, false,
+                                  "tessellation", "left out when short of disk"});
+    }
     return plan;
 }
 

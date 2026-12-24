@@ -29,11 +29,11 @@ const Places& places();
 void set_places(Places p);     // once, at start (the app, 'lamina job')
 
 // ---- tables (runspec.py's constants)
-inline const char* const kQualities[] = {"exact", "fast"};
+inline const char* const kQualities[] = {"exact", "smooth", "fast"};
 inline constexpr const char* kQualityDefault = "exact";
 inline const char* const kOutputs[] = {"grids", "stack"};
 inline const char* const kRunModes[] = {"gentle", "balanced", "performance"};
-inline const char* const kAdvancedKeys[] = {"gpu", "nsub", "face_gradient", "partition", "max_concurrent",
+inline const char* const kAdvancedKeys[] = {"gpu", "nsub", "smooth_sites", "face_gradient", "partition", "max_concurrent",
                                             "mem_budget_gb", "parallel_triangulation", "ordered_merge", "precision"};
 inline constexpr const char* kDeviceMixed = "mixed";
 inline constexpr const char* kAutomatic = "Automatic";
@@ -46,7 +46,7 @@ struct StackField {
     int bytes;
 };
 extern const std::vector<StackField> kStackFields;
-std::string quality_name(const std::string& q);    // 'Exact' / 'Sampled'
+std::string quality_name(const std::string& q);    // 'Exact' / 'Smooth' / 'Sampled'
 std::string advanced_row(const std::string& key);  // the Advanced group's row titles
 std::string advanced_name(const std::string& key); // ... and their names in a one-line list
 
@@ -123,6 +123,8 @@ public:
     virtual std::string memory_key() const = 0;
     std::vector<std::string> run_fields() const;     // the '--field' words of its runs, with those the scripts add
 
+    bool smooth() const { return estimator() == "ps" && quality == "smooth"; }     // the smooth sheet ('--ps-elements smooth')
+
     std::string quality = kQualityDefault, run_mode = "balanced";
     std::vector<std::string> fields;
     bool caustics = true, caustic_cusps = false, start_over = false;
@@ -155,6 +157,8 @@ bool one_run_stack(const JobSpec& s);   // a slice stack one run makes
 QualityMode apply_advanced(QualityMode mode, const JobSpec& s);
 bool job_mixes(const JobSpec& s, const QualityMode* m = nullptr, const std::string& reported = "");
 std::string job_precision(const JobSpec& s);
+double job_smooth_sites(const JobSpec& s);        // '--ps-smooth-sites' (0: the program's own)
+void prefix_of_quality(std::string& prefix, const JobSpec& s);     // the default prefix is the quality's: 'ps_output' or 'ps_smooth'
 bool job_gpu_built(const JobSpec& s);
 int64_t job_partition(const JobSpec& s);
 int64_t job_concurrency(const JobSpec& s);
@@ -172,6 +176,8 @@ bool face_gradient_applies(const JobSpec& s);
 std::string face_gradient_env(const JobSpec& s);
 Problems quality_problems(const JobSpec& s, bool derivatives = true);
 Problems ps_option_problems(const JobSpec& s);
+Problems smooth_problems(const JobSpec& s, bool slice);     // what Smooth does not go with; 'slice': the job samples a hi-res slice
+Env smooth_env(const JobSpec& s);                 // ... and the drivers' knobs for it
 Problems run_option_problems(const JobSpec& s);
 Env after_run_env(const JobSpec& s);              // the knobs of the steps after a run
 Env run_option_env(const JobSpec& s);
@@ -493,7 +499,9 @@ public:
     std::string elements = "delaunay", lattice_sites = "positions";
     int64_t subdivide = 2, cell_streams = 0;
     bool flat_tets = false;
-    bool lattice() const { return estimator_ == "ps" && elements != "delaunay"; }
+    std::string sheet_folder() const;      // where a Smooth run keeps its sheet for Explore ('': nowhere)
+    std::string cells() const { return estimator_ != "ps" ? "delaunay" : smooth() ? "smooth" : elements; }     // (Smooth: whatever 'elements')
+    bool lattice() const { return cells() != "delaunay"; }
     std::string extra_args;
     bool after_steps = true;               // the steps after a run that a simulation's grids get too
     int64_t demo_n = 0;

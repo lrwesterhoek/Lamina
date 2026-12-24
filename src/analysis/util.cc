@@ -13,6 +13,7 @@
 #include <cstring>
 #include <ctime>
 #include "../posix_compat.h"
+#include "../file_stamp.h"
 #include <filesystem>
 #include <fstream>
 #include <map>
@@ -307,11 +308,7 @@ bool set_file_times(const std::string& path, int64_t atime_ns, int64_t mtime_ns)
     return utimensat(AT_FDCWD, path.c_str(), ts, 0) == 0;
 }
 
-std::string cache_file_stamp(const std::string& path) {
-    struct stat st {};
-    if (stat(path.c_str(), &st) != 0) return "missing";
-    return std::to_string(int64_t(st.st_size)) + ":" + std::to_string(int64_t(mtime_of(st).tv_sec));
-}
+std::string cache_file_stamp(const std::string& path) { return path.empty() ? "missing" : cacheFileStamp(path); }
 
 std::string canonical_path(const std::string& path) {
     std::string p = path;

@@ -1690,7 +1690,7 @@ sdrive() {   # <driver> <log> [VAR=value ...] [-- driver options]: the copied dr
     [ "$#" -gt 0 ] && shift
     env -u LAMINA_GPU -u LAMINA_EXACT_AVERAGE -u PS_CAUSTICS -u FIELDS -u OUTPUT_PREFIX \
         -u SUBSAMPLES -u PS_MERGE -u LAMINA_RUN_MODE -u GPU_SHARE -u SLURM_JOB_ID -u PBS_JOBID \
-        -u FACE_GRADIENT -u LAMINA_PRECISION -u OMP_NUM_THREADS -u THREADS LAMINA_DATA_ROOT="${SDATA}" ${e[@]+"${e[@]}"} \
+        -u FACE_GRADIENT -u LAMINA_PRECISION -u OMP_NUM_THREADS -u THREADS -u PS_ELEMENTS -u PS_SMOOTH_SITES -u PS_STARTS_AS_GIVEN LAMINA_DATA_ROOT="${SDATA}" ${e[@]+"${e[@]}"} \
         "${MREPO}/scripts/${scr}" -s SIM -g 16 "$@" 99 >"${log}" 2>&1 || rc=$?
     echo "${rc}"
 }
@@ -1844,6 +1844,33 @@ t_off="$(sline "${TMP}/t_off.log")"; t_false="$(sline "${TMP}/t_false.log")"
 check_rc "$([ -n "${t_on}" ] && [ "${t_on}" = "${t_true}" ] && [ -n "${t_off}" ] && [ "${t_off}" = "${t_false}" ] \
          && printf '%s\n' "${t_true}" | grep -q -e '--ps-caustic-cusps' && ! printf '%s\n' "${t_false}" | grep -qE -e '--ps-(caustics|vertex-mass)' \
          && echo 0 || echo 1)" "a switch set to true / YES / on is on, to Off / false off, as in the binaries (no longer a silent off for anything but 1)"
+
+# PS_ELEMENTS=smooth: the smooth sheet, beside the other grids, kept in Explore's folder with KEEP_TESSELLATION=1
+sdrive run_ps_dtfe.sh "${TMP}/t_smooth.log" DRY_RUN=1 PS_ELEMENTS=Smooth PS_SMOOTH_SITES=1.5 KEEP_TESSELLATION=1 >/dev/null
+sdrive run_ps_dtfe.sh "${TMP}/t_smooth0.log" DRY_RUN=1 PS_ELEMENTS=smooth OUTPUT_PREFIX=ps_mine PS_CAUSTICS=0 PS_STARTS_AS_GIVEN=yes >/dev/null
+sdrive run_ps_dtfe.sh "${TMP}/t_plain.log" DRY_RUN=1 PS_ELEMENTS=delaunay >/dev/null
+t_smooth="$(sline "${TMP}/t_smooth.log")"; t_smooth0="$(sline "${TMP}/t_smooth0.log")"; t_plain="$(sline "${TMP}/t_plain.log")"
+t_words() { tr -s ' ' <<<"$1"; }
+check_rc "$(t_words "${t_smooth}" | grep -q -e 'snapdir_099/ps_smooth .*--exact --ps-elements smooth --ps-smooth-sites 1.5 .*--ps-caustics' \
+         && t_words "${t_smooth}" | grep -q -e '--tessellation-cache [^ ]*snapdir_099/.lamina-tessellation-cache' \
+         && ! grep -qE -e '--ps-(vertex-mass|starts-as-given)' <<<"${t_smooth}" \
+         && t_words "${t_smooth0}" | grep -q -e 'snapdir_099/ps_mine .*--ps-elements smooth --ps-starts-as-given ' && ! grep -qE -e '--(ps-smooth-sites|ps-caustics|tessellation-cache)' <<<"${t_smooth0}" \
+         && [ -n "${t_plain}" ] && ! grep -qE -e '--(ps-elements|tessellation-cache)' <<<"${t_plain}" && echo 0 || echo 1)" \
+      "PS_ELEMENTS=smooth plans the smooth sheet as ps_smooth, with KEEP_TESSELLATION=1 its sheet kept beside the grids, with the caustics (PS_CAUSTICS=0: without); PS_ELEMENTS=delaunay nothing new"
+t_bad=""
+for c in "PS_ELEMENTS=curved" "PS_SMOOTH_SITES=2" "PS_STARTS_AS_GIVEN=1" "PS_ELEMENTS=smooth SAMPLE_POINTS=x" "PS_ELEMENTS=smooth PARTITION=2" "PS_ELEMENTS=smooth LAMINA_EXACT_AVERAGE=0" \
+         "PS_ELEMENTS=smooth PS_CAUSTIC_CUSPS=1" "PS_ELEMENTS=smooth FACE_GRADIENT=1" "PS_ELEMENTS=smooth SCALAR_DATASET=Potential" "PS_ELEMENTS=smooth PS_DENSITY_WEIGHTED=velocity"; do
+    # shellcheck disable=SC2086
+    [ "$(sdrive run_ps_dtfe.sh "${TMP}/t_no.log" DRY_RUN=1 ${c})" = 2 ] && grep -aq '^Error: PS_' "${TMP}/t_no.log" || t_bad="${t_bad} [${c}]"
+done
+check_rc "$([ -z "${t_bad}" ] && echo 0 || echo 1)" "... refused before anything runs, exit 2: other words, the sites alone, and what the sheet does not go with${t_bad:+ -- not:${t_bad}}"
+sdrive run_ps_dtfe.sh "${TMP}/t_smooth_in.log" DRY_RUN=1 PS_ELEMENTS=smooth KEEP_TESSELLATION=1 TESSELLATION_FOLDER="${TMP}/sheets" >/dev/null
+check_rc "$(t_words "$(sline "${TMP}/t_smooth_in.log")" | grep -q -e "--tessellation-cache ${TMP}/sheets " && [ ! -e "${TMP}/sheets" ] && echo 0 || echo 1)" \
+      "... TESSELLATION_FOLDER: its sheet kept in that folder; a dry run makes none"
+rc=0; env "${G_AVG[@]}" DRY_RUN=1 PS_ELEMENTS=smooth NU=64 SIMS=all LAMINA_DATA_ROOT="${FAMROOT}" scripts/run_ps_pipeline.sh >"${TMP}/t_pipe_slice.log" 2>&1 || rc=$?
+env "${G_AVG[@]}" DRY_RUN=1 PS_ELEMENTS=smooth NU=0 SIMS=all LAMINA_DATA_ROOT="${FAMROOT}" scripts/run_ps_pipeline.sh >"${TMP}/t_pipe.log" 2>&1 || true
+check_rc "$([ "${rc}" = 2 ] && grep -q 'set NU=0' "${TMP}/t_pipe_slice.log" && t_words "$(cat "${TMP}/t_pipe.log")" | grep -q -e '/ps_smooth .*--ps-elements smooth' && echo 0 || echo 1)" \
+      "... the pipeline makes the smooth sheet's grids, and refuses its slice (exit ${rc})"
 
 echo ""
 echo "(U) the run mode and the GPU share: passed on as given; the pipeline hands the caller's own words on."

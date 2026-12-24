@@ -1960,6 +1960,10 @@ _BASIN_OPTS = (
 _TREE_OPTS = (
     Opt("smooth_mpc", "smoothing (Mpc)", "float", 0.0,
         help="makes the voids, instead of the tab's smoothing (0: the void catalogue's)", limits=(0.0, 100.0, 4), row="Voids"),)
+_NEXUS_OPTS = (
+    Opt("scales", "Smoothing lengths (Mpc/h)", "text", "", help="blank: 0.5 to 4 in steps of √2"),
+    Opt("thresholds", "Thresholds", "text", "", help="node, filament, wall; else automatic"),
+    Opt("grid", "Keep the map for Explore", "bool", False, help="a grid as large as the density's, beside it"))
 _PAIR_OPTS = (
     Opt("other", "Second run", "text", "", help="its simulation (blank: the selected one, with the grid prefix below)"),
     Opt("other_prefix", "Its grid prefix", "text", "", help="such as ps_curved (blank: the usual grids)"),
@@ -2056,6 +2060,8 @@ FIGURE_SETS: tuple[FigureSet, ...] = (
     FigureSet("voidtree", "Voids inside voids", "plot/plot_void_tree.py", "snapshot",
               "Which void lies inside which, how dense the walls between them are, and which stand out from the particles' noise.",
               "void_tree/<sim>/snapNNN", opts=_TREE_OPTS),
+    FigureSet("nexus", "Cosmic web (NEXUS+)", "plot/plot_nexus.py", "snapshot",
+              "What nodes, filaments, walls and voids hold of the mass, the volume and the halos.", "nexus/<sim>/snapNNN", opts=_NEXUS_OPTS),
     FigureSet("voidpairs", "The same voids in two runs", "plot/plot_void_pairs.py", "series",
               "Two sets of grids of one box, such as curved against standard cells, or a universe without dark energy "
               "against one with it: the multi-stream volume in the voids, their shape, and how much each measure of the "

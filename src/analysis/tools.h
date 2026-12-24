@@ -55,6 +55,7 @@ int run_job(int argc, char** argv);
 int run_streams(int argc, char** argv);     // the per-stream maps of a --ps-cell-streams output (src/cell_stream_maps.h)
 int run_stream_velocities(int argc, char** argv);   // every stream at chosen points: density, velocity, start
 int run_fold_class(int argc, char** argv);     // void, wall, filament or halo from the axes along which matter has crossed
+int run_nexus(int argc, char** argv);       // node, filament, wall or void: the NEXUS+ map over several scales (nexus.h)
 int run_anti_halos(int argc, char** argv);  // a twin against its mirror universe (lamina twin --invert): halos and their voids
 int run_quijote(int argc, char** argv);     // downloaded Quijote boxes into Lamina's layout (quijote.h)
 int run_twin(int argc, char** argv);        // a lattice-start twin of a TNG box (monofonIC + Gadget-4 settings, runs, seed check)

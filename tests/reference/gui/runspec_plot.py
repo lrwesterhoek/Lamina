@@ -326,6 +326,14 @@ class PlotSpec:
                     if float(self.opt(key, "smooth_mpc")) > 0:
                         a += ["--smooth-mpc", f"{float(self.opt(key, 'smooth_mpc')):g}"]
                     out.append(_rs.Step(f"{name} snap {n:03d}", a, env))
+            elif key == "nexus":
+                for n in snaps:
+                    a = base + ["--sim", self.sim, "--snap", str(n)]
+                    if self.method != "auto":
+                        a += ["--estimator", self.method]
+                    if self.prefix:
+                        a += ["--prefix", self.prefix]
+                    out.append(_rs.Step(f"{name} snap {n:03d}", a + self._set_args(key), env))
             elif key in ("voidbasins", "voidpairs", "antihalos", "boxset"):
                 n = "" if key in ("antihalos", "boxset") or self._redraws(key) else f" {len(snaps)} snapshots"
                 out.append(_rs.Step(name + n, base + self._clean_args(key, snaps), env))

@@ -86,16 +86,18 @@ SIMS=all scripts/run_ps_pipeline.sh
 
 A driver writes `<prefix>.runlog.partial` while the program runs and renames it to `<prefix>.runlog` on success or
 `<prefix>.runlog.failed` on a failure, so `.runlog` always belongs to the grids on disk. After a successful rerun, the
-earlier run's files that this one did not write move to `<prefix>.superseded/<date_time>/`; nothing is deleted. The same
-goes for a rerun of a file of your own in the app, and for the point values of the snapshots that do not run when their
-slice is made again at another place. A driver holds `<prefix>.runlog.lock` while it runs a snapshot and refuses a second driver on it. A run that finished and wrote
-every file it planned is recorded in `<prefix>.manifest.json` (its program, arguments, the stamps of its input files and
-each file's size and time; [output-files.md](output-files.md#the-manifest)), beside the records of the mean-field grids
-and coarse copies. A snapshot whose manifest records the very run a driver would start (the same build of the program,
-the same arguments, its input files unchanged and every file as the run left them) is not run again: the driver says *Up
-to date* and runs only the steps after it, each of which makes only what is missing (the mean-field grids, the coarse
-copies, the void catalogue, the kept tessellation). `FORCE=1` runs it again (the app's *Start over* tick sets it, with
-`LAMINA_RESUME=0`); a killed run's checkpoint is always taken up; a dry run counts such snapshots as up to date.
+earlier run's files that this one did not write move to `<prefix>.superseded/<date_time>/`; nothing is deleted. The
+same goes for a rerun of a file of your own in the app, and for the point values of the snapshots that do not run when
+their slice is made again at another place. A driver holds `<prefix>.runlog.lock` while it runs a snapshot and refuses
+a second driver on it. A run that finished and wrote every file it planned is recorded in `<prefix>.manifest.json` (its
+program, arguments, the stamps of its input files and each file's size and time;
+[output-files.md](output-files.md#the-manifest)), beside the records of the mean-field grids and coarse copies. A
+snapshot whose manifest records the very run a driver would start (the same build of the program, the same arguments,
+its input files unchanged and every file as the run left them) is not run again: the driver says *Up to date* and runs
+only the steps after it, each of which makes only what is missing (the mean-field grids, the coarse copies, the void
+catalogue, the kept tessellation; a smooth sheet that is not there is left to Explore's first exact zoom). `FORCE=1`
+runs it again (the app's *Start over* tick sets it, with `LAMINA_RESUME=0`); a killed run's checkpoint is always taken
+up; a dry run counts such snapshots as up to date.
 
 Before a snapshot starts, a driver checks that its files fit. The program lists every file the run will write, at
 its size (`--list-outputs`); `./lamina diskplan` adds what the steps after the run write: the mean-field grids, the
@@ -129,7 +131,7 @@ The drivers read these environment variables; the command-line options win where
 | `PADDING` | the padding of each partition or thread sub-box, in mean spacings | standard 15, PS-DTFE 50 |
 | `FIELDS` | the fields | density, velocity, gradient, divergence, shear and vorticity (`_a`) |
 | `SCALAR_DATASET` | a per-particle dataset gridded as the scalar; adds `scalar_a` and `density_a` | unset |
-| `OUTPUT_PREFIX` | the files' prefix; `run_dtfe.sh` refuses a `ps_*` prefix | `ps_output` (PS-DTFE), `output` |
+| `OUTPUT_PREFIX` | the files' prefix; `run_dtfe.sh` refuses a `ps_*` prefix | `ps_output` (PS-DTFE; `ps_smooth` with `PS_ELEMENTS=smooth`), `output` |
 | `LAMINA_GPU` (`-m`) | the device: `1` the GPU, `0` the CPU, `auto` as unset; passed on | unset: the program's pick (PS-DTFE's Exact deposit: the CPU) |
 | `LAMINA_RUN_MODE` (`--run-mode`) | `gentle`, `balanced` or `performance`, handed to the program | unset: its default |
 | `LAMINA_EXACT_AVERAGE` (`-e`, `--sampled`) | `1` Exact, `0` Sampled | 1 |
@@ -143,6 +145,9 @@ The drivers read these environment variables; the command-line options win where
 | `SAMPLE_POINTS`, `PTS_VEL_GRAD` | a `--sample-points` file for the same run; `1` adds `--pts-vel-grad` | off, 0 |
 | `TESSELLATION_CACHE` | a `--tessellation-cache` folder, made if missing | off |
 | `PS_VERTEX_MASS`, `PS_CAUSTICS` | PS-DTFE: `--ps-vertex-mass`; `--ps-caustics` | 1, 1 |
+| `PS_ELEMENTS` | PS-DTFE: `smooth` joins the particles by [the smooth sheet](running.md#the-smooth-sheet-for-runs-with-few-particles) (`--ps-elements smooth`) instead of tetrahedra, for runs with few particles. Its grids go beside the others, as `ps_smooth.*`, and `KEEP_TESSELLATION` keeps the sheet instead of a tessellation. Not with `SAMPLE_POINTS` (so in the pipeline only with `NU=0`, without its slice), `PARTITION`, the sampled deposit, `FACE_GRADIENT=1`, `PS_CAUSTIC_CUSPS`, `SCALAR_DATASET` or `PS_DENSITY_WEIGHTED` | `delaunay` |
+| `PS_SMOOTH_SITES` | PS-DTFE, with `PS_ELEMENTS=smooth`: `--ps-smooth-sites`; less than 2 takes less memory | unset: the program's 2 |
+| `PS_STARTS_AS_GIVEN` | PS-DTFE, with `PS_ELEMENTS=smooth`: `1` = `--ps-starts-as-given`, the initial conditions' own first displacement left in | 0 |
 | `PS_CAUSTIC_CUSPS` | PS-DTFE: `--ps-caustic-cusps`, with `PS_CAUSTICS` (the deposit then runs on the CPU) | 0 |
 | `PS_STREAM_TWINS` | PS-DTFE with the face gradient: the stream averages written beside the mean flow's grids, any of `divergence gradient shear vorticity`, or `all` (`--ps-stream-twins`); `none` passes `--ps-no-stream-average` | none |
 | `PS_DENSITY_WEIGHTED` | PS-DTFE: the [density-weighted velocity](output-files.md#mean-field-grids) and its derivatives, any of `velocity divergence shear vorticity`, or `all`. `FIELDS` gains `velocityRho_a` ... with `--exact-extras-cpu-only`: a GPU deposit leaves them out with a note, and the derivatives need the face gradient. A `FIELDS` that names one is kept as given; a snapshot recorded without them is run again | none |

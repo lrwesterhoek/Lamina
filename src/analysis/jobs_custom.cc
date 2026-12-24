@@ -293,8 +293,18 @@ CustomSpec::CustomSpec() {
 
 void CustomSpec::normalise() {
     if (quality.empty()) quality = kQualityDefault;
+    if (elements == "smooth") quality = "smooth", elements = "delaunay";      // (the settings beside a run's grids: settings_sidecar)
     advanced = advanced_object(clean_advanced(advanced, advanced_keys()));
+    prefix_of_quality(output_name, *this);
 }
+
+namespace {
+constexpr const char* kStartsAsGiven = "--ps-starts-as-given";
+bool starts_as_given(const CustomSpec& s) {
+    const auto theirs = extra_options(s.extra_args);
+    return s.smooth() && std::find(theirs.begin(), theirs.end(), kStartsAsGiven) != theirs.end();
+}
+}  // namespace
 
 CustomSpec CustomSpec::from_dict(const json::object& d) {
     CustomSpec s;
@@ -372,7 +382,14 @@ CustomSpec CustomSpec::from_dict(const json::object& d) {
     integer("demo_n", s.demo_n);
     str("demo_file", s.demo_file);
     if (const json::value* v = d.if_contains("advanced")) s.advanced = *v;
+    if (const json::value* v = d.if_contains("smooth_sites"); v && s.elements == "smooth") {      // (as settings_sidecar has them)
+        json::object o = s.advanced.is_object() ? s.advanced.as_object() : json::object();
+        if (!o.contains("smooth_sites")) o["smooth_sites"] = *v;
+        s.advanced = o;
+    }
     s.normalise();
+    if (const json::value* v = d.if_contains("starts_as_given"); v && truthy(*v) && s.smooth() && !starts_as_given(s))
+        s.extra_args += (s.extra_args.empty() ? "" : " ") + std::string(kStartsAsGiven);
     return s;
 }
 
@@ -475,6 +492,14 @@ std::string CustomSpec::output_root() const {
 
 std::string CustomSpec::binary() const { return join(places().repo, binary_name(estimator_, precision, int(dim_))); }
 
+std::string CustomSpec::sheet_folder() const {
+    if (!smooth() || !keep_tess || !tess_cache.empty()) return "";
+    if (!tess_folder.empty()) return expanded(tess_folder);
+    const std::string near = parent_of(output_root()), above = is_dir(near) ? near : nearest_folder(near);     // (the job makes 'near')
+    const std::string kept = explore::default_cache_dir(above);
+    return kept == tessellation_folder(above) ? tessellation_folder(near) : kept;
+}
+
 std::vector<std::string> CustomSpec::own_command() const {
     const QualityMode m = mode();
     const bool ps = estimator_ == "ps", three = dim_ != 2;
@@ -509,7 +534,7 @@ std::vector<std::string> CustomSpec::own_command() const {
         // (lattice cells take each sub-tetrahedron's own gradient: no route flag, the binary refuses the face route)
         const std::string route = three && !*extra_names_route() && !lattice() ? face_gradient_env(*this) : "";
         const std::pair<bool, const char*> flags[] = {{gpu, "--gpu"},
-                                                      {vertex_mass, "--ps-vertex-mass"},
+                                                      {vertex_mass && !smooth(), "--ps-vertex-mass"},
                                                       {caustics, "--ps-caustics"},
                                                       {caustic_cusps, "--ps-caustic-cusps"},
                                                       {route == "1", "--face-gradient"},
@@ -521,13 +546,18 @@ std::vector<std::string> CustomSpec::own_command() const {
             !cpu_only && gpu_built("ps", precision, int(dim_)))
             a.insert(a.end(), {"--gpu-share", m.gpu_share});
         if (lattice()) {
-            a.insert(a.end(), {"--ps-elements", elements});
+            a.insert(a.end(), {"--ps-elements", cells()});
+        }
+        if (smooth()) {
+            if (const double sites = job_smooth_sites(*this); sites > 0) a.insert(a.end(), {"--ps-smooth-sites", g_text(sites)});
+            if (const std::string sheet = sheet_folder(); !sheet.empty()) a.insert(a.end(), {"--tessellation-cache", sheet});
+        } else if (lattice()) {
             if (subdivide != 2) a.insert(a.end(), {"--ps-subdivide", std::to_string(subdivide)});
             if (lattice_sites != "positions") a.push_back("--ps-lattice-ids");
             if (lattice_sites == "ids_auto") a.insert(a.end(), {"--ps-lattice-tiles", "auto"});
         }
         if (cell_streams > 0) a.insert(a.end(), {"--ps-cell-streams", std::to_string(cell_streams)});
-        if (flat_tets) a.push_back("--ps-flat-tets");
+        if (flat_tets && !smooth()) a.push_back("--ps-flat-tets");
         // (none ticked: not made at all, which '--ps-stream-twins none' alone does not say)
         const auto theirs = extra_options(extra_args);
         const bool named = std::any_of(theirs.begin(), theirs.end(), [](const std::string& t) {
@@ -536,7 +566,7 @@ std::vector<std::string> CustomSpec::own_command() const {
         });
         const auto w = words(stream_twins);
         const bool all = std::set<std::string>(w.begin(), w.end()) == std::set<std::string>{"divergence", "gradient", "shear", "vorticity"};
-        if (three && !named && !all && stream_twins != "all") {
+        if (three && !named && !all && !smooth() && stream_twins != "all") {
             a.push_back(w.empty() ? "--ps-no-stream-average" : "--ps-stream-twins");
             a.insert(a.end(), w.begin(), w.end());
         }
@@ -632,6 +662,8 @@ std::vector<Step> CustomSpec::steps() const {
     const std::string root = output_root();
     if (!is_dir(parent_of(root)) && parent_of(root) != parent_of(expanded(input_file)))
         out.push_back(Step{"create the output folder", {"mkdir", "-p", parent_of(root)}, Env{}, "", ""});
+    if (const std::string sheet = sheet_folder(); !sheet.empty() && !is_dir(sheet))
+        out.push_back(Step{"create the tessellation folder", {"mkdir", "-p", sheet}, Env{}, "", ""});
     const std::string n = input_file.empty() ? "" : name_of(input_file);
     const std::string label = n.empty() ? std::string("?") : n;
     auto argv = command();
@@ -647,6 +679,7 @@ std::vector<Step> CustomSpec::steps() const {
         const bool part = !window.empty() && estimator_ == "ps";
         env.set("GRID_SIZE", part ? "0" : std::to_string(grid));                                     // (a window: no copies)
         if (part) env.set("VOIDS", "0");
+        if (smooth()) env.set("KEEP_TESSELLATION", "0");                                             // (its sheet: own_command)
         env.set("FIELDS", joined(ticked_fields(), " "));
         out.push_back(Step{label + ": extra grids and copies", {places().repo + "/lamina", "run", "after", driver, root}, env, "",
                            out.back().label});
@@ -671,6 +704,12 @@ json::object CustomSpec::settings_sidecar() const {
             }
     }
     d["box_mpc"] = bm;
+    if (smooth()) {                              // (as Explore's zoom reads the cells it cuts again)
+        for (const char* k : {"lattice_sites", "subdivide"}) d.erase(k);
+        d["elements"] = "smooth";
+        if (const double sites = job_smooth_sites(*this); sites > 0) d["smooth_sites"] = sites;
+        if (starts_as_given(*this)) d["starts_as_given"] = true;
+    }
     const auto z = is_file(f) && input_type == 105 ? hdf5_redshift(f) : std::nullopt;
     d["redshift"] = z ? json::value(*z) : json::value(nullptr);
     return d;
@@ -687,7 +726,7 @@ Problems new_method_problems(const CustomSpec& s) {
         out.emplace_back("error", "Lattice sites: unknown value " + s.lattice_sites);
     const bool exact = s.mode().deposit == "exact";
     if (s.lattice()) {
-        const std::string what = s.elements == "quadratic" ? "Curved cells" : "Straight cells";
+        const std::string what = s.smooth() ? "Smooth cells" : s.elements == "quadratic" ? "Curved cells" : "Straight cells";
         if (s.dim() != 3) out.emplace_back("error", what + " are 3D only");
         if (!s.periodic) out.emplace_back("error", what + " need a periodic box");
         if (!exact) out.emplace_back("error", what + " need Exact");
@@ -702,8 +741,24 @@ Problems new_method_problems(const CustomSpec& s) {
         if (!s.sample_points.empty()) out.emplace_back("error", what + " take no sample points: clear them");
         if (s.caustic_cusps) out.emplace_back("error", what + " mark no cusps: untick them");
         if (s.halo_release() > 0) out.emplace_back("error", what + " take no halo release: turn it off");
-        if (!(1 <= s.subdivide && s.subdivide <= 16))
+        if (!s.smooth() && !(1 <= s.subdivide && s.subdivide <= 16))
             out.emplace_back("error", "Sub-cubes per spacing must be 1 to 16");
+    }
+    if (s.smooth()) {
+        const std::string snapshot = expanded(s.input_file), starts = s.lagrangian == "separate" ? expanded(s.lagrangian_file) : "";
+        const h5::Gate gate;
+        const h5::Id f = s.input_type == 105 && is_file(snapshot) ? open_quiet(snapshot) : h5::Id();
+        if (s.input_type != 105) out.emplace_back("error", "Smooth needs a Gadget HDF5 snapshot");
+        else if (f.ok() && has_path(f, "Zoom")) out.emplace_back("error", "Smooth takes no zoom simulations: choose Exact");
+        if (is_file(starts) && !(h5::quiet(), H5Fis_hdf5(starts.c_str()) > 0))
+            out.emplace_back("error", "Smooth needs the initial positions in an HDF5 file");
+        double least = 0, most = 0;
+        if (s.box.size() == 6)
+            for (int k = 0; k < 3; k++) {
+                const double side = s.box[2 * k + 1] - s.box[2 * k];
+                least = k ? std::min(least, side) : side, most = std::max(most, side);
+            }
+        if (most - least > 1e-6 * most) out.emplace_back("error", "Smooth needs a box with equal sides");
     }
     if (s.cell_streams > 0) {
         if (s.dim() != 3) out.emplace_back("error", "Per-stream values are 3D only");
@@ -767,7 +822,7 @@ Problems CustomSpec::problems() const {
         // (a binary Gadget file never holds the initial positions)
         const auto has_ic = input_type == 101 ? std::optional<bool>(false) : hdf5_has(f, "InitialCoordinates");
         // (lattice sites from the ParticleIDs alone need no initial positions)
-        const bool ids_only = lattice() && lattice_sites == "ids";
+        const bool ids_only = lattice() && !smooth() && lattice_sites == "ids";
         if (lagrangian == "file" && has_ic == std::optional<bool>(false) && !ids_only)
             out.emplace_back("error", "This snapshot has no initial positions: choose their file, or standard DTFE");
         if (lagrangian == "separate" && (lagrangian_file.empty() || !is_file(expanded(lagrangian_file))))
@@ -806,6 +861,7 @@ Problems CustomSpec::problems() const {
             out.emplace_back("error", "The grid window needs " + std::to_string(2 * d) + " numbers in Mpc, each upper > lower");
     }
     for (auto& p : new_method_problems(*this)) out.push_back(p);
+    if (!ps && quality == "smooth") out.emplace_back("error", "Smooth needs PS-DTFE");
     if (ps)
         for (auto& p : quality_problems(*this, !*extra_names_route())) out.push_back(p);
     if (exists(join(parent_of(output_root()), nm + ".a_den")))
@@ -862,7 +918,10 @@ runlog::EstimateQuery earlier_runs_query(const JobSpec& s, const std::string& si
     q.run_mode = s.run_mode;
     q.exact = m.deposit == "exact";
     if (s.estimator() == "ps" && m.deposit == "sampled") q.nsub = m.nsub;
-    q.method = runlog::method_text(job_partition(s), !s.tess_cache.empty());
+    std::vector<std::string> cells;
+    if (s.smooth()) cells = {"--ps-elements", "smooth"};
+    if (const double sites = job_smooth_sites(s); sites > 0) cells.insert(cells.end(), {"--ps-smooth-sites", g_text(sites)});
+    q.method = runlog::method_text(job_partition(s), !s.tess_cache.empty() && !s.smooth(), cells);
     q.fields = s.run_fields();
     return q;
 }
@@ -928,7 +987,7 @@ std::optional<times::Expected> snapshots_time(const JobSpec& s, const std::vecto
                                                            s.brick_grids && grid >= 512 ? "1" : "0", true);
     after.cells = std::pow(double(grid), 3);
     add(after, "after grids", snapshots.size());
-    if (s.keep_tess) {
+    if (s.keep_tess && !s.smooth()) {               // (the smooth sheet: kept by the run itself)
         // (a PS-DTFE run in partitions writes it itself, as it goes: tool_run.cc keep_flat_args; exact averages on the CPU go in
         // partitions from kFlatMinN particles on, the others where the memory asks for it)
         const bool writes = ps && q.precision == "single" && s.tess_cache.empty() && job_partition(s) != 1;
@@ -957,7 +1016,7 @@ std::string CustomSpec::summary() const {
     const std::string sep = " \xC2\xB7 ";
     const std::string est = estimator_ == "ps" ? "PS-DTFE" : "standard DTFE";
     std::string methods;                                  // (the cells and per-stream values, when set)
-    if (lattice()) methods += elements == "quadratic" ? ", curved cells" : ", straight cells";
+    if (lattice() && !smooth()) methods += elements == "quadratic" ? ", curved cells" : ", straight cells";
     if (estimator_ == "ps" && cell_streams > 0) methods += ", per-stream values";
     return "Own file" + sep + (input_file.empty() ? "" : name_of(input_file)) + sep + est + " " +
            std::to_string(grid) + (dim_ == 2 ? kSquare : kCube) + quality_text + mode_text + methods + " -> " +

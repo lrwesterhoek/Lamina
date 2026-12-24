@@ -216,6 +216,7 @@ struct User_options
     bool   psParticlesDeferred = false;
     size_t psPresetN = 0;               // the recorded particle count (padding, auto-tune)
     double psSiteBytes = 24.;           // a lattice run's particles straight on their sites: bytes a site (ps_lattice_plan.h)
+    double psReadPeak = 0.;             // ... and the bytes the smooth sheet's solver takes at its peak, the sites with it
     Box    psPresetLagBox;              // the recorded bounding box of the initial positions
     // ps_lattice_cache.h: a '--ps-elements' run whose placed lattice is in the tessellation cache (main() checked its
     // header): the lattice run reads the sites' displacements and velocities from this file instead of particles
@@ -384,8 +385,10 @@ struct User_options
     bool   psExactDeposit;             // PS-DTFE, the RESOLVED deposit (resolveAverageMode; --exact, the default for a run with an '_a' field, or --sampled). True = EXACT tetrahedron-cell intersection moments (r3d, Powell & Abel 2015; ps_clip2d.h in 2D; CPU, and GPU in 3D) in place of the nSub^3 sub-sampled deposit: the nSub->infinity limit
     bool   psVertexMass;               // PS-DTFE --ps-vertex-mass: per-tetrahedron mass = sum over its vertices of weight/degree (chart-independent) instead of rho_bar * V_lag; needed when --ps-lagrangian-input holds PERTURBED IC positions (e.g. TNG z=127)
     bool   psFlatTets;                 // PS-DTFE --ps-flat-tets: keep tetrahedra flatter than the degeneracy tolerance (ps_cell_filter.h psThickenFlat) instead of dropping them
-    std::string psElements;            // PS-DTFE --ps-elements: "delaunay" (the tessellation, default), "quadratic" or "lattice-linear" (dtfe/ps_lattice_run.cc)
-    int    psSubdivide;                // --ps-subdivide m: straight sub-cubes per lattice spacing and axis of a lattice element (default 2)
+    std::string psElements;            // PS-DTFE --ps-elements: "delaunay" (the tessellation, default), "quadratic", "cubic" or "lattice-linear" (dtfe/ps_lattice_run.cc), "smooth" (smooth_sheet.h)
+    double psSmoothSites;              // --ps-smooth-sites: with "smooth", lattice sites a particle spacing along each axis (default 2)
+    bool   psStartsAsGiven;            // --ps-starts-as-given: with "smooth", the initial conditions' first displacement is left in
+    int    psSubdivide;                // --ps-subdivide m: straight sub-cubes per lattice spacing and axis of a lattice element (default 2; 0 = "smooth" chooses: ps_lattice_plan.h latticeCut)
     int    psFoldLevels;               // --ps-fold-levels L: halvings of a quadratic element's sub-cube that a fold crosses (default 0)
     bool   psLatticeIds;               // --ps-lattice-ids: with --ps-elements, Lagrangian positions = lattice sites from ParticleIDs (input_output.cc)
     std::string psLatticeTilesArg;     // --ps-lattice-tiles as given ('auto' or a number)

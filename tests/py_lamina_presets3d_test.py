@@ -20,7 +20,6 @@ import re
 import shutil
 import subprocess
 import sys
-import tempfile
 import threading
 import time
 from pathlib import Path
@@ -536,8 +535,7 @@ def app(args, env):
     if not APP.exists():
         raise Skip("./lamina-app is not built (make lamina-app)")
     e = {**os.environ, "LAMINA_REPO": str(REPO), "QT_QPA_PLATFORM": "offscreen", "LAMINA_ANALYSIS_CACHE": str(TMP / "cache"),
-         "PATH": only_programs(TMP, RUNNING), "TMPDIR": os.path.realpath(tempfile.gettempdir()), **(env or {})}
-    # (TMPDIR: the copy step wants the real path of the temporary folder, which is a link on macOS)
+         "PATH": only_programs(TMP, RUNNING), **(env or {})}
     return subprocess.run([str(APP), *map(str, args)], capture_output=True, text=True, timeout=900, env=e)
 
 

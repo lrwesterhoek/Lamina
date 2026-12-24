@@ -93,6 +93,7 @@ struct Run : PlaneSums
     std::vector<double> disp;     // [site][3] displacement from the site (minimum image)
     std::vector<float>  pos;      // ... or the position as the snapshot stores it, 'unit' of its units per Mpc
     double unit = 1.;
+    bool moved = false;           // ... or, there too, the displacement from the site (Mpc: the smooth sheet)
     std::vector<float>  vel;      // [site][3]
     bool quadratic = true;        // curved elements (tri-quadratic, or tri-cubic with cubic)
     bool cubic = false;           // '--ps-elements cubic': elements of 3 x 3 x 3 spacings
@@ -124,6 +125,7 @@ struct Run : PlaneSums
     inline void siteDisp(size_t const s, long const idx[3], double out[3]) const
     {
         if ( pos.empty() ) { for (int d = 0; d < 3; ++d) out[d] = disp[3*s + d]; return; }
+        if ( moved ) { for (int d = 0; d < 3; ++d) out[d] = double( pos[3*s + d] ); return; }
         for (int d = 0; d < 3; ++d)
         {
             double const q = box0[d] + ( double( idx[d] ) + f0[d] ) * h[d];
@@ -1530,10 +1532,11 @@ static void psLatticeRun(DTFE_State &state, User_options &userOptions, Quantitie
     size_t const N = fromList ? parts.size() : userOptions.psPresetN;
     Run R;
     R.cubic = userOptions.psElements == "cubic";
-    R.quadratic = userOptions.psElements == "quadratic" || R.cubic;
-    R.m = userOptions.psSubdivide;
+    bool const smooth = userOptions.psElements == "smooth";   // (the sites hold the smooth sheet: io/smooth_sites.cc)
+    R.quadratic = userOptions.psElements == "quadratic" || R.cubic || smooth;
     R.foldLevels = R.quadratic ? userOptions.psFoldLevels : 0;   // (straight elements fold only on their faces)
     R.n = size_t( std::llround( std::cbrt( double(N) ) ) );
+    R.m = latticeCut( userOptions, double( R.n ) );
     if ( R.n * R.n * R.n != N )
         throwError( "'--ps-elements ", userOptions.psElements, "' needs the particles of a cubic lattice: ", N,
                     " particles is no cube of an integer." );
@@ -1560,14 +1563,16 @@ static void psLatticeRun(DTFE_State &state, User_options &userOptions, Quantitie
                         "began). Delete it and run again: the run then reads the snapshot." );
         for (int d = 0; d < 3; ++d) R.f0[d] = h.f0[d];
         R.unit = h.unit;
+        R.moved = h.moved;
         worst = h.worst;
-        message << "PS-DTFE lattice run: the placed lattice read from the cache in "
+        message << "PS-DTFE lattice run: " << ( smooth ? "the smooth sheet" : "the placed lattice" ) << " read from the cache in "
                 << std::chrono::duration<double>( std::chrono::steady_clock::now() - tRead ).count() << " s\n" << MESSAGE::Flush;
     }
     else if ( direct )
     {
         for (int d = 0; d < 3; ++d) R.f0[d] = 0.;   // (the IDs' sites are the lattice's own)
         R.unit = direct->unit;
+        R.moved = direct->moved;
         R.disp = std::move( direct->disp );
         R.pos = std::move( direct->pos );
         R.vel = std::move( direct->vel );
@@ -1646,6 +1651,7 @@ static void psLatticeRun(DTFE_State &state, User_options &userOptions, Quantitie
         PSLatticeCache::Header h;
         h.N = N;
         h.raw = !R.pos.empty();
+        h.moved = R.moved;
         h.unit = R.unit;
         for (int d = 0; d < 3; ++d) h.f0[d] = R.f0[d];
         h.worst = worst;
@@ -1658,13 +1664,13 @@ static void psLatticeRun(DTFE_State &state, User_options &userOptions, Quantitie
         std::string why;
         size_t const bytes = PSLatticeCache::store( userOptions, h, R.disp, R.pos, R.vel, why );
         if ( bytes > 0 )
-            message << "PS-DTFE lattice run: the placed lattice kept in '" << PSLatticeCache::path( userOptions ) << "' ("
+            message << "PS-DTFE lattice run: " << ( smooth ? "the smooth sheet" : "the placed lattice" ) << " kept in '" << PSLatticeCache::path( userOptions ) << "' ("
                     << double( bytes ) / 1e9 << " GB, " << std::chrono::duration<double>( std::chrono::steady_clock::now()
                     - tWrite ).count() << " s): the next run with these inputs reads it instead of the snapshot\n" << MESSAGE::Flush;
         else if ( !why.empty() )
         {
             MESSAGE::Warning warning( userOptions.verboseLevel );
-            warning << "The placed lattice was not kept in the tessellation cache: " << why << ". The run goes on; the next "
+            warning << ( smooth ? "The smooth sheet" : "The placed lattice" ) << " was not kept in the tessellation cache: " << why << ". The run goes on; the next "
                     << "one reads the snapshot again.\n" << MESSAGE::EndWarning;
         }
     }
@@ -1687,8 +1693,10 @@ static void psLatticeRun(DTFE_State &state, User_options &userOptions, Quantitie
         }
     }
     long const nE = long( R.eStart.size() );
-    message << "PS-DTFE lattice run: " << R.n << "^3 particles on a lattice (largest offset from a site "
-            << worst << " spacings), " << nE << "^3 " << ( R.cubic ? "tri-cubic" : R.quadratic ? "tri-quadratic" : "straight" )
+    message << "PS-DTFE lattice run: " << R.n << "^3 ";
+    if ( smooth ) message << "sites of the smooth sheet, ";
+    else message << "particles on a lattice (largest offset from a site " << worst << " spacings), ";
+    message << nE << "^3 " << ( R.cubic ? "tri-cubic" : R.quadratic ? "tri-quadratic" : "straight" )
             << " elements, " << R.m << " sub-cubes per spacing, " << R.foldLevels << " fold levels\n" << MESSAGE::Flush;
     // the output window (--grid-window; its cell range set by psResolveWindow), else the whole grid
     for (int d = 0; d < 3; ++d)
@@ -1839,7 +1847,9 @@ static void psLatticeRun(DTFE_State &state, User_options &userOptions, Quantitie
     message << "PS-DTFE lattice run: about " << plan.run() / gb::kMemory << " GB at its peak (particles " << plan.sites / gb::kMemory << ", grids "
             << plan.grids / gb::kMemory << ", the sums of " << layers << " of " << nx << " x layers at a time " << plan.perLayer * double( layers ) / gb::kMemory
             << ")";
-    if ( plan.read > plan.run() ) message << "; the particle list took " << plan.read / gb::kMemory << " GB while it was read";
+    if ( plan.read > plan.run() )
+        message << "; " << ( smooth ? "the smooth sheet took " : "the particle list took " ) << plan.read / gb::kMemory << " GB while it was "
+                << ( smooth ? "made" : "read" );
     message << "\n" << MESSAGE::Flush;
     shortSplitLines( userOptions, "", plan.peak(), 0. );
     runProgressSetPredicted( plan.peak() );
@@ -2066,7 +2076,7 @@ static void psLatticeRun(DTFE_State &state, User_options &userOptions, Quantitie
         nAsked += k.nAsked;
     }
     double const secs = std::chrono::duration<double>( std::chrono::steady_clock::now() - t0 ).count();
-    engineNote::tessellation( "lattice by layers" );
+    engineNote::tessellation( smooth ? "smooth sheet" : "lattice by layers" );
     engineNote::deposit( atCentres ? "cell centres" : sharedFaces ? "shared faces" : "cell by cell" );
     message << "PS-DTFE lattice run: " << nTets << " straight sub-tetrahedra (" << nRefined
             << " sub-cubes refined at folds, " << nFlat << " flat ones thickened), ";

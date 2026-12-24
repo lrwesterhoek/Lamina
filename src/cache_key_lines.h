@@ -10,15 +10,7 @@
 
 #include "define.h"
 #include "canonical_path.h"
-inline std::string cacheFileStamp(std::string const &path)
-{
-    if ( path.empty() ) return "absent";
-    struct stat st;
-    if ( ::stat( path.c_str(), &st ) != 0 ) return "missing";
-    std::ostringstream os;
-    os << (long long)st.st_size << ':' << (long long)st.st_mtime;
-    return os.str();
-}
+#include "file_stamp.h"   // cacheFileStamp
 
 // the compile-time configuration: it changes the payload layout and/or the triangulated coordinates
 inline std::string cacheBuildLines()

@@ -646,7 +646,7 @@ bool globals_recorded(const std::string& cache, const std::string& snapshot, con
 }
 
 std::optional<uint64_t> lattice_cached(const std::string& cache, const std::string& snapshot, const std::string& lagrangian,
-                                       bool ids) {
+                                       bool ids, double smooth_sites, bool starts_as_given) {
     if (cache.empty()) return std::nullopt;
     const std::string d = expand_home(cache);
     std::error_code ec;
@@ -659,14 +659,19 @@ std::optional<uint64_t> lattice_cached(const std::string& cache, const std::stri
         const std::string n = e.path().filename().generic_string();
         if (!starts_with(n, "lattice_") || !ends_with(n, ".bin")) continue;
         std::ifstream in(e.path(), std::ios::binary);
-        bool input = false, lag = false, id = false;
+        bool input = false, lag = false, id = false, given = false;
+        double sites = 0;
         std::string line;
         for (int i = 0; i < 64 && std::getline(in, line) && line != "end"; i++) {   // the text header
             input = input || line == want_input;
             lag = lag || line == want_lag;
             id = id || starts_with(line, want_ids);
+            if (starts_with(line, "smooth=1 sites=")) {
+                sites = std::strtod(line.c_str() + 15, nullptr);
+                given = ends_with(line, " start=0");
+            }
         }
-        if (input && lag && id && line == "end") {
+        if (input && lag && id && sites == smooth_sites && given == starts_as_given && line == "end") {
             const auto bytes = fs::file_size(e.path(), ec);
             if (!ec) return uint64_t(bytes);
         }

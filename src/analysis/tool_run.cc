@@ -61,7 +61,9 @@ extern char** environ;   // (Windows: the C runtime's, a macro)
 #include "ascii.h"
 #include "proc.h"
 #include "tools.h"
+#include "tess_cache.h"
 #include "disk_plan.h"
+#include "explore_zoom.h"
 #include "jobs.h"
 #include "manifest.h"
 #include "run_times.h"
@@ -530,7 +532,7 @@ struct Driver {
     std::string PARTITION, MAX_CONCURRENT, SUBSAMPLES, THREADS, SCRATCH_DIR, SAMPLE_POINTS, PTS_VEL_GRAD, GPU_SHARE,
         PARTICLE_STORE, PS_MERGE, LAMINA_RESUME, AUTO_TUNE_REPORT, PS_VERTEX_MASS, PS_CAUSTICS, PS_CAUSTIC_CUSPS, PS_MASS_FLUX,
         PS_STREAM_AVERAGE, PS_STREAM_TWINS, PS_DENSITY_WEIGHTED, MEAN_FIELD_GRIDS, MEAN_FIELD_EXTRA, COARSE_GRIDS, BRICK_GRIDS, VOIDS, KEEP_TESSELLATION, TESSELLATION_FOLDER, TESSELLATION_CACHE, caller_exact, LAMINA_EXACT_AVERAGE, FACE_GRADIENT,
-        DATA_DIR, PARALLEL_TRIANGULATION, PS_LAGRANGIAN_PADDING, OUTPUT_PREFIX, DRY_RUN, FIELDS, SCALAR_DATASET,
+        DATA_DIR, PARALLEL_TRIANGULATION, PS_LAGRANGIAN_PADDING, PS_ELEMENTS, PS_SMOOTH_SITES, PS_STARTS_AS_GIVEN, OUTPUT_PREFIX, DRY_RUN, FIELDS, SCALAR_DATASET,
         LAMINA_PRECISION, PS_LAGRANGIAN_INPUT, BIN, DTFE_GPU, OMP, FORCE;
     std::string MPC_UNIT = "1000";
     std::vector<std::string> scalar_args, run_mode_args, exact_extras_args, exact_extras_added, density_weighted_added;
@@ -1081,10 +1083,12 @@ struct Driver {
     bool preflight(const std::string& input_dir, const std::string& run_log, const std::vector<std::string>& cmd,
                    const AfterSteps& after) {
         bool room = true;
+        if (smooth_sheet()) sheet_floor(DiskPlan{});
         if (access(input_dir.c_str(), W_OK) != 0 || SPACE_CHECK == "0") {
             room = space_ok(input_dir, 0);
         } else {
             const DiskPlan plan = disk_plan(cmd, after);
+            if (smooth_sheet()) sheet_floor(plan);
             if (plan.error.empty()) {
                 const std::string problem = disk_plan_problem(plan);
                 if (!problem.empty()) err(problem.substr(0, problem.size() - 1));   // (out/err add the newline)
@@ -1422,6 +1426,7 @@ struct Driver {
         exact_extras_args.clear();
         exact_extras_added.clear();
         if (MEAN_FIELD_EXTRA.empty()) return;
+        if (smooth_sheet()) return;  // (its deposit writes neither: lamina meanfield does)
         std::vector<std::string> asked;
         try {
             asked = extra_fields_of(MEAN_FIELD_EXTRA);
@@ -1513,7 +1518,7 @@ struct Driver {
     // A memory check has these options too: they take memory, and the run goes in partitions with them
     std::vector<std::string> keep_flat_args(const std::string& input_dir, const std::string& input_file,
                                             const std::string& lagrangian, std::vector<std::string> cmd) const {
-        if (KEEP_TESSELLATION != "1" || !TESSELLATION_CACHE.empty() || LAMINA_PRECISION != "single" ||
+        if (smooth_sheet() || KEEP_TESSELLATION != "1" || !TESSELLATION_CACHE.empty() || LAMINA_PRECISION != "single" ||
             !SCALAR_DATASET.empty() || !(PS_LAGRANGIAN_PADDING.empty() || PS_LAGRANGIAN_PADDING == "8") ||
             env("LAMINA_FLAT_MESH") == "0" || !is_exec(repo + "/lamina"))
             return {};
@@ -1542,6 +1547,66 @@ struct Driver {
             }
         if (disk_free_bytes(at) - need < keep_free_bytes(at)) return {};
         return {"--tessellation-cache", cache, "--flat-mesh"};
+    }
+    // sheet_folder: where a smooth-sheet run keeps its sheet, so that Explore's zoom cuts it again instead of making
+    // it: with KEEP_TESSELLATION, in TESSELLATION_FOLDER or Explore's own folder beside the grids (explore_zoom.cc,
+    // default_cache_dir); TESSELLATION_CACHE names one that is used either way
+    std::string sheet_folder(const std::string& input_dir) const {
+        const bool keep = smooth_sheet() && KEEP_TESSELLATION == "1";
+        if (keep && !TESSELLATION_FOLDER.empty()) return TESSELLATION_FOLDER;
+        if (!TESSELLATION_CACHE.empty()) return TESSELLATION_CACHE;
+        return keep ? explore::default_cache_dir(input_dir) : "";
+    }
+    // sheet_floor: the sheet is not kept where it would leave too little of its disk free, as keep_tessellation.
+    // PS-DTFE writes it before the grids, so what the plan has still to come counts too (the caller's own value stays)
+    void sheet_floor(const DiskPlan& plan) const {
+        if (sheet_floor_given) return;
+        const std::string folder = sheet_folder(DATA_DIR + "/snapdir_" + cur_n);
+        if (folder.empty()) return;
+        const std::string on = nearest_folder(folder);
+        double floor = keep_free_bytes(on) / 1e9;
+        struct stat at {}, st {};
+        if (stat(on.c_str(), &at) == 0)
+            for (const auto& need : plan.needs())
+                if (stat(need.dir.c_str(), &st) == 0 && st.st_dev == at.st_dev) floor += double(need.bytes) / 1e9;
+        char b[32];
+        std::snprintf(b, sizeof b, "%.3f", floor);
+        setenv("LAMINA_LATTICE_CACHE_MIN_GB", b, 1);
+    }
+    bool sheet_floor_given = std::getenv("LAMINA_LATTICE_CACHE_MIN_GB") != nullptr;
+    // sheet_kept: says so where the sheet is not there after the run
+    void sheet_kept(const std::string& root) const {
+        const std::string dir = root.substr(0, root.rfind('/')), folder = sheet_folder(dir),
+                          ics = is_file(PS_LAGRANGIAN_INPUT) ? PS_LAGRANGIAN_INPUT : "";
+        const double sites = PS_SMOOTH_SITES.empty() ? 2. : std::strtod(PS_SMOOTH_SITES.c_str(), nullptr);
+        if (!lattice_cached(folder, dir + "/combined_" + cur_n + ".hdf5", ics, false, sites, PS_STARTS_AS_GIVEN == "1"))
+            out("  Note: the smooth sheet is not kept in " + folder + ": Explore's first exact zoom solves for it again");
+    }
+    // smooth_sheet_check: PS_ELEMENTS and PS_SMOOTH_SITES, and what the smooth sheet does not go with (PS-DTFE refuses
+    // the rest itself; here the knobs that a batch would otherwise start snapshot after snapshot with)
+    bool smooth_sheet() const { return PS_ELEMENTS == "smooth"; }
+    void smooth_sheet_check() {
+        auto refuse = [&](const std::string& s) {
+            err("Error: " + s);
+            throw Stop{2};
+        };
+        if (PS_ELEMENTS != "delaunay" && !smooth_sheet())
+            refuse("PS_ELEMENTS must be 'delaunay' or 'smooth' (got '" + PS_ELEMENTS + "').");
+        if (!smooth_sheet()) {
+            if (!PS_SMOOTH_SITES.empty()) refuse("PS_SMOOTH_SITES goes with PS_ELEMENTS=smooth.");
+            if (PS_STARTS_AS_GIVEN == "1") refuse("PS_STARTS_AS_GIVEN goes with PS_ELEMENTS=smooth.");
+            return;
+        }
+        if (LAMINA_EXACT_AVERAGE != "1")
+            refuse("PS_ELEMENTS=smooth needs the exact deposit (the default): " + average_src + " asks for the sampled one.");
+        const std::pair<bool, const char*> no[] = {{!SAMPLE_POINTS.empty(), "SAMPLE_POINTS"},
+                                                   {!PARTITION.empty(), "PARTITION"},
+                                                   {PS_CAUSTIC_CUSPS == "1", "PS_CAUSTIC_CUSPS=1"},
+                                                   {FACE_GRADIENT == "1", "FACE_GRADIENT=1"},
+                                                   {!env("SCALAR_DATASET").empty(), "SCALAR_DATASET"},
+                                                   {PS_DENSITY_WEIGHTED != "none", "PS_DENSITY_WEIGHTED"}};
+        for (const auto& [on, name] : no)
+            if (on) refuse(std::string("PS_ELEMENTS=smooth does not take ") + name + ".");
     }
     // brick_grids_check: BRICK_GRIDS is a switch (src/env_knobs.h's words) or 'all'
     void brick_grids_check() {
@@ -1586,7 +1651,8 @@ struct Driver {
         if (timed)
             keep_time("ps: " + times::steps_after(MEAN_FIELD_GRIDS == "1", MEAN_FIELD_EXTRA, COARSE_GRIDS == "1" && large,
                                                   large ? BRICK_GRIDS : "0", VOIDS == "1"), t0);
-        keep_tessellation(root);
+        if (!smooth_sheet()) keep_tessellation(root);
+        else if (KEEP_TESSELLATION == "1") sheet_kept(root);
     }
     void keep_time(const std::string& steps, std::chrono::steady_clock::time_point t0) const {
         times::Timing t;
@@ -1659,7 +1725,11 @@ struct Driver {
         FACE_GRADIENT = env("FACE_GRADIENT");
         PARALLEL_TRIANGULATION = envd("PARALLEL_TRIANGULATION", "0");
         PS_LAGRANGIAN_PADDING = env("PS_LAGRANGIAN_PADDING");
+        PS_ELEMENTS = ascii::lower(envd("PS_ELEMENTS", "delaunay"));
+        PS_SMOOTH_SITES = env("PS_SMOOTH_SITES");
+        PS_STARTS_AS_GIVEN = envd("PS_STARTS_AS_GIVEN", "0");
         OUTPUT_PREFIX = envd("OUTPUT_PREFIX", "ps_output");
+        if (smooth_sheet() && env("OUTPUT_PREFIX").empty()) OUTPUT_PREFIX = "ps_smooth";   // (beside the others)
         FORCE = envd("FORCE", "0");
 
         help_version(args.empty() ? "" : args[0]);
@@ -1667,7 +1737,7 @@ struct Driver {
         DRY_RUN = envd("DRY_RUN", "0");
         for (std::string* k : {&DRY_RUN, &PTS_VEL_GRAD, &LAMINA_RESUME, &PS_VERTEX_MASS, &PS_CAUSTICS,
                                &PS_CAUSTIC_CUSPS, &PS_MASS_FLUX, &PS_STREAM_AVERAGE, &MEAN_FIELD_GRIDS, &COARSE_GRIDS, &VOIDS, &KEEP_TESSELLATION,
-                               &LAMINA_EXACT_AVERAGE, &FACE_GRADIENT, &PARALLEL_TRIANGULATION, &FORCE})
+                               &LAMINA_EXACT_AVERAGE, &FACE_GRADIENT, &PARALLEL_TRIANGULATION, &PS_STARTS_AS_GIVEN, &FORCE})
             knob_bool(*k);
         auto_tune_report_check();
         mean_field_extra_check();
@@ -1681,6 +1751,7 @@ struct Driver {
             err("Error: PS_MERGE must be 'index-order' or 'completion-order' (got '" + PS_MERGE + "').");
             throw Stop{2};
         }
+        smooth_sheet_check();
         if (DATA_DIR.empty()) DATA_DIR = sim_dir(SIMULATION);
         data_root_problem(DATA_DIR);
         const char* lag = std::getenv("PS_LAGRANGIAN_INPUT");  // ${VAR-default}: an empty one stays empty
@@ -1714,6 +1785,9 @@ struct Driver {
             out("Cell averages: exact");
         else
             out("Cell averages: sampled" + (SUBSAMPLES.empty() ? "" : ", " + SUBSAMPLES + "^3 points per cell"));
+        if (smooth_sheet())
+            out("Cells: smooth sheet" + (PS_SMOOTH_SITES.empty() ? "" : ", " + PS_SMOOTH_SITES + " sites per spacing") +
+                (PS_STARTS_AS_GIVEN == "1" ? ", starts as given" : ""));
         out("Deposit: " + device_given() + "   caustics: " + PS_CAUSTICS + "   face gradient: " +
             (FACE_GRADIENT.empty() ? "default" : FACE_GRADIENT) + "   prefix: " + OUTPUT_PREFIX);
         out("Run mode: " + run_mode_given() +
@@ -1735,21 +1809,27 @@ struct Driver {
                 skipped++;
                 continue;
             }
-            std::vector<std::string> caustic, tess, exact{"--exact"}, vmass, grad, ptri, sp, lagr, part, report;
+            std::vector<std::string> caustic, tess, exact{"--exact"}, elements, vmass, grad, ptri, sp, lagr, part, report;
             if (PS_CAUSTICS == "1") caustic = {"--ps-caustics"};
             if (PS_CAUSTICS == "1" && PS_CAUSTIC_CUSPS == "1") caustic.push_back("--ps-caustic-cusps");
-            if (!TESSELLATION_CACHE.empty()) {
-                if (DRY_RUN != "1") {  // (a dry run creates nothing)
+            if (const std::string folder = sheet_folder(input_dir); !folder.empty()) {
+                if (DRY_RUN != "1" && !reporting()) {  // (they create nothing)
                     std::error_code ec;
-                    std::filesystem::create_directories(TESSELLATION_CACHE, ec);
+                    std::filesystem::create_directories(folder, ec);
                 }
-                tess = {"--tessellation-cache", TESSELLATION_CACHE};
+                tess = {"--tessellation-cache", folder};
             }
             if (LAMINA_EXACT_AVERAGE != "1") {
                 exact = {"--sampled"};
                 if (!SUBSAMPLES.empty()) add(exact, {"--subsamples", SUBSAMPLES});
             }
-            if (PS_VERTEX_MASS == "1") vmass = {"--ps-vertex-mass"};
+            if (smooth_sheet()) {
+                elements = {"--ps-elements", "smooth"};
+                if (!PS_SMOOTH_SITES.empty()) add(elements, {"--ps-smooth-sites", PS_SMOOTH_SITES});
+                if (PS_STARTS_AS_GIVEN == "1") elements.push_back("--ps-starts-as-given");
+            } else if (PS_VERTEX_MASS == "1") {
+                vmass = {"--ps-vertex-mass"};
+            }
             if (FACE_GRADIENT == "1") grad.push_back("--face-gradient");
             if (FACE_GRADIENT == "0") grad.push_back("--per-tet-gradient");
             if (PS_MASS_FLUX == "0") grad.push_back("--ps-no-mass-flux");
@@ -1785,7 +1865,7 @@ struct Driver {
             }
             if (!MAX_CONCURRENT.empty()) add(part, {"--max-concurrent", MAX_CONCURRENT});
             if (!SCRATCH_DIR.empty()) add(part, {"--scratch-dir", SCRATCH_DIR});
-            if (PARTICLE_STORE != "auto") add(part, {"--particle-store", PARTICLE_STORE});
+            if (PARTICLE_STORE != "auto" && !smooth_sheet()) add(part, {"--particle-store", PARTICLE_STORE});
             add(part, {"--ps-merge", PS_MERGE});
             add(part, run_mode_args);
             if (GPU_SHARE != "auto") add(part, {"--gpu-share", GPU_SHARE});
@@ -1800,7 +1880,7 @@ struct Driver {
                 add(cmd, words(MPC_UNIT));
                 cmd.push_back("--field");
                 add(cmd, words(FIELDS));
-                for (const std::vector<std::string>* v : std::initializer_list<const std::vector<std::string>*>{&scalar_args, &exact_extras_args, &exact, &vmass, &ptri, &grad, &sp, &caustic, &tess, &report, &resume, &lagr})
+                for (const std::vector<std::string>* v : std::initializer_list<const std::vector<std::string>*>{&scalar_args, &exact_extras_args, &exact, &elements, &vmass, &ptri, &grad, &sp, &caustic, &tess, &report, &resume, &lagr})
                     add(cmd, *v);
                 return cmd;
             };
@@ -2307,11 +2387,11 @@ std::string plane_points(const std::string& sidecar) {
 std::string run_settings(const std::string& cmd) {
     static const std::vector<std::string> val = {"--grid", "--padding", "--subsamples", "--field",
                                                  "--scalar-dataset", "--ps-lagrangian-padding", "--ps-alpha-shape",
-                                                 "--ps-halo-release"};
+                                                 "--ps-halo-release", "--ps-elements", "--ps-smooth-sites"};
     static const std::vector<std::string> flag = {"--periodic", "--ps-vertex-mass", "--exact", "--ps-caustics",
                                                   "--ps-caustic-cusps", "--pts-vel-grad", "--face-gradient",
                                                   "--per-tet-gradient", "--ps-no-mass-flux",
-                                                  "--ps-no-stream-average"};
+                                                  "--ps-no-stream-average", "--ps-starts-as-given"};
     auto in = [](const std::vector<std::string>& v, const std::string& t) {
         return std::find(v.begin(), v.end(), t) != v.end();
     };
@@ -2592,7 +2672,8 @@ struct Pipeline {
                           SUPERSAMPLE = envd("SUPERSAMPLE", "1"), PLANE_WINDOW = env("PLANE_WINDOW");
         std::string FORCE = envd("FORCE", "0");
         d.DRY_RUN = envd("DRY_RUN", "0");
-        const std::string PREFIX = envd("OUTPUT_PREFIX", "ps_output");
+        const bool smooth = ascii::lower(env("PS_ELEMENTS")) == "smooth";
+        const std::string PREFIX = envd("OUTPUT_PREFIX", smooth ? "ps_smooth" : "ps_output");
         knob_bool(PTS_VEL_GRAD);
         knob_bool(FORCE);
         knob_bool(d.DRY_RUN);
@@ -2618,6 +2699,11 @@ struct Pipeline {
         d.LAMINA_EXACT_AVERAGE = env("LAMINA_EXACT_AVERAGE");
         d.SUBSAMPLES = env("SUBSAMPLES");
         d.average_resolve("");
+        if (smooth && NU != "0") {
+            err("Error: PS_ELEMENTS=smooth makes no image planes (points are evaluated on the particles' tetrahedra): "
+                "set NU=0 for its grids alone.");
+            return 2;
+        }
         const std::string lamina_bin = d.repo + "/lamina";
         if (!is_exec(lamina_bin)) {
             err("Error: ./lamina is not built: use Lamina's Settings, or 'make lamina'.");
@@ -2918,6 +3004,8 @@ void describe_own_run(const std::string& root) {
     if (std::find(w.begin(), w.end(), "--ps-lattice-ids") != w.end()) d["lattice_sites"] = "ids";
     for (const auto& [option, key] : {std::pair<const char*, const char*>{"--ps-lattice-tiles", "lattice_tiles"}, {"--ps-subdivide", "subdivide"}})
         if (const auto v = numbers(option); v.size() == 1) d[key] = int64_t(v[0].as_double());
+    if (const auto v = numbers("--ps-smooth-sites"); v.size() == 1) d["smooth_sites"] = v[0];
+    if (rec.has("--ps-starts-as-given")) d["starts_as_given"] = true;
     try {
         const json::object now = jobs::CustomSpec::from_dict(d).settings_sidecar();
         const auto there = runlog::custom_settings(rec);
@@ -2925,6 +3013,10 @@ void describe_own_run(const std::string& root) {
         for (const char* k : {"input_file", "mpc_unit", "box_mpc", "window", "dim"}) {
             const json::value *a = now.if_contains(k), *b = there ? there->if_contains(k) : nullptr;
             same = same && a && b && *a == *b;
+        }
+        for (const char* k : {"elements", "smooth_sites", "starts_as_given"}) {      // (the same particles, cut in another way)
+            const json::value *a = now.if_contains(k), *b = there ? there->if_contains(k) : nullptr;
+            same = same && (a && b ? *a == *b : !a && !b);
         }
         if (!same) write_text_atomic(root + ".gui.json", py_json_dumps(now, 1) + "\n");
     } catch (const std::exception& e) {

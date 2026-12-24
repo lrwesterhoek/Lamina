@@ -2305,12 +2305,12 @@ int explore_steps(MainWindow& w, const std::string& path) {
             note["removed"] = n;
         } else if (const json::value* v = st.if_contains("copy")) {
             // tests: [from, to] pairs, a run's files written again mid-run; only under the temporary folder
-            const std::string tmp = QDir::tempPath().toStdString() + "/";
+            // (compared by their real paths: macOS's temporary folder is a link)
+            const auto real = [](const std::filesystem::path& p) { return std::filesystem::weakly_canonical(p).generic_string() + "/"; };
+            const std::string tmp = real(QDir::tempPath().toStdString());
             for (const auto& e : v->as_array()) {
                 const std::string from(e.as_array().at(0).as_string()), to(e.as_array().at(1).as_string());
-                // (macOS's temporary folder is a link, and tempPath() its target)
-                const std::string in = std::filesystem::weakly_canonical(std::filesystem::path(to).parent_path()).generic_string() + "/";
-                if (in.rfind(tmp, 0) == 0) std::filesystem::copy_file(from, to, std::filesystem::copy_options::overwrite_existing);
+                if (real(std::filesystem::path(to).parent_path()).rfind(tmp, 0) == 0) std::filesystem::copy_file(from, to, std::filesystem::copy_options::overwrite_existing);
             }
         } else if (const json::value* v = st.if_contains("rescan")) {
             (void)v;                         // the Runs tab's Refresh (its rescan, then Explore's check)

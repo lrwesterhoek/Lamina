@@ -134,6 +134,8 @@ case_ ps_points "${PS_BIN}" --field density_a --sample-points "${PTS}" --pts-den
     --ps-per-stream --ps-per-stream-ids --ps-per-stream-lagrangian
 case_ ps_points_raw "${PS_BIN}" --field density --sample-points "${PTSBIN}"
 case_ ps_partitioned "${PS_BIN}" --field "${ALL_A[@]}" --ps-no-stream-average --partition 2 2 2
+case_ ps_curved_cells "${PS_BIN}" --field "${ALL_A[@]}" dispersion_a --ps-caustics --ps-elements quadratic
+case_ ps_smooth_sheet "${PS_BIN}" --field "${ALL_A[@]}" --ps-caustics --ps-elements smooth --ps-no-stream-average
 case_ ps_header_format "${PS_BIN}" --field density_a velocity_a -o 100
 case_ ps_text_format "${PS_BIN}" --field density_a velocity_a -o 111
 

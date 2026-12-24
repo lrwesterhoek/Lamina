@@ -220,6 +220,58 @@ def t_lattice():
     return f"{got.size} cells as the full run's to {err:.1e}; the next takes {e['seconds']:.1f} s; a run log's cells read"
 
 
+def t_smooth():
+    """A run on the smooth sheet: the zoom cuts the same sheet, sites and all, and finds the one the last zoom kept."""
+    d = build()
+    snap = d / f"combined_{SNAP}.hdf5"
+    sites = "1.3333333333"            # (to the last digit: another number is another sheet)
+    for ext in ("a_den", "a_vel", "a_streams"):
+        shutil.copy(d / f"ps_output.{ext}", d / f"ps_smooth.{ext}")
+    (d / "ps_smooth.runlog").write_text(f"RUNNING: {REPO / 'PS-DTFE'} {snap} {d / 'ps_smooth'} --periodic --exact "
+                                        f"--ps-elements smooth --ps-smooth-sites {sites}\n")
+    o = outputs()["ps_smooth"]
+    x0 = float(o.lo[0])
+    region = dict(a0=[x0 + 8.0, x0 + 24.0], a1=[x0 + 8.0, x0 + 24.0], fields=[["density", ""]])
+    me = zoom(req("ps_smooth", **region))[0]
+    c = me["cmd"]
+    assert c[c.index("--ps-elements") + 1] == "smooth" and c[c.index("--ps-smooth-sites") + 1] == sites, c
+    assert "--partition" not in c and "--ps-lattice-ids" not in c and not me["estimate"]["lattice_cached"], (c, me["estimate"])
+    assert any("Solving for the smooth sheet, " in p for p in me["progress"]), me["progress"]
+    again = zoom(req("ps_smooth", **region))[0]
+    assert again["estimate"]["lattice_cached"] and any("Reading the smooth sheet" in p for p in again["progress"]), again
+    # (its times are kept apart from the other cells', and those of another cut from this one's)
+    ran = [t["like"] for t in run_times() if t["kind"] == "exact zoom"][-2:]
+    deep = zoom(req("ps_smooth", a0=[x0 + 15.5, x0 + 16.5], a1=[x0 + 15.5, x0 + 16.5], fields=[["density", ""]], run=False))[0]["estimate"]
+    assert ran == ["smooth 2, 1.33333 sites, lattice placed", "smooth 2, 1.33333 sites, lattice kept"] and deep["like"] not in ran and deep["like"].startswith("smooth "), (ran, deep)
+    np.testing.assert_allclose(plane(again, 0), plane(me, 0), rtol=1e-6)
+    # (a sheet in another of Explore's own folders is found there)
+    look, before = req("ps_smooth", cache_dir="", run=False, **region), os.environ.get("LAMINA_CACHE_DIR")
+    assert not zoom(look)[0]["estimate"]["lattice_cached"]
+    os.environ["LAMINA_CACHE_DIR"] = str(TMP / "own cache")
+    try:
+        shutil.copytree(TMP / "cache", TMP / "own cache" / "tessellations")
+        assert zoom(look)[0]["estimate"]["lattice_cached"], "a sheet kept in another folder is solved for again"
+    finally:
+        os.environ.pop("LAMINA_CACHE_DIR")
+        if before is not None:
+            os.environ["LAMINA_CACHE_DIR"] = before
+    full = TMP / "smooth_full"
+    subprocess.run([str(REPO / "PS-DTFE"), str(snap), str(full), "--input-format", "105", "--mpc-unit", "1000",
+                    "--periodic", "--exact", "--grid", "40", "40", str(N), "--field", "density_a", "--ps-elements", "smooth",
+                    "--ps-smooth-sites", sites], check=True, capture_output=True, timeout=900)
+    want = np.fromfile(str(full) + ".a_den", np.float32).reshape(40, 40, N)[8:24, 8:24, 12].astype(float)
+    err = np.abs(plane(me, 0) - want).max() / want.max()
+    assert err < 1e-5, err
+    listed = json.loads(subprocess.run([str(LAMINA), "runs", "list", "--json", "--root", str(ROOT)], capture_output=True, text=True,
+                                       check=True, timeout=120).stdout)
+    method = {Path(g["root"]).name: g["method"] for g in listed}
+    assert method["ps_smooth"] == "PS-DTFE Smooth" and method["ps_output"] == "PS-DTFE", method
+    (d / "ps_smooth.runlog").write_text((d / "ps_smooth.runlog").read_text().rstrip() + " --ps-starts-as-given\n")
+    given = zoom(req("ps_smooth", **region))[0]
+    assert "--ps-starts-as-given" in given["cmd"] and not given["estimate"]["lattice_cached"], given["estimate"]
+    return f"{want.size} cells as the full run's to {err:.1e}; listed as {method['ps_smooth']}"
+
+
 def t_dtfe_and_gone():
     """Standard DTFE runs; an output without its snapshot gets a note."""
     d = zoom(req("output", res=8))[0]
@@ -791,6 +843,7 @@ check("choice 33: a slab of 3 cells averages as the map does (density by volume,
 words.check("standard DTFE's exact zoom runs; an output without its snapshot gets a note", t_dtfe_and_gone, windows=None)
 words.check("a run on curved lattice cells: the zoom cuts the same cells in the window (no tessellation) and gets the full "
       "run's cells", t_lattice, windows=None)
+words.check("a run on the smooth sheet: the zoom cuts the same sheet, which the first zoom keeps, and gets the full run's cells", t_smooth, windows=None)
 def t_qt_carry():
     """A zoom window carried to another output of the same box (explore_zoom._carry_zoom; Luuk's choice of 16 Dec):
     with no zoom of it in memory there and no tessellation loaded, the window is shown magnified from that output's

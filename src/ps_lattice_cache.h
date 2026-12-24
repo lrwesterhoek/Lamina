@@ -1,12 +1,14 @@
 /* The PLACED LATTICE of a '--ps-elements' run (dtfe/ps_lattice_run.cc): the lattice's offset and every site's
    displacement (double, as the positions: float ones make needle streaks at caustics) -- or, from a run that read the
    snapshot straight onto the sites (ps_lattice_sites.h), its position as the snapshot stores it (float, nothing
-   rounded: the displacement is taken from it in double) -- and velocity (float, as read),
+   rounded: the displacement is taken from it in double), or, of the smooth sheet, its displacement (float) -- and
+   velocity (float, as read),
    kept in the tessellation cache folder ('--tessellation-cache') beside the globals record (ps_globals_record.h), keyed
    by everything that decides which particles are read and how they find their sites. A later lattice run with the same
    inputs -- Explore's zoom -- reads this file instead of the snapshot and the initial conditions, and only cuts the
    cells: the same grids as placing the particles again (the sums' order aside, as any two lattice runs).
-   File: the key, "values", the globals (hex floats), "end\n", then disp double[3N] or, with "raw=1", pos float[3N], and
+   File: the key, "values", the globals (hex floats), "end\n", then disp double[3N] or, with "raw=1" (and "moved=1" for the
+   smooth sheet), pos float[3N], and
    vel float[3N], site by site. */
 
 #ifndef PS_LATTICE_CACHE_HEADER
@@ -34,6 +36,8 @@ inline std::string key(User_options const &u)
     d << PSGlobals::keyOf( u ) << "lattice=1\n";
 #ifdef PHASE_SPACE
     d << "ids=" << ( u.psLatticeIds ? 1 : 0 ) << " tiles=" << u.psLatticeTilesArg << '\n';
+    if ( u.psElements == "smooth" )   // (the number: of the method, smooth_sheet.cc)
+        d << "smooth=1 sites=" << PSGlobals::hexReal( u.psSmoothSites ) << " start=" << ( u.psStartsAsGiven ? 0 : 1 ) << '\n';
 #endif
     d << "blocks=";
     for (int const b : u.readParticleData) d << b;
@@ -61,6 +65,7 @@ struct Header
     double averageDensity = 0., averageDensityExact = -1.;
     bool raw = false;                   // positions in the snapshot's float32 and unit, not displacements
     double unit = 1.;                   // ... that unit per Mpc
+    bool moved = false;                 // ... or there the displacements in float32 (Mpc: the smooth sheet)
     size_t offset = 0;                  // where the data starts
 };
 
@@ -105,7 +110,7 @@ inline bool readHeader(User_options const &u, std::string const &file, Header &h
         return true;
     };
     int got = 0;
-    h.raw = false; h.unit = 1.;
+    h.raw = false; h.unit = 1.; h.moved = false;
     while ( std::getline( f, line ) )
     {
         if ( line == "end" ) { got |= 128; break; }
@@ -120,6 +125,7 @@ inline bool readHeader(User_options const &u, std::string const &file, Header &h
         else if ( name == "scaleFactor" )         { h.scaleFactor = std::strtod( val.c_str(), nullptr ); got |= 32; }
         else if ( name == "averageDensity" )      { h.averageDensity = std::strtod( val.c_str(), nullptr ); got |= 64; }
         else if ( name == "raw" )                 h.raw = val == "1";
+        else if ( name == "moved" )               h.moved = val == "1";
         else if ( name == "unit" )                h.unit = std::strtod( val.c_str(), nullptr );
         else if ( name == "averageDensityExact" ) h.averageDensityExact = std::strtod( val.c_str(), nullptr );
     }
@@ -206,6 +212,7 @@ inline size_t store(User_options const &u, Header const &h, std::vector<double> 
     text << "averageDensity=" << PSGlobals::hexReal( h.averageDensity ) << '\n';
     if ( h.averageDensityExact > 0. ) text << "averageDensityExact=" << PSGlobals::hexReal( h.averageDensityExact ) << '\n';
     if ( h.raw ) text << "raw=1\nunit=" << PSGlobals::hexReal( h.unit ) << '\n';
+    if ( h.moved ) text << "moved=1\n";
     text << "end\n";
     // the temp name is this writer's own: two runs sharing the folder would truncate one '.part'
     std::string const tmp = p + ".part." + std::to_string( long( ::getpid() ) );

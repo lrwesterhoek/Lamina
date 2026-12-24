@@ -104,6 +104,7 @@ run_program_suites() {
     step "the exact deposit from the tetrahedra's edges (--ps-map) == cell by cell"; "$PY" tests/ps_map_test.py --no-build
     step "the annihilation signal (--ps-annihilation): slabs of a known density, the density at points"; "$PY" tests/ps_annihilation_test.py --no-build
     step "lattice elements";                    tests/ps_lattice_check.sh --no-build
+    step "the smooth sheet (--ps-elements smooth)"; "$PY" tests/ps_smooth_test.py --no-build
     step "cell streams (Delaunay)";             tests/ps_cell_streams_check.sh --no-build
     step "volume weighted";                     tests/ps_volume_weighted_check.sh --no-build
     step "parallel == serial";                  tests/ps_parallel_check.sh --no-build
@@ -240,6 +241,7 @@ stage_core() {
     step "dark energy other than Lambda in lamina twin --code pm (growth, plane waves, headers, H(z) in the tools)"; LAMINA_TEST_REQUIRED=1 "$PY" tests/py_lamina_dark_energy_test.py
     step "a twin and its mirror universe (lamina anti-halos == a k-d tree and NumPy reference: groups, regions, ellipsoids, correlation, void matches, history; plot_anti_halos.py)"; LAMINA_TEST_REQUIRED=1 "$PY" tests/py_lamina_anti_halos_test.py
     step "void, wall, filament or halo from the folds (lamina fold-class == every pair on a line in NumPy: lattices, a glass, the grid, voids; plot_fold_class.py)"; LAMINA_TEST_REQUIRED=1 "$PY" tests/py_lamina_fold_class_test.py
+    step "node, filament, wall or void over several smoothing scales (lamina nexus == full FFTs, eigenvalues and labels in NumPy and scipy: the map, the thresholds, the shares, the halos; plot_nexus.py)"; LAMINA_TEST_REQUIRED=1 "$PY" tests/py_lamina_nexus_test.py
     step "every stream at a point (lamina stream-velocities on a sheet folded once: densities, velocities, starts; plot_stream_velocities.py)"; LAMINA_TEST_REQUIRED=1 "$PY" tests/py_lamina_stream_velocities_test.py
     step "Lamina in a batch job (cgroup and Slurm limits on CPUs and memory, lamina resources, lamina twin with srun, the time limit and --continue)"; LAMINA_TEST_REQUIRED=1 "$PY" tests/py_lamina_cluster_test.py
     step "the Grids job from lamina (lamina job grids == runspec.py: settings, checks, commands, steps, exported script, Advanced rows, slice-stack plans)"; LAMINA_TEST_REQUIRED=1 "$PY" tests/py_lamina_jobs_test.py
@@ -253,6 +255,7 @@ stage_core() {
     step "the job tabs from lamina-app (lamina job presets == presets.py; the Qt app's five job tabs, data panel, Advanced groups, memory check, Load settings and Figures tab: jobs and commands == the launcher's, texts and menus == tests/golden/app; the figures' export)"; LAMINA_TEST_REQUIRED=1 "$PY" tests/py_lamina_tabs_test.py
     step "the Setup dialog from lamina-app (every page, build and cache-move commands, the demo job, the analysis Python == setup_wizard.py)"; LAMINA_TEST_REQUIRED=1 "$PY" tests/py_lamina_setup_test.py
     step "the newer PS-DTFE methods in the app (curved cells, lattice sites, per-stream values and their maps, flat tetrahedra: job commands and checks, Grids tab rows, a run through the job's call, Explore drawing the maps, the New simulation and Zoom windows, their runs in the run panel and the queue)"; LAMINA_TEST_REQUIRED=1 "$PY" tests/py_lamina_new_methods_app_test.py
+    step "the app's quality Smooth (the smooth sheet: job commands and checks, the settings kept, a run through the job's call, the Grids tab's rows)"; LAMINA_TEST_REQUIRED=1 "$PY" tests/py_lamina_smooth_app_test.py
     step "the Explore tab's data side from lamina (lamina explore fields|outputs == grids.py: the runs with grids, their files, dimension, box, fields, labels)"; LAMINA_TEST_REQUIRED=1 "$PY" tests/py_lamina_explore_data_test.py
     step "the Explore tab's drawing from lamina (lamina explore view == grids.py: colour tables, log scales, ranges, colours, 2D smoothing, ticks)"; LAMINA_TEST_REQUIRED=1 "$PY" tests/py_lamina_explore_view_test.py
     step "the Explore map's planes from lamina (lamina explore slice == grids.py: every field, component, axis, mean field from the velocity, fold flag, smoothing, arrows)"; LAMINA_TEST_REQUIRED=1 "$PY" tests/py_lamina_explore_slice_test.py

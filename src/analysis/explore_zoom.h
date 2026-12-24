@@ -99,6 +99,8 @@ struct ExactPlan {
     std::string elements;                    // '' = the Delaunay tessellation
     int subdivide = 2;
     bool lattice_ids = false;                // the sites from the particle IDs ('--ps-lattice-ids')
+    double smooth_sites = 0;                 // elements 'smooth': the sheet's sites a particle spacing (0: another lattice)
+    bool starts_as_given = false;            // ... and '--ps-starts-as-given'
     std::array<double, 3> box_length{};      // (its estimate: the share of the lattice that reaches the window)
 };
 struct PlanOptions {
@@ -125,6 +127,7 @@ struct ZoomEstimate {
     bool split = false, read_skipped = false, whole = false;   // whole: one tessellation, kept already
     bool lattice = false;                    // lattice cells: no tessellation to build or load
     bool lattice_cached = false;             // ... and the placed lattice is in the cache folder: no snapshot read
+    bool smooth = false;                     // ... which is the smooth sheet, to be solved for when not cached
 };
 std::optional<ZoomEstimate> exact_zoom_estimate(const ExactPlan& plan, double ram_bytes = 0);
 // What a run on lattice cells made its cells of ('quadratic': curved, 'lattice-linear': straight; '' any other run). Point

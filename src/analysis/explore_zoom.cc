@@ -75,12 +75,22 @@ std::string gfmt(double v) {                    // f"{v:g}"
     std::snprintf(b, sizeof b, "%g", v);
     return b;
 }
+std::string exactly(double v) {                 // the fewest digits that read back as v (at least %g's)
+    char b[64];
+    for (int digits = 6; digits <= 17; digits++) {
+        std::snprintf(b, sizeof b, "%.*g", digits, v);
+        if (std::strtod(b, nullptr) == v) break;
+    }
+    return b;
+}
 // a run's lattice cells: its sidecar's 'elements', 'subdivide', 'lattice_sites' (a Grids-tab run), else the program
 // call at the top of its run log ('RUNNING: ... --ps-elements X ...', a run started elsewhere); elements '' = Delaunay
 struct LatticeCells {
     std::string elements, sites = "positions";
     std::string tiles;              // '--ps-lattice-tiles' as given ('' = plain ID order, 'auto' = sites 'ids_auto')
     int subdivide = 2;
+    double smooth_sites = 2;        // '--ps-smooth-sites' (elements 'smooth')
+    bool starts_as_given = false;   // '--ps-starts-as-given' (the same)
 };
 LatticeCells lattice_cells(const json::object& side, const std::string& root) {
     LatticeCells c;
@@ -90,6 +100,8 @@ LatticeCells lattice_cells(const json::object& side, const std::string& root) {
         if (const double t = num_or(side, "lattice_tiles", 0); t > 1) c.tiles = std::to_string(int64_t(t));
         if (c.sites == "ids_auto") c.tiles = "auto";
         c.subdivide = int(num_or(side, "subdivide", 2));
+        c.smooth_sites = num_or(side, "smooth_sites", 2);
+        if (const auto* v = side.if_contains("starts_as_given")) c.starts_as_given = v->is_bool() && v->as_bool();
     } else {
         std::ifstream in(root + ".runlog");
         std::string line;
@@ -98,9 +110,12 @@ LatticeCells lattice_cells(const json::object& side, const std::string& root) {
             if (at == std::string::npos) continue;
             std::smatch m;
             static const std::regex el(R"(\s--ps-elements\s+(\S+))"), sub(R"(\s--ps-subdivide\s+(\d+))"),
+                per(R"(\s--ps-smooth-sites\s+(\S+))"), given(R"(\s--ps-starts-as-given(\s|$))"),
                 ids(R"(\s--ps-lattice-ids(\s|$))"), tiles(R"(\s--ps-lattice-tiles\s+(\S+))");
             if (std::regex_search(line, m, el)) c.elements = m[1].str();
             if (std::regex_search(line, m, sub)) c.subdivide = std::stoi(m[1].str());
+            if (std::regex_search(line, m, per)) c.smooth_sites = std::strtod(m[1].str().c_str(), nullptr);
+            if (std::regex_search(line, given)) c.starts_as_given = true;
             if (std::regex_search(line, ids)) {
                 c.sites = "ids";
                 // the ID order: tile by tile (a number: the sites need no initial positions) or found ('auto': it does)
@@ -287,10 +302,10 @@ std::string kept_cache_dir(const TessRun& run, const std::string& near, const Te
 }
 
 // a lattice run's: the one that has its placed lattice
-static std::string kept_lattice_dir(const std::string& snapshot, const std::string& lagrangian, bool ids, const std::string& near,
-                                    const TessFolders& folders) {
+static std::string kept_lattice_dir(const std::string& snapshot, const std::string& lagrangian, bool ids, double smooth_sites,
+                                    bool starts_as_given, const std::string& near, const TessFolders& folders) {
     for (const auto& d : kept_cache_dirs(near, folders))
-        if (lattice_cached(d, snapshot, lagrangian, ids)) return d;
+        if (lattice_cached(d, snapshot, lagrangian, ids, smooth_sites, starts_as_given)) return d;
     return default_cache_dir(near, folders);
 }
 
@@ -403,10 +418,17 @@ ExactPlan exact_zoom_plan(const OutputSet& o, const ZoomRegion& z, const PlanOpt
         cmd.insert(cmd.end(), {"--field", "density_a", "velocity_a", "dispersion_a", "gradient_a", "--exact", "--ps-caustics"});
         plan.mass_weighted_map = !truthy_of(side, "volume_weighted", true);
         if (lattice) {
-            // the run's own cells and cut; each sub-tetrahedron's own gradient (as the run's), no tessellation
+            // the run's own cells and cut (the smooth sheet's is as fine as the zoom's cells ask: the program's choice); each
+            // sub-tetrahedron's own gradient (as the run's), no tessellation
             cmd.insert(cmd.end(), {"--ps-elements", elements});
-            const int sub = cells0.subdivide;
-            if (sub != 2) cmd.insert(cmd.end(), {"--ps-subdivide", std::to_string(sub)});
+            const int sub = elements == "smooth" ? 0 : cells0.subdivide;
+            if (sub > 0 && sub != 2) cmd.insert(cmd.end(), {"--ps-subdivide", std::to_string(sub)});
+            if (elements == "smooth") {
+                if (cells0.smooth_sites != 2) cmd.insert(cmd.end(), {"--ps-smooth-sites", exactly(cells0.smooth_sites)});
+                if (cells0.starts_as_given) cmd.push_back("--ps-starts-as-given");
+                plan.smooth_sites = cells0.smooth_sites;
+                plan.starts_as_given = cells0.starts_as_given;
+            }
             if (sites == "ids" || sites == "ids_auto") cmd.push_back("--ps-lattice-ids");
             if ((sites == "ids" || sites == "ids_auto") && !tiles.empty()) cmd.insert(cmd.end(), {"--ps-lattice-tiles", tiles});
             plan.elements = elements;
@@ -427,7 +449,7 @@ ExactPlan exact_zoom_plan(const OutputSet& o, const ZoomRegion& z, const PlanOpt
         const bool ids = sites == "ids" || sites == "ids_auto";
         const std::string lagrangian = read_ics ? kw->lagrangian_input : "";
         const std::string cache = expand(!blank(p.cache_dir) ? p.cache_dir
-                                         : lattice ? kept_lattice_dir(kw->snapshot, lagrangian, ids, run.dir, p.folders)
+                                         : lattice ? kept_lattice_dir(kw->snapshot, lagrangian, ids, plan.smooth_sites, plan.starts_as_given, run.dir, p.folders)
                                                    : kept_cache_dir(plan.tess, run.dir, p.folders, p.ic_roots));
         if (lattice) {
             // the placed lattice is kept in the cache folder: the next zoom reads it instead of the snapshot
@@ -543,7 +565,10 @@ ExactStep exact_step(const std::string& line) {
         }
         return s;
     }
-    if (starts_with(line, "Lattice cached")) return {"Reading the particles"};
+    if (starts_with(line, "Lattice cached")) return {has("smooth sheet") ? "Reading the smooth sheet" : "Reading the particles"};
+    if (const size_t b = line.find("the smooth sheet: "); b != std::string::npos)
+        if (const size_t e = line.find('%', b); e != std::string::npos)
+            return {"Solving for the smooth sheet, " + line.substr(b + 18, e + 1 - (b + 18))};
     if (starts_with(line, "Particles deferred") || has("the snapshot is not read")) return {"Reading the tessellation"};
     if (starts_with(line, "PS-DTFE lattice run:")) return {"Cutting the cells"};
     if (const size_t b = line.find("lattice run: "); b != std::string::npos)
@@ -613,6 +638,7 @@ constexpr double kVerticesPerByte = 6.0e6 / 0.884e9;     // of a cached tessella
 // Bytes a site of the lattice a run keeps in the cache: the snapshot's own float32 positions and velocities when it is
 // read straight onto the sites (io/lattice_sites.cc), else displacements in double
 static double lattice_site_bytes(const ExactPlan& plan) {
+    if (plan.smooth_sites > 0) return 24.;   // (its displacements and velocities, float32)
     if (!plan.lattice_ids || has_initial_coordinates(plan.snapshot) != std::optional<bool>(false)) return 36.;
     try {
         h5::Id f = h5::open_file(plan.snapshot);
@@ -651,11 +677,24 @@ std::optional<ZoomEstimate> exact_zoom_estimate(const ExactPlan& plan, double ra
             const double len = plan.box_length[a];
             if (len > 0) share *= std::min(1.0, (std::fabs(plan.window[a][1] - plan.window[a][0]) + 6 * spacing) / len);
         }
+        // (the smooth sheet, first solved for, has more sites than particles and is cut as fine as the zoom asks:
+        // ps_lattice_plan.h latticeCut; a side's cells: the window's edges lie half a cell inside its first and last)
+        e.smooth = plan.smooth_sites > 0;
+        const double sites = e.smooth ? n_part * std::pow(plan.smooth_sites, 3) : n_part;
+        int cut = plan.subdivide;
+        if (e.smooth) {
+            double cells = 0;
+            for (size_t a = 0; a < plan.grid.size() && a < 3; a++)
+                if (const double w = std::fabs(plan.window[a][1] - plan.window[a][0]); plan.grid[a] > 1 && w > 0)
+                    cells = std::max(cells, double(plan.grid[a] - 1) * plan.box_length[a] / w);
+            cut = int(std::clamp(std::ceil(cells / (2.3 * std::cbrt(sites)) - 1e-6), 2.0, 16.0));
+        }
         e.lattice_cached = e.read_skipped =
-            lattice_cached(plan.cache_dir, plan.snapshot, plan.lagrangian, plan.lattice_ids).has_value();
-        if (!e.lattice_cached && !plan.cache_dir.empty()) e.new_gb = n_part * lattice_site_bytes(plan) / 1e9;
+            lattice_cached(plan.cache_dir, plan.snapshot, plan.lagrangian, plan.lattice_ids, plan.smooth_sites, plan.starts_as_given).has_value();
+        if (!e.lattice_cached && !plan.cache_dir.empty()) e.new_gb = sites * lattice_site_bytes(plan) / 1e9;
         e.work.particles = e.lattice_cached ? n_part * share : n_part;
-        route = plan.elements + " " + std::to_string(plan.subdivide) + (e.lattice_cached ? ", lattice kept" : ", lattice placed");
+        route = plan.elements + " " + std::to_string(cut) + (e.lattice_cached ? ", lattice kept" : ", lattice placed");
+        if (e.smooth) route.insert(route.find(", "), ", " + gfmt(plan.smooth_sites) + " sites");
     } else {
         const bool recorded = globals_recorded(plan.cache_dir, plan.snapshot, plan.lagrangian);
         double load_vert = 0, build_vert = 0;

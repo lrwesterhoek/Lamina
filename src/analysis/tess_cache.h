@@ -120,9 +120,10 @@ bool globals_recorded(const std::string& cache, const std::string& snapshot, con
 
 // the placed lattice of a '--ps-elements' run of this snapshot kept there (ps_lattice_cache.h): its size in bytes; a
 // lattice run with the same inputs reads it instead of the snapshot (the binary checks the whole key, this is a guess
-// for the estimate: the snapshot, the initial conditions when given, and the sites from the IDs or not)
+// for the estimate: the snapshot, the initial conditions when given, the sites from the IDs or not, and of the smooth
+// sheet its sites a spacing, 0 = another lattice, and '--ps-starts-as-given')
 std::optional<uint64_t> lattice_cached(const std::string& cache, const std::string& snapshot, const std::string& lagrangian,
-                                       bool ids);
+                                       bool ids, double smooth_sites, bool starts_as_given);
 
 // a partition's 64^3 occupancy map (grids.read_occupancy), from its '.occ' file or its flat mesh: its vertices and the
 // buckets its streams reach ([i][j][k])

@@ -230,12 +230,14 @@ try
             userOptions.psSiteBytes = h.raw ? 24. : 36.;
             particlesDeferred = true;
             MESSAGE::Message message( MESSAGE::brief( userOptions.verboseLevel ) );
-            message << "Lattice cached: the " << h.N << " particles' sites, displacements and velocities are read from '"
-                    << file << "'; the snapshot is not read.\n" << MESSAGE::Flush;
+            message << "Lattice cached: the " << h.N << ( h.moved ? " sites of the smooth sheet" : " particles' sites, displacements and velocities" )
+                    << " are read from '" << file << "'; the snapshot is not read.\n" << MESSAGE::Flush;
         }
     }
     // a lattice run with '--ps-lattice-ids': the snapshot straight onto the sites, no particle list (io/lattice_sites.cc)
     if ( not particlesDeferred and readLatticeSites( &userOptions ) ) particlesDeferred = true;
+    // ... or, with '--ps-elements smooth', the smooth sheet through its particles on a finer lattice's (io/smooth_sites.cc)
+    if ( not particlesDeferred and readSmoothSites( &userOptions ) ) particlesDeferred = true;
     // the memory check of a lattice run ('--auto-tune-report'): its own plan, from the headers where they tell enough
     if ( userOptions.autoTuneReport and particlesDeferred and userOptions.psElements != "delaunay" )
     {

@@ -3361,6 +3361,56 @@
    ]
   },
   {
+   "key": "nexus",
+   "group": "Statistics",
+   "title": "Cosmic web (NEXUS+)",
+   "script": "plot/plot_nexus.py",
+   "per": "snapshot",
+   "about": "What nodes, filaments, walls and voids hold of the mass, the volume and the halos",
+   "output": "nexus/<sim>/snapNNN",
+   "common": true,
+   "needs": [
+    "grids"
+   ],
+   "uses": [
+    "snapshots",
+    "estimator",
+    "prefix"
+   ],
+   "opts": [
+    {
+     "key": "scales",
+     "label": "Smoothing lengths (Mpc/h)",
+     "kind": "text",
+     "default": "",
+     "choices": [],
+     "help": "Blank: 0.5 to 4 in steps of \u221a2",
+     "limits": [],
+     "row": ""
+    },
+    {
+     "key": "thresholds",
+     "label": "Thresholds",
+     "kind": "text",
+     "default": "",
+     "choices": [],
+     "help": "Node, filament, wall; else automatic",
+     "limits": [],
+     "row": ""
+    },
+    {
+     "key": "grid",
+     "label": "Keep the map for Explore",
+     "kind": "bool",
+     "default": false,
+     "choices": [],
+     "help": "A grid as large as the density's, beside it",
+     "limits": [],
+     "row": ""
+    }
+   ]
+  },
+  {
    "key": "core",
    "group": "Statistics",
    "title": "Eigenvalues, shapes and correlations",

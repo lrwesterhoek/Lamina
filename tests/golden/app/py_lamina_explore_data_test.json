@@ -58,6 +58,8 @@
   "  help: Walls, filaments and nodes by the axes collapsed",
   "fold_class: fold class (0 void, 1 wall, 2 filament, 3 halo)   []   colour bar: log₁₀ fold class (0 void, 1 wall, 2 filament, 3 halo), x",
   "  help: Along how many axes the matter has crossed other matter",
+  "nexus_class: NEXUS+ class (0 void, 1 wall, 2 filament, 3 node)   []   colour bar: log₁₀ NEXUS+ class (0 void, 1 wall, 2 filament, 3 node), x",
+  "  help: By the shape of the density, over several smoothing lengths",
   "tet_touch: tetrahedra touching   []   colour bar: log₁₀ tetrahedra touching, x",
   "  help: ",
   "scalar: per-particle scalar   []   colour bar: log₁₀ per-particle scalar, x",
