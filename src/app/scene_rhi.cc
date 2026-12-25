@@ -307,8 +307,8 @@ void main() {
                 vec3 gr = vec3(levelAt(P + vec3(1.0, 0.0, 0.0), inv, gg) - levelAt(P - vec3(1.0, 0.0, 0.0), inv, gg),
                                levelAt(P + vec3(0.0, 1.0, 0.0), inv, gg) - levelAt(P - vec3(0.0, 1.0, 0.0), inv, gg),
                                levelAt(P + vec3(0.0, 0.0, 1.0), inv, gg) - levelAt(P - vec3(0.0, 0.0, 1.0), inv, gg)) / u.cell.xyz;
-                float gl = length(gr);
-                if (gl > 1e-6) sh = 0.35 + 0.65 * abs(dot(gr, L) / gl);
+                float steep = length(gr);
+                if (steep > 1e-6) sh = 0.35 + 0.65 * abs(dot(gr, L) / steep);
             }
             float keep = (1.0 - acc.a) * a * g;
             acc += vec4(keep * fogged(e.rgb * sh, t), keep);

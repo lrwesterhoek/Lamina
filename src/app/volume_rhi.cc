@@ -1,6 +1,7 @@
 // The 3D view's GPU ray-march through Qt's RHI (volume_rhi.h).
 #include "volume_rhi.h"
 
+#include "metal_pool.h"
 #include "scene_rhi.h"
 
 #include <QByteArray>
@@ -239,8 +240,8 @@ void main() {
                 vec3 gr = vec3(levelAt(Pc + vec3(1.0, 0.0, 0.0), inv, gg) - levelAt(Pc - vec3(1.0, 0.0, 0.0), inv, gg),
                                levelAt(Pc + vec3(0.0, 1.0, 0.0), inv, gg) - levelAt(Pc - vec3(0.0, 1.0, 0.0), inv, gg),
                                levelAt(Pc + vec3(0.0, 0.0, 1.0), inv, gg) - levelAt(Pc - vec3(0.0, 0.0, 1.0), inv, gg)) / u.cell.xyz;
-                float gl = length(gr);
-                float sh = gl > 1e-6 ? 0.35 + 0.65 * abs(dot(gr, L) / gl) : 1.0;
+                float steep = length(gr);
+                float sh = steep > 1e-6 ? 0.35 + 0.65 * abs(dot(gr, L) / steep) : 1.0;
                 vec4 S = u.scol[bj];
                 float keep = 1.0 - acc.a;
                 acc.rgb += keep * (S.rgb * (S.a * sh));
@@ -262,8 +263,8 @@ void main() {
             vec3 gr = vec3(levelAt(P + vec3(1.0, 0.0, 0.0), inv, gg) - levelAt(P - vec3(1.0, 0.0, 0.0), inv, gg),
                            levelAt(P + vec3(0.0, 1.0, 0.0), inv, gg) - levelAt(P - vec3(0.0, 1.0, 0.0), inv, gg),
                            levelAt(P + vec3(0.0, 0.0, 1.0), inv, gg) - levelAt(P - vec3(0.0, 0.0, 1.0), inv, gg)) / u.cell.xyz;
-            float gl = length(gr);
-            if (gl > 1e-6) sh = 0.35 + 0.65 * abs(dot(gr, L) / gl);
+            float steep = length(gr);
+            if (steep > 1e-6) sh = 0.35 + 0.65 * abs(dot(gr, L) / steep);
         }
         float keep = 1.0 - acc.a;
         acc.rgb += keep * (e.rgb * (a * sh * g));
@@ -411,6 +412,7 @@ struct VolumeGpu::Impl {
 
     // one offscreen frame that sends 'u' (and draws nothing)
     void submit(QRhiResourceUpdateBatch* u) {
+        const MetalPool pool;
         QRhiCommandBuffer* cb = nullptr;
         if (rhi->beginOffscreenFrame(&cb) != QRhi::FrameOpSuccess) {
             u->release();
@@ -422,6 +424,7 @@ struct VolumeGpu::Impl {
 
     // give back at once what was dropped between frames: a backend keeps it for a frame or two, and none may follow
     void free_dropped() {
+        const MetalPool pool;
         QRhiCommandBuffer* cb = nullptr;
         if (rhi->beginOffscreenFrame(&cb) == QRhi::FrameOpSuccess) rhi->endOffscreenFrame();
         rhi->finish();
@@ -805,6 +808,7 @@ std::array<int64_t, 3> VolumeGpu::shape_of(bool half) const { return (half ? d->
 
 QImage VolumeGpu::render(const view3d::Camera& cam, const view3d::V3& lo, const view3d::V3& hi, int width, int height,
                          bool half, bool shade, bool jitter) {
+    const MetalPool pool;
     const auto t0 = std::chrono::steady_clock::now();
     Level& lv = half && d->half.complete() ? d->half : d->full;
     if (!lv.complete()) throw std::runtime_error("the volume is not on the GPU yet");
@@ -897,6 +901,7 @@ void VolumeGpu::set_scene(std::shared_ptr<const explore::scene::Scene> s) {
 
 QImage VolumeGpu::render_scene(const view3d::Camera& cam, const view3d::V3& lo, const view3d::V3& hi, int width, int height,
                                bool half, bool shade, bool jitter, const std::array<float, 3>& background, bool quick, int layers) {
+    const MetalPool pool;
     const auto t0 = std::chrono::steady_clock::now();
     Level& lv = half && d->half.complete() ? d->half : d->full;
     if (!lv.complete()) throw std::runtime_error("the volume is not on the GPU yet");

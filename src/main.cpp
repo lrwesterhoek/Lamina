@@ -28,11 +28,8 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
-#ifdef __APPLE__
-#include <mach-o/dyld.h>
-#include <unistd.h>
-#endif
 
+#include "allocator_cache.h"
 #include "DTFE.h"
 #include "io/io.h"
 #include "interlacing.h"
@@ -78,28 +75,6 @@ char const *dtfeBuildTime();
 static char const *const BINARY_NAME = DTFE_BINARY_BASE DTFE_BINARY_DIM DTFE_BINARY_PRECISION;
 
 
-#ifdef __APPLE__
-/* On macOS both programs run with the allocator's large cache off: unless MallocLargeCache is set (an empty value is unset),
-   the program sets it to 0 and executes itself again, once, with the same arguments (libmalloc reads it only at process
-   start). With the cache on, a freed block under 4 GiB stays in the footprint and serves only a later request of about its
-   size, so the footprint ratchets up over a partition loop (the grids stay byte-identical). The memory models book the live
-   memory. MallocLargeCache=1 keeps the cache. If the executable cannot be run, the run goes on as it is. */
-static void dtfeAllocatorReexec(char *argv[])
-{
-    if ( Env::isSet( "MallocLargeCache" ) )
-        return;
-    char path[4096];
-    uint32_t size = sizeof path;
-    if ( _NSGetExecutablePath( path, &size ) != 0 )
-        return;
-    if ( setenv( "MallocLargeCache", "0", 1 ) != 0 )
-        return;
-    execv( path, argv );   // returns only on failure: the run goes on with the cache
-    unsetenv( "MallocLargeCache" );
-}
-#endif
-
-
 // Reads options/input, runs the interpolation (with optional interlacing), writes output, prints a run summary. An
 // HDF5 read that fails in this thread (a file cut short or damaged) ends the run with an error, not an abort.
 int main( int argc, char *argv[] )
@@ -107,9 +82,7 @@ int main( int argc, char *argv[] )
 try
 #endif
 {
-#ifdef __APPLE__
-    dtfeAllocatorReexec( argv );   // first: before anything is printed or opened
-#endif
+    restartWithoutAllocatorCache( argv );   // first: before anything is printed or opened
 
     // stderr line-buffered: each diagnostic line leaves in ONE write (unbuffered, glibc stages an fprintf in 128-byte pieces,
     // so a long line from one partition thread could be cut by another thread's output in a log holding both streams).

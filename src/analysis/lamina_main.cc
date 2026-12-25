@@ -14,6 +14,7 @@
 #include <boost/program_options.hpp>
 #include <omp.h>
 
+#include "../allocator_cache.h"
 #include "../machine_limits.h"
 #include "batch_job.h"
 #include "catalogue_io.h"
@@ -319,6 +320,7 @@ std::string usage() {
 }  // namespace
 
 int main(int argc, char** argv) {
+    if (argc > 1 && std::string(argv[1]) == "nexus") restartWithoutAllocatorCache(argv);     // (its arrays come and go, each GBs large)
     lamina::background_process_qos();      // (the app's searches ahead: before OpenMP starts its threads)
     // OpenMP's default is the CPUs this process may run on, which misses a container's CPU quota: take the smaller
     // (on this thread, which runs the tools' parallel loops; OMP_NUM_THREADS, when set, is kept)

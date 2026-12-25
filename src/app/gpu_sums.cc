@@ -1,6 +1,8 @@
 // The mean-field passes' sums on the GPU (gpu_sums.h).
 #include "gpu_sums.h"
 
+#include "metal_pool.h"
+
 #include <QGuiApplication>
 #include <QtGui/qtguiglobal.h>
 #ifndef LAMINA_NO_RHI
@@ -461,7 +463,10 @@ private:
                 q.pop_front();
                 running_ = true;
             }
-            const bool r = job.work();
+            const bool r = [&] {
+                const MetalPool pool;
+                return job.work();
+            }();
             {
                 std::lock_guard<std::mutex> l(lock_);
                 running_ = false;

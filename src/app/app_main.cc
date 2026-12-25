@@ -3017,10 +3017,14 @@ int main(int argc, char** argv) {
     if (!o.gpu_check.empty()) return lamina::app::gpu_sums_check(o.gpu_check);
     if (!o.stroke_check.empty()) return lamina::app::stroke_check(std::atoi(o.stroke_check.c_str()));
     lamina::app::start_gpu_sums();          // Explore's mean-field passes on the GPU where there is one
-    // (its thread ended after the main window and before the application, whichever way main returns)
-    struct StopGpuSums {
-        ~StopGpuSums() { lamina::app::stop_gpu_sums(); }
-    } stop_gpu_sums_at_end;
+    // (its thread ended, and the 3D view's graphics objects freed, after the main window and before the application,
+    // whichever way main returns: freed after it, as statics are, OpenGL's crash)
+    struct StopGpu {
+        ~StopGpu() {
+            lamina::app::stop_gpu_sums();
+            lamina::app::VolumeGpu::shut();
+        }
+    } stop_gpu_at_end;
     // ... and stopped as soon as the application quits, before the window is torn down: a GPU pass under way then
     // ends within a few slabs instead of holding the window's background work (and the quit) until it is done
     QObject::connect(&app, &QCoreApplication::aboutToQuit, [] { lamina::app::stop_gpu_sums(); });

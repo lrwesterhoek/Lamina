@@ -183,7 +183,7 @@ EOF
     [ "${1:-}" != "required" ]          # the oldpy stage: a skip is a failure
 }
 
-stage_core() {
+stage_programs() {
     unset LAMINA_TEST_PRECISION
     step "every .py parses under the oldest supported Python"; old_python_parse
     run_program_suites
@@ -194,8 +194,14 @@ stage_core() {
     # user's thread count, the SUMMARY's memory model line). CPU-only here: its GPU half (E with --gpu --exact)
     step "standard auto-tune (report, counted split, memory model)"; tests/dtfe_auto_tune_check.sh --no-build
     step "--scratch-dir (out-of-core accumulators)"; tests/ps_scratch_check.sh --no-build
-    # AFTER the program suites: ps_caustic_class_check.sh leaves the crossed-waves run (pcc_out.*) under the
-    # temp root, which the caustic-skeleton test's real-grid half reads (else it is a SKIP, not a pass)
+}
+
+# the analysis tools and the app
+stage_analysis() {
+    unset LAMINA_TEST_PRECISION
+    # ps_caustic_class_check.sh leaves the crossed-waves run (pcc_out.*) under the temp root, which the caustic-skeleton
+    # test's real-grid half reads (else it is a SKIP, not a pass): made here where the program suites have not run
+    [ "${PROGRAMS_RUN:-0}" = 1 ] || { step "caustic stratification (its run, for the next suite)"; tests/ps_caustic_class_check.sh --no-build; }
     step "dtfelib python suite (synthetic tier; the data-backed tier skips without simulation data)"; "$PY" tests/py_dtfelib_test.py
     # the suites' own contract: skips that LAMINA_TEST_REQUIRED=1 turns into failures, which the double
     # stage relies on, and run_tests.py's regression SKIP in a fresh reference folder, which it does not
@@ -301,6 +307,9 @@ stage_core() {
     step "python selftest (synthetic pipeline + the core plot scripts)"; MPLBACKEND=Agg "$PY" python/selftest.py
 }
 
+# both, for a run on one machine
+stage_core() { stage_programs; PROGRAMS_RUN=1; stage_analysis; }
+
 stage_oldpy() {
     step "every .py parses under the oldest supported Python (required)"; old_python_parse required
 }
@@ -345,9 +354,9 @@ for s in "$@"; do
     STAGE="$s"
     case "$s" in
         build) stage_build ;;
-        core|double|2d|oldpy|variants) win_names make; "stage_$s" ;;
+        core|programs|analysis|double|2d|oldpy|variants) win_names make; "stage_$s" ;;
         all) STAGE=build; stage_build; win_names make; STAGE=core; stage_core; STAGE=double; stage_double; STAGE=2d; stage_2d ;;
-        *) echo "unknown stage '$s' (build core double 2d oldpy variants all)"; exit 2 ;;
+        *) echo "unknown stage '$s' (build core programs analysis double 2d oldpy variants all)"; exit 2 ;;
     esac
 done
 if [ -n "${STEP_FAILED[*]-}" ]; then

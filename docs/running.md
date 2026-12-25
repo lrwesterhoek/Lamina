@@ -335,8 +335,9 @@ In the app: *Cosmic web (NEXUS+)* in the Plots tab.
 - `lamina fold-class` asks another question: whether the matter itself has folded, particle by particle.
 
 Time and memory on 4 cores: 512³ cells 14 s and 3.6 GB, 1024³ two minutes and 12 GB (16 GB where there is room to keep the
-density in memory); on an M1 Max 1024³ takes 35 to 50 s. Friends-of-friends groups take up to 50 bytes a particle on top, 12 GB
-for TNG300-3. A box too large for the memory (`--memory-gb`) is averaged in blocks of 2³, 4³ or 8³ cells (`--coarsen`).
+density in memory); on an M1 Max 1024³ takes 35 to 50 s. Friends-of-friends groups are found after the map, when most of that
+is free again: up to 52 bytes a particle and 1 a cell, 14 GB for TNG300-3. A box too large for the memory (`--memory-gb`) is
+averaged in blocks of 2³, 4³ or 8³ cells (`--coarsen`).
 
 On one 256³ grid and with the same thresholds, 99.8% of the cells get the class that the Julia codes NeoNEXUS and MMFNexus
 give them. Each with its own thresholds that is 98.3 and 95.9%, and those two agree in 95.7%. The shares today, for a DTFE
@@ -451,9 +452,9 @@ particles. The peak memory at the end of a run stands beside the planned one.
 the run may leave out (the caustic strata) or whose size is an upper bound (a text format, a `--grid-window` whose box
 the input gives, the per-stream point records). The drivers check the free space with it.
 
-**Freed memory on macOS.** Both programs start with the allocator's cache of freed blocks off (`MallocLargeCache=0`),
-hand each partition's tessellation memory back after the partition and release the GPU's buffers at once, so their
-peak is the memory they use.
+**Freed memory on macOS.** Both programs start with the allocator's cache of freed blocks off (`MallocLargeCache=0`, as does
+`lamina nexus`), hand each partition's tessellation memory back after the partition and release the GPU's buffers at once, so
+their peak is the memory they use.
 
 **Out of core.** `--scratch-dir DIR` backs every allocation of 1 GB or more, in practice the full-size grids, with
 memory-mapped files on a local disk, so a grid larger than the RAM runs with bit-identical results. DIR must be on a

@@ -20,10 +20,21 @@ concurrency:
   cancel-in-progress: ${{ github.ref != 'refs/heads/master' }}
 
 jobs:
+  # the battery in three parts side by side, each on its own build: one after the other they took up to 129 min
   build-and-test:
     runs-on: ubuntu-24.04
-    # the single-precision battery alone outgrows 60 min on the 4-core runner
-    timeout-minutes: 150
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - part: programs (single precision)
+            stages: programs
+          - part: analysis and the app
+            stages: analysis 2d
+          - part: double precision
+            stages: double
+    name: build-and-test, ${{ matrix.part }}
     env:
       CCACHE_MAXSIZE: 500M
     steps:
@@ -66,17 +77,11 @@ jobs:
       - name: Build the single, double and 2D binaries (CPU-only)
         run: tests/ci_suite.sh build
 
-      # every CPU suite against ./DTFE and ./PS-DTFE (tests/ci_suite.sh lists them)
-      - name: Test battery (single precision)
-        run: tests/ci_suite.sh core
-
-      # the double pair against the single pair, then the program-running suites against the double pair
-      # (LAMINA_TEST_PRECISION=double; tests/precision.sh), except those that read no precision
-      - name: Test battery (double precision)
-        run: tests/ci_suite.sh double
-
-      - name: 2D phase space against analytic 2D flows
-        run: tests/ci_suite.sh 2d
+      # tests/ci_suite.sh lists every CPU suite: 'programs' runs ./DTFE and ./PS-DTFE, 'analysis' lamina, lamina-app and the
+      # figures, '2d' the 2D pair against analytic flows, 'double' the double pair against the single pair and then the
+      # program suites on it (LAMINA_TEST_PRECISION=double; tests/precision.sh), except those that read no precision
+      - name: Test battery
+        run: tests/ci_suite.sh ${{ matrix.stages }}
 
       - name: Compiler cache statistics
         if: always()

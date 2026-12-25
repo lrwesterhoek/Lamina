@@ -15,9 +15,6 @@
 #include <vector>
 
 #include <omp.h>
-#ifdef __APPLE__
-#include <malloc/malloc.h>
-#endif
 
 #include "../output_staging.h"
 #include "../posix_compat.h"
@@ -80,13 +77,6 @@ int64_t cell_of(const Frame& frame, int k, const std::array<double, 3>& x) {
     return c;
 }
 
-// macOS keeps large blocks as the program's own after they are freed, until it is asked for them
-void hand_back_freed() {
-#ifdef __APPLE__
-    malloc_zone_pressure_relief(nullptr, 0);
-#endif
-}
-
 struct Halos {
     std::string source, mass_name;
     std::vector<double> mass;                    // Msun
@@ -112,13 +102,23 @@ int64_t particles_for_groups(const std::string& file, const OutputInput& in, dou
 }
 
 // The snapshot's own friends-of-friends groups: their mass (each particle its share of the box's matter), and as the centre
-// the middle of the densest cell one of their particles is in. 'k': the cells of the grid in one of 'density'
-Halos groups_of(const std::string& file, const OutputInput& in, const Grid<float>& density, int k, const theory::Cosmo& cosmo) {
+// the middle of the densest cell one of their particles is in. 'k': the cells of the grid in one of 'density', which is let go:
+// the groups need the more memory
+Halos groups_of(const std::string& file, const OutputInput& in, Grid<float>& density, int k, const theory::Cosmo& cosmo) {
     const SoSnapshot s = read_so_snapshot(file, file);
     const int64_t np = s.first[2], n = density.n0;
-    const FofGroups g = fof_groups(s.x, s.box, 0.2 * s.box / std::cbrt(double(np)), kHaloParticles);
     const Frame& frame = in.frame;
     const double cell = frame.cell_mpc * k, box = frame.box_mpc();
+    auto cell_at = [&](int64_t i) {
+        const float* x = &s.x[3 * size_t(i)];
+        return cell_of(frame, k, {x[0] / s.box * box, x[1] / s.box * box, x[2] / s.box * box});
+    };
+    std::vector<float> near;                     // the density of each particle's cell
+    large_zeros(near, np);
+#pragma omp parallel for schedule(static)
+    for (int64_t i = 0; i < np; i++) near[size_t(i)] = density.v[size_t(cell_at(i))];
+    density.release();
+    const FofGroups g = fof_groups(s.x, s.box, 0.2 * s.box / std::cbrt(double(np)), kHaloParticles);
     struct Top {
         float density = -1.f;
         int64_t cell = 0;
@@ -133,9 +133,7 @@ Halos groups_of(const std::string& file, const OutputInput& in, const Grid<float
 #pragma omp for schedule(static)
         for (int64_t i = 0; i < np; i++) {
             const int32_t group = g.group[size_t(i)];
-            if (group < 0) continue;
-            const int64_t c = cell_of(frame, k, {s.x[3 * size_t(i)] / s.box * box, s.x[3 * size_t(i) + 1] / s.box * box, s.x[3 * size_t(i) + 2] / s.box * box});
-            mine[size_t(group)].take(density.v[size_t(c)], c);
+            if (group >= 0) mine[size_t(group)].take(near[size_t(i)], cell_at(i));
         }
 #pragma omp critical
         for (size_t j = 0; j < top.size(); j++)
@@ -317,7 +315,8 @@ int run_nexus(int argc, char** argv) {
             try {
                 if (snapshots.empty()) throw std::runtime_error("no snapshot known for this output (--snapshot)");
                 const int64_t np = particles_for_groups(snapshots.front(), in, h);
-                if (!fits(50. * double(np) + 5. * std::pow(double(in.n / k), 3)))
+                const double cells_here = std::pow(double(in.n / k), 3);
+                if (!fits(std::max(16. * double(np) + 5. * cells_here, 52. * double(np) + cells_here)))   // (groups_of: with the density, then without)
                     throw std::runtime_error("friends-of-friends groups of " + std::to_string(np) + " particles do not fit in memory (--memory-gb)");
                 groups_from = snapshots.front();
             } catch (const std::exception& e) {
@@ -372,10 +371,7 @@ int run_nexus(int argc, char** argv) {
         const bool folds = !multi_volume.empty();
 
         // ---- the halos
-        if (!groups_from.empty()) {
-            hand_back_freed();                             // (the map's own arrays: as large as the groups')
-            halos = groups_of(groups_from, in, density, k, cosmo);
-        }
+        if (!groups_from.empty()) halos = groups_of(groups_from, in, density, k, cosmo);
         if (halos) say("halos: " + std::to_string(halos->mass.size()) + " in " + halos->source);
         if (halos && halos->mass.empty()) say("no halo of " + std::to_string(kHaloParticles) + " particles or more");
         std::vector<double> edges;
