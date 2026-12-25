@@ -26,6 +26,9 @@
 
 #include <memory>
 #include "triangulation_common.h"
+#include <CGAL/Simple_cartesian.h>
+#include <CGAL/Cartesian_converter.h>
+#include <CGAL/Exact_rational.h>
 #include "../engine_note.h"
 #include <atomic>
 #include <thread>
@@ -51,6 +54,10 @@
 void dtfeReleaseTessellationMemory()
 {
 #if defined(PARALLEL_TRIANGULATION)
+    // a run without a tessellation ('--cic'): the allocator has no per-thread key before its first block, and would read
+    // another library's
+    static bool const ready = [] { scalable_free( scalable_malloc( 1 ) ); return true; }();
+    (void) ready;
     scalable_allocation_command( TBBMALLOC_CLEAN_ALL_BUFFERS, nullptr );
 #endif
 }
@@ -76,6 +83,7 @@ void interpolateGrid_phaseSpace(DT &dt, User_options &userOptions, Quantities *q
 #include "../engine_note.h"
 #ifdef PHASE_SPACE
 #include "ps_vertex_order.h"
+#include "ps_cell_filter.h"
 #endif
 #ifdef PHASE_SPACE
 void interpolatePoints_phaseSpace(DT &dt, User_options &userOptions);   // ps_point_eval.cc
@@ -166,6 +174,7 @@ bool buildTessellation(vector<Particle_data> *p,
         }
         if ( not why.empty() and userOptions.psCacheOnly ) throwError( why );
 #endif
+        if ( not tessellationLoaded ) { t.stop(); t.reset(); }
     }
 
 #ifdef PHASE_SPACE
@@ -237,6 +246,148 @@ bool buildTessellation(vector<Particle_data> *p,
 #endif
     return tessellationLoaded;
 }
+
+
+#ifdef PHASE_SPACE
+// The Lagrangian volume of the tetrahedra that a deposit of these particles keeps (psFilterCell), of the region that 'userOptions'
+// names or all of them.
+double psKeptLagrangianVolume(vector<Particle_data> *p, User_options &userOptions)
+{
+    DT dt;
+    delaunayTriangulation( &dt, p, userOptions.verboseLevel,
+                           userOptions.psParallelTriangulation || Env::isSet( "LAMINA_TRIANGULATION_THREADS" ),
+                           userOptions.parallelTriangulationForced || Env::isSet( "LAMINA_TRIANGULATION_THREADS" ) );
+    vector<Particle_data>().swap( *p );
+    double volume = 0.;
+#if NO_DIM==2
+    for (DT::Finite_faces_iterator itC = dt.finite_faces_begin(); itC != dt.finite_faces_end(); ++itC)
+#elif NO_DIM==3
+    for (DT::Finite_cells_iterator itC = dt.finite_cells_begin(); itC != dt.finite_cells_end(); ++itC)
+#endif
+    {
+        Cell_handle cell = itC;
+        PSCellGeometry geometry;
+        if ( !psFilterCell( cell, userOptions, userOptions.boxCoordinates, true, NULL, geometry ) ) continue;
+#if NO_DIM==2
+        volume += std::fabs( dt.triangle( cell ).area() );
+#elif NO_DIM==3
+        volume += std::fabs( dt.tetrahedron( cell ).volume() );
+#endif
+    }
+    return volume;
+}
+#else
+// The centre of a cell's circumscribed sphere, a corner of its vertices' Voronoi cells: exact where the cell is so flat that
+// double rounding would lose it.
+static K::Vector_3 cellCentre(DT &dt, Cell_handle const &cell)
+{
+    typedef CGAL::Simple_cartesian<CGAL::Exact_rational> E;
+    CGAL::Cartesian_converter<K, E> const exact;
+    CGAL::Cartesian_converter<E, K> const rounded;
+#if NO_DIM==2
+    K::Triangle_2 const own = dt.triangle( cell );
+    Point centre = CGAL::circumcenter( own );
+    if ( not ( own.area() > 1.e-5 * CGAL::squared_distance( centre, own[0] ) ) ) centre = rounded( CGAL::circumcenter( exact( own ) ) );
+    return K::Vector_3( centre.x(), centre.y(), 0. );
+#elif NO_DIM==3
+    K::Tetrahedron_3 const own = dt.tetrahedron( cell );
+    Point centre = CGAL::circumcenter( own );
+    double const r2 = CGAL::squared_distance( centre, own[0] );
+    if ( not ( own.volume() > 1.e-5 * r2 * std::sqrt( r2 ) ) ) centre = rounded( CGAL::circumcenter( exact( own ) ) );
+    return centre - CGAL::ORIGIN;
+#endif
+}
+
+// The volume of each vertex's Voronoi cell, into its volumeAccumulator(): the facet halfway along an edge, whose corners are the
+// centres of the cells around the edge, is the base of one pyramid (2D: triangle) in the Voronoi cell of either end. -1: a cell
+// without an end (a vertex on the hull).
+static void voronoiVolumes(DT &dt)
+{
+    for (DT::Finite_vertices_iterator vIT = dt.finite_vertices_begin(); vIT != dt.finite_vertices_end(); ++vIT)
+        vIT->info().volumeAccumulator() = 0.;
+    std::vector<Cell_handle> around;
+    std::vector<K::Vector_3> corner;
+    for (DT::Finite_edges_iterator eIT = dt.finite_edges_begin(); eIT != dt.finite_edges_end(); ++eIT)
+    {
+#if NO_DIM==2
+        Vertex_handle const v = eIT->first->vertex( DT::cw( eIT->second ) ), w = eIT->first->vertex( DT::ccw( eIT->second ) );
+        around = { eIT->first, eIT->first->neighbor( eIT->second ) };
+#elif NO_DIM==3
+        Vertex_handle const v = eIT->first->vertex( eIT->second ), w = eIT->first->vertex( eIT->third );
+        around.clear();
+        DT::Cell_circulator c = dt.incident_cells( *eIT ), first = c;
+        do around.push_back( c ); while ( ++c != first );
+#endif
+        bool closed = true;
+        for (Cell_handle const &cell : around) closed = closed and not dt.is_infinite( cell );
+        corner.clear();
+        if ( closed ) for (Cell_handle const &cell : around) corner.push_back( cellCentre( dt, cell ) );
+        double volume = 0.;
+#if NO_DIM==2
+        double const dx = w->point().x() - v->point().x(), dy = w->point().y() - v->point().y();
+        if ( closed ) volume = std::fabs( dx * ( corner[1].y() - corner[0].y() ) - dy * ( corner[1].x() - corner[0].x() ) ) / 4.;
+#elif NO_DIM==3
+        K::Vector_3 area = CGAL::NULL_VECTOR;       // twice the facet's, along the edge
+        for (size_t i = 2; i < corner.size(); ++i)
+            area = area + CGAL::cross_product( corner[i-1] - corner[0], corner[i] - corner[0] );
+        volume = std::fabs( area * ( w->point() - v->point() ) ) / 12.;
+#endif
+        for (Vertex_handle const &end : { v, w })
+        {
+            double &sum = end->info().volumeAccumulator();
+            sum = closed and sum >= 0. ? sum + volume : -1.;
+        }
+    }
+}
+
+// '--voronoi': every grid cell takes the density of the particle nearest to its centre, the particle's mass over the volume of its
+// Voronoi cell; 0 where that cell has no end (the hull). The same for 'density' and 'density_a'.
+static void voronoiDensityGrid(DT &dt, User_options &userOptions, Quantities *uQuantities, Quantities *aQuantities)
+{
+    MESSAGE::Message message( userOptions.verboseLevel );
+    message << "\nComputing the volumes of the particles' Voronoi cells, and the density of the nearest particle in each grid cell ... " << MESSAGE::Flush;
+    size_t const *nGrid = &(userOptions.gridSize[0]);
+    size_t cells = 1;
+    for (int d=0; d<NO_DIM; ++d) cells *= nGrid[d];
+    Box const &box = userOptions.region;
+    std::vector<Real> density( cells, Real(0.) );
+    if ( dt.dimension() < NO_DIM ) cells = 0;       // too few particles for one tetrahedron: no Voronoi cell has an end
+    else voronoiVolumes( dt );
+#ifdef TEST_PADDING
+    vector<size_t> incomplete;                      // nearest to a particle whose Voronoi cell reaches the padding's edge
+#endif
+    Vertex_handle nearest = dt.finite_vertices_begin();
+    for (size_t i=0; i<cells; ++i)
+    {
+        double x[NO_DIM];
+        size_t rest = i;
+        for (int d=NO_DIM-1; d>=0; --d)
+        {
+            double const lo = box.coords[2*d];
+            x[d] = lo + ( double( rest % nGrid[d] ) + 0.5 ) * ( box.coords[2*d+1] - lo ) / double( nGrid[d] );
+            rest /= nGrid[d];
+        }
+#if NO_DIM==2
+        nearest = dt.nearest_vertex( Point( x[0], x[1] ), nearest->face() );
+#elif NO_DIM==3
+        nearest = dt.nearest_vertex( Point( x[0], x[1], x[2] ), nearest->cell() );
+#endif
+        vertexData &info = nearest->info();
+        double const volume = info.volumeAccumulator();
+#ifdef TEST_PADDING
+        if ( info.hasDummyNeighbor() ) updateDummyGridCells( i, &incomplete );
+        if ( info.isDummy() ) continue;
+#endif
+        if ( volume > 0. ) density[i] = Real( double( info.weight() ) / ( volume * double( userOptions.averageDensity ) ) );
+    }
+#ifdef TEST_PADDING
+    showCellsContainingDummyPoints( &incomplete, userOptions, userOptions.outputFilename+"_density", "density" );
+#endif
+    if ( userOptions.uField.density ) uQuantities->density = density;
+    if ( userOptions.aField.density ) aQuantities->density = std::move( density );
+    message << "Done.\n" << MESSAGE::Flush;
+}
+#endif
 
 
 // Builds the Delaunay triangulation, computes vertex densities, and interpolates the requested fields.
@@ -319,73 +470,16 @@ void DTFE_interpolation(vector<Particle_data> *p,
         printComputationTime( &t, &userOptions, "point evaluation (--sample-points)" );
     }
 
-    // Voronoi: NGP-assign vertex densities to grid (piecewise-constant; bypasses DTFE linear interpolation)
-    if ( userOptions.Voronoi )
+#ifndef PHASE_SPACE
+    if ( userOptions.Voronoi )   // instead of the interpolation
     {
-        MESSAGE::Message message( userOptions.verboseLevel );
-        message << "\nAssigning Voronoi volume densities to grid using NGP ... " << MESSAGE::Flush;
         engineNote::deposit( "nearest particle" );
         t.start();
-
-        size_t const *nGrid = &(userOptions.gridSize[0]);
-        size_t reserveSize = 1;
-        for (int d=0; d<NO_DIM; ++d) reserveSize *= nGrid[d];
-
-        // NGP assignment is neither a point interpolation nor a cell volume average, so the
-        // result is written to whichever density field the user selected ('density' -> '.den',
-        // 'density_a' -> '.a_den'). Filling only one of the two containers would leave the other
-        // one EMPTY while still selected, which silently writes a 0-byte file in a single-domain
-        // run and fails the size check in copySubgridResultsToMain as soon as the box is split.
-        std::vector<Real> density( reserveSize, Real(0.) );
-        std::vector<Real> counts( reserveSize, Real(0.) );
-
-        Box box = userOptions.region;
-        Real dx[NO_DIM];
-        for (int i=0; i<NO_DIM; ++i)
-            dx[i] = (box[2*i+1]-box[2*i]) / nGrid[i];
-
-        for (DT::Finite_vertices_iterator vIT = dt.finite_vertices_begin();
-             vIT != dt.finite_vertices_end(); ++vIT)
-        {
-#ifdef TEST_PADDING
-            if ( vIT->info().isDummy() ) continue;
-#endif
-            if ( vIT->info().density() <= Real(0.) ) continue;
-
-            int cell[NO_DIM];
-            bool valid = true;
-            for (int d=0; d<NO_DIM; ++d)
-            {
-#ifdef PHASE_SPACE
-                cell[d] = int(floor( (vIT->info().eulerianPosition(d) - box[2*d]) / dx[d] ));
-#else
-                cell[d] = int(floor( (vIT->point()[d] - box[2*d]) / dx[d] ));
-#endif
-                if ( cell[d] < 0 || cell[d] >= int(nGrid[d]) ) { valid = false; break; }
-            }
-            if ( !valid ) continue;
-
-            size_t index = 0;
-            for (int d=0; d<NO_DIM; ++d) index = index * nGrid[d] + cell[d];
-
-            density[index] += vIT->info().density();
-            counts[index] += Real(1.);
-        }
-
-        // Average the density where multiple particles fell in one cell.
-        for (size_t i=0; i<reserveSize; ++i)
-            if ( counts[i] > Real(0.) )
-                density[i] /= counts[i];
-
-        if ( userOptions.uField.density )
-            uQuantities->density = density;
-        if ( userOptions.aField.density )
-            aQuantities->density = std::move( density );
-
-        printComputationTime( &t, &userOptions, "Voronoi NGP grid assignment" );
-        message << "Done.\n" << MESSAGE::Flush;
-        return;  // Voronoi path is complete; skip DTFE linear interpolation.
+        voronoiDensityGrid( dt, userOptions, uQuantities, aQuantities );
+        printComputationTime( &t, &userOptions, "Voronoi densities of the nearest particles" );
+        return;
     }
+#endif
 
 
     if ( userOptions.uField.selected() )    // unaveraged fields at the sampling points
@@ -556,6 +650,70 @@ static int parallelInsertCores()
 }
 #endif
 
+#ifndef PHASE_SPACE
+/* Particles at one place make one vertex, which holds the data of one of them: gives it their mass together and their mean
+   velocity and scalar, as the sweep does (std_sweep.cc merge). point(i), data(i): the i-th of the n inserted particles.
+   Only the comparison of the counts where no two share a place. */
+template <class PointOf, class DataOf>
+static void mergeSamePlace(DT &dt, size_t const n, PointOf const &point, DataOf const &data, MESSAGE::Message &message)
+{
+    if ( size_t( dt.number_of_vertices() ) >= n ) return;
+    std::vector<size_t> order( n );
+    for (size_t i = 0; i < n; ++i) order[i] = i;
+    auto const samePlace = [&](size_t const a, size_t const b)
+    {
+        for (int d = 0; d < NO_DIM; ++d) if ( point( a )[d] != point( b )[d] ) return false;
+        return true;
+    };
+    // at one place by weight and velocity: the same sum whatever order the particles come in
+    std::sort( order.begin(), order.end(), [&](size_t const a, size_t const b)
+    {
+        for (int d = 0; d < NO_DIM; ++d) if ( point( a )[d] != point( b )[d] ) return point( a )[d] < point( b )[d];
+        if ( data( a ).weight() != data( b ).weight() ) return data( a ).weight() < data( b ).weight();
+#ifdef VELOCITY
+        for (int d = 0; d < noVelComp; ++d) if ( data( a ).velocity( d ) != data( b ).velocity( d ) ) return data( a ).velocity( d ) < data( b ).velocity( d );
+#endif
+        return false;
+    } );
+    size_t merged = 0;
+    for (size_t i = 0, j; i < n; i = j)
+    {
+        for (j = i + 1; j < n and samePlace( order[i], order[j] ); ) ++j;
+        if ( j == i + 1 ) continue;
+        double m = 0.;
+#ifdef VELOCITY
+        double v[noVelComp] = {};
+#endif
+#ifdef SCALAR
+        double s[noScalarComp] = {};
+#endif
+        for (size_t k = i; k < j; ++k)
+        {
+            Data_structure &p = data( order[k] );
+            m += double( p.weight() );
+#ifdef VELOCITY
+            for (int d = 0; d < noVelComp; ++d) v[d] += double( p.weight() ) * double( p.velocity( d ) );
+#endif
+#ifdef SCALAR
+            for (int d = 0; d < noScalarComp; ++d) s[d] += double( p.weight() ) * double( p.scalar( d ) );
+#endif
+        }
+        merged += j - i - 1;
+        if ( not ( m > 0. ) ) continue;
+        vertexData &vertex = dt.nearest_vertex( point( order[i] ) )->info();
+        vertex.weight() = Real( m );
+#ifdef VELOCITY
+        for (int d = 0; d < noVelComp; ++d) vertex.velocity( d ) = Real( v[d] / m );
+#endif
+#ifdef SCALAR
+        for (int d = 0; d < noScalarComp; ++d) vertex.scalar( d ) = Real( s[d] / m );
+#endif
+    }
+    message << merged << " particle(s) at another one's place, their mass added to it.\n" << MESSAGE::Flush;
+}
+#endif
+
+
 // Inserts every particle into the Delaunay triangulation one by one, in spatial-sort order.
 // Under PS-DTFE the points are the Lagrangian (initial-condition) coordinates; otherwise the
 // Eulerian positions.
@@ -678,6 +836,10 @@ void delaunayTriangulation(DT *dt,
         dt->set_lock_data_structure( nullptr );   // lock grid is only needed during concurrent insertion
         message << "Done.\n"
             << "The triangulation has " << dt->number_of_vertices() << " points.\n" << MESSAGE::Flush;
+#ifndef PHASE_SPACE
+        mergeSamePlace( *dt, pts.size(), [&](size_t const i) -> Point const& { return pts[i].first; },
+                        [&](size_t const i) -> Data_structure& { return pts[i].second; }, message );
+#endif
         return;
     }
 #else
@@ -685,6 +847,14 @@ void delaunayTriangulation(DT *dt,
 #endif
     insertSequential( dt, p, message );
     message << "The triangulation has " << dt->number_of_vertices() << " points.\n" << MESSAGE::Flush;
+#ifndef PHASE_SPACE
+#if NO_DIM==2
+    auto const point = [&](size_t const i) { return Point( (*p)[i].pos[0], (*p)[i].pos[1] ); };
+#else
+    auto const point = [&](size_t const i) { return Point( (*p)[i].pos[0], (*p)[i].pos[1], (*p)[i].pos[2] ); };
+#endif
+    mergeSamePlace( *dt, p->size(), point, [&](size_t const i) -> Data_structure& { return (*p)[i]; }, message );
+#endif
 }
 
 

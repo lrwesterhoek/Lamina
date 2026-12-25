@@ -597,7 +597,7 @@ ToCompute PipelineSpec::to_compute(const std::string& sim, int64_t n) const {
         if (fresh) fresh = !runlog::older_log(log);
         if (!fresh) continue;
         kept.push_back(snap);
-        state += file_stamp(den) + ' ' + file_stamp(log) + ' ';
+        state += output_stamps(dir, output_prefix);
     }
     UpToDate said;
     if (!kept.empty()) {

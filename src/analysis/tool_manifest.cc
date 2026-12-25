@@ -2,11 +2,13 @@
 // binary's own plan of its files (--list-outputs, disk_plan.h), and whether that record still holds for a command.
 #include <algorithm>
 #include <filesystem>
+#include <functional>
 #include <iostream>
 
 #include "disk_plan.h"
 #include "fieldset.h"
 #include "manifest.h"
+#include "runlog.h"
 #include "tools.h"
 
 namespace fs = std::filesystem;
@@ -86,6 +88,7 @@ RunRecord record_run(const std::vector<std::string>& cmd, std::string& why, doub
     bin["path"] = canonical_path(cmd[0]);
     run["binary"] = bin;
     run["arguments"] = record_arguments(cmd);
+    run["velocity_gradient"] = plan.gradient;           // (LAMINA_FACE_GRADIENT decides it too, which is no argument)
     run["inputs"] = input_stamps(cmd);
     run["finished"] = now_text();
     run["files"] = files;
@@ -116,6 +119,30 @@ static json::array without_sheet_folder(const json::array& a) {
         if (is(a[i], "--tessellation-cache")) i++;
         else out.push_back(a[i]);
     return out;
+}
+
+// What the arguments do not say, from the program's own plan under the variables it reads: the same command now takes the
+// velocity gradient another way (LAMINA_FACE_GRADIENT; an older record leaves that to the run's log), or makes a field
+// that the recorded run left out with a note (LAMINA_GPU). 'lamina meanfield' makes the two exact extras from the grids.
+static bool made_otherwise(const std::vector<std::string>& cmd, const json::object& run, std::string& why,
+                           const std::function<bool(const std::string&)>& asked = {}) {
+    const DiskPlan plan = disk_plan(cmd, AfterSteps{});
+    if (!plan.error.empty()) return false;
+    const std::string root = cmd[2], name = fs::path(root).filename().generic_string();
+    const json::value* rec = run.if_contains("velocity_gradient");
+    const std::string ran = rec && rec->is_string() ? std::string(rec->as_string()) : runlog::parse_runlog(root + ".runlog").header_gradient;
+    if (!ran.empty() && ran != "none" && plan.gradient != "none" && ran != plan.gradient) {
+        why = "the velocity gradient of that run is " + ran + ", of this one " + plan.gradient;
+        return true;
+    }
+    for (const auto& f : plan.files) {
+        const std::string sfx = f.path.substr(root.size() + 1);
+        if (!f.sure || run.at("files").as_object().contains(sfx) || sfx == "a_momentum" || sfx == "a_denGrad" || (asked && !asked(sfx)))
+            continue;
+        why = "that run left out '" + name + "." + sfx + "'";
+        return true;
+    }
+    return false;
 }
 
 static bool record_holds(const std::vector<std::string>& cmd, std::string& why, bool loose, bool& record_had) {
@@ -168,7 +195,7 @@ static bool record_holds(const std::vector<std::string>& cmd, std::string& why, 
             why = "'" + fs::path(root).filename().generic_string() + "." + std::string(kv.key()) + "' changed or is gone";
             return false;
         }
-    return true;
+    return !made_otherwise(cmd, *run, why);
 }
 
 bool run_record_holds(const std::vector<std::string>& cmd, std::string& why) {
@@ -178,6 +205,19 @@ bool run_record_holds(const std::vector<std::string>& cmd, std::string& why) {
 
 bool run_record_holds_but_extras(const std::vector<std::string>& cmd, std::string& why, bool& record_had) {
     return record_holds(cmd, why, true, record_had);
+}
+
+bool recorded_run_differs(const std::string& root, const std::string& program, const std::function<bool(const std::string&)>& asked,
+                          std::string& why) {
+    const auto run = manifest_section(root, "run");
+    if (!run || !run->contains("binary") || !stamp_holds(program, run->at("binary"))) return false;
+    const json::value *args = run->if_contains("arguments"), *files = run->if_contains("files");
+    if (!args || !args->is_array() || !files || !files->is_object()) return false;
+    std::vector<std::string> cmd{program};
+    for (const auto& a : args->as_array()) cmd.push_back(json_str(a));
+    if (cmd.size() < 3) return false;
+    cmd[2] = root;                                     // (the output may lie elsewhere now)
+    return made_otherwise(cmd, *run, why, asked);
 }
 
 int run_manifest(int argc, char** argv) {

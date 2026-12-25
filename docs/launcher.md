@@ -73,7 +73,8 @@ Choose the *Simulation*, *Redshift* and *Output*. *All runs…* lists every outp
 opens grids from elsewhere.
 
 Under *Field and slice* you choose the field, the slice axis, the slice and its thickness. A thick slice shows the
-mean along the axis, for velocities weighted by mass. *Hi-res slice* shows a slice or stack that was made as one.
+mean along the axis, for velocities weighted by mass; flags and classes show one plane only. *Hi-res slice* shows a slice
+or stack that was made as one.
 *Make column copy* and *Make fast-read copies* appear where slices of a large grid load slowly.
 
 *Save image…* saves the map as you see it; *Save options…* sets the look. A map with voids also gets a table of them.
@@ -81,8 +82,8 @@ mean along the axis, for velocities weighted by mass. *Hi-res slice* shows a sli
 ### Map
 
 Colours, the range (*whole cube*, *this slice* or *fixed*) and the *Smoothing*, a Gaussian σ in Mpc. *3D* smooths the
-cube before the slice is taken, otherwise the slice is smoothed. Colours, logarithm and fixed range are kept for each
-field.
+cube before the slice is taken, otherwise the slice is smoothed. Classes are not smoothed, nor is a box with unequal
+sides. Colours, logarithm and fixed range are kept for each field.
 
 *PS derivatives* chooses between ∇⟨v⟩, the gradient of the mean velocity, and ⟨∇v⟩, the mean of the streams' own gradients
 ([more](output-files.md#mean-field-grids)).
@@ -111,11 +112,13 @@ field.
 - **Streaklines** join the matter that left the same points at different times.
 - **Particle paths** are those of the simulation's own particles.
 
-The last three are coloured by the distance from the slice.
+*Flow colour* is white, or shows the velocity across the slice or the distance from it, the speed, the direction or the
+redshift. *Flow spread* draws more lines where there is more matter (*by mass*), or as many everywhere (*uniform*).
 
 ### Compare
 
-*Compare with* shows the difference or the ratio with another output of the same box. *Figure grid* shows many
+*Compare with* shows the difference or the ratio with another output of the same box. Outputs that hold different derivatives
+of the velocity are compared in ∇⟨v⟩; where one has no ∇⟨v⟩, the title says which each side is. *Figure grid* shows many
 fields, redshifts or outputs side by side. With *Nested zoom* each panel shows a square of the one before.
 
 ### Zoom

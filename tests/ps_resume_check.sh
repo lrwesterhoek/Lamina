@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Resume of a killed partitioned PS-DTFE run (src/partition_checkpoint.h), on a synthetic snapshot split into 64 partitions.
-# Checks C1-C15 are labelled by their own output lines.
+# Checks C1-C17 are labelled by their own output lines.
 # Usage: tests/ps_resume_check.sh [--no-build]   (--no-build is accepted and ignored)
 set -uo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -222,6 +222,23 @@ OMP_NUM_THREADS=4 "$BIN" "$SNAP" "$TMP/f2" "${F[@]}" --resume > "$TMP/f2r.log" 2
     && [ "$(comm -23 "$TMP/f1.before" "$TMP/f1.after" | wc -l)" -eq 0 ] && ! ls "$TMP/fm_f1" | grep -q '\.part'
 check "C16 resumed with the option (exit $rc1): 64 meshes, the $kept of the killed run untouched; without it (exit $rc2)" $?
 same "$TMP/fref" "$TMP/f1"; check "C16 every output byte-identical to the uninterrupted --flat-mesh run" $?
+
+echo ">> C17: killed with --ps-cell-streams: the checkpoint keeps the merged partitions' records ('streams.<i>')"
+# the second pass spills the records to files (a small LAMINA_CELL_STREAMS_GB): the checkpoint takes them from there
+S=(--grid 32 --periodic --input-format 105 --mpc-unit 1 --field density_a velocity_a --exact --ps-cell-streams 16
+   --partition 2 2 2 --verbose 2 --max-concurrent 2 --ps-merge index-order)
+for t in held spilled; do
+    GB=1; [ "$t" = spilled ] && GB=0.002
+    ST=(env OMP_NUM_THREADS=4 LAMINA_CELL_STREAMS_GB=$GB)
+    "${ST[@]}" "$BIN" "$SNAP" "$TMP/sref_$t" "${S[@]}" > "$TMP/sref_$t.log" 2>&1 || { echo "FAIL: sref (see $TMP/sref_$t.log)"; exit 1; }
+    "${ST[@]}" LAMINA_TEST_EXIT_AFTER_PARTITIONS=3 "$BIN" "$SNAP" "$TMP/s_$t" "${S[@]}" > "$TMP/s_$t.log" 2>&1; rc1=$?
+    kept="$(ls "$TMP/s_$t.runlog.checkpoint" 2>/dev/null | grep -c '^streams\.[0-9]*$')"
+    "${ST[@]}" "$BIN" "$SNAP" "$TMP/s_$t" "${S[@]}" --resume > "$TMP/s2_$t.log" 2>&1; rc2=$?
+    [ "$rc1" = 137 ] && [ "$rc2" = 0 ] && [ "$kept" -ge 3 ] && [ "$kept" -lt 8 ] && [ ! -e "$TMP/s_$t.runlog.checkpoint" ] \
+        && ! ls "$TMP" | grep -q "^s_$t\.streams-spill"
+    check "C17 $t: killed (exit $rc1) with the records of $kept of 8 partitions, resumed (exit $rc2), nothing left behind" $?
+    same "$TMP/sref_$t" "$TMP/s_$t"; check "C17 $t: every output byte-identical to the uninterrupted run, the streams' files too" $?
+done
 
 echo ">> C8: a killed --gpu run, resumed"
 OBJ="$PS_OBJ"

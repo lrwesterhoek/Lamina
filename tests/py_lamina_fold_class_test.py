@@ -189,5 +189,9 @@ for label, files, word in (("no cube of particles", (half, half), "n x n x n"),
     before = Path(f"{root}.a_foldClass").read_bytes()
     rc, log = run(root, *files)
     check(f"refused: {label}", rc == 1 and word in log and Path(f"{root}.a_foldClass").read_bytes() == before, log[-300:])
+side = Path(f"{root}.gui.json")
+side.write_text(json.dumps(dict(json.loads(side.read_text()), periodic=False)))
+rc, log = run(root, snap, start)
+check("refused: grids of a region, or without periodic edges", rc == 1 and "whole periodic box" in log, log[-300:])
 
 sys.exit(summary())

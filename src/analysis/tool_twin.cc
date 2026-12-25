@@ -460,6 +460,16 @@ static int run_held(const std::string& folder, char** command) {
     }
 }
 
+// whether a simulation folder's snapdir_NNN (or groups_NNN) of number s holds an HDF5 file with a redshift in its header
+static bool redshift_on_disk(const std::string& sim, const std::string& kind, int64_t s) {
+    char name[64];
+    std::snprintf(name, sizeof name, "%s_%03lld", kind.c_str(), static_cast<long long>(s));
+    std::error_code ec;
+    for (const auto& e : fs::directory_iterator(fs::path(sim) / name, ec))
+        if (e.path().extension() == ".hdf5" && h5_attr(e.path().generic_string(), "Header", "Redshift")) return true;
+    return false;
+}
+
 int run_twin(int argc, char** argv) {
     if (argc > 3 && std::string(argv[2]) == "--hold") return run_held(argv[1], argv + 3);
     std::string folder, sim = "TNG300", redshifts = "0", sim_dir, snaps, monofonic = "monofonIC", gadget = "Gadget4",
@@ -490,7 +500,8 @@ int run_twin(int argc, char** argv) {
         ("redshifts", po::value(&redshifts), "output redshifts, comma separated (default 0; below 0 is the future, "
                                              "--redshifts=-0.5)")
         ("redshifts-of", po::value(&sim_dir), "take the output redshifts from a simulation folder's snapshots on disk")
-        ("snaps", po::value(&snaps), "with --redshifts-of: only these snapshot numbers (comma separated)")
+        ("snaps", po::value(&snaps), "with --redshifts-of: these snapshot numbers instead (comma separated); a redshift "
+                                       "that the folder lacks is interpolated")
         ("zstart", po::value(&zstart), kZstartHelp)
         ("lpt", po::value(&lpt), "monofonIC's LPT order, 1 to 3 (default 3 from z <= 100, else 2)")
         ("invert", po::bool_switch(&invert), "the mirror universe: the random field with its sign flipped ('lamina anti-halos')")
@@ -646,6 +657,14 @@ int run_twin(int argc, char** argv) {
         std::optional<runs::FolderHold> hold;
         if (std::error_code ec; plan) runs::refuse_running(folder);
         else if (fs::is_directory(folder, ec)) hold.emplace(folder, "lamina twin");
+        // (the restart files do not hold the seed: twin.json has it)
+        const auto same_seed = [&](const fs::path& restart) {
+            const auto t = read_json_file((restart.parent_path().parent_path() / "twin.json").string());
+            const json::object* o = t ? t->if_object() : nullptr;
+            if (const json::value* v = o ? o->if_contains("seed") : nullptr; v && v->to_number<int64_t>() != seed)
+                throw std::runtime_error(restart.string() + " is of a run with other settings: --seed " + std::to_string(v->to_number<int64_t>()) +
+                                         " (delete it to start over)");
+        };
         // the particle-mesh run's restart file: --continue takes its settings, and refuses other ones given with it
         const fs::path pm_restart = fs::absolute(folder) / "pm" / "restart.hdf5";
         PmRestart at;
@@ -658,6 +677,7 @@ int run_twin(int argc, char** argv) {
             };
             if (at.n != particles || std::abs(at.box - box) > 1e-5 * box)   // (the initial conditions hold the box to 6 digits)
                 throw other(std::to_string(at.n) + "^3 particles in " + std::to_string(at.box) + " Mpc/h (--sim, --particles, --box)");
+            same_seed(pm_restart);
             if (vm.count("pm-steps") && pm_steps != at.steps) throw other("--pm-steps " + std::to_string(at.steps));
             if (pm_arg != "auto" && pm_mesh_size(pm_factor, particles) != at.mesh)
                 throw other("--pm-factor " + std::to_string(at.mesh / particles));
@@ -684,6 +704,7 @@ int run_twin(int argc, char** argv) {
             if (tree_at.particles != int64_t(particles) * particles * particles || std::abs(tree_at.box - box) > 1e-5 * box ||
                 (vm.count("softening") && std::abs(tree_at.softening - soft) > 1e-9) || (pm_arg != "auto" && pm_mesh(pm_factor, particles) != tree_at.mesh))
                 throw std::runtime_error(tree_restart.string() + " is of a run with other settings (delete it to start over)");
+            same_seed(tree_restart);
             if (vm.count("accuracy") && (tree_at.alpha != tol->force_acc || tree_at.eta != tol->int_acc || tree_at.max_step != tol->max_step))
                 throw std::runtime_error(tree_restart.string() + " is of a run with another --accuracy (delete it to start over)");
             if (std::abs(tree_at.omega_l - omega_de) > 1e-9 || !same_dark_energy(tree_at.de, de))
@@ -720,8 +741,14 @@ int run_twin(int argc, char** argv) {
         if (!sim_dir.empty()) {
             const auto table = redshift_table(sim_dir);
             const std::vector<double> want = parse_list(snaps);
-            for (const auto& [s, z] : table)
-                if (want.empty() || std::find(want.begin(), want.end(), double(s)) != want.end()) zs.push_back(z);
+            std::string between;
+            for (const auto& [s, z] : table) {
+                const bool there = redshift_on_disk(sim_dir, "snapdir", s);
+                if (want.empty() ? !there : std::find(want.begin(), want.end(), double(s)) == want.end()) continue;
+                zs.push_back(z);
+                if (!there && !redshift_on_disk(sim_dir, "groups", s)) between += (between.empty() ? "" : ", ") + std::to_string(s);
+            }
+            if (!between.empty()) say("lamina twin: not in " + sim_dir + ", redshift interpolated: snapshot " + between);
             if (zs.empty()) throw std::runtime_error("no snapshot redshifts found in " + sim_dir);
         } else {
             zs = parse_list(redshifts);
@@ -823,10 +850,19 @@ int run_twin(int argc, char** argv) {
                 return had && had->is_number() && std::abs(had->to_number<double>() - v) <= digits * std::abs(v);
             };
             const json::value* tr = t ? t->if_contains("transfer") : nullptr;
+            // (twin.json has w0 and wa only where they are not the cosmological constant's; the initial conditions are the same
+            // for any dark energy)
+            const json::value* c = t ? t->if_contains("cosmology") : nullptr;
+            auto had = [&](const char* k, double none) {
+                const json::value* v = c && c->is_object() ? c->as_object().if_contains(k) : nullptr;
+                return v && v->is_number() ? v->to_number<double>() : none;
+            };
+            const bool same_de = ics_only || (same_dark_energy({had("w0", -1.), had("wa", 0.)}, de) &&
+                                              std::abs(had("Omega_L", kOl) - omega_de) < 1e-5);
             if ((t || ics_only) && !(same("box_mpc_h", box, 1e-5) && same("seed", double(seed)) && same("particles", particles) && same("zstart", zstart, 1e-5) && same("lpt_order", lpt) &&
-                                     (!tr || *tr == json::string(transfer))))
+                                     same_de && (!tr || *tr == json::string(transfer))))
                 throw std::runtime_error(root.string() + " holds a run of another twin (twin.json): give the options it was made with (--sim, --box, --seed, "
-                                         "--particles, --zstart, --lpt, --transfer), or another folder");
+                                         "--particles, --zstart, --lpt, --transfer, --w0, --wa, --no-dark-energy), or another folder");
             keep_settings = ics_only;          // (its own initial conditions once more: its settings stay as they are)
         }
         if (!plan && !hold) fs::create_directories(root), hold.emplace(root.string(), "lamina twin");

@@ -420,11 +420,46 @@ def t_script():
     assert len(pngs) >= 3, pngs
 
 
+def t_ratio_bars():
+    """The bars of the ratio of the mass functions: the halos in the voids are among those of the box, so a share's (binomial)
+    scatter, sqrt(1/nv - 1/nb) of the ratio where there are many; with few, the interval holds the true share in 68% of
+    the draws on the average"""
+    import plot_void_halos as P
+    from scipy.stats import binom
+    drawn, line = [], P.style.line
+    P.style.line = lambda ax, x, y, err=None, **kw: (drawn.append((np.asarray(y), np.asarray(err))), line(ax, x, y, err=err, **kw))[1]
+
+    def bars(nv, nb):
+        """the ratio as a share of its halos, and the ends of its bars"""
+        n, tenth = len(nv), 0.1
+        P.plot_hmf({"hmf_log10_edges": 10 + 0.2 * np.arange(n + 1), "hmf_box_count": np.array(nb), "hmf_void_count": np.array(nv),
+                    "@box_volume_mpc3": 1e5, "@union_volume_mpc3": tenth * 1e5, "@hmf_x": 0.5}, ("test", "$z=0$"), TMP / "hmf.png")
+        y, err = drawn[-1]
+        down, up = np.broadcast_to(err, (2, n))
+        return y * tenth, (y - down) * tenth, (y + up) * tenth
+    try:
+        p, lo, hi = bars([200, 30, 5000], [1000, 1000, 10000])
+        close("the ratio", p, [0.2, 0.03, 0.5], 1e-12)
+        close("the bars of many halos", 0.5 * (hi - lo) / p, np.sqrt([1 / 200 - 1 / 1000, 1 / 30 - 1 / 1000, 1 / 5000 - 1 / 10000]), 0.02)
+        held = {}
+        for n in (10, 30, 100):
+            k = np.arange(1, n + 1)
+            p, lo, hi = bars(k, [n] * n)
+            assert (lo > 0).all() and (hi < 1 + 1e-12).all(), (n, lo, hi)
+            shares = np.linspace(0.1, 0.9, 81)
+            held[n] = np.mean([binom.pmf(k, n, f)[(lo <= f) & (f <= hi)].sum() for f in shares])
+        assert all(abs(v - 0.683) < 0.03 for v in held.values()), held
+    finally:
+        P.style.line = line
+    return ", ".join(f"{n} halos {100 * v:.0f}%" for n, v in held.items())
+
+
 for name, fn in (("defaults: void sample, shells, matter, stacks, bias, census, randoms, mass function, nearest void", t_default),
                  ("halos alike from catalogue chunks, merged catalogue and trees (groups, centrals, subhalos)", t_sources),
                  ("options: kinds, masses, thresholds, bins, radii, samples, seeds", t_options),
                  ("bad arguments and missing halos refused", t_refusals),
-                 ("plot_void_halos.py draws the table", t_script)):
+                 ("plot_void_halos.py draws the table", t_script),
+                 ("the bars of the share of the halos in the voids: binomial", t_ratio_bars)):
     check(name, fn)
 shutil.rmtree(TMP, ignore_errors=True)
 raise SystemExit(summary())

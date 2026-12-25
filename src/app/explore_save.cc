@@ -442,7 +442,7 @@ std::string grid_stem(const GridName& g) {
     const double cell = first.box ? first.length()[0] / double(first.n) : 1.0;
     for (const MapName* p : ps)
         if (p->thickness > 1) {                   // (as thick in Mpc in every panel, not in cells)
-            place.push_back("slab" + (p->out->box ? num(double(p->thickness) * p->out->length()[0] / double(p->out->n)) + "Mpc"
+            place.push_back("slab" + (p->out->box ? num(double(p->thickness) * p->out->cell(g.axis)) + "Mpc"
                                                   : std::to_string(p->thickness)));
             break;
         }
@@ -532,17 +532,18 @@ json::array labels_json(const std::vector<ContourLabel>& labels, const Frame& f,
 
 json::object arrows_json(const ArrowLayer& a, const Frame& f) {
     constexpr double kArrowLength = 0.9;                       // explore_canvas: a unit vector is 0.9 of a block
+    const double side = std::min(f.sx(), f.sy());              // (the same along both axes: a velocity keeps its direction)
     json::array x, y, u, v;
     for (size_t k = 0; k < a.x.size(); k++) {
         const double ex = a.dx[k] * kArrowLength * a.spacing, ey = a.dy[k] * kArrowLength * a.spacing;
         x.push_back(f.x(a.x[k]));
         y.push_back(f.y(a.y[k]));
-        u.push_back(ex * f.sx());
-        v.push_back(-ey * f.sy());
+        u.push_back(ex * side);
+        v.push_back(-ey * side);
     }
     json::object o{{"x", x}, {"y", y}, {"u", u}, {"v", v}, {"key", nullptr}};
     if (a.key_speed > 0 && a.key_length > 0)
-        o["key"] = json::object{{"length", a.key_length * kArrowLength * a.spacing * f.sx()},
+        o["key"] = json::object{{"length", a.key_length * kArrowLength * a.spacing * side},
                                 {"text", ss(QString::number(a.key_speed, 'g', 3) + " " + a.unit)}};
     return o;
 }

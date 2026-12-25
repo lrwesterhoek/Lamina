@@ -108,7 +108,8 @@ def has_grids(sim: str, snap, method: str = "auto", prefix: str | None = None, r
 
 def headers_table(folder) -> dict:
     """'lamina redshifts' of a simulation folder: 'snaps'/'redshift' (the redshift table), 'header_snaps'/
-    'header_redshift' (each snapdir's own header) and '@box_mpc' (the newest combined header's box, NaN without one)."""
+    'header_redshift' (each snapdir's own header) and '@box_mpc' (the newest combined header's box, else the one said
+    beside the newest grids; NaN without either)."""
     import tempfile
     with tempfile.TemporaryDirectory(prefix="lamina_z_") as work:
         path = Path(work) / "z.h5"
@@ -134,6 +135,8 @@ def catalogue_args() -> list:
     the gate (LAMINA_VOID_GATE)."""
     from . import config, settings
     gate = ["--gate", settings.void_gate()]
+    if (config.SMOOTHING_SIGMA_CELLS, config.FOOTPRINT_SIZE, config.FIELD_RESOLUTION) == (10.0, 11, 512):
+        return gate                                # (lamina's default whatever the box, which may not be known here)
     sigma = float(settings.smoothing_length_mpc())
     lam = 10.0 * float(config.BOX_SIZE) / 512.0
     lam_fp = config.footprint_for(round(lam / float(config.CELL_SIZE), 9))
@@ -318,15 +321,14 @@ def output_table(cmd: str, sim: str, snap, method: str = "auto", prefix: str | N
 
 
 def shapes_of(sim: str, snap, method: str = "auto", prefix: str | None = None, root=None,
-              sigma_cells: float | None = None, say=None) -> dict:
+              sigma_mpc: float | None = None, footprint: int = 11, say=None) -> dict:
     """The void shapes of a snapshot ('lamina shapes': per void b/a, c/a, e, p, T, their statistics, histograms, KDEs
-    with their 95/68/50% levels and BBKS's theory pdf) with this process's catalogue settings; 'sigma_cells': another
-    smoothing in cells with this process's footprint (as voids_of), where no catalogue is there yet from one without the
-    raw-density radii and the fields' extrema (--light-catalogue)."""
-    from . import config
-    if sigma_cells is None:
+    with their 95/68/50% levels and BBKS's theory pdf) with this process's catalogue settings; 'sigma_mpc': another
+    smoothing, its minima found in windows of 'footprint' cells of the grid at hand, where no catalogue is there yet from
+    one without the raw-density radii and the fields' extrema (--light-catalogue)."""
+    if sigma_mpc is None:
         return output_table("shapes", sim, snap, method, prefix, root, say=say)
-    cat_args = catalogue_args()
-    gate = cat_args[cat_args.index("--gate"):] if "--gate" in cat_args else []
-    return output_table("shapes", sim, snap, method, prefix, root, "--smooth-cells", repr(float(sigma_cells)),
-                        "--footprint", str(int(config.FOOTPRINT_SIZE)), "--light-catalogue", *gate, catalogue=False, say=say)
+    from . import settings
+    return output_table("shapes", sim, snap, method, prefix, root, "--smooth-mpc", repr(float(sigma_mpc)),
+                        "--footprint", str(int(footprint)), "--light-catalogue", "--gate", settings.void_gate(),
+                        catalogue=False, say=say)

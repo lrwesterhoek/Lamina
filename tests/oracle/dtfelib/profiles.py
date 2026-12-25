@@ -237,7 +237,7 @@ def linear_v_r(bins, density_mean, r_eff_mpc: float, z: float) -> np.ndarray:
     """Linear-theory v_r (km/s, positive = outflow) at the shells x = r / R_eff from a stacked density
     profile rho/rho_bar(x): v_r = -(1/3) f(z) H(z) a r Delta(<r), Delta(<r) the mean overdensity inside r
     (the profile taken flat inside the first shell; r comoving Mpc). See the module docstring."""
-    from . import fields as dtfe
+    from .spectra import get_cosmology_params
     x = np.asarray(bins, dtype=np.float64)
     d = np.asarray(density_mean, dtype=np.float64) - 1.0
     # integral_{x0}^{x} d x'^2 dx' on a fine grid (the profile linear between shells): the coarse shells'
@@ -248,7 +248,7 @@ def linear_v_r(bins, density_mean, r_eff_mpc: float, z: float) -> np.ndarray:
     integral = np.concatenate([[0.0], np.cumsum(inc)])
     inner = d[0] * x[0] ** 3 / 3.0                           # flat inside the first shell
     cum = 3.0 * (inner + np.interp(x, xf, integral)) / x ** 3
-    c = dtfe.get_cosmology_params(z)
+    c = get_cosmology_params(z)
     return -(1.0 / 3.0) * c["f_growth"] * c["H_z"] * c["a"] * (x * r_eff_mpc) * cum
 
 

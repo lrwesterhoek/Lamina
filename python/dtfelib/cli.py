@@ -8,6 +8,7 @@ from __future__ import annotations
 import argparse
 import numbers
 import os
+import re
 from pathlib import Path
 
 
@@ -124,12 +125,26 @@ def find_sims(root=None, pattern: str = "snapdir_*") -> list[str]:
     return sorted(names)
 
 
+class _Parser(argparse.ArgumentParser):
+    """Its --sim and --data-root, once read, are this process's (config.use_sim, use_data_root): the box, its cells and the
+    smoothing in them are those of the simulation asked for, whatever LAMINA_SIM names."""
+
+    def parse_known_args(self, args=None, namespace=None):
+        args, rest = super().parse_known_args(args, namespace)
+        if getattr(args, "data_root", None):
+            use_data_root(args.data_root)
+        if getattr(args, "sim", None):
+            from . import config
+            config.use_sim(args.sim)
+        return args, rest
+
+
 def new_parser(**kw) -> argparse.ArgumentParser:
     """The ArgumentParser every python CLI starts from (make_parser too): allow_abbrev=False, so no option name is
     ever guessed from a prefix: a guess would make a prefix a silent second spelling of an option for good, and an
     option added later could change what an abbreviation meant."""
     kw.setdefault("allow_abbrev", False)
-    return argparse.ArgumentParser(**kw)
+    return _Parser(**kw)
 
 
 class _ListAction(argparse.Action):
@@ -330,8 +345,9 @@ def mean_field_wanted(args) -> bool:
 
 # ---------------------------------------------------------------- series scripts
 # The core figure scripts run one snapshot after the other: snapshot_series names them, run_series runs them,
-# report_series prints the closing lines. The lines are the scripts' own (tests read 'Completed: n/m' and
-# 'Successfully processed: n/m'); the launcher goes by the exit code.
+# report_series prints the closing lines, end_series sets the exit code. The lines are the scripts' own (tests read
+# 'Completed: n/m' and 'Successfully processed: n/m'); analyze.py and the launcher go by the exit code. A snapshot's call
+# returns False when it failed, None when it is left out (no grids, or nothing in them to draw).
 
 def snapshot_series(args) -> list:
     """The (snapshot id, redshift) pairs a series script runs over: config's whole ladder in its order
@@ -346,8 +362,8 @@ def snapshot_series(args) -> list:
 
 def run_series(items, fn, catch: bool = False) -> tuple:
     """Run fn(snapshot, redshift) for every pair of 'items', in order. Returns (outcomes, failed). Without
-    'catch' a call fails by returning None or False; with it only by raising an Exception, reported as
-    'Failed to process snapshot S (z=Z): why', and the series goes on."""
+    'catch' a call fails by returning None or False; with it by returning False or by raising an Exception (outcome
+    False), reported as 'Failed to process snapshot S (z=Z): why', and the series goes on."""
     outcomes, failed = [], []
     for snapshot, redshift in items:
         if catch:
@@ -355,13 +371,11 @@ def run_series(items, fn, catch: bool = False) -> tuple:
                 out = fn(snapshot, redshift)
             except Exception as e:
                 print(f"Failed to process snapshot {snapshot} (z={redshift:.2f}): {str(e)}")
-                outcomes.append(None)
-                failed.append((snapshot, redshift))
-                continue
+                out = False
         else:
             out = fn(snapshot, redshift)
-            if out is None or out is False:
-                failed.append((snapshot, redshift))
+        if out is False or (out is None and not catch):
+            failed.append((snapshot, redshift))
         outcomes.append(out)
     return outcomes, failed
 
@@ -380,6 +394,20 @@ def report_series(n_done: int, n_total: int, failed, label: str = "snapshots", l
         print(f"Failed {label}: {len(failed)}")
         for snapshot, redshift in failed:
             print(f"  Snapshot {snapshot} (z={redshift:.2f})")
+
+
+def end_series(outcomes, args=None, snapshots=()) -> None:
+    """Exit with 1 when a snapshot of the series failed (an outcome False), or when none was drawn although one of
+    'snapshots' holds the density grid 'args' asks for."""
+    from . import lamina
+    if any(out is False for out in outcomes) or (all(out is None for out in outcomes) and any(
+            lamina.has_grids(args.sim, s, args.method, args.prefix, args.data_root) for s in snapshots)):
+        raise SystemExit(1)
+
+
+def no_such_grid(error) -> bool:
+    """Whether lamina's message says that the snapshot has no grid of a field (left out), not that one is damaged (failed)."""
+    return re.match(r"lamina [\w-]+: no [\w/ ]*(grid|fields)", str(error)) is not None
 
 
 def snapdir(args) -> Path:

@@ -37,6 +37,35 @@ inline std::string cacheBuildLines()
     return d.str();
 }
 
+/* The data blocks the run reads ('--input-format', its second value), empty for the default (positions, masses and
+   velocities): without the velocities or the masses the payload is another. '--scalar-dataset' has a line of its own. */
+template <class Options>
+inline std::string cacheBlocksLine(Options const &u)
+{
+    std::string blocks;
+    bool usual = true;
+    for (size_t i = 0; i < u.readParticleData.size(); ++i)
+    {
+        int const read = i == 3 and not u.scalarDataset.empty() ? 0 : u.readParticleData[i];
+        blocks += char( '0' + read );
+        usual = usual and read == ( i < 3 ? 1 : 0 );
+    }
+    return usual ? std::string() : "blocks=" + blocks + '\n';
+}
+
+/* The standard program's line for a triangulation without the padding test's dummy points (triangulation.cpp), empty with them.
+   '--serve' and '--sample-points' leave the test out themselves (user_options.cc): in a periodic box, where the dummies lie
+   beyond the image copies, they share the files of the grid runs. */
+template <class Options>
+inline std::string cachePaddingTestLine(Options const &u)
+{
+#if defined(TEST_PADDING) && !defined(PHASE_SPACE)
+    if ( not u.testPaddedBoundaries and not ( u.periodicInput and ( u.psServe or not u.psSamplePointsFile.empty() ) ) ) return "paddingTest=0\n";
+#endif
+    (void)u;
+    return "";
+}
+
 // an input file's key line: its canonical path and stamp ("input=..." / "lagrange=...")
 inline std::string cacheFileLine(char const *key, std::string const &path)
 {

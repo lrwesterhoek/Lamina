@@ -502,6 +502,7 @@ double class_part(double flags, const std::string& component) {
     if (component == "class") return m & 32 ? 3 : m & 16 ? 2 : m & 8 ? 1 : 0;
     return m & (component == "umbilic" ? 64 : component == "cusp" ? 128 : 256) ? 1 : 0;
 }
+bool is_class_field(const std::string& name) { return name == "fold_class" || name == "nexus_class"; }
 std::string class_cmap(const std::string& component, int dim) {
     return !is_class_part(component) ? "" : component != "class" ? "flag" : dim == 2 ? "classes2d" : "classes";
 }
@@ -630,6 +631,18 @@ std::vector<double> OutputSet::length() const {
     return out;
 }
 
+double OutputSet::cell(int axis, int64_t m) const {
+    return length()[size_t(axis)] / double(std::max<int64_t>(1, m > 0 ? m : n));
+}
+
+bool OutputSet::equal_sides() const {
+    const auto len = length();
+    const auto [lo, hi] = std::minmax_element(len.begin(), len.begin() + dim);
+    return *hi - *lo <= 1e-9 * *hi;
+}
+
+double OutputSet::smooth_cells(double mpc, int64_t m) const { return mpc > 0 && equal_sides() ? mpc / cell(0, m) : 0.0; }
+
 std::optional<json::object> OutputSet::sidecar() const {
     if (auto s = explore::sidecar(root)) return s;
     if (implied.empty()) return std::nullopt;
@@ -686,6 +699,12 @@ bool OutputSet::wraps() const {
     return !(periodic && !truthy(periodic)) && !truthy(side.if_contains("window"));
 }
 
+int64_t OutputSet::slab_first(int64_t index, int64_t k, int64_t m) const {
+    if (m <= 0) m = n;
+    const int64_t first = index * m / n - (k - 1) / 2;
+    return wraps() ? first : std::clamp<int64_t>(first, 0, m - k);
+}
+
 // The run took the face gradient: its '.a_velDivStreams' or '.a_massFluxDiv' (each written only then, unless the run
 // left it out: PS_STREAM_TWINS, PS_MASS_FLUX), else its run log's 'velocity gradient' line (fieldset run_face_gradient)
 bool OutputSet::face_gradient() const {
@@ -727,6 +746,11 @@ std::string OutputSet::gradient_family(const std::string& name, const std::strin
         if (nm == name) return "mean";
     if (!is_ps() || face_gradient()) return "mean";
     return gradient == "mean-field" && mean_field_reason().empty() ? "mean" : "stream";
+}
+
+std::string OutputSet::shared_gradient(const OutputSet& b, const std::string& name, const std::string& gradient) const {
+    const auto same = [&](const std::string& g) { return gradient_family(name, g) == b.gradient_family(name, g); };
+    return !same(gradient) && same("mean-field") ? "mean-field" : gradient;
 }
 
 bool OutputSet::from_velocity(const std::string& name, const std::string& gradient) const {
@@ -915,6 +939,24 @@ std::string OutputSet::field_label(const std::string& name, const std::string& f
     const bool q = qualify ? *qualify : is_ps();
     const auto it = kQualifier.find(family);
     return q && it != kQualifier.end() ? base + " (" + it->second + ")" : base;
+}
+
+std::string compared_label(const OutputSet& a, const OutputSet& b, const std::string& name, const std::string& gradient) {
+    const std::string fa = a.gradient_family(name, gradient), fb = b.gradient_family(name, gradient);
+    if (fa == fb) return a.field_label(name, fa, a.is_ps() || b.is_ps());
+    const auto sign = [](const std::string& f) { return kQualifier.at(f).substr(kQualifier.at(f).rfind(' ') + 1); };
+    return field_label_base(name) + " (A: " + sign(fa) + ", B: " + sign(fb) + ")";
+}
+
+double simulation_box(const OutputSet& o) {
+    if (o.run && o.run->box > 0) return o.run->box;
+    if (const auto s = o.sidecar()) {                    // (one's own snapshot)
+        const json::value* f = s->if_contains("input_file");
+        const double unit = number(s->if_contains("mpc_unit")).value_or(1.0);
+        if (f && f->is_string())
+            if (const auto b = header_value(std::string(f->as_string()), "BoxSize"); b && *b > 0) return *b / (unit > 0 ? unit : 1.0);
+    }
+    return o.length()[0];
 }
 
 bool OutputSet::diverging(const std::string& name, const std::string& component) const {

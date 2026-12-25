@@ -123,6 +123,11 @@ extern void computeVelocitySpaceDensity(vector<Particle_data> &particles,
                                          User_options &userOptions);
 #endif
 
+#ifdef PHASE_SPACE
+// The Lagrangian volume of the tetrahedra a run keeps (triangulation.cpp); frees the particles.
+extern double psKeptLagrangianVolume(vector<Particle_data> *p, User_options &userOptions);
+#endif
+
 
 // A partition loop announces how many tessellations it builds at once and how many it has left
 // (triangulation.cpp divides the cores of its parallel insertion by the smaller of the two);

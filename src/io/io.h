@@ -30,4 +30,12 @@ void writeOutputData(Quantities &uQuantities,
                      Quantities &aQuantities,
                      User_options const &userOptions);
 
+// '<output>.extent.json' beside grids that are not known to be the whole periodic box ('--grid-window', '--region',
+// '--partition-index', a box given with '--box'): the box that they cover and the window of it, for 'lamina'
+// (src/analysis/fieldset.h grid_extent), which else takes the snapshot's box. dropExtent: a run of the whole box deletes an
+// earlier run's.
+bool writesExtent(User_options const &userOptions);
+void writeExtent(User_options const &userOptions);
+void dropExtent(User_options const &userOptions);
+
 #endif

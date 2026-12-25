@@ -1,6 +1,45 @@
 // Part of src/DTFE.cpp (inside its PHASE_SPACE block), included once by that file, never compiled alone: the PS partitioned run's
 // setup (cloud normalization, Lagrangian periodic setup, window, composite serve, grids, window skips, psReadDeferredParticles).
 
+// --ps-vertex-mass over an open cloud: its tetrahedra share out the particles' own masses, so the mean density is the total mass
+// over the Lagrangian volume of the tetrahedra the run keeps, whatever part of the bounding box they fill. The volume comes from a
+// tessellation of its own, in the run's partitions: known before any deposit, and the same for a window, a cached
+// tessellation and a resumed run.
+static void psKeptCloudNormalization(DTFE_State &state, User_options &userOptions, double const totalMass, double const vLag)
+{
+    bool const split = userOptions.partitionOn and userOptions.partNo < 0;
+    PSPartitionPlan plan;
+    if ( split )
+    {
+        Box lagBox;
+        lagBox.assign( Real(0.) );
+        MESSAGE::Message quiet( 0 );
+        plan.init( state, lagBox, false, quiet );
+    }
+    double volume = 0.;
+    for (int pi = 0; pi < plan.total; ++pi)
+    {
+        User_options o = state.options;
+        o.verboseLevel = 0;
+        vector<Particle_data> part;
+        if ( split )
+        {
+            Box lagPadded;
+            plan.regions( pi, o.lagrangianRegion, lagPadded );
+            findParticlesInBoxLagrangianPeriodic( state.particles, &part, lagPadded, plan.eulerLen, false, 0, plan.selectionExtent() );
+        }
+        else part = state.particles;
+        if ( part.size() > size_t(NO_DIM) ) volume += psKeptLagrangianVolume( &part, o );
+    }
+    if ( not ( volume > 0. ) ) return;
+    state.options.averageDensityExact = float( totalMass / volume );    // (the last digits hang on the order of a parallel tessellation)
+    state.options.averageDensity = Real( state.options.averageDensityExact );
+    MESSAGE::Message msg( MESSAGE::brief( userOptions.verboseLevel ) );
+    msg << MESSAGE::cBold() << "PS-DTFE (non-periodic):" << MESSAGE::cReset() << " mean density " << MESSAGE::cMagenta()
+        << state.options.averageDensity << MESSAGE::cReset() << ", the total mass over the Lagrangian volume of the tetrahedra ("
+        << volume / vLag << " of the initial positions' bounding box; '--ps-vertex-mass').\n" << MESSAGE::Flush;
+}
+
 // PS-DTFE, neither periodic nor --region: the cloud's Lagrangian mean density and the --ps-alpha-shape radius.
 static void psCloudNormalization(DTFE_State &state, User_options &userOptions)
 {
@@ -31,19 +70,20 @@ static void psCloudNormalization(DTFE_State &state, User_options &userOptions)
                 state.options.averageDensity = Real( totalMass / vLag );
                 state.options.averageDensityExact = totalMass / vLag;
                 MESSAGE::Message msg( userOptions.verboseLevel );
-                msg << MESSAGE::cBold() << "PS-DTFE (non-periodic):" << MESSAGE::cReset()
+                if ( not state.options.psVertexMass ) msg << MESSAGE::cBold() << "PS-DTFE (non-periodic):" << MESSAGE::cReset()
                     << " density normalized to the Lagrangian cloud density N*m/V_lagBox = "
                     << MESSAGE::cMagenta() << state.options.averageDensity << MESSAGE::cReset() << ".\n" << MESSAGE::Flush;
                 // --ps-alpha-shape: the Lagrangian domain is the cloud's alpha shape (psFilterCell)
                 if ( state.options.psAlphaShape > Real(0.) )
                 {
-                    double const spacing = std::cbrt( vLag / double(state.particles.size()) );
+                    double const cell = vLag / double(state.particles.size()), spacing = NO_DIM == 3 ? std::cbrt( cell ) : std::sqrt( cell );
                     state.options.psLagAlphaRadius = double(state.options.psAlphaShape) * spacing;
                     msg << MESSAGE::cBold() << "PS-DTFE (non-periodic):" << MESSAGE::cReset()
                         << " Lagrangian domain = alpha shape, tetrahedra with circumradius <= "
                         << MESSAGE::cMagenta() << state.options.psLagAlphaRadius << MESSAGE::cReset() << " ("
                         << state.options.psAlphaShape << " mean spacings of " << spacing << "; --ps-alpha-shape).\n" << MESSAGE::Flush;
                 }
+                if ( state.options.psVertexMass ) psKeptCloudNormalization( state, userOptions, totalMass, vLag );
             }
         }
     }

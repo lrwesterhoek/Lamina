@@ -18,6 +18,7 @@ import io
 import json
 import os
 import re
+import subprocess
 import sys
 from contextlib import redirect_stdout
 from pathlib import Path
@@ -244,11 +245,23 @@ def t_script():
     assert re.search(r"random-sphere null: 12 draws \(seed 7\)", txt) and "cusp/swallowtail" not in txt, txt
 
 
+def t_region():
+    """The grids of a region of the box: refused, as lamina nexus does."""
+    note = SNAP / "ps_output.gui.json"
+    note.write_text(json.dumps({"periodic": False}))
+    try:
+        p = subprocess.run([str(LAMINA), "skeleton", str(SNAP), "-o", str(TMP / "region.h5")], capture_output=True, text=True)
+    finally:
+        note.unlink()
+    assert p.returncode == 1 and "whole periodic box" in p.stderr, (p.returncode, p.stderr[-300:])
+
+
 def main():
     check("fractions (volume, mass) and the sheet / line / node components at 26, 18, 6 == dtfelib.skeleton's; class and fold maps", t_fractions_components)
     check("--per-void: shell fold / sheet fractions, wall distance, medians == the old void_block (r_v, r_eff, --keep-overlaps, --shells)", t_per_void)
     check("--sheet-min-density, --min-component(-mass) filter; the random-sphere null and z-scores == skeleton.random_sphere_null", t_filters_null)
     check("plot_caustic_skeleton writes the table's numbers (.json, .txt, _voids.npz) and its figure", t_script)
+    check("the grids of a region are refused", t_region)
     return summary()
 
 

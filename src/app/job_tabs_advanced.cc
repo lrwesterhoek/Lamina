@@ -32,10 +32,8 @@ static void add_from_log(json::object& d, const runlog::RunRecord& rec) {
         if (const auto it = std::find(words.begin(), words.end(), option); it != words.end() && it + 1 != words.end()) log[key] = *(it + 1);
     if (log.contains("lagrangian_file")) log["lagrangian"] = "separate";
     if (rec.has("--ps-flat-tets")) log["flat_tets"] = true;
-    std::string twins;
-    if (auto it = std::find(words.begin(), words.end(), "--ps-stream-twins"); it != words.end())
-        while (++it != words.end() && it->rfind("--", 0) != 0) twins += (twins.empty() ? "" : " ") + *it;
-    log["stream_twins"] = !twins.empty() ? twins : rec.has("--ps-no-stream-average") ? "" : "all";
+    log["stream_twins"] = rec.stream_twins();
+    log["density_weighted"] = rec.density_weighted();
     for (const auto& kv : log)
         if (!d.contains(kv.key())) d[kv.key()] = kv.value();
 }
@@ -69,9 +67,13 @@ void JobTabs::load_run_settings(const runlog::RunRecord& rec) {
     const auto loaded = [&](bool in_custom) {
         char n3[24] = "";
         if (rec.snap) std::snprintf(n3, sizeof n3, " %03lld", static_cast<long long>(*rec.snap));
-        const bool left = !in_custom && rec.smooth() && rec.has("--ps-starts-as-given");      // (Grids has no Extra options)
-        say("Loaded the settings of " + (rec.sim.empty() ? rec.prefix : rec.sim + n3 + " (" + rec.prefix + ")") +
-            (left ? ", but for its starting positions taken as given" : ""));
+        const char* left = in_custom ? ""
+                           : rec.smooth() && rec.has("--ps-starts-as-given")      // (Grids has no Extra options)
+                               ? ", but for its starting positions taken as given"
+                           : rec.precision() == "double" && jobs::job_precision(spec) != "double"      // (not built here)
+                               ? ", but for its double precision"
+                               : "";
+        say("Loaded the settings of " + (rec.sim.empty() ? rec.prefix : rec.sim + n3 + " (" + rec.prefix + ")") + left);
     };
     // a run on a file of one's own, wherever its outputs are: a twin's, a zoom's and a box's of a set too
     auto side = runlog::custom_settings(rec);
@@ -95,12 +97,13 @@ void JobTabs::load_run_settings(const runlog::RunRecord& rec) {
         loaded(true);
         return;
     }
-    // a run log does not say which of its flags were chosen: the loaded job is the run's on Automatic, but for a sampled
-    // PS-DTFE run's count (keep_run_count)
+    // a run log does not say which of its flags were chosen: the loaded job is the run's on Automatic, but for double
+    // precision and a sampled PS-DTFE run's count (keep_run_count)
     json::object d = spec.to_dict();
     for (const auto& kv : rec.settings())      // (its 'quality': the log's cell average)
         if (d.contains(kv.key())) d[kv.key()] = kv.value();
-    d["advanced"] = json::object();
+    if (rec.estimator() == "ps") d["stream_twins"] = rec.stream_twins(), d["density_weighted"] = rec.density_weighted();
+    d["advanced"] = rec.precision() == "double" ? json::object{{"precision", "double"}} : json::object();
     d["sim"] = rec.sim;
     d["snapshots"] = rec.snap ? json::array{json::value(*rec.snap)} : json::array{};
     d["output"] = "grids";                     // (a run log is a run of the grid files, never a slice stack)

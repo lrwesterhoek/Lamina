@@ -1,9 +1,12 @@
 # Output files
 
-Each field goes to `<output root>.<suffix>`: the value at the cell centre under the plain suffix, the cell average
-under `a_<suffix>` (`.den` and `.a_den`). A grid file is raw float32 (float64 from the `-double` programs), N^3 cells
-in C order, a vector field's components side by side in each cell, with no header (`--output-format` selects text or
-a binary format with a header instead). The density is rho/rho_bar.
+Each field goes to `<output root>.<suffix>`: the cell average under `a_<suffix>` (`.a_den`), under the plain suffix
+(`.den`) standard DTFE's value at the cell centre. PS-DTFE's plain field is one sample a cell of its deposit, near the
+average; `--point-values` gives its values at the centres. A grid file is raw float32 (float64 from the `-double`
+programs), N^3 cells in C order, a vector field's components side by side in each cell, with no header
+(`--output-format` selects text or a binary format with a header instead). The density is rho/rho_bar. In a
+`--grid-window` run the text format with the grid index counts from the window's first cell, and the one with the
+position goes on past the box edge where the window does.
 
 | `--field` | file | components |
 |---|---|---|
@@ -34,6 +37,12 @@ Python read (`src/field_table.h`; `--json` prints `python/dtfelib/field_table.js
 units, which run writes it, and how its coarse copy is made. A run's own list comes from `--list-outputs`
 ([running.md](running.md#memory-and-long-runs)).
 
+Grids of a part of a box (`--grid-window`, `--region`, `--partition-index`) or of a box given with `--box` have
+`<output root>.extent.json` beside them: that box in Mpc, the window, and whether the grids are the whole periodic box.
+The `lamina` tools place a region's grids by it and refuse a window's (`lamina voids` takes one with `--region`, the
+window in Mpc); those that need the whole periodic box refuse both. A later run of the whole box under the same name
+deletes it.
+
 ## PS-DTFE's extra files
 
 | File | Holds |
@@ -59,7 +68,9 @@ and 1/4 particle spacing, 41%, 28% and 20% of the cells were above 1 but 10.8%, 
 z = 2, where the folds are thinner than a cell, that share still grew from 2.0% to 2.5%. The mean of the count over the
 box does not depend on the cells at all (1.084 there with all three), so use it to compare grids or redshifts.
 `./lamina convergence <output> --pair <other output>` writes both shares for the box and inside each void, for two
-PS-DTFE outputs of one snapshot (such as Delaunay against curved cells), beside the matched voids' sizes and shapes.
+PS-DTFE outputs of one snapshot (such as Delaunay against curved cells), beside the matched voids' sizes and shapes, and
+`./lamina slices <output> --fields streams` for the box and its middle slices (`streams_multi`, 2 or more, and
+`streams_touched`, above 1).
 
 `--ps-no-stream-average` and `--ps-no-mass-flux` leave the face gradient's extra grids out and lower the run's
 memory peak (in a periodic box the mean-flow grids stay the same to the byte). `--ps-no-diagnostics` leaves out
@@ -92,7 +103,7 @@ grids* on the Grids tab, `MEAN_FIELD_EXTRA`, or `--extra`; `--no-defaults` leave
 | `potential` | `.a_phi` | φ in (km/s)², from ∇²φ = 3/2 Ω_m H₀² δ / a | 1 |
 | `acceleration` | `.a_accel` | −∇φ | 3 |
 | `tidal` | `.a_tidal` | the tidal tensor ∂ᵢ∂ⱼ∇⁻²δ, whose trace is δ | 6 |
-| `velocity_linear` | `.a_velLin` | the velocity of linear theory, −aHf∇∇⁻²δ, in km/s | 3 |
+| `velocity_linear` | `.a_velLin` | the velocity of linear theory, −aHf∇∇⁻²δ with f = dlnD/dlna, in km/s | 3 |
 | `density_gradient` | `.a_denGrad` | ∇δ in 1/Mpc | 3 |
 | `momentum` | `.a_momentum` | ρ/ρ̄ v | 3 |
 | `qcriterion` | `.a_velQ` | (\|Ω\|² − \|S\|²)/2 of the velocity gradient | 1 |
@@ -106,7 +117,9 @@ grids* on the Grids tab, `MEAN_FIELD_EXTRA`, or `--extra`; `--no-defaults` leave
 Each field is its own grid in the run's precision. The Q-criterion and the helicity come from the run's own `.a_velGrad`
 where that is the gradient of the mean velocity, else from the velocity's spectral derivative. A run whose Exact deposit
 is on the CPU writes the momentum and the density gradient itself, as exact cell averages
-(`--field momentum_a densityGradient_a`; PS-DTFE's density gradient needs the face gradient).
+(`--field momentum_a densityGradient_a`; PS-DTFE's density gradient needs the face gradient). The potential, the
+acceleration and the linear velocity are made again when the command is run and the snapshot's cosmology is no longer the
+one they were made with.
 
 ## Copies for Explore
 
@@ -125,8 +138,9 @@ is unchanged.
 Each output keeps one record of how its parts were made, `<output root>.manifest.json`, with a section per part:
 
 - `run`: written by the drivers after a run that finished and wrote every file its plan names (`--list-outputs`):
-  the program and its size and time, the run's arguments, the size and time of each file it read (the snapshot, the
-  initial positions, a points file) and of each file it wrote. A later step can see from it whether the run's grids
+  the program and its size and time, the run's arguments, how it made the velocity gradient (`face`, `per-tet` or `none`),
+  the size and time of each file it read (the snapshot, the initial positions, a points file) and of each file it
+  wrote. A later step can see from it whether the run's grids
   are still the ones that run wrote (`./lamina manifest check-run -- <command>`), and the drivers do not run a
   snapshot again while it holds for the command they would run ([tng.md](tng.md#run-logs)).
 - `meanfield`: the mean-field grids and the velocity (and density) grid they were made from.
@@ -198,8 +212,10 @@ stacked shell profile around them, and the planes through the maxima it draws.
 divergence against the contrast, the linear regime's Pearson coefficient and residual spread, linear theory's slope,
 the scatter sample (seeded per snapshot) and the middle planes of the contrast, the divergence and the residual.
 The linear theory in the `lamina` tables (veldiv, spectrum, profiles, environment, population) takes Omega_m,
-Omega_Lambda and h from the snapshot header (`Omega0`, `OmegaLambda`, `HubbleParam`; Planck 2015 for what it lacks)
-and records them (`omega_m`, `omega_lambda`, `hubble_h`, `cosmology` = header, planck2015 or header+planck2015).
+Omega_Lambda and h from the header of the merged snapshot beside the grids, else of the snapshot they were made from
+(`Omega0`, `OmegaLambda`, `HubbleParam`). What the header lacks comes from the run's `twin.json` or `zoom.json`, else it
+is Planck 2015's, with a line in the terminal. The table records them (`omega_m`, `omega_lambda`, `hubble_h`) and where
+they came from (`cosmology` = header, twin.json, zoom.json, planck2015, or header+ one of the last three).
 `plot_pk_compare` draws `./lamina spectrum`: P(k) with the cell window divided out (`P`; `P_raw` as measured),
 linear theory and Halofit (Takahashi et al. 2012), each also averaged over the modes of every bin.
 `plot_shear_triaxial` draws `./lamina shear`: the three middle slices' maps and the statistics over every cell of

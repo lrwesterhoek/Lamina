@@ -444,6 +444,9 @@ OutputInput find_output(const std::string& path_in, const InputOverrides& ov) {
 
     std::optional<json::value> side = read_json(in.root + ".gui.json");
     const json::object* so = side && side->is_object() ? &side->as_object() : nullptr;
+    const std::optional<GridExtent> part = grid_extent(in.root);
+    const char* const no_window = "a --grid-window output: its voids are not supported yet";
+    if (part && part->window && !ov.region) fail(no_window);
     int dim = ov.dim.value_or(0);
     if (!dim && so && so->contains("dim")) dim = int(num(so->at("dim")));
     in.bytes = 0;
@@ -484,7 +487,17 @@ OutputInput find_output(const std::string& path_in, const InputOverrides& ov) {
         }
         if (so->contains("periodic") && so->at("periodic").is_bool()) periodic = so->at("periodic").as_bool();
         if (so->contains("window") && !nums(so->if_contains("window")).empty())
-            fail("a --grid-window output: its voids are not supported yet");
+            fail(no_window);
+    }
+    // what the program itself wrote down holds over the settings beside it, which may be an earlier run's; where the two
+    // agree on the box it is the settings' (in double precision, the program's edges in single)
+    double close = 0;
+    if (part && part->box_mpc.size() == size_t(2 * in.dim)) {
+        bool same = lohi.size() == part->box_mpc.size();
+        for (const double v : part->box_mpc) close = std::max(close, 1e-6 * std::fabs(v));
+        for (size_t i = 0; same && i < lohi.size(); i++) same = std::fabs(lohi[i] - part->box_mpc[i]) <= close;
+        if (!same) lohi = part->box_mpc;
+        periodic = part->periodic;
     }
     const std::string combined = first_combined(dir);
     if (!combined.empty() && !hdf5_readable(combined))
@@ -531,7 +544,7 @@ OutputInput find_output(const std::string& path_in, const InputOverrides& ov) {
         for (int a = 0; a < in.dim; a++) {
             const double len = lohi[size_t(2 * a + 1)] - lohi[size_t(2 * a)];
             if (!(len > 0)) fail("the box is empty along an axis");
-            if (std::fabs(len - len0) > 1e-9 * len0) fail("the grid's cells are not cubes (the box is not a cube): voids need cubic cells");
+            if (std::fabs(len - len0) > 1e-9 * len0 + close) fail("the grid's cells are not cubes (the box is not a cube): voids need cubic cells");
             in.frame.lo_mpc[size_t(a)] = lohi[size_t(2 * a)];
         }
         in.frame.cell_mpc = len0 / double(in.n);

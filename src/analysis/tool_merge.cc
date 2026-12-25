@@ -29,6 +29,7 @@
 
 #include "cli.h"
 #include "h5util.h"
+#include "manifest.h"
 #include "tools.h"
 #include "util.h"
 #include "../gb_units.h"
@@ -258,7 +259,7 @@ void delete_chunks(const std::vector<std::string>& files, bool verified, const s
 
 // ------------------------------------------------------------------ chunk files
 // Chunk files sorted by their trailing index (the concatenation order); a name whose index is not a number is no chunk.
-std::vector<std::string> sorted_chunks(const std::string& dir, const std::string& prefix) {
+std::vector<std::string> sorted_chunks(const std::string& dir, const std::string& prefix, std::vector<long long>* numbers = nullptr) {
     std::vector<std::pair<long long, std::string>> found;
     std::error_code ec;
     std::vector<std::string> names;
@@ -277,6 +278,8 @@ std::vector<std::string> sorted_chunks(const std::string& dir, const std::string
     std::stable_sort(found.begin(), found.end(), [](const auto& a, const auto& b) { return a.first < b.first; });
     std::vector<std::string> out;
     for (auto& f : found) out.push_back(f.second);
+    if (numbers)
+        for (auto& f : found) numbers->push_back(f.first);
     return out;
 }
 
@@ -498,6 +501,14 @@ Rows chunk_rows(const std::vector<std::string>& input, const std::map<std::strin
     return rows;
 }
 
+// a type whose particles the header counts and a merged snapshot does not carry
+std::string not_carried(int64_t n, size_t type) {
+    return "the chunks hold " + std::to_string(n) + " particles of PartType" + std::to_string(type) +
+           ", which a merged snapshot does not carry";
+}
+
+const std::string kDropAnyway = "--verify --delete-chunks --drop-other-types deletes them with these particles.";
+
 hsize_t chunk_particles(hid_t f, const std::string& g) {
     h5::Id d = h5::open_dataset(f, g + "/ParticleIDs");
     return h5::shape_of(d).rows();
@@ -654,7 +665,7 @@ WriteResult write_snapshot(const std::string& output, const std::vector<std::str
 }
 
 bool merge_snapshot_body(const std::string& s, const std::string& dir, const std::string& output, int num_subfiles,
-                         double h, bool del) {
+                         double h, bool del, bool drop_types, bool& kept) {
     const std::string partial = partial_of(output);
     const Chunks c = snapshot_chunks(s, dir, num_subfiles);
     if (c.found.empty() && fs::exists(output)) {
@@ -710,18 +721,28 @@ bool merge_snapshot_body(const std::string& s, const std::string& dir, const std
     if (!put(partial, output)) return false;
     say("Saved to: " + output);
     say("  Physical box size: " + f2(box_phys, 2) + " kpc");
-    if (del) delete_chunks(c.input, verified, "snapshot");
+    if (!del) return true;
+    bool others = false;
+    for (size_t t = 0; t < r.expected.size(); t++)
+        if (r.expected[t] && !r.types.count(int(t))) {
+            say("  " + not_carried(r.expected[t], t));
+            others = true;
+        }
+    kept = others && !drop_types;
+    if (kept) say("  NOT deleting the chunks of snapshot " + s + ": " + kDropAnyway);
+    else delete_chunks(c.input, verified, "snapshot");
     return true;
 }
 
-bool merge_snapshot(int snap, int num_subfiles, const std::string& base, double h, bool del) {
+// kept: merged, but its chunks stay (they hold particles that the merged file does not)
+bool merge_snapshot(int snap, int num_subfiles, const std::string& base, double h, bool del, bool drop_types, bool& kept) {
     const std::string s = snap3(snap), dir = join(base, "snapdir_" + s), output = join(dir, "combined_" + s + ".hdf5");
     say("\n" + kBar);
     say("Processing snapshot " + s);
     say("Directory: " + dir);
     bool ok = false;
     try {
-        ok = merge_snapshot_body(s, dir, output, num_subfiles, h, del);
+        ok = merge_snapshot_body(s, dir, output, num_subfiles, h, del, drop_types, kept);
     } catch (const ChunkError& e) {
         say("\n" + std::string(e.what()));
         ok = false;
@@ -788,6 +809,43 @@ void copy_laid_out(hid_t src_group, const std::string& name, hid_t dst_group) {
         h5::write_rows(d, i, m, t, buf.data());
     }
     if (!d.close()) throw h5::Error("Unable to close dataset " + name + ": " + h5::error_text());
+}
+
+// The run records beside a merged file that grew ('was': its stamp before) with its size now: the particles that their
+// runs read are the same. The outputs whose record could not be written.
+std::vector<std::string> grown_input(const std::string& dir, const std::string& file, const FileStamp& was) {
+    std::vector<std::string> failed, records;
+    const std::string sfx = ".manifest.json";
+    const FileStamp now = file_stamp(file);
+    std::error_code ec;
+    for (const auto& e : fs::directory_iterator(dir, ec))
+        if (const std::string n = e.path().generic_string(); ends_with(n, sfx)) records.push_back(n.substr(0, n.size() - sfx.size()));
+    for (const auto& root : records) {
+        auto grown = [&](json::object& m) {
+            bool any = false;
+            json::value* run = m.if_contains("run");
+            json::value* in = run && run->is_object() ? run->as_object().if_contains("inputs") : nullptr;
+            if (!in || !in->is_object()) return false;
+            for (auto& kv : in->as_object()) {
+                json::object* o = kv.value().if_object();
+                if (!o || !o->contains("size") || !o->contains("mtime_ns") || json_int(o->at("size")) != was.size ||
+                    json_int(o->at("mtime_ns")) != was.mtime_ns || name_of(std::string(kv.key())) != name_of(file))
+                    continue;
+                (*o)["size"] = now.size;
+                (*o)["mtime_ns"] = now.mtime_ns;
+                any = true;
+            }
+            return any;
+        };
+        try {
+            json::object m = read_manifest(root).value_or(json::object{});
+            if (grown(m)) update_manifest(root, [&](json::object& o) { grown(o); });
+        } catch (const std::exception&) {
+            failed.push_back(name_of(root));
+        }
+    }
+    std::sort(failed.begin(), failed.end());
+    return failed;
 }
 
 // add_fields' answer: true (the file carries them all), false, or none (no chunk left and nothing to add from)
@@ -1021,9 +1079,12 @@ std::optional<bool> add_fields_body(const std::string& s, const std::string& dir
     set_file_times(partial, at_ns, mt_ns);   // before the name: never a new time on show
     if (!put(partial, output)) return false;
     say("\n  Added to: " + output);
+    const auto unmarked = grown_input(dir, output, {int64_t(stamp.st_size), mt_ns});
     say("  Positions, velocities and IDs are the file's own, bit for bit, and it keeps its time stamp: the grids built "
         "from it stay current.\n  The file is larger now: the programs' cached tessellations of this snapshot are "
         "built anew once (the old ones can be deleted), and a killed run of it can no longer --resume.");
+    if (!unmarked.empty())
+        say("  WARNING: the run record of " + join_list(unmarked, ", ") + " could not be changed: the next run makes these grids again.");
     return true;
 }
 
@@ -1053,7 +1114,7 @@ struct VerifyResult {
     std::vector<std::string> chunks;
 };
 
-VerifyResult verify_body(const std::string& s, const std::string& dir, const std::string& output, int num_subfiles) {
+VerifyResult verify_body(const std::string& s, const std::string& dir, const std::string& output, int num_subfiles, bool drop_types) {
     VerifyResult vr;
     if (!fs::exists(output)) {
         say("  Problem: there is no " + name_of(output) + " to compare.");
@@ -1128,10 +1189,10 @@ VerifyResult verify_body(const std::string& s, const std::string& dir, const std
     const auto high = first.i.count("NumPart_Total_HighWord") ? first.i["NumPart_Total_HighWord"] : std::vector<int64_t>{};
     std::vector<int64_t> promised;
     for (size_t t = 0; t < low.size(); t++) promised.push_back(low[t] + (t < high.size() ? high[t] << 32 : 0));
+    std::vector<std::string> others;
     for (size_t t = 0; t < promised.size(); t++)
-        if (promised[t] && !is_info_group("PartType" + std::to_string(t)))
-            problems.push_back("the chunks hold " + std::to_string(promised[t]) + " particles of PartType" +
-                               std::to_string(t) + ", which a merged snapshot does not carry");
+        if (promised[t] && !is_info_group("PartType" + std::to_string(t))) others.push_back(not_carried(promised[t], t));
+    if (!drop_types) problems.insert(problems.end(), others.begin(), others.end());
     std::map<std::string, Extras> extras;
     std::map<std::string, int64_t> at;
     for (const auto& gi : datasets_info()) {
@@ -1245,22 +1306,23 @@ VerifyResult verify_body(const std::string& s, const std::string& dir, const std
     } else {
         std::vector<std::string> parts;
         for (const auto& [g, v] : carried) parts.push_back(g + ": " + std::to_string(at[g]) + " particles, " + join_list(v, ", "));
-        say("\n  VERIFIED: " + name_of(output) + " holds everything its " + n_chunks + " chunks do, in their order (" +
-            join_list(parts, "; ") + "); positions in the file's precision.");
+        say("\n  VERIFIED: " + name_of(output) + " holds everything " + (others.empty() ? "" : "else ") + "its " + n_chunks +
+            " chunks do, in their order (" + join_list(parts, "; ") + "); positions in the file's precision.");
+        for (const auto& o : others) say("  " + o);
     }
     vr.same = problems.empty();
     return vr;
 }
 
 // 'same', 'no chunks', or what did not come out, in the words of the run's summary
-std::string verify_snapshot(int snap, int num_subfiles, const std::string& base, bool del) {
+std::string verify_snapshot(int snap, int num_subfiles, const std::string& base, bool del, bool drop_types) {
     const std::string s = snap3(snap), dir = join(base, "snapdir_" + s), output = join(dir, "combined_" + s + ".hdf5");
     say("\n" + kBar);
     say("Comparing snapshot " + s + " with its chunks");
     say("Directory: " + dir);
     VerifyResult vr;
     try {
-        vr = verify_body(s, dir, output, num_subfiles);
+        vr = verify_body(s, dir, output, num_subfiles, drop_types);
     } catch (const ChunkError& e) {
         chunk_problem(e, name_of(output));
         vr.same = false;
@@ -1541,6 +1603,17 @@ double find_h(const std::string& base, double fallback) {
     return fallback;
 }
 
+// the rows of a merged tree file; 0 when there is none that can be read
+int64_t tree_rows(const std::string& path) {
+    try {
+        h5::Id f = h5::open_file(path);
+        h5::Id d = h5::open_dataset(f, "SubhaloID");
+        return int64_t(h5::shape_of(d).rows());
+    } catch (const h5::Error&) {
+        return 0;
+    }
+}
+
 bool merge_trees(const std::string& base, bool del, double h_fallback) {
     const std::vector<std::string> cands = {join(base, "Merger Trees"), join(join(join(base, "postprocessing"), "trees"),
                                                                               "SubLink")};
@@ -1563,12 +1636,28 @@ bool merge_trees(const std::string& base, bool del, double h_fallback) {
         say(kBar);
         return false;
     }
-    const auto chunks = sorted_chunks(tree_dir, "tree_extended.");
+    std::vector<long long> numbers;
+    const auto chunks = sorted_chunks(tree_dir, "tree_extended.", &numbers);
     const std::string output = join(tree_dir, "combined_tree_extended.hdf5");
     const double h = find_h(base, h_fallback);
     say("Merging SubLink trees: " + std::to_string(chunks.size()) + " chunk(s) in " + tree_dir + " (h = " +
         py_float_repr(h) + ")");
-    // the tree chunks carry no count of themselves: an unreadable one is caught, a missing one is not
+    // the tree chunks carry no count of themselves: a gap in their numbers is caught, or a merged file with more rows; a last
+    // one that never came is not
+    std::vector<std::string> gaps;
+    size_t at = 0;
+    for (long long k = 0; k < numbers.back() && gaps.size() < 12; k++)
+        if (numbers[at] == k) at++;
+        else gaps.push_back(std::to_string(k));
+    if (!gaps.empty()) {
+        if (size_t(numbers.back()) + 1 > numbers.size() + gaps.size()) gaps.push_back("...");
+        say("\nProblem: tree chunk(s) " + join_list(gaps, ", ") + " missing: the last one there is " + std::to_string(numbers.back()) +
+            ".\n  Nothing was merged and no chunk was deleted. " +
+            (fs::exists(output) ? name_of(output) + " is there and stays as it is."
+                                : std::string("Run the download again (it fetches what is missing).")));
+        say(kBar);
+        return false;
+    }
     const std::string partial = partial_of(output);
     int64_t expected = 0;
     std::map<std::string, int64_t> written;
@@ -1579,6 +1668,14 @@ bool merge_trees(const std::string& base, bool del, double h_fallback) {
                 h5::Id d = h5::open_dataset(f, "SubhaloID");
                 return int64_t(h5::shape_of(d).rows());
             });
+        }
+        if (const int64_t have = tree_rows(output); have > expected) {
+            unlink_partial(partial);
+            say("\nProblem: the " + name_of(output) + " there holds " + std::to_string(have) + " tree rows, the " +
+                std::to_string(chunks.size()) + " chunk(s) " + std::to_string(expected) + ": not every chunk is there.\n"
+                "  Nothing was changed, no chunk was deleted.");
+            say(kBar);
+            return false;
         }
         h5::Id fo = on_disk([&] { return h5::create_file(partial); });
         {
@@ -1758,7 +1855,7 @@ int run_merge(int argc, char** argv) {
     int num_subfiles = 0;
     double hubble = kHValue;
     bool snapshots_too = false, groupcats = false, trees = false, ics = false, add_fields = false, verify = false,
-         del = false;
+         del = false, drop_types = false;
     po::options_description opts(
         "lamina merge -d DIR [options]\n\n"
         "Merge the downloaded chunks of a simulation into one combined_NNN.hdf5 per snapshot, without h, so that the chunks "
@@ -1777,7 +1874,9 @@ int run_merge(int argc, char** argv) {
                                                      "the chunks must still be there")
         ("verify", po::bool_switch(&verify), "snapshots: only compare each combined file with its chunks; exit 1 when one "
                                              "differs")
-        ("delete-chunks", po::bool_switch(&del), "delete the chunk files after a merge or comparison that found every particle");
+        ("delete-chunks", po::bool_switch(&del), "delete the chunk files after a merge or comparison that found every particle; "
+                                                 "a snapshot's stay when they hold gas, stars or black holes, which are not merged")
+        ("drop-other-types", po::bool_switch(&drop_types), "with --delete-chunks: delete them all the same, with these particles");
     po::options_description all;
     all.add(opts);
     po::positional_options_description pos;
@@ -1798,6 +1897,10 @@ int run_merge(int argc, char** argv) {
                      "/ --ics" << std::endl;
         return 2;
     }
+    if (drop_types && !del) {
+        std::cerr << "lamina merge: error: --drop-other-types goes with --delete-chunks" << std::endl;
+        return 2;
+    }
     const bool do_snapshots = !other_modes || snapshots_too;
     h5::quiet();
     install_signals();
@@ -1816,7 +1919,7 @@ int run_merge(int argc, char** argv) {
             } else if (!*added) {
                 not_done.push_back("not added: the other particle fields of snapshot " + snap3(n));
             } else if (verify || del) {   // a chunk is deleted only after the comparison
-                const std::string status = verify_snapshot(n, num_subfiles, data_dir, del);
+                const std::string status = verify_snapshot(n, num_subfiles, data_dir, del, drop_types);
                 if (status == "no chunks") uncompared.push_back(snap3(n));
                 else if (status != "same") not_done.push_back(status + ": snapshot " + snap3(n));
             }
@@ -1839,7 +1942,9 @@ int run_merge(int argc, char** argv) {
                     continue;
                 }
             }
-            if (!merge_snapshot(n, num_subfiles, data_dir, h, del)) failed.push_back("snapshot " + snap3(n));
+            bool kept = false;
+            if (!merge_snapshot(n, num_subfiles, data_dir, h, del, drop_types, kept)) failed.push_back("snapshot " + snap3(n));
+            else if (kept) not_done.push_back("merged, its chunks not deleted: snapshot " + snap3(n));
         }
     }
     if (groupcats)

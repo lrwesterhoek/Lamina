@@ -115,6 +115,10 @@ PY
 
 ALL_A=(density_a velocity_a divergence_a shear_a vorticity_a gradient_a)
 
+echo ">> a part of the box: what covers it is noted beside the grids"
+case_ dtfe_region "${DTFE_BIN}" --field density_a velocity_a --region 0.25 0.75 0.25 0.75 0.25 0.75
+case_ dtfe_box "${DTFE_BIN}" --field density_a velocity_a --box 0 "${BOX}" 0 "${BOX}" 0 "${BOX}"
+
 echo ">> PS-DTFE"
 case_ ps_driver_default "${PS_BIN}" --field "${ALL_A[@]}" --ps-no-stream-average
 case_ ps_twins_all "${PS_BIN}" --field "${ALL_A[@]}"

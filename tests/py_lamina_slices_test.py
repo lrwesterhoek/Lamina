@@ -364,16 +364,28 @@ def t_ps_raw_fields():
     for attr, want in (("density_min", dens.min()), ("density_max", dens.max()), ("density_mean", dens.mean()),
                        ("streams_max", streams.max()), ("streams_mean", streams.mean()), ("velMag_mean", vmag.mean())):
         assert abs(t["@" + attr] - float(want)) <= tol * abs(float(want)), (attr, t["@" + attr], float(want))
-    assert abs(t["@streams_multi_percent"] - 100 * np.mean(streams > 1 + 1e-3)) < 1e-9 + 100.0 / n ** 3
-    for k in (0, 1, 2):
-        sl = extract_2d_slice(streams, k)
-        assert abs(t[f"@streams_slice_max_{k}"] - float(sl.max())) <= tol * float(sl.max())
+    # the shares of the volume and of each slice: 2 streams or more, and touched by a fold at all (lamina convergence's two)
+    for end, of in (("", streams), *((f"_{k}", extract_2d_slice(streams, k)) for k in (0, 1, 2))):
+        pre = "streams_slice" if end else "streams"
+        multi, touched = np.mean(of >= 2), np.mean(of > 1 + 1e-3)
+        assert 0 < multi < touched, (multi, touched)
+        assert abs(t[f"@{pre}_multi{end}"] - multi) <= 1.0 / of.size and abs(t[f"@{pre}_touched{end}"] - touched) <= 1.0 / of.size, (end, multi, touched)
+        if end:
+            assert abs(t[f"@streams_slice_max{end}"] - float(of.max())) <= tol * float(of.max())
+    assert "@streams_multi_percent" not in t
+    said = subprocess.run([str(LAMINA), "slices", str(d), "-o", str(TMP / "said.h5"), "--estimator", "ps", "--smooth", repr(sm), "--fields", "streams"],
+                          capture_output=True, text=True, timeout=300).stderr
+    assert f"multi-stream (2 or more) {100 * t['@streams_multi']:.4g}% of the volume, touched by a fold {100 * t['@streams_touched']:.4g}%" in said, said
     p = subprocess.run([sys.executable, str(REPO / "python/plot/plot_PS_DTFE.py"), "--sim", "TNG50-4-Dark",
                         "--data-root", str(data), "--snap", "67", "--estimator", "ps", "--smooth", repr(sm)],
                        capture_output=True, text=True, timeout=300, cwd=REPO,
                        env={**os.environ, "LAMINA_FIGURES_ROOT": str(TMP / "psfig")})
     assert p.returncode == 0, p.stdout[-2000:] + p.stderr[-2000:]
-    assert f"{t['@streams_multi_percent']:.2f}% multi-stream" in p.stdout, p.stdout[-1500:]
+    for of, pre, end in (("volume", "streams", ""), ("slice", "streams_slice", "_0")):
+        shares = f"{100 * t[f'@{pre}_multi{end}']:.2f}% of the {of} multi-stream (2 or more), {100 * t[f'@{pre}_touched{end}']:.2f}% touched by a fold"
+        assert shares in p.stdout, (shares, p.stdout[-1500:])
+    from dtfelib import fieldmaps                   # a table of an older lamina: its one share by what it was
+    assert fieldmaps._shares({"@streams_multi_percent": 33.97}, "streams", "volume") == "33.97% of the volume touched by a fold"
     pngs = sorted((TMP / "psfig").rglob("*.png"))
     assert len(pngs) == 15 and {q.parents[1] for q in pngs} == {TMP / "psfig/TNG50-4-Dark/ps/slices/snapshot_067_z0.50"}, pngs
 

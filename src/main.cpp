@@ -254,10 +254,19 @@ try
             throwError( "'--interlace' without '--periodic' needs a '--region' or '--region-mpc' at least half a cell "
                         "inside the data box: the second pass grids that region moved by half a cell." );
 #endif
-        if ( !userOptions.periodic )
+        // the Fourier average takes the grid as periodic: a region that is not the whole box is a cut-out
+        bool cutOut = false;
+        for (int d = 0; d < NO_DIM and userOptions.regionOn; ++d)
+        {
+            Box &box = userOptions.boxCoordinates, &r = userOptions.region;
+            Real const length = userOptions.regionMpcOn ? box[2*d+1] - box[2*d] : Real(1.);
+            cutOut = cutOut or r[2*d+1] - r[2*d] < Real(0.999) * length;
+        }
+        if ( cutOut or !userOptions.periodic )
         {
             MESSAGE::Warning warning( userOptions.verboseLevel );
-            warning << "Interlacing is designed for periodic boundary conditions. Results may be unreliable for non-periodic data." << MESSAGE::EndWarning;
+            warning << "'--interlace' averages the grid as that of a periodic box, and a cut-out region is none: its density is off, most "
+                    << "near the region's faces. Interlace the whole box ('--periodic') and cut the region out of its grid." << MESSAGE::EndWarning;
         }
 
         // DTFE clears the particles, so keep a copy for the second (offset) pass
@@ -350,9 +359,13 @@ try
             outputStageBegin( userOptions.outputFilename );
             writeOutputData( uQuantities, aQuantities, userOptions );
         }
+        writeExtent( userOptions );
         exitStatus = outputStageCommit();   // 3: the outputs are in the rescue folder
         if ( exitStatus == 0 )
+        {
+            dropExtent( userOptions );
             runProgressFinish();
+        }
         else
         {
             runProgressPhase( "rescued" );

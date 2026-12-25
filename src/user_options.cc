@@ -80,7 +80,7 @@ User_options::User_options()
     regionOn = false;
     regionMpcOn = false;
     psWindowOn = false;
-    for (int d = 0; d < NO_DIM; ++d) { psWindowLo[d] = 0; psWindowDims[d] = 0; }
+    for (int d = 0; d < NO_DIM; ++d) { psWindowLo[d] = 0; psWindowDims[d] = 0; partLo[d] = 0; partDims[d] = 0; }
     psWindowCropOn = false;
     for (int d = 0; d < NO_DIM; ++d) { psWindowCropLo[d] = 0; psWindowCropDims[d] = 0; }
 
@@ -334,7 +334,8 @@ void User_options::addOptions(po::options_description &allOptions,
                     "vy vz (float32). Made on the CPU and held in memory: use '--grid-window' or a modest grid.")
             ("ps-vertex-mass", po::bool_switch(&(this->psVertexMass)), "the tetrahedra take their mass from their particles, mass / (tetrahedra at the particle) from "
                     "each of the four, instead of the mean density times their initial volume. For initial positions "
-                    "that are perturbed already, such as TNG's at z = 127. The total mass is exact.")
+                    "that are perturbed already, such as TNG's at z = 127. The total mass is exact. Without "
+                    "'--periodic' the mean density is that mass over the initial volume of the tetrahedra.")
 #endif
             ("padding", po::value< std::vector<Real> >()->multitoken(),
                     "the margin tessellated around the region: one number, in mean particle spacings, or six, as fractions of "
@@ -348,11 +349,16 @@ void User_options::addOptions(po::options_description &allOptions,
             ("padding-mpc", po::value< std::vector<Real> >()->multitoken(), "as the six numbers of '--padding', in Mpc.")
             ("output-format,o", po::value< int >(&(this->outputFileType)), "the format of the output files: 101 binary (the default), 100 binary with a header that "
                     "describes it, 111 text; 112, 113 and 114 text with the grid index, the sampling position or the "
-                    "redshift-cone position before each value.")
+                    "redshift-cone position before each value."
+#ifdef PHASE_SPACE
+                    " With '--grid-window' the index counts from the window's first cell."
+#endif
+                    )
             ("reader-options", po::value< std::vector<std::string> >( &(this->additionalOptions) )->multitoken(), "strings for the input readers: the columns of the custom binary reader, or the HI fraction files "
                     "of input format 106.")
             ("particle-fraction", po::value<Real>(&(this->randomSample)), "use a random part of the particles: 0.1 keeps 10%.")
-            ("poisson", po::value<size_t>(&(this->poisson)), "no input but n^3 random particles (n^2 in 2D) of equal mass in a box of size 1.")
+            ("poisson", po::value<size_t>(&(this->poisson)), "no snapshot but n^3 random particles (n^2 in 2D) of equal mass in a box of size 1: give the "
+                    "output name alone. Not in PS-DTFE, as they have no initial positions.")
             ("scalar-dataset", po::value<std::string>(&(this->scalarDataset)), "read '/PartTypeN/<NAME>', one value per particle such as 'Potential', as the scalar field "
                     "instead of the gas temperature (Gadget HDF5).")
             ;
@@ -362,8 +368,13 @@ void User_options::addOptions(po::options_description &allOptions,
     gridFieldOptions.add_options()
             ("grid,g", po::value< std::vector<size_t> >(&(this->gridSize))->multitoken(), "grid cells per axis: one number, or one per axis ('--grid 256 128 512').")
             ("field,f", po::value<std::vector<std::string> >()->multitoken(),
-                    "the fields, e.g. '--field density_a velocity_a'. With '_a' the average over each cell, without it the "
-                    "value at the cell centre:\n"
+                    "the fields, e.g. '--field density_a velocity_a'. With '_a' the average over each cell, without it "
+#ifdef PHASE_SPACE
+                    "one sample a cell of the same deposit, near the average ('--point-values' gives the values at the "
+                    "cell centres):\n"
+#else
+                    "the value at the cell centre:\n"
+#endif
                     "  density = \tthe density (the default is 'density_a').\n"
 #ifdef VELOCITY
                     "  velocity = \tthe velocity.\n"
@@ -386,7 +397,11 @@ void User_options::addOptions(po::options_description &allOptions,
                     "  scalarGradient = \tits gradient.\n"
 #endif
             )
-            ("mean-density", po::value<Real>(&averageDensity), "divide the density by this value instead of the mean density of the box.")
+            ("mean-density", po::value<Real>(&averageDensity), "divide the density by this value instead of the mean density of the box"
+#ifdef PHASE_SPACE
+                    " (the grid methods, or '--ps-vertex-mass' in a periodic box)"
+#endif
+                    ".")
             ("scalars-extensive", "the scalar fields are extensive quantities (only '--tsc' and '--sph' look at it).")
 #ifndef PHASE_SPACE
             ("approx-phase-space-density", "the approximate phase-space density rho * g in the scalar field, with g the DTFE density in "
@@ -574,10 +589,11 @@ void User_options::addOptions(po::options_description &allOptions,
             ("tsc", "triangular-shaped cloud instead of DTFE (density and velocity).")
             ("pcs", "piecewise cubic spline instead of DTFE (density and velocity).")
             ("sph", po::value<int>(&(this->SPH_neighbors)), "SPH with this many neighbours instead of DTFE (density, velocity and scalar).")
-            ("voronoi", "the density of the Voronoi cells, at the nearest grid cell, instead of DTFE (density only).")
+            ("voronoi", "Voronoi densities instead of DTFE: each grid cell takes the density of the particle nearest to its centre, its mass over the "
+                    "volume of its Voronoi cell (density only; not in PS-DTFE).")
             ("interlace", "average the density with that on a grid moved by half a cell, in Fourier space, against "
                     "aliasing. Needs '--periodic', or in standard DTFE a '--region' at least half a cell inside the "
-                    "data. The other fields are not interlaced.")
+                    "data; the density of such a cut-out is off near its faces. The other fields are not interlaced.")
             ;
 
 
@@ -759,7 +775,7 @@ void User_options::shortHelp( char *progName )
     gridFieldOptions.add_options()
             ("grid,g", po::value<std::string>(), "cells per axis: one number, or one per axis")
 #ifdef PHASE_SPACE
-            ("field,f", po::value<std::string>(), "density_a (the default), velocity_a, dispersion_a, gradient_a, divergence_a, shear_a, vorticity_a; without _a: at the cell centres")
+            ("field,f", po::value<std::string>(), "density_a (the default), velocity_a, dispersion_a, gradient_a, divergence_a, shear_a, vorticity_a; without _a: from one sample a cell")
 #else
             ("field,f", po::value<std::string>(), "density_a (the default), velocity_a, gradient_a, divergence_a, shear_a, vorticity_a; without _a: at the cell centres")
 #endif
@@ -797,7 +813,7 @@ void User_options::shortHelp( char *progName )
             ("tsc", "triangular-shaped cloud")
             ("pcs", "piecewise cubic spline")
             ("sph", po::value<std::string>(), "SPH with this many neighbours")
-            ("voronoi", "Voronoi densities at the nearest cell")
+            ("voronoi", "the Voronoi density of the nearest particle")
             ("interlace", "two grids half a cell apart, against aliasing")
             ;
     po::options_description helpOptions("Log and help");
@@ -896,7 +912,7 @@ void User_options::printOptions()
     else if ( this->NGP ) interpolationMethod = "NGP";
     else if ( this->TSC ) interpolationMethod = "TSC";
     else if ( this->PCS ) interpolationMethod = "PCS";
-    else if ( this->Voronoi ) interpolationMethod = "Voronoi (NGP)";
+    else if ( this->Voronoi ) interpolationMethod = "Voronoi, nearest particle";
     else if ( this->SPH )
     {
         char temp[100];
@@ -924,7 +940,7 @@ void User_options::printOptions()
             << "\t unaveraged field(s)    : " << uField << "\n"
             << "\t averaged field(s)      : " << aField << "\n"
             << "\t interpolation method   : " << interpolationMethod << "\n"
-            << "\t input data file        : " << this->inputFilename << "\n"
+            << "\t input data file        : " << ( poisson>0 ? "none, random particles" : this->inputFilename ) << "\n"
             << "\t input data file type   : " << this->inputFileType << " - " << inFileType << "\n"
             << "\t input data blocks      : " << MESSAGE::printElements( this->readParticleData, "  " ) << "\n"
             << "\t input particle species : " << MESSAGE::printElements( this->readParticleSpecies, "  " ) << "\n"
@@ -1228,7 +1244,8 @@ void User_options::printShortOptions()
     MESSAGE::Message message( MESSAGE::brief( verboseLevel ) );
     auto line = [&](std::string const &label, std::string const &text) { shortLine( message, label, text ); };
     message << "\n" << MESSAGE::cBold() << "RUNNING: " << this->programOptions << MESSAGE::cReset() << "\n\n";
-    line( "input", this->inputFilename );
+    line( "input", poisson>0 ? "no snapshot, " + std::to_string( NO_DIM==2? poisson*poisson : poisson*poisson*poisson ) + " random particles"
+                             : this->inputFilename );
     if ( this->psServe )
         line( "output", "point values on request (--serve)" );
     else
@@ -1248,7 +1265,7 @@ void User_options::printShortOptions()
     else if ( this->NGP ) method = "NGP";
     else if ( this->TSC ) method = "TSC";
     else if ( this->PCS ) method = "PCS";
-    else if ( this->Voronoi ) method = "Voronoi (NGP)";
+    else if ( this->Voronoi ) method = "Voronoi, nearest particle";
     else if ( this->SPH ) method = "SPH, " + std::to_string( this->SPH_neighbors ) + " neighbours";
     if ( not method.empty() ) line( "method", method );
     bool const aGradient = this->aField.velocity_gradient or this->aField.selectedVelocityDerivatives();
@@ -1355,11 +1372,18 @@ void User_options::checkFileNameOptions(char *argv[], bool getFileNames, po::opt
                                         po::variables_map &vm, MESSAGE::Message &showMessage)
 {
     bool const fullHelp = vm.count("full-help");
-    if ( not (vm.count("help") or fullHelp) and not vm.count("input-file") and getFileNames )
+    bool const random = vm.count("poisson");        // no snapshot is read: a name alone is the output's
+    if ( random and not vm.count("output-file") )
+        this->outputFilename = this->inputFilename;
+    if ( random )
+        this->inputFilename.clear();
+    bool const inputName = vm.count("input-file") or random;
+    bool const outputName = vm.count("output-file") or ( random and vm.count("input-file") );
+    if ( not (vm.count("help") or fullHelp) and not inputName and getFileNames )
         showMessage << "~~~ ERROR ~~~ No input file: give the snapshot first, then the output name. '--help' shows how.\n";
-    else if ( not (vm.count("help") or fullHelp) and not vm.count("output-file") and getFileNames )
-        showMessage << "~~~ ERROR ~~~ No output name: give one after the snapshot. '--help' shows how.\n";
-    if ( not (vm.count("help") or fullHelp) and (not vm.count("input-file") or not vm.count("output-file")) and getFileNames )
+    else if ( not (vm.count("help") or fullHelp) and not outputName and getFileNames )
+        showMessage << "~~~ ERROR ~~~ No output name: give one" << ( random ? "" : " after the snapshot" ) << ". '--help' shows how.\n";
+    if ( not (vm.count("help") or fullHelp) and (not inputName or not outputName) and getFileNames )
         exit( EXIT_FAILURE );
 
     if ( vm.count("help") )
@@ -1387,6 +1411,7 @@ static void checkConflictingOptions(po::variables_map &vm)
     conflicting_options(vm, "voronoi", "tsc");
     conflicting_options(vm, "voronoi", "pcs");
     conflicting_options(vm, "voronoi", "sph");
+    conflicting_options(vm, "voronoi", "redshift-cone");
     conflicting_options(vm, "region", "region-mpc");
     conflicting_options(vm, "padding", "padding-mpc");
 
@@ -2679,8 +2704,11 @@ void User_options::readAdditionalOptions(po::variables_map &vm)
     if ( vm.count("voronoi") )
     {
         this->Voronoi = true;
+#ifdef PHASE_SPACE
+        throwError( "'--voronoi' cannot be used in PS-DTFE, whose tessellation is that of the initial positions. The DTFE program takes it." );
+#endif
         // Voronoi uses the DTFE pipeline (needs triangulation) so keep DTFE=true, density-only
-        // output. The NGP assignment fills whichever density field was selected; if the user
+        // output. It fills whichever density field was selected; if the user
         // selected none, default to the unaveraged one. Every OTHER field must be rejected: the
         // Voronoi path returns before the DTFE interpolation, so a selected-but-unfilled field
         // would be written as a 0-byte file (single domain) or fail the '--partition' size check.
@@ -2688,7 +2716,7 @@ void User_options::readAdditionalOptions(po::variables_map &vm)
             this->uField.density = true;
         if ( this->uField.selectedVelocity() or this->uField.selectedScalar()
              or this->aField.selectedVelocity() or this->aField.selectedScalar() )
-            throwError( "'--voronoi' outputs the density only (it NGP-assigns the 1/Voronoi-volume vertex densities); drop the other fields from '--field'." );
+            throwError( "'--voronoi' outputs the density only; drop the other fields from '--field'." );
     }
     if ( vm.count("interlace") )
         this->interlace = true;
@@ -2701,6 +2729,17 @@ void User_options::readAdditionalOptions(po::variables_map &vm)
         if ( this->psResume )
             throwError( "'--resume' cannot be combined with '--interlace': an interlaced run (two passes, the second on "
                         "a half-cell-shifted grid) writes no checkpoint. Run it without '--resume'." );
+        if ( this->psWindowOn )
+            throwError( "'--grid-window' cannot be combined with '--interlace': its Fourier average needs the whole "
+                        "periodic grid. Interlace the whole grid and cut the window out of it." );
+        if ( vm.count("partition-index") )
+            throwError( "'--partition-index' cannot be combined with '--interlace': its Fourier average needs the whole "
+                        "periodic grid. Interlace with '--partition' alone, which makes the whole grid." );
+#ifdef PHASE_SPACE
+        if ( this->psCellStreams != 0 )
+            throwError( "'--ps-cell-streams' cannot be combined with '--interlace': the second pass, on a half-cell-shifted "
+                        "grid, would write its streams over the first's. Make the streams in a run of their own." );
+#endif
         this->psNoCheckpoint = true;
     }
     if ( vm.count("mpc-unit") )
@@ -2721,7 +2760,13 @@ void User_options::readAdditionalOptions(po::variables_map &vm)
     if ( vm.count("particle-fraction") )
         intervalCheck( randomSample, Real(0.), Real(1.), "value of option '--particle-fraction'" );
     if ( vm.count("poisson") )
+    {
+#ifdef PHASE_SPACE
+        throwError( "'--poisson' cannot be used in PS-DTFE: random particles have no initial positions. The DTFE program takes it." );
+#else
         lowerBoundCheck( poisson, size_t(1), "value of option '--poisson'" );
+#endif
+    }
 #ifdef REDSHIFT_SPACE
     if ( vm.count("redshiftSpace") )
     {
@@ -3008,6 +3053,25 @@ void User_options::readOptions(int argc, char *argv[], bool getFileNames, bool s
     // check to see that there is at least one task selected
     if ( not (this->uField.selected() or this->uField.triangulation or this->aField.selected() or this->aField.triangulation) )
         throwError( "No valid field interpolation quantities were selected for the computation. The program cannot continue since it does not compute anything." );
+    // (a block that is left out reads as zeros)
+    if ( ( this->inputFileType == 101 or this->inputFileType == 105 or this->inputFileType == 106 ) and this->poisson == 0
+         and not this->readParticleData[2] and this->needsVelocities() )
+    {
+        int blocks = 4;
+        for (size_t i=0; i<this->readParticleData.size(); ++i)
+            if ( i != 3 or this->scalarDataset.empty() ) blocks += this->readParticleData[i] << i;   // (3: that option's own)
+        throwError( "This run needs the snapshot's velocities, which the second value of '--input-format' leaves out: give '",
+                    this->inputFileType, " ", blocks, "'." );
+    }
+#ifdef PHASE_SPACE
+    // each tetrahedron's mass is the mean density times its volume, so the given value cancels; '--ps-vertex-mass' takes the
+    // particles' own (a box that is not periodic is normalized to its own mean, dtfe/ps_partition_setup.cc)
+    if ( vm.count("mean-density") and this->DTFE
+         and ( not this->psVertexMass or not this->periodicInput or this->psElements != "delaunay" ) )
+        throwError( "'--mean-density' has no effect on the phase-space sheet, whose density is in units of the box's own mean: "
+                    "it goes with '--ps-vertex-mass' in a periodic box (without '--ps-elements'), or with "
+                    "'--ngp', '--cic', '--tsc', '--pcs' or '--sph'." );
+#endif
 
 #ifndef PHASE_SPACE
     // the sweep on the CPU is faster than partition by partition on the GPU: it goes before a GPU that nobody asked for
@@ -3283,12 +3347,13 @@ void User_options::computePsWindow()
 void User_options::outputGridSize(size_t out[NO_DIM]) const
 {
     for (int d = 0; d < NO_DIM; ++d)
-        out[d] = (this->psWindowOn and this->psWindowDims[d] > 0) ? this->psWindowDims[d] : this->gridSize[d];
+        out[d] = (this->psWindowOn and this->psWindowDims[d] > 0) ? this->psWindowDims[d]
+               : this->partDims[d] > 0 ? this->partDims[d] : this->gridSize[d];
 }
 
 void User_options::outputBox(Box &out) const
 {
-    Box const &b = this->regionOn ? this->region : this->boxCoordinates;
+    Box const &b = this->regionOn or this->partDims[0] > 0 ? this->region : this->boxCoordinates;
     out = b;
     if ( not this->psWindowOn or this->psWindowDims[0] == 0 ) return;
     for (int d = 0; d < NO_DIM; ++d)

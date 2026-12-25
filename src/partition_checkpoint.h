@@ -4,7 +4,7 @@
 
 // ATOMIC: one file holds the manifest (a text header) and the grids, written as 'checkpoint.tmp.<pid>' and renamed over
 // 'checkpoint', so a kill never leaves a manifest that disagrees with its grids (the resume would add partitions
-// twice); the merged partitions' 'points.<i>' files are written before the rename.
+// twice); the merged partitions' 'points.<i>' and 'streams.<i>' files are written before the rename.
 
 // SETTINGS KEY: the build and binary, the command line less the options that cannot change a grid (--resume, --ps-merge,
 // --no-overlap, --verbose, --max-concurrent, --run-mode, --scratch-dir, --particle-store, --tessellation-cache, --flat-mesh;
@@ -50,6 +50,9 @@
 #include "cache_key_lines.h"
 #include "output_staging.h"
 #include "ps_point_eval.h"
+#if defined(PHASE_SPACE) && NO_DIM==3
+#include "CGAL_triangulation/ps_cell_streams.h"
+#endif
 
 // the binary's provenance (src/build_info.cc, linked into DTFE / PS-DTFE). WEAK fallbacks: libDTFE links
 // no build_info.cc but compiles DTFE.cpp, whose standard partition loop includes this header; the binaries'
@@ -334,8 +337,8 @@ inline void removeDirectory(std::string const &dir)
     ::rmdir( dir.c_str() );
 }
 
-// a dead writer's 'checkpoint.tmp.<pid>' or 'points.<i>.tmp.<pid>' (killed during a write) is deleted; a live
-// one's is left alone
+// a dead writer's 'checkpoint.tmp.<pid>', 'points.<i>.tmp.<pid>' or 'streams.<i>.tmp.<pid>' (killed during a write) is
+// deleted; a live one's is left alone
 inline void removeStaleTemps(std::string const &dir)
 {
     DIR *d = ::opendir( dir.c_str() );
@@ -345,7 +348,8 @@ inline void removeStaleTemps(std::string const &dir)
     {
         std::string const n = e->d_name;
         size_t const at = n.find( ".tmp." );
-        if ( at == std::string::npos or ( n.rfind( "checkpoint.tmp.", 0 ) != 0 and n.rfind( "points.", 0 ) != 0 ) ) continue;
+        if ( at == std::string::npos or ( n.rfind( "checkpoint.tmp.", 0 ) != 0 and n.rfind( "points.", 0 ) != 0
+             and n.rfind( "streams.", 0 ) != 0 ) ) continue;
         long const pid = std::atol( n.c_str() + at + 5 );
         if ( pid <= 0 or pid == long( ::getpid() ) or ( ::kill( pid_t( pid ), 0 ) != 0 and errno == ESRCH ) )
             stale.push_back( dir + "/" + n );
@@ -444,6 +448,9 @@ inline bool write(Quantities &u, Quantities &a, std::string &why)
     // '--sample-points': the records of the partitions merged since the last write (each partition's once)
     if ( c.points )
         bytes += psPointEvalUnsavedBytes( c.merged, c.pointsSaved );
+#if defined(PHASE_SPACE) && NO_DIM==3
+    bytes += psCellStreams::unsavedBytes( c.merged );   // '--ps-cell-streams': the same of the streams' records
+#endif
     // the folder is made only once a write really happens: made first, a run that never had room, or was killed
     // during its first write, would leave an empty one, and run_ps_dtfe.sh would resume from it -- refused
     // ('nothing to resume') on every rerun. Until it exists, the room is the volume's of the folder it goes in.
@@ -476,6 +483,13 @@ inline bool write(Quantities &u, Quantities &a, std::string &why)
         ::rmdir( c.dir.c_str() );   // only if it is empty (a folder this write made)
         return false;
     }
+#if defined(PHASE_SPACE) && NO_DIM==3
+    if ( not psCellStreams::save( c.dir, hexOf( fnv1a( c.key ) ), c.merged, why ) )
+    {
+        ::rmdir( c.dir.c_str() );
+        return false;
+    }
+#endif
     std::string const tmp = c.dir + "/checkpoint.tmp." + std::to_string( long( ::getpid() ) );
     FILE *f = std::fopen( tmp.c_str(), "wb" );
     if ( not f ) { why = "cannot write '" + tmp + "': " + std::strerror( errno ); ::rmdir( c.dir.c_str() ); return false; }
@@ -633,6 +647,10 @@ inline int beginLoop(User_options const &options, int const totalPartitions, Qua
         if ( pointsKept and not psPointEvalLoadPartitions( dir, hexOf( fnv1a( key ) ), m.merged, why ) )
             throwError( "'--resume': ", why, ". Run without '--resume' to start over." );
         if ( pointsKept ) checkpoint.pointsSaved = m.merged;
+#if defined(PHASE_SPACE) && NO_DIM==3
+        if ( not psCellStreams::load( dir, hexOf( fnv1a( key ) ), m.merged, why ) )
+            throwError( "'--resume': ", why, ". Run without '--resume' to start over." );
+#endif
         checkpoint.merged = m.merged;
         checkpoint.resumed = true;
         nDone = int( mergedCount( checkpoint.merged ) );

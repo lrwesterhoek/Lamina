@@ -7,7 +7,7 @@ import tempfile
 import numpy as np
 
 from dtfelib.cli import add_series_arg, grids_read, make_parser, no_grids, use_snaps
-from dtfelib.cli import snapshot_series
+from dtfelib.cli import snapshot_series, end_series
 from dtfelib import config
 from dtfelib import figures as style
 from dtfelib import lamina
@@ -81,7 +81,7 @@ def process_snapshot(snapshot, redshift, args):
             except RuntimeError as e:
                 if "valid shape marks" in str(e):
                     print(f"\n  snapshot {snapshot}: left out: {e}")
-                    return False
+                    return None
                 raise
     except FileNotFoundError:
         print(f"  snapshot {snapshot}: {no_grids(args.method)}, left out")
@@ -166,20 +166,15 @@ def main():
 
     Path(OUTPUT_DIR).mkdir(parents=True, exist_ok=True)
 
-    processed, skipped, failed = 0, 0, []
-    for snapshot, redshift in items:
-        ok = process_snapshot(snapshot, redshift, args)
-        if ok:
-            processed += 1
-        elif ok is None:
-            skipped += 1
-        else:
-            failed.append((snapshot, redshift))
+    outcomes = [process_snapshot(snapshot, redshift, args) for snapshot, redshift in items]
+    processed, skipped = sum(map(bool, outcomes)), outcomes.count(None)
+    failed = [item for item, ok in zip(items, outcomes) if ok is False]
 
     print(f"\nCompleted: {processed}/{len(items)} snapshots processed" + (f", {skipped} left out" if skipped else ""))
     for snapshot, redshift in failed:
         print(f"  FAILED: snapshot {snapshot} (z={redshift:.2f})")
     print(f"Output saved to: {OUTPUT_DIR}/")
+    end_series(outcomes, args, [s for s, _ in items])
 
 
 if __name__ == "__main__":

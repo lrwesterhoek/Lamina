@@ -288,7 +288,8 @@ def apply_pipeline():
 def apply_data():
     """The Data job downloads what is missing: no download of a snapshot, a group catalogue or the initial conditions whose
     files are all there (as many chunks as the first one's header names, each of them readable), and no word of the API key,
-    wget or the simulation's name in a job without a download."""
+    wget or the simulation's name in a job without a download. The chunks of a full-physics run are deleted with the gas and
+    stars that the merge leaves out, as the page says."""
     import runspec_data as rd
     if getattr(rs, "_lamina_data", False):
         return
@@ -319,6 +320,8 @@ def apply_data():
                     label = f"download {what} {' '.join(left)}" if left else ""
                     dropped.add((st.label, label))
                     st = dataclasses.replace(st, label=label, argv=st.argv[:len(st.argv) - len(snaps)] + left)
+            if st.label.startswith("merge snapshots ") and "--delete-chunks" in st.argv and not self.sim.endswith("-Dark"):
+                st = dataclasses.replace(st, argv=[*st.argv, "--drop-other-types"])
             if st.label == "download initial conditions" and any(_opens(sp / f) for f in ("ics.hdf5", "snap_ics.hdf5")):
                 dropped.add((st.label, ""))
                 continue

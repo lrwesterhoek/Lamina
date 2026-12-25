@@ -11,8 +11,8 @@
 // values (--raw grids) have no window. Aliasing (power above k_Ny folded back) is not undone: P above k_Ny / 2 carries
 // it.
 //
-// Theory, in the snapshot header's cosmology (Omega_m, Omega_Lambda, h; Planck 2015 for what the header lacks and
-// for Omega_b, sigma_8, n_s): linear (Eisenstein & Hu 1998 without wiggles, sigma_8, the exact growth: theory.cc) and
+// Theory, in the snapshot's cosmology (theory::snapshot_cosmology): linear (Eisenstein & Hu 1998 without wiggles,
+// sigma_8, the exact growth: theory.cc) and
 // nonlinear (Halofit, Takahashi et al. 2012) at the bins' mean k and averaged over each bin's modes (the theory at each
 // mode's |k|, weighted as the modes are: what a binned measurement of the theory spectrum gives), and on the figure's
 // curve and a wide k range. Each bin's 68% interval of a Gaussian field's P (chi-square with the bin's mode count) and
@@ -234,7 +234,7 @@ int run_spectrum(int argc, char** argv) {
         const double box = fs.meta.box_mpc, z = fs.meta.redshift;
         const int bytes = fs.dtype_bytes("density");
         std::string cosmo_source;
-        const theory::Cosmo c = theory::snapshot_cosmology(snapdir, &cosmo_source);
+        const theory::Cosmo c = theory::snapshot_cosmology(fs.root(), &cosmo_source);
         const bool window = !raw && !no_window;          // a cell average carries the cell's window; a point value none
         // delta = density(units='mean') - 1 in the grid's precision, then float32 (power_spectrum's astype)
         // (a float32 grid read as float32 and shifted in place: no double copy beside it)

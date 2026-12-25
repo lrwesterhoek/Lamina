@@ -276,6 +276,33 @@ void HDF5_readGadgetHeader(std::string filename,
 
 
 
+// Ends the run on one file of a snapshot in several that was given by its own name (refuseSnapshotPart). The counts are read as
+// they are: the header's int holds 2^31 particles at most, and the totals may come in a low and a high 32-bit word.
+void HDF5_refuseSnapshotPart(std::string const &filename, User_options const &userOptions)
+{
+    H5File *file = HDF5_openReadOnly( filename, "snapshot file" );
+    double here[6] = {0.}, all[6] = {0.};
+    int numFiles = 1;
+    {
+        Group group = file->openGroup( "/Header" );
+        auto const add = [&](char const *name, double const factor, double *to)
+        {
+            if ( not doesAttributeExist( group.getId(), name ) ) return;
+            std::vector<double> const v = HDF5_readAttributeWhole<double>( group, name, PredType::NATIVE_DOUBLE );
+            for (size_t t = 0; t < 6 and t < v.size(); ++t) to[t] += factor * v[t];
+        };
+        add( "NumPart_ThisFile", 1., here );
+        add( "NumPart_Total", 1., all );
+        add( "NumPart_Total_HighWord", 4294967296., all );
+        if ( doesAttributeExist( group.getId(), "NumFilesPerSnapshot" ) )
+            numFiles = HDF5_readAttributeWhole<int>( group, "NumFilesPerSnapshot", PredType::NATIVE_INT ).at( 0 );
+    }
+    delete file;
+    refuseSnapshotPart( filename, numFiles, here, all, userOptions );
+}
+
+
+
 // Per-block readers shared by HDF5_readGadgetData and HDF5_readGadgetData_HI. Each fills the
 // slab of the (already sized) Read_data arrays starting at particle 'numberParticlesRead'.
 
@@ -637,6 +664,7 @@ void HDF5_gadgetCounts(std::string filename,
         gadgetHeader->num_files = 1;
         for (int i=0; i<6; ++i)
             numberTotalParticles[i] = gadgetHeader->npart[i];
+        HDF5_refuseSnapshotPart( fileName, *userOptions );
     }
     else
         HDF5_countGadgetParticleNumber( filename, gadgetHeader->num_files, userOptions->verboseLevel, numberTotalParticles );

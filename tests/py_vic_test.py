@@ -78,7 +78,7 @@ def t_velocity_shell():
 
 def t_velocity_norm():
     from dtfelib import classify
-    from dtfelib.fields import get_cosmology_params
+    from dtfelib.spectra import get_cosmology_params
     n, r, cell, z = 64, 5.0, 1.5, 1.0
     c = get_cosmology_params(z)
     # v = -0.3 H(z) a r (km/s, r in Mpc): v_shell / (H a R_v) = -0.3 x X_MEAN whatever the cell size

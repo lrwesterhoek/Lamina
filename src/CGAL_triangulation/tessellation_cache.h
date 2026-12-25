@@ -402,6 +402,8 @@ inline std::string makeDescriptor(User_options const &userOptions)
     // descriptors -- and the caches -- of runs without it do not depend on the option.
     if ( not userOptions.scalarDataset.empty() )
         d << "scalarDataset=" << userOptions.scalarDataset << '\n';
+    // the blocks that are read and the padding test's points, written only where they are not the default for the same reason
+    d << cacheBlocksLine( userOptions ) << cachePaddingTestLine( userOptions );
 #ifdef PHASE_SPACE
     d << "lagrange=" << canonicalPath(userOptions.lagrangianInputFilename) << ' '
       << fileStamp(userOptions.lagrangianInputFilename) << '\n';

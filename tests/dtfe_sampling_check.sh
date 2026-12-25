@@ -8,6 +8,8 @@
 #   S5  the redshift cone, averaged (method 2, the only one it has): gradient_a = A
 #   S8  past the convex hull, point values: a cone that leaves the particles' hull
 #   S9  user points outside the region (libDTFE): one before and two after the 64 points
+#   S11 SPH: a constant scalar stays that constant, and about it as an extensive one
+#   S12 SPH on the redshift cone: its density follows the DTFE density at the same points
 # Usage: tests/dtfe_sampling_check.sh [--no-build] [--require-library] [--update-reference]
 set -uo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -46,6 +48,9 @@ for _ in range(3 * N):                       # the LCG of tests/run_tests.py
 x = np.array(x, dtype=np.float32).reshape(N, 3).astype(np.float64)
 v = x @ A.T + B
 write_snapshot(os.path.join(tmp, "snap.hdf5"), x, x, v, BOX, 1.0)
+import h5py
+with h5py.File(os.path.join(tmp, "snap.hdf5"), "a") as f:
+    f["PartType1"].create_dataset("Five", data=np.full(N, 5.0, np.float32))     # S11's scalar
 lo, hi = REGION
 c1 = lo + (np.arange(GRID) + 0.5) * (hi - lo) / GRID
 gx, gy, gz = np.meshgrid(c1, c1, c1, indexing="ij")
@@ -95,6 +100,9 @@ echo ">> the files named by option, the binary output format, SPH on a random ha
 OMP_NUM_THREADS=1 "${DTFE_BIN}" --input-file "$TMP/snap.hdf5" --output-file "$TMP/sph" "${C0[@]}" --grid 8 --field density \
     --output-format 101 --scalars-extensive --sph 32 --particle-fraction 0.5 --seed 11 > "$TMP/sph.log" 2>&1 \
     || { echo "FAIL: run sph (see $TMP/sph.log)"; tail -5 "$TMP/sph.log"; exit 1; }
+run sphi "${DTFE_BIN}" --grid 8 --field density_a scalar_a --scalar-dataset Five --sph 32
+run sphe "${DTFE_BIN}" --grid 8 --field density_a scalar_a --scalar-dataset Five --sph 32 --scalars-extensive
+run sphc "${DTFE_BIN}" "${CONE[@]}" --field density_a --sph 32
 
 # user sampling: the driver against libDTFE (single precision only: the library is built single)
 USER_OK=0; USER_WHY=""
@@ -247,6 +255,13 @@ s10 = rd("sph", "a_den") if s10_ok else np.zeros(0)
 check("S10", s10_ok and bool(np.isfinite(s10).all()) and float(s10.max()) > 0,
       f"'--input-file --output-file --output-format 101 --scalars-extensive --sph 32 --particle-fraction 0.5 --seed 11': "
       f"'.a_den' of {s10.size} cells (8^3), finite, largest {float(s10.max()) if s10.size else 0.:.3g} (> 0), no '.den'")
+# S11, S12 SPH: a constant scalar, and the cone
+five, sums = rd("sphi", "a_scalar"), rd("sphe", "a_scalar")
+check("S11", bool((np.abs(five - 5.0) < 1e-4).all()) and float(sums.max()) < 10.0 and abs(sums.mean() / 5.0 - 1.0) < 0.25,
+      f"a scalar of 5 everywhere: {five.min():.5g} to {five.max():.5g}; as an extensive one {sums.min():.3g} to {sums.max():.3g}, "
+      f"mean {sums.mean():.3g} (3.75-6.25: random particles)")
+follows = float(np.corrcoef(np.log(rd("sphc", "a_den")), np.log(rd("c", "den")))[0, 1])
+check("S12", follows > 0.7, f"SPH on the cone: its log density correlates {follows:.3f} with DTFE's at the same points (> 0.7)")
 # S7 the golden realizations
 golden = {"cone_density_a": rd("c", "a_den"), "cone_velocity_a": rd("c", "a_vel")}   # (gradient_a = A: S5, S6)
 if user_ok:

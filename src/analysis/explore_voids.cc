@@ -628,17 +628,7 @@ std::string voids_applicable(const OutputSet* o) {
 }
 
 double standard_sigma(const OutputSet& o) {
-    double box = o.length()[0];
-    if (o.run && o.run->box > 0) {
-        box = o.run->box;
-    } else if (const auto s = o.sidecar()) {            // (a region of the user's own snapshot)
-        const json::value* f = s->if_contains("input_file");
-        const json::value* u = s->if_contains("mpc_unit");
-        const double unit = u && u->is_number() && u->to_number<double>() > 0 ? u->to_number<double>() : 1.0;
-        if (f && f->is_string())
-            if (const auto b = header_value(std::string(f->as_string()), "BoxSize"); b && *b > 0) box = *b / unit;
-    }
-    return 10.0 * (box / 512.0);
+    return 10.0 * (simulation_box(o) / 512.0);
 }
 
 std::optional<times::Expected> search_time(int64_t n, double sigma_cells) {

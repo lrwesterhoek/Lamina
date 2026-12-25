@@ -14,6 +14,7 @@
 #include <vector>
 #include "posix_compat.h"
 
+#include "cache_key_lines.h"
 #include "canonical_path.h"
 #include "file_stamp.h"
 #include "user_options.h"
@@ -29,7 +30,7 @@ inline std::string hexReal(double const v)
     return b;
 }
 
-// Everything that decides WHICH particles are read and with WHICH coordinates -- not the particles.
+// Everything that decides WHICH particles are read and with WHICH coordinates and masses -- not the particles.
 inline std::string key(User_options const &u)
 {
     std::ostringstream d;
@@ -52,6 +53,7 @@ inline std::string key(User_options const &u)
         d << "header";
     d << '\n';
     if ( not u.scalarDataset.empty() ) d << "scalarDataset=" << u.scalarDataset << '\n';
+    d << cacheBlocksLine( u );      // (without the masses the mean density is another)
     d << "randomSample=" << hexReal( double(u.randomSample) ) << " poisson=" << u.poisson << '\n';
     d << "redshiftSpace=" << (u.transformToRedshiftSpaceOn ? 1 : 0) << ' ';
     for (size_t i = 0; i < u.transformToRedshiftSpace.size(); ++i) d << hexReal( double(u.transformToRedshiftSpace[i]) ) << ',';

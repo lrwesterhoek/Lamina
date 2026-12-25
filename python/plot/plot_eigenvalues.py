@@ -13,7 +13,7 @@ from dtfelib import figures as style
 from dtfelib import settings
 from dtfelib import lamina
 from dtfelib.cli import add_series_arg, grids_read, make_parser, no_grids, use_snaps
-from dtfelib.cli import snapshot_series, run_series, report_series
+from dtfelib.cli import snapshot_series, run_series, report_series, end_series
 
 style.apply()
 
@@ -77,7 +77,7 @@ def process_snapshot(snapshot, redshift, sim, method, prefix=None, data_root=Non
         print(f"  Error: {e}")
         import traceback
         traceback.print_exc()
-        return None
+        return False
 
 def create_evolution_summary(rows):
     rows = [r for r in rows if r is not None]
@@ -138,7 +138,7 @@ def main():
     outcomes, failed_snapshots = run_series(
         snapshot_items, lambda snapshot, redshift: process_snapshot(snapshot, redshift, args.sim, args.method,
                                                                     args.prefix, args.data_root))
-    rows = [row for row in outcomes if row is not None]
+    rows = [row for row in outcomes if row]
     processed_snapshots = len(rows)
 
     if processed_snapshots > 1:
@@ -150,6 +150,7 @@ def main():
     report_series(processed_snapshots, len(snapshot_items), failed_snapshots)
 
     print(f"Output saved to: {OUTPUT_DIR}/")
+    end_series(outcomes, args, [s for s, _ in snapshot_items])
 
 if __name__ == "__main__":
     main()

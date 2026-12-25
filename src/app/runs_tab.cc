@@ -738,8 +738,10 @@ void RunsTab::trash() {
     for (const auto& p : r->log_files())
         if (p != r->path) files.push_back(p);
     const auto k = r->path.rfind('/');
-    const std::string side = (k == std::string::npos ? "" : r->path.substr(0, k + 1)) + r->prefix + ".gui.json";
-    if (::stat(side.c_str(), &st) == 0 && S_ISREG(st.st_mode)) files.push_back(side);
+    for (const char* tail : {".gui.json", ".extent.json"}) {
+        const std::string side = (k == std::string::npos ? "" : r->path.substr(0, k + 1)) + r->prefix + tail;
+        if (::stat(side.c_str(), &st) == 0 && S_ISREG(st.st_mode)) files.push_back(side);
+    }
     double total = 0;
     std::string names;
     for (size_t i = 0; i < files.size(); i++) {

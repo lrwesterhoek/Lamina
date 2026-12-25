@@ -14,7 +14,7 @@ from dtfelib import config
 from dtfelib import figures as style
 from dtfelib import lamina
 from dtfelib.cli import add_series_arg, grids_read, make_parser, no_grids, use_snaps
-from dtfelib.cli import run_series, report_series
+from dtfelib.cli import run_series, report_series, end_series
 
 OUTPUT_DIR = config.figures_path('ellipses', config.SIMULATION)
 
@@ -62,7 +62,7 @@ def process_single_snapshot(snapshot, redshift, args):
 
     except FileNotFoundError:
         print(f"  snapshot {snapshot}: {no_grids(args.method)}, left out")
-        return False
+        return None
     except Exception as e:
         print(f"  Error: {e}")
         return False
@@ -91,12 +91,13 @@ def main():
 
     Path(OUTPUT_DIR).mkdir(parents=True, exist_ok=True)
 
-    _, failed_snapshots = run_series(sorted_snapshots, lambda snapshot, redshift:
-                                     bool(process_single_snapshot(snapshot, redshift, args)))
+    outcomes, failed_snapshots = run_series(sorted_snapshots, lambda snapshot, redshift:
+                                            process_single_snapshot(snapshot, redshift, args))
     successful_count = len(sorted_snapshots) - len(failed_snapshots)
     report_series(successful_count, len(sorted_snapshots), failed_snapshots)
 
     print(f"Output saved to: {OUTPUT_DIR}/void_shapes_sigma{config.SMOOTHING_SIGMA_CELLS}/")
+    end_series(outcomes, args, [s for s, _ in sorted_snapshots])
 
 
 if __name__ == "__main__":

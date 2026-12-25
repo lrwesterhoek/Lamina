@@ -16,7 +16,8 @@
 
    Memory: the records (40 B each) are kept per x slab of the output grid. Past LAMINA_CELL_STREAMS_GB (default a
    quarter of RAM) the slabs spill to files in '--scratch-dir' (else beside the output); at the end each slab is read
-   in groups of cells that fit the budget. The mass of each stream is scaled so the streams add up to the cell's own
+   in groups of cells that fit the budget. A partition keeps its records apart from the others', so that a checkpoint can save
+   those of the merged ones ('streams.<i>', below). The mass of each stream is scaled so the streams add up to the cell's own
    '.a_den' (the deposit's normalization), and their volume fractions add up to '.a_streams'. Written as the lattice
    path writes them: '<root>.a_stream_n' (uint32 per cell, x slowest) and '<root>.a_stream_rec' (per kept stream,
    cell by cell, heaviest first: float32 rho_s/rho_bar, the cell volume fraction it covers, mass-weighted vx vy vz). */
@@ -25,14 +26,21 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cerrno>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
+#include <cstring>
+#include <fstream>
+#include <map>
 #include <memory>
 #include <mutex>
+#include <sstream>
 #include <stdexcept>
 #include <string>
 #include <vector>
+
+#include "../output_staging.h"
 
 namespace psCellStreams {
 
@@ -58,11 +66,16 @@ inline bool lessKey(uint32_t const *a, uint32_t const *b)
 struct Collector
 {
     static constexpr size_t CACHE = size_t(1) << 13;
-    std::vector<Slot> cache = std::vector<Slot>( CACHE );
+    int const part;                         // the partition whose pieces it holds (0 without a split)
+    std::vector<Slot> cache;                // cubes: made with the first piece
     std::vector<std::vector<Rec>> slab;    // per output slab
     unsigned long long pieces = 0;
     size_t held = 0;                        // records in 'slab'
+    explicit Collector(int const p) : part( p ) {}
 };
+
+// a partition's records in a checkpoint's 'streams.<i>': slab by slab from byte 'start'
+struct Saved { std::string path; long long start = 0; std::vector<size_t> count; unsigned long long pieces = 0; };
 
 struct State
 {
@@ -77,8 +90,9 @@ struct State
     size_t full[3] = { 1, 1, 1 }, G[3] = { 1, 1, 1 }, wlo[3] = { 0, 0, 0 }, layers = 1, nSlabs = 1;
     std::atomic<size_t> held{ 0 };          // records held in memory, every thread
     size_t budget = 0;                      // records that may be held before the slabs spill
-    std::string spillRoot;                  // '<dir>/<name>.slab<k>'
-    std::vector<size_t> spilled;            // records written per slab file
+    std::string spillRoot;                  // '<dir>/<name>.<partition>.slab<k>'
+    std::map<int, std::vector<size_t>> spilled;   // records written per slab file, by partition
+    std::map<int, Saved> saved;             // the partitions whose records a checkpoint has
     // a spill file that could not be written: the records are dropped from then on (a throw inside the
     // deposit's OpenMP loop would end the program) and psCellStreamsFinish reports the error
     std::atomic<bool> failed{ false };
@@ -87,15 +101,18 @@ struct State
 
 inline State &state() { static State s; return s; }
 
-inline Collector &collector()
+// the partition that this thread deposits (the partition loop sets it; the deposit's team takes it from there)
+inline int &partition() { thread_local int p = 0; return p; }
+
+inline Collector &collector(int const part)
 {
     thread_local Collector *mine = nullptr;
     thread_local State *owner = nullptr;
     State &S = state();
-    if ( mine == nullptr || owner != &S )
+    if ( mine == nullptr || owner != &S || mine->part != part )
     {
         std::lock_guard<std::mutex> lk( S.mutex );
-        S.collectors.emplace_back( new Collector );
+        S.collectors.emplace_back( new Collector( part ) );
         mine = S.collectors.back().get();
         mine->slab.resize( S.nSlabs );
         owner = &S;
@@ -103,29 +120,47 @@ inline Collector &collector()
     return *mine;
 }
 
-inline std::string slabFile(State const &S, size_t const k) { return S.spillRoot + ".slab" + std::to_string( k ); }
+inline std::string slabFile(State const &S, int const part, size_t const k)
+{
+    return S.spillRoot + "." + std::to_string( part ) + ".slab" + std::to_string( k );
+}
+
+// every spill file of this output, those of an earlier run that was stopped too
+inline void removeSpills(State const &S)
+{
+    std::string const dir = outputStageDirOf( S.spillRoot ), head = outputStageBaseOf( S.spillRoot ) + ".";
+    DIR *d = ::opendir( dir.c_str() );
+    if ( !d ) return;
+    std::vector<std::string> files;
+    while ( dirent *e = ::readdir( d ) )
+        if ( std::strncmp( e->d_name, head.c_str(), head.size() ) == 0 ) files.push_back( dir + "/" + e->d_name );
+    ::closedir( d );
+    for (auto const &f : files) std::remove( f.c_str() );
+}
 
 // one thread's held records to the slab files
 inline void spill(Collector &C)
 {
     State &S = state();
     std::lock_guard<std::mutex> lk( S.fileMutex );
+    std::vector<size_t> &spilled = S.spilled[C.part];
+    spilled.resize( S.nSlabs, 0 );
     for (size_t k = 0; k < S.nSlabs; ++k)
     {
         std::vector<Rec> &v = C.slab[k];
         if ( v.empty() ) continue;
-        std::FILE *f = std::fopen( slabFile( S, k ).c_str(), "ab" );
+        std::FILE *f = std::fopen( slabFile( S, C.part, k ).c_str(), "ab" );
         if ( !f || std::fwrite( v.data(), sizeof(Rec), v.size(), f ) != v.size() )
         {
             if ( f ) std::fclose( f );
             if ( !S.failed.exchange( true ) )
-                S.failure = "'--ps-cell-streams': cannot write the spill file '" + slabFile( S, k )
+                S.failure = "'--ps-cell-streams': cannot write the spill file '" + slabFile( S, C.part, k )
                           + "' (disk full? '--scratch-dir' picks where the spill files go)";
             for (std::vector<Rec> &u : C.slab) std::vector<Rec>().swap( u );
             break;
         }
         std::fclose( f );
-        S.spilled[k] += v.size();
+        spilled[k] += v.size();
         std::vector<Rec>().swap( v );
     }
     S.held -= C.held;
@@ -153,7 +188,35 @@ inline void push(Collector &C, Slot const &e)
     if ( ++S.held > S.budget && C.held > ( size_t(1) << 16 ) ) spill( C );
 }
 
+// the cache's pieces to the records (cubes)
+inline void flush(Collector &C)
+{
+    for (Slot const &e : C.cache) if ( e.cell != ~uint64_t(0) ) push( C, e );
+    std::vector<Slot>().swap( C.cache );
+}
+
 inline bool on() { return state().on; }
+
+inline std::vector<Collector *> collectorsOf(int const part)
+{
+    State &S = state();
+    std::vector<Collector *> out;
+    std::lock_guard<std::mutex> lk( S.mutex );
+    for (auto const &c : S.collectors) if ( c->part == part ) out.push_back( c.get() );
+    return out;
+}
+
+// a partition is deposited: past the budget none of its records stay in memory
+inline void partitionDone(int const part)
+{
+    State &S = state();
+    if ( !S.on ) return;
+    for (Collector *c : collectorsOf( part ))
+    {
+        flush( *c );
+        if ( S.held > S.budget && !S.failed ) spill( *c );
+    }
+}
 
 inline uint64_t mix64(uint64_t x)
 {
@@ -207,9 +270,9 @@ inline void key(uint64_t const *ids, double const *centroid, bool const sameOrie
 
 // one piece (the full grid's flat cell index). cubes: combined in the thread's cache per (cell, key); faces: each
 // tetrahedron leaves one piece in a cell, so the piece is a record at once
-inline void add(uint64_t const cell, uint32_t const *k, double const mass, double const vol, double const *v)
+inline void add(int const part, uint64_t const cell, uint32_t const *k, double const mass, double const vol, double const *v)
 {
-    Collector &C = collector();
+    Collector &C = collector( part );
     ++C.pieces;
     if ( state().faces )
     {
@@ -222,6 +285,7 @@ inline void add(uint64_t const cell, uint32_t const *k, double const mass, doubl
         return;
     }
     uint64_t const k64 = ( uint64_t( k[0] ) << 32 ) | k[1];
+    if ( C.cache.empty() ) C.cache.resize( Collector::CACHE );
     uint64_t h = cell * 0x9E3779B97F4A7C15ull ^ ( k64 + 0x632BE59BD9B4E019ull + ( cell << 6 ) );
     h ^= h >> 29;
     Slot &e = C.cache[ h & ( Collector::CACHE - 1 ) ];
@@ -235,6 +299,157 @@ inline void add(uint64_t const cell, uint32_t const *k, double const mass, doubl
     e.mass += mass;
     e.vol += vol;
     for (int j = 0; j < 3; ++j) e.mv[j] += mass * v[j];
+}
+
+/* ---- '--resume': a checkpoint (partition_checkpoint.h) writes, BEFORE its manifest, the records of each merged partition not
+   saved yet to '<checkpoint dir>/streams.<i>' (a text header, then the records slab by slab; temp file, fsync, rename), and
+   the run's end reads them there. The reduction sorts each cell's records, so the outputs are those of an uninterrupted run. ---- */
+static char const *const STREAMS_MAGIC = "LAMINA-PS-STREAMS 1";
+
+// what a record's labels were made with
+inline std::string labels(State const &S)
+{
+    return std::string( S.vertices ? "vertices " : S.faces ? "faces " : "cubes " ) + std::to_string( S.nc );
+}
+
+inline double unsavedBytes(std::vector<char> const &merged)
+{
+    State &S = state();
+    if ( !S.on ) return 0.;
+    size_t n = 0;
+    for (size_t i = 0; i < merged.size(); ++i)
+        if ( merged[i] && !S.saved.count( int(i) ) )
+            for (Collector const *c : collectorsOf( int(i) )) n += c->held;
+    std::lock_guard<std::mutex> lk( S.fileMutex );
+    for (auto const &kv : S.spilled)
+        if ( size_t( kv.first ) < merged.size() && merged[size_t( kv.first )] ) for (size_t const m : kv.second) n += m;
+    return double( n ) * double( sizeof(Rec) );
+}
+
+inline bool save(std::string const &dir, std::string const &hash, std::vector<char> const &merged, std::string &why)
+{
+    State &S = state();
+    if ( !S.on ) return true;
+    for (size_t i = 0; i < merged.size(); ++i)
+    {
+        int const part = int(i);
+        if ( !merged[i] || S.saved.count( part ) ) continue;
+        std::vector<Collector *> const mine = collectorsOf( part );
+        Saved out;
+        for (Collector *c : mine) { flush( *c ); out.pieces += c->pieces; }
+        std::vector<size_t> spilled;
+        {
+            std::lock_guard<std::mutex> lk( S.fileMutex );
+            if ( S.failed ) { why = S.failure; return false; }
+            if ( S.spilled.count( part ) ) spilled = S.spilled[part];
+        }
+        spilled.resize( S.nSlabs, 0 );
+        out.count = spilled;
+        for (Collector const *c : mine) for (size_t k = 0; k < S.nSlabs; ++k) out.count[k] += c->slab[k].size();
+        std::ostringstream h;
+        h << STREAMS_MAGIC << "\nhash " << hash << "\npartition " << part << "\nlabels " << labels( S ) << "\nlayers " << S.layers
+          << "\npieces " << out.pieces << "\nrecords";
+        for (size_t const n : out.count) h << ' ' << n;
+        h << "\nheader-end\n";
+        std::string const header = h.str();
+        out.start = (long long)header.size();
+        out.path = dir + "/streams." + std::to_string( part );
+        std::string const tmp = out.path + ".tmp." + std::to_string( long( ::getpid() ) );
+        std::FILE *f = std::fopen( tmp.c_str(), "wb" );
+        if ( !f ) { why = "cannot write '" + tmp + "': " + std::strerror( errno ); return false; }
+        bool ok = std::fwrite( header.data(), 1, header.size(), f ) == header.size();
+        std::vector<Rec> buf;
+        for (size_t k = 0; k < S.nSlabs && ok; ++k)
+        {
+            if ( spilled[k] > 0 )
+            {
+                std::FILE *in = std::fopen( slabFile( S, part, k ).c_str(), "rb" );
+                ok = in != nullptr;
+                buf.resize( size_t(1) << 18 );
+                for (size_t left = spilled[k]; ok && left > 0; )
+                {
+                    size_t const n = std::min( left, buf.size() );
+                    ok = std::fread( buf.data(), sizeof(Rec), n, in ) == n && std::fwrite( buf.data(), sizeof(Rec), n, f ) == n;
+                    left -= n;
+                }
+                if ( in ) std::fclose( in );
+            }
+            for (Collector const *c : mine)
+                if ( ok ) ok = std::fwrite( c->slab[k].data(), sizeof(Rec), c->slab[k].size(), f ) == c->slab[k].size();
+        }
+        ok = ok && std::fflush( f ) == 0 && ::fsync( ::fileno( f ) ) == 0;
+        int const err = errno;
+        ok = ( std::fclose( f ) == 0 ) && ok;
+        if ( !ok || lamina_rename( tmp.c_str(), out.path.c_str() ) != 0 )
+        {
+            why = "writing the stream records '" + tmp + "' failed: " + std::strerror( ok ? errno : err );
+            std::remove( tmp.c_str() );
+            return false;
+        }
+        for (Collector *c : mine)
+        {
+            for (std::vector<Rec> &v : c->slab) std::vector<Rec>().swap( v );
+            S.held -= c->held;
+            c->held = 0;
+            c->pieces = 0;
+        }
+        for (size_t k = 0; k < S.nSlabs; ++k) if ( spilled[k] > 0 ) std::remove( slabFile( S, part, k ).c_str() );
+        std::lock_guard<std::mutex> lk( S.fileMutex );
+        S.spilled.erase( part );
+        S.saved[part] = out;
+    }
+    return true;
+}
+
+// before the first piece: the checkpoint's slabs are this run's too
+inline bool load(std::string const &dir, std::string const &hash, std::vector<char> const &merged, std::string &why)
+{
+    State &S = state();
+    if ( !S.on ) return true;
+    for (size_t i = 0; i < merged.size(); ++i)
+    {
+        if ( !merged[i] ) continue;
+        Saved in;
+        in.path = dir + "/streams." + std::to_string( i );
+        std::ifstream f( in.path, std::ios::binary );
+        std::string line, head, madeWith;
+        size_t layers = 0;
+        long long part = -1;
+        bool ended = false;
+        if ( !f ) { why = "the stream records of partition " + std::to_string( i ) + " ('" + in.path + "') are missing"; return false; }
+        if ( !std::getline( f, line ) || line != STREAMS_MAGIC ) { why = "'" + in.path + "' is not a stream-record file"; return false; }
+        while ( !ended && std::getline( f, line ) )
+        {
+            std::istringstream ls( line );
+            std::string tag;
+            ls >> tag;
+            if ( tag == "header-end" ) ended = true;
+            else if ( tag == "hash" ) ls >> head;
+            else if ( tag == "partition" ) ls >> part;
+            else if ( tag == "labels" ) madeWith = line.substr( std::min( line.size(), size_t(7) ) );
+            else if ( tag == "layers" ) ls >> layers;
+            else if ( tag == "pieces" ) ls >> in.pieces;
+            else if ( tag == "records" ) { size_t n; while ( ls >> n ) in.count.push_back( n ); }
+        }
+        if ( !ended || head != hash || part != (long long)i )
+        { why = "'" + in.path + "' belongs to another run or partition"; return false; }
+        if ( madeWith != labels( S ) )
+        {
+            why = "the stream records were joined by '" + madeWith + "', this run joins them by '" + labels( S )
+                + "' (LAMINA_CELL_STREAMS_JOIN, LAMINA_CELL_STREAMS_LAG)";
+            return false;
+        }
+        if ( S.saved.empty() && layers > 0 ) { S.layers = layers; S.nSlabs = ( S.G[0] + layers - 1 ) / layers; }
+        size_t n = 0;
+        for (size_t const m : in.count) n += m;
+        in.start = (long long)f.tellg();
+        struct stat st;
+        if ( layers != S.layers || in.count.size() != S.nSlabs || ::stat( in.path.c_str(), &st ) != 0
+             || (long long)st.st_size != in.start + (long long)( n * sizeof(Rec) ) )
+        { why = "'" + in.path + "' does not hold the records its header lists (cut or damaged)"; return false; }
+        S.saved[int(i)] = in;
+    }
+    return true;
 }
 
 } // namespace psCellStreams

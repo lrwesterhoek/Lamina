@@ -1602,7 +1602,9 @@ static void psLatticeRun(DTFE_State &state, User_options &userOptions, Quantitie
             double sc = 0., ss = 0.;
             for (size_t c = 0; c < nChunk; ++c) { sc += part[6*c + 2*d]; ss += part[6*c + 2*d + 1]; }
             double f0 = std::atan2( ss, sc ) / ( 2. * M_PI );
-            R.f0[d] = f0 - std::floor( f0 + 0.5 );   // in [-0.5, 0.5): a lattice on the sites keeps its own indices
+            // in [-0.25, 0.75): the cut lies far from 0 and 1/2, so a lattice on the sites or at the cell centres
+            // always gets the same indices, and with them the same elements
+            R.f0[d] = f0 - std::floor( f0 + 0.25 );
         }
     }
     R.disp.assign( 3 * N, 0. );

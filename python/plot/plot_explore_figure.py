@@ -541,8 +541,8 @@ def grid_file(folder: Path, b: dict, out: str, fmt: str, opts: dict) -> str:
             data = values(folder, p)
             px.append((ax, data.shape[1]))
             hi = p["hi"] if p["hi"] > p["lo"] else p["lo"] + 1.0
-            im = ax.imshow(data, origin="lower", extent=e, cmap=cmap_of(p), vmin=p["lo"], vmax=hi,
-                           aspect="equal", interpolation="nearest")
+            kw = {"interpolation": "nearest"} if opts["match_data"] or p.get("classes") else {}
+            im = ax.imshow(data, origin="lower", extent=e, cmap=cmap_of(p), vmin=p["lo"], vmax=hi, aspect="equal", **kw)
             draw_contours(ax, (p.get("overlay") or {}).get("contours"), um)
             draw_labels(ax, (p.get("overlay") or {}).get("labels"), um, 5.0 * fs)     # choice 30
             if opts["voids"]:                                    # the panel's own voids, as on screen
@@ -558,7 +558,7 @@ def grid_file(folder: Path, b: dict, out: str, fmt: str, opts: dict) -> str:
                 FS.style_axes(ax, opts, p["names"], um.name, fontsize=8 * fs, ticksize=7 * fs)
             if tile:
                 if (merged or zoom) and bars_on:
-                    bars.setdefault(p["quantity"], (im, p))
+                    bars.setdefault((p["quantity"], p["lo"], p["hi"]), (im, p))
                 if opts["panel_titles"]:
                     ax.text(0.03, 0.97, p["label"], transform=ax.transAxes, va="top", ha="left", fontsize=8 * fs,
                             color="white", bbox=dict(facecolor="black", alpha=0.45, edgecolor="none", pad=2))

@@ -92,7 +92,7 @@ HswFit fit_hsw(const std::vector<double>& bins, const double* mean, const double
 std::vector<HswFit> fit_stack(const Profiles& p, const std::vector<double>& r, const std::vector<double>& edges,
                               int min_count);
 
-// fields.get_cosmology_params: a, H(z) km/s/Mpc, Omega_m(z), f = Omega_m(z)^0.55 of the cosmology 'c' (the snapshot's,
+// a, H(z) km/s/Mpc, Omega_m(z) and f = dlnD / dlna (theory::growth_rate) of the cosmology 'c' (the snapshot's,
 // theory::snapshot_cosmology; Planck 2015, TNG's, by default).
 struct Cosmology {
     double a, h_z, omega_m_z, f_growth;

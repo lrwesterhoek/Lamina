@@ -465,6 +465,15 @@ if sys.platform != "win32":
                                     env={k: v for k, v in os.environ.items() if not k.startswith("SLURM_")}))
     check("run_twin.sh runs a particle-mesh twin through and ends well, twice, with relative paths given", rc == 0
           and [p.returncode for p in again] == [0, 0] and (TMP / "script/output/snapshot_001.hdf5").exists(), log[-300:] + str(again)[-600:])
+    # (a group catalogue is no snapshot, but its header has the redshift; a number the folder lacks only where it is asked for)
+    (TMP / "sims/X/groups_050").mkdir()
+    with h5py.File(TMP / "sims/X/groups_050/fof_subhalo_tab_050.0.hdf5", "w") as f:
+        f.create_group("Header").attrs.update({"Redshift": 0.5, "Time": 1 / 1.5, "BoxSize": 1.0, "HubbleParam": 0.7})
+    says = [twin("of", "--sim", "TNG300", "--code", "pm", "--redshifts-of", TMP / "sims/X", "--plan", *more)[1]
+            for more in ((), ("--snaps", "4,40,50,99"), ("--snaps", "4,99"))]
+    check("--redshifts-of takes the snapshots in the folder; --snaps others too, and says which are interpolated",
+          ["2 outputs from z = 1 to 0" in s for s in says] == [True, False, True] and "4 outputs from z = 1 to 0" in says[1]
+          and [bool(re.search("interpolated: snapshot 40$", s, re.M)) for s in says] == [False, True, False], "".join(s[-600:] for s in says))
     # from an AppImage: this lamina is gone once the app closes, so the script takes another one, or says so at once
     image = {"APPIMAGE": "/x/Lamina.AppImage", "APPDIR": str(LAMINA.resolve().parent)}
     rc, log = twin(TMP / "image", *seed, "--write-only", env=image, cwd=TMP)
@@ -666,13 +675,22 @@ settings = (TMP / "pmr/twin.json").read_text()
 for args, why, word in ((("--reuse-ics",), "a new run over a stopped one", "--continue goes on"),
                         (("--continue", "--pm-steps", "14"), "--continue with other steps", "--pm-steps 12"),
                         (("--continue", "--pm-factor", "2"), "--continue with another mesh", "--pm-factor 3"),
+                        (("--continue", "--seed", "777"), "--continue with another seed", "other settings: --seed 1 "),
                         (("--continue", "--redshifts", "0"), "--continue with other outputs", "output redshifts")):
     base = [a for a in pmc]
-    for o in ("--pm-steps", "--redshifts"):
+    for o in ("--pm-steps", "--redshifts", "--seed"):
         if o in args:
             del base[base.index(o):base.index(o) + 2]
     rc, log = twin(TMP / "pmr", *base, *args)
     check(f"refused: {why}", rc == 1 and word in log, log[-300:])
+# (the tree run's restart file: the same)
+(TMP / "trr/ics").mkdir(parents=True, exist_ok=True)
+(TMP / "trr/ics/ics.hdf5").write_bytes((TMP / "pmw/ics/ics.hdf5").read_bytes())
+tree = [a if a != "pm" else "tree" for a in pmc[:pmc.index("--pm-steps")]]
+rc, log = twin(TMP / "trr", *tree, "--redshifts", "40,30", "--reuse-ics", "--restart-minutes", "0.000001", env=short)
+rc2, log2 = twin(TMP / "trr", *[a if a != "1" else "777" for a in tree], "--redshifts", "40,30", "--continue", env=short)
+check("refused: --continue of a tree run with another seed", rc == 75 and (TMP / "trr/tree/restart.hdf5").exists() and rc2 == 1
+      and "other settings: --seed 1 " in log2, log[-300:] + log2[-300:])
 jobs = 1
 rc = 75
 while rc == 75 and jobs < 30:   # (--continue takes the steps and outputs from the restart file)

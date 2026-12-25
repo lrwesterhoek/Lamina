@@ -76,7 +76,7 @@ struct ZoomRegion {
 };
 // choice 31: the cells along the two plane axes for square cells
 std::array<int64_t, 2> zoom_cells(const ZoomRegion& z);
-// the slab's first cell along the axis (clamped into the box: a zoom window does not wrap)
+// the slab's first cell along the axis, the map's (OutputSet::slab_first): below 0 across the face of a periodic box
 int64_t slab_start(const OutputSet& o, const ZoomRegion& z);
 
 inline constexpr int64_t kWindowGridMax = int64_t(1) << 20;     // explore.WINDOW_GRID_MAX

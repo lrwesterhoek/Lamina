@@ -21,6 +21,7 @@
 #include <map>
 #include <memory>
 #include <numeric>
+#include <optional>
 #include <random>
 #include <string>
 #include <vector>
@@ -30,6 +31,7 @@
 
 #include "cli.h"
 #include "counting_order.h"
+#include "fieldset.h"
 #include "fof.h"
 #include "h5util.h"
 #include "halo_env.h"
@@ -62,19 +64,41 @@ struct Lattice {
     double z() const { return 1. / a - 1.; }
 };
 
+// A header value by Gadget's name, wherever the code of the twin keeps it: SWIFT's own places, the Header, or Gadget-4's
+// Parameters group
+std::optional<double> stored_value(const std::string& file, const char* k) {
+    h5::Id f = h5::open_file(file);
+    if (const auto v = h5::swift_header_value(f, k)) return v;
+    for (const char* g : {"Header", "Parameters"})
+        if (h5::is_group(f, g))
+            if (h5::Id at = h5::open_group(f, g); h5::has_attr(at, k)) return h5::attr_doubles(at, k).at(0);
+    return std::nullopt;
+}
+
+// ... and the cosmology that a snapshot does not hold from its twin's initial conditions or twin.json
+double header_value(const std::string& file, const char* k) {
+    if (const auto v = stored_value(file, k)) return *v;
+    const fs::path twin = fs::absolute(file).parent_path().parent_path(), ics = twin / "ics" / "ics.hdf5";
+    const std::string name = k, own = name == "HubbleParam" ? "h" : name == "Omega0" ? "Omega_m" : "";
+    if (!own.empty()) {
+        if (std::error_code ec; fs::exists(ics, ec))
+            if (const auto v = stored_value(ics.string(), k)) return *v;
+        const auto t = read_json_file((twin / "twin.json").string());
+        const json::object* o = t ? t->if_object() : nullptr;
+        const json::value* c = o ? o->if_contains("cosmology") : nullptr;
+        if (const json::value* v = c && c->is_object() ? c->get_object().if_contains(own) : nullptr) return v->to_number<double>();
+    }
+    throw std::runtime_error(file + ": no " + name + " in its header");
+}
+
 Lattice read_lattice(const std::string& file) {
     Lattice s;
     s.file = file;
+    s.box = header_value(file, "BoxSize");
+    s.a = header_value(file, "Time");
+    s.h = header_value(file, "HubbleParam");
+    s.om = header_value(file, "Omega0");
     h5::Id f = h5::open_file(file);
-    h5::Id hdr = h5::open_group(f, "Header");
-    auto need = [&](const char* k) {
-        if (!h5::has_attr(hdr, k)) throw std::runtime_error(file + ": no Header/" + k);
-        return h5::attr_doubles(hdr, k).at(0);
-    };
-    s.box = need("BoxSize");
-    s.a = need("Time");
-    s.h = need("HubbleParam");
-    s.om = need("Omega0");
     h5::Id dx = h5::open_dataset(f, "PartType1/Coordinates"), di = h5::open_dataset(f, "PartType1/ParticleIDs");
     const hsize_t np = h5::shape_of(dx).rows();
     s.n = int(std::lround(std::cbrt(double(np))));
@@ -154,12 +178,6 @@ std::vector<std::string> snapshots_of(const std::string& path) {
     if (v.empty()) throw std::runtime_error("no snapshot_NNN.hdf5 in " + path);
     std::sort(v.begin(), v.end());
     return v;
-}
-
-double header_time(const std::string& file) {
-    const auto v = h5_attr(file, "Header", "Time");
-    if (!v || v->empty()) throw std::runtime_error(file + ": no Header/Time");
-    return v->at(0);
 }
 
 // The members of each group: 'list' holds them group after group, ascending within one
@@ -449,6 +467,53 @@ Voids read_voids(const std::string& file, bool overlaps, double twin_box_mpc) {
     return v;
 }
 
+// The snapshot that a catalogue's grid was made from, by the settings beside the grid (.gui.json): refused when it is of
+// another time or of the mirror, and named where nothing says it
+void check_catalogue(const std::string& file, const Lattice& twin, const Lattice& mirror, double max_z_step) {
+    const TableReader t(file);
+    fs::path grid = h5::has_attr(t.id(), "grid") ? t.attr_str("grid") : std::string();
+    std::error_code ec;
+    if (!fs::exists(grid, ec)) grid = fs::path(file).parent_path() / grid.filename();     // a run that was moved
+    const auto side = read_json_file(fs::path(grid).replace_extension(".gui.json").string());
+    const json::object* o = side ? side->if_object() : nullptr;
+    const json::value* in = o ? o->if_contains("input_file") : nullptr;
+    const json::value* zv = o ? o->if_contains("redshift") : nullptr;
+    const std::string input = in && in->is_string() ? json_str(*in) : std::string();
+    std::optional<double> z;
+    if (zv && zv->is_number()) z = json_num(*zv);
+    for (const std::string& f : {input, first_combined_in(grid.parent_path().string())})
+        if (!z && !f.empty())
+            if (const auto v = h5_attr(f, "Header", "Redshift"); v && !v->empty()) z = v->at(0);
+    if (z && std::fabs(1. / (1. + *z) - twin.a) > max_z_step * twin.a)
+        throw std::runtime_error(file + ": its grid is of z = " + fmt_g(*z, 3) + ", the twin's snapshot of z = " + fmt_g(twin.z(), 3) +
+                                 ": give the catalogue of that snapshot, or the two snapshots of the catalogue's redshift");
+    // a run's folder: its snapshots are in <folder>/output, its grids in <folder>/snapdir_NNN
+    auto run_of = [](const std::string& snapshot) {
+        const fs::path d = fs::weakly_canonical(snapshot).parent_path();
+        return d.filename() == "output" ? d.parent_path() : d;
+    };
+    const fs::path a = run_of(twin.file), b = run_of(mirror.file);
+    auto whose = [&](const fs::path& p) {                  // 1: the twin's, -1: the mirror's, 0: not known
+        if (p.empty()) return 0;
+        const fs::path q = fs::weakly_canonical(p);
+        if (q == fs::weakly_canonical(twin.file)) return 1;
+        if (q == fs::weakly_canonical(mirror.file)) return -1;
+        auto depth = [&](const fs::path& d) {              // (one run's folder may be in the other's: the nearer one)
+            return std::mismatch(d.begin(), d.end(), q.begin(), q.end()).first == d.end() ? std::distance(d.begin(), d.end()) : 0;
+        };
+        const auto of_a = depth(a), of_b = depth(b);
+        return of_a > of_b ? 1 : of_a < of_b ? -1 : 0;
+    };
+    int who = whose(input);
+    if (!who) who = whose(grid);
+    if (who < 0)
+        throw std::runtime_error(file + ": its grid is the mirror's (" + (input.empty() ? grid.string() : input) +
+                                 "): give a catalogue of the twin");
+    if (!z || !who)
+        say("  could not check " + std::string(z ? "" : "the redshift") + (z || who ? "" : " and ") + (who ? "" : "the run") +
+            " of the void catalogue's grid: " + (input.empty() ? "nothing is recorded beside it" : "it was made from " + input));
+}
+
 // the anti-halo sharing the largest part of a sphere, by Jaccard index: volume in both / volume in either
 struct Overlap {
     int32_t halo = -1;
@@ -566,7 +631,7 @@ int run_anti_halos(int argc, char** argv) {
         std::vector<std::string> fa = snapshots_of(twin), fb = snapshots_of(mirror);
         // up to the last time that both have: a twin continued past z = 0 has later snapshots than its mirror
         auto drop_later = [&](std::vector<std::string>& v, const std::string& end) {
-            while (v.size() > 1 && header_time(v.back()) > header_time(end) * (1. + max_z_step)) v.pop_back();
+            while (v.size() > 1 && header_value(v.back(), "Time") > header_value(end, "Time") * (1. + max_z_step)) v.pop_back();
         };
         drop_later(fa, fb.back());
         drop_later(fb, fa.back());
@@ -585,7 +650,10 @@ int run_anti_halos(int argc, char** argv) {
         const int64_t g = grid ? grid : n, m = mesh ? mesh : n - n % 2;
         say("lamina anti-halos: " + std::to_string(n) + "^3 particles of " + fmt_g(m_part, 3) + " Msun in " + fmt_g(box * mpc) + " Mpc, z = " + fmt_g(a.z(), 3));
         Voids v;
-        if (!voids_file.empty()) v = read_voids(voids_file, overlaps, box * mpc);
+        if (!voids_file.empty()) {
+            v = read_voids(voids_file, overlaps, box * mpc);
+            check_catalogue(voids_file, a, b, max_z_step);
+        }
         clock.mark("read");
         const CrossSpectrum cs = cross_spectrum(a.x, b.x, box, m);
         // the same field with the sign flipped anticorrelates on large scales: refuse two unrelated (or equal) runs
@@ -729,7 +797,7 @@ int run_anti_halos(int argc, char** argv) {
         // the strain of each patch, from the twin's earliest snapshot while growth is still linear: the symmetric part of
         // the least-squares gradient of its particles' displacements; the axes from the strongest expansion of the twin
         // (the mirror's strongest compression) to the weakest
-        if (fa.size() > 1 && 1. / header_time(fa.front()) - 1. >= kStrainMinZ) {
+        if (fa.size() > 1 && 1. / header_value(fa.front(), "Time") - 1. >= kStrainMinZ) {
             const Lattice e0 = read_lattice(fa.front());
             if (e0.n != n) throw std::runtime_error(fa.front() + ": another lattice than the last snapshot's");
             std::vector<double> ev(3 * nh, kNan), dir(9 * nh, kNan), sa(nh, kNan), sp(nh, kNan), sh(nh, kNan);
@@ -1001,7 +1069,7 @@ int run_anti_halos(int argc, char** argv) {
         if (!no_history)
             for (const std::string& p : fa)
                 for (const std::string& q : fb)
-                    if (p != fa.back() && q != fb.back() && std::fabs(header_time(p) - header_time(q)) <= max_z_step * header_time(p))
+                    if (p != fa.back() && q != fb.back() && std::fabs(header_value(p, "Time") - header_value(q, "Time")) <= max_z_step * header_value(p, "Time"))
                         steps.emplace_back(p, q);
         if (!steps.empty()) {
             std::vector<double> zs, r1;
@@ -1036,7 +1104,7 @@ int run_anti_halos(int argc, char** argv) {
                 t.f64("cross_correlation_z" + std::to_string(zs.size() - 1), c.r);
                 say("  z = " + fmt_g(a.z(), 3) + " done");
             }
-            add(1. / header_time(fa.back()) - 1., cs.r.at(0), anti, halo);
+            add(1. / header_value(fa.back(), "Time") - 1., cs.r.at(0), anti, halo);
             t.f64("cross_correlation_z" + std::to_string(zs.size() - 1), cs.r);
             const hsize_t ns = zs.size();
             t.f64("history_redshift", zs);

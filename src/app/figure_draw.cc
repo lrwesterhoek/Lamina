@@ -2686,21 +2686,22 @@ public:
         } else if (flag(o_, "title", true)) {
             title_ = title_text(o_, autot, shown);
         }
-        // the colour bars: one per panel, or one per quantity in a column (merged, nested zoom)
+        // the colour bars: one per panel, or one per quantity and range in a column (merged, nested zoom)
         if (tile_ && bars_on_) {
             for (size_t i = 0; i < panels_.size(); i++) {
                 const Panel& P = panels_[i];
                 if (!P.p) continue;
                 const std::string q = str(*P.p, "quantity");
+                const double lo = num(*P.p, "lo"), hi = num(*P.p, "hi");
                 bool seen = false;
                 for (const auto& B : bars_)
-                    if (B.quantity == q) seen = true;
+                    if (B.quantity == q && B.lo == lo && B.hi == hi) seen = true;
                 if (seen) continue;
                 Bar B;
                 B.panel = int(i);
                 B.quantity = q;
-                B.lo = num(*P.p, "lo");
-                B.hi = num(*P.p, "hi");
+                B.lo = lo;
+                B.hi = hi;
                 bars_.push_back(B);
             }
         } else if (bars_on_) {
@@ -3343,7 +3344,12 @@ private:
         for (double y : B.ct) tick_mark(g, QPointF(B.cax.right(), y), QPointF(kTickLen, 0));
         for (const auto& tx : B.texts) draw_laid(g, tx);
     }
-    void draw_map(QPainter& g, const Panel& P, double ppt) const { draw_axes_image(g, P.img, P.ax, P.ax, true, ppt); }
+    // (resampled as a single map's: cell by cell for classes and "match the data", else as imshow does by itself)
+    void draw_map(QPainter& g, const Panel& P, double ppt) const {
+        const bool nearest = flag(o_, "match_data", false) || explore::named_colours(str(*P.p, "cmap")) ||
+                             auto_nearest(g, P.img, P.ax, ppt);
+        draw_axes_image(g, P.img, P.ax, P.ax, nearest, ppt);
+    }
     void draw_frame(QPainter& g, const Panel& P) const {
         if (!P.frame) return;
         g.setBrush(Qt::NoBrush);

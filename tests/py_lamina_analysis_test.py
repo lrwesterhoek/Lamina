@@ -388,7 +388,7 @@ def t_environment_script():
 def python_evolution(c, rv_mpc, n_boot, min_count):
     """The overlay plot_void_profile_evolution.py computed itself before lamina did (its evolution() and _boot_mean,
     copied), on the per-void profiles of a lamina table."""
-    from dtfelib import profiles, fields as dtfe
+    from dtfelib import profiles, spectra
 
     def boot_mean(values, rng):
         v = np.asarray(values, dtype=np.float64)
@@ -400,7 +400,7 @@ def python_evolution(c, rv_mpc, n_boot, min_count):
         means = v[rng.integers(0, v.size, size=(n_boot, v.size))].mean(axis=1)
         return float(v.mean()), float(np.percentile(means, 16)), float(np.percentile(means, 84))
 
-    cosmo = dtfe.get_cosmology_params(Z)
+    cosmo = spectra.get_cosmology_params(Z)
     a, h = cosmo["a"], cosmo["H_z"]
     r = np.asarray(c["r_mpc"], dtype=np.float64)
     prof = {"bins": c["bins"], "r_mpc": r, "density": c["profile_density"],
@@ -468,9 +468,9 @@ def t_overlay_and_restack():
                          "v_r": c["profile_v_r"], "single": c["profile_single"]}, edges_mpc=(0.0, hi, 40.0), n_boot=200)
     same("restack density mean", r2["density_mean"], st["density"]["mean"])
     same("restack density hi", r2["density_hi"], st["density"]["hi"])
-    for flag in ("--radius", "--sample", "--definition", "--points"):
-        val = {"--radius": "r_eff", "--sample": "deep", "--definition": "ridge", "--points": "100"}[flag]
-        p = subprocess.run([str(LAMINA), "profiles", "--restack", str(out), "-o", str(TMP / "x.h5"), flag, val],
+    for flag in ("--radius r_eff", "--sample deep", "--definition ridge", "--points 100", "--smooth-mpc 8", "--smooth-cells 4", "--footprint 21", "--coarsen 2",
+                 "--smoothing fourier", "--gate ellipsoid", "--box-mpc 200", "--python"):
+        p = subprocess.run([str(LAMINA), "profiles", "--restack", str(out), "-o", str(TMP / "x.h5"), *flag.split()],
                            capture_output=True, text=True)
         assert p.returncode == 2 and "--restack" in p.stderr, (flag, p.returncode, p.stderr)
     assert c["hsw_at_bound"].shape == c["hsw_params"].shape, c["hsw_at_bound"].shape
@@ -482,7 +482,7 @@ def t_header_cosmology():
     header without them (the fixtures above) keeps Planck 2015, the Python's numbers."""
     import shutil
     import h5py
-    from dtfelib import fields as dtfe
+    from dtfelib import spectra
     snap2 = TMP / "SIM2" / "snapdir_050"
     snap2.mkdir(parents=True, exist_ok=True)
     for f in SNAP.glob("ps_output.a_*"):
@@ -504,7 +504,7 @@ def t_header_cosmology():
     c = read_table(out)
     assert c["@cosmology"] == "header" and (c["@omega_m"], c["@omega_lambda"], c["@hubble_h"]) == (0.25, 0.75, 0.72)
     same("density profiles", c["profile_density"], base["profile_density"])
-    new, old = dtfe.get_cosmology_params(Z, 72.0, 0.25, 0.75), dtfe.get_cosmology_params(Z)
+    new, old = spectra.get_cosmology_params(Z, 72.0, 0.25, 0.75), spectra.get_cosmology_params(Z)
     ratio = (new["f_growth"] * new["H_z"]) / (old["f_growth"] * old["H_z"])
     close("v_r_linear in the header's cosmology", c["v_r_linear"], base["v_r_linear"] * ratio)
     env = TMP / "env_cos.h5"

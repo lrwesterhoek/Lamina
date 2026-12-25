@@ -2614,9 +2614,13 @@ Plane map_plane(const OutputSet& o, const std::string& name, int axis, int64_t i
 }
 
 std::string average_why_not(const std::string& name) {
-    if (name == "caustic" || name == "caustic_class" || name == "hidden_streams")
+    if (name == "caustic" || name == "caustic_class" || name == "hidden_streams" || is_class_field(name))
         return "one plane only";
     return "";
+}
+
+bool mass_weighted(const OutputSet& o, const std::string& name) {
+    return (name == "velocity" || name == "velocity_rho") && o.has("density");
 }
 
 namespace {
@@ -2702,7 +2706,7 @@ Plane averaged_plane(const OutputSet& o, const std::string& name, int axis, int6
         if (!why.empty()) throw std::runtime_error("not averaged: " + why);
     }
     if (!wrap_in.value_or(o.wraps())) i0 = std::min(std::max<int64_t>(0, i0), n - k);
-    const bool mass = name == "velocity" && o.has("density") &&
+    const bool mass = mass_weighted(o, name) &&
                       (component == "norm" || component == "x" || component == "y" || component == "z");
     if (!mass) return volume_average(o, name, axis, i0, k, f, component, gradient);
     const int64_t m = n / f;
@@ -2714,7 +2718,7 @@ Plane averaged_plane(const OutputSet& o, const std::string& name, int axis, int6
     static const char* const kXyz[3] = {"x", "y", "z"};
     if (o.dim == 3 && (grid[0] = cell_values(o, "density", "value", "stored")))
         for (int q = 0; q < comps; q++)
-            if (!(grid[q + 1] = cell_values(o, "velocity", kXyz[q], "stored"))) break;
+            if (!(grid[q + 1] = cell_values(o, name, kXyz[q], "stored"))) break;
     const bool memory = grid[0] && grid[1] && grid[2] && grid[3];
     auto add = [&](int64_t planes, const auto& row_of) {
 #pragma omp parallel if (planes * n * n >= 65536)
@@ -2746,19 +2750,19 @@ Plane averaged_plane(const OutputSet& o, const std::string& name, int axis, int6
             return static_cast<const double*>(buf);
         });
         if (grid[0]->cube) check_lost(o.file("density")->path, grid[0]->cube);
-        if (grid[1]->cube) check_lost(o.file("velocity")->path, grid[1]->cube);
+        if (grid[1]->cube) check_lost(o.file(name)->path, grid[1]->cube);
     } else {
         for (int64_t t = 0; t < k; t++) {
             Plane p[4];
             p[0] = slice(o, "density", axis, plane_at(t), "value");
-            for (int q = 0; q < comps; q++) p[q + 1] = slice(o, "velocity", axis, plane_at(t), kXyz[q]);
+            for (int q = 0; q < comps; q++) p[q + 1] = slice(o, name, axis, plane_at(t), kXyz[q]);
             add(1, [&](int which, int64_t, int64_t r, double*) { return p[which].v.data() + r * n; });
         }
     }
     std::vector<double> plain[3];               // a block without mass: its plain mean
     if (std::any_of(W.begin(), W.end(), [](double w) { return !(w > 0); }))
         for (int q = 0; q < comps; q++)
-            plain[q] = volume_average(o, "velocity", axis, i0, k, f, std::string(1, "xyz"[q]), gradient).v;
+            plain[q] = volume_average(o, name, axis, i0, k, f, std::string(1, "xyz"[q]), gradient).v;
     Plane out = make_plane(m, m);
     for (size_t b = 0; b < out.v.size(); b++) {
         double v[3] = {0, 0, 0};
@@ -2876,7 +2880,7 @@ std::optional<Arrows> arrow_field(const OutputSet& o, const std::string& name, i
     const int64_t index = index_in ? *index_in : o.n / 2;
     const int64_t n = o.n;
     const bool wrap = opt.wrap.value_or(o.wraps());
-    const bool mass = opt.mass && name == "velocity" && o.has("density");
+    const bool mass = opt.mass && mass_weighted(o, name);
     const std::string along[2] = {std::string(1, "xyz"[rest[0]]), std::string(1, "xyz"[rest[1]])};
     // the slab's planes (slab_plane's)
     const int64_t thick = o.dim == 2 ? 1 : std::clamp<int64_t>(opt.thickness, 1, n);
@@ -3088,7 +3092,7 @@ std::shared_ptr<const OutputSet> coarse_output(const std::shared_ptr<const Outpu
 
 std::shared_ptr<const OutputSet> preview_output(const std::shared_ptr<const OutputSet>& o, const std::string& name,
                                                 const std::string& gradient, const std::vector<int>& levels_in) {
-    if (!o || o->dim != 3) return nullptr;
+    if (!o || o->dim != 3 || is_class_field(name)) return nullptr;      // (the copies are means over blocks)
     // (a mean-field derivative: found from the coarse velocity, as the full map from the full one)
     const bool derived = o->computes_mean_field(name, gradient);
     if (!derived && o->from_velocity(name, gradient)) return nullptr;
@@ -3316,6 +3320,8 @@ std::string smooth3d_kind(const OutputSet& o, const std::string& name, const std
     if (o.dim != 3) return "2D grid";
     if (hires) return "hi-res slice";
     if (name == "caustic" && fold_exact(o)) return "fold map";
+    if (is_class_field(name)) return "class map";
+    if (!o.equal_sides()) return "the box is not a cube";
     if (is_derived || (gradient == "mean-field" && o.gradient_family(name, gradient) == "mean" &&
                        o.is_ps() && !o.face_gradient()))
         return "mean-field map";

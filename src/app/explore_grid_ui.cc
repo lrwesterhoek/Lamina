@@ -482,8 +482,7 @@ GridResult make_grid(const GridRequest& q, const std::function<void(const GridRe
                                 o.computes_mean_field(p->field, q.gradient);
         if (with_plane) it.cube = q.cube_range(q, *p, it.idx, true);
         if (!it.hires) {
-            const double cell = o.box ? o.length()[0] / double(o.n) : 1.0;
-            const double sigma = q.smooth_mpc > 0 && !ex::is_class_part(p->component) ? q.smooth_mpc / cell : 0.0;
+            const double sigma = ex::is_class_part(p->component) || ex::is_class_field(p->field) ? 0.0 : o.smooth_cells(q.smooth_mpc);
             const std::string key = "plane|grid|" + address(p->out.get()) + p->field + "|" + p->component + "|" +
                                     q.gradient + "|" + key_of({double(axis), double(it.idx), double(p->thickness), sigma, double(q.smooth3d)}) +
                                     files_now(ex::source_files(o, p->field, q.gradient));
@@ -785,7 +784,10 @@ GridResult make_grid(const GridRequest& q, const std::function<void(const GridRe
         }
     }
     // one quantity, one range: its colour bar under the picture, as the single map has
-    if (diff.quantities.size() == 1 && (q.shared || q.merged || diff.outs.size() == 1)) {
+    std::set<std::pair<double, double>> ranges;
+    for (const auto& it : items)
+        if (it) ranges.emplace(it->lo, it->hi);
+    if (diff.quantities.size() == 1 && ranges.size() == 1) {
         for (const auto& it : items)
             if (it) {
                 const ex::OutputSet& o = *it->p.out;
@@ -1342,13 +1344,13 @@ void GridPanel::update_merge() {
     const bool ok = merge_applicable() && !zoom;
     merge_->setEnabled(ok);
     merge_->setToolTip(ok ? "" : zoom ? "Not with the nested zoom" : "Needs panels of one box size");
-    const bool merged = ok && merge_->isChecked();
-    shared_->setEnabled(!merged);
+    const bool one = zoom || (ok && merge_->isChecked());     // (one colour bar serves the panels: one range)
+    shared_->setEnabled(!one);
     const QSignalBlocker bl(shared_);
-    if (merged && !shared_user_) {             // forced on while merged; the user's own choice comes back after
+    if (one && !shared_user_) {                // forced on meanwhile; the user's own choice comes back after
         shared_user_ = shared_->isChecked();
         shared_->setChecked(true);
-    } else if (!merged && shared_user_) {
+    } else if (!one && shared_user_) {
         shared_->setChecked(*shared_user_);
         shared_user_.reset();
     }
@@ -1398,10 +1400,9 @@ std::optional<GridRequest> GridPanel::request() const {
     q.cube_range = c.cube_range, q.cube_slow = c.cube_slow;
     if (q.smooth3d)
         for (const auto& p : q.panels)
-            if (p && p->field == c.field) {
-                const double cell = p->out->box ? p->out->length()[0] / double(p->out->n) : 1.0;
-                if (!ex::smooth3d_why(*p->out, p->field, c.gradient, false, q.smooth_mpc / cell).empty()) q.smooth3d = false;
-            }
+            if (p && p->field == c.field &&
+                !ex::smooth3d_why(*p->out, p->field, c.gradient, false, p->out->smooth_cells(q.smooth_mpc)).empty())
+                q.smooth3d = false;
     q.shared = shared_->isChecked();
     q.zoom = zoom_request(rows, cols, q.axis);
     q.merged = merge_->isChecked() && merge_->isEnabled() && !q.zoom;

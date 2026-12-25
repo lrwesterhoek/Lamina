@@ -49,10 +49,13 @@ std::string mean_field_old_stamp_path(const std::string& velocity);   // '<prefi
 std::optional<json::object> mean_field_record(const std::string& velocity);
 // 'density': the density grid the extras with ExtraField::density were made from ('' when none of 'names' needs it).
 // 'gradient': the run's own velocity-gradient grid the fields 'from_gradient' were made from (tool_meanfield_write.cc
-// run_gradient_grid; '' when none was): those are vouched for only while it is unchanged too.
+// run_gradient_grid; '' when none was): those are vouched for only while it is unchanged too. 'factors': of those of
+// 'names' that hang on the cosmology (tool_meanfield_write.cc cosmo_factors), for the tool to compare with today's.
 void write_mean_field_stamp(const std::string& velocity, double box_mpc, const std::vector<std::string>& names,
                             const std::string& density = "", const std::string& gradient = "",
-                            const std::vector<std::string>& from_gradient = {});
+                            const std::vector<std::string>& from_gradient = {}, const std::map<std::string, double>& factors = {});
+// The factors a record has for fields that hang on the cosmology (its "factors" object: field -> number; {} when none).
+std::map<std::string, double> mean_field_factors(const json::object& record);
 // The fields a record says were made from the run's own gradient grid (its "gradient" object; {} when none).
 std::vector<std::string> mean_field_from_gradient(const json::object& record);
 void clear_mean_field_stamp(const std::string& velocity);   // nothing vouched for (while the step writes)
@@ -118,6 +121,13 @@ struct SnapshotMeta {
 SnapshotMeta read_snapshot_meta(const std::string& combined);
 std::optional<SnapshotMeta> own_file_meta(const std::string& root);     // the same of a file of one's own ('<root>.gui.json')
 std::string first_combined_in(const std::string& dir);       // sorted combined_*.hdf5, '' when none
+// What the programs write beside grids of a part of a box ('<root>.extent.json', src/input_output.cc writeExtent)
+struct GridExtent {
+    std::vector<double> box_mpc;            // x0 x1 y0 y1 [z0 z1]
+    bool window = false;                    // only a --grid-window of that box
+    bool periodic = false;                  // the whole periodic box, which the run was given
+};
+std::optional<GridExtent> grid_extent(const std::string& root);
 // A snapshot folder's grid set named '<base><size>' (ps_output1024.*, output512.*) when it has no plain '<base>.*' set:
 // the prefix whose density grid (.a_den, else .den) is the largest file (the finest grid; equal sizes: the first name),
 // '' when there is none.

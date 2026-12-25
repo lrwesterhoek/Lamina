@@ -1744,6 +1744,10 @@ int stack_main(Args& a) {
     side["method"] = a.method;
     side["snapshot"] = combined;
     side["initial_positions"] = ics.empty() ? json::value(nullptr) : json::value(ics);
+    const std::pair<const char*, std::string> inputs[] = {{"snapshot", combined}, {"initial_positions", ics}};
+    for (const auto& [k, path] : inputs)
+        if (const FileStamp st = file_stamp(path); st.ok())
+            side[std::string(k) + "_stamp"] = json::object{{"size", st.size}, {"mtime_ns", st.mtime_ns}};
     side["mpc_unit"] = a.mpc_unit;
     side["box"] = head.box;
     side["redshift"] = head.redshift;
@@ -1771,14 +1775,17 @@ int stack_main(Args& a) {
         side["virtual_offset"] = json::array{voff[0], voff[1], voff[2]};
     }
     const std::string sidecar = path_join(out, "stack.json");
+    bool stamped = true;                                         // (a folder of before the stamps: which file it is of is not known)
     if (is_file(sidecar)) {
         auto have_v = read_json_file(sidecar);
         if (!have_v || !have_v->is_object()) die(sidecar + " cannot be read (not JSON); move the folder away or give another -o");
         const json::object& have = have_v->as_object();
         static const char* const kIdentity[] = {"format", "method", "snapshot", "initial_positions", "mpc_unit", "axis", "u0",
-                                                "u1", "v0", "v1", "w0", "w1", "nu", "nv", "slices", "fields", "server_options"};
+                                                "u1", "v0", "v1", "w0", "w1", "nu", "nv", "slices", "fields", "server_options",
+                                                "box", "redshift"};
         std::vector<std::string> diff;
         for (const char* k : kIdentity) {
+            if (!have.contains(k) && (std::string(k) == "box" || std::string(k) == "redshift")) continue;
             const json::value dflt = std::string(k) == "method" ? json::value("point") : json::value(nullptr);
             const json::value av = have.contains(k) ? have.at(k) : dflt;
             const json::value bv = side.contains(k) ? side.at(k) : dflt;
@@ -1790,6 +1797,16 @@ int stack_main(Args& a) {
                 same = py_equal(av, bv);
             }
             if (!same) diff.push_back(std::string(k) + ": the folder has " + py_repr(av) + ", this run asks for " + py_repr(bv));
+        }
+        for (const auto& [k, path] : inputs) {
+            const std::string key = std::string(k) + "_stamp";
+            const json::value *was = have.if_contains(key), *now = side.if_contains(key);
+            if (!now) continue;
+            stamped = stamped && was && was->is_object();
+            // ('lamina merge --add-fields' makes a snapshot larger and keeps its time)
+            if (was && was->is_object() && (json_int(was->at("mtime_ns")) != json_int(now->at("mtime_ns")) ||
+                                            json_int(was->at("size")) > json_int(now->at("size"))))
+                diff.push_back(std::string(k) + ": the file at " + path + " is not the one its slices were made from");
         }
         if (!diff.empty()) {
             std::cout << "!! " << out << " holds another stack; it is left as it is. Give another -o, or move it away:\n";
@@ -1860,6 +1877,9 @@ int stack_main(Args& a) {
         if (!a.no_voids) stack_voids(out, geo, fields, log);
         return 0;
     }
+    if (!stamped && n_done)
+        log("!! This folder does not say which files its slices were made from. If the snapshot or the initial positions were "
+            "replaced since, move it away and start again");
     if (a.max_slices > 0 && int64_t(todo.size()) > a.max_slices) todo.resize(size_t(a.max_slices));
 
     std::unique_ptr<Child> caffeinate;

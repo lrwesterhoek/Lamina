@@ -401,12 +401,12 @@ def t_mass_seeds():
     return f"seeds follow the mass ({got:.2f} of them where {want:.2f} of the mass is), the same every time"
 
 
-def stream(name, count=10, lo=(0.5, 0.5), hi=(19.5, 19.5)):
+def stream(name, count=10, lo=(0.5, 0.5), hi=(19.5, 19.5), seeding="area"):
     o = BY_ROOT[str(Path(DIRS[1]) / name)]
     r = dict(MASS, op="compute", mode="stream", output=str(o.root), axis=2, rest=[0, 1], position=0.0,
-             lo=list(lo), hi=list(hi), count=count)
+             lo=list(lo), hi=list(hi), count=count, seeding=seeding)
     g = lamina(ARGS, [r])[0]
-    assert "error" not in g, g
+    assert "error" not in g and g["seeding"] == seeding, g
     return o, g, [arr(l) for l in g["lines"]]
 
 
@@ -496,10 +496,12 @@ def t_resolution():
     r0 = dict(SETTINGS, op="compute", mode="stream", output=str(o.root), axis=2, rest=[0, 1],
               position=float(o.lo[2] + 0.4 * o.length[2]), lo=[float(o.lo[0]), float(o.lo[1])],
               hi=[float(o.lo[0] + o.length[0]), float(o.lo[1] + o.length[1])], count=8)
-    d, same, full = lamina(ARGS, [r0, dict(r0, resolution=FLOW_N), dict(r0, resolution=32)])
+    d, same, full, mass = lamina(ARGS, [r0, dict(r0, resolution=FLOW_N), dict(r0, resolution=32), dict(r0, resolution=32, seeding="mass")])
     assert d["grids"] == same["grids"] and all(eq(arr(x), arr(y)) for x, y in zip(d["lines"], same["lines"]))
     assert "32³" in full["grids"][0] and "averaged" not in full["grids"][0], full["grids"]
     assert len(full["lines"]) > 0
+    # the grid's own cells have no density beside them: the quick grid's
+    assert mass["grids"] == full["grids"] and mass["seeding"] == "mass" and mass["lines"] != full["lines"], mass["seeding"]
     return f"{len(base)} path/streak requests equal two at a time (vmax cached), stream at {FLOW_N} = default, at 32: " \
            f"{full['grids'][0]}"
 
@@ -591,8 +593,9 @@ def p_read(path):
             pt["Velocities"][:].astype(float) * np.sqrt(a)
 
 
-def p_expect(files, a_shown, axis, rest, pos, hw, lo, hi, count, truth):
-    """The lines particle_paths must draw, worked out here from the files alone, and the true X0 + S a^2 curves."""
+def p_expect(files, a_shown, axis, rest, pos, hw, lo, hi, count, truth, uniform=False):
+    """The lines particle_paths must draw, worked out here from the files alone, and the true X0 + S a^2 curves.
+    'uniform': of each of the window's count x count parts the particle with the smallest hash."""
     L = P_BOX / 1000.0
     snaps = sorted((p_read(f) for f in files), key=lambda s: s[0])
     at = int(np.argmin([abs(s[0] - a_shown) for s in snaps]))
@@ -606,7 +609,11 @@ def p_expect(files, a_shown, axis, rest, pos, hw, lo, hi, count, truth):
         x[:, rest[j]] = v
     x[:, axis] = pos + off
     idx = np.nonzero(keep)[0]
-    idx = idx[np.argsort(mix64(ids[idx]), kind="stable")][:count * count]
+    idx = idx[np.argsort(mix64(ids[idx]), kind="stable")]
+    if uniform:
+        part = [np.minimum(((x[idx, rest[j]] - lo[j]) / (hi[j] - lo[j]) * count).astype(int), count - 1) for j in range(2)]
+        idx = idx[np.unique(part[0] * count + part[1], return_index=True)[1]]
+    idx = idx[:count * count]
     idx = idx[np.argsort(ids[idx])]
     a_s = np.array([s[0] for s in snaps])
     t = np.linspace(a_s[0], a_s[-1], 96)
@@ -637,12 +644,132 @@ def p_expect(files, a_shown, axis, rest, pos, hw, lo, hi, count, truth):
     return lines, true
 
 
+def close(a, b, tol, what):
+    err = np.max(np.abs(np.asarray(a, float) - np.asarray(b, float)))
+    assert err <= tol, (what, err)
+
+
+def t_own_spread():
+    """Asked for nothing, path lines are spread by mass and the others uniformly; streaklines by mass leave from
+    mass seeds."""
+    rng = np.random.default_rng(51)
+    base = [{k: v for k, v in dict(r, weighting="mass", cache_dir=MASS["cache_dir"]).items() if k != "seeding"}
+            for r in compute_requests(rng, ("stream", "path", "streak")) if r["mode"] == "stream" or r["other"]]
+    own, area, mass = (lamina(ARGS, [dict(r, **s) for r in base]) for s in ({}, {"seeding": "area"}, {"seeding": "mass"}))
+    for r, g, a, m in zip(base, own, area, mass):
+        assert "error" not in g, (r, g["error"])
+        assert g == (m if r["mode"] == "path" else a), (r["mode"], "not its own spread")
+        assert (a["seeding"], m["seeding"]) == ("area", "mass") and a["lines"] != m["lines"], (r, m["seeding"])
+        if r["mode"] == "streak":
+            n = max(3, (r["count"] + 1) // 2)
+            sd = lamina(ARGS, [dict(r, op="mass_seeds", count=n, seed=1)])[0]["seeds"]
+            assert m["dots"] == sd and len(sd) == n * n, (len(m["dots"]), n)
+    return f"{len(base)} requests"
+
+
+def t_mass_streamlines():
+    """Streamlines spread by mass: in a vortex with a density exp(x / 4) they turn with it, about as much line as the
+    even ones, apart as 1 / sqrt(density / mean) within its limits; one density everywhere gives the even lines."""
+    from scipy.spatial import cKDTree
+    count, dsep = 20, 19.0 / 20
+    _o, _g, even = stream("vortex", count)
+    _o, g, lines = stream("vortex", count, seeding="mass")
+    x = (np.arange(4 * count) + 0.5) * (19.0 / (4 * count)) + 0.5
+    rho = np.exp((x - 10.0) / 4.0)
+    k = np.exp(-0.5 * ((x[:, None] - x[None]) / (0.5 * dsep)) ** 2)
+    rho = (k @ rho) / k.sum(1)
+    want = lambda at: dsep * np.clip(np.interp(at, x, rho / rho.mean()) ** -0.5, 0.4, 2.0)      # noqa: E731
+    pts = np.concatenate([np.c_[ln, np.full(len(ln), i)] for i, ln in enumerate(lines)])
+    tree = cKDTree(pts[:, :2])
+    near = np.array([min([np.hypot(*(pts[j, :2] - p[:2])) for j in tree.query_ball_point(p[:2], 4 * dsep) if pts[j, 2] != p[2]],
+                         default=np.nan) for p in pts[::7]])
+    sep = near / want(pts[::7, 0])
+    assert np.nanmin(sep) > 0.45, np.nanmin(sep)                          # never nearer than half the distance there
+    left, right = (np.nanmedian(near[(pts[::7, 0] > a) & (pts[::7, 0] < b)]) for a, b in ((1, 6), (14, 19)))
+    ratio = np.mean(want(np.linspace(1, 6, 50))) / np.mean(want(np.linspace(14, 19, 50)))
+    assert 0.6 * ratio < left / right < 1.6 * ratio and left / right > 1.8, (left, right, ratio)
+    for ln in lines:
+        st, mid = np.diff(ln, axis=0), 0.5 * (ln[1:] + ln[:-1]) - 10.0
+        assert np.all(st[:, 0] * -mid[:, 1] + st[:, 1] * mid[:, 0] > 0), "against the vortex"
+    ink = [sum(np.hypot(*np.diff(ln, axis=0).T).sum() for ln in ls) for ls in (even, lines)]
+    assert 0.6 < ink[1] / ink[0] < 1.4, ink
+    flat = TMP / "flat"                               # one density: the even lines
+    v = np.fromfile(Path(DIRS[1]) / "saddle.a_vel", np.float32)
+    write(flat / "saddle.a_vel", v)
+    write(flat / "saddle.a_den", np.full(len(v) // 2, 3.0, np.float32))
+    shutil.copy(Path(DIRS[1]) / "saddle.gui.json", flat / "saddle.gui.json")
+    r = dict(MASS, op="compute", mode="stream", output=str(flat / "saddle"), axis=2, rest=[0, 1], position=0.0, lo=[0.5, 0.5],
+             hi=[19.5, 19.5], count=12)
+    a, b = lamina(["flow", "--root", str(TMP / "none"), "--dir", str(flat)], [r, dict(r, seeding="area")])
+    assert a["seeding"] == "mass" and a["lines"] == b["lines"] and len(b["lines"]) > 5, (len(a["lines"]), len(b["lines"]))
+    return f"{len(even)} even lines, {len(lines)} by mass, {left:.2f} apart where thin, {right:.2f} where dense (wanted ratio {ratio:.1f})"
+
+
+def t_speeds():
+    """The speed and the scale factor along the lines: a uniform velocity that grows between two snapshots gives path
+    lines the snapshots' speeds at their ends, a streakline the later one's; particles on X0 + S a^2 their own."""
+    root = TMP / "steady"
+    sim = root / "TNG50-3-Dark"
+    v = np.array([100.0, 50.0, 20.0])
+    for snap, z, f in ((50, 1.0, 1.0), (67, 0.5, 1.5), (99, 0.0, 2.0)):
+        d = sim / f"snapdir_{snap:03d}"
+        snapshot(d / f"combined_{snap:03d}.hdf5", z=z)
+        write(d / "ps_output.a_den", np.ones((8,) * 3, np.float32))
+        write(d / "ps_output.a_vel", np.broadcast_to(f * v, (8, 8, 8, 3)).astype(np.float32))
+    ends = [str(sim / f"snapdir_{s:03d}" / "ps_output") for s in (50, 99)]
+    reqs = [dict(SETTINGS, op="compute", mode=m, output=o, other=p, axis=1, rest=[0, 2], position=9.0, lo=[0.0, 0.0],
+                 hi=[35.0, 35.0], count=4) for m in ("path", "streak") for o, p in (ends, ends[::-1])]
+    speed = np.hypot(np.hypot(*v[:2]), v[2])
+    for r, g in zip(reqs, lamina(["flow", "--root", str(root)], reqs)):
+        assert "error" not in g, g["error"]
+        sp, a = np.array([[num(x) for x in s] for s in g["speed"]]), np.array([num(x) for x in g["when"]])
+        assert sp.shape == (len(g["lines"]), len(a)) and all(len(ln) == len(a) for ln in g["lines"]), (sp.shape, len(a))
+        if r["mode"] == "streak":
+            assert len(a) == 40 and np.all(np.diff(a) < 0), a            # from the dot to the oldest matter
+            close([a[0], a[-1]], [1.0, 0.5], 1e-12, "releases")
+            close(sp, 2 * speed, 1e-3, "a streakline's speed is the later snapshot's")
+            continue
+        assert np.all(np.diff(a) > 0) and len(a) > 2, a
+        close([a[0], a[-1]], [0.5, 1.0], 1e-12, "path times")
+        # between two snapshots both the rate and k = 1 / (a^2 H) run linearly in a (the files hold km/s over sqrt(a))
+        at = np.array([0.5, 1 / 1.5, 1.0])
+        k = 1.0 / (at ** 2 * p_hubble(at))
+        want = speed * np.interp(a, at, k * [1.0, 1.5, 2.0] * np.sqrt(at)) / np.interp(a, at, k)
+        close(sp / want, 1.0, 1e-5, "path speeds")
+    # a velocity along x that grows with z (0 at z = 0): each path line, drawn over y and z, has its own height's speed
+    d = root / "TNG100-3-Dark"
+    v = np.zeros((16, 16, 16, 3), np.float32)
+    v[..., 0] = 10.0 * (np.arange(16) + 0.5)
+    for snap, z in ((50, 1.0), (99, 0.0)):
+        snapshot(d / f"snapdir_{snap:03d}" / f"combined_{snap:03d}.hdf5", z=z, box_kpc=16000.0)
+        write(d / f"snapdir_{snap:03d}" / "ps_output.a_den", np.ones((16,) * 3, np.float32))
+        write(d / f"snapdir_{snap:03d}" / "ps_output.a_vel", v)
+    g = lamina(["flow", "--root", str(root)], [dict(SETTINGS, op="compute", mode="path", axis=0, rest=[1, 2], position=8.0, count=5,
+                                                    output=str(d / "snapdir_099" / "ps_output"), lo=[2.0, 2.0], hi=[14.0, 14.0],
+                                                    other=str(d / "snapdir_050" / "ps_output"))])[0]
+    height = np.array([arr(ln)[-1][1] for ln in g["lines"]])                     # (cells of 1 Mpc)
+    close([num(s[-1]) for s in g["speed"]], 10.0 * height, 0.01, "each path line's own speed")
+    assert np.ptp(height) > 5, height
+    proot, by_z, (ids, x0, sv) = p_build(TMP)
+    lo, hi = [0.0, 0.0], [35.0, 35.0]
+    g = lamina(["flow", "--root", str(proot)], [dict(SETTINGS, op="compute", mode="particles", output=by_z[0.0], other=by_z[1.0],
+                                                     axis=2, rest=[0, 1], position=17.5, half_width=2.0, lo=lo, hi=hi, count=12)])[0]
+    a = np.array([num(x) for x in g["when"]])
+    close(a, np.linspace(0.5, 1.0, 96), 1e-12, "a particle's times")
+    # the three velocity components from the drawn line and its distance from the slice: 2 S a dx/da, times a^2 H
+    for ln, off, sp in zip(g["lines"], g["across"], g["speed"]):
+        x = np.c_[arr(ln), [num(v) for v in off]]
+        s = np.hypot(np.hypot(*(x[-1] - x[0])[:2]), (x[-1] - x[0])[2]) / (1.0 - 0.25)
+        close(np.array([num(v) for v in sp]) / (2 * s * a ** 3 * p_hubble(a)), 1.0, 0.02, "a particle's speed")
+    return f"uniform flow {speed:.0f} to {2 * speed:.0f} km/s; {len(g['lines'])} particles on X0 + S a^2"
+
+
 def t_particles():
     n, slices = 0, 0
     for counted in (False, True):
         k, m = particles_of(counted)
         n, slices = n + k, slices + m
-    return f"{n} particle paths over {slices} slices: the picked particles, their IDs followed through shuffled " \
+    return f"{n} particle paths over {slices} slices (by mass and uniform): the picked particles, their IDs followed through shuffled " \
            f"files, the Hermite curves (= X0 + S a^2 within 2e-3 Mpc), chunked reads equal, slices moved after the " \
            f"first (off the rows kept), IDs from 1 to n and of any size, an end without particles"
 
@@ -666,8 +793,9 @@ def particles_of(counted):
         rest = [a for a in range(3) if a != axis]
         reqs.append(dict(SETTINGS, op="compute", mode="particles", output=by_z[z], other=by_z[z2], axis=axis,
                          rest=rest, position=pos, half_width=hw, lo=lo, hi=hi, count=count))
+    reqs = [dict(r, seeding=s) for r in reqs for s in ("mass", "area")]
     by_row = [dict(r, row_cost=0) for r in reqs]        # (the rows kept are used however small the file)
-    chunked = [dict(r, particle_chunk=7) for r in reqs]
+    chunked = [dict(r, particle_chunk=7 if r["seeding"] == "mass" else 701) for r in reqs]
     bad = dict(reqs[0], other=by_z[2.0])
     got = lamina(pargs, by_row + reqs + chunked + [bad])
     kept, got = got[:len(reqs)], got[len(reqs):]
@@ -680,7 +808,7 @@ def particles_of(counted):
         use = [files[k] for k in sorted(files) if min(z, z2) <= k <= max(z, z2)]
         hw = r["half_width"] or 0.5 * P_BOX / 1000.0 / 16
         want, true = p_expect(use, 1.0 / (1.0 + z), r["axis"], r["rest"], r["position"], hw, r["lo"], r["hi"],
-                              r["count"], truth)
+                              r["count"], truth, r["seeding"] == "area")
         assert len(g["lines"]) == len(want) > 0, (r, len(g["lines"]), len(want))
         assert g["snapshots"] == len(use) and sorted(g["grids"]) == sorted(Path(f).name for f in use), g["grids"]
         for gl, wl, tl in zip(g["lines"], want, true):
@@ -703,6 +831,68 @@ def particles_of(counted):
     return n, len(reqs)
 
 
+W_BOX, W_N = 40.0, 16                              # Mpc; the window [10, 20]^3 and its cells
+W_X0, W_IDS = np.random.default_rng(19).uniform(0, W_BOX, (4000, 3)), np.arange(1, 4001, dtype=np.uint64)
+
+
+def window_grids():
+    """Grids of part of a periodic box ('--grid-window') at z = 1 and 0, an outflow v_x = 60 (x - 15) km/s, and their
+    snapshots, whose particles move by 1 Mpc in x between the two: the outputs, the cells' x and v_x there."""
+    import h5py
+    x = 10 + (np.arange(W_N) + 0.5) * 10 / W_N
+    vel = np.zeros((W_N,) * 3 + (3,), np.float32)
+    vel[..., 0] = 60 * (x - 15)[:, None, None]
+    d, roots = TMP / "window", {}
+    for z in (1.0, 0.0):
+        snap, root = d / f"snap_{z:.0f}.hdf5", d / f"win_{z:.0f}"
+        snapshot(snap, box_kpc=W_BOX, z=z)
+        with h5py.File(snap, "a") as f:
+            g = f.create_group("PartType1")
+            g["Coordinates"], g["ParticleIDs"] = np.mod(W_X0 + [1.0 - z, 0, 0], W_BOX), W_IDS
+        write(Path(f"{root}.a_vel"), vel)
+        write(Path(f"{root}.a_den"), np.ones((W_N,) * 3, np.float32))
+        Path(f"{root}.gui.json").write_text(json.dumps({
+            "estimator": "ps", "dim": 3, "box_mpc": [10, 20] * 3, "window": [10, 20] * 3, "periodic": True, "redshift": z,
+            "input_file": str(snap), "mpc_unit": 1.0}))
+        roots[z] = str(root)
+    req = dict(SETTINGS, output=roots[1.0], axis=2, rest=[0, 1], position=15.0, lo=[10, 10], hi=[20, 20], count=8)
+    return ["flow", "--root", str(d / "none"), "--dir", str(d)], req, roots[0.0]
+
+
+def t_window():
+    """A grid of part of the box does not wrap: the velocity at its faces is the edge cells', a line ends at
+    the step that would leave it."""
+    args, req, other = window_grids()
+    edge = 60 * (5 - 5 / W_N) * 0.5 ** 0.5                                   # (a snapshot's velocities times √a)
+    faces = [[10.1, 15, 15], [19.9, 15, 15], [10.1, 10.1, 19.9]]
+    grid, stream, path = lamina(args, [
+        dict(req, op="grid", points=np.ravel(faces).tolist()), dict(req, op="compute", mode="stream"),
+        dict(req, op="compute", mode="path", other=other, count=20)])
+    vx = np.reshape([num(v) for v in grid["samples"]], (-1, 3))[:, 0]
+    assert not grid["periodic"] and np.allclose(vx, [-edge, edge, -edge]), (grid["periodic"], vx)
+    at = np.concatenate([np.column_stack([arr(ln)[:, 0], [num(v) for v in sp]]) for ln, sp in zip(stream["lines"], stream["speed"])])
+    near = np.abs(at[:, 0] - 15) > 4.8
+    assert near.any() and np.allclose(at[near, 1], edge, rtol=1e-3), (near.sum(), at[near][:5])
+    x = np.array([arr(ln)[[0, -1], 0] for ln in path["lines"]]) - 15
+    far = np.abs(x[:, 0]) > 4.6
+    assert far.any() and (np.abs(x[:, 1]) < 5 - 1e-3).all() and (np.abs(x[far, 1]) > 5 - 5 / W_N).all(), x[far]
+    return f"{edge:.0f} km/s at the faces, {far.sum()} lines ended half a cell or less from where they leave"
+
+
+def t_window_particles():
+    """The particles' paths over a grid of part of the box: those inside it, placed by the simulation's own box."""
+    args, req, other = window_grids()
+    own = lamina(args, [dict(req, op="compute", mode="particles", other=other, half_width=3.0, count=60)])[0]
+    assert "error" not in own, own
+    inside = np.all(np.abs(W_X0 - 15) <= [5, 5, 3], axis=1)
+    lines = [arr(ln) for ln in own["lines"]]
+    assert np.allclose([ln[-1] - ln[0] for ln in lines], [1.0, 0.0], atol=1e-6), lines[0][[0, -1]]
+    assert len(lines) == inside.sum() > 20, (len(lines), inside.sum())
+    first = np.array(sorted(ln[0].tolist() for ln in lines))
+    assert np.allclose(first, np.array(sorted(W_X0[inside][:, :2].tolist())), atol=1e-6)
+    return f"{len(lines)} particles inside, each moved 1 Mpc"
+
+
 def main():
     check("seeds: numpy's default_rng jitter (lamina explore flow seeds == flow.seed_points)", t_seeds)
     check("the flow grid: block averages, units, samples, the cached .npy shared with Python", t_grid)
@@ -714,10 +904,15 @@ def main():
     check("the flow grid averaged by mass (sum rho v / sum rho)", t_mass_grid)
     check("seeds placed by mass", t_mass_seeds)
     check("evenly spaced streamlines: follow the flow, keep apart, fill the window, close around a vortex", t_even_streamlines)
+    check("streamlines spread by mass: closer together where it is, never nearer than half their distance", t_mass_streamlines)
     check("path lines and streaklines with seeds and the flow grid by mass, offsets from the slice", t_paths_mass)
+    check("each kind's own spread, streaklines by mass", t_own_spread)
+    check("the speed and the scale factor along path lines, streaklines and particle paths", t_speeds)
     check("the flow resolution: two snapshots at a time = all held; resolution above flow_n", t_resolution)
     check("a grid at its own cells above the quick resolution, read only where the lines pass", t_in_place)
+    check("a grid of part of the box: no wrap at its faces", t_window)
     check("particle paths: the slab's particles matched by ID through the snapshot files, Hermite curves in a", t_particles)
+    check("particle paths over a grid of part of the box, by the simulation's own box", t_window_particles)
     raise SystemExit(summary())
 
 

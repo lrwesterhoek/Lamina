@@ -10,7 +10,7 @@ from dtfelib import config
 from dtfelib import figures as style
 from dtfelib import lamina
 from dtfelib.cli import add_series_arg, grids_read, make_parser, no_grids, use_snaps
-from dtfelib.cli import run_series, report_series
+from dtfelib.cli import run_series, report_series, end_series
 
 style.apply()
 
@@ -85,7 +85,7 @@ def process_snapshot(snapshot, redshift, sim, method, prefix=None, data_root=Non
         return None
     except Exception as e:
         print(f"  Error: {e}")
-        return None
+        return False
 
 
 def _by_redshift(tables, snapshot_ids):
@@ -237,9 +237,10 @@ def main():
     Path(OUTPUT_DIR).mkdir(parents=True, exist_ok=True)
 
     items = list(config.SNAPSHOT_TO_REDSHIFT.items())
-    tables, failed_snapshots = run_series(            # None where a snapshot failed
+    outcomes, failed_snapshots = run_series(
         items, lambda snapshot, redshift: process_snapshot(snapshot, redshift, args.sim, args.method, args.prefix,
                                                            args.data_root))
+    tables = [t or None for t in outcomes]            # None where a snapshot failed
     snapshot_ids = [snapshot for snapshot, _ in items]
     processed_snapshots = sum(t is not None for t in tables)
     if processed_snapshots > 1:
@@ -249,6 +250,7 @@ def main():
             print(f"\nno evolution over redshift: {e}")
     report_series(processed_snapshots, len(config.SNAPSHOT_TO_REDSHIFT), failed_snapshots)
     print(f"Output saved to: {OUTPUT_DIR}/")
+    end_series(outcomes, args, snapshot_ids)
 
 
 if __name__ == "__main__":

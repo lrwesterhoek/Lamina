@@ -6,7 +6,7 @@ pipeline's products.voids(): on a synthetic snapshot folder (lognormal density, 
   * against products.voids(): the same minima, contrasts, deep flags and positions; the Hessian's eigenvalues to the
     float32 transform's rounding (lamina's default rules take it in double);
   * reused while grid and settings match (the path read from either progress line), and another smoothing
-    (sigma_cells, as plot_smoothing_comparison asks) gives pipeline.build_void_catalog's minima at that smoothing;
+    (sigma_cells) gives pipeline.build_void_catalog's minima at that smoothing;
   * LAMINA_VOID_GATE=ellipsoid reaches lamina as --gate ellipsoid (its own file);
   * plot_contour_filter's per-snapshot numbers come out of the lamina catalogue; a snapshot without grids is skipped.
 The field table ('lamina fields', dtfelib.lamina.fields_of) against the Python products it replaces:
@@ -262,6 +262,24 @@ def t_fields_reuse():
     assert not seen[-1].rstrip().endswith("(cached)"), seen
 
 
+def t_fields_other_box():
+    """A grid whose box only '--box-mpc' gives: another box makes the table again (the smoothing in cells is the same)."""
+    need_lamina()
+    import shutil
+    from dtfelib import lamina
+    bare = TMP / "bare"
+    bare.mkdir()
+    shutil.copy(SNAP / "ps_output.a_den", bare / "ps_output.a_den")
+    seen, tables = [], []
+    for box in ("100", "200", "200"):
+        said = []
+        lamina.run("fields", bare / "ps_output", "-o", bare / "f.h5", "--box-mpc", box, "--smooth-cells", "4", say=said.append)
+        seen.append(any(s.rstrip().endswith("(cached)") for s in said))
+        tables.append(lamina.read_table(bare / "f.h5"))
+    assert seen == [False, False, True], seen
+    assert [t["@box_mpc"] for t in tables] == [100.0, 200.0, 200.0] and tables[1]["@cell_mpc"] == 200.0 / N, [t["@box_mpc"] for t in tables]
+
+
 def t_fields_little_memory():
     """Where memory would ask for the voids of a block average, the tidal frame is at the voids in the grid's own cells."""
     need_lamina()
@@ -323,7 +341,7 @@ def t_fields_scripts():
 for name, fn in (("voids_of reads lamina's catalogue as the Python catalogue's dict", t_read_and_columns),
                  ("the same minima, contrasts and flags as products.voids(); eigenvalues to rounding", t_as_python),
                  ("reused while grid and settings match; the file named by either progress line", t_reuse_and_paths),
-                 ("another smoothing (plot_smoothing_comparison) gives build_void_catalog's minima", t_other_smoothing),
+                 ("another smoothing gives build_void_catalog's minima", t_other_smoothing),
                  ("LAMINA_VOID_GATE=ellipsoid reaches lamina as --gate ellipsoid", t_gate),
                  ("plot_contour_filter's numbers from the lamina catalogue; no grids: skipped", t_script_numbers),
                  ("lamina fields: the critical points, eigenvalue slices, contrast and potential slices and the "
@@ -331,6 +349,7 @@ for name, fn in (("voids_of reads lamina's catalogue as the Python catalogue's d
                  ("lamina fields --tidal: the tidal frame at the catalogue's voids, to rounding", t_fields_tidal),
                  ("lamina fields reused while grid and settings match; another threshold or catalogue: built again",
                   t_fields_reuse),
+                 ("lamina fields: another --box-mpc makes the table again", t_fields_other_box),
                  ("lamina fields --tidal with little memory: never the voids of a block average", t_fields_little_memory),
                  ("plot_PDF_CDF's counts and plot_tidal_correlation's alignments from the field table",
                   t_fields_scripts)):

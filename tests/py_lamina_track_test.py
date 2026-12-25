@@ -14,6 +14,7 @@ catalogue header:
   * refusals; plot_void_tracking.py draws the table (both links) and keeps its .npz files.
 Usage:  python3 tests/py_lamina_track_test.py            (exit 0 = pass; ./lamina is built with 'make lamina')"""
 
+import json
 import os
 import subprocess
 import sys
@@ -548,14 +549,38 @@ def t_redshifts():
         gc.redshift_table.cache_clear()
 
 
+def t_redshifts_past_today():
+    """A run that goes on past z = 0: snapshots 100 and 101 keep their headers' redshifts; without them the table
+    ends at 99."""
+    import h5py
+    from dtfelib import lamina
+    sim = TMP / "future_root" / "Future-Dark"
+    want = {67: 0.5, 99: 0.0, 100: -1 / 3, 101: -0.5}
+    try:
+        for some in ([67, 99], list(want)):
+            for s in some:
+                d = sim / f"snapdir_{s:03d}"
+                d.mkdir(parents=True, exist_ok=True)
+                with h5py.File(d / f"combined_{s:03d}.hdf5", "w") as f:
+                    h = f.create_group("Header").attrs
+                    h["Redshift"], h["BoxSize"] = want[s], 75.0e3
+            got = lamina.redshift_table(sim.name, sim.parent)
+            assert list(got) == list(range(67, some[-1] + 1)), list(got)
+            assert all(abs(got[s] - want[s]) < 1e-14 for s in some), {s: got[s] for s in some}
+            assert all(got[s] > got[s + 1] for s in range(67, some[-1])), got
+    finally:
+        import shutil
+        shutil.rmtree(sim.parent, ignore_errors=True)
+
+
 def t_headers():
     """lamina redshifts' header columns, which dtfelib.config reads instead of opening headers itself: every
     snapdir's own redshift (its first *.hdf5 by name), the newest combined_*.hdf5's box (config._box_size_mpc), the
-    ladder check (config.verify_snapshot_redshifts) and the refusal without a combined file."""
+    ladder check (config.verify_snapshot_redshifts), the box of grids without a snapshot and the refusal without either."""
     import math
     import h5py
     from dtfelib import config, lamina
-    from dtfelib.cli import use_data_root
+    from dtfelib.cli import new_parser, use_data_root
     root = TMP / "headers_root"
     sim = root / "Fake-1-Dark"
     hdr = {"000": ("snap_000.1.hdf5", 20.05, None), "004": ("snap_004.0.hdf5", 9.0, None),
@@ -592,7 +617,19 @@ def t_headers():
             assert "no snapshot under" in str(e), e
         else:
             raise AssertionError("no box without a combined file")
+        # a twin's folder holds no snapshots, only grids with their settings beside them: the newest grids' box, and what a
+        # figure script's '--sim' works with
+        for snap, box in (("008", 100.0), ("017", 302.5)):
+            (sim / f"snapdir_{snap}" / "ps_output.gui.json").write_text(json.dumps(
+                {"input_file": "/none/snapshot", "box_mpc": [0.0, box] * 3, "redshift": 1.0}))
+        assert lamina.headers_table(sim)["@box_mpc"] == 302.5, lamina.headers_table(sim)["@box_mpc"]
+        use_data_root(None)
+        p = new_parser()
+        p.add_argument("--sim"), p.add_argument("--data-root")
+        p.parse_args(["--sim", "Fake-1-Dark", "--data-root", str(root)])
+        assert (config.SIMULATION, config.BOX_SIZE, config.CELL_SIZE) == ("Fake-1-Dark", 302.5, 302.5 / 512), config.BOX_SIZE
     finally:
+        config.use_sim(os.environ["LAMINA_SIM"])
         use_data_root(TMP)
         import shutil
         shutil.rmtree(root, ignore_errors=True)
@@ -609,6 +646,7 @@ def main():
     check("refusals: --exclusive with trees, a bad --link, time order, no trees", t_errors)
     check("plot_void_tracking.py draws the table (both links) and keeps its .npz files", t_script)
     check("lamina redshifts: the headers' redshift table, a header-less snapshot interpolated", t_redshifts)
+    check("lamina redshifts: the headers of snapshots 100 and 101, past z = 0", t_redshifts_past_today)
     check("lamina redshifts: each snapdir's header redshift and the box, for dtfelib.config", t_headers)
     return summary()
 

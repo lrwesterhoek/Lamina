@@ -343,7 +343,7 @@ def t_written_grids():
 def _extras_reference(rho, v, box, z, h=0.7, om=0.3089, ol=0.6911):
     """numpy's float64 extras (lamina meanfield --extra): the density's from D = FFT(rho / <rho>) (k = 0 dropped),
     psi = -D / k^2 with the true wave numbers, the odd operators' i k with the Nyquist mode zeroed."""
-    from dtfelib import fields
+    from dtfelib import fields, spectra
     n = rho.shape[0]
     kt1 = 2 * np.pi * np.fft.fftfreq(n, 1.0 / n) / box
     kz1 = kt1.copy()
@@ -361,7 +361,7 @@ def _extras_reference(rho, v, box, z, h=0.7, om=0.3089, ol=0.6911):
     a = 1.0 / (1.0 + z)
     e2 = om * (1 + z) ** 3 + (1 - om - ol) * (1 + z) ** 2 + ol
     hz = 100 * h * np.sqrt(e2)
-    f = (om * (1 + z) ** 3 / e2) ** 0.55
+    f = spectra.growth_rate(z, {"Omega_m": om, "Omega_Lambda": ol})
     C = 1.5 * om * (100 * h) ** 2 / a
     inv = lambda s: np.real(np.fft.ifftn(s))  # noqa: E731
     out = {"potential": inv(-C * D * it)}
@@ -451,6 +451,59 @@ def t_extra_grids():
         # an unknown option
         rc, out = tool_run([d / "ps_output", "--extra", "tweb"])
         assert rc == 2 and "unknown mean-field extra" in out, out
+    finally:
+        shutil.rmtree(root, ignore_errors=True)
+
+
+def t_extra_cosmology():
+    """The potential, the acceleration and the linear-theory velocity follow the snapshot's cosmology: up to date while it
+    is the same, made again once a header with another one stands beside the grids, each only where its factor moved; a
+    record from before the factors were kept has its velocity made again."""
+    import json
+    import h5py
+    from dtfelib import io as IO, spectra
+    n, box, z = 16, 50.0, 1.0
+    root = Path(tempfile.mkdtemp(prefix="mf_cosmo_"))
+    env = dict(os.environ, LAMINA_FREE_GB="64")
+    names = {"velocity_linear": "a_velLin", "potential": "a_phi"}
+    try:
+        d = _snapdir(root, z, 0.7, box, n)
+        rng = np.random.default_rng(12)
+        analytic_flow(n, box, np.float32, scale=400.0)[0].tofile(str(d / "ps_output.a_vel"))
+        rho = np.exp(rng.normal(scale=0.5, size=(n, n, n))).astype(np.float32)
+        rho.tofile(str(d / "ps_output.a_den"))
+        manifest = IO.manifest_path(d / "ps_output")
+
+        def go(**header):
+            with h5py.File(d / "combined_050.hdf5", "a") as f:
+                for k, v in header.items():
+                    f["Header"].attrs[k] = v
+            res = subprocess.run([str(REPO / "lamina"), "meanfield", str(d / "ps_output"), "--no-defaults", "--extra", ",".join(names),
+                                  "--stage-dir", str(root)], capture_output=True, text=True, env=env, timeout=600)
+            assert res.returncode == 0, res.stdout + res.stderr
+            assert set(IO.mean_field_files(d / "ps_output.a_vel", box)) == set(names)
+            wrote = [nm for nm, sfx in names.items() if f"ps_output.{sfx}" in res.stdout.split("made again")[0] and "up to date" not in res.stdout]
+            return wrote, {nm: np.fromfile(d / f"ps_output.{sfx}", np.float32) for nm, sfx in names.items()}, res.stdout
+
+        def like(grids, h, om, ol):
+            want = _extras_reference(rho.astype(np.float64), np.zeros((n, n, n, 3)), box, z, h, om, ol)
+            return all(np.abs(grids[nm] - want[nm].ravel()).max() < 5e-6 * np.abs(want[nm]).max() for nm in names)
+
+        wrote, g, out = go()
+        assert set(wrote) == set(names) and like(g, 0.7, 0.3089, 0.6911), out
+        assert go()[0] == [], "up to date"
+        wrote, g, out = go(Omega0=0.3089, OmegaLambda=0.2)                              # the growth, not the Poisson equation
+        assert wrote == ["velocity_linear"] and "made again for the cosmology" in out and like(g, 0.7, 0.3089, 0.2), out
+        wrote, g, out = go(HubbleParam=0.6)
+        assert set(wrote) == set(names) and like(g, 0.6, 0.3089, 0.2), out
+        assert go()[0] == [], "up to date"
+        record = json.loads(manifest.read_text())
+        assert set(record["meanfield"].pop("factors")) == set(names)
+        manifest.write_text(json.dumps(record))
+        assert go()[0] == ["velocity_linear"] and go()[0] == []
+        want = 0.6 * 100 * np.sqrt(8 * 0.3089 + 4 * (1 - 0.5089) + 0.2) / 2 * spectra.growth_rate(1.0, {"Omega_m": 0.3089, "Omega_Lambda": 0.2})
+        got = json.loads(manifest.read_text())["meanfield"]["factors"]
+        assert set(got) == {"velocity_linear"} and abs(got["velocity_linear"] / want - 1) < 1e-9, (got, want)
     finally:
         shutil.rmtree(root, ignore_errors=True)
 
@@ -719,6 +772,7 @@ def main():
     check("lamina meanfield --extra: potential, tidal tensor, acceleration, linear velocity, density gradient, "
           "momentum, Q, helicity and the Helmholtz parts == numpy's; standard DTFE with --no-defaults; the density's "
           "extras dropped when the density changes; tidal trace = delta, curl-free + rotational = v", t_extra_grids)
+    check("lamina meanfield --extra: the potential and the linear velocity made again when the cosmology is another one", t_extra_cosmology)
     check("lamina meanfield from the run's own gradient grid (standard DTFE, face gradient): Q, helicity and a "
           "missing default bit for bit from '.a_velGrad', nothing staged; vouched for while that grid is unchanged; "
           "spectral ones made again from it; a stream-average '.a_velGrad' not read", t_run_gradient)

@@ -1,4 +1,5 @@
-"""Void-catalog robustness against the Gaussian smoothing scale."""
+"""Void-catalog robustness against the Gaussian smoothing scale: 5, 10 and 20 cells of a 512^3 grid of the box, the same
+lengths in Mpc on every grid, the minima found in the analyses' window."""
 
 import _bootstrap  # noqa: F401  (puts python/ on sys.path)
 from pathlib import Path
@@ -7,7 +8,7 @@ from pathlib import Path
 from dtfelib import config
 from dtfelib import figures as style
 from dtfelib import lamina
-from dtfelib.cli import add_series_arg, grids_read, make_parser, no_grids, use_snaps
+from dtfelib.cli import add_series_arg, end_series, grids_read, make_parser, no_grids, use_snaps
 
 style.apply()
 
@@ -20,21 +21,34 @@ STATS = {'n_voids': '@n_voids', 'mean_ca': '@mean_ca', 'mean_e': '@mean_e', 'mea
          'prolate_frac': '@prolate_p', 'prolate_frac_T': '@prolate_T'}
 
 
-def shapes_for(snapshot, sigma, args):
-    """The 'lamina shapes' table of one (snapshot, sigma): this process's catalogue at the analysis smoothing, else
-    the catalogue at 'sigma' cells with this process's footprint."""
-    at = None if sigma == config.SMOOTHING_SIGMA_CELLS else sigma
-    return lamina.shapes_of(args.sim, snapshot, args.method or 'auto', args.prefix, args.data_root, sigma_cells=at,
-                            say=print)
+def shapes_for(snapshot, args, outcomes, **at):
+    """The 'lamina shapes' table of one snapshot, of this process's catalogue or of another smoothing's (at: sigma_mpc and
+    footprint); None, with the reason said, without one. 'outcomes' gets True, None (left out) or False (failed)."""
+    try:
+        t = lamina.shapes_of(args.sim, snapshot, args.method or 'auto', args.prefix, args.data_root, say=print, **at)
+        outcomes.append(True)
+        return t
+    except FileNotFoundError:
+        print(f"    {no_grids(args.method)}, left out")
+        outcomes.append(None)
+    except Exception as e:
+        print(f"    FAILED: {e}")
+        outcomes.append(False)
+    return None
 
 
-def plot_statistic(rows, redshifts, snapshots, cell_mpc, key, ylabel, name, fname):
+def length_of(t):
+    """The smoothing length of a table's catalogue in Mpc ('@sigma_mpc' counts one below a cell as a cell)."""
+    return t['@sigma_cells'] * t['@cell_mpc']
+
+
+def plot_statistic(rows, redshifts, snapshots, analyses_mpc, key, ylabel, name, fname):
     fig, ax = style.line_figure()
     for snap, color in zip(snapshots, style.shades(len(snapshots))):
-        pts = [(s * cell_mpc, rows[(snap, s)][key]) for s in SIGMAS if (snap, s) in rows]
+        pts = [(rows[(snap, s)]['sigma_mpc'], rows[(snap, s)][key]) for s in SIGMAS if (snap, s) in rows]
         if pts:
             style.line(ax, *zip(*pts), color=color, label=style.at_redshift(redshifts[snap]))
-    style.level(ax, x=config.SMOOTHING_SIGMA_CELLS * cell_mpc, label='the analyses')
+    style.level(ax, x=analyses_mpc, label='the analyses')
     ax.set(xlabel='smoothing length σ [Mpc]', ylabel=ylabel)
     if key == 'n_voids':
         ax.set_yscale('log')
@@ -58,31 +72,31 @@ def main():
     Path(OUTPUT_DIR).mkdir(parents=True, exist_ok=True)
 
     rows = {}
+    outcomes = []                       # of each (snapshot, smoothing)
     redshifts = {}
-    cell_mpc = None
+    analyses_mpc = None
     prolate_cut = 0.05
     for snap in snapshots:
         z_cfg = config.get_redshift(snap)
         z_cfg = float('nan') if z_cfg is None else z_cfg
+        print(f"  snapshot {snap} (z={z_cfg:.2f}), the analyses' smoothing")
+        own = shapes_for(snap, args, outcomes)
+        if own is None:
+            continue
+        analyses_mpc, redshifts[snap], prolate_cut = length_of(own), own['@redshift'], own['@prolate_cut']
         for sigma in SIGMAS:
-            print(f"  snapshot {snap} (z={z_cfg:.2f}), smoothed over {sigma:g} cells")
-            try:
-                t = shapes_for(snap, sigma, args)
-            except FileNotFoundError:
-                print(f"    {no_grids(args.method)}, left out")
+            print(f"  snapshot {snap} (z={z_cfg:.2f}), smoothed over {sigma:g} cells of a {config.FIELD_RESOLUTION}^3 grid")
+            t = own if sigma == config.SMOOTHING_SIGMA_CELLS else \
+                shapes_for(snap, args, outcomes, sigma_mpc=sigma * config.CELL_SIZE, footprint=own['@footprint'])
+            if t is None:
                 continue
-            except Exception as e:
-                print(f"    FAILED: {e}")
-                continue
-            cell_mpc = t['@cell_mpc']
-            redshifts[snap] = t['@redshift']
-            prolate_cut = t['@prolate_cut']
-            rows[(snap, sigma)] = {k: t[a] for k, a in STATS.items()}
+            rows[(snap, sigma)] = {'sigma_mpc': length_of(t), **{k: t[a] for k, a in STATS.items()}}
             print(f"    {rows[(snap, sigma)]['n_voids']} voids, mean e {rows[(snap, sigma)]['mean_e']:.3f}, "
                   f"mean p {rows[(snap, sigma)]['mean_p']:.3f}")
 
     if not rows:
         print("nothing to draw")
+        end_series(outcomes, args, snapshots)
         return
 
     for key, ylabel, name, fname in (
@@ -92,7 +106,7 @@ def main():
             ('prolate_frac', f'voids with p < −{prolate_cut:g} [%]', 'prolate voids, by p', 'smoothing_prolate_fraction.png'),
             ('prolate_frac_T', 'voids with T > 2/3 [%]', 'prolate voids, by their axes', 'smoothing_prolate_fraction_T.png'),
             ('mean_ca', 'mean axis ratio c/a', 'flattening of the voids', 'smoothing_mean_ca.png')):
-        plot_statistic(rows, redshifts, snapshots, cell_mpc, key, ylabel, name, fname)
+        plot_statistic(rows, redshifts, snapshots, analyses_mpc, key, ylabel, name, fname)
 
     lines = [f"{'z':>7} {'snap':>5} {'sigma':>6} {'N_voids':>8} "
              f"{'<c/a>':>7} {'<e>':>7} {'<p>':>7} {'prolate%':>9} {'T-prol%':>8}"]
@@ -109,6 +123,7 @@ def main():
     table = Path(OUTPUT_DIR) / 'smoothing_comparison.txt'
     table.write_text('\n'.join(lines) + '\n')
     print(f"Output saved to: {OUTPUT_DIR}/")
+    end_series(outcomes, args, snapshots)
 
 
 if __name__ == '__main__':

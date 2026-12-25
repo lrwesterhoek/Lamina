@@ -6,12 +6,13 @@ nearest void centre within that many cells; its random-position band, the contra
 maxima); this script draws its table."""
 
 import _bootstrap  # noqa: F401  (puts python/ on sys.path)
+import sys
 import tempfile
 from pathlib import Path
 
 import numpy as np
 
-from dtfelib.cli import add_series_arg, grids_read, make_parser, no_grids, use_snaps
+from dtfelib.cli import add_series_arg, end_series, grids_read, make_parser, no_grids, use_snaps
 from dtfelib import config
 from dtfelib import figures as style
 from dtfelib import lamina
@@ -20,14 +21,11 @@ style.apply()
 
 OUTPUT_DIR = config.figures_path('extrema', config.SIMULATION)
 
-# Grid geometry defaults (refreshed per snapshot from the lamina table's grid).
-FIELD_RESOLUTION = config.FIELD_RESOLUTION
-BOX_SIZE = config.BOX_SIZE
-CELL_SIZE = config.CELL_SIZE
+FIELD_RESOLUTION = BOX_SIZE = CELL_SIZE = None      # the grid at hand (_set_geometry, per snapshot)
 
 
 def _set_geometry(t):
-    """Take grid size / box size from the table's grid instead of config constants."""
+    """Take grid size / box size from the table's grid."""
     global FIELD_RESOLUTION, BOX_SIZE, CELL_SIZE
     FIELD_RESOLUTION = int(t['@n_grid'])
     BOX_SIZE = float(t['@box_mpc'])
@@ -38,8 +36,6 @@ MATCH_DIST_CELLS = config.EXTREMA_MATCH_DISTANCE_CELLS   # None: match by R_v
 NULL_DRAWS = config.EXTREMA_NULL_DRAWS
 PROFILE_RMAX_MPC = config.PHI_PROFILE_RMAX_MPC
 PROFILE_NBINS = config.PHI_PROFILE_NBINS
-
-SLICE_TOLERANCE_CELLS = config.FOOTPRINT_SIZE // 2
 
 
 def match_args():
@@ -97,7 +93,7 @@ def plot_max_slices(t, snapshot, redshift, output_dir):
 
     for i, c in enumerate(phi_coords):
         rel_z = (void_coords[:, 2] - c[2] + n // 2) % n - n // 2
-        near = void_coords[np.abs(rel_z) <= SLICE_TOLERANCE_CELLS]
+        near = void_coords[np.abs(rel_z) <= config.FOOTPRINT_SIZE // 2]
 
         def marks(ax, near=near, c=c):
             ax.scatter(near[:, 0] * CELL_SIZE, near[:, 1] * CELL_SIZE, s=16, c='white', edgecolors='black', linewidths=0.8, zorder=5)
@@ -190,7 +186,7 @@ def analyze_snapshot(snapshot, redshift, output_root, sim, method, prefix=None, 
         print(f"  Error processing snapshot {snapshot}: {e}")
         import traceback
         traceback.print_exc()
-        return None
+        return False
 
 
 def main():
@@ -210,17 +206,14 @@ def main():
         want = f"{args.snap:03d}"
         items = [(s, z) for s, z in items if s == want]
         if not items:
-            print(f"snapshot {want} is not in the series")
-            return
+            sys.exit(f"snapshot {want} is not in the series")
 
-    rows = []
-    for snapshot, redshift in items:
-        r = analyze_snapshot(snapshot, redshift, output_root,
-                             sim=args.sim, method=args.method, prefix=args.prefix, data_root=args.data_root)
-        if r is not None:
-            rows.append(r)
+    outcomes = [analyze_snapshot(snapshot, redshift, output_root, sim=args.sim, method=args.method, prefix=args.prefix,
+                                 data_root=args.data_root) for snapshot, redshift in items]
+    rows = [r for r in outcomes if r]
     if not rows:
         print("nothing to draw")
+        end_series(outcomes, args, [s for s, _ in items])
         return
 
     zs = [r['z'] for r in rows]
@@ -260,6 +253,7 @@ def main():
     table = output_root / 'phi_delta_stats.txt'
     table.write_text('\n'.join(lines) + '\n')
     print(f"Output saved to: {OUTPUT_DIR}/")
+    end_series(outcomes, args, [s for s, _ in items])
 
 
 if __name__ == "__main__":

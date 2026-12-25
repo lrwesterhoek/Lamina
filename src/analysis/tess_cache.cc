@@ -135,9 +135,11 @@ std::vector<std::string> sorted_names(const std::string& d, const std::string& s
     return names;
 }
 
-// A file of a run with '--scalar-dataset', which is part of its identity: Explore's server, its exact zooms and the stacks read
-// no particle value, so they never load it.
-bool with_scalar(const std::string& desc) { return desc.find("\nscalarDataset=") != std::string::npos; }
+// A file of a run with '--scalar-dataset' or other data blocks than the usual, which are part of its identity: Explore's
+// server, its exact zooms and the stacks read no particle value and the usual blocks, so they never load it.
+bool other_blocks(const std::string& desc) {
+    return desc.find("\nscalarDataset=") != std::string::npos || desc.find("\nblocks=") != std::string::npos;
+}
 
 // A folder's tessellations and compact copies with their descriptors, read once for as long as the folder does not change (a
 // folder that many snapshots share is asked at every step in Explore). One changed a moment ago is read again: some disks
@@ -172,7 +174,7 @@ std::shared_ptr<const std::vector<TessFile>> tess_files(const std::string& d) {
             char marker[8];
             uint32_t format = 0;
             auto desc = flat ? read_flat_descriptor(in, format) : read_descriptor(in, "DTFETESS");
-            if (!desc || with_scalar(*desc) || (!flat && (!in.read(marker, 8) || std::memcmp(marker, "DTFECHK1", 8) != 0)))
+            if (!desc || other_blocks(*desc) || (!flat && (!in.read(marker, 8) || std::memcmp(marker, "DTFECHK1", 8) != 0)))
                 continue;
             const uint64_t bytes = uint64_t(fs::file_size(path, ec));
             if (!ec) files->push_back({path, std::move(*desc), bytes, flat, !flat || format == 3});
@@ -514,7 +516,7 @@ Kept of_run(const TessRun& run) {
         const bool whole = starts_with(part, "0 ");
         if (!starts_with(field(fl, "dim"), std::to_string(run.dim) + " ") ||
             !real_kept(desc, run.real_bytes) || !starts_with(field(fl, "build"), run.phase_space ? "PS" : "std") ||
-            (run.phase_space && !is("lagrange", want_lag)) || periodic_of(fl) != run.periodic ||
+            (run.phase_space ? !is("lagrange", want_lag) : is("paddingTest", "0") == run.periodic) || periodic_of(fl) != run.periodic ||
             !starts_with(field(fl, "region"), "00 ") || !is("randomSample", "-1") || !is("poisson", "0") ||
             !starts_with(field(fl, "redshiftSpace"), "0 ") || (whole && !ends_with(part, " partNo=-1")) ||
             (whole && run.phase_space && !ends_with(field(fl, "lagRegion"), " subgrid=0 deferNorm=0")))

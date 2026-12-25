@@ -27,14 +27,16 @@ struct Cosmo {
     bool lambda() const { return de.lambda() && curvature; }   // matter, a cosmological constant and curvature
 };
 
-// The cosmology of the snapshot at 'path' (a snapshot folder, a grid root '<folder>/<prefix>', or a combined_*.hdf5):
-// Omega_m, Omega_Lambda and h from the merged snapshot's Header (Omega0, OmegaLambda, HubbleParam), each one that is
-// missing or out of range Planck 2015's (an OmegaLambda missing beside a good Omega0: 1 - Omega0, flat). Omega_b,
-// sigma_8 and n_s are Planck 2015's unless the header has OmegaBaryon (TNG's own, the same 0.0486; 0 in a dark matter
-// run means nothing), Sigma8 or SpectralIndex, as a Quijote box's does (lamina quijote). 'source' says where the first
-// three came from: "header", "planck2015" (no header, or none of them in it) or "header+planck2015". A twin with other
-// dark energy also has DarkEnergyW0, DarkEnergyWa, OmegaCurvature = 0 and Sigma8 (its own, from the Lambda twin's
-// initial conditions).
+// The cosmology of the snapshot at 'path' (a snapshot folder, a grid root '<folder>/<prefix>', or a snapshot file):
+// Omega_m, Omega_Lambda and h from the header of the merged combined_*.hdf5 in the folder, else of the snapshot the grids
+// were made from ('<root>.gui.json'), as Gadget names them (Omega0, OmegaLambda, HubbleParam; Gadget-4 has them in
+// Parameters) or SWIFT (Cosmology). Each one that is missing or out of range is what the twin.json or zoom.json of its run
+// says, else Planck 2015's, with a line on the terminal (an OmegaLambda missing beside a good Omega0: 1 - Omega0, flat).
+// Omega_b, sigma_8 and n_s are the run's or Planck 2015's unless the header has OmegaBaryon (TNG's own, the same 0.0486; 0
+// in a dark matter run means nothing), Sigma8 or SpectralIndex, as a Quijote box's does (lamina quijote). 'source' says
+// where the first three came from: "header", "twin.json", "zoom.json", "planck2015" or "header+" one of these. A twin
+// with other dark energy also has DarkEnergyW0, DarkEnergyWa, OmegaCurvature = 0 and Sigma8 (its own, from the Lambda
+// twin's initial conditions).
 Cosmo snapshot_cosmology(const std::string& path, std::string* source = nullptr);
 // A table's attributes that record the cosmology (omega_m, omega_lambda, hubble_h, omega_b, sigma8, n_s and
 // 'cosmology', the source), and the cosmology read back from them (Planck 2015's for each one missing: a table written
@@ -59,6 +61,8 @@ std::vector<double> geomspace(double lo, double hi, int num);
 
 // spectra.growth_factor: D(z) with D(0) = 1.
 double growth(double z, const Cosmo& c = {});
+// f(z) = dlnD / dlna of that growth.
+double growth_rate(double z, const Cosmo& c = {});
 // spectra.transfer_eh98: T(k), k in 1/Mpc.
 double transfer(double k_mpc, const Cosmo& c = {});
 // spectra.linear_pk: the linear-theory P(k, z) [Mpc^3] at each k [1/Mpc], A k^n_s T(k)^2 D(z)^2 with A from sigma_8.

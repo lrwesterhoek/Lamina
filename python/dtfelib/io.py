@@ -572,6 +572,7 @@ class FieldSet:
             raise FileNotFoundError(
                 f"no grids with prefix {prefix.rstrip('.')!r} in {self.snapdir}")
         self.meta = self._read_meta()
+        self._refuse_part()
         self._grid_n: int | None = None
 
     # ------------------------------------------------------------------ discovery
@@ -686,6 +687,18 @@ class FieldSet:
                 particle_mass=mass,
                 rho_bar=npart * mass / box_mpc ** 3,
             )
+
+    def _refuse_part(self) -> None:
+        """Grids of a part of the box ('<prefix>.extent.json', which the programs write beside those) are not the whole box's."""
+        import json
+        try:
+            part = json.loads((self.snapdir / f"{self.prefix}extent.json").read_text())
+            sides = [b - a for a, b in zip(part["box_mpc"][::2], part["box_mpc"][1::2])]
+        except (OSError, ValueError, LookupError, TypeError):
+            return
+        if "window" in part or any(abs(s - self.meta.box_mpc) > 1e-4 * self.meta.box_mpc for s in sides):
+            how = "--grid-window" if "window" in part else "--region or --box"
+            raise ValueError(f"{self.snapdir / self.prefix.rstrip('.')}: grids of a part of the box ({how}): this needs the whole box's")
 
     # ------------------------------------------------------------------ loading
     @property

@@ -5,7 +5,11 @@ twin's snapshots.
   * growth: sigma_8 and the matched Lambda redshift against the second-order growth equation solved here in numpy.
   * a plane wave with w0 = -0.7, wa = -0.4 and with no dark energy follows its own Zel'dovich solution to z = 0, and
     past it with --continue (refused without the dark energy the snapshot was made with).
-  * the snapshot header's DarkEnergyW0/Wa, OmegaCurvature and Sigma8, and 'lamina veldiv' taking H(z) from them.
+  * the snapshot header's DarkEnergyW0/Wa, OmegaCurvature and Sigma8, and 'lamina veldiv' taking H(z) and the growth
+    rate f = dlnD / dlna from them, before and past z = 0 (a curved universe with Lambda too).
+  * the grids 'lamina runs grids' makes of those twins: every tool with a theory curve takes the cosmology of the snapshot
+    they were made from (Gadget-4's and SWIFT's own groups too), of twin.json without it, and says so when it is left with
+    Planck 2015's; so do Explore's path lines.
 Usage:  python3 tests/py_lamina_dark_energy_test.py      (exit 0 = pass; needs ./lamina, h5py, numpy)"""
 import json
 import os
@@ -57,6 +61,31 @@ def growth(a, ol=OL, w0=-1.0, wa=0.0):
     for t in x[:-1]:
         y = y + h * slope(t + h / 2, y + h / 2 * slope(t, y))
     return y[0], a * a * rate(a, ol, w0, wa) * y[1]
+
+
+def rates(a, ol=OL, w0=-1.0, wa=0.0, k=0.0):
+    """f = dlnD/dlna at each of 'a' from f' = 1.5 Om / (a^3 E^2) - f^2 - (2 + dlnE/dlna) f in ln a (Runge-Kutta, 4000
+    steps from a = 1e-5); k: the curvature's share of E^2 today"""
+    x, h = np.linspace(np.log(1e-5), np.log(np.asarray(a, float)), 4001, retstep=True)
+
+    def slope(t, f):
+        s = np.exp(t)
+        m, c, de = OM / s**3, k / s**2, ol * s ** (-3 * (1 + w0 + wa)) * np.exp(-3 * wa * (1 - s))
+        e2 = m + c + de
+        return 1.5 * m / e2 - f * f - (2 - (1.5 * (m + (1 + w0 + wa * (1 - s)) * de) + c) / e2) * f
+
+    f = np.ones(len(a))
+    for t in x[:-1]:
+        k1 = slope(t, f)
+        k2 = slope(t + h / 2, f + h / 2 * k1)
+        k3 = slope(t + h / 2, f + h / 2 * k2)
+        f = f + h / 6 * (k1 + 2 * k2 + 2 * k3 + slope(t + h, f + h * k3))
+    return f
+
+
+def table(path):
+    with h5py.File(path) as f:
+        return {k: v for k, v in f.attrs.items()}
 
 
 small = ("--sim", "custom", "--box", "100", "--seed", "1", "--particles", "32", "--write-only")
@@ -143,12 +172,86 @@ for tag, args, kw in (("pw", ("--w0", "-0.7", "--wa", "-0.4"), dict(w0=-0.7, wa=
           and ((hd.get("DarkEnergyW0"), hd.get("DarkEnergyWa")) == (-0.7, -0.4) if "w0" in kw else
                "DarkEnergyW0" not in hd and hd.get("OmegaCurvature") == 0), str(hd))
 
+    # the grids 'lamina runs grids' makes of it, z = 0 and -0.5: no merged snapshot beside them
+    rc, log = lamina("runs", "grids", TMP / tag, "-g", 32)
+    want = dict(omega_m=OM, omega_lambda=kw.get("ol", OL), hubble_h=0.6774, sigma8=s8, dark_energy_w0=kw.get("w0"),
+                dark_energy_wa=kw.get("wa"), omega_curvature=0.0 if tag == "pn" else None)
+
+    def alike(at):
+        return all(name not in at if v is None else name in at and abs(float(at[name]) - v) < 2e-5 for name, v in want.items())
+
+    for num, a in (("099", 1.0), ("100", 2.0)) if rc == 0 else ():
+        d, got = TMP / tag / f"snapdir_{num}", {}
+        for tool in ("population", "profiles", "environment", "spectrum", "veldiv", "void-tree"):
+            rc, log = lamina(tool, d, "-o", TMP / f"{tag}_{tool}.h5")
+            got[tool] = table(TMP / f"{tag}_{tool}.h5") if rc == 0 else {"log": log[-300:]}
+        check(f"  'lamina runs grids', a = {a:g}: {', '.join(got)} take the cosmology of the twin's own snapshot",
+              all(alike(at) and at.get("cosmology") == "header+twin.json" for at in got.values()),
+              str({t: {n: at.get(n) for n in ("cosmology", "log", *want)} for t, at in got.items()}))
+        e, f = rate(a, kw.get("ol", OL), kw.get("w0", -1.0), kw.get("wa", 0.0)), rates([a], **kw)[0]
+        at = got["veldiv"]
+        check(f"    its H = {67.74 * e:.3f} km/s/Mpc and growth rate {f:.5f}", abs(at.get("H_z", 0) / (67.74 * e) - 1) < 1e-9
+              and abs(at.get("f_growth", 0) / f - 1) < 1e-6, str(at.get("H_z")) + " " + str(at.get("f_growth")))
+        rc, log = lamina("meanfield", d / "ps_output", "--no-defaults", "--extra", "velocity_linear")
+        vx = np.fromfile(d / "ps_output.a_velLin", np.float32).reshape(32, 32, 32, 3)[..., 0] if rc == 0 else np.zeros((32,) * 3)
+        rho = np.fromfile(d / "ps_output.a_den", np.float32).reshape(32, 32, 32).astype(float)
+        kx = 2 * np.pi * np.fft.rfftfreq(32, L / 0.6774 / 32)[1]                    # the plane wave's own mode
+        theory = 67.74 * a * e * f * np.abs(np.fft.rfft((rho / rho.mean()).mean((1, 2)))[1]) / kx
+        ratio = np.abs(np.fft.rfft(vx.mean((1, 2)))[1]) / theory
+        check(f"    and the linear velocity of 'lamina meanfield' (x {ratio:.6f} of a H f delta / k)", rc == 0 and abs(ratio - 1) < 1e-5, log[-300:])
+    # Explore's path lines: dt = da / (a^2 H) at the two redshifts
+    d = TMP / tag / "snapdir_100"
+    p = subprocess.run([str(LAMINA), "explore", "flow", "--root", str(TMP)], capture_output=True, text=True, input=json.dumps([
+        {"op": "steps", "output": str(d / "ps_output"), "z0": 0, "z1": -0.5, "points": [], "cache_dir": str(TMP / "flow")}]))
+    got = json.loads(p.stdout)[0] if p.returncode == 0 else {"error": p.stderr[-300:]}
+    want_k = [1 / (67.74 * a * a * rate(a, kw.get("ol", OL), kw.get("w0", -1.0), kw.get("wa", 0.0))) for a in (1.0, 2.0)]
+    check("  Explore's path lines go by the twin's own H(z)", np.allclose(got.get("k", 0), want_k, rtol=1e-6), str(got)[:300])
+    # the snapshots gone: twin.json has the same numbers; that gone too: Planck 2015, and a line that says so
+    d = TMP / tag / "snapdir_099"
+    (TMP / tag / "output").rename(TMP / tag / "moved")
+    rc, log = lamina("population", d, "-o", TMP / "gone.h5")
+    at = table(TMP / "gone.h5") if rc == 0 else {}
+    check("  without the snapshot: twin.json's", alike(at) and at["cosmology"] == "twin.json" and "Planck" not in log, log[-300:] + str(at))
+    (TMP / tag / "twin.json").rename(TMP / tag / "moved.json")
+    rc, log = lamina("population", d, "-o", TMP / "gone.h5")
+    at = table(TMP / "gone.h5") if rc == 0 else {}
+    check("  without both: Planck 2015's, said once", at.get("cosmology") == "planck2015" and at["sigma8"] == S8
+          and log.count("no cosmology found with ") == 1 and log.count("Planck 2015's taken") == 1, log[-300:] + str(at))
+
+# ---- the cosmology where Gadget-4 and SWIFT keep it, in a run without twin.json ----
+own = json.loads((TMP / "pn/snapdir_099/ps_output.gui.json").read_text())["input_file"]
+Path(own).parent.mkdir(exist_ok=True)
+for group, names in (("Parameters", ("Omega0", "OmegaLambda", "HubbleParam")), ("Cosmology", ("Omega_m", "Omega_lambda", "h", "w_0", "w_a"))):
+    with h5py.File(own, "w") as f:
+        f.create_group("Header").attrs["Redshift"] = 0.0
+        f.create_group(group).attrs.update(zip(names, (0.26, 0.74, 0.7, -0.9, 0.1)))
+    rc, log = lamina("population", TMP / "pn/snapdir_099", "-o", TMP / "group.h5")
+    at = table(TMP / "group.h5") if rc == 0 else {}
+    check(f"the cosmology of a snapshot's /{group}", at.get("cosmology") == "header" and "Planck" not in log
+          and [at.get(k, 0) for k in ("omega_m", "omega_lambda", "hubble_h")] == [0.26, 0.74, 0.7]
+          and (at.get("dark_energy_w0"), at.get("dark_energy_wa")) == ((-0.9, 0.1) if group == "Cosmology" else (None, None)), log[-300:] + str(at))
+
+# ---- a finished run is made again as the same universe only ----
+(TMP / "pw/moved").rename(TMP / "pw/output"), (TMP / "pw/moved.json").rename(TMP / "pw/twin.json")
+snap = TMP / "pw/output/snapshot_000.hdf5"
+again = lambda *args: lamina("twin", TMP / "pw", *small[:-1], "--zstart", "49", "--redshifts", "0", "--code", "pm",
+                             "--pm-steps", "10", "--reuse-ics", *args)
+made = snap.stat().st_mtime_ns
+for args in (("--w0", "-1.2", "--wa", "-0.4"), ("--w0", "-0.7"), ("--no-dark-energy",), ()):
+    rc, log = again(*args)
+    check(f"--reuse-ics over a run of w0 = -0.7, wa = -0.4 with {' '.join(args) or 'a cosmological constant'}: refused",
+          rc != 0 and "another twin" in log and "--w0" in log and snap.stat().st_mtime_ns == made, log[-300:])
+rc, log = again("--ics-only")
+check("  its initial conditions alone are the same for any", rc == 0 and snap.stat().st_mtime_ns == made, log[-300:])
+rc, log = again("--w0", "-0.7", "--wa", "-0.4")
+check("  with its own dark energy: run again", rc == 0 and snap.stat().st_mtime_ns != made, log[-300:])
+
 # ---- a tool that takes H(z) and the growth rate from the header ----
 N, Z = 32, 0.5
 rng = np.random.default_rng(3)
 d = rng.normal(0, 0.1, (N, N, N))
 for tag, kw, extra in (("lcdm", {}, {}), ("w", dict(w0=-0.7, wa=-0.4), dict(DarkEnergyW0=-0.7, DarkEnergyWa=-0.4)),
-                       ("none", dict(ol=0.0), dict(OmegaCurvature=0.0))):
+                       ("none", dict(ol=0.0), dict(OmegaCurvature=0.0)), ("curved", dict(ol=0.2, k=1 - OM - 0.2), {})):
     sd = TMP / "tools" / tag / "snapdir_050"
     sd.mkdir(parents=True)
     (1 + d).astype(np.float32).tofile(sd / "output.a_den")
@@ -160,12 +263,17 @@ for tag, kw, extra in (("lcdm", {}, {}), ("w", dict(w0=-0.7, wa=-0.4), dict(Dark
             h.attrs[k] = v
         h.attrs["NumPart_ThisFile"] = np.array([0, N**3, 0, 0, 0, 0], np.int64)
         h.attrs["MassTable"] = np.array([0, 10.0, 0, 0, 0, 0])
+    a = (0.5, 1.0, 2.0, 5.0)
+    got = []
+    for one in a:
+        rc, log = lamina("veldiv", sd, "-o", TMP / f"vd_{tag}.h5", "--redshift", 1 / one - 1)
+        got.append(float(table(TMP / f"vd_{tag}.h5")["f_growth"]) if rc == 0 else np.nan)
+    f = rates(a, **kw)
+    check(f"lamina veldiv ({tag}): the growth rate at a = 0.5, 1, 2, 5: {', '.join(f'{x:.5f}' for x in got)} (here "
+          f"{', '.join(f'{x:.5f}' for x in f)})", np.allclose(got, f, rtol=2e-6), str(np.array(got) / f - 1) + log[-300:])
     rc, log = lamina("veldiv", sd, "-o", TMP / f"vd_{tag}.h5", "--redshift", Z)
-    at = {}
-    if rc == 0:
-        with h5py.File(TMP / f"vd_{tag}.h5") as f:
-            at = {k: v for k, v in f.attrs.items()}
-    want = 67.74 * rate(1 / (1 + Z), kw.get("ol", OL), kw.get("w0", -1.0), kw.get("wa", 0.0))
+    at = table(TMP / f"vd_{tag}.h5") if rc == 0 else {}
+    want = 67.74 * np.hypot(rate(1 / (1 + Z), kw.get("ol", OL), kw.get("w0", -1.0), kw.get("wa", 0.0)), (1 + Z) * np.sqrt(kw.get("k", 0)))
     check(f"lamina veldiv ({tag}): H(z = 0.5) = {float(at.get('H_z', np.nan)):.4f} km/s/Mpc from the header (here {want:.4f})",
           rc == 0 and abs(float(at.get("H_z", np.nan)) / want - 1) < 1e-9 and ("dark_energy_w0" in at) == ("w0" in kw)
           and ("omega_curvature" in at) == (tag == "none"), log[-300:] + str(sorted(at)))

@@ -182,6 +182,55 @@ def t_run_record():
     assert "run" in shown
 
 
+def t_run_record_variables():
+    """What the arguments do not say: LAMINA_FACE_GRADIENT and a field that the run left out (LAMINA_GPU=1 with
+    '--exact-extras-cpu-only') make a record stale for a command that would make them; one of before the variables were kept
+    holds while nothing differs."""
+    snap = SNAPDIR / "combined_099.hdf5"
+    root = SNAPDIR / "ps_vars"
+    if not snap.is_file():
+        build()
+    cmd = [str(PS), str(snap), str(root), "--grid", "16", "--input-format", "105", "--mpc-unit", "1", "--periodic", "--field",
+           "density_a", "velocity_a", "divergence_a", "velocityRho_a", "momentum_a", "--exact-extras-cpu-only"]
+    clean = {k: v for k, v in os.environ.items() if k not in ("LAMINA_FACE_GRADIENT", "LAMINA_GPU", "LAMINA_VERBOSE")}
+
+    def make(**env):
+        with open(f"{root}.runlog", "w") as log:
+            assert subprocess.run(cmd, stdout=log, stderr=subprocess.STDOUT, env={**clean, **env}, timeout=600).returncode == 0
+        pr = subprocess.run([str(LAMINA), "manifest", "record-run", "--", *cmd], capture_output=True, text=True, env={**clean, **env})
+        assert pr.returncode == 0, pr.stderr
+
+    def holds(**env):
+        pr = subprocess.run([str(LAMINA), "manifest", "check-run", "--", *cmd], capture_output=True, text=True, env={**clean, **env})
+        assert pr.returncode in (0, 1), pr.stderr
+        return "" if pr.returncode == 0 else pr.stdout
+
+    def old_form():
+        path = IO.manifest_path(root)
+        m = json.loads(path.read_text())
+        del m["run"]["velocity_gradient"]
+        path.write_text(json.dumps(m))
+    make()
+    for before in (False, True):                    # the record as it is written, then without the gradient's route (the log has it)
+        if before:
+            old_form()
+        assert [holds(), holds(LAMINA_FACE_GRADIENT="1"), holds(LAMINA_GPU="1")] == [""] * 3, before
+        assert "velocity gradient" in holds(LAMINA_FACE_GRADIENT="0"), before
+    Path(f"{root}.runlog").unlink()                 # nothing says which way it came: the record holds
+    assert holds() == ""
+    for f in SNAPDIR.glob("ps_vars.*"):
+        f.unlink()
+    make(LAMINA_FACE_GRADIENT="0")
+    assert holds(LAMINA_FACE_GRADIENT="0") == "" and "velocity gradient" in holds()
+    old_form()
+    assert holds(LAMINA_FACE_GRADIENT="0") == "" and "velocity gradient" in holds()
+    for f in SNAPDIR.glob("ps_vars.*"):
+        f.unlink()
+    make(LAMINA_GPU="1")                            # (a build without a GPU path leaves them out too)
+    assert not Path(f"{root}.a_velRho").exists() and not Path(f"{root}.a_momentum").exists()
+    assert holds(LAMINA_GPU="1") == "" and "left out 'ps_vars.a_velRho'" in holds(), holds()
+
+
 def main():
     print("one manifest per output")
     check("meanfield and coarse write their sections, read by lamina and dtfelib.io; up to date means untouched",
@@ -191,6 +240,8 @@ def main():
     check("two steps at once keep each other's sections", t_concurrent_steps, required=True)
     check("the run record: the binary's own list of files, checked; check-run holds until something changes",
           t_run_record, required=True)
+    check("a record is stale when a variable changes the velocity gradient or the run can make a field that was left out",
+          t_run_record_variables, required=True)
     return summary()
 
 

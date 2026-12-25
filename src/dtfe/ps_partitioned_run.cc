@@ -655,6 +655,9 @@ static void psPartitionedRun(DTFE_State &state, vector<Sample_point> &samples, U
             P.opt.verboseLevel = verbose;
             PSMassAudit::partition = pi;   // names the audit lines (this thread runs the passes)
             psPointEvalSetPartition( pi ); // tags the '--sample-points' records (the checkpoint saves them per partition)
+#if NO_DIM==3
+            psCellStreams::partition() = pi;   // ... and the '--ps-cell-streams' ones
+#endif
             // --gpu-share live: the GPU if a slot is free, else the CPU; the slot is given back when the passes are done
             // (before the merge), also when they throw
             struct SlotRelease
@@ -694,6 +697,10 @@ static void psPartitionedRun(DTFE_State &state, vector<Sample_point> &samples, U
             dtfeReleaseTessellationMemory();
             PSMassAudit::partition = -1;
             psPointEvalSetPartition( -1 );
+#if NO_DIM==3
+            psCellStreams::partitionDone( pi );
+            psCellStreams::partition() = 0;
+#endif
         }
 
         if ( pi == delayPartition and delaySeconds > 0. )   // the test hook above

@@ -10,6 +10,7 @@
 #include <bit>
 #include <functional>
 
+#include "explore_data.h"
 #include "explore_view.h"
 #include "numpy_ops.h"
 
@@ -53,7 +54,7 @@ std::vector<double> ladder(double anchor, double step, double lo, double hi, int
 }  // namespace
 
 std::string why_not(const std::string& field, const std::string& cmap, bool /*compare*/) {
-    if (field == "hidden_streams" || field == "caustic" || field == "caustic_class")
+    if (field == "hidden_streams" || field == "caustic" || field == "caustic_class" || is_class_field(field))
         return "No contours of this field: choose another";
     if (cmap == "tab10")
         return "No contours with " + cmap + ": choose a continuous colour map";

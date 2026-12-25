@@ -12,7 +12,7 @@ from dtfelib import lamina
 from dtfelib import config
 from dtfelib import figures as style
 from dtfelib.cli import add_series_arg, grids_read, make_parser, snapdir_path, add_ps_gradient_arg, mean_field_wanted, use_snaps
-from dtfelib.cli import snapshot_series
+from dtfelib.cli import snapshot_series, end_series, no_such_grid
 
 style.apply()
 
@@ -23,13 +23,11 @@ SLICE_PLANES = config.SLICE_PLANES
 
 
 def stats_sigma_args():
-    """The statistics' smoothing for lamina shear: config's smoothing length in Mpc (the void catalogue's), the same
-    physical length on every grid; --sigma-stats 0 when config smooths nothing. Without LAMINA_SIM (the simulation
-    given as --sim only) the cells are those of a FIELD_RESOLUTION grid of the snapshot's box (lamina reads the box)."""
+    """The statistics' smoothing for lamina shear: config's cells of a FIELD_RESOLUTION grid of the snapshot's box (the void
+    catalogue's length in Mpc; lamina reads the box), the same physical length on every grid; --sigma-stats 0 when config
+    smooths nothing."""
     if float(config.SMOOTHING_SIGMA_CELLS) <= 0:
         return ["--sigma-stats", "0"]
-    if config.SIMULATION:
-        return ["--sigma-stats-mpc", repr(float(config.SMOOTHING_SIGMA_CELLS) * float(config.CELL_SIZE))]
     return ["--sigma-stats", repr(float(config.SMOOTHING_SIGMA_CELLS)),
             "--sigma-stats-grid", str(int(config.FIELD_RESOLUTION))]
 
@@ -91,7 +89,7 @@ def main():
     snapshots = [snapshot for snapshot, _ in snapshot_series(args)]
 
 
-    results = {}
+    results, outcomes = {}, []
     for snapshot in snapshots:
         z_cfg = config.SNAPSHOT_TO_REDSHIFT.get(snapshot)
         z_txt = f" (z={z_cfg:.2f})" if z_cfg is not None else ""
@@ -103,7 +101,9 @@ def main():
         try:
             r = compute_snapshot_slices(snapdir, args.method, args.prefix, args.raw, mean_field_wanted(args))
         except RuntimeError as e:                     # lamina's own message: no fields, no shear, both estimators...
-            print(f"  snapshot {snapshot}: left out: {e}")
+            absent = no_such_grid(e) or not lamina.has_grids(args.sim, snapshot, args.method, args.prefix, args.data_root)
+            print(f"  snapshot {snapshot}: {'left out' if absent else 'FAILED'}: {e}")
+            outcomes.append(None if absent else False)
             continue
         if z_cfg is not None:
             r['redshift'] = z_cfg
@@ -111,6 +111,7 @@ def main():
 
     if not results:
         print("nothing to draw")
+        end_series(outcomes)
         return
 
     all_mag = np.concatenate([r['map_planes'][d]['magnitude'].ravel()
@@ -173,6 +174,7 @@ def main():
     stats_file.parent.mkdir(parents=True, exist_ok=True)
     stats_file.write_text('\n'.join(stats_lines) + '\n')
     print(f"Output saved to: {OUTPUT_DIR}/")
+    end_series(outcomes)
 
 
 if __name__ == "__main__":

@@ -2,7 +2,8 @@
 // headers, else the snapshots', log(a) interpolated between them for a snapshot folder without a readable header), so
 // the figure scripts read no headers themselves. One HDF5 table: 'snaps' (int64) and 'redshift' (float64), in order;
 // 'header_snaps' / 'header_redshift': each snapdir_NNN's own header redshift (its first *.hdf5 by name: config's
-// verify_snapshot_redshifts), and attr 'box_mpc': the h-free box of the newest combined_*.hdf5 (NaN without one).
+// verify_snapshot_redshifts), and attr 'box_mpc': the h-free box of the newest combined_*.hdf5, without any that of the
+// newest grids with settings beside them (own_file_meta: a twin's); NaN without either.
 #include <algorithm>
 #include <cmath>
 #include <filesystem>
@@ -12,6 +13,7 @@
 #include <vector>
 
 #include "cli.h"
+#include "fieldset.h"
 #include "groupcat.h"
 #include "table_io.h"
 #include "tools.h"
@@ -48,6 +50,18 @@ std::vector<fs::path> hdf5_in(const fs::path& dir, const std::string& stem) {
     }
     std::sort(out.begin(), out.end());
     return out;
+}
+
+// the box said beside a folder's grids ('<prefix>.gui.json'); NaN without one
+double box_beside_grids(const fs::path& dir) {
+    const std::string end = ".gui.json";
+    std::error_code ec;
+    for (const auto& e : fs::directory_iterator(dir, ec)) {
+        const std::string path = e.path().generic_string();
+        if (!ends_with(path, end)) continue;
+        if (const auto own = own_file_meta(path.substr(0, path.size() - end.size()))) return own->box_mpc;
+    }
+    return std::numeric_limits<double>::quiet_NaN();
 }
 }  // namespace
 
@@ -96,6 +110,7 @@ int run_redshifts(int argc, char** argv) {
             if (!v || v->empty()) throw std::runtime_error(combined.back().generic_string() + ": no Header/BoxSize");
             box = (*v)[0] / 1000.0;   // merged files are h-free ckpc
         }
+        for (auto it = dirs.rbegin(); it != dirs.rend() && std::isnan(box); ++it) box = box_beside_grids(it->second);
         TableWriter t(out);
         t.i64("snaps", snaps);
         t.f64("redshift", z);

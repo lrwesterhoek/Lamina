@@ -620,7 +620,7 @@ Cosmology cosmology_at(double z, const theory::Cosmo& cosmo) {
     const double e2 = theory::e2_of_z(z, cosmo);
     c.h_z = H0 * std::sqrt(e2);
     c.omega_m_z = Om * p3 / e2;
-    c.f_growth = std::pow(c.omega_m_z, 0.55);
+    c.f_growth = theory::growth_rate(z, cosmo);
     return c;
 }
 

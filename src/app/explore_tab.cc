@@ -130,10 +130,10 @@ struct MapResult {
     double lo = 0, hi = 1;
     int64_t nodata = 0;
     bool compared = false, cube_range = false;
-    double cell = 1;                    // the plane's cell side (Mpc, or cells without a box)
+    double cell = 1;                    // the plane's cell side (Mpc, or cells without a box): its rows'
     std::string shown_field;            // the field drawn (a zoom without the field asked for: density)
     std::optional<ex::HiresGeom> hires; // a hi-res plane's geometry (its own frame, cells, title)
-    double cell1 = 0;                   // the column cells' side when they differ from the rows' (a stack's cut)
+    double cell1 = 0;                   // ... its columns' (0: as the rows')
     std::string range_note;             // where the colours come from when not the plane's own
     // drawn first with this plane's own colours while the whole cube's range (a pass over the velocity grid) is found
     // in the background (provisional_first); the map is drawn again once it is known
@@ -161,6 +161,13 @@ std::string screen_bar_label(const std::string& bar, bool log) {
 
 namespace {
 
+std::array<int, 2> rest_of(int axis) {
+    std::array<int, 2> rest{0, 1};
+    for (int a = 0, k = 0; a < 3 && k < 2; a++)
+        if (a != axis) rest[size_t(k++)] = a;
+    return rest;
+}
+
 // a place along an axis: 'z = 55.52 Mpc'
 std::string at_text(int axis, double at, const char* unit) {
     char b[96];
@@ -168,16 +175,10 @@ std::string at_text(int axis, double at, const char* unit) {
     return b;
 }
 
-double cell_of(const ex::OutputSet& o, int64_t n) {
-    if (!o.box || n <= 0) return double(o.n) / double(std::max<int64_t>(1, n));
-    return o.length()[0] / double(n);
-}
-
 // a slab of k of the m cells along an axis around the grid's cell 'index': 'x = 16.41–18.05 Mpc'
 std::string slab_text(const ex::OutputSet& o, int64_t m, int axis, int64_t index, int64_t k) {
-    const double cell = cell_of(o, m), lo = o.box ? o.lo()[size_t(axis)] : 0.0;
-    int64_t a0 = index * m / o.n - (k - 1) / 2;
-    if (!o.wraps()) a0 = std::clamp<int64_t>(a0, 0, m - k);
+    const double cell = o.cell(axis, m), lo = o.lo()[size_t(axis)];
+    const int64_t a0 = o.slab_first(index, k, m);
     char b[160];
     std::snprintf(b, sizeof b, "%c = %.2f–%.2f %s", "xyz"[axis], lo + double(a0) * cell, lo + double(a0 + k) * cell,
                   o.box ? "Mpc" : "cells");
@@ -193,12 +194,22 @@ int slab_range_axis(const MapRequest& q) {
     return !q.component.empty() && q.component.find_first_not_of("xyz") == std::string::npos ? q.axis : 0;
 }
 
-// the files a map's range is read from (a slab's velocity is weighted by the density)
-std::vector<std::string> range_files(const MapRequest& q) {
-    auto files = ex::source_files(*q.out, q.field, q.gradient);
-    if (q.thickness > 1 && q.field == "velocity" && q.out->has("density"))
-        for (const auto& f : ex::source_files(*q.out, "density")) files.push_back(f);
+// the files a map of 'o' is read from (a mean over cells of a velocity is weighted by the density)
+std::vector<std::string> map_files(const ex::OutputSet& o, const MapRequest& q) {
+    auto files = ex::source_files(o, q.field, q.gradient);
+    if ((q.thickness > 1 || (q.other && q.out->n != q.other->n)) && ex::mass_weighted(o, q.field))
+        for (const auto& f : ex::source_files(o, "density")) files.push_back(f);
     return files;
+}
+// ... as they are now ('' when one cannot be read)
+std::string files_key(const MapRequest& q) {
+    std::string s;
+    for (const std::string& f : map_files(*q.out, q)) {
+        const auto id = ex::file_identity(f);
+        if (!id) return "";
+        s += ";" + *id;
+    }
+    return s;
 }
 
 // the colour range of a field over the whole cube (reviewed choice 20): 16 x-planes, smoothed as the map is; of a slab
@@ -237,7 +248,7 @@ private:
 };
 RangeCache& g_ranges = *new RangeCache;
 
-std::string range_key(const MapRequest& q, double sigma);
+std::string kept_key(const MapRequest& q, double sigma);
 
 // The whole-cube ranges kept between sessions (Luuk's choice of 17 Dec): each range found is appended to
 // '<lamina cache>/explore/ranges-v1.tsv' with the identity of the files it was read from and of this program, and a
@@ -249,25 +260,25 @@ public:
     // the ranges kept for this map's field (at every smoothing) into g_ranges: once per field and session
     void load(const MapRequest& q) {
         if (off()) return;
-        const std::string prefix = prefix_of(q);
+        const std::string prefix = prefix_of(q), now = files_key(q) + prefix;
         {
             std::lock_guard<std::mutex> l(m_);
-            if (loaded_.count(prefix)) return;
+            if (loaded_.count(now)) return;
             if (!read_) read_locked();
         }
         const std::string ident = identity(q);
         std::lock_guard<std::mutex> l(m_);
-        if (!loaded_.insert(prefix).second) return;
+        if (!loaded_.insert(now).second) return;
         if (ident.empty()) return;
         auto [a, b] = disk_.equal_range(prefix);
         for (auto it = a; it != b; ++it)
-            if (it->second.ident == ident && !g_ranges.get(prefix + it->second.sigma))
-                g_ranges.put(prefix + it->second.sigma, {it->second.lo, it->second.hi});
+            if (it->second.ident == ident && !g_ranges.get(now + it->second.sigma))
+                g_ranges.put(now + it->second.sigma, {it->second.lo, it->second.hi});
     }
     // a range just found, kept for the next sessions
     void keep(const MapRequest& q, double sigma, std::pair<double, double> r) {
         if (off()) return;
-        const std::string key = range_key(q, sigma), prefix = prefix_of(q), ident = identity(q);
+        const std::string key = kept_key(q, sigma), prefix = prefix_of(q), ident = identity(q);
         if (ident.empty() || key.size() <= prefix.size()) return;
         const std::string line = prefix + '\t' + key.substr(prefix.size()) + '\t' + ident + '\t' + num(r.first) +
                                  '\t' + num(r.second);
@@ -298,7 +309,7 @@ private:
         return b;
     }
     static std::string prefix_of(const MapRequest& q) {
-        std::string k = range_key(q, 0.0);
+        std::string k = kept_key(q, 0.0);
         k.resize(k.rfind('|') + 1);
         return k;
     }
@@ -309,14 +320,8 @@ private:
     // t_kept_ranges holds the fixture's density range and fails until the new one is recorded there).
     static constexpr const char* kRangeCode = "range-code-1";
     static std::string identity(const MapRequest& q) {
-        std::string s = kRangeCode;
-        if (std::getenv("LAMINA_NO_RANGE_FFT")) s += ";nofft";
-        for (const std::string& f : range_files(q)) {
-            const auto id = ex::file_identity(f);
-            if (!id) return "";
-            s += ";" + *id;
-        }
-        return s;
+        const std::string files = files_key(q);
+        return files.empty() ? "" : kRangeCode + std::string(std::getenv("LAMINA_NO_RANGE_FFT") ? ";nofft" : "") + files;
     }
     // the kept ranges, once a session; a file grown past 4 MB keeps its last 20000 lines
     void read_locked() {
@@ -360,7 +365,7 @@ private:
     };
     std::mutex m_;
     bool read_ = false;
-    std::set<std::string> loaded_;                     // the fields (range-key prefixes) taken from the file
+    std::set<std::string> loaded_;                     // the fields (their files' and kept keys) taken from the file
     std::multimap<std::string, Entry> disk_;
 };
 KeptRanges& g_kept_ranges = *new KeptRanges;
@@ -435,7 +440,7 @@ private:
 };
 RangePlanes& g_range_planes = *new RangePlanes;
 
-std::string range_key(const MapRequest& q, double sigma) {
+std::string kept_key(const MapRequest& q, double sigma) {
     std::string of;                      // the map's values where they are not the grid's own cells
     if (q.thickness > 1) of = std::to_string(q.thickness) + "xyz"[slab_range_axis(q)] + "|";
     else if (smoothed_cube(q)) of = "3d|";
@@ -445,9 +450,12 @@ std::string range_key(const MapRequest& q, double sigma) {
     return key;
 }
 
+// ... of the files as they are now
+std::string range_key(const MapRequest& q, double sigma) { return files_key(q) + kept_key(q, sigma); }
+
 // ... at the map's own smoothing
 std::string range_key(const MapRequest& q) {
-    return range_key(q, q.smooth_mpc > 0 ? q.smooth_mpc / cell_of(*q.out, q.out->n) : 0.0);
+    return range_key(q, q.out->smooth_cells(q.smooth_mpc));
 }
 
 // the whole cube's range of the same map at the nearest other smoothing already found (a smoothing change's colours
@@ -457,7 +465,7 @@ std::optional<std::pair<double, double>> nearest_cube_range(const MapRequest& q)
     g_kept_ranges.load(q);
     std::string key = range_key(q, 0.0);
     key.resize(key.rfind('|') + 1);
-    return g_ranges.nearest(key, q.smooth_mpc > 0 ? q.smooth_mpc / cell_of(*q.out, q.out->n) : 0.0);
+    return g_ranges.nearest(key, q.out->smooth_cells(q.smooth_mpc));
 }
 
 // the whole cube's range of a map's field when it was found already (a coarse preview takes the full map's colours)
@@ -485,12 +493,7 @@ std::pair<double, double> whole_cube_range(const MapRequest& q, double sigma,
                                    : ex::range_planes(o.n, slab ? int(std::clamp<int64_t>(2 * o.n / q.thickness, 1, 16)) : 16);
     std::string pkey = o.root + "|" + q.field + "|" + q.component + "|" + q.gradient;
     if (slab) pkey += "|" + std::to_string(q.thickness) + "xyz"[slab_range_axis(q)];
-    for (const std::string& f : range_files(q)) {     // (a rewritten grid: read again)
-        struct stat st {};
-        if (::stat(f.c_str(), &st) == 0)
-            pkey += "|" + f + ":" + std::to_string(int64_t(st.st_mtime)) + "." +
-                    std::to_string(int64_t(st.st_size));
-    }
+    pkey += files_key(q);                       // (a rewritten grid: read again)
     char width[40];
     std::snprintf(width, sizeof width, "|%.17g", sigma);
     RangePlanes::Smoothed all = cube3 ? RangePlanes::Smoothed{} : g_range_planes.smoothed(pkey + width);
@@ -568,7 +571,7 @@ MapRequest panel_map(const GridRequest& q, const GridPanelSpec& p, int64_t index
     MapRequest m;
     m.out = p.out, m.field = p.field, m.component = p.component, m.gradient = q.gradient;
     m.axis = p.out->dim == 2 ? 2 : q.axis, m.index = index, m.thickness = p.thickness;
-    m.smooth_mpc = q.smooth_mpc, m.smooth3d = q.smooth3d && p.thickness <= 1;
+    if (!ex::is_class_field(p.field)) m.smooth_mpc = q.smooth_mpc, m.smooth3d = q.smooth3d && p.thickness <= 1;
     m.log = p.log, m.symmetric = p.out->diverging(p.field, p.component);
     m.clip = q.clip, m.range_mode = "cube";
     return m;
@@ -581,7 +584,7 @@ GridColours panel_cube_range(const GridRequest& q, const GridPanelSpec& p, int64
     if (!in_grids(p)) return std::nullopt;
     const MapRequest m = panel_map(q, p, index);
     try {
-        return whole_cube_range(m, m.smooth_mpc > 0 ? m.smooth_mpc / cell_of(*m.out, m.out->n) : 0.0,
+        return whole_cube_range(m, m.out->smooth_cells(m.smooth_mpc),
                                 with_plane ? std::make_optional(std::make_pair(m.axis, index)) : std::nullopt);
     } catch (const std::exception&) {             // (a smoothed cube let go of, a grid that cannot be read)
         return std::nullopt;
@@ -672,7 +675,7 @@ std::string sources_of(const MapRequest& q) {
     if (!q.out || !q.hires.empty() || q.zoom) return s;
     for (const ex::OutputSet* o : {q.out.get(), q.other.get()})
         if (o)
-            for (const std::string& f : ex::source_files(*o, q.field, q.gradient))
+            for (const std::string& f : map_files(*o, q))
                 s += ex::file_identity(f).value_or(f + ": gone") + ";";
     return s;
 }
@@ -682,7 +685,7 @@ bool redoable(const MapResult& o, const MapRequest& q) { return same_plane(q, o.
 // the picture's shown part shrunk by area to its pixels on the canvas
 void shrink_for(MapResult& r, const CanvasGeom& geom) {
     if (geom.size.isEmpty()) return;
-    const double aspect = r.hires && r.cell1 > 0 && r.cell > 0 ? r.cell1 / r.cell : 1.0;
+    const double aspect = r.cell1 > 0 && r.cell > 0 ? r.cell1 / r.cell : 1.0;
     const CanvasLayout L = canvas_layout(geom, r.w, r.h, aspect);
     r.prep.src = L.src, r.prep.size = L.px;
     r.prep.scaled = shrink_shown(r.rgb.data(), r.w, r.h, L.src, L.px);
@@ -734,8 +737,12 @@ std::shared_ptr<MapResult> make_map(const MapRequest& q, bool with_contours = tr
     r->shown_field = q.field;
     r->read_from = sources_of(q);
     const ex::OutputSet& o = *q.out;
-    const double sigma = q.smooth_mpc > 0 ? q.smooth_mpc / cell_of(o, o.n) : 0.0;
+    const double sigma = o.smooth_cells(q.smooth_mpc);
     const bool slab = q.thickness > 1 && o.dim == 3 && q.hires.empty();
+    auto cells_of = [&](int64_t m) {
+        const auto rest = rest_of(o.dim == 2 ? 2 : q.axis);
+        r->cell = o.cell(rest[0], m), r->cell1 = o.cell(rest[1], m);
+    };
     if (!q.hires.empty()) {             // a hi-res plane or a stack's (explore_hires): its own frame and cells
         if (ex::is_stack(q.hires) && !q.preview) {
             static const char* slow = std::getenv("LAMINA_SLOW_STACK_PLANE");   // (tests: a plane takes this long)
@@ -782,7 +789,7 @@ std::shared_ptr<MapResult> make_map(const MapRequest& q, bool with_contours = tr
         const ex::OutputSet& b = *q.other;
         const int64_t m = std::min(o.n, b.n);
         const int64_t ic = q.index * m / o.n;
-        const double sm = q.smooth_mpc > 0 ? q.smooth_mpc / cell_of(o, m) : 0.0;
+        const double sm = o.smooth_cells(q.smooth_mpc, m);
         auto plane_of = [&](const ex::OutputSet& s) {
             ex::Plane p = ex::matched_plane(s, m, q.field, q.axis, ic, q.component, q.gradient, slab ? q.thickness : 1,
                                             o.wraps());
@@ -800,14 +807,14 @@ std::shared_ptr<MapResult> make_map(const MapRequest& q, bool with_contours = tr
             a[k] = ratio ? (a[k] > 0 && y[k] > 0 ? std::log10(a[k] / y[k]) : std::numeric_limits<double>::quiet_NaN())
                          : a[k] - y[k];
         r->compared = true;
-        r->cell = cell_of(o, m);
+        cells_of(m);
         if (o.n != b.n)
             r->note = "the " + std::to_string(std::max(o.n, b.n)) + "³ grid averaged onto the " + std::to_string(m) +
                       "³ cells";
     } else if (slab) {                   // choice 24: k cells averaged along the axis
         r->plane = ex::slab_plane(o, q.field, q.axis, q.index, q.thickness, q.component, q.gradient);
         ex::smooth(r->plane, sigma, o.wraps());
-        r->cell = cell_of(o, o.n);
+        cells_of(o.n);
     } else {
         // a mean-field derivative's whole-cube colour range first when it is wanted and not known: its pass over the
         // velocity grid finds the map's plane too (one pass for both, not two)
@@ -815,7 +822,7 @@ std::shared_ptr<MapResult> make_map(const MapRequest& q, bool with_contours = tr
             o.dim == 3 && o.computes_mean_field(q.field, q.gradient))
             whole_cube_range(q, sigma, std::make_pair(q.axis, q.index));
         r->plane = ex::map_plane(o, q.field, q.axis, q.index, q.component, q.gradient, sigma, q.smooth3d);
-        r->cell = cell_of(o, o.n);
+        cells_of(o.n);
     }
     const qint64 t_plane = clk.elapsed();
     if (halt && halt->load()) return nullptr;
@@ -840,9 +847,11 @@ std::pair<double, double> slice_range(const MapRequest& q, double sigma) {
     return ex::value_range(p.v, q.log, q.clip, 100.0 - q.clip, q.symmetric);
 }
 
-// a caustic class is drawn in its own colours: no other, no log scale, range or smoothing (a comparison's range stays)
+// a caustic class is drawn in its own colours: no other, no log scale, range or smoothing (a comparison's range stays);
+// a field of classes is not smoothed
 template <class Request>
 void class_look(Request& q, bool compared) {
+    if (ex::is_class_field(q.field)) q.smooth3d = false, q.smooth_mpc = 0;
     const std::string cmap = ex::class_cmap(q.component, q.out->dim);
     if (cmap.empty()) return;
     q.cmap = cmap, q.log = q.symmetric = q.contours = q.smooth3d = false, q.smooth_mpc = 0;
@@ -859,7 +868,7 @@ std::string map_colours(const MapResult& r) {
 bool picture_of(const std::shared_ptr<MapResult>& r, const MapRequest& q, bool with_contours,
                 const std::atomic<bool>* halt) {
     const ex::OutputSet& o = *q.out;
-    const double sigma = q.smooth_mpc > 0 ? q.smooth_mpc / cell_of(o, o.n) : 0.0;
+    const double sigma = o.smooth_cells(q.smooth_mpc);
     const int64_t n0 = r->plane.n0, n1 = r->plane.n1;
     // the picture: x along the plane's rows, y its columns, upward
     std::vector<double> img(size_t(n0 * n1));
@@ -1023,7 +1032,7 @@ std::optional<ContourPart> trace_contours(const MapResult& rr, const MapRequest&
         }
     }
     if (!q.geom.size.isEmpty() && !layers.empty()) {
-        const double aspect = r->hires && r->cell1 > 0 && r->cell > 0 ? r->cell1 / r->cell : 1.0;
+        const double aspect = r->cell1 > 0 && r->cell > 0 ? r->cell1 / r->cell : 1.0;
         out.key = contour_key(q.geom, r->w, r->h, aspect);
         out.stroked = stroke_contours(layers, out.key);
     }
@@ -2018,7 +2027,7 @@ ExploreControls::ExploreControls(ExploreView* view, std::function<std::string()>
         c.contour_detail = detail_->value();
         c.scalar_dataset = current_->scalar_dataset();
         c.clip = clip_->value();
-        c.smooth_mpc = current_->box ? smooth_->value() : smooth_->value() * cell_mpc(*current_);
+        c.smooth_mpc = smoothing();
         c.axis = current_->dim == 2 ? 2 : axis_->currentIndex();
         c.index = index_->value();
         c.fixed = fixed_range("").use(c.log);
@@ -2296,8 +2305,7 @@ void ExploreControls::ranges_ahead(const MapRequest& q, bool provisional) {
     const ex::OutputSet& o = *q.out;
     if (o.dim != 3) return;
     if (!range_ahead_) range_ahead_ = std::make_unique<RangeAhead>();
-    const double cell = cell_of(o, o.n);
-    auto sigma_of = [&](double mpc) { return mpc > 0 ? mpc / cell : 0.0; };
+    auto sigma_of = [&](double mpc) { return o.smooth_cells(mpc); };
     std::vector<RangeAhead::Job> jobs;
     if (provisional) {        // the map shown in colours for now: its range on a thread of its own (not behind those)
         if (!range_now_) range_now_ = std::make_unique<RangeAhead>();
@@ -2492,7 +2500,9 @@ int64_t ExploreControls::memory_pressure(bool critical) {
 
 std::shared_ptr<ex::OutputSet> ExploreControls::current_output() const { return current_; }
 
-double ExploreControls::cell_mpc(const ex::OutputSet& o) const { return cell_of(o, o.n); }
+double ExploreControls::cell_mpc(const ex::OutputSet& o) const { return o.cell(0); }
+
+double ExploreControls::smoothing() const { return current_->equal_sides() ? smooth_->value() : 0.0; }
 
 std::string ExploreControls::gradient() const {
     return ps_gradient_->isEnabled() ? ss(ps_gradient_->currentData().toString()) : std::string("stored");
@@ -3266,8 +3276,11 @@ void ExploreControls::show_output(std::shared_ptr<ex::OutputSet> o) {
     const int fi = field_->findData(keep_field);
     field_->setCurrentIndex(fi >= 0 ? fi : 0);
     const std::string box = o->box ? [&] {
-        char b[64];
-        std::snprintf(b, sizeof b, "box %.1f Mpc", o->length()[0]);
+        char b[96];
+        const auto len = o->length();
+        if (o->equal_sides()) std::snprintf(b, sizeof b, "box %.1f Mpc", len[0]);
+        else if (o->dim == 2) std::snprintf(b, sizeof b, "box %.1f × %.1f Mpc", len[0], len[1]);
+        else std::snprintf(b, sizeof b, "box %.1f × %.1f × %.1f Mpc", len[0], len[1], len[2]);
         return std::string(b);
     }() : std::string("box unknown");
     std::string text = std::to_string(o->n) + (o->dim == 2 ? "² grid" : "³ grid") + " · " + box;
@@ -3454,7 +3467,9 @@ void ExploreControls::sync_controls() {
     const ex::OutputSet& o = *current_;
     const std::string name = ss(field_->currentData().toString()), comp = ss(component_->currentData().toString());
     const bool ps = o.is_ps() && ex::is_gradient_field(name);
-    ps_gradient_->setEnabled(ps);
+    const std::string chosen = ss(ps_gradient_->currentData().toString());
+    const auto other = v3d_->shown() || !hires_data().empty() ? nullptr : compared_output();
+    set_use(ps_gradient_, ps, ps && other && o.shared_gradient(*other, name, chosen) != chosen ? "The mean field: both outputs have it" : "");
     map_form_->setRowVisible(ps_gradient_, ps && o.gradient_family(name, "mean-field") != o.gradient_family(name, "stored"));
     const bool hires = !hires_data().empty(), compared = compare_->currentIndex() > 0 && !hires;
     const bool classes = ex::is_class_part(comp);
@@ -3466,7 +3481,9 @@ void ExploreControls::sync_controls() {
     set_use(log_, true, own);
     for (QWidget* w : std::initializer_list<QWidget*>{range_mode_, clip_, vmin_, vmax_, take_range_}) set_use(w, true, compared ? "" : own);
     range_boxes();
-    set_use(smooth_, true, classes ? "Not for flags" : "");
+    const bool numbered = ex::is_class_field(name);
+    set_use(smooth_, true, classes ? "Not for flags" : numbered ? "Not for classes"
+                           : !o.equal_sides() ? "Not in a box with unequal sides" : "");
     const std::string on_hires = hires ? "Not on a hi-res slice" : "", flat = o.dim != 3 ? "Not in a 2D output" : "";
     for (QWidget* w : std::initializer_list<QWidget*>{axis_, index_, slider_})
         set_use(w, true, !flat.empty() ? flat : hires && !ex::is_stack(hires_data()) ? "Set by the hi-res slice" : "");
@@ -3474,18 +3491,17 @@ void ExploreControls::sync_controls() {
     set_use(vectors_, true, !ex::is_vector_field(name) ? "Vector fields only" : hires ? on_hires : zoom_->shown() ? "Not in a zoom"
                             : compared ? "Not in a comparison" : "");
     const std::string why_avg = ex::average_why_not(name);
-    set_use(thickness_, true, !flat.empty() ? flat : hires ? on_hires : why_avg.empty() ? "" : "Not for flags");
-    const double cell = cell_mpc(o);
+    set_use(thickness_, true, !flat.empty() ? flat : hires ? on_hires : why_avg.empty() ? "" : numbered ? "Not for classes" : "Not for flags");
     char b[96];
     if (thickness_->isEnabled() && thickness_->value() > 1 && o.box) {
-        std::snprintf(b, sizeof b, "%.2f Mpc", cell_of(o, map_cells()) * thickness_->value());
+        std::snprintf(b, sizeof b, "%.2f Mpc", o.cell(axis_->currentIndex(), map_cells()) * thickness_->value());
         slab_note_->setText(b);
     } else slab_note_->clear();
-    if (smooth_->value() > 0 && o.box) {
-        std::snprintf(b, sizeof b, "%.2f cells", smooth_->value() / cell);
+    if (smoothing() > 0 && o.box) {
+        std::snprintf(b, sizeof b, "%.2f cells", o.smooth_cells(smoothing()));
         smooth_note_->setText(QString::fromUtf8(b));
     } else smooth_note_->clear();
-    std::string why3d = ex::smooth3d_why(o, name, gradient(), hires, o.box ? smooth_->value() / cell : smooth_->value());
+    std::string why3d = ex::smooth3d_why(o, name, gradient(), hires, o.smooth_cells(smoothing()));
     if (why3d.empty() && thickness_->isEnabled() && thickness_->value() > 1) why3d = "thicker than 1 cell";
     if (why3d.empty() && compared) why3d = "a comparison";
     if (classes) why3d = "flags";
@@ -3497,12 +3513,16 @@ void ExploreControls::sync_controls() {
     voids_->density_button();
 }
 
-int64_t ExploreControls::map_cells() const {
-    int64_t m = current_->n;
+std::shared_ptr<const ex::OutputSet> ExploreControls::compared_output() const {
     const std::string other = ss(compare_->currentData().toString());
     for (const auto& [t, p] : outputs_)
-        if (!other.empty() && p->root == other) m = std::min(m, p->n);
-    return m;
+        if (!other.empty() && p->root == other) return p;
+    return nullptr;
+}
+
+int64_t ExploreControls::map_cells() const {
+    const auto other = compared_output();
+    return other ? std::min(current_->n, other->n) : current_->n;
 }
 
 void ExploreControls::grey_in_3d() {
@@ -3714,7 +3734,7 @@ void ExploreControls::render() {
     q.axis = current_->dim == 2 ? 2 : axis_->currentIndex();
     q.index = index_->value();
     q.thickness = thickness_->isEnabled() ? thickness_->value() : 1;
-    q.smooth_mpc = current_->box ? smooth_->value() : smooth_->value() * cell_mpc(*current_);
+    q.smooth_mpc = smoothing();
     q.smooth3d = smooth3d_->isEnabled() && smooth3d_->isChecked();
     q.cmap = ss(cmap_->currentData().toString());
     q.log = log_->isChecked();
@@ -3729,10 +3749,7 @@ void ExploreControls::render() {
     const auto v = view_->canvas->view();
     q.view = {v[0], v[1], v[2], v[3]};
     q.geom = view_->canvas->geom();
-    const std::string other = ss(compare_->currentData().toString());
-    if (!other.empty())
-        for (const auto& [t, o] : outputs_)
-            if (o->root == other) q.other = o;
+    q.other = compared_output();
     q.compare_mode = compared_as();
     q.hires = hires_data();
     if (!q.hires.empty()) {
@@ -3768,6 +3785,7 @@ void ExploreControls::render() {
             }
         }
     }
+    if (q.other && !q.zoom) q.gradient = current_->shared_gradient(*q.other, q.field, q.gradient);
     q.fixed = fixed_range(range_of).use(q.log && !compared);
     class_look(q, compared);
     // whether the plane is a long read: asked BEFORE the background load starts (which makes it count as quick)
@@ -3792,6 +3810,7 @@ namespace {
 std::pair<std::string, std::string> map_labels(const MapResult& r);
 std::string map_family(const MapResult& r);
 int64_t slab_grid(const MapResult& r);
+int64_t slab_cells(const MapResult& r);
 double slice_centre(const MapResult& r);
 std::string map_title(const MapResult& r, bool html);
 }
@@ -3831,7 +3850,7 @@ void ExploreControls::voids_redraw() {
         if (a != g.axis) g.rest[size_t(k++)] = a;
     const auto lo = o.lo(), len = o.length();
     g.position = slice_centre(r);
-    g.half = 0.5 * double(std::max<int64_t>(1, r.req.thickness)) * cell_of(o, slab_grid(r));
+    g.half = 0.5 * double(slab_cells(r)) * o.cell(g.axis, slab_grid(r));
     for (int j = 0; j < 2; j++) {
         g.lo[size_t(j)] = lo[size_t(g.rest[size_t(j)])];
         g.hi[size_t(j)] = lo[size_t(g.rest[size_t(j)])] + len[size_t(g.rest[size_t(j)])];
@@ -3988,6 +4007,7 @@ void ExploreControls::grid_preview_drawn(std::shared_ptr<MapResult> r) {
         axes.unit = "cells";
         axes.x0 = 0, axes.x1 = double(o.n), axes.y0 = 0, axes.y1 = double(o.n);
     }
+    axes.aspect = r->cell1 > 0 && r->cell > 0 ? r->cell1 / r->cell : 1.0;
     view_->canvas->set_image(r->rgb, r->w, r->h, axes, keep, true);
     pic_key_ = pk, pic_w_ = r->w, pic_h_ = r->h;
     if (carry_view_ && q.preview_of == current_) magnify_carried(r->w, r->h);
@@ -4150,6 +4170,7 @@ void ExploreControls::drawn(std::shared_ptr<MapResult> r, uint64_t serial) {
         axes.unit = "cells";
         axes.x0 = 0, axes.x1 = double(o.n), axes.y0 = 0, axes.y1 = double(o.n);
     }
+    axes.aspect = r->cell1 > 0 && r->cell > 0 ? r->cell1 / r->cell : 1.0;
     if (const auto& z = r->req.zoom) {               // the zoom's region
         axes.x0 = z->region.a0[0], axes.x1 = z->region.a0[1];
         axes.y0 = z->region.a1[0], axes.y1 = z->region.a1[1];
@@ -4159,7 +4180,6 @@ void ExploreControls::drawn(std::shared_ptr<MapResult> r, uint64_t serial) {
         axes.y_name = QString(QChar("xyz"[g->rest[1]]));
         axes.unit = "Mpc";
         axes.x0 = g->e0[0], axes.x1 = g->e0[1], axes.y0 = g->e1[0], axes.y1 = g->e1[1];
-        axes.aspect = r->cell1 > 0 && r->cell > 0 ? r->cell1 / r->cell : 1.0;
     }
     if (!before) view_->canvas->set_image(r->rgb, r->w, r->h, axes, keep_view, true);
     drawn_count_++;
@@ -4289,7 +4309,7 @@ void ExploreControls::server_click(int x, int y) {
         pt[size_t(rest[0])] = lo0 + (double(i) + 0.5) * r.cell;
         pt[size_t(rest[1])] = lo1 + (double(j) + 0.5) * cell1;
     } else {
-        pt[0] = lo0 + (double(i) + 0.5) * r.cell, pt[1] = lo1 + (double(j) + 0.5) * r.cell;
+        pt[0] = lo0 + (double(i) + 0.5) * r.cell, pt[1] = lo1 + (double(j) + 0.5) * cell1;
     }
     std::string what;
     if (r.hires) {
@@ -4879,6 +4899,7 @@ json::object ExploreControls::dump() const {
              {"smooth", smooth_}, {"axis", axis_}, {"index", index_}, {"thickness", thickness_},
              {"smooth3d", smooth3d_}, {"compare", compare_}, {"take_range", take_range_}, {"save_options", save_opts_btn_}})
         if (!w->isEnabled()) grey[k] = ss(w->toolTip());
+    if (!ps_gradient_->isHidden() && !ps_gradient_->isEnabled()) grey["ps_gradient"] = ss(ps_gradient_->toolTip());
     d["greyed"] = grey;
     d["copies_button"] = copies_btn_->isHidden() ? json::value(nullptr) : json::value(ss(copies_btn_->text()));
     json::array hidden;                           // the rows that would do nothing
@@ -5018,10 +5039,10 @@ GridContext ExploreControls::grid_context() const {
     c.look = [this](GridPanelSpec& p) { panel_look(p); };
     if (auto_range_ == "cube") c.cube_range = panel_cube_range, c.cube_slow = panel_ranges_slow;
     if (current_) {
-        c.smooth_mpc = current_->box ? smooth_->value() : smooth_->value() * cell_mpc(*current_);
+        c.smooth_mpc = smoothing();
         if (current_->dim == 3) {
             const double lo = current_->box ? current_->lo()[size_t(c.axis)] : 0.0;
-            c.position = at_text(c.axis, c.stack.empty() ? lo + (double(c.index) + 0.5) * cell_mpc(*current_) : c.stack_pos,
+            c.position = at_text(c.axis, c.stack.empty() ? lo + (double(c.index) + 0.5) * current_->cell(c.axis) : c.stack_pos,
                                  current_->box ? "Mpc" : "cells");
             if (c.thickness > 1) c.slab = slab_text(*current_, current_->n, c.axis, c.index, c.thickness);
         }
@@ -5098,7 +5119,9 @@ std::string compare_words(const MapResult& r) {
 // the map's field label and its colour bar's (as drawn() sets them)
 std::pair<std::string, std::string> map_labels(const MapResult& r) {
     const ex::OutputSet& o = *r.req.out;
-    const std::string label = o.field_label(r.shown_field, map_family(r));
+    const std::string label = r.compared && r.req.other
+                                  ? ex::compared_label(o, *r.req.other, r.shown_field, r.req.gradient)
+                                  : o.field_label(r.shown_field, map_family(r));
     const bool log = r.log_scale;
     const std::string comp = r.shown_field == r.req.field ? r.req.component : "";
     const bool ratio = r.compared && r.req.compare_mode == "ratio";       // (a ratio has no unit)
@@ -5116,19 +5139,24 @@ std::string zoom_words(const MapResult& r) {
 int64_t slab_grid(const MapResult& r) {
     return r.compared && r.req.other ? std::min(r.req.out->n, r.req.other->n) : r.req.out->n;
 }
+// ... and how many it takes: a zoom's as it was computed
+int64_t slab_cells(const MapResult& r) {
+    if (r.req.zoom && r.req.zoom->fields && r.req.out->dim == 3) return r.req.zoom->fields->shape[size_t(r.req.axis)];
+    return std::clamp<int64_t>(r.req.thickness, 1, slab_grid(r));
+}
 // the centre of the grid's cell that a 3D map's slice is, along its axis (a comparison's: the coarser grid's cell)
 double slice_centre(const MapResult& r) {
     const ex::OutputSet& o = *r.req.out;
     const size_t a = size_t(r.req.axis);
     const int64_t m = slab_grid(r);
-    return (o.box ? o.lo()[a] : 0.0) + (double(r.req.index * m / o.n) + 0.5) * ((o.box ? o.length()[a] : double(o.n)) / double(m));
+    return o.lo()[a] + (double(r.req.index * m / o.n) + 0.5) * o.cell(int(a), m);
 }
 // the slice's place as the title says it ('z = 55.52 Mpc'; a hi-res plane's own; a slab's range; '' in 2D)
 std::string map_where(const MapResult& r) {
     const ex::OutputSet& o = *r.req.out;
     if (o.dim != 3) return "";
     if (r.hires) return at_text(r.hires->axis, r.hires->center, "Mpc");
-    const int64_t m = slab_grid(r), k = std::min(r.req.thickness, m);
+    const int64_t m = slab_grid(r), k = slab_cells(r);
     if (k > 1) return slab_text(o, m, r.req.axis, r.req.index, k) + " (" + std::to_string(k) + " cells)";
     return at_text(r.req.axis, slice_centre(r), o.box ? "Mpc" : "cells");
 }
@@ -5141,12 +5169,6 @@ std::string map_title(const MapResult& r, bool html) {
     if (r.compared && r.req.other) t += " (B: " + r.req.other->title + ")";
     const std::string where = r.hires ? ex::hires_where(*r.hires) : map_where(r);
     return t + zoom_words(r) + (where.empty() ? "" : " · " + where);
-}
-std::array<int, 2> rest_of(int axis) {
-    std::array<int, 2> rest{0, 1};
-    for (int a = 0, k = 0; a < 3 && k < 2; a++)
-        if (a != axis) rest[size_t(k++)] = a;
-    return rest;
 }
 // the part of its plane a map shows, rows then columns: a zoom's region, a hi-res plane's own extent, else the whole box
 struct MapExtent {

@@ -50,5 +50,6 @@ struct UpToDate {
 };
 UpToDate ask_up_to_date(const std::string& about, const std::vector<std::string>& argv, Env env, const std::string& state);
 std::string file_stamp(const std::string& path);                 // its size and time; '-': no such file
+std::string output_stamps(const std::string& folder, const std::string& name);   // each file of the set 'name' with its stamp
 
 }  // namespace lamina::jobs::detail

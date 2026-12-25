@@ -182,22 +182,6 @@ def find_local_minima(field, footprint_size=3, mode='wrap'):
     return minima_mask, minima_coords
 
 
-def get_cosmology_params(z, H0=67.74, Omega_m0=0.3089, Omega_Lambda0=0.6911):
-    a_scale = 1.0 / (1.0 + z)
-    H_z = H0 * np.sqrt(Omega_m0 * (1 + z)**3 + Omega_Lambda0)
-    Omega_m_z = Omega_m0 * (1 + z)**3 / (Omega_m0 * (1 + z)**3 + Omega_Lambda0)
-    f_growth = Omega_m_z**0.55
-    slope_theory = -a_scale * H_z * f_growth
-
-    return {
-        'a': a_scale,
-        'H_z': H_z,
-        'Omega_m_z': Omega_m_z,
-        'f_growth': f_growth,
-        'slope_theory': slope_theory
-    }
-
-
 # ---------------------------------------------------------------- mean-field velocity derivatives
 # Standard DTFE stores the gradient of its single-valued velocity field, PS-DTFE the stream average <grad v>. These
 # give a PS output the standard quantity by spectral (FFT) differentiation of the velocity GRID on the periodic box,

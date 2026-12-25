@@ -1,8 +1,8 @@
 // Explore's flow lines (tests/reference/gui/flow.py, reviewed): where the matter on a slice streams, at one snapshot
 // (evenly spaced streamlines) and across the redshifts of one simulation (path lines, streaklines), from the outputs'
 // velocity grids averaged to a flow grid of at most 256 cells a side -- by mass where a density grid is beside them
-// (flow.py averaged by volume). Path lines start at seeds placed by mass (or flow.py's even lattice); every line
-// carries what its colour can show: the flow across the slice, the speed, or how far a path left the slice.
+// (flow.py averaged by volume). Every kind of line can be placed by mass or uniformly over the map; every line carries
+// what its colour can show: the flow across the slice or how far a path left it, the speed, the time.
 #pragma once
 #include <array>
 #include <atomic>
@@ -192,9 +192,9 @@ public:
     std::vector<double> rate(const std::vector<double>& x, double a) const;
     std::vector<double> steps(double a0, double a1) const;
     // one midpoint step from a to b; 'alive' (one per position) is updated in a non-periodic box
-    // 'cancel': given up between the reads of a grid read as the lines need it (Cancelled)
+    // 'cancel': given up between the reads of a grid read as the lines need it (Cancelled); 'rate0': rate(x, a)
     std::vector<double> advance(const std::vector<double>& x, double a, double b, std::vector<char>* alive,
-                                const std::atomic<bool>* cancel = nullptr) const;
+                                const std::atomic<bool>* cancel = nullptr, std::vector<double>* rate0 = nullptr) const;
     // lazy: the grids a step between a0 and a1 needs read, the others let go
     void ensure(double a0, double a1) const;
     bool lazy() const { return bool(load_); }
@@ -209,6 +209,8 @@ struct Paths {
     int64_t k = 0, p = 0;
     int d = 3;
     std::vector<double> x;
+    std::vector<double> a;                // (P) the scale factor at each point; a streakline's: when it was released
+    std::vector<std::vector<double>> speed;            // per path, per point: km/s
 };
 Paths path_lines(const Flow& flow, const std::vector<double>& seeds, double a_seed, double a_other,
                  int keep = kPathPoints, Progress* prog = nullptr);
@@ -222,12 +224,16 @@ using Line = std::vector<Pt>;
 // apart (d_sep = the window's width / count), each grown both ways from a seed until it leaves the window, the flow
 // stalls, it comes within d_sep / 2 of another line or closes on itself; new seeds d_sep to either side of every
 // line, then a lattice for what those cannot reach; lines shorter than d_sep dropped. Each line runs with the flow.
+// 'dense' (a grid with a density): d_sep follows the mass, in proportion to 1 / sqrt(the density over the window's
+// mean), that density smoothed over d_sep / 2 and the factor within kSpacing -- as many lines, closer together where
+// the matter is.
 struct Streamlines {
     std::vector<Line> lines;
     std::vector<std::vector<double>> across, speed;    // per point: the velocity across the slice, the speed (km/s)
 };
+constexpr std::array<double, 2> kSpacing{0.4, 2.0};
 Streamlines even_streamlines(const FlowGrid& g, int axis, double position, std::array<int, 2> rest, Pt lo, Pt hi,
-                             int count);
+                             int count, const FlowGrid* dense = nullptr);
 std::vector<Pt> seed_points(Pt lo, Pt hi, int count, uint64_t rng_seed = 0);
 std::vector<double> lift(const std::vector<Pt>& seeds, int d, int axis, std::array<int, 2> rest, double position);
 using Head = std::array<double, 5>;      // x, y, dx, dy, length
@@ -253,8 +259,9 @@ private:
 // snapshot shown, found again by their IDs in every snapshot between (each one's combined_NNN.hdf5), the curve between
 // two snapshots the cubic in a through both positions with the velocities' dx/da = v / (a^2 H) as its slopes. The
 // particles: count^2 of those within half_width of the slice over the window (by mass, as matter is; the same ones
-// every time: the smallest of a hash of their IDs). Missing snapshot files in between are passed over; both ends
-// must have one. Paths earliest first, as path_lines.
+// every time: the smallest of a hash of their IDs), or 'uniform': one in each of count x count equal parts of the window
+// that has any, the smallest hash there. Missing snapshot files in between are passed over; both ends must have one.
+// Paths earliest first, as path_lines.
 struct ParticleSnap {
     std::string file;
     double a = 1;
@@ -262,7 +269,8 @@ struct ParticleSnap {
 std::string particles_why(const OutputSet& o);   // '' when its snapshot file holds PartType1 coordinates and IDs
 Paths particle_paths(const OutputSet& shown, const std::vector<ParticleSnap>& snaps, const Cosmology& c, int axis,
                      std::array<int, 2> rest, double position, double half_width, std::array<double, 2> lo,
-                     std::array<double, 2> hi, int count, Progress* prog = nullptr, int64_t chunk = 0);
+                     std::array<double, 2> hi, int count, Progress* prog = nullptr, int64_t chunk = 0,
+                     bool uniform = false);
 
 // ---- a request
 struct Request {
@@ -274,18 +282,24 @@ struct Request {
     double position = 0;
     Pt lo{}, hi{};
     int count = 12;
-    std::string seeding = "mass";         // path lines' seeds: mass | area (flow.py's even lattice)
+    // how the lines are spread over the map: "mass", "area" (uniformly) or "" (own_seeding of the mode). Path lines'
+    // seeds, streaklines' release points, the particles followed, the spacing of streamlines
+    std::string seeding;
     double half_width = 0;                // particle paths: the slab's half width in Mpc (0: half a grid cell)
     int64_t resolution = 0;               // the flow grid's cells a side at most (0: settings().flow_n)
     Progress* progress = nullptr;
 };
+std::string own_seeding(const std::string& mode);      // path lines and particle paths "mass", the others "area"
 struct Result {
     std::string mode;
+    std::string seeding;                  // as it was done: "area" also where there is no density to go by
     std::vector<Line> lines;
     std::vector<Head> heads;
-    // per line, per point: streamlines the velocity across the slice and the speed (km/s); path lines and
-    // streaklines the distance from the slice along its axis (Mpc, signed; 3D only) -- for the line's colour or fade
+    // per line, per point: streamlines the velocity across the slice (km/s), the others the distance from the slice
+    // along its axis (Mpc, signed; 3D only); the speed (km/s): of the flow there, of the matter on its path, of a
+    // streakline's matter where it lies now
     std::vector<std::vector<double>> across, speed;
+    std::vector<double> when;             // per point, the same for every line: Paths::a (streamlines: empty)
     std::optional<std::vector<Pt>> dots;
     std::vector<std::string> grids;
     int snapshots = 1;

@@ -60,11 +60,11 @@ const char* kUsage =
     "the drawn ellipsoids, samples, each slice's outlines (pixels and Mpc), extrema, picks and the inspector's texts.\n"
     "'flow': per request {op (compute | series | grid | steps | seeds | mass_seeds), output, mode (stream | path |\n"
     "streak | particles), other (the other end's run), axis, rest, position, lo, hi (the window, Mpc), count, weighting\n"
-    "(mass | volume), seeding (mass | area), half_width (particles: the slab's half width, Mpc), resolution (the flow\n"
+    "(mass | volume), seeding (how the lines are spread: mass | area; '' the mode's own), half_width (particles: the slab's half width, Mpc), resolution (the flow\n"
     "grid's cells a side at most, default 256), particle_chunk, hold_bytes (path lines: all snapshots held up to this), cache_cap_bytes\n"
     "(the flow grids kept on disk: their size cap, -1 the default)} the\n"
     "flow lines over the slice (particles: the paths of the slab's dark matter particles, matched by ID): lines, arrowheads, per-point flow across the\n"
-    "slice and speed (or offset from it), opacity bands; or the pieces they are made of. 'server': per request {op (plan\n"
+    "slice (or offset from it), speed and scale factor, opacity bands; or the pieces they are made of. 'server': per request {op (plan\n"
     "| points | zoom | failure | progress), output, repo, snapshot, ics, cache_dir, partition, points, axis, index,\n"
     "thickness, rest, a0, a1, res, sub, fields} the tessellation server's command and line, the fields at points\n"
     "with their click readouts, a point zoom's planes, why a load failed, a build's progress line. 'hires': per request\n"
@@ -470,7 +470,7 @@ json::value flow_one(const std::vector<std::pair<std::string, std::shared_ptr<ex
         q.lo = pt("lo");
         q.hi = pt("hi");
         q.count = int(num("count", 12));
-        q.seeding = text("seeding", "mass");
+        q.seeding = text("seeding", "");
         q.half_width = num("half_width", 0);
         q.resolution = int64_t(num("resolution", 0));
         if (op == "mass_seeds") {
@@ -512,6 +512,8 @@ json::value flow_one(const std::vector<std::pair<std::string, std::shared_ptr<ex
         };
         out["across"] = per_point(res.across);
         out["speed"] = per_point(res.speed);
+        out["when"] = nums_out(res.when);
+        out["seeding"] = res.seeding;
         if (res.z_other) out["z_other"] = num_out(*res.z_other);
         if (res.moved) out["moved"] = num_out(*res.moved);
         if (res.out_of_plane) out["out_of_plane"] = num_out(*res.out_of_plane);

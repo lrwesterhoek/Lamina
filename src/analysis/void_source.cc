@@ -250,8 +250,8 @@ void add_catalogue_options(po::options_description& opts, CatalogueOptions& o, I
         ("box-mpc", po::value(&box_mpc), "the box side in Mpc, when the output does not say it")
         ("cache-dir", po::value(&o.cache_dir), "write catalogues here (default: beside the grids when writable, else the cache)")
         ("python", po::bool_switch(&o.python), "the void catalogue under the Python pipeline's rules (lamina voids --python)")
-        ("smoothing", po::value(&o.smoothing), "a periodic grid's smoothing: real (default) or fourier (the same kernel; file "
-                                               "tag _fourier)")
+        ("smoothing", po::value(&o.smoothing), "how the catalogue smooths a periodic grid: real (default) or fourier (the same "
+                                               "kernel; file tag _fourier)")
         ("gate", po::value(&o.gate), "none (default): voids of any size; ellipsoid: none with a semi-axis over 10 smoothing "
                                      "lengths or half the box");
 }

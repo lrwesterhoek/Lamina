@@ -320,7 +320,7 @@ std::array<int64_t, 2> zoom_cells(const ZoomRegion& z) {
 
 int64_t slab_start(const OutputSet& o, const ZoomRegion& z) {
     const int64_t k = std::max<int64_t>(1, std::min<int64_t>(z.thickness, o.n));
-    return std::min(std::max<int64_t>(0, z.index - (k - 1) / 2), o.n - k);
+    return o.slab_first(z.index, k);
 }
 
 ExactPlan exact_zoom_plan(const OutputSet& o, const ZoomRegion& z, const PlanOptions& p) {
@@ -367,7 +367,9 @@ ExactPlan exact_zoom_plan(const OutputSet& o, const ZoomRegion& z, const PlanOpt
         return plan;
     }
     std::array<std::array<double, 2>, 3> region{};
-    if (!flat) region[size_t(axis)] = {lo[size_t(axis)] + double(i0) * cell, lo[size_t(axis)] + double(i0 + k) * cell};
+    // (cells before the first are those a box further, which the programs take and wrap)
+    const double first = lo[size_t(axis)] + double(i0 < 0 ? i0 + n : i0) * cell;
+    if (!flat) region[size_t(axis)] = {first, first + double(k) * cell};
     const std::array<std::array<double, 2>, 2> dragged{{{std::min(z.a0[0], z.a0[1]), std::max(z.a0[0], z.a0[1])},
                                                          {std::min(z.a1[0], z.a1[1]), std::max(z.a1[0], z.a1[1])}}};
     std::vector<int64_t> grid(flat ? 2 : 3, 1);
@@ -403,7 +405,7 @@ ExactPlan exact_zoom_plan(const OutputSet& o, const ZoomRegion& z, const PlanOpt
             grid[size_t(a)] = c;
         }
         if (!flat) {
-            window[size_t(axis)] = {lo[size_t(axis)] + (double(i0) + 0.25) * cell, lo[size_t(axis)] + (double(i0 + k) - 0.25) * cell};
+            window[size_t(axis)] = {first + 0.25 * cell, first + (double(k) - 0.25) * cell};
             grid[size_t(axis)] = k;
         }
         cmd.push_back("--grid");

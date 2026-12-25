@@ -401,6 +401,7 @@ std::string CritPanel::why_not() const {
     if (geom_->compared) return "not on a comparison";
     if (out_->dim != 3) return "they need a 3D output";
     if (!out_->box) return "the box size of this output is unknown";
+    if (!out_->equal_sides()) return "the box is not a cube";
     if (out_->n > critical::kMaxGrid) return "grids over " + std::to_string(critical::kMaxGrid) + "³ are not supported";
     if (!out_->has("density")) return "this output has no density grid";
     const std::string fld = crit_field(geom_->field);

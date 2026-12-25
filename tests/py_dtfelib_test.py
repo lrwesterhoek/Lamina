@@ -19,7 +19,13 @@ DATA_BACKED = False     # main() sets it before the tier that needs LAMINA_DATA_
 
 
 def check(name, fn):
-    """A missing file or key is a SKIP in the data-backed tier, a FAILURE in the synthetic one."""
+    """A missing file or key is a SKIP in the data-backed tier, a FAILURE in the synthetic one. Each check starts with the
+    suite's own simulation and its box read, whatever simulation and data root a script run by the one before took."""
+    from dtfelib import cli, config
+    cli.use_data_root(None)
+    config.SIMULATION = None
+    config.use_sim(os.environ["LAMINA_SIM"])
+    assert config.SMOOTHING_SIGMA_MPC > 0
     _check(name, fn, missing=(FileNotFoundError, KeyError), data_backed=DATA_BACKED)
 
 
@@ -477,13 +483,14 @@ def t_snapshot_helpers():
 
 def t_series_driver():
     """dtfelib.cli's series driver against the loops it replaced: run_series' outcomes and failures (a None or False
-    return; with catch an exception, its line printed, and the series goes on), report_series' closing lines in both
-    forms, written out here as the scripts printed them, and snapshot_series' ladder or one --snap."""
+    return; with catch False or an exception, its line printed, and the series goes on), report_series' closing lines in both
+    forms, written out here as the scripts printed them, snapshot_series' ladder or one --snap, and end_series' exit code."""
     import io as _io
     from argparse import Namespace
     from contextlib import redirect_stdout
     from dtfelib import config
-    from dtfelib.cli import report_series, run_series, snapshot_series
+    from dtfelib import lamina
+    from dtfelib.cli import end_series, report_series, run_series, snapshot_series
     items = [("000", 20.05), ("050", 1.0), ("099", 0.0)]
     out, failed = run_series(items, lambda s, z: None if s == "050" else {"s": s})
     assert out == [{"s": "000"}, None, {"s": "099"}] and failed == [("050", 1.0)], (out, failed)
@@ -497,7 +504,7 @@ def t_series_driver():
     buf = _io.StringIO()
     with redirect_stdout(buf):
         out, failed = run_series(items, boom, catch=True)
-    assert out == [1, None, None] and failed == [("099", 0.0)], (out, failed)
+    assert out == [1, None, False] and failed == [("099", 0.0)], (out, failed)
     assert buf.getvalue() == "Failed to process snapshot 099 (z=0.00): no grids\n", buf.getvalue()
     for listed, want in (
             (False, "\nCompleted: 1/3 snapshots processed\nFailed snapshots: 050 (z=1.00), 099 (z=0.00)\n"),
@@ -514,6 +521,23 @@ def t_series_driver():
     assert snapshot_series(Namespace(snap=None)) == list(config.SNAPSHOT_TO_REDSHIFT.items())
     assert snapshot_series(Namespace(snap=99)) == [("099", config.get_redshift("099"))]
     assert snapshot_series(Namespace(snap=98)) == [("098", None)]
+    out, failed = run_series(items, lambda s, z: s != "000", catch=True)
+    assert out == [False, True, True] and failed == [("000", 20.05)], (out, failed)
+
+    def code(*outcomes):
+        try:
+            end_series(outcomes, Namespace(sim="SYN", method="auto", prefix=None, data_root=None), ["000", "099"])
+        except SystemExit as e:
+            return e.code
+        return 0
+    real = lamina.has_grids
+    try:
+        lamina.has_grids = lambda sim, snap, *a: snap == "099"
+        assert [code(1, False), code(1, None), code(None, None)] == [1, 0, 1]
+        lamina.has_grids = lambda *a: False
+        assert code(None, None) == 0
+    finally:
+        lamina.has_grids = real
 
 
 def t_runlog_readers():
@@ -1582,17 +1606,17 @@ def t_void_profiles():
     d4 = st4["density"]
     assert np.isclose(d4["mean"][0, 0], 0.3) and np.isclose(d4["lo"][0, 0], 0.2) and np.isclose(d4["hi"][0, 0], 0.4), d4   # 5/95 gives 0.174/0.45
     # linear theory: a flat rho/rho_bar = 0.2 (Delta = -0.8) gives v_r = (0.8 / 3) f H a r > 0 (outflow); at z=1 against
-    # numbers taken from config.COSMOLOGY, not from get_cosmology_params: f = Omega_m(1)^0.55 = 0.8732, H(1) = 120.46
-    # km/s/Mpc, a = 0.5 -- a dropped a is 2x off, 1/a 4x
-    from dtfelib import fields as dtfe
+    # numbers taken from config.COSMOLOGY, not from get_cosmology_params: f = dlnD / dlna = 0.87375 (Omega_m(1)^0.55 is
+    # 0.8732), H(1) = 120.46 km/s/Mpc, a = 0.5 -- a dropped a is 2x off, 1/a 4x
+    from dtfelib import spectra
     x = np.linspace(0.1, 3.0, 30)
     v = profiles.linear_v_r(x, np.full(30, 0.2), 5.0, 0.0)
-    c = dtfe.get_cosmology_params(0.0)
+    c = spectra.get_cosmology_params(0.0)
     assert np.allclose(v, (0.8 / 3.0) * c["f_growth"] * c["H_z"] * c["a"] * x * 5.0, rtol=0.02) and (v > 0).all(), v[:3]
     om, ol, h0 = config.COSMOLOGY["Omega_m"], config.COSMOLOGY["Omega_Lambda"], config.COSMOLOGY["H0"]
     e2 = om * 8.0 + ol
-    f1, h1 = (om * 8.0 / e2) ** 0.55, h0 * np.sqrt(e2)
-    assert abs(f1 - 0.8732) < 1e-3 and abs(h1 - 120.46) < 1e-2, (f1, h1)
+    f1, h1 = 0.873754, h0 * np.sqrt(e2)
+    assert abs((om * 8.0 / e2) ** 0.55 - 0.8732) < 1e-4 and abs(h1 - 120.46) < 1e-2, h1
     v1 = profiles.linear_v_r(x, np.full(30, 0.2), 5.0, 1.0)
     assert np.allclose(v1, (0.8 / 3.0) * f1 * h1 * 0.5 * x * 5.0, rtol=1e-4), (v1[:3], ((0.8 / 3.0) * f1 * h1 * 0.5 * x * 5.0)[:3])
     # the FieldSet wrapper. The catalogue's rows are NOT the sample's: row 0 is unresolved, row 2 resolved but dropped
@@ -2797,6 +2821,65 @@ def t_compute_missing_data():
         shutil.rmtree(root, ignore_errors=True)
 
 
+def t_redshifts_past_today():
+    """Redshifts below 0 in the figures: ticks on the colour bar of more than five snapshots and on the axis of more than
+    seven, labels by_redshift's few lines and plot_zoom's titles have as they are, never '-0.00'."""
+    import shutil, sys as _sys, tempfile
+    import matplotlib as mpl
+    import matplotlib.pyplot as plt
+    from dtfelib import config
+    from dtfelib import figures as style
+    minus = "\N{MINUS SIGN}"
+    out = Path(tempfile.mkdtemp(prefix="dtfe_future_"))
+    old_cfg, old_save = config.LOCAL_FIGURES_ROOT, style.save_figure
+    plot_dir = str(Path(__file__).resolve().parent.parent / "python" / "plot")
+    _sys.path.insert(0, plot_dir)
+    try:
+        assert [style.at_redshift(z) for z in (-1e-9, 0, -0.5, 0.504, None)] == ["redshift 0.00", "redshift 0.00", "redshift -0.50", "redshift 0.50", ""]
+        with mpl.rc_context():
+            for zs, want in (((1, 0.5, 0, -0.33, -0.5, -0.8), [-0.8, -0.67, -0.5, -0.33, -0.2, 0, 0.2, 0.5, 1]),
+                             ((-1 / 3, 0, 0.25, 0.5, 1, 2), [-0.33, -0.2, 0, 0.2, 0.5, 1, 2]),
+                             ((0, 0.5, 1, 2, 5, 10), [0, 0.2, 0.5, 1, 2, 3, 5, 10])):
+                fig, ax = plt.subplots()
+                colours = style.by_redshift(ax, zs)
+                bar = fig.axes[1]
+                fig.canvas.draw()
+                labels = [t.get_text() for t in bar.get_yticklabels()]
+                assert labels == [f"{z:g}".replace("-", minus) for z in want], (zs, labels)
+                assert np.allclose(bar.get_yticks(), np.log10(1 + np.array(want))) and len(colours) == len(zs)
+                plt.close(fig)
+            for zs, want in (((2, 1.5, 1, 0.75, 0.5, 0.25, 0, -0.33, -0.5, -0.8), "-0.8 -0.67 -0.5 -0.2 0 0.5 1 2"),
+                             ((1, 0.75, 0.5, 0.25, 0.1, -1e-9, -0.2, -0.333), "-0.33 -0.2 0 0.2 0.5 1"),
+                             ((5, 1, -1e-9, -0.5), "-0.5 0 1 5"), ((0, 0.01, 0.5), "0 0.5"), ((0, 0.5, 1, 2), "0 0.5 1 2")):
+                fig, ax = plt.subplots()
+                style.redshift_axis(ax, zs)
+                labels = [t.get_text() for t in ax.get_xticklabels()]
+                assert labels == want.replace("-", minus).split(), (zs, labels)
+                assert np.allclose(ax.get_xticks(), [1 + float(v) for v in want.split()])
+                plt.close(fig)
+            import plot_zoom
+            config.LOCAL_FIGURES_ROOT, titles = str(out), []
+            style.save_figure = lambda fig, *a, **kw: titles.append(fig.axes[0].get_title())
+            halo = {"m200c_msun": 1e14, "r200c_mpc_h": 1.0,
+                    "profile": {"particles": [50, 60, 70], "r_over_r200c": [0.1, 0.3, 1.0], "density_over_critical": [900.0, 300.0, 100.0]}}
+            zoom = {"cosmology": {"h": 0.7}, "refine": 4, "window": {"mpc_h": [0, 4] * 3}, "code": "tree", "ps_dtfe": "--input 105 --periodic"}
+            old_map, plot_zoom.column_density = plot_zoom.column_density, lambda *a: (np.random.default_rng(1).lognormal(size=(8, 8)), (-2, 2, -2, 2))
+            try:
+                for z, want in ((-0.5, "redshift -0.50"), (-1e-9, "redshift 0.00"), (0.5, "redshift 0.50")):
+                    titles.clear()
+                    report = {"zoom": halo, "redshift": z, "snapshot": "snapshot_001.hdf5"}
+                    plot_zoom.draw(zoom, report, out)
+                    plot_zoom.draw_maps(out, zoom, report, False, 8, out)
+                    plt.close("all")
+                    assert len(titles) >= 2 and all(t.endswith(want) for t in titles), titles
+            finally:
+                plot_zoom.column_density = old_map
+    finally:
+        config.LOCAL_FIGURES_ROOT, style.save_figure = old_cfg, old_save
+        _sys.path.remove(plot_dir)
+        shutil.rmtree(out, ignore_errors=True)
+
+
 def t_slice_maps():
     """Figures' slice-map helpers -- the fixed density range wins, a symmetric norm, the stream rule, an empty log
     slice skipped, one title line unless config.SHOW_TITLES is off, a map as Explore draws it (the log10 of the
@@ -3556,27 +3639,15 @@ def t_cache_atomic():
         def damaged(*a, **k):
             raise zipfile.BadZipFile("Bad CRC-32 for file 'coords.npy'")
         vo.outlines = damaged
-        # config is imported already here, for another simulation: its box is that one's, so --sim is refused
-        config.SIMULATION = "TNG50-4-Dark"
-        try:
-            vo.main(["--sim", "SYN", "--snap", "99"])
-            raise AssertionError("void_outlines.main ran in a config imported for another simulation")
-        except SystemExit as e:
-            assert str(e.code).startswith("run with LAMINA_SIM=SYN: ") and "imported for TNG50-4-Dark" in str(e.code), e.code
-        # ... and one imported with no simulation at all has no box either: refused, said so
-        config.SIMULATION = None
-        try:
-            vo.main(["--sim", "SYN", "--snap", "99"])
-            raise AssertionError("void_outlines.main ran in a config imported with no simulation")
-        except SystemExit as e:
-            assert str(e.code).startswith("run with LAMINA_SIM=SYN: ") and "imported with no LAMINA_SIM" in str(e.code) \
-                and "None" not in str(e.code), e.code
-        config.SIMULATION = "SYN"
-        try:
-            vo.main(["--sim", "SYN", "--snap", "99"])
-            raise AssertionError("void_outlines.main returned on a damaged cache")
-        except SystemExit as e:
-            assert str(e.code).startswith("no void catalogue for SYN snapshot 99: Bad CRC-32"), e.code
+        # config is imported already here, for another simulation or for none: --sim's is taken
+        for first in ("TNG50-4-Dark", None):
+            config.SIMULATION = first
+            try:
+                vo.main(["--sim", "SYN", "--snap", "99"])
+                raise AssertionError("void_outlines.main returned on a damaged cache")
+            except SystemExit as e:
+                assert str(e.code).startswith("no void catalogue for SYN snapshot 99: Bad CRC-32"), e.code
+            assert config.SIMULATION == "SYN", config.SIMULATION
     finally:
         config.CACHE_DIR, pipeline._save_npz, config.SIMULATION = old_cache, old_save, old_sim
         if vo is not None and old_outlines is not None:
@@ -3605,8 +3676,8 @@ vo.main(sys.argv[2:])
 
 def t_void_outlines_sim():
     """tools/void_outlines.py: --sim names the simulation config reads the box for, with LAMINA_SIM unset or naming
-    another one (the tool sets it before config is imported; the run then fails on the missing grids, not on the
-    environment); a process that imported config for another simulation first is refused, naming LAMINA_SIM."""
+    another one, and in a process that imported config for another simulation first (the run then fails on the missing
+    grids, not on the environment)."""
     import subprocess, sys as _sys
     py = Path(__file__).resolve().parent.parent / "python"
     root = Path(tempfile.mkdtemp(prefix="dtfe_vo_sim_"))
@@ -3620,24 +3691,19 @@ def t_void_outlines_sim():
             return r.returncode, r.stderr
 
         box = f"{110.71744906997343:.4f}"
-        for env in ({}, {"LAMINA_SIM": "TNG50-4-Dark"}):
+        for env in ({}, {"LAMINA_SIM": "TNG50-4-Dark"}, {"FIRST_SIM": "TNG50-4-Dark"}):
             code, err = run([_sys.executable, "-c", _VOID_OUTLINES_SIM_DRIVER, str(py)] + argv, **env)
             assert code == 1 and f"no void catalogue for TNG100-3-Dark snapshot 99: probe TNG100-3-Dark {box}" in err \
                 and "run with LAMINA_SIM" not in err, (env, code, err[-600:])
-        code, err = run([_sys.executable, "-c", _VOID_OUTLINES_SIM_DRIVER, str(py)] + argv, FIRST_SIM="TNG50-4-Dark")
-        assert code == 1 and "run with LAMINA_SIM=TNG100-3-Dark: " in err and "imported for TNG50-4-Dark" in err \
-            and "probe" not in err, (code, err[-600:])
         # the script itself, as the launcher runs it but without LAMINA_SIM: the grids are missing, said cleanly
         tool = py.parent / "tests" / "oracle" / "tools" / "void_outlines.py"
         code, err = run([_sys.executable, str(tool)] + argv)
         assert code == 1 and err.strip().startswith("no void catalogue for TNG100-3-Dark snapshot 99: ") \
             and str(root / "TNG100-3-Dark") in err and "Traceback" not in err, (code, err[-600:])
-        # a simulation config has no box for (not in its table, no snapshot header): importing config raises, and that
-        # is the same one-line exit, not a traceback
+        # a simulation there is nothing of (not in config's table, no folder): the same one-line exit, not a traceback
         code, err = run([_sys.executable, str(tool), "--sim", "TYPO", "--snap", "99"])
         assert code == 1 and len(err.strip().splitlines()) == 1 \
-            and err.startswith("no void catalogue for TYPO snapshot 99: ") and "unknown simulation 'TYPO'" in err, \
-            (code, err[-600:])
+            and err.startswith("no void catalogue for TYPO snapshot 99: ") and str(root / "TYPO") in err, (code, err[-600:])
     finally:
         shutil.rmtree(root, ignore_errors=True)
 
@@ -3890,6 +3956,47 @@ def t_analyze_chosen_snapshots():
         shutil.rmtree(root, ignore_errors=True)
 
 
+def t_analyze_failed_figures():
+    """analyze.py plot on a snapshot whose density is cut off: every one of the twelve scripts fails and is listed so, also
+    beside a snapshot that is drawn. Figures of the velocity without a velocity grid are left out, which is no failure, and so
+    is a snapshot without grids beside one that is drawn.
+    'voids' refuses --snaps."""
+    import shutil, tempfile
+    from scipy.ndimage import gaussian_filter
+    from dtfelib import lamina as _lam
+    try:
+        _lam.binary()
+    except FileNotFoundError as e:
+        raise Skip(str(e))
+    root = Path(tempfile.mkdtemp(prefix="dtfe_cut_"))
+    try:
+        n, rng = 32, np.random.default_rng(4)
+        for snap, z in ((50, 1.0), (99, 0.0)):
+            d = _synthetic_snapdir(root / "data", "SYN", snap, z, n=n, grids=("den",))
+            den = gaussian_filter(rng.standard_normal((n,) * 3), 2, mode="wrap")
+            np.exp(den / den.std()).astype(np.float32).tofile(str(d / "ps_output.a_den"))
+        with open(d / "ps_output.a_den", "r+b") as f:
+            f.truncate(100003)
+
+        def run(mode, *more):
+            return _run_py([Path(__file__).resolve().parent.parent / "python" / "analyze.py", mode, "--sim", "SYN", "--data-root", root / "data", *more],
+                           env_extra={"LAMINA_FIGURES_ROOT": str(root / "figures"), "LAMINA_ANALYSIS_CACHE": str(root / "cache"),
+                                      "LAMINA_CACHE_DIR": str(root / "lamina"), "LAMINA_SIM": "SYN"})
+        rc, log = run("plot", "--snaps", "99")
+        assert rc == 1 and log.count("  FAILED plot_") == 12 and "Successfully processed: 1/1" not in log, (rc, log[-3000:])
+        rc, log = run("plot", "--snaps", "50", "99", "--only", "plot_shape_filter.py", "plot_velDiv_den.py")
+        assert rc == 1 and log.count("  FAILED plot_") == 2 and "Successfully processed: 1/2" in log and log.count("left out") == 1, (rc, log[-3000:])
+        rc, log = run("plot", "--snaps", "50", "--only", "plot_velDiv_den.py", "plot_shear_triaxial.py")
+        assert rc == 0 and log.count("  OK     plot_") == 2 and log.count("left out: lamina") == 2, (rc, log[-3000:])
+        _synthetic_snapdir(root / "data", "SYN", 67, 0.5, n=n, grids=())          # (no grids; 33 has no folder)
+        rc, log = run("plot", "--snaps", "33", "50", "67", "--estimator", "ps", "--only", "plot_DTFE.py")
+        assert rc == 0 and log.count("no PS-DTFE grids, left out") == 2 and "Completed: 1/3" in log, (rc, log[-3000:])
+        rc, log = run("voids", "--snaps", "99")
+        assert rc == 2 and "--snaps does not go with 'voids'" in log and "Running" not in log, (rc, log[-1000:])
+    finally:
+        shutil.rmtree(root, ignore_errors=True)
+
+
 def t_pointeval_name_tags():
     """pointeval.render_fields: a non-default rendering -- project='slab', smooth > 0, fixed_range -- gets
     its own name (<base>_slab / _smooth<s> / _fixed): under the plane render's name it would overwrite it,
@@ -4026,7 +4133,7 @@ def main():
     check("distinct_mask's claims from every resolved void (a no-R_v void blocks, an unresolved one never), snapshot_stats' counts add up, void_profiles 'deep' = the de-duplication within it (synthetic)", t_distinct_claims)
     check("save_figure under a root without 'figures' in its path; the cuts are 10 sigma / L/2 / 1 cell at CALL time; a cache older than its grid is rebuilt; profile bins in sigma (synthetic)", t_science_fixes)
     check("_save_npz whole or not at all (an interrupted save leaves the old file, no temp); a cut / empty / non-zip cache is rebuilt with one write; void_outlines' clean exit on a damaged member (synthetic)", t_cache_atomic)
-    check("tools/void_outlines.py: --sim names config's simulation (LAMINA_SIM unset or another), a config imported for another one refused, an unknown one a one-line exit (fresh interpreters)", t_void_outlines_sim)
+    check("tools/void_outlines.py: --sim names config's simulation (LAMINA_SIM unset or another, config imported for another one), an unknown one a one-line exit (fresh interpreters)", t_void_outlines_sim)
     check("cross-epoch limits store: a subset run keeps the series' maxima (synthetic)", t_limits_store)
     check("map ranges: symmetric about 0, log range of an empty slice (synthetic)", t_map_limits)
     check("the Python catalogue's export (tests/_export_ref.py, the reference lamina export is held to): every column against its source, units read back, CSV parse, provenance key by key, the frame guard's hint by cause, no header = FileNotFoundError (synthetic)", t_void_catalog_export)
@@ -4046,9 +4153,11 @@ def main():
     check("plot_caustic_skeleton.py end to end (lamina skeleton's tables): files per redshift, strict JSON, '--' cusp rows, --connectivity, nothing in the default folder under --out, no grid / no snapshot exit 1, --per-void with no void, the option name tags, the stale _voids.npz removed, the 'distinct' title (synthetic)", t_caustic_skeleton_script)
     check("analyze.py compute: a missing snapdir and an unreadable snapshot file are counted failed, each with its own reason (synthetic)", t_compute_missing_data)
     check("analyze.py check / compute / export on the snapdirs on disk: PS-DTFE grids complete, absent = 'not on disk' (no failure), incomplete or nothing at all exit 1, the default ids (synthetic)", t_analyze_ladder_on_disk)
+    check("redshifts below 0: ticks of the colour bar and of the axis, no '-0', plot_zoom's titles (synthetic)", t_redshifts_past_today)
     check("slice maps: the helpers' ranges and rules; the two map scripts write one map per file with the right field, orientation, range, labels and size; empty slices skipped (synthetic)", t_slice_maps)
     check("point-eval maps: one look and one path from plot_PS_DTFE (--pointeval-only and full) and plot_pointeval.py, fresh interpreters (synthetic)", t_pointeval_style)
     check("analyze.py all --snaps --estimator: the snapshots and grids asked for in all twelve core scripts (synthetic)", t_analyze_chosen_snapshots)
+    check("analyze.py plot: a damaged snapshot's figures FAILED, exit 1; figures without their data are none; voids refuses --snaps (synthetic)", t_analyze_failed_figures)
     check("point-eval maps: slab / smooth / fixed-range renders get their own names, not 'up to date' against the plane render (synthetic)", t_pointeval_name_tags)
     check("plot_pointeval_panels.py reads a K > 1 plane (KxK blocks: density averaged, streams the largest); plot_pointeval.py renders a standard-DTFE slice beside PS-DTFE grids (--estimator dtfe, and auto following the slice) (synthetic)", t_pointeval_supersample_and_estimator)
     check("plot_halo_tracking.py: --data-root reaches the trees (synthetic; the numbers: py_lamina_halos_test)", t_halo_tracking_grid_set)

@@ -352,6 +352,7 @@ int run_fold_class(int argc, char** argv) {
     try {
         const OutputInput in = find_output(path, ov);
         if (in.kind != "grids" || in.dim != 3) throw std::runtime_error(in.root + ": this needs a 3D grid set");
+        if (!in.frame.periodic) throw std::runtime_error(in.root + ": this needs the whole periodic box, not a region of it");
         const auto set = explore::opened_output(in.root);
         const auto from = set ? explore::server_settings(*set, snapshot, ics, explore::ic_search_roots("")) : std::nullopt;
         if (!from) throw std::runtime_error("no snapshot known for this output: give --snapshot (and --ics)");

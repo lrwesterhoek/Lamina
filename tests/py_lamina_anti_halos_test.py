@@ -7,9 +7,11 @@ pair (one displacement field added to and taken from a 32^3 lattice) with NumPy 
   * the cross-correlation (-1 on large scales), the spherical model's constants, the volume above each mass.
   * voids: spheres put on anti-halos match them, ones elsewhere do not; the overlaps by counting grid points.
   * history: two twin folders, the same particles in an earlier snapshot.
-  * the same table with 1 and 4 threads, and with other first IDs; refusals (not a mirror, another time or box, no lattice).
+  * the same table with 1 and 4 threads, with other first IDs and from the snapshots of the other codes; refusals (not a
+    mirror, another time or box, no lattice, a catalogue of another redshift or of the mirror).
   * plot_anti_halos.py draws the table.
 Usage:  python3 tests/py_lamina_anti_halos_test.py      (exit 0 = pass; needs ./lamina, h5py, numpy, scipy)"""
+import json
 import os
 import subprocess
 import sys
@@ -353,6 +355,28 @@ for first in (0, 70000):                            # IDs from another first one
     e = table(TMP / "first.h5") if rc == 0 else {}
     bad = [k for k in e if k[0] != "@" and "strain" not in k and not np.array_equal(e[k], t1[k], equal_nan=np.asarray(e[k]).dtype.kind == "f")]
     check(f"IDs from {first}: the same table", bool(e) and not bad, f"{bad} {log[-300:]}")
+# the snapshots of the other codes: Gadget-4's cosmology in its Parameters, or only in the twin's initial conditions or
+# twin.json; SWIFT's in its Cosmology, its scale factor beside a cosmic Time
+rc, _ = run(A, B, "-o", TMP / "pm.h5", *args[:8])
+pm = table(TMP / "pm.h5") if rc == 0 else {}
+for layout in ("Parameters", "ics.hdf5", "twin.json", "SWIFT"):
+    for name, x in (("twin", xa), ("mirror", xb)):
+        for i, a in enumerate((0.5, 1.0)):
+            with h5py.File(write(TMP / layout / name / f"output/snapshot_{i:03d}.hdf5", x[a], a, shuffle=3), "r+") as f:
+                own = f["Header"].attrs
+                del own["HubbleParam"], own["Omega0"]
+                if layout == "Parameters":
+                    f.create_group("Parameters").attrs.update(HubbleParam=H, Omega0=OM, BoxSize=BOX)
+                elif layout == "SWIFT":
+                    f.create_group("Cosmology").attrs.update({"h": [H], "Omega_m": [OM], "Omega_lambda": [1 - OM]})
+                    own.update({"BoxSize": [BOX] * 3, "Time": [0.01 * a], "Scale-factor": [a]})
+        if layout == "ics.hdf5":
+            write(TMP / layout / name / "ics/ics.hdf5", SITES, 0.02)
+        (TMP / layout / name / "twin.json").write_text(json.dumps({"cosmology": {"Omega_m": OM if layout == "twin.json" else 0.9, "h": H}}))
+    rc, log = run(TMP / layout / "twin", TMP / layout / "mirror", "-o", TMP / "codes.h5", *args[:8])
+    e = table(TMP / "codes.h5") if rc == 0 else {}
+    bad = [k for k in pm if k not in ("@twin", "@mirror") and not str(pm[k]).startswith(str(TMP)) and not (k in e and np.array_equal(e[k], pm[k], equal_nan=np.asarray(pm[k]).dtype.kind == "f"))]
+    check(f"the cosmology in {layout}: the same table", bool(e) and len(pm) > 20 and not bad, f"{bad} {log[-300:]}")
 rc, log = run(A, A, "-o", TMP / "bad.h5")
 check("a run against itself is refused as no mirror", rc == 1 and "mirror" in log and not (TMP / "bad.h5").exists(), log[-300:])
 rc, log = run(A / "output/snapshot_001.hdf5", B / "output/snapshot_000.hdf5", "-o", TMP / "bad.h5")
@@ -366,6 +390,31 @@ with h5py.File(VOIDS, "r") as f, h5py.File(TMP / "voids1.h5", "w") as g:
 rc, log = run(A, B, "-o", TMP / "bad.h5", *args[:8], "--voids", TMP / "voids1.h5")
 check("a void catalogue of another box (cells of 1 Mpc when it was not told) is refused",
       rc == 1 and "--box-mpc" in log and not (TMP / "bad.h5").exists(), log[-300:])
+
+
+def catalogue(folder, snapshot, z, moved=False):
+    """the voids' catalogue as 'lamina voids' leaves it beside a grid of 'folder', whose settings name the snapshot"""
+    d = folder / f"snapdir_{'moved' if moved else '050' if z else '099'}"
+    d.mkdir(exist_ok=True)
+    (d / "ps_output.a_den").write_bytes(b"")
+    (d / "ps_output.gui.json").write_text(json.dumps({"input_file": ("/moved" if moved else "") + str(snapshot), "redshift": z}))
+    with h5py.File(VOIDS, "r") as f, h5py.File(d / "ps_output.voids.h5", "w") as g:
+        f.copy("voids", g)
+        g.attrs.update(f.attrs)
+        g.attrs["grid"] = ("/moved" if moved else "") + str(d / "ps_output.a_den")
+    return d / "ps_output.voids.h5"
+
+
+for label, cat, said in (("of the twin's snapshot", catalogue(A, A / "output/snapshot_001.hdf5", 0.0), None),
+                         ("of the twin's snapshot, in a run that was moved", catalogue(A, A / "output/snapshot_001.hdf5", 0.0, moved=True), None),
+                         ("that says nothing of its grid", VOIDS, "could not check the redshift and the run")):
+    rc, log = run(A, B, "-o", TMP / "cat.h5", *args[:8], "--voids", cat)
+    check(f"a catalogue {label} is taken" + (", with a word" if said else ""), rc == 0 and (said in log if said else "could not check" not in log), log[-300:])
+for label, cat, word in (("of another redshift", catalogue(A, A / "output/snapshot_000.hdf5", 1.0), "z = 1"),
+                         ("of the mirror", catalogue(B, B / "output/snapshot_001.hdf5", 0.0), "the mirror's"),
+                         ("of the mirror, moved", catalogue(B, B / "output/snapshot_001.hdf5", 0.0, moved=True), "the mirror's")):
+    rc, log = run(A, B, "-o", TMP / "bad.h5", *args[:8], "--voids", cat)
+    check(f"a catalogue {label} is refused", rc == 1 and word in log and not (TMP / "bad.h5").exists(), log[-300:])
 twice = write(TMP / "ids.hdf5", xb[1.0], 1.0, ids=np.arange(N ** 3) // 2)
 rc, log = run(A, twice, "-o", TMP / "bad.h5")
 check("particles without lattice IDs are refused", rc == 1 and "IDs" in log, log[-300:])

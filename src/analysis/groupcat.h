@@ -24,7 +24,8 @@ struct DataMissing : std::runtime_error {
 };
 
 // groupcat.redshift_table: snap -> z from the group catalogue and snapshot headers on disk, log(a) interpolated in
-// between (and held at the end values outside), up to snapshot 99; the anchors alone when fewer than two.
+// between (and held at the end values outside), up to snapshot 99 or the last header past it; the anchors alone when
+// fewer than two.
 std::map<int64_t, double> redshift_table(const std::filesystem::path& sim_root);
 
 // environment.box_ckpc_h: the box in ckpc/h from a raw snapshot chunk, a group catalogue chunk, else the merged snapshot

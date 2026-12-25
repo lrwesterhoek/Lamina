@@ -541,6 +541,33 @@ def t_averaged(tmp):
     return f"{len(reqs)} averaged planes, a refusal, 4 comparisons, 2 cube ranges"
 
 
+def t_density_weighted(tmp):
+    """PS-DTFE's density-weighted velocity over a thick slice, on a coarser output's cells and as arrows: by mass, as the
+    velocity (three cells of density 0.1, 10, 0.1 at v_y = -300, 100, -300 km/s: 92.16); the fields of classes: one plane."""
+    n, rho, vy = 8, np.full(8, 0.1), np.full(8, -300.0)
+    rho[3], vy[3] = 10, 100
+    den = np.broadcast_to(rho[:, None, None], (n,) * 3).astype(np.float32)
+    vel = np.zeros((n,) * 3 + (3,), np.float32)
+    vel[..., 1] = vy[:, None, None]
+    tmp.mkdir(parents=True)
+    for sfx, a in (("a_den", den), ("a_vel", vel), ("a_velRho", vel), ("foldClass", den), ("nexusClass", den)):
+        np.ascontiguousarray(a).tofile(tmp / f"w.{sfx}")
+    (tmp / "w.gui.json").write_text(json.dumps({"estimator": "ps", "box_mpc": [0, 8] * 3, "periodic": True}))
+    r = {"output": str(tmp / "w"), "axis": 0, "index": 3, "component": "y", "gradient": "stored"}
+    of = lambda name, more: dict(r, name=name, **more)  # noqa: E731
+    slab, block, arrow = {"thickness": 3}, {"match": 4, "index": 1}, {"arrows": 2, "thickness": 3}
+    got = lamina_slice(tmp / "nodata", [str(tmp)], [of(name, more) for name in ("velocity", "velocity_rho") for more in (slab, block, arrow)]
+                       + [of(name, more) for name in ("fold_class", "nexus_class") for more in (slab, block)])
+    assert not any("error" in g for g in got[:6]), got[:6]
+    values = [as_floats(g["values"] if "values" in g else g["arrows"]["u"]) for g in got[:6]]
+    mean = lambda x, w: float((x * w).sum() / w.sum())  # noqa: E731
+    want = [mean(vy[2:5], rho[2:5]), mean(vy[2:4], rho[2:4]), mean(vy[2:5], rho[2:5])] * 2
+    assert abs(want[0] - 92.16) < 0.005 and all(np.allclose(v, w, rtol=1e-6) for v, w in zip(values, want)), [v[0] for v in values]
+    assert [g["arrows"]["weighting"] for g in (got[2], got[5])] == ["mass", "mass"], got[5]["arrows"]["weighting"]
+    assert all("one plane only" in g.get("error", "") for g in got[6:]), [g.get("error") for g in got[6:]]
+    return f"{want[0]:.2f} km/s over the slab"
+
+
 def t_bricks(tmp):
     """A z-plane of a grid with a fast-read copy (bricks.h, written by `lamina bricks`) is read off the copy: the same
     values as grids.py's plane of the grid file; a copy overwritten in place shows (it is what was read), x-planes do
@@ -885,6 +912,8 @@ def main():
           "with a key, the velocity's coarse copies by mass", lambda: t_new_rules(TMP / "nr"), required=True)
     check("slab maps, a finer run on a coarser one's cells, comparisons across resolutions, the whole cube's colour "
           "range", lambda: t_averaged(TMP / "av"), required=True)
+    check("the density-weighted velocity averaged by mass; the fields of classes in one plane only",
+          lambda: t_density_weighted(TMP / "dw"), required=True)
     check("z-planes off the pipeline's fast-read copies (lamina bricks): the grid's values; the copy is what is read; "
           "not when LAMINA_NO_BRICKS is set or the grid changed since", lambda: t_bricks(TMP / "br"), required=True)
     check("smoothing in 3D by sums over the neighbours and by transforms: every cell to 1e-6 of itself",

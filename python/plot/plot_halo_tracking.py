@@ -15,7 +15,7 @@ import tempfile
 
 import numpy as np
 
-from dtfelib.cli import NoSimulation, make_parser, use_data_root, require_data_root, add_list_arg
+from dtfelib.cli import make_parser, use_data_root, require_data_root, add_list_arg
 from dtfelib import lamina
 from dtfelib import figures as style
 import plot_halo_evolution as evo
@@ -45,10 +45,7 @@ def addition_args(args) -> list:
             a += ["--lambda-th", repr(float(args.lambda_th))]
     if args.voids:
         a.append("--voids")
-        try:                                           # the void figures' smoothing, footprint and gate
-            cat = lamina.catalogue_args()
-        except NoSimulation:                           # no LAMINA_SIM for the settings: lamina's own defaults
-            cat = []
+        cat = lamina.catalogue_args()                  # the void figures' smoothing, footprint and gate
         for flag, mine in (("--smooth-mpc", "--void-smooth-mpc"), ("--footprint", "--void-footprint"),
                            ("--gate", "--void-gate")):
             if flag in cat:

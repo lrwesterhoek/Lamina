@@ -8,7 +8,8 @@
 #   L3  quadratic is closer to the exact field than linear, and converges as --ps-subdivide grows; cubic elements
 #       (--ps-elements cubic) are closer still on these smooth waves
 #   L4  --ps-lattice-ids: shuffled particles without initial positions give the same grid (lattice-linear: the
-#       quadratic elements' pairing of the sites may start one site over when the initial positions are off the sites);
+#       quadratic elements' pairing of the sites may start one site over when the initial positions lie more than a quarter
+#       of a spacing below the sites);
 #       '--ps-lattice-tiles 2' on tile-numbered IDs, and 'auto', which finds 2^3 tiles there and 1 tile on plain IDs
 #   L5  --ps-cell-streams: the streams' densities and volume fractions add up to '.a_den' and '.a_streams';
 #       single-stream cells hold one stream; the five per-stream maps hold what the records say, past the cap too
@@ -42,6 +43,8 @@
 #       followed through the wanted columns of cells alone, so in less time than the tetrahedra one by one, with the same grids
 #   L16 a run that writes its files as it goes holds a layer of its grids for each thread, and plans them
 #   L17 thin windows as those of L15 where the particles lie 1e-12 to 1e-8 spacings from the grid's planes (L11's comparison)
+#   L18 a lattice at the cell centres, its initial positions 1e-3 spacings to either side of them: the same quadratic and
+#       cubic grids; a kept lattice whose sites were numbered from another cut is not read
 # Usage: tests/ps_lattice_check.sh [--no-build]
 set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -316,6 +319,25 @@ for name, v in (("lost", [np.nan, np.inf, np.nan]), ("found", [0., 0., 0.])):
         g["PartType1/Velocities"][...] = u
 PY
 for t in lost found; do run n_${t} "${TMP}/${t}.hdf5" --ps-elements quadratic --field density_a velocity_a dispersion_a; done
+# L18
+"${PY}" - "${TMP}/rough8.hdf5" "${TMP}" <<'PY'
+import sys, h5py, shutil
+for name, off in (("above", 1e-3), ("below", -1e-3)):
+    shutil.copy(sys.argv[1], f"{sys.argv[2]}/{name}.hdf5")
+    with h5py.File(f"{sys.argv[2]}/{name}.hdf5", "a") as f: f["PartType1/InitialCoordinates"][...] += off * f["Header"].attrs["BoxSize"] / 8
+PY
+for t in above below; do for e in quadratic cubic; do run c_${t}_${e} "${TMP}/${t}.hdf5" --ps-elements ${e}; done; done
+mkdir -p "${TMP}/lcache2"
+KEPT=(--ps-elements quadratic --tessellation-cache "${TMP}/lcache2")
+run c_kept1 "${TMP}/below.hdf5" "${KEPT[@]}"
+run c_kept2 "${TMP}/below.hdf5" "${KEPT[@]}"
+"${PY}" - "${TMP}"/lcache2/lattice_*.bin <<'PY'
+import re, sys                                  # the offset of x written one spacing lower
+with open(sys.argv[1], "rb") as f: data = f.read()
+at = re.search(rb"\nf0=([^,]*)", data)
+with open(sys.argv[1], "wb") as f: f.write(data[:at.start(1)] + float.hex(float.fromhex(at[1].decode()) - 1.).encode() + data[at.end(1):])
+PY
+run c_kept3 "${TMP}/below.hdf5" "${KEPT[@]}"
 # L14
 ST=(--ps-cell-streams 4 --ps-caustics)
 for e in "lattice-linear 1" "quadratic 1"; do
@@ -574,6 +596,11 @@ far = max(np.max(np.abs(np.nan_to_num(grid("n_lost", f).reshape(bad.size, -1)[~b
 said = "3 particles have no finite velocity" in open(f"{tmp}/n_lost.log").read() and "each face cut once" in open(f"{tmp}/n_found.log").read()
 check("L13 particles without a velocity leave only their own cells without one", said and np.array_equal(bad, badD) and 3 <= bad.sum() < 1600 and far < 1e-6
       and np.isfinite(grid("n_lost")).all(), f"{bad.sum()} cells of {bad.size}; the others {far:.0e} from the run where they have one")
+# L18
+off = [np.max(np.abs(grid(f"c_above_{e}") - grid(f"c_below_{e}"))) / np.max(grid(f"c_above_{e}")) for e in ("quadratic", "cubic")]
+check("L18 a lattice at the cell centres is cut into the same elements", max(off) < 1e-5, f"max difference over the peak: quadratic {off[0]:.1e}, cubic {off[1]:.1e}")
+read = ["Lattice cached" in open(f"{tmp}/c_kept{i}.log").read() for i in (1, 2, 3)]
+check("L18 a kept lattice numbered from another cut is not read", read == [False, True, False] and np.allclose(grid("c_kept3"), grid("c_kept1"), 1e-5), f"read: {read}")
 # L14
 worst, told, passes, right = 0., [], [], True
 for t in ("lattice-linear", "quadratic"):

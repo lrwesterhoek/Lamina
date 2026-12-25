@@ -93,6 +93,19 @@ std::string output_estimator(const std::string& root) {
     return streams || starts_with(name_of(root), "ps") ? "ps" : "dtfe";
 }
 
+std::optional<GridExtent> grid_extent(const std::string& root) {
+    const auto v = read_json_file(root + ".extent.json");
+    const json::object* o = v ? v->if_object() : nullptr;
+    const json::value* box = o ? o->if_contains("box_mpc") : nullptr;
+    if (!box || !box->is_array()) return std::nullopt;
+    GridExtent e;
+    for (const auto& x : box->as_array())
+        if (x.is_number()) e.box_mpc.push_back(x.to_number<double>());
+    e.window = o->contains("window");
+    if (const json::value* p = o->if_contains("periodic")) e.periodic = p->is_bool() && p->as_bool();
+    return e;
+}
+
 // ------------------------------------------------------------------ mean-field grids
 const std::vector<ExtraField>& extra_fields() {
     static const std::vector<ExtraField> t = [] {
@@ -188,7 +201,7 @@ void clear_mean_field_stamp(const std::string& velocity) {
 
 void write_mean_field_stamp(const std::string& velocity, double box_mpc, const std::vector<std::string>& names,
                             const std::string& density, const std::string& gradient,
-                            const std::vector<std::string>& from_gradient) {
+                            const std::vector<std::string>& from_gradient, const std::map<std::string, double>& factors) {
     const FileStamp st = file_stamp(velocity);
     json::object o;
     o["velocity"] = name_of(velocity);
@@ -214,9 +227,13 @@ void write_mean_field_stamp(const std::string& velocity, double box_mpc, const s
         g["fields"] = made;
         o["gradient"] = g;
     }
-    json::object f;
+    json::object f, by;
     const auto paths = mean_field_paths(velocity);
-    for (const auto& nm : names) f[nm] = name_of(paths.at(nm));
+    for (const auto& nm : names) {
+        f[nm] = name_of(paths.at(nm));
+        if (const auto it = factors.find(nm); it != factors.end()) by[nm] = it->second;
+    }
+    if (!by.empty()) o["factors"] = by;
     o["fields"] = f;
     set_manifest_section(root_of_grid(velocity), "meanfield", o);
     std::error_code ec;
@@ -229,6 +246,14 @@ std::vector<std::string> mean_field_from_gradient(const json::object& record) {
         if (const auto* f = g->as_object().if_contains("fields"); f && f->is_array())
             for (const auto& v : f->as_array())
                 if (v.is_string()) out.push_back(std::string(v.as_string()));
+    return out;
+}
+
+std::map<std::string, double> mean_field_factors(const json::object& record) {
+    std::map<std::string, double> out;
+    if (const auto* f = record.if_contains("factors"); f && f->is_object())
+        for (const auto& kv : f->as_object())
+            if (kv.value().is_number()) out[std::string(kv.key())] = kv.value().to_number<double>();
     return out;
 }
 
@@ -717,6 +742,14 @@ FieldSet::FieldSet(const std::string& dir, const std::string& meth, bool avg, co
     if (!combined.empty()) meta = read_snapshot_meta(combined);
     else if (const auto own = own_file_meta(root())) meta = *own;
     else fail("no combined_*.hdf5 snapshot in " + snapdir + " (needed for units)");
+    if (const auto part = grid_extent(root())) {
+        bool whole = !part->window;
+        for (size_t i = 0; i + 1 < part->box_mpc.size(); i += 2)
+            whole = whole && std::abs(part->box_mpc[i + 1] - part->box_mpc[i] - meta.box_mpc) <= 1e-4 * meta.box_mpc;
+        if (!whole)
+            fail(root() + ": grids of a part of the box (" + (part->window ? "--grid-window" : "--region or --box") +
+                 "): this needs the whole box's");
+    }
 }
 
 bool FieldSet::has_fields(const std::string& pfx) const {
@@ -775,6 +808,7 @@ int FieldSet::dtype_bytes(const std::string& name) const {
     const std::string p = field_path(name);
     const int64_t n = grid_n(), nc = field_info(name)->ncomp;
     const FileStamp st = file_stamp(p);
+    if (!st.ok()) fail("no " + name + " grid (" + p + ")");
     for (int item : {4, 8})
         if (st.size == n * n * n * nc * item) return item;
     fail(p + ": " + std::to_string(st.size) + " bytes is neither " + std::to_string(n) + "^3 x " + std::to_string(nc) +

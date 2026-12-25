@@ -1446,7 +1446,7 @@ std::vector<std::string> JobSpec::run_fields() const {
     const auto add = [&](const std::string& ticked, std::initializer_list<std::pair<const char*, const char*>> named) {
         const auto w = words(ticked);
         for (const auto& [option, field] : named)
-            if (contains(w, option) || contains(w, "all")) out.push_back(field);
+            if ((contains(w, option) || contains(w, "all")) && !contains(out, field)) out.push_back(field);   // (once)
     };
     add(mean_field_extra, {{"momentum", "momentum_a"}, {"density_gradient", "densityGradient_a"}});
     if (ps) add(density_weighted, {{"velocity", "velocityRho_a"}, {"divergence", "divergenceRho_a"}, {"shear", "shearRho_a"},

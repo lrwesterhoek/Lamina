@@ -64,6 +64,19 @@ static void readGadgetBlock(gadgetbin::Reader &file,
 }
 
 
+// Ends the run on one file of a snapshot in several that was given by its own name (refuseSnapshotPart).
+static void refuseGadgetPart(gadgetbin::Reader const &file, User_options const &userOptions)
+{
+    double here[6], all[6];
+    for (int i=0; i<6; ++i)
+    {
+        here[i] = file.header().npart[i];
+        all[i] = double( file.total( i ) );
+    }
+    refuseSnapshotPart( file.path(), file.header().num_files, here, all, userOptions );
+}
+
+
 // Counts the particles per species over the files of a snapshot.
 static void countGadgetParticleNumber(std::string filenameRoot,
                                       int const noFiles,
@@ -122,6 +135,7 @@ void initializeGadget(std::string filename,
         gadgetHeader->num_files = 1;
         for (int i=0; i<6; ++i)
             numberTotalParticles[i] = gadgetHeader->npart[i];
+        refuseGadgetPart( file, *userOptions );
     }
     else
         countGadgetParticleNumber( filename, gadgetHeader->num_files, userOptions->verboseLevel, numberTotalParticles );
@@ -217,8 +231,7 @@ void readGadgetData(std::string fileName,
     {
         message << "\n\t reading velocities of the particles... " << MESSAGE::Flush;
         // a file of positions alone will do for a density
-        bool const wanted = userOptions.uField.selectedVelocity() or userOptions.aField.selectedVelocity() or userOptions.transformToRedshiftSpaceOn
-                            or userOptions.psServe or not userOptions.psSamplePointsFile.empty();
+        bool const wanted = userOptions.needsVelocities();
         bool readable = false;
         try { readable = file.has( Reader::Velocities ); }
         catch ( std::exception const & ) {}

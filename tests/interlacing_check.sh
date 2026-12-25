@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Interlacing ('--interlace', src/interlacing.cc) against an exact answer: tests/interlacing_unit.cpp in 3D and 2D, single and double,
-# then end to end: a periodic run's pass 2 must equal a plain run on the particles moved by -dx/2.
+# then end to end: a periodic run's pass 2 must equal a plain run on the particles moved by -dx/2; what does not go with it is
+# refused, and a cut-out region warned of.
 # Usage: tests/interlacing_check.sh [--no-build]   (the flag is accepted for the battery)
 set -uo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -125,6 +126,34 @@ PYEOF
         else
             echo "   FAIL  PS-DTFE non-periodic --interlace: not the expected refusal ($E2E/np_ps.log)"; fails=$((fails+1))
         fi
+        # a window's grid is not periodic, and pass 2 would write its streams over pass 1's
+        refused() {   # refused <the option> <PS-DTFE options...>
+            local what="$1" rc; shift
+            ./PS-DTFE "$E2E/pan.hdf5" "$E2E/no" --grid 16 --mpc-unit 1 --periodic --field density_a velocity_a --interlace "$@" > "$E2E/no.log" 2>&1; rc=$?
+            if [ "$rc" = 1 ] && grep -q "'$what' cannot be combined with '--interlace'" "$E2E/no.log" && ! ls "$E2E"/no.a_* > /dev/null 2>&1; then
+                echo "   PASS  PS-DTFE: --interlace with $* is refused at the start"
+            else
+                echo "   FAIL  PS-DTFE: --interlace with $* is not refused at the start (exit $rc, $E2E/no.log)"; fails=$((fails+1))
+            fi
+            rm -f "$E2E"/no.*
+        }
+        refused --grid-window --grid-window 20 60 10 50 0 100
+        refused --ps-cell-streams --ps-cell-streams 16
+        refused --ps-cell-streams --ps-cell-streams 16 --ps-elements quadratic
+    fi
+    # one partition's grid is not the whole periodic one either
+    if ./DTFE "$E2E/np.txt" "$E2E/pi" -i 111 --grid 4 --mpc-unit 1 --periodic -f density --interlace --partition 2 1 1 --partition-index 0 > "$E2E/pi.log" 2>&1 ||
+           ! grep -q "'--partition-index' cannot be combined with '--interlace'" "$E2E/pi.log"; then
+        echo "   FAIL  DTFE: --interlace with --partition-index is not refused ($E2E/pi.log)"; fails=$((fails+1))
+    else
+        echo "   PASS  DTFE: --interlace with --partition-index is refused"
+    fi
+    # the Fourier average takes the region as a periodic box: a cut-out is warned of, the whole box is not
+    if [ -f "$E2E/pan.hdf5" ]; then
+        warned() { ./DTFE "$E2E/pan.hdf5" "$E2E/cut" --grid 16 --mpc-unit 1 --periodic --field density_a --interlace "$@" 2>&1 | grep -c "a cut-out region is none"; }
+        got="$(warned --region 0.25 0.75 0.25 0.75 0.25 0.75) $(warned --region-mpc 25 75 25 75 25 75) $(warned) $(warned --region 0 1 0 1 0 1)"
+        if [ "$got" = "1 1 0 0" ]; then echo "   PASS  DTFE: --interlace on a region inside the box warns, on the whole box it does not"
+        else echo "   FAIL  DTFE: warnings of --interlace on two regions inside the box and twice the whole one: $got, not 1 1 0 0"; fails=$((fails+1)); fi
     fi
 fi
 echo "------------------------------------------------------------"

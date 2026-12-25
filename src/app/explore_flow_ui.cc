@@ -2,6 +2,7 @@
 #include "explore_rows.h"
 #include "wrap_row.h"
 
+#include <QColor>
 #include <QComboBox>
 #include <QFormLayout>
 #include <QHBoxLayout>
@@ -13,9 +14,11 @@
 #include <chrono>
 #include <cmath>
 #include <cstdio>
+#include <cstring>
 #include <map>
 
 #include "../analysis/explore_data.h"
+#include "../analysis/explore_slice.h"
 #include "../analysis/explore_view.h"
 #include "../gb_units.h"
 
@@ -38,6 +41,9 @@ std::string fmt(const char* f, A... a) {
     return b;
 }
 
+// a redshift in words, 0.00 for one a rounding below it
+std::string z_text(double z) { return fmt("%.2f", std::round(100 * z) / 100 + 0.0); }
+
 constexpr int kDefaultCount = 32;          // lines a side, any whole number from kMinCount to kMaxCount (Luuk 17 Dec)
 constexpr int kMinCount = 1, kMaxCount = 128;
 constexpr int kMaxParticleCount = 256;  // particle paths: each line one particle's track (Luuk 17 Dec)
@@ -45,8 +51,37 @@ constexpr int kColourBins = 32;            // a coloured line's pieces: this man
 const char* const kModes[][2] = {{"off", ""}, {"streamlines", "stream"}, {"path lines", "path"},
                                  {"streaklines", "streak"}, {"particle paths", "particles"}};
 
+// what a line's colour shows, and the kinds of line that have it (across: only in 3D)
+struct Colour {
+    const char *key, *text, *modes;
+    bool of(const std::string& mode, bool flat) const {
+        return !mode.empty() && std::strstr(modes, mode.c_str()) && !(flat && !std::strcmp(key, "across"));
+    }
+};
+const Colour kColours[] = {{"across", "velocity across the slice", "stream"},
+                           {"across", "distance from the slice", "path streak particles"},
+                           {"speed", "speed", "stream path streak particles"},
+                           {"direction", "direction", "stream path particles"},
+                           {"when", "redshift", "path particles"},
+                           {"when", "redshift of release", "streak"},
+                           {"white", "white", "stream path streak particles"}};
+
+// bright colours from one hue to another (in turns), to be seen on a dark map
+std::array<uint8_t, 768> hues(double from, double to) {
+    std::array<uint8_t, 768> l{};
+    for (int i = 0; i < 256; i++) {
+        const double h = from + (i + 0.5) / 256.0 * (to - from);
+        const QColor c = QColor::fromHsvF(float(h - std::floor(h)), 0.75f, 1.0f);
+        l[size_t(3 * i)] = uint8_t(c.red()), l[size_t(3 * i + 1)] = uint8_t(c.green()), l[size_t(3 * i + 2)] = uint8_t(c.blue());
+    }
+    return l;
+}
+const std::array<uint8_t, 768> kCircle = hues(0.5, 1.5);      // -180 to 180 degrees: red along the first axis
+const std::array<uint8_t, 768> kTimes = hues(0.6, 0.15);      // blue at the earliest, yellow at the latest
+
 const char* kFlowTip = "Path lines follow the mean flow; particle paths the simulation's own particles";
 const char* kCountTip = "Lines a side over the map; for streamlines, their spacing";
+const char* kSpreadTip = "By mass: more lines where there is more matter";
 }  // namespace
 
 struct FlowPanel::Job {
@@ -79,12 +114,19 @@ FlowPanel::FlowPanel(QFormLayout* form, QWidget* owner) : QObject(owner), form_(
     form->addRow("Flow lines", row);
     colour_row_ = new WrapRow;
     colour_ = new QComboBox;
-    colour_->addItem("velocity across the slice", "across");
-    colour_->addItem("speed", "speed");
     // (its longest entry read in full: Explore's column gives a menu ten letters)
-    colour_->setMinimumWidth(colour_->fontMetrics().horizontalAdvance(colour_->itemText(0)) + 40);
+    int widest = 0;
+    for (const Colour& c : kColours) widest = std::max(widest, colour_->fontMetrics().horizontalAdvance(c.text));
+    colour_->setMinimumWidth(widest + 40);
     colour_row_->addWidget(colour_);
     form->addRow("Flow colour", colour_row_);
+    spread_row_ = new WrapRow;
+    spread_ = new QComboBox;
+    spread_->addItem("by mass", "mass");
+    spread_->addItem("uniform", "area");
+    spread_->setToolTip(kSpreadTip);
+    spread_row_->addWidget(spread_);
+    form->addRow("Flow spread", spread_row_);
     reso_row_ = new QHBoxLayout;
     reso_ = new QComboBox;
     reso_->setSizeAdjustPolicy(QComboBox::AdjustToContents);
@@ -117,7 +159,12 @@ FlowPanel::FlowPanel(QFormLayout* form, QWidget* owner) : QObject(owner), form_(
     });
     connect(reso_, qOverload<int>(&QComboBox::currentIndexChanged), this, again);
     connect(colour_, qOverload<int>(&QComboBox::currentIndexChanged), this, [this] {
+        colour_pref_ = ss(colour_->currentData().toString());
         if (changed) changed();                // the same lines, coloured anew
+    });
+    connect(spread_, qOverload<int>(&QComboBox::currentIndexChanged), this, [this, again] {
+        spread_pref_[mode()] = ss(spread_->currentData().toString());
+        again();
     });
     thread_ = std::thread([this] { loop(); });
     sync();
@@ -136,7 +183,7 @@ FlowPanel::~FlowPanel() {
 
 QWidget* FlowPanel::widget(const std::string& name) const {
     const std::map<std::string, QWidget*> w{{"flow_mode", mode_},     {"flow_from", from_}, {"flow_count", count_},
-                                            {"flow_colour", colour_}, {"flow_res", reso_}};
+                                            {"flow_colour", colour_}, {"flow_spread", spread_}, {"flow_res", reso_}};
     auto it = w.find(name);
     return it == w.end() ? nullptr : it->second;
 }
@@ -155,7 +202,7 @@ void FlowPanel::set_output(std::shared_ptr<const ex::OutputSet> o, const fl::Out
         if (b == out_ || b->root == out_->root) continue;
         const double z = *b->redshift;
         const std::string other = b->prefix == out_->prefix ? "" : " · " + b->type_label();
-        from_->addItem(qs(fmt("%s z = %.2f", z > zo ? "from" : "to", z) + other), qs(b->root));
+        from_->addItem(qs(fmt("%s z = ", z > zo ? "from" : "to") + z_text(z) + other), qs(b->root));
     }
     int j = -1;
     if (z_pref_)
@@ -206,13 +253,41 @@ void FlowPanel::sync() {
     set_use(reso_, on, why3d);
     form_->setRowVisible(reso_row_, !mode.empty() && mode != "particles" && reso_->count() > 1);
     set_use(colour_, on, why3d);
-    colour_->setItemText(0, out_ && out_->dim == 2 ? "white" : "velocity across the slice");   // (2D: nothing across it)
-    form_->setRowVisible(colour_row_, mode == "stream");       // the others: by the distance from the slice
+    {
+        const QSignalBlocker quiet(colour_);
+        std::vector<const Colour*> of;
+        for (const Colour& c : kColours)
+            if (c.of(mode, out_ && out_->dim == 2)) of.push_back(&c);
+        bool same = int(of.size()) == colour_->count();        // (an open menu is not made again under the mouse)
+        for (size_t i = 0; same && i < of.size(); i++) same = colour_->itemText(int(i)) == of[i]->text;
+        if (!same) {
+            colour_->clear();
+            for (const Colour* c : of) colour_->addItem(c->text, c->key);
+        }
+        colour_->setCurrentIndex(colour_->findData(qs(colour(mode))));
+    }
+    form_->setRowVisible(colour_row_, !mode.empty());
+    set_use(spread_, on, why3d);
+    {
+        const QSignalBlocker quiet(spread_);
+        const auto chosen = spread_pref_.find(mode);
+        spread_->setCurrentIndex(spread_->findData(qs(chosen == spread_pref_.end() ? fl::own_seeding(mode) : chosen->second)));
+    }
+    form_->setRowVisible(spread_row_, !mode.empty());
+}
+
+std::string FlowPanel::colour(const std::string& mode) const {
+    const bool flat = out_ && out_->dim == 2;
+    for (const Colour& c : kColours)
+        if (c.of(mode, flat) && colour_pref_ == c.key) return colour_pref_;
+    return flat ? "white" : "across";
 }
 
 json::object FlowPanel::state() const {
+    json::object spread;
+    for (const auto& [mode, how] : spread_pref_) spread[mode] = how;
     return {{"mode", ss(mode_->currentData().toString())}, {"redshift", z_pref_ ? json::value(*z_pref_) : json::value(nullptr)},
-            {"count", count_pref_}, {"colour", ss(colour_->currentData().toString())}, {"resolution", reso_pref_}};
+            {"count", count_pref_}, {"colour", colour_pref_}, {"spread", spread}, {"resolution", reso_pref_}};
 }
 
 void FlowPanel::restore_state(const json::object& d, bool kind) {
@@ -227,10 +302,17 @@ void FlowPanel::restore_state(const json::object& d, bool kind) {
     };
     count_pref_ = std::clamp(int(number("count", kDefaultCount)), kMinCount, kMaxParticleCount);
     reso_pref_ = int64_t(number("resolution", 0));
-    if (const double z = number("redshift", -1); z >= 0) z_pref_ = z;
+    if (const double z = number("redshift", NAN); std::isfinite(z)) z_pref_ = z;     // (null: none chosen; below 0: past today)
     {
-        const QSignalBlocker b0(colour_), b1(mode_);
-        choose("colour", colour_);
+        const QSignalBlocker b1(mode_);
+        if (const json::value* v = d.if_contains("colour"); v && v->is_string())
+            for (const Colour& c : kColours)
+                if (v->as_string() == c.key) colour_pref_ = c.key;
+        spread_pref_.clear();
+        if (const json::value* v = d.if_contains("spread"); v && v->is_object())
+            for (const auto& [mode, how] : v->as_object())
+                if (mode_->findData(qs(std::string(mode))) > 0 && how.is_string() && (how.as_string() == "mass" || how.as_string() == "area"))
+                    spread_pref_[std::string(mode)] = std::string(how.as_string());
         if (kind) choose("mode", mode_);
     }
     set_output(out_, outputs_);                // (its menus, at what was chosen)
@@ -265,16 +347,31 @@ std::shared_ptr<FlowPanel::Job> FlowPanel::request() const {
     q.lo = {geom_->lo[0], geom_->lo[1]};
     q.hi = {geom_->hi[0], geom_->hi[1]};
     q.count = count_->value();
+    q.seeding = ss(spread_->currentData().toString());
     q.half_width = 0;                          // particles: half a cell of the output shown
     q.resolution = mode == "particles" || reso_->count() == 0 ? 0 : reso_->currentData().toLongLong();
     q.progress = &j->prog;
     const std::string other = q.other ? q.other->root : "";
+    // the files the lines are made from, as they are now
+    std::string files;
+    const fl::Outputs run = q.other && out_->redshift && q.other->redshift ? fl::between(chain_, *out_->redshift, *q.other->redshift)
+                                                                           : fl::Outputs{out_};
+    for (const auto& b : run) {
+        std::vector<std::string> from;
+        if (mode == "particles") from.push_back(b->snapshot_file().value_or(""));
+        else
+            for (const char* grid : {"velocity", "density"})
+                for (const std::string& f : ex::source_files(*b, grid)) from.push_back(f);
+        for (const std::string& f : from) files += "|" + ex::file_identity(f).value_or(f + ": gone");
+    }
     j->place = fmt("%s|%s|%s|%d|%d,%d|%.9g,%.9g|%.9g,%.9g|%d|%lld", mode.c_str(), out_->root.c_str(), other.c_str(),
                    q.axis, q.rest[0], q.rest[1], q.lo[0], q.lo[1], q.hi[0], q.hi[1], q.count,
                    (long long)q.resolution);
+    j->place += "|" + q.seeding + files;
     j->key = j->place + fmt("|%.9f", q.position);
     j->kind = fmt("%s|%s|%s|%d|%d,%d|%d|%lld", mode.c_str(), out_->root.c_str(), other.c_str(), q.axis, q.rest[0],
                   q.rest[1], q.count, (long long)q.resolution);
+    j->kind += "|" + q.seeding + files;
     return j;
 }
 
@@ -407,7 +504,7 @@ std::string FlowPanel::title_words() const {
                     : r.mode == "particles" ? "particle paths"
                                             : r.mode;
     if (r.mode != "stream" && r.z.size() == 2 && r.z[0] && r.z[1])
-        w += fmt(" z = %.2f–%.2f", *r.z[0], *r.z[1]);
+        w += " z = " + z_text(*r.z[0]) + "–" + z_text(*r.z[1]);
     const int64_t at = res_job_ ? res_job_->req.resolution : 0;
     if (r.mode != "particles" && at > fl::settings().flow_n)
         w += fmt(" (%lld³ flow)", (long long)fl::flow_level(res_job_->req.output->n, at));
@@ -436,12 +533,27 @@ std::optional<FlowLayer> FlowPanel::build() const {
     }
     FlowLayer L;
     // the colour: its values per point and the key's range
-    const std::string colour = r.mode == "stream" ? ss(colour_->currentData().toString()) : "across";
-    const std::vector<std::vector<double>>* vals = colour == "across" ? &r.across : &r.speed;
-    if (vals->size() != r.lines.size()) vals = nullptr;              // (a 2D run: nothing across it, its lines white)
+    const std::string colour = this->colour(r.mode);
+    const std::vector<std::vector<double>>* vals = colour == "across" ? &r.across : colour == "speed" ? &r.speed : nullptr;
+    if (vals && vals->size() != r.lines.size()) vals = nullptr;      // (a 2D run: nothing across it, its lines white)
     double vlo = 0, vhi = 1;
     const std::array<uint8_t, 768>* lut = nullptr;
-    if (vals) {
+    const auto axis_name = [](int q) { return QChar("xyz"[q]); };
+    const bool direction = colour == "direction";
+    const std::vector<double>* when = colour == "when" && !r.when.empty() ? &r.when : nullptr;
+    if (direction) {
+        vlo = -180, vhi = 180;
+        lut = &kCircle;
+        L.key_lo = QString::fromUtf8("−180°"), L.key_hi = QString::fromUtf8("180°");
+        L.key_label = QString::fromUtf8("direction (0° along %1, 90° along %2)")
+                          .arg(axis_name(res_job_->req.rest[0]), axis_name(res_job_->req.rest[1]));
+    } else if (when) {
+        const auto [first, last] = std::minmax_element(when->begin(), when->end());
+        vlo = *first, vhi = std::max(*last, vlo + 1e-12);
+        lut = &kTimes;
+        L.key_lo = qs(z_text(1 / vlo - 1)), L.key_hi = qs(z_text(1 / vhi - 1));
+        L.key_label = r.mode == "streak" ? "redshift of release, linear in a" : "redshift, linear in a";
+    } else if (vals) {
         std::vector<double> mag;
         for (const auto& v : *vals)
             for (double x : v)
@@ -454,7 +566,7 @@ std::optional<FlowLayer> FlowPanel::build() const {
             double top = mag[k];
             if (!(top > 0)) top = 1.0;
             const bool stream = r.mode == "stream";
-            const QString unit = stream ? "km/s" : "Mpc";
+            const QString unit = stream || colour == "speed" ? "km/s" : "Mpc";
             auto num = [](double v) {               // two digits, never as a power of ten: 400, 570, 12, 0.35
                 const QString s = QString::number(v, 'g', 2);
                 return s.toDouble() < 100 ? s : QString::number(s.toDouble(), 'f', 0);
@@ -465,23 +577,24 @@ std::optional<FlowLayer> FlowPanel::build() const {
                 L.key_lo = QString::fromUtf8("−") + num(top);
                 L.key_hi = "+" + num(top) + " " + unit;
                 L.key_label = stream ? QString::fromUtf8("velocity across the slice (+: along %1)")
-                                           .arg(QChar("xyz"[res_job_->req.axis]))
+                                           .arg(axis_name(res_job_->req.axis))
                                      : QString::fromUtf8("distance from the slice (+: along %1)")
-                                           .arg(QChar("xyz"[res_job_->req.axis]));
+                                           .arg(axis_name(res_job_->req.axis));
             } else {
                 vlo = 0, vhi = top;
                 lut = &ex::lut("viridis");
                 L.key_lo = "0";
                 L.key_hi = num(top) + " " + unit;
-                L.key_label = "speed";
+                L.key_label = r.mode == "streak" && r.z.size() == 2 && r.z[1] ? qs("speed at z = " + z_text(*r.z[1])) : "speed";
             }
-            L.key_lut = *lut;
         }
     }
+    if (lut) L.key_lut = *lut;
     double a0 = 0.85, a1 = 0.85;
-    if (r.mode == "path" || r.mode == "particles") a0 = 0.2, a1 = 1.0;
+    if (when) a0 = a1 = 0.85;                                   // (the colour tells the time, not a fading line)
+    else if (r.mode == "path" || r.mode == "particles") a0 = 0.2, a1 = 1.0;
     else if (r.mode == "streak") a0 = 1.0, a1 = 0.3;
-    const int nb = fl::kBands, nc = vals ? kColourBins : 1;
+    const int nb = fl::kBands, nc = lut ? kColourBins : 1;
     std::vector<std::vector<QLineF>> per(size_t(nb * nc));
     for (size_t li = 0; li < r.lines.size(); li++) {
         const auto& ln = r.lines[li];
@@ -492,8 +605,12 @@ std::optional<FlowLayer> FlowPanel::build() const {
         for (int64_t i = 0; i < ns; i++) {
             const int64_t b = std::min<int64_t>(nb - 1, (i * nb) / ns);
             int64_t c = 0;
-            if (vals) {
-                const double x = v ? 0.5 * ((*v)[size_t(i)] + (*v)[size_t(i + 1)]) : 0.5 * (vlo + vhi);
+            if (lut) {
+                const auto &p = ln[size_t(i)], &q = ln[size_t(i + 1)];
+                const double x = direction                                ? std::atan2(q[1] - p[1], q[0] - p[0]) * 180 / M_PI
+                                 : when && size_t(i + 1) < when->size() ? 0.5 * ((*when)[size_t(i)] + (*when)[size_t(i + 1)])
+                                 : v                                    ? 0.5 * ((*v)[size_t(i)] + (*v)[size_t(i + 1)])
+                                                                        : 0.5 * (vlo + vhi);
                 c = std::isfinite(x) ? std::clamp<int64_t>(int64_t(std::floor((x - vlo) / (vhi - vlo) * nc)), 0, nc - 1)
                                      : nc / 2;
             }
@@ -539,6 +656,12 @@ json::object FlowPanel::dump() const {
     d["resolutions"] = levels;
     d["colour"] = ss(colour_->currentData().toString());
     d["colour_shown"] = form_->isRowVisible(colour_row_);
+    json::array colours;
+    for (int i = 0; i < colour_->count(); i++) colours.push_back(json::value(ss(colour_->itemText(i))));
+    d["colours"] = colours;
+    d["spread"] = ss(spread_->currentData().toString());
+    d["spread_enabled"] = spread_->isEnabled();
+    d["spread_shown"] = form_->isRowVisible(spread_row_);
     d["note"] = ss(note_->text());
     d["busy"] = busy();
     d["key"] = key_;

@@ -42,14 +42,18 @@ void set_manifest_section(const std::string& root, const std::string& key, const
 enum class RunRecord { recorded, no_plan, mismatch };
 RunRecord record_run(const std::vector<std::string>& cmd, std::string& why, double timeout = 30.0);
 // Does the run record of 'root' still hold for 'cmd': the same arguments and binary (size, mtime), the same input files
-// (every argument naming a file: size, mtime) and every file it lists as it was left? 'why' says what changed when
-// not.
+// (every argument naming a file: size, mtime) and every file it lists as it was left, and would 'cmd' take the same velocity
+// gradient and make no file that run left out (the variables the binary reads)? 'why' says what changed when not.
 bool run_record_holds(const std::vector<std::string>& cmd, std::string& why);
 // The same, but the exact extras 'lamina run' adds for MEAN_FIELD_EXTRA ('momentum_a', 'densityGradient_a' with
 // '--exact-extras-cpu-only', the flag marking them as the driver's) left out of either side's arguments: a run that
 // deposited them still serves a command that no longer asks for them, and one without them a command that does (the
 // mean-field step makes them from the grids). 'record_had' says whether the record's command carried them.
 bool run_record_holds_but_extras(const std::vector<std::string>& cmd, std::string& why, bool& record_had);
+// Would the recorded run itself, made again now by the same build of 'program', take another velocity gradient or make a file
+// that it left out, of those 'asked' for (suffixes: 'a_velRho')? Another build, or no record: false.
+bool recorded_run_differs(const std::string& root, const std::string& program, const std::function<bool(const std::string&)>& asked,
+                          std::string& why);
 
 // 'lamina manifest': show an output's manifest (with the old stamps it still reads), record a run, check a record.
 int run_manifest(int argc, char** argv);

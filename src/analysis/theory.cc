@@ -5,14 +5,18 @@
 #include <cmath>
 #include <deque>
 #include <filesystem>
+#include <iostream>
 #include <map>
 #include <mutex>
 #include <optional>
+#include <set>
 #include <stdexcept>
 
 #include "fieldset.h"
+#include "grid_input.h"
 #include "h5util.h"
 #include "numpy_ops.h"
+#include "run_layout.h"
 #include "table_io.h"
 #include "util.h"
 #include "void_stats.h"
@@ -94,11 +98,30 @@ const Pk0& pk0(const Cosmo& c) {
     return cache.back().second;
 }
 
+// The cosmology the twin.json or zoom.json of a run gives ('path': a file or folder of the run), and that file's name.
+std::optional<std::pair<Cosmo, std::string>> run_cosmology(const std::string& path) {
+    const std::string folder = runs::marked_folder(path);
+    for (const char* marker : {"zoom.json", "twin.json"}) {
+        const auto file = folder.empty() ? std::nullopt : read_json_file(folder + "/" + marker);
+        const json::value* v = file && file->is_object() ? file->as_object().if_contains("cosmology") : nullptr;
+        if (!v || !v->is_object() || !v->as_object().contains("Omega_m")) continue;
+        Cosmo c;
+        auto take = [&](const char* name, double& to) {
+            if (const json::value* x = v->as_object().if_contains(name); x && x->is_number()) to = x->to_number<double>();
+        };
+        take("Omega_m", c.omega_m), take("Omega_L", c.omega_l), take("h", c.h), take("Omega_b", c.omega_b), take("n_s", c.n_s);
+        take("sigma_8", c.sigma8), take("sigma_8_run", c.sigma8);     // (of its initial conditions, and its own)
+        take("w0", c.de.w0), take("wa", c.de.wa);
+        c.curvature = c.omega_l != 0.0;
+        return std::pair{c, std::string(marker)};
+    }
+    return std::nullopt;
+}
+
 }  // namespace
 
 Cosmo snapshot_cosmology(const std::string& path, std::string* source) {
     namespace fs = std::filesystem;
-    Cosmo c;
     std::string file;
     std::error_code ec;
     if (fs::is_regular_file(path, ec) && H5Fis_hdf5(path.c_str()) > 0) file = path;
@@ -109,27 +132,49 @@ Cosmo snapshot_cosmology(const std::string& path, std::string* source) {
             const fs::path parent = fs::path(path).parent_path();
             file = first_combined_in(parent.empty() ? std::string(".") : parent.generic_string());
         }
+        if (file.empty()) {
+            OutputInput grids;
+            grids.root = path;
+            if (const auto there = snapshot_files(grids); !there.empty()) file = there.front();
+        }
     }
+    const auto run = run_cosmology(file.empty() ? path : file);
+    Cosmo c = run ? run->first : Cosmo{};
     int found = 0;
+    std::string missing = "cosmology";
     if (!file.empty()) {
-        auto get = [&](const char* name) -> std::optional<double> {
-            const auto v = h5_attr(file, "Header", name);
+        auto get = [&](const char* name, const char* group = "Header") -> std::optional<double> {
+            const auto v = h5_attr(file, group, name);
             if (!v || v->empty() || !std::isfinite((*v)[0])) return std::nullopt;
             return (*v)[0];
         };
-        const auto om = get("Omega0"), ol = get("OmegaLambda"), h = get("HubbleParam");
-        const bool om_ok = om && *om > 0.0 && *om <= 1.5;
+        auto any = [&](const char* name, const char* swift) {
+            auto v = get(name);
+            if (!v) v = get(name, "Parameters");
+            return v ? v : get(swift, "Cosmology");
+        };
+        const auto om = any("Omega0", "Omega_m"), ol = any("OmegaLambda", "Omega_lambda"), h = any("HubbleParam", "h");
+        const bool om_ok = om && *om > 0.0 && *om <= 1.5, h_ok = h && *h > 0.1 && *h < 2.0;
         if (om_ok) c.omega_m = *om, found++;
         if (ol && *ol >= 0.0 && *ol <= 2.0) c.omega_l = *ol, found++;
-        else if (om_ok) c.omega_l = 1.0 - c.omega_m;       // flat
-        if (h && *h > 0.1 && *h < 2.0) c.h = *h, found++;
-        if (const auto w0 = get("DarkEnergyW0")) c.de.w0 = *w0, c.de.wa = get("DarkEnergyWa").value_or(0.0);
+        else if (om_ok && !run) c.omega_l = 1.0 - c.omega_m;       // flat
+        if (h_ok) c.h = *h, found++;
+        missing = om_ok && h_ok ? "" : om_ok ? "HubbleParam" : h_ok ? "Omega0" : "cosmology";
+        if (const auto w0 = any("DarkEnergyW0", "w_0")) c.de.w0 = *w0, c.de.wa = any("DarkEnergyWa", "w_a").value_or(0.0);
         if (const auto ok = get("OmegaCurvature"); ok && *ok == 0.0) c.curvature = false;
         if (const auto ob = get("OmegaBaryon"); ob && *ob > 0.005 && *ob < c.omega_m) c.omega_b = *ob;
         if (const auto ns = get("SpectralIndex"); ns && *ns > 0.5 && *ns < 1.5) c.n_s = *ns;
         if (const auto s8 = get("Sigma8"); s8 && *s8 > 0.0 && *s8 < 5.0) c.sigma8 = *s8;
     }
-    if (source) *source = found == 3 ? "header" : found == 0 ? "planck2015" : "header+planck2015";
+    if (!run && !missing.empty()) {
+        static std::mutex mu;
+        static std::set<std::string> told;
+        const std::string& at = file.empty() ? path : file;
+        std::lock_guard<std::mutex> lock(mu);
+        if (told.insert(at).second) std::cerr << "no " << missing << " found with " << at << ": Planck 2015's taken" << std::endl;
+    }
+    const std::string rest = run ? run->second : "planck2015";
+    if (source) *source = found == 3 ? "header" : found == 0 ? rest : "header+" + rest;
     return c;
 }
 
@@ -205,6 +250,14 @@ double growth(double z, const Cosmo& c) {
     if (!c.lambda())   // (a twin's: no curvature beside the dark energy)
         return growth_d(1.0 / (1.0 + z), c.omega_m, c.omega_l, c.de) / growth_d(1.0, c.omega_m, c.omega_l, c.de);
     return growth_raw(1.0 / (1.0 + z), c) / growth_raw(1.0, c);
+}
+
+double growth_rate(double z, const Cosmo& c) {
+    const double a = 1.0 / (1.0 + z), om = c.omega_m, ol = c.omega_l;
+    if (!c.lambda()) return growth_gp(a, om, ol, c.de) / (sq(a) * expansion_e(a, om, ol, c.de) * growth_d(a, om, ol, c.de));
+    // D = E I, I the integral of growth_raw: dlnE/dlna + (a / (a E)^3) / I
+    const double e2 = sq(e_of_a(a, om, ol));
+    return (1.0 / (sq(a) * growth_raw(a, c)) - 1.5 * om / std::pow(a, 3.0) - (1.0 - om - ol) / sq(a)) / e2;
 }
 
 double transfer(double k, const Cosmo& c) {

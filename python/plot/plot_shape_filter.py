@@ -7,13 +7,14 @@ histograms and the statistics come from lamina; this script only lays them out.
 """
 
 import _bootstrap  # noqa: F401  (puts python/ on sys.path)
+import sys
 from pathlib import Path
 
 from dtfelib import config
 from dtfelib import figures as style
 from dtfelib import lamina
 from dtfelib.cli import add_series_arg, grids_read, make_parser, no_grids, use_snaps
-from dtfelib.cli import snapshot_series, run_series, report_series
+from dtfelib.cli import snapshot_series, run_series, report_series, end_series
 
 style.apply()
 
@@ -119,7 +120,7 @@ def process_snapshot(snapshot, redshift, sim=None, method=None, prefix=None, dat
         t = lamina.shapes_of(sim, snapshot, method or 'auto', prefix, data_root, say=print)
         if not t['@n_voids']:
             print("  no voids")
-            return
+            return None
         print(f"  {t['@n_voids']} voids")
         if t['@n_axis'] and t['@n_bbks']:
             for line in _stats_lines(t):
@@ -132,12 +133,15 @@ def process_snapshot(snapshot, redshift, sim=None, method=None, prefix=None, dat
                              save_path=output_path / f'void_bbks_params_z{redshift:.2f}.png')
         plot_bbks_histograms(t, redshift=redshift, save_path=output_path / f'void_bbks_histograms_z{redshift:.2f}.png')
         write_summary(t, snapshot, redshift, output_path / f'void_shape_analysis_summary_z{redshift:.2f}.txt')
+        return True
     except FileNotFoundError:
         print(f"  snapshot {snapshot}: {no_grids(method)}, left out")
+        return None
     except Exception as e:
         print(f"  Error processing snapshot {snapshot}: {e}")
         import traceback
         traceback.print_exc()
+        return False
 
 
 def main():
@@ -152,16 +156,16 @@ def main():
 
     items = snapshot_series(args)
     if args.snap is not None and items[0][1] is None:
-        print(f"snapshot {items[0][0]} is not in the series")
-        return
+        sys.exit(f"snapshot {items[0][0]} is not in the series")
 
 
-    _, failed_snapshots = run_series(
+    outcomes, failed_snapshots = run_series(
         items, lambda snapshot, redshift: process_snapshot(snapshot, redshift, sim=args.sim, method=args.method,
                                                            prefix=args.prefix, data_root=args.data_root), catch=True)
-    report_series(len(items) - len(failed_snapshots), len(items), failed_snapshots, listed=True)
+    report_series(sum(map(bool, outcomes)), len(items), failed_snapshots, listed=True)
 
     print(f"\nOutput saved to: {OUTPUT_DIR}/")
+    end_series(outcomes, args, [s for s, _ in items])
 
 
 if __name__ == "__main__":

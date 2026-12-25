@@ -155,6 +155,8 @@ struct Density_header
             userOptions.regionMpcOn = true;
         }
         
+        for (int i=0; i<NO_DIM; ++i)        // a split file's header: the whole grid and its box, the partition grid and the index
+            userOptions.partDims[i] = 0;
         size_t outGrid[NO_DIM];             // the grid the files hold: the --grid-window cells, else the full grid
         userOptions.outputGridSize( outGrid );
         for (int i=0; i<NO_DIM; ++i)        // update the grid dimensions
@@ -176,9 +178,9 @@ struct Density_header
 #endif
         this->totalGrid = this->gridSize[0]*this->gridSize[1]*this->gridSize[2];
         
-        // store the program options used to get the data in the fill block
-        int commandLength = userOptions.programOptions.length();
-        for (int i=0; i<userOptions.programOptions.length(); ++i)
+        // store the program options used to get the data in the fill block: as much of them as fits before the ' ;  ' and a zero
+        int const commandLength = std::min( int( userOptions.programOptions.length() ), fillSize-5 );
+        for (int i=0; i<commandLength; ++i)
             this->fill[i] = userOptions.programOptions[i];
         this->fill[ commandLength+0 ] = ' ';
         this->fill[ commandLength+1 ] = ';';
@@ -201,8 +203,8 @@ struct Density_header
         else if ( variableName.find( "velocity vorticity" )!=std::string::npos ) this->fileType = VELOCITY_VORTICITY_FILE;
         else if ( variableName.find( "velocity standard deviation" )!=std::string::npos ) this->fileType = VELOCITY_STD_FILE;
         else if ( variableName.find( "velocity" )!=std::string::npos ) this->fileType = VELOCITY_FILE;
-        else if ( variableName.find( "scalar" )!=std::string::npos ) this->fileType = SCALAR_FIELD_FILE;
         else if ( variableName.find( "scalar gradient" )!=std::string::npos ) this->fileType = SCALAR_FIELD_GRADIENT_FILE;
+        else if ( variableName.find( "scalar" )!=std::string::npos ) this->fileType = SCALAR_FIELD_FILE;
     }
     
     // Copies snapshot info (particle counts, masses, cosmology) from the input Gadget header into this header.
@@ -246,6 +248,7 @@ void writeSpecialFile(T const &dataToWrite,
                         std::string variableName,
                         User_options const &userOptions)
 {
+    checkCellCount( dataToWrite.size(), userOptions, variableName );
     // update the density header information
     Density_header densityHeader;
     densityHeader.updateDensityHeader( userOptions, variableName );

@@ -491,6 +491,140 @@ def t_compare():
     words.say("why no voids or critical points: a comparison, a derivative not written", [*why, k["tip"]])
 
 
+def waves(n, box, comps=3):
+    """A velocity of one sine along each axis (km/s) and its divergence, at the cells of a periodic grid."""
+    x = 2 * np.pi * (np.arange(n) + 0.5) / n
+    at = np.meshgrid(x, x, x, indexing="ij")
+    k = 2 * np.pi / box
+    return np.stack([100.0 * (c + 1) * np.sin(at[c]) for c in range(comps)], -1), sum(100.0 * (c + 1) * k * np.cos(at[c]) for c in range(comps))
+
+
+def t_compare_derivatives():
+    """A comparison of a velocity derivative takes the mean field on both sides where both have it, whichever is A; else
+    the title and the bar say which each side holds."""
+    vel, div = waves(8, 50.0)
+    root = {}
+    for name, est, files in (("dtfe", "dtfe", {"vel": vel, "velDiv": div, "den": div * 0 + 1}),
+                             ("ps", "ps", {"a_vel": vel, "a_velDiv": div + 40, "a_den": div * 0 + 1}),
+                             ("bare", "ps", {"a_velDiv": div + 40, "a_den": div * 0 + 1})):
+        d = TMP / "derivatives" / name
+        d.mkdir(parents=True, exist_ok=True)
+        root[name] = str(d / ("output" if est == "dtfe" else "ps_output"))
+        for sfx, a in files.items():
+            Path(f"{root[name]}.{sfx}").write_bytes(np.ascontiguousarray(a, np.float32).tobytes())
+        Path(f"{root[name]}.gui.json").write_text(json.dumps({"estimator": est, "box_mpc": [0, 50] * 3, "redshift": 0.0}))
+    see = lambda a, b, **kw: ({"set": {"compare": ""}}, {"select": root[a]}, {"set": {"field": "divergence", "axis": 2, "index": 1, **kw}},  # noqa: E731
+                              {"set": {"compare": root[b]}, "dump": True})
+    fig = TMP / "derivatives" / "figure"
+    fig.mkdir()
+    d = steps({"tab": 5}, *see("dtfe", "ps"), *see("ps", "dtfe", ps_gradient="stored"), *see("dtfe", "bare"), {"save_bundle": {"dir": str(fig)}},
+              dirs=[TMP / "derivatives" / k for k in root])
+    ab, ba, bare = (x for x in d if "outputs" in x)
+    for x in (ab, ba):
+        assert x["map"]["compared"] and np.abs(plane_of(x["map"])).max() < 1e-3 * 40, (x["title"], np.abs(plane_of(x["map"])).max())
+        assert "mean field" in x["title"] and "stream average" not in x["title"], x["title"]
+    assert np.allclose(plane_of(ab["map"]), -plane_of(ba["map"]), atol=1e-4) and "ps_gradient" in ba["greyed"], ba["greyed"]
+    assert np.allclose(plane_of(bare["map"]), -40, atol=1e-3), plane_of(bare["map"])[:3]
+    bar = json.loads((fig / "figure.json").read_text())["panels"][0]["bar_label"]
+    for text in (bare["title"], bar):
+        assert "(A: ∇⟨v⟩, B: ⟨∇v⟩)" in text, text
+    words.say("a comparison of derivatives of one kind, of two", [ab["title"], ba["greyed"]["ps_gradient"], bare["title"], bar])
+
+
+def t_files_changed():
+    """A run made again under the same name while the app shows it: after Refresh its colour range, contour levels and flow
+    lines are the new grids', as in a session started then."""
+    d, new = TMP / "again", TMP / "again_new"
+    rng = np.random.default_rng(6)
+    root = d / "ps_output"
+    for sfx, nc in (("a_den", 1), ("a_vel", 3)):
+        a = grid(Path(f"{root}.{sfx}"), N, nc, rng=rng)
+        new.mkdir(exist_ok=True)
+        (new / f"ps_output.{sfx}").write_bytes((10 * a if nc == 1 else 20 * a[..., ::-1]).tobytes())
+    Path(f"{root}.gui.json").write_text(json.dumps({"estimator": "ps", "box_mpc": [0, BOX] * 3, "redshift": 0.0}))
+    show = {"set": {"field": "density", "contours": True, "flow_mode": "stream"}, "dump": True}
+    x = steps({"tab": 5}, {"select": str(root)}, show, {"copy": [[str(new / f.name), str(f)] for f in d.glob("*.a_*")]},
+              {"refresh": True}, {"dump": True}, dirs=(d,), env={"LAMINA_CACHE_DIR": str(TMP / "again_cache")})
+    fresh = steps({"tab": 5}, {"select": str(root)}, show, dirs=(d,), env={"LAMINA_CACHE_DIR": str(TMP / "again_cache2")})[-1]
+    old, now = (e for e in x if "outputs" in e)
+    assert now["map"]["plane"] == fresh["map"]["plane"] != old["map"]["plane"]
+    look = lambda e: (e["map"]["lo"], e["map"]["hi"], e["map"]["contours"]["levels"])  # noqa: E731
+    assert look(now) == look(fresh) != look(old), (look(old)[:2], look(now)[:2], look(fresh)[:2])
+    assert now["flow"]["key_range"] == fresh["flow"]["key_range"] != old["flow"]["key_range"], (old["flow"]["key_range"], now["flow"]["key_range"])
+    same_lines(now["flow"]["lines"], fresh["flow"]["lines"])
+    return f"density range {look(old)[0]:.2f} .. {look(old)[1]:.2f}, then {look(now)[0]:.2f} .. {look(now)[1]:.2f}"
+
+
+def t_class_fields():
+    """A map of void, wall, filament and halo (fold_class, nexus_class) holds classes only: no thickness, smoothing or
+    contour lines, whatever another field had."""
+    d = TMP / "class_fields"
+    rng = np.random.default_rng(4)
+    a = {"foldClass": rng.integers(0, 4, (N,) * 3), "nexusClass": rng.integers(0, 4, (N,) * 3)}
+    grid(d / "ps_output.a_den", N, rng=rng)
+    for sfx, m in a.items():
+        (d / f"ps_output.{sfx}").write_bytes(m.astype(np.float32).tobytes())
+    (d / "ps_output.gui.json").write_text(json.dumps({"estimator": "ps", "box_mpc": [0, BOX] * 3, "redshift": 0.0}))
+    x = steps({"tab": 5}, {"select": str(d / "ps_output")}, {"set": {"axis": 0, "index": 5, "thickness": 3, "smooth": 5.0, "contours": True}, "dump": True},
+              *({"set": {"field": f}, "dump": True} for f in ("fold_class", "nexus_class")), {"set": {"thickness": 1, "smooth3d": True}, "dump": True},
+              {"set": {"field": "density", "smooth3d": False, "grid_layout": "2x2", "grid_shared": False}}, {"press": "grid_fill_f", "dump": True}, dirs=(d,))
+    den, *classes, figure = (e for e in x if "outputs" in e)
+    assert den["map"]["thickness"] == 3 and den["map"]["smooth_mpc"] == 5 and "contours" in den["map"], den["map"]["thickness"]
+    for e, sfx in zip(classes, ("foldClass", "nexusClass", "nexusClass")):
+        m = e["map"]
+        assert np.array_equal(plane_of(m), a[sfx][5].ravel()), (sfx, np.unique(plane_of(m))[:5])
+        assert (m["thickness"], m["smooth_mpc"], m["smooth3d"]) == (1, 0, False) and "contours" not in m, (m["thickness"], m["smooth_mpc"])
+        assert {"thickness", "smooth", "smooth3d"} <= set(e["greyed"]), e["greyed"]
+    span = {p["field"]: (p["lo"], p["hi"]) for p in figure["grid"]["panels"] if p}
+    assert span["fold_class"] == span["nexus_class"] == (0, 3), span               # (the figure grid beside a smoothed density)
+    words.say("a field of classes, greyed", [f"{k}: {t}" for k, t in classes[0]["greyed"].items()])
+
+
+def t_unequal_sides():
+    """A box with unequal sides: every position, thickness and cell by its own axis's side; no smoothing."""
+    d, n = TMP / "unequal", 32
+    rng = np.random.default_rng(9)
+    a = grid(d / "output.den", n, rng=rng)
+    (d / "output.gui.json").write_text(json.dumps({"estimator": "dtfe", "box_mpc": [0, 40, 0, 20, 0, 10], "periodic": False}))
+    x = steps({"tab": 5}, {"select": str(d / "output")}, {"set": {"field": "density", "axis": 2, "index": 16, "thickness": 4, "smooth": 3.0}},
+              {"hover": [31, 0], "dump": True}, {"set": {"grid_toggle": True}}, {"save_info": True}, {"set": {"grid_toggle": False}},
+              {"set": {"axis": 0, "thickness": 1}}, {"hover": [31, 0], "dump": True}, dirs=(d,))
+    z, along_x = (e for e in x if "outputs" in e)
+    stem = next(e["stem"] for e in x if "stem" in e)
+    assert "slab1.25Mpc" in stem, stem
+    assert "z = 4.69–5.94 Mpc (4 cells)" in z["title"] and numbers(z["slab_note"]) == [1.25], (z["title"], z["slab_note"])
+    assert numbers(z["readout"])[:2] == [39.375, 19.688] and numbers(along_x["readout"])[:2] == [19.688, 9.844], (z["readout"], along_x["readout"])
+    assert "x = 20.62 Mpc" in along_x["title"] and "40.0 × 20.0 × 10.0 Mpc" in z["info"], (along_x["title"], z["info"])
+    assert z["map"]["smooth_mpc"] == 0 and "smooth" in z["greyed"], z["greyed"]
+    np.testing.assert_allclose(plane_of(z["map"]), a[:, :, 15:19].astype(float).mean(axis=2).ravel(), rtol=1e-6)
+    words.say("a box with unequal sides", [z["info"], z["title"], z["readout"], *(f"{k}: {t}" for k, t in z["greyed"].items())])
+
+
+def t_unequal_arrows():
+    """The velocity's arrows in a box with unequal sides, on the screen and in a saved picture: at their cells, along the velocity."""
+    from PIL import Image
+    d, n = TMP / "unequal_arrows", 32
+    vel = np.zeros((n,) * 3 + (3,), np.float32)
+    vel[:, n // 2:, :, :2] = 100                                     # (only in the upper half, at 45 degrees)
+    (d / "figure").mkdir(parents=True)
+    (d / "output.vel").write_bytes(vel.tobytes())
+    (d / "output.den").write_bytes(np.ones((n,) * 3, np.float32).tobytes())
+    (d / "output.gui.json").write_text(json.dumps({"estimator": "dtfe", "box_mpc": [0, 40, 0, 20, 0, 10], "periodic": False}))
+    steps({"tab": 5}, {"select": str(d / "output")}, {"set": {"field": "velocity", "vectors": True, "axis": 2}}, {"grab": str(d / "seen.png")},
+          {"save_bundle": {"dir": str(d / "figure")}}, dirs=(d,))
+    ar = json.loads((d / "figure" / "figure.json").read_text())["panels"][0]["overlay"]["arrows"]
+    x, y, u, v = (np.array(ar[k]) for k in "xyuv")
+    there = np.hypot(u, v) > 0
+    assert there.any() and (y[there] > 10).all() and not (y[~there] > 10).any() and np.allclose(u, v), (u[there][:3], v[there][:3])
+    pic = np.asarray(Image.open(d / "seen.png").convert("RGB")).astype(int)
+    still, moving = ((np.abs(pic - c).max(-1) <= 2).nonzero() for c in ((68, 1, 84), (253, 231, 37)))       # (viridis: its ends)
+    middle = int(still[0].min())                                     # the map's row where the velocity ends
+    top, bottom = int(np.bincount(moving[0]).argmax()), middle + (middle - int(moving[0].min())) // 2
+    white = (pic[:, 480:].min(-1) >= 250).sum(1)
+    assert white[top:middle].sum() > 100 and not white[middle + 12:bottom].any(), (top, middle, bottom, white[top:middle].sum(), white[middle:bottom])
+    return f"{there.sum()} arrows in the upper half"
+
+
 def t_readout_arrows_contours():
     d = steps({"tab": 5}, {"hover": [3, 5], "dump": True},
               {"set": {"field": "velocity", "vectors": True}, "dump": True},
@@ -912,7 +1046,7 @@ def same_lines(got, want):
 def t_flow():
     d = steps({"tab": 5}, {"set": {"flow_mode": "stream"}, "dump": True},
               {"set": {"flow_colour": "speed"}, "dump": True},
-              {"set": {"flow_mode": "path"}, "dump": True},
+              {"set": {"flow_mode": "path", "flow_colour": "across"}, "dump": True},
               {"set": {"flow_mode": "streak"}, "dump": True},
               {"set": {"index": 3}, "dump": True},
               {"set": {"flow_mode": "off"}, "dump": True},
@@ -943,11 +1077,12 @@ def t_flow():
     assert len(f0["from"]) == 1 and not f0["from_enabled"] and f2["from_enabled"], (f0["from"], f2)
     assert f0["key_label"] and len({g[1] for g in f0["groups"]}) > 3, f0["groups"][:5]
     assert numbers(f1["key_range"][0]) == [0], f1["key_range"]
-    assert [f["colour_shown"] for f in (f0, f1, f2, f4)] == [True, True, False, False]
+    assert all(f["colour_shown"] and f["spread_shown"] for f in (f0, f1, f2, f4))
+    assert not d[5]["flow"]["colour_shown"] and not d[5]["flow"]["spread_shown"]
     words.say("flow lines: the snapshot they start from, then each kind's note and its key", [
         *f0["from"], *(f"{name}: {x['note']}" + (f" (key: {x['key_label']})" if x["key_label"] else "") for name, x in
                        zip(("streamlines", "by speed", "path lines", "streaklines"), (f0, f1, f2, f4)))])
-    assert "distance" in f2["key_label"], f2["key_label"]      # (whatever colours the streamlines had)
+    assert "distance" in f2["key_label"], f2["key_label"]
     alphas = sorted({round(g[0], 3) for g in f2["groups"]})
     assert alphas and set(alphas) <= {0.28, 0.44, 0.6, 0.76, 0.92}, alphas   # a path line fades in to its later end
     assert f4["dots"] > 0, f4
@@ -959,6 +1094,137 @@ def t_flow():
     assert pc == [(256, 256), (128, 128), (256, 256), (100, 256)], pc
     words.say("flow lines: the number of particle paths, after it", [f"{d[k]['flow']['count']}{d[k]['flow']['count_suffix']}" for k in range(10, 14)])
     return f"{len(f0['lines'])} streamlines, {len(f2['lines'])} path lines, {len(f4['lines'])} streaklines"
+
+
+def t_flow_future():
+    """Path lines to a snapshot past z = 0: the next session draws them to the same one, not to the earliest."""
+    root, rng = TMP / "future", np.random.default_rng(15)
+    outs = []
+    for snap, z in ((0, 1.0), (1, 0.0), (2, -1 / 3), (3, -0.5)):
+        sd = root / "TNG50-4-Dark" / f"snapdir_{snap:03d}"
+        snapshot(sd / f"combined_{snap:03d}.hdf5", z=z)
+        grid(sd / "ps_output.a_den", NC, rng=rng), grid(sd / "ps_output.a_vel", NC, 3, rng=rng)
+        outs.append(str(sd / "ps_output"))
+    for k, z in ((2, -1 / 3), (3, -0.5)):
+        d = steps({"tab": 5}, {"select": outs[1]}, {"set": {"flow_mode": "path", "flow_from": outs[k]}, "dump": True}, {"state": True},
+                  dirs=(), root=root)
+        st, was = d[-1]["state"], d[-2]["flow"]
+        assert was["from_root"] == outs[k] and was["lines"] and abs(st["flow"]["redshift"] - z) < 1e-9, (was["from_root"], st["flow"])
+        now = steps({"tab": 5}, {"restore": st, "dump": True}, {"state": True}, dirs=(), root=root)
+        assert now[0]["flow"]["from_root"] == outs[k] and now[0]["flow"]["lines"] == was["lines"], (now[0]["flow"]["from_root"], outs[k])
+        assert now[1]["state"]["flow"] == st["flow"], (now[1]["state"]["flow"], st["flow"])
+
+
+def flow_pieces(x, want):
+    """How many pieces of the lines have each colour, worked out from lamina explore flow's values: each piece the mean
+    of its ends (its direction from its ends), in 32 colours over the key's range (speed: to the 95th percentile)."""
+    import colorsys
+    num = lambda v: np.nan if v is None else float(v)
+    lines = [np.array([[num(v) for v in p] for p in ln]) for ln in want["lines"]]
+    mid = lambda v: 0.5 * (v[1:] + v[:-1])
+    key = x["key_range"]
+    hues = lambda a, b: 255 * np.array([colorsys.hsv_to_rgb((a + (i + 0.5) / 256 * (b - a)) % 1, 0.75, 1.0) for i in range(256)])
+    if x["colour"] == "direction":
+        vals = [np.degrees(np.arctan2(*np.diff(ln, axis=0).T[::-1])) for ln in lines]
+        lo, hi = -180.0, 180.0
+        lut = hues(0.5, 1.5)
+    else:
+        if x["colour"] == "when":
+            vals = [mid(np.array(want["when"], float))] * len(lines)
+            lo, hi = min(want["when"]), max(want["when"])
+            assert [numbers(k)[0] for k in key] == [round(1 / a - 1, 2) for a in (lo, hi)], (key, lo, hi)
+        else:
+            per = [np.array([num(v) for v in vs]) for vs in want[x["colour"]]]
+            size = np.sort(np.abs(np.concatenate(per)))
+            hi = size[int(0.95 * (len(size) - 1))]
+            lo = -hi if x["colour"] == "across" else 0.0
+            assert numbers(key[1])[0] == float(f"{hi:.2g}") and numbers(key[0])[0] == (0 if lo == 0 else -float(f"{hi:.2g}")), (key, hi)
+            vals = [mid(v) for v in per]
+        lut = hues(0.6, 0.15) if x["colour"] == "when" else \
+            np.array(view({"op": "lut", "cmap": {"across": "coolwarm", "speed": "viridis"}[x["colour"]]})).reshape(256, 3)
+    out = {}
+    for v in np.concatenate(vals):
+        c = min(31, max(0, int(np.floor((v - lo) / (hi - lo) * 32))))
+        e = int(np.floor((c + 0.5) / 32 * 255 + 0.5))
+        out[c] = (out.get(c, (0,))[0] + 1, lut[e])
+    return out
+
+
+def t_flow_looks():
+    """Every kind of flow line in each of its colours (white: one colour, no key) and in both spreads, which draw the
+    lines of lamina explore flow with that seeding. One colour choice for all kinds, a spread for each."""
+    kinds = ("stream", "path", "streak", "particles")
+    names = dict(zip(kinds, ("streamlines", "path lines", "streaklines", "particle paths")))
+    keys = {"stream": ("across", "speed", "direction", "white"), "path": ("across", "speed", "direction", "when", "white"),
+            "streak": ("across", "speed", "when", "white"), "particles": ("across", "speed", "direction", "when", "white")}
+    own = {"stream": "area", "path": "mass", "streak": "area", "particles": "mass"}
+    turned = {"mass": "area", "area": "mass"}
+    st = [{"set": {"flow_mode": k, "flow_count": 12, "flow_colour": c}, "dump": True} for k in kinds for c in keys[k]]
+    st += [{"set": {"flow_mode": k}, "dump": True} for k in kinds]                                   # (white stays)
+    st += [{"set": {"flow_mode": k, "flow_spread": turned[own[k]]}, "dump": True} for k in kinds]
+    st += [{"set": {"flow_mode": k}, "dump": True} for k in kinds] + [{"set": {"flow_colour": "when"}}, {"state": True}]
+    try:
+        particles(4, True)
+        particles(3, True)
+        d = steps({"tab": 5}, *st)
+        m = next(x for x in d if "outputs" in x)["map"]
+        base = {"op": "compute", "output": FINE, "axis": m["axis"], "rest": [a for a in range(3) if a != m["axis"]], "lo": [0.0, 0.0],
+                "hi": [BOX, BOX], "count": 12, "position": (m["index"] + 0.5) * BOX / N,
+                "other": str(ROOT / "TNG50-3-Dark" / "snapdir_003" / "ps_output")}
+        want = {(k, s): flow_cpp(dict(base, mode=k, seeding=s)) for k in kinds for s in ("mass", "area")}
+        state = d[-1]["state"]
+        back = steps({"tab": 5}, {"restore": state, "dump": True}, {"state": True}, {"set": {"flow_mode": "stream"}, "dump": True},
+                     {"set": {"flow_mode": "path"}, "dump": True})
+    finally:
+        particles(4, False)
+        particles(3, False)
+    f = [x["flow"] for x in d if "outputs" in x]
+    said, at = [], 0
+    for k in kinds:
+        said.append(f"{names[k]}: {', '.join(f[at]['colours'])}")
+        for c in keys[k]:
+            x, at = f[at], at + 1
+            assert (x["mode"], x["colour"], x["spread"], x["busy"]) == (k, c, own[k], False), (k, c, x["colour"], x["spread"], x["note"])
+            same_lines(x["lines"], want[k, own[k]]["lines"])
+            colours = {g[1] for g in x["groups"]}
+            if c == "white":
+                assert colours == {"#ffffff"} and x["key_label"] == "", (k, colours, x["key_label"])
+            else:
+                assert x["key_label"], (k, c)
+                expect, drawn = flow_pieces(x, want[k, own[k]]), {}
+                for _alpha, name, n in x["groups"]:
+                    drawn[name] = drawn.get(name, 0) + n
+                off = 0
+                for n, rgb in expect.values():
+                    near = [m for m in drawn if max(abs(int(m[1 + 2 * i:3 + 2 * i], 16) - rgb[i]) for i in range(3)) <= 1.5]
+                    off += abs(n - sum(drawn[m] for m in near))
+                total = sum(n for n, _rgb in expect.values())
+                assert sum(drawn.values()) == total and off <= 0.02 * total, (k, c, off, total)
+                assert len(expect) > 3 or (k, c) == ("path", "when"), (k, c, len(expect))     # (one step between the two snapshots)
+                said.append(f"  {x['key_label']}: {' to '.join(x['key_range'])}" if c in ("direction", "when") else f"  {x['key_label']}")
+    words.say("flow lines: the colours of each kind, their keys", said)
+    n = len(kinds)
+    assert [x["colour"] for x in f[at:at + n]] == ["white"] * n and all({g[1] for g in x["groups"]} == {"#ffffff"} for x in f[at:at + n])
+    for i, k in enumerate(kinds):
+        for x in (f[at + n + i], f[at + 2 * n + i]):
+            assert x["spread"] == turned[own[k]] and not x["busy"], (k, x["spread"], x["note"])
+            same_lines(x["lines"], want[k, turned[own[k]]]["lines"])
+        assert want[k, "mass"]["lines"] != want[k, "area"]["lines"], k
+    assert state["flow"]["spread"] == {k: turned[own[k]] for k in kinds} and state["flow"]["colour"] == "when", state["flow"]
+    assert back[1]["state"] == state, back[1]["state"]["flow"]
+    b = [x["flow"] for x in back if "outputs" in x]
+    # streamlines have no time: their first colour, and the choice comes back with path lines
+    assert [(x["mode"], x["colour"], x["spread"]) for x in b] == \
+        [("particles", "when", "area"), ("stream", "across", "mass"), ("path", "when", "area")], b
+    # a 2D run: nothing across it
+    flat = TMP / "flat2d"
+    grid(flat / "ps_output.a_den", 16, dim=2, rng=np.random.default_rng(6))
+    grid(flat / "ps_output.a_vel", 16, 2, dim=2, rng=np.random.default_rng(7))
+    (flat / "ps_output.gui.json").write_text(json.dumps({"estimator": "ps", "box_mpc": [0, BOX] * 2, "dim": 2, "redshift": 0.0}))
+    p = steps({"tab": 5}, {"select": str(flat / "ps_output")}, {"set": {"flow_mode": "stream"}, "dump": True}, dirs=(flat,))[-1]["flow"]
+    assert (p["colour"], p["key_label"]) == ("white", "") and p["lines"], (p["colour"], p["colours"], p["note"])
+    words.say("flow lines of a 2D run: the colours", p["colours"])
+    return f"{at} looks; both spreads of {n} kinds = lamina explore flow"
 
 
 def t_flow_resolution():
@@ -1269,6 +1535,12 @@ def t_grid_nested():
         *drag["grid"]["labels"], last["grid"]["state"], ge["zoom_text"], gp["zoom_text"]])
     assert [gp["panels"][c]["n0"] for c in order[1:]] == [1024] * 3, [p["n0"] for p in gp["panels"]]   # sampled
     assert off["grid"]["shown"] and not off["grid"]["zoom"] and "links" not in off["grid"], off["grid"].keys()
+    # its panels share one range, that of the bar, whatever 'One colour range per field' says, which comes back after
+    d = steps({"tab": 5}, {"set": {"range_mode": "slice", "grid_layout": "2x2", "grid_shared": False}}, {"set": {"grid_zoom": True}, "dump": True},
+              {"set": {"grid_zoom": False}, "dump": True})
+    zoomed, off = (x["grid"] for x in d if "outputs" in x)
+    assert {(p["lo"], p["hi"]) for p in zoomed["panels"]} == {tuple(zoomed["bar"][:2])}, (zoomed["bar"], [(p["lo"], p["hi"]) for p in zoomed["panels"]])
+    assert zoomed["shared"] and not off["shared"], (zoomed["shared"], off["shared"])
     # unticked: the panels chosen before it was ticked come back
     d = steps({"tab": 5}, {"set": {"grid_layout": "2x2"}}, {"press": "grid_fill_f"}, {"set": {"grid_toggle": True}, "dump": True},
               {"set": {"grid_zoom": True}, "dump": True}, {"set": {"grid_zoom": False}, "dump": True})
@@ -1828,6 +2100,11 @@ words.check("an overlay's options: only where they have an effect", t_overlay_ro
 words.check("smoothing in Mpc and a slab of 3 slices", t_smooth_slab, windows=None)
 words.check("the whole cube's colour range of slab maps and of maps smoothed in 3D", t_slab_range, windows=None)
 words.check("a comparison with a coarser run on its cells (difference, log ratio)", t_compare, windows=None)
+words.check("a comparison of a velocity derivative: the mean field on both sides, or each side's named", t_compare_derivatives, windows=None)
+check("a run made again under the same name: Refresh finds its colour range, contour levels and flow lines again", t_files_changed)
+words.check("a field of classes: one plane, not smoothed, no contour lines", t_class_fields, windows=None)
+words.check("a box with unequal sides: positions and thickness by each axis's own side", t_unequal_sides, windows=None)
+check("the velocity's arrows in a box with unequal sides", t_unequal_arrows)
 words.check("readout under the mouse, mass-weighted arrows, contour lines", t_readout_arrows_contours, windows=None)
 check("contour lines switched on and off without making the map again: the same maps and lines", t_contour_switch)
 check("contour lines follow a turned wheel and the number of levels: those of the part shown in the end", t_lines_follow)
@@ -1843,7 +2120,9 @@ words.check("a search for voids or critical points: the time of the last ones li
 check("a failed search ahead is not started again until ticked", t_overlay_ahead)
 words.check("flow lines: streamlines, path lines and streaklines as lamina explore flow makes them, "
             "coloured across the slice / by speed, faded along a path, gone when off", t_flow, windows=None)
+check("path lines to a snapshot past z = 0 come back in the next session", t_flow_future)
 words.check("a saved map with flow lines: overlay words for the title, thinner lines", t_flow_save, windows=None)
+words.check("flow lines: the colours and the two spreads of every kind, white for all, kept with the view", t_flow_looks, windows=None)
 words.check("the Flow resolution menu: levels, sizes, lines at the level chosen", t_flow_resolution, windows=None)
 words.check("particle paths: the slice's own particles by ID, = lamina explore flow; why not, without particle files", t_flow_particles, windows=None)
 words.check("figure grid: across redshifts / fields / outputs, the same Mpc slice in every panel (choice 26), one range "

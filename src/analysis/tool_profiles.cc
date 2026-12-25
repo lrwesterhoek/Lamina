@@ -304,6 +304,11 @@ int run_profiles(int argc, char** argv) {
             if (vm.count("radius") || vm.count("sample") || vm.count("definition") || keep_overlaps || vm.count("points"))
                 return say("lamina profiles: --restack keeps the earlier table's voids and shells: no --radius, --sample, "
                            "--definition, --keep-overlaps or --points"), 2;
+            bool other = o.python;
+            for (const char* k : {"smooth-mpc", "smooth-cells", "footprint", "coarsen", "smoothing", "gate", "box-mpc"}) other = other || vm.count(k);
+            if (other)
+                return say("lamina profiles: --restack keeps the earlier table's catalogue: no --smooth-mpc, --smooth-cells, --footprint, "
+                           "--coarsen, --smoothing, --gate, --box-mpc or --python"), 2;
             m = read_back(restack);
             radius = m.radius;
             kept = restack;

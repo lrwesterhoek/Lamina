@@ -1147,7 +1147,7 @@ def load_cases(tmp):
         binary="PS-DTFE", mode="gentle", avg="EXACT tetrahedron-cell intersection moments (...)", nsub=1,
         grad="from EXACT FACE sums", dev="CPU", cmd=f"./PS-DTFE {sim}/snapdir_033/combined_033.hdf5 "
         f"{sim}/snapdir_033/ps_output --grid 1024 --exact --ps-vertex-mass --ps-merge=completion-order "
-        "--ps-alpha-shape 1.5 --field density_a velocity_a --ps-caustics --parallel-triangulation"))
+        "--ps-alpha-shape 1.5 --field density_a velocity_a --ps-caustics --parallel-triangulation --ps-no-stream-average"))
     sampled = run("ps_s.runlog", sim / "snapdir_004", RUN_HEAD.format(
         binary="PS-DTFE", mode="balanced", avg="SAMPLED on nSub^3 sub-points", nsub=3, grad="stream average",
         dev="CPU", cmd=f"./PS-DTFE {sim}/snapdir_004/combined_004.hdf5 {sim}/snapdir_004/ps_s --grid 512 "
@@ -1194,6 +1194,47 @@ def t_load_settings(qa, A, tmp):
 def t_load_words(tmp):
     words.say("Load settings: the status line", [f"{name}: {app_tabs(jobs, [], tmp, load_run=lr, env=plain_env(TMP))['loaded']}"
                                                  for name, jobs, lr in load_cases(tmp)])
+
+
+def t_load_extra_grids(tmp):
+    """Load settings of a run with density-weighted grids, chosen stream averages and double precision: the job, its command,
+    the run log it leaves and the job loaded from that are the same; from a log without them they are off, whatever was
+    ticked."""
+    root = tmp / "round trip"
+    mini_root(root)
+    spec = {"data_root": str(root), "sim": "MINI", "snapshots": [99], "grid": 16, "fields": ["density_a", "velocity_a", "divergence_a"],
+            "keep_tess": False, "output_prefix": "ps_rt", "caustics": False}
+    extra = {"stream_twins": "divergence shear", "density_weighted": "velocity divergence"}
+    extra_env = {"PS_STREAM_TWINS": extra["stream_twins"], "PS_DENSITY_WEIGHTED": extra["density_weighted"]}
+    log = root / "MINI" / "snapdir_099" / "ps_rt.runlog"
+
+    def job(got):
+        """the settings and the command of the Grids tab"""
+        s = got["jobs"]["spec"]
+        env = json.loads(subprocess.run([str(REPO / "lamina"), "job", "grids"], input=json.dumps(s), capture_output=True, text=True,
+                                        env=plain_env(TMP), check=True).stdout)[0]["command"]["env"]
+        return ({k: s.get(k, "") for k in extra}, s.get("advanced", {}), {k: env[k] for k in extra_env if k in env}, env.get("LAMINA_PRECISION"))
+
+    def loaded(jobs, env=None):
+        return app_tabs(jobs, [1], tmp, root=root, load_run={"root": str(root), "path": str(log)}, env=env or plain_env(TMP))
+    run_job("grids", {**spec, **extra})
+    assert log.with_suffix(".a_velRho").is_file() and "velocityRho_a" in log.read_text(), log.read_text()[:2000]
+    got = loaded({"spec": {**spec, "output_prefix": "ps_output"}})
+    assert got["jobs"]["spec"]["output_prefix"] == "ps_rt" and got["jobs"]["spec"]["fields"] == spec["fields"], got["jobs"]["spec"]
+    assert job(got) == (extra, {}, extra_env, None), (job(got), got["loaded"])
+    # the same log of the double-precision program, where that is built and where it is not, then one without the extra grids
+    log.write_text(re.sub(r"(\./|Build: )PS-DTFE ", r"\1PS-DTFE-double ", log.read_text()))
+    got = loaded({"spec": spec})
+    assert job(got) == (extra, {"precision": "double"}, extra_env, "double"), (job(got), got["loaded"])
+    assert got["loaded"] == "Loaded the settings of MINI 099 (ps_rt)", got["loaded"]
+    (tmp / "single").mkdir()
+    env = plain_env(tmp / "single")
+    (Path(env["LAMINA_REPO"]) / "PS-DTFE-double").unlink()
+    got = loaded({"spec": spec}, env)
+    assert got["loaded"] == "Loaded the settings of MINI 099 (ps_rt), but for its double precision", got["loaded"]
+    run_job("grids", spec)
+    got = loaded({"spec": {**spec, **extra, "advanced": {"precision": "double"}}})
+    assert job(got) == (dict.fromkeys(extra, ""), {}, {}, None), (job(got), got["loaded"])
 
 
 def t_load_own_runs(tmp):
@@ -1257,7 +1298,10 @@ def t_load_own_runs(tmp):
     given = {**base["custom"], "input_file": f"{sim}/output/snapshot_000.hdf5", "grid": 256, "fields": ["density_a"], "quality": "exact",
              "scalar_dataset": "", "output_dir": str(d), "output_name": "ps_output"}
     options = "--grid {} --field {} --exact --ps-vertex-mass"
+    rho = {"fields": ["density_a", "velocityRho_a"], "density_weighted": "velocity"}      # (as the steps after a run write them)
     for name, log, page, side in (("the run's own settings", options.format(256, "density_a"), "custom", given),
+                                  ("the same with density-weighted grids", options.format(256, "density_a velocityRho_a"), "custom",
+                                   {**given, **rho}),
                                   ("another grid's", options.format(1024, "density_a"), "spec", given),
                                   ("other fields'", options.format(256, "density_a velocity_a"), "spec", given),
                                   ("another file's", options.format(256, "density_a"), "spec", {**given, "input_file": f"{d}/combined_099.hdf5"})):
@@ -1267,6 +1311,7 @@ def t_load_own_runs(tmp):
         now = got["jobs"]
         took = now["custom"]["output_dir"] == str(d), f"--grid {now['spec']['grid']} --field {' '.join(now['spec']['fields'])} " in log
         assert took == (page == "custom", page == "spec"), (name, got["loaded"], now["spec"], now["custom"])
+        assert page == "spec" or now["custom"].get("density_weighted") == side.get("density_weighted"), (name, now["custom"])
     words.say("Load settings of runs of a file of one's own: the status line", [f"{k}: {v}" for k, v in said.items()])
 
 
@@ -1442,6 +1487,8 @@ def app_part():
           "Advanced settings and the refusals (the Qt app == the launcher)", lambda: t_load_settings(qa, A, tmp),
           required=True)
     words.check("the Runs tab's Load settings: what the status line says", lambda: t_load_words(tmp), required=True)
+    check("the Runs tab's Load settings and back: density-weighted grids, stream averages, double precision", lambda: t_load_extra_grids(tmp),
+          required=True)
     words.check("the Runs tab's Load settings of a twin's and a zoom's run: all of it on the page for a file of one's own; another "
                 "data folder: its runs at once", lambda: t_load_own_runs(tmp), windows=None, required=True)
     check("the Figures tab after a run: what it wrote under the figures roots, a filter, all figures, nothing new "

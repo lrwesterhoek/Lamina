@@ -188,9 +188,11 @@ struct User_options
 
 
     std::vector<size_t> gridSize;// grid size along each direction
-    // the grid the output files hold: the --grid-window cells (PS-DTFE) or the full grid, and its box
+    // the grid the output files hold: the --grid-window cells (PS-DTFE), the --partition-index partition's (standard DTFE)
+    // or the full grid, and its box
     void   outputGridSize(size_t out[NO_DIM]) const;
     void   outputBox(Box &out) const;
+    size_t partLo[NO_DIM], partDims[NO_DIM];   // --partition-index: the partition's cells in the full grid ('region' is their box); 0 cells: no such run
     // --grid-window x0 x1 y0 y1 z0 z1 (output coordinates, Mpc; PS-DTFE only, the standard binary refuses it but carries the
     // members so the writers compile once): deposit, allocate and write ONLY the cells of the full '--grid' in this box. The
     // tessellation and normalization are the full run's, so a window run equals the full run's window cells (bit for bit for
@@ -430,7 +432,7 @@ struct User_options
     bool   TSC;           // true if to use TSC grid interpolation instead of DTFE
     bool   PCS;           // true if to use PCS grid interpolation instead of DTFE
     bool   SPH;           // true if to use SPH grid interpolation instead of DTFE
-    bool   Voronoi;       // true if to use Voronoi volume density with NGP grid assignment
+    bool   Voronoi;       // --voronoi: each grid cell the Voronoi density of the particle nearest to its centre (standard DTFE)
     bool   interlace;     // true if to use interlacing to reduce aliasing in density field
     int    SPH_neighbors; // keep track of the number of neighbors used for the SPH grid interpolation
     Real   MpcValue;      // the value of 1Mpc in input units
@@ -523,6 +525,8 @@ struct User_options
     void updateEntries(size_t const noTotalParticles,
                        bool userSampling);   // after reading input: update paddedBox/fullBoxOffset/fullBoxLength and error-check members
     void updatePadding(size_t const noParticles); // resolve the padding length (from particle count or box-relative input)
+    bool needsVelocities()   // whether an output takes the particles' velocities
+    { return uField.selectedVelocity() or aField.selectedVelocity() or transformToRedshiftSpaceOn or psServe or not psSamplePointsFile.empty(); }
 
 private:
     // the phases of readOptions(), in the order it calls them

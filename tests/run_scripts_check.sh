@@ -287,6 +287,27 @@ else
     echo "   SKIP  plane reuse/regeneration ('lamina plane' could not write a plane; is ./lamina built?)"
 fi
 
+# a real run of the slice pipeline: beside the slice's times, a grid of its run that is gone and other initial positions make
+# the snapshot stale; nothing else does
+WHOLE="${TMP}/pipe_whole"; WSD="${WHOLE}/SIM/snapdir_099"; mkdir -p "${WSD}"
+cp "${TMP}/NOIC/snapdir_099/combined_099.hdf5" "${WSD}/"; cp "${TMP}/HASIC/snapdir_099/combined_099.hdf5" "${WHOLE}/SIM/combined_ics.hdf5"
+whole() { env -u SUBSAMPLES VOIDS=0 KEEP_TESSELLATION=0 MPC_UNIT=1 NU=8 GRID_SIZE=16 SIMS=SIM LAMINA_DATA_ROOT="${WHOLE}" "$@" scripts/run_ps_pipeline.sh; }
+whole >"${TMP}/g_whole1.log" 2>&1 || true
+WSTATE=()   # what a dry run says of the snapshot, case after case
+says() { WSTATE+=("$(whole DRY_RUN=1 "$@" 2>&1 | grep '^-- snap 99' | sed -e 's/.*pts_den up to date (same settings).*/same/' -e 's/^-- snap 99: //')"); }
+says
+mv "${WSD}/ps_output.a_velShear" "${TMP}/shear.keep"; says; says FIELDS="density_a velocity_a"
+mv "${TMP}/shear.keep" "${WSD}/ps_output.a_velShear"
+ln "${WHOLE}/SIM/combined_ics.hdf5" "${TMP}/ics.keep"; cp "${TMP}/ics.keep" "${WHOLE}/SIM/combined_ics.hdf5.new"
+touch -t 202001010000 "${WHOLE}/SIM/combined_ics.hdf5.new"; mv "${WHOLE}/SIM/combined_ics.hdf5.new" "${WHOLE}/SIM/combined_ics.hdf5"; says
+mv "${WSD}/ps_output.manifest.json" "${TMP}/manifest.keep"; says            # (no record: by the times alone)
+touch -t 203001010000 "${WHOLE}/SIM/combined_ics.hdf5"; says
+mv "${TMP}/manifest.keep" "${WSD}/ps_output.manifest.json"; mv "${TMP}/ics.keep" "${WHOLE}/SIM/combined_ics.hdf5"; says
+other="combined_ics.hdf5 is not the one its grids were made from, recomputing"
+WANT=(same "ps_output.a_velShear is gone or cut short, recomputing" same "${other}" same "${other}" same)
+check_rc "$([ "$(printf '%s;' "${WSTATE[@]}")" = "$(printf '%s;' "${WANT[@]}")" ] && echo 0 || echo 1)" \
+      "the slice pipeline sees a grid that is gone and other initial positions, and keeps the snapshot otherwise (${WSTATE[*]})"
+
 echo ""
 echo "(H) run_dtfe.sh runs the standard binary with --exact by default (-e, LAMINA_EXACT_AVERAGE=1), --sampled for LAMINA_EXACT_AVERAGE=0 or a count alone."
 if [ -x "${DTFE_BIN}" ]; then
@@ -747,6 +768,9 @@ check_rc "$([ "$(grep -c 'the same (in what the file carries)' "${TMP}/i_fields_
       "... its positions, velocities and IDs the chunks' own, in each of the 4 chunks"
 check_rc "$(has01 "${TMP}/i_fields_verify_old.log" 'Done, with problems: not verified against its chunks: snapshot 099')" "... and the summary says so"
 touch -t 202601020304.05 "${OLDF}" "${TMP}/i_fields_stamp"
+cp "${OLDF}" "${DF}/OLD/combined_ics.hdf5"
+grids_of_old() { env "${COMMON_ENV[@]}" LAMINA_SIM=OLD KEEP_TESSELLATION=0 VOIDS=0 "${DRIVER}" -d "${DF}/OLD" -g 8 99; }
+rc_old=0; grids_of_old >"${TMP}/i_fields_grids.log" 2>&1 || rc_old=$?
 sum0="$(old_sum "${OLDF}")"; size0="$(wc -c < "${OLDF}" | tr -d ' ')"
 rc=0; merge_df OLD --add-fields >"${TMP}/i_fields_add.log" 2>&1 || rc=$?
 fields_df OLD >"${TMP}/i_fields_add.check" 2>&1
@@ -757,6 +781,9 @@ check_rc "$([ "$(old_sum "${OLDF}")" = "${sum0}" ] && [ "$(wc -c < "${OLDF}" | t
 check_rc "$([ ! "${OLDF}" -nt "${TMP}/i_fields_stamp" ] && [ ! "${TMP}/i_fields_stamp" -nt "${OLDF}" ] && echo 0 || echo 1)" \
       "... and it keeps its time stamp: no grid built from it looks out of date"
 check_rc "$(has01 "${TMP}/i_fields_add.log" 'keeps its time stamp')" "... which the tool says"
+rc=0; grids_of_old >"${TMP}/i_fields_grids2.log" 2>&1 || rc=$?
+check_rc "$([ "${rc_old}${rc}" = "00" ] && [ "$(has01 "${TMP}/i_fields_grids2.log" '^  Up to date: ps_output\.\*$')" = 0 ] && [ "$(lacks "${TMP}/i_fields_grids2.log" 'RUNNING:')" = 0 ] && echo 0 || echo 1)" \
+      "... and the driver finds the grids made from it up to date (${rc_old} ${rc})"
 check_rc "$([ "$(layout_df "${OLDF}")" = "ONE PIECE" ] && echo 0 || echo 1)" "... and its datasets, grown in pieces before, are in one piece now"
 rc=0; merge_df OLD --verify >"${TMP}/i_fields_verify_added.log" 2>&1 || rc=$?
 check_rc "$([ "${rc}" = "0" ] && echo 0 || echo 1)" "... --verify of it now: exit 0 (${rc})"
@@ -841,6 +868,49 @@ rc2=0; merge_df GAS --verify --delete-chunks >"${TMP}/i_fields_gas_verify.log" 2
 check_rc "$([ "${rc}" = "0" ] && [ "${rc2}" = "1" ] && [ "$(ls "${DF}"/GAS/snapdir_099/snap_099.*.hdf5 | wc -l | tr -d ' ')" = "4" ] && echo 0 || echo 1)" \
       "chunks whose header counts gas too: the merge works (${rc}); --verify --delete-chunks exit 1, NO chunk deleted (${rc2})"
 check_rc "$(has01 "${TMP}/i_fields_gas_verify.log" 'the chunks hold 5 particles of PartType0, which a merged snapshot does not carry')" "... the type the file lacks named"
+# ... and the merge itself keeps such chunks too, unless it is told to drop what it does not carry
+cp -R "${DF}/GAS" "${DF}/GAS2"
+rc=0; merge_df GAS --delete-chunks >"${TMP}/i_fields_gas_del.log" 2>&1 || rc=$?
+check_rc "$([ "${rc}" = "1" ] && [ "$(ls "${DF}"/GAS/snapdir_099/snap_099.*.hdf5 | wc -l | tr -d ' ')" = "4" ] && [ -f "${DF}/GAS/snapdir_099/combined_099.hdf5" ] && echo 0 || echo 1)" \
+      "a merge with --delete-chunks of chunks that hold gas: merged, exit 1, NO chunk deleted (${rc})"
+check_rc "$(has01 "${TMP}/i_fields_gas_del.log" 'the chunks hold 5 particles of PartType0, which a merged snapshot does not carry')" "... which it says"
+check_rc "$(has01 "${TMP}/i_fields_gas_del.log" 'Done, with problems: merged, its chunks not deleted: snapshot 099')" "... also in the summary"
+rc=0; merge_df GAS --verify --delete-chunks --drop-other-types >"${TMP}/i_fields_gas_drop.log" 2>&1 || rc=$?
+rc2=0; merge_df GAS2 --delete-chunks --drop-other-types >"${TMP}/i_fields_gas_drop2.log" 2>&1 || rc2=$?
+check_rc "$([ "${rc}${rc2}" = "00" ] && [ "$(ls "${DF}/GAS/snapdir_099" "${DF}/GAS2/snapdir_099" | grep -c '^snap_099')" = "0" ] && echo 0 || echo 1)" \
+      "--drop-other-types deletes them after a comparison (${rc}) and after a merge (${rc2})"
+rc=0; merge_df GAS2 --drop-other-types >"${TMP}/i_fields_gas_alone.log" 2>&1 || rc=$?
+check_rc "$([ "${rc}" = "2" ] && echo 0 || echo 1)" "... and is refused without --delete-chunks (${rc})"
+# merger trees: chunks without a count of their own. A gap in their numbers, or a merged file with more rows, stops the merge
+TR="${TMP}/TR"; mkdir -p "${TR}/Merger Trees"
+"${PY}" - "${TR}/Merger Trees" <<'PYEOF'
+import sys, h5py, numpy as np
+for c in range(4):
+    with h5py.File(f"{sys.argv[1]}/tree_extended.{c}.hdf5", "w") as f:
+        f["SubhaloID"] = np.arange(100 * c, 100 * (c + 1), dtype=np.int64)
+        f["SubhaloMass"] = np.ones(100, dtype=np.float32)
+PYEOF
+merge_tr() { ./lamina merge -d "${TR}" --trees "$@"; }
+tree_file="${TR}/Merger Trees/combined_tree_extended.hdf5"
+chunks_tr() { ls "${TR}/Merger Trees" | grep -c '^tree_extended'; }
+mkdir "${TMP}/tr_keep"; mv "${TR}/Merger Trees"/tree_extended.[02].hdf5 "${TMP}/tr_keep/"
+rc=0; merge_tr --delete-chunks >"${TMP}/i_tr_gap.log" 2>&1 || rc=$?
+check_rc "$([ "${rc}" = "1" ] && [ ! -e "${tree_file}" ] && [ "$(chunks_tr)" = "2" ] && echo 0 || echo 1)" \
+      "tree chunks 1 and 3 alone: exit 1, no merged file, no chunk deleted (${rc})"
+check_rc "$(has01 "${TMP}/i_tr_gap.log" 'tree chunk\(s\) 0, 2 missing: the last one there is 3')" "... the missing ones named"
+mv "${TMP}/tr_keep"/* "${TR}/Merger Trees/"
+rc=0; merge_tr >"${TMP}/i_tr_ok.log" 2>&1 || rc=$?
+check_rc "$([ "${rc}" = "0" ] && [ "$(has01 "${TMP}/i_tr_ok.log" 'Tree rows: 400/400 across 2 columns \(verified\)')" = 0 ] && echo 0 || echo 1)" "all four merge: 400 rows (${rc})"
+sum0="$(cksum < "${tree_file}")"
+mv "${TR}/Merger Trees"/tree_extended.[02].hdf5 "${TMP}/tr_keep/"
+rc=0; merge_tr --delete-chunks >"${TMP}/i_tr_gap2.log" 2>&1 || rc=$?
+check_rc "$([ "${rc}" = "1" ] && [ "$(cksum < "${tree_file}")" = "${sum0}" ] && [ "$(chunks_tr)" = "2" ] && echo 0 || echo 1)" \
+      "the same gap beside the merged file: exit 1, the file as it was, no chunk deleted (${rc})"
+mv "${TMP}/tr_keep"/tree_extended.0.hdf5 "${TR}/Merger Trees/"; rm "${TR}/Merger Trees/tree_extended.3.hdf5"
+rc=0; merge_tr --delete-chunks >"${TMP}/i_tr_few.log" 2>&1 || rc=$?
+check_rc "$([ "${rc}" = "1" ] && [ "$(cksum < "${tree_file}")" = "${sum0}" ] && [ "$(chunks_tr)" = "2" ] && echo 0 || echo 1)" \
+      "the first two chunks of four beside the merged file: exit 1, the file as it was, no chunk deleted (${rc})"
+check_rc "$(has01 "${TMP}/i_tr_few.log" 'holds 400 tree rows, the 2 chunk\(s\) 200')" "... the rows named"
 # group catalogues: the header's NumFiles, an empty chunk without Group/Subhalo groups, a missing chunk
 rc=0; merge_dl --groupcats --snaps 99 >"${TMP}/i_gc_ok.log" 2>&1 || rc=$?
 check_rc "$([ "${rc}" = "0" ] && [ -f "${DL}/groups_099/combined_fof_subhalo_tab_099.hdf5" ] && [ ! -e "${DL}/groups_099/combined_fof_subhalo_tab_099.hdf5.partial" ] && echo 0 || echo 1)" \
@@ -1813,6 +1883,13 @@ check_rc "$([ "$(cat "${SSD}/output.a_den")" = new ] && [ "$(cat "${SSD}/output.
          && [ ! -e "${SSD}/output.pts_den" ] && [ ! -e "${SSD}/output.a_velVort" ] && [ ! -e "${SSD}/output.runlog.failed" ] && echo 0 || echo 1)" \
       "... the files it wrote stay (renamed into place, or rewritten in place like .badGridPoints0), the run log is the new one; the settings sidecar and a checkpoint are not touched"
 check_rc "$(has01 "${TMP}/s_sup.log" '2 file\(s\) of an earlier run moved to .*output\.superseded/')" "... and the driver says so"
+s_seed                             # (beside it the sets 'output.v2', with a run log, and 'output.v3', grids alone)
+for f in v2.a_den v2.a_velVort v2.runlog v2.voids.h5 v3.a_den voids.h5; do echo old > "${SSD}/output.${f}"; done
+rc=$(sdrive run_dtfe.sh "${TMP}/s_supdot.log" FAKE_MODE=write)
+SUP="$(ls -d "${SSD}/output.superseded/"*/ 2>/dev/null | head -1)"
+check_rc "$([ "${rc}" = "0" ] && [ "$(ls "${SUP}" | tr '\n' ' ')" = "output.a_velVort output.pts_den output.runlog output.voids.h5 " ] \
+         && [ "$(cd "${SSD}" && ls -d output.v[23].* | tr '\n' ' ')" = "output.v2.a_den output.v2.a_velVort output.v2.runlog output.v2.voids.h5 output.v3.a_den " ] \
+         && echo 0 || echo 1)" "... and the files of another set whose prefix starts with 'output.' stay where they are (${rc}; moved: $(ls "${SUP}" 2>/dev/null | tr '\n' ' '))"
 s_seed
 echo '{"input_file": "/data/mine.hdf5", "grid": 8}' > "${SSD}/output.gui.json"; touch -t 202601010000 "${SSD}/output.gui.json"
 rc=$(sdrive run_dtfe.sh "${TMP}/s_supside.log" FAKE_MODE=write)

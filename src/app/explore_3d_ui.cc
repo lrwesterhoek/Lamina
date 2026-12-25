@@ -108,7 +108,7 @@ std::shared_ptr<Result3D> read_planes(const Request3D& q) {
     const view3d::V3 origin{L[0], L[1], L[2]}, cell{len[0] / n, len[1] / n, len[2] / n};
     const auto w = view3d::cell_window(q.lo, q.hi, origin, cell, n);
     r->lo = w.lo, r->hi = w.hi;
-    const double sigma = q.c.smooth_mpc > 0 ? q.c.smooth_mpc / cell[0] : 0.0;
+    const double sigma = o.smooth_cells(q.c.smooth_mpc);
     struct Raw {
         std::vector<double> vals;            // (w, h): vals[c * h + j]
         int64_t w = 0, h = 0, s = 1;
@@ -805,8 +805,13 @@ void View3DPanel::request() {
         std::tie(q->detail, q->note) = detail_for(*c->out, q->lo, q->hi);
         std::ostringstream k;
         k << c->out->root << "|" << c->field << "|" << family << "|" << c->component << "|" << c->log << "|" << q->lo[0] << "," << q->lo[1]
-          << "," << q->lo[2] << "|" << q->hi[0] << "," << q->hi[1] << "," << q->hi[2] << "|" << q->detail;
+          << "," << q->lo[2] << "|" << q->hi[0] << "," << q->hi[1] << "," << q->hi[2] << "|" << q->detail << "|";
+        const std::string view = k.str();
+        for (const auto& f : ex::source_files(*c->out, c->field, gradient))
+            k << ex::file_identity(f).value_or(f + ": gone") << "|";
         q->vkey = k.str();
+        if (tf_ && !ranges_.count(tf_->of) && res_ && res_->req.vkey != q->vkey && res_->req.vkey.rfind(view, 0) == 0)
+            tf_.reset();                 // the files are others now: their own range, unless one was set by hand
         if (res_ && res_->req.vkey == q->vkey && res_->prep) {      // the volume shown: recoloured only
             res_->req.c.cmap = c->cmap;
             res_->req.c.contours = c->contours;
@@ -1439,6 +1444,8 @@ bool View3DPanel::close_up(std::optional<int64_t> row) {
         const double half = std::min(kOneVoidReach * r, 0.5 * len[0]);
         for (size_t a = 0; a < 3; a++) lo[a] = cat.centres[K][a] - half, hi[a] = cat.centres[K][a] + half;
     }
+    if (!o.wraps())                                    // nothing lies beyond the box's faces
+        for (size_t a = 0; a < 3; a++) lo[a] = std::max(lo[a], L[a]), hi[a] = std::min(hi[a], L[a] + len[a]);
     if (!close_) box_index_ = index_;
     double small = cat.r_v[K];                         // the void's smallest radius: where its shells start
     if (vs->ellipsoids && cat.drawn.ok[K])

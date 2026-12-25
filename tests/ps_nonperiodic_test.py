@@ -43,6 +43,11 @@ CPU_TOL, GPU_TOL = 1e-5, 1e-4   # max |region - full| / peak (CPU: equal but for
 # up to 1% of peak, mass 0.99997.
 SPLIT_TOL = 1e-5
 
+# Part 4, --ps-vertex-mass: the mean density is the total mass over the Lagrangian volume of the kept tetrahedra (scipy's
+# Delaunay cells of the initial positions up to the alpha radius), so the grid holds that volume at density 1, and a cell inside
+# has the density of the whole periodic run times the ratio of the two means. A cut sphere and a cut cube.
+CUT_N, CUT_R, CUT_GRID, CUT_ALPHA, CUT_TOL = 24, 42.0, 20, 2.0, 1e-4
+
 
 from ps_test_helpers import run as _run
 
@@ -115,6 +120,7 @@ def main():
 
     fails += region_faces(binary)
     fails += partition_split(binary)
+    fails += vertex_mass_mean(binary)
 
     print("-" * 60)
     if fails:
@@ -123,7 +129,8 @@ def main():
             print("  - " + f)
         return 1
     print("RESULT: PASS  (non-periodic finite cloud conserves mass and covers its interior; a --box region "
-          "equals the same cells of a larger grid, faces included; a --partition split equals one triangulation)")
+          "equals the same cells of a larger grid, faces included; a --partition split equals one triangulation; "
+          "'--ps-vertex-mass' divides by the mean over the kept tetrahedra)")
     return 0
 
 
@@ -237,6 +244,73 @@ def partition_split(binary):
         fails.append(f"the whole-hull control split agrees to {worst_hull:.1e}: the check no longer sees the hull "
                      "slivers it guards against (test data changed?)")
     os.remove(snap)
+    return fails
+
+
+def vertex_mass_mean(binary):
+    """Part 4: the mean density of an open cloud with --ps-vertex-mass, in one piece, split, in a window and from the cache."""
+    import h5py
+    import shutil
+    from scipy.spatial import Delaunay
+    print(f"  --ps-vertex-mass, a sphere and a cube of half-width {CUT_R:g} cut from {CUT_N}^3 particles in a box of {BOX:g}")
+    snap, cut, base = (os.path.join(TMP, "ps_np_" + t) for t in ("whole.hdf5", "cut.hdf5", "vm"))
+    cache = os.path.join(TMP, "vm_cache")
+    run([sys.executable, os.path.join(HERE, "generate_ps_test_data.py"), "--out", snap, "--n", str(CUT_N), "--box", str(BOX),
+         "--crossed-waves", "--amplitude-factor", "0.6", "--jitter-frac", "0.3", "--seed", str(SEED)])
+    common = ["--input-format", "105", "--mpc-unit", "1", "--verbose", "1", "--exact", "--ps-vertex-mass", "--grid", str(CUT_GRID),
+              "--field", "density_a", "velocity_a"]
+    grid = lambda root: np.fromfile(root + ".a_den", dtype=REAL).astype(np.float64)
+    run([binary, snap, base, "--periodic"] + common, log=log_of(base, "whole"))
+    whole = grid(base).reshape((CUT_GRID,) * 3)
+    fails = []
+    for shape in ("sphere", "cube"):
+        with h5py.File(snap) as f, h5py.File(cut, "w") as g:
+            q = f["PartType1/InitialCoordinates"][:].astype(np.float64)
+            inside = np.linalg.norm(q - BOX / 2, axis=1) < CUT_R if shape == "sphere" else (np.abs(q - BOX / 2) < CUT_R).all(axis=1)
+            for k, v in f["Header"].attrs.items():
+                g.require_group("Header").attrs[k] = v if not k.startswith("NumPart") else np.array([0, inside.sum(), 0, 0, 0, 0], v.dtype)
+            for k, v in f["PartType1"].items():
+                g["PartType1/" + k] = v[:][inside]
+        q = q[inside]
+        t = q[Delaunay(q).simplices]
+        e = t[:, 1:] - t[:, :1]
+        det = np.abs(np.linalg.det(e))
+        cross = sum((e[:, i] ** 2).sum(1)[:, None] * np.cross(e[:, (i + 1) % 3], e[:, (i + 2) % 3]) for i in range(3))
+        spacing = (np.ptp(q, axis=0).prod() / len(q)) ** (1 / 3)
+        kept = np.linalg.norm(cross, axis=1) <= CUT_ALPHA * spacing * 2.0 * det
+        volume = det[kept].sum() / 6.0
+        want = volume / BOX ** 3 * CUT_N ** 3 / len(q)
+        box = ["--box"] + ["0", str(BOX)] * 3 + ["--ps-alpha-shape", str(CUT_ALPHA)]
+        shutil.rmtree(cache, ignore_errors=True)
+        os.makedirs(cache)
+        one = None
+        for name, extra in (("one piece", []), ("split 2x2x2", ["--partition", "2", "2", "2"]),
+                            ("window", ["--grid-window", "30", "70", "30", "70", "30", "70"]),
+                            ("cache written", ["--tessellation-cache", cache]), ("cache read", ["--tessellation-cache", cache])):
+            log = log_of(base, shape + " " + name)
+            run([binary, cut, base] + common + box + extra, log=log)
+            d = grid(base)
+            if one is None:
+                one = d.reshape((CUT_GRID,) * 3)
+                inner = one[8:12, 8:12, 8:12] / whole[8:12, 8:12, 8:12]
+                filled = one.mean() * BOX ** 3 / volume
+                print(f"    {shape:6s} the grid's mass over the kept volume = {filled:.6f}; inside / whole periodic run = {inner.min():.4f} "
+                      f"to {inner.max():.4f}, the ratio of the means = {want:.4f}")
+                if abs(filled - 1.0) > CUT_TOL:
+                    fails.append(f"{shape}, --ps-vertex-mass: the grid holds {filled:.4f} times the mean density over the kept volume")
+                if np.abs(inner / want - 1.0).max() > 1e-3:
+                    fails.append(f"{shape}, --ps-vertex-mass: inside {inner.min():.4f} to {inner.max():.4f} of the whole run, not {want:.4f}")
+                if "Lagrangian volume of the tetrahedra" not in open(log).read():
+                    fails.append(f"{shape}, --ps-vertex-mass: the log does not name the mean density")
+                continue
+            ref = one[6:14, 6:14, 6:14].ravel() if name == "window" else one.ravel()
+            off = np.abs(d - ref).max() / one.max() if d.size == ref.size else np.inf
+            if off > SPLIT_TOL:
+                fails.append(f"{shape}, --ps-vertex-mass, {name}: {off:.1e} of the peak off the run in one piece")
+    for fn in os.listdir(TMP):
+        if fn.startswith("ps_np_vm.") or fn in ("ps_np_whole.hdf5", "ps_np_cut.hdf5"):
+            os.remove(os.path.join(TMP, fn))
+    shutil.rmtree(cache, ignore_errors=True)
     return fails
 
 

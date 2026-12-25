@@ -119,7 +119,7 @@ DTFE_State DTFE_setup(vector<Particle_data> *allParticles,
 {
     DTFE_State state;
 
-    if ( userOptions.poisson!=0 )
+    if ( userOptions.poisson!=0 and allParticles->empty() )      // (the program's readInputData has made them)
         randomParticles( allParticles, &userOptions );
 
     // optionally replace the data with a random subsample of it
@@ -467,6 +467,11 @@ DTFE_State DTFE_setup(vector<Particle_data> *allParticles,
         optimalPartitionSplit( *particlePointer, state.options, state.options.partition, &subgridList, &subgridCoords );
         copySubgridInformation( &state.options, subgridList, subgridCoords );
         userOptions.region = state.options.region;
+        for (int d=0; d<NO_DIM; ++d)            // the cells the output files hold (User_options::outputGridSize)
+        {
+            userOptions.partLo[d] = subgridList[userOptions.partNo][2*d];
+            userOptions.partDims[d] = state.options.gridSize[d];
+        }
 
         state.options.paddedBox = state.options.region;
         state.options.paddedBox.addPadding( state.options.paddingLength );

@@ -98,3 +98,30 @@ void gadgetHeaderDefaults(Gadget_header *gadgetHeader,
     if ( userOptions->scaleFactor < Real(0.) && gadgetHeader->time > 0. )      // Gadget 'time' for snapshots
         userOptions->scaleFactor = Real(gadgetHeader->time);
 }
+
+
+// Ends the run on a file that was given by its own name and is one of a snapshot in several: its header counts more particles,
+// of the kinds that are read, than it holds. (A file merged from the parts may still give their number, but it holds every
+// particle; a header without totals gives zeros.)
+void refuseSnapshotPart(std::string const &file, int const numFiles, double const here[6], double const all[6],
+                        User_options const &userOptions)
+{
+    double have = 0., of = 0.;
+    for (int i=0; i<6; ++i)
+        if ( userOptions.readParticleSpecies[i] )
+        {
+            have += here[i];
+            of += std::max( here[i], all[i] );
+        }
+    if ( numFiles <= 1 or not ( have < of ) ) return;
+    // the name that stands for them all: '%i' ('%03i' for a number filled up with zeros) in place of the last number
+    size_t end = file.size();
+    for (std::string const ext : { ".hdf5", ".h5", ".hdf" })
+        if ( end == file.size() and end > ext.size() and file.compare( end - ext.size(), ext.size(), ext ) == 0 ) end -= ext.size();
+    size_t at = end;
+    while ( at > 0 and file[at-1] >= '0' and file[at-1] <= '9' ) --at;
+    std::string const number = end - at > 1 and file[at] == '0' ? "%0" + std::to_string( end - at ) + "i" : "%i";
+    throwError( "'" + file + "' is one of a snapshot's " + std::to_string( numFiles ) + " files: it holds " + std::to_string( (long long)have )
+                + " of the " + std::to_string( (long long)of ) + " particles. Give the name with '%i' for the file's number"
+                + ( at < end ? ", '" + file.substr( 0, at ) + number + file.substr( end ) + "'" : "" ) + ", and all of them are read." );
+}

@@ -128,17 +128,88 @@ std::string joined(const std::vector<std::string>& v) {
     return s;
 }
 
-void write_settings(const runs::Run& r, int own, const std::string& root, const std::vector<std::string>& options) {
+// what a snapshot's grids are made from: the settings beside them, with the size and time of the snapshot's file
+json::object settings_of(const runs::Run& r, int own, const std::vector<std::string>& options) {
     // (the options as given to PS-DTFE: a window already in Mpc)
     json::object s = runs::grid_settings(r, own, options);
     if (json::value* w = s.if_contains("window"); w && r.h > 0)
         for (auto& v : w->as_array()) v = v.to_number<double>() * r.h;
-    write_text_atomic(root + ".gui.json", py_json_dumps(s, 1) + "\n");
+    if (const FileStamp f = file_stamp(runs::snapshot_file(r, own)); f.ok()) s["input_size"] = f.size, s["input_mtime_ns"] = f.mtime_ns;
+    return s;
 }
 
-bool grids_there(const std::string& root) {
+void write_settings(const std::string& root, const json::object& s) { write_text_atomic(root + ".gui.json", py_json_dumps(s, 1) + "\n"); }
+
+// the density grid at 'root', '' without one
+std::string grid_there(const std::string& root) {
     std::error_code ec;
-    return fs::is_regular_file(root + ".a_den", ec) || fs::is_regular_file(root + ".den", ec);
+    for (const char* tail : {".a_den", ".den"})
+        if (fs::is_regular_file(root + tail, ec)) return root + tail;
+    return "";
+}
+
+// How the grids at 'root' differ from those that 'now' (settings_of) asks for, by the settings beside them
+struct Difference {
+    std::string snapshot;       // they are of another snapshot: why
+    std::string options;        // of this one, made with other options: which
+    std::string unknown;        // nothing says whether they are of this one: why
+};
+Difference difference(const std::string& root, const json::object& now) {
+    Difference d;
+    const auto side = read_json_file(root + ".gui.json");
+    if (!side || !side->is_object()) {
+        d.unknown = "no settings beside them say what they were made from";
+        return d;
+    }
+    const json::object& had = side->as_object();
+    auto number = [](const json::object& o, const char* k) -> std::optional<double> {
+        const json::value* v = o.if_contains(k);
+        return v && v->is_number() ? std::optional<double>(v->to_number<double>()) : std::nullopt;
+    };
+    auto stamp = [](const json::object& o, const char* k) {
+        const json::value* v = o.if_contains(k);
+        return v && v->is_int64() ? v->as_int64() : int64_t(0);
+    };
+    const auto z0 = number(had, "redshift"), z1 = number(now, "redshift");
+    const int64_t size0 = stamp(had, "input_size"), time0 = stamp(had, "input_mtime_ns"), time1 = stamp(now, "input_mtime_ns");
+    const bool newer = time1 > file_stamp(grid_there(root)).mtime_ns;
+    const json::value* file = had.if_contains("input_file");
+    const bool same_path = file && file->is_string() && canonical_path(json_str(*file)) == canonical_path(json_str(now.at("input_file")));
+    if (z0 && z1 && std::abs(*z0 - *z1) > 1e-4 * (1 + *z1))
+        d.snapshot = "of z = " + fmt_g(*z0, 4) + ", the snapshot is of z = " + fmt_g(*z1, 4);
+    else if (size0 && size0 != stamp(now, "input_size")) d.snapshot = "of a snapshot file of another size";
+    else if (time0 ? time0 != time1 : newer) {
+        // (a run that was copied may have new dates and another path: its grids are kept)
+        if (same_path && newer) d.snapshot = "older than the snapshot";
+        else d.unknown = newer ? "the snapshot is newer than they are" : "the snapshot has another date than when they were made";
+    }
+    if (!d.snapshot.empty()) return d;
+
+    auto text = [](const json::object& o, const char* k, const char* none) {
+        const json::value* v = o.if_contains(k);
+        std::string s;
+        if (v && v->is_array())
+            for (const auto& x : v->as_array()) s += (s.empty() ? "" : " ") + (x.is_number() ? fmt_g(x.to_number<double>(), 6) : "?");
+        else if (v && v->is_number()) s = fmt_g(v->to_number<double>(), 9);
+        else if (v && v->is_string()) s = json_str(*v);
+        else if (v && v->is_bool() && v->as_bool()) s = "yes";
+        return s.empty() ? std::string(none) : s;
+    };
+    auto compare = [&](const char* key, const char* option, const char* none) {     // (none: what a run without the option takes)
+        const std::string a = text(had, key, none), b = text(now, key, none);
+        if (!a.empty() && !b.empty() && a != b)
+            d.options += (d.options.empty() ? "" : ", ") + std::string(option) + " " + a + " and not " + b;
+        return a == b;
+    };
+    compare("grid", "--grid", "");
+    compare("window", "--grid-window", "none");
+    const std::string cells = text(now, "elements", "delaunay");
+    if (compare("elements", "--ps-elements", "delaunay") && cells != "delaunay") {
+        if (cells != "smooth") compare("subdivide", "--ps-subdivide", "2");
+        compare("smooth_sites", "--ps-smooth-sites", "");
+        compare("starts_as_given", "--ps-starts-as-given", "no");
+    }
+    return d;
 }
 
 int complain(const char* mode, const std::string& what) {
@@ -239,7 +310,7 @@ int run_runs_place(int argc, char** argv) {
         if (!a.dry) fs::create_directories(dir);
         if (a.settings && !a.dry) {
             const int own = std::stoi(name.substr(9));
-            write_settings(*run, own, root, options_of(*run, a.rest));
+            write_settings(root, settings_of(*run, own, options_of(*run, a.rest)));
         }
         std::cout << root << std::endl;
         return 0;
@@ -270,13 +341,32 @@ int run_runs_grids(int argc, char** argv) {
         if (const std::string found = which(ps); !found.empty()) ps = found;     // (Windows: PS-DTFE.exe)
         else if (!a.dry) return complain("grids", "no PS-DTFE program at " + ps + " (make PS-DTFE)");
         const std::vector<std::string> options = options_of(*run, a.rest);
+        auto root_of = [&](int own) { return runs::snapdir(*run, own) + "/" + a.name; };
+        // before any is made: grids of the snapshots as they are now, but made with other options, are the user's to keep or not
+        std::string other;
+        int others = 0;
+        for (const int own : todo)
+            if (const std::string root = root_of(own); !a.force && !grid_there(root).empty())
+                if (const std::string how = difference(root, settings_of(*run, own, options)).options; !how.empty() && !others++)
+                    other = root + " was made with " + how;
+        if (others)
+            return complain("grids", other + (others > 1 ? " (and " + std::to_string(others - 1) + " more)" : "") +
+                                         ": give the options of the grids there, --name for a second set of grids, or --force to make them again");
         int failed = 0;
         for (const int own : todo) {
-            const std::string root = runs::snapdir(*run, own) + "/" + a.name, file = runs::snapshot_file(*run, own);
+            const std::string root = root_of(own), file = runs::snapshot_file(*run, own);
             const std::string what = file_name(file);
-            if (grids_there(root) && !a.force) {
-                std::cout << what << ": grids there, skipped (" << root << ")" << std::endl;
-                continue;
+            const json::object settings = settings_of(*run, own, options);
+            const bool there = !grid_there(root).empty();
+            if (there && !a.force) {
+                const Difference d = difference(root, settings);
+                if (d.snapshot.empty()) {
+                    std::cout << what << ": grids there, skipped (" << root << ")"
+                              << (d.unknown.empty() ? "" : ". Not known to be this snapshot's: " + d.unknown + " (--force makes them again)")
+                              << std::endl;
+                    continue;
+                }
+                std::cout << what << ": the grids there are " << d.snapshot << ": made again" << std::endl;
             }
             std::vector<std::string> cmd = {ps, file, root};
             cmd.insert(cmd.end(), options.begin(), options.end());
@@ -300,8 +390,10 @@ int run_runs_grids(int argc, char** argv) {
                 rc = c.wait();
             }
             runlog::finish_runlog(log, rc);
-            if (rc == 0) write_settings(*run, own, root, options);
-            else failed++;
+            if (rc == 0) {
+                write_settings(root, settings);
+                if (there) supersede_earlier_run(root);       // (the void catalogues and mean-field grids of the grids before)
+            } else failed++;
         }
         if (failed) std::cerr << "lamina runs grids: " << failed << " snapshot(s) failed, see their .runlog.failed" << std::endl;
         return failed ? 1 : 0;

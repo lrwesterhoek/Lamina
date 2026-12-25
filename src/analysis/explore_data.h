@@ -44,6 +44,8 @@ std::string component_suffix(const std::string& component);
 bool is_class_part(const std::string& component);
 double class_part(double flags, const std::string& component);
 std::string class_cmap(const std::string& component, int dim);   // its colours (named_colours); "" for any other component
+// a cell of 'fold_class' or 'nexus_class' holds the number of a class: shown as stored, never averaged or smoothed
+bool is_class_field(const std::string& name);
 std::string class_words(double value, const std::string& component, int dim);   // "axes collapsed: 2 (filament)"
 std::string colourbar_label(const std::string& label, const std::string& field, const std::string& component, bool log);
 inline constexpr const char* kPsPrefix = "ps_output";
@@ -93,6 +95,10 @@ public:
     int ncomp(const std::string& name) const;
     std::vector<double> lo() const;                       // three entries
     std::vector<double> length() const;                   // three entries (a 2D grid's z: 0; no box: cell units)
+    double cell(int axis, int64_t m = 0) const;           // a cell's side along an axis, of 'm' cells a side (0: its own)
+    bool equal_sides() const;
+    // a smoothing's Gaussian width in cells ('m' a side, 0: its own); none (0) in a box with unequal sides
+    double smooth_cells(double mpc, int64_t m = 0) const;
     bool is_ps() const;                                   // PS-DTFE's grids (else standard DTFE's)
     std::string estimator_label() const;                  // 'PS-DTFE' | 'DTFE'
     std::string type_label() const;
@@ -100,9 +106,15 @@ public:
     // the grid is a whole periodic box (the sidecar's 'periodic', default yes, and no 'window'): its planes wrap at
     // their edges (smoothing, contours); else they end there (smoothing mirrors)
     bool wraps() const;
+    // the first of the k cells centred on the grid's cell 'index' along an axis, on a grid of 'm' cells a side (0: its
+    // own): where the planes wrap it may lie before cell 0 or the last run past the end, elsewhere they are moved inside
+    int64_t slab_first(int64_t index, int64_t k, int64_t m = 0) const;
     bool face_gradient() const;
     std::string elements() const;                         // '--ps-elements' of its run ('' = the Delaunay tetrahedra)
     std::string gradient_family(const std::string& name, const std::string& gradient = "stored") const;
+    // the PS derivatives a comparison with 'b' takes on both sides: 'gradient' where it is the same quantity in both,
+    // else the mean field where both can give it (else 'gradient': compared_label names each side's)
+    std::string shared_gradient(const OutputSet& b, const std::string& name, const std::string& gradient) const;
     bool from_velocity(const std::string& name, const std::string& gradient = "stored") const;
     // the mean-field grid of 'name' the pipeline ('lamina meanfield') wrote for this velocity grid, when it did (its
     // stamp vouches for it and the file has the grid's size); empty otherwise
@@ -130,6 +142,11 @@ private:
     mutable std::optional<std::vector<std::pair<std::string, int>>> derived_;
     mutable std::optional<bool> face_;
 };
+
+// the label of what a comparison of 'a' with 'b' shows, with each side's definition where the two differ
+std::string compared_label(const OutputSet& a, const OutputSet& b, const std::string& name, const std::string& gradient);
+// the side of the simulation's whole box (Mpc), also of an output of a part of it
+double simulation_box(const OutputSet& o);
 
 std::optional<json::object> sidecar(const std::string& root);               // '<root>.gui.json'
 // A snapshot header attribute's first value (nullopt: unreadable or absent)

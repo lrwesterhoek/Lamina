@@ -692,7 +692,8 @@ int run_phase_halos(int argc, char** argv) {
         std::vector<int64_t> ac_count(NG, 0), ac_no_boundary(NG, 0), hsub(nh, -1);
         std::vector<int8_t> gbin(nh, -1);
         std::vector<double> gamma_dyn(nh, kNan), gamma_dlna(nh, kNan), m200m_msun(nh, kNan), nu200m(nh, kNan),
-            nu_bins(NG, kNan), d20_bins(NG, kNan), d20_grid(61, kNan), d20_mean_grid(61, kNan), more_mean_grid(61, kNan);
+            nu_bins(NG, kNan), r200m_bins(NG, kNan), d20_bins(NG, kNan), d20_grid(61, kNan), d20_mean_grid(61, kNan),
+            more_mean_grid(61, kNan);
         double spearman = kNan, omega_m_z = kNan, dlna_dyn = kNan, t_cross = kNan, nu_all = kNan;
         int64_t n_spearman = 0, no_branch = 0;
         std::string cosmo_source, accretion_note, gamma_mass_used = gamma_mass;
@@ -750,6 +751,11 @@ int run_phase_halos(int argc, char** argv) {
                     gbin[q] = int8_t(std::upper_bound(gamma_edges.begin(), gamma_edges.end(), gamma[q]) - gamma_edges.begin());
             }
             nu200m = peak_heights(m200m_msun, z0, cosmo);
+            // R200m in the profiles' R200 (both comoving; 200 times the mean matter density), for the fits, which are in R200m
+            const double m_mean = 200.0 * 4.0 / 3.0 * M_PI * cosmo.omega_m * 2.77536627e11 * cosmo.h * cosmo.h;  // Msun / Mpc^3
+            std::vector<float> r200m(nh, std::nanf(""));
+            for (size_t q = 0; q < nh; q++)
+                if (m200m_msun[q] > 0 && r200[q] > 0) r200m[q] = float(std::cbrt(m200m_msun[q] / m_mean) / r200[q]);
             for (size_t g = 0; g < NG; g++) {
                 std::vector<size_t> mem;
                 for (size_t q = 0; q < nh; q++)
@@ -761,6 +767,7 @@ int run_phase_halos(int argc, char** argv) {
                 ac_gamma[g] = finite_median(gv, 1, 0, mem);
                 std::vector<float> nv(nu200m.begin(), nu200m.end());
                 nu_bins[g] = finite_median(nv, 1, 0, mem);
+                r200m_bins[g] = finite_median(r200m, 1, 0, mem);
                 if (int64_t(mem.size()) < min_count) continue;
                 stack(mem, &ac_mean[g * nx * 3], &ac_multi[g * nx * 3], &ac_boundary[g * 3]);
             }
@@ -1406,6 +1413,7 @@ int run_phase_halos(int argc, char** argv) {
             tw.f64("halo_m200m_msun", m200m_msun);
             tw.f64("halo_nu200m", nu200m);
             tw.f64("gamma_stack_nu200m", nu_bins);
+            tw.f64("gamma_stack_r200m", r200m_bins);
             tw.f64("diemer20_p75_at_median", d20_bins);
             tw.f64("diemer20_p75_rsp_r200m", d20_grid);
             tw.f64("diemer20_mean_rsp_r200m", d20_mean_grid);

@@ -267,6 +267,8 @@ json::object DataSpec::to_dict() const {
             {"delete_chunks", delete_chunks}};
 }
 
+static bool dark_run(const std::string& sim) { return sim.size() >= 5 && sim.compare(sim.size() - 5, 5, "-Dark") == 0; }
+
 DataSpec::Todo DataSpec::todo() const {
     Todo t;
     const std::string sp = sim_path();
@@ -317,12 +319,14 @@ std::vector<Step> DataSpec::steps() const {
     const std::vector<std::string> merge = {places().repo + "/lamina", "merge", "-d", sim_path()};
     const std::vector<std::string> tail = delete_chunks ? std::vector<std::string>{"--delete-chunks"}
                                                         : std::vector<std::string>{};
+    std::vector<std::string> snap_tail = tail;                  // (the gas and stars go too: problems() says so)
+    if (delete_chunks && !dark_run(sim)) snap_tail.push_back("--drop-other-types");
     auto after = [&](const char* k) {
         const auto it = have.find(k);
         return it == have.end() ? std::string() : it->second;
     };
     if (merge_snapshots && !snaps.empty())
-        out.push_back(Step{"merge snapshots " + joined(snaps, " "), with(with(with(merge, {"--snaps"}), snaps), tail),
+        out.push_back(Step{"merge snapshots " + joined(snaps, " "), with(with(with(merge, {"--snaps"}), snaps), snap_tail),
                            Env{}, "", after("snapshots")});
     if (merge_groupcats && !gcs.empty())
         out.push_back(Step{"merge group catalogues " + joined(gcs, " "),
@@ -378,7 +382,7 @@ Problems DataSpec::problems() const {
     const Todo t = todo();
     if (steps().empty()) return {{"error", "Everything ticked is there already"}};
     const auto sims = tng_simulations();
-    const bool dark = sim.size() >= 5 && sim.compare(sim.size() - 5, 5, "-Dark") == 0;
+    const bool dark = dark_run(sim);
     if (t.fetches() && sim.rfind("Quijote-", 0) == 0) {
         out.emplace_back("error", "Quijote boxes come through Globus: use Quijote box… above");
     } else if (t.fetches()) {

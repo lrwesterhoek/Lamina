@@ -1123,15 +1123,7 @@ struct Driver {
         const size_t k = root.rfind('/');
         const std::string dir = k == std::string::npos ? "." : (k == 0 ? "/" : root.substr(0, k));
         const std::string base = k == std::string::npos ? root : root.substr(k + 1);
-        std::vector<std::string> names;
-        if (DIR* d = opendir(dir.c_str())) {
-            while (dirent* e = readdir(d)) {
-                const std::string n = e->d_name;
-                if (n.size() > base.size() && n.compare(0, base.size() + 1, base + ".") == 0 && !(n[0] == '.' && base[0] != '.'))
-                    names.push_back(n);
-            }
-            closedir(d);
-        }
+        std::vector<std::string> names = runlog::set_files(dir, base);
         std::sort(names.begin(), names.end(), [](const std::string& a, const std::string& b) {
             return std::strcoll(a.c_str(), b.c_str()) < 0;
         });
@@ -2624,6 +2616,43 @@ struct Pipeline {
         return ok;
     }
 
+    // changed_since: what the times of a snapshot's point values do not say, from the record of its run: a file of it that
+    // 'want' (the planned command; '' unknown) makes too is gone, that run would come out otherwise now, or the initial
+    // positions are others. '' when none. Without a record the initial positions count by their time (a snapshot that
+    // holds its own needs none).
+    std::string changed_since(const std::string& root, const std::string& snapshot, const std::string& simdir, const std::string& want,
+                              bool vel_grad) const {
+        const auto run = manifest_section(root, "run");
+        const json::value* files = run ? run->if_contains("files") : nullptr;
+        std::string fields;
+        for (const auto& l : split_lines(run_settings(want)))
+            if (l.rfind("--field ", 0) == 0) fields = l.substr(7) + " ";
+        const auto asked = [&](const std::string& sfx) {
+            for (const auto& r : fieldtable::kRows)
+                if (const bool a = sfx == std::string("a_") + r.suffix; (a || sfx == r.suffix) && *r.word && !fields.empty())
+                    return fields.find(" " + std::string(r.word) + (a ? "_a " : " ")) != std::string::npos;
+            return sfx != "pts_velGrad" || vel_grad;
+        };
+        if (files && files->is_object())
+            for (const auto& kv : files->as_object())
+                if (const std::string sfx(kv.key()); asked(sfx) && file_stamp(root + "." + sfx).size != json_int(kv.value().at("size")))
+                    return base_name(root) + "." + sfx + " is gone or cut short";
+        std::string why;
+        if (recorded_run_differs(root, d.repo + "/PS-DTFE" + (env("LAMINA_PRECISION") == "double" ? "-double" : ""), asked, why)) return why;
+        const char* lag = std::getenv("PS_LAGRANGIAN_INPUT");
+        const std::string ics = lag ? std::string(lag) : simdir + "/combined_ics.hdf5";
+        if (!is_file(ics) || has_initial_coords(snapshot) == "yes") return "";
+        const FileStamp now = file_stamp(ics);
+        bool same = newer_than(root + ".pts_den", ics);
+        if (const json::value* in = run ? run->if_contains("inputs") : nullptr; in && in->is_object())
+            for (const auto& kv : in->as_object())
+                if (const json::object* o = kv.value().if_object();
+                    base_name(std::string(kv.key())) == base_name(ics) && o && o->contains("size") && o->contains("mtime_ns"))
+                    same = json_int(o->at("size")) == now.size &&     // (a copy on another disk may have whole seconds)
+                           std::llabs(json_int(o->at("mtime_ns")) - now.mtime_ns) < 2000000000;
+        return same ? "" : base_name(ics) + " is not the one its grids were made from";
+    }
+
     int main(const std::vector<std::string>& a) {
         const std::string first = a.empty() ? "" : a[0];
         if (first == "-h" || first == "--help") {
@@ -2889,6 +2918,11 @@ struct Pipeline {
                 }
                 const std::string rl = sd + "/" + PREFIX + ".runlog";
                 const std::string want = planned_for(pad3(n));
+                if (const std::string why = changed_since(sd + "/" + PREFIX, cf, simdir, want, PTS_VEL_GRAD == "1"); !why.empty()) {
+                    say("-- snap " + ns + ": " + why + ", recomputing");
+                    compute.push_back(ns);
+                    continue;
+                }
                 if (!is_file(rl)) {
                     say("-- snap " + ns + ": " + PREFIX + ".pts_den up to date by file times (no " + PREFIX +
                         ".runlog), skipping compute");
@@ -2991,9 +3025,8 @@ void describe_own_run(const std::string& root) {
         d["lagrangian"] = "separate";
         d["lagrangian_file"] = std::filesystem::absolute(file).generic_string();
     }
-    std::string twins;
-    for (const auto& t : after("--ps-stream-twins")) twins += (twins.empty() ? "" : " ") + t;
-    d["stream_twins"] = !twins.empty() ? twins : rec.has("--ps-no-stream-average") ? "" : "all";
+    d["stream_twins"] = rec.stream_twins();
+    d["density_weighted"] = rec.density_weighted();
     d["dim"] = rec.dim();
     d["periodic"] = std::find(w.begin(), w.end(), "--periodic") != w.end();
     if (const auto v = numbers("--input-format"); v.size() == 1) d["input_type"] = int64_t(v[0].as_double());
@@ -3023,6 +3056,8 @@ void describe_own_run(const std::string& root) {
         std::cerr << "Warning: " << root << ".gui.json not written: " << e.what() << std::endl;
     }
 }
+
+void supersede_earlier_run(const std::string& root) { Driver().supersede_earlier(root); }
 
 // the steps after a good run of the program itself (an own file: CustomSpec::steps), with the drivers' knobs
 int run_after(const std::string& repo, const std::vector<std::string>& a) {

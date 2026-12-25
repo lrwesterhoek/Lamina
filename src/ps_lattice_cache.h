@@ -130,6 +130,7 @@ inline bool readHeader(User_options const &u, std::string const &file, Header &h
         else if ( name == "averageDensityExact" ) h.averageDensityExact = std::strtod( val.c_str(), nullptr );
     }
     if ( got != 255 or h.N == 0 or not ( h.averageDensity > 0. ) or not ( h.unit > 0. ) ) return false;
+    for (int d = 0; d < 3; ++d) if ( h.f0[d] < -0.25 ) return false;      // sites numbered from another cut (dtfe/ps_lattice_run.cc)
     std::streamoff const at = f.tellg();
     if ( at <= 0 ) return false;
     h.offset = size_t( at );

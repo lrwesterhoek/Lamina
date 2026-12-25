@@ -55,6 +55,9 @@ std::optional<std::pair<int, std::string>> capture(const std::vector<std::string
 // ---- files of a run going, names, durations, progress
 bool is_run_file(const std::string& name);
 std::string log_prefix(const std::string& name);               // 'ps_output.runlog.failed' -> 'ps_output'
+// The names '<prefix>.*' in a folder that are this output's: not those of a longer prefix ('ps_output.v2' beside
+// 'ps_output') that has a run log, a manifest or grids of its own
+std::vector<std::string> set_files(const std::string& dir, const std::string& prefix);
 std::optional<double> parse_duration(std::string_view text);   // '1h 2m 3s' -> seconds
 std::string format_duration(std::optional<double> seconds);    // '1 h 05 min' / '3 min 07 s' / '12 s' / '—'
 // A time (s since the epoch) in local time, as datetime.fromtimestamp(t).strftime(fmt) writes it.
@@ -119,6 +122,8 @@ struct RunRecord {
     bool gpu() const;
     bool sliced() const;
     std::vector<std::string> fields() const;
+    std::string stream_twins() const;      // PS_STREAM_TWINS's words of the run ('': none; 'all': neither flag given)
+    std::string density_weighted() const;  // PS_DENSITY_WEIGHTED's, from the fields
     std::string merge() const;
     std::string run_mode() const;
     std::string method() const;            // method_text of its command

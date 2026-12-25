@@ -216,6 +216,11 @@ def t_words():
                           "stop": 0.0, "raw": 1.0, "cmap": cmap}])[0]
         no.append(f"{field}, {cmap}{', compared' if compare else ''}: {g['why_not']}")
     words.say("a map without lines: why", no)
+    # a field of classes has none either: the numbers name classes
+    for field in ("caustic_class", "fold_class", "nexus_class"):
+        g = lamina_view([{"op": "level_plan", "field": field, "lo": 0.0, "hi": 3.0, "log": False, "compare": False, "detail": 0,
+                          "stop": 0.0, "raw": 1.0, "cmap": "viridis"}])[0]
+        assert g["why_not"] == no[1].split(": ", 1)[1], (field, g["why_not"], no[1])
 
 
 def t_saddles():

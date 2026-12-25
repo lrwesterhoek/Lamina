@@ -46,6 +46,7 @@ inline bool snapshotSegments(std::string const &name, User_options const &u, Gad
     std::string const file0 = single ? name : h.filename( name, 0 );
     if ( H5Fis_hdf5( file0.c_str() ) <= 0 ) return false;
     HDF5_readGadgetHeader( file0, &first );
+    if ( single and name == u.inputFilename ) HDF5_refuseSnapshotPart( name, u );   // (initial positions: their count must be the snapshot's)
     int const nf = single ? 1 : first.num_files;
     for (int i = 0; i < nf; ++i)
     {

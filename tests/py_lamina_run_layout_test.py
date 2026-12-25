@@ -6,15 +6,18 @@ on a made-up data folder with every kind of run in it, new and old places, and o
   * the numbers: a run's outputs as TNG's snapshots at their redshifts, past z = 0 on from 100; outputs that match none
     keep the run's own numbers.
   * lamina runs grids / place: PS-DTFE into <run>/snapdir_NNN with the options of the run's marker file, in Mpc: the
-    density is that of PS-DTFE called by hand in the snapshot's Mpc/h, the velocity too; a second call skips them.
+    density is that of PS-DTFE called by hand in the snapshot's Mpc/h, the velocity too; a second call skips them, but makes
+    those of another snapshot again and stops where other options are asked for.
   * a zoom's window: a cube of whole cells, its place in the box as PS-DTFE took it.
   * the app: the Simulation menu's headings, the table of all runs (its order, sorting, filter, Open in Explore).
 Usage:  python3 tests/py_lamina_run_layout_test.py      (exit 0 = pass; needs ./lamina, ./PS-DTFE, h5py, numpy)"""
 import json
 import os
+import shutil
 import site
 import subprocess
 import sys
+import time
 from pathlib import Path
 
 from _app_golden import AppGolden, plain_env
@@ -180,6 +183,64 @@ stamp = (real / "snapdir_099/ps_output.a_den").stat().st_mtime_ns
 rc, out, err = lamina("runs", "grids", real, "-g", G)
 check("  again: they are there, skipped", rc == 0 and "grids there, skipped" in out + err
       and (real / "snapdir_099/ps_output.a_den").stat().st_mtime_ns == stamp, out + err)
+
+# ---- grids that are not the snapshot's, or not as asked for ----
+RUNS = {n: real / f"snapdir_{n}/ps_output" for n in ("050", "099")}
+
+
+def dates():
+    return {n: Path(f"{p}.a_den").stat().st_mtime_ns for n, p in RUNS.items()}
+
+
+def settings(p, **new):
+    s = json.loads(Path(f"{p}.gui.json").read_text())
+    Path(f"{p}.gui.json").write_text(json.dumps({k: v for k, v in {**s, **new}.items() if v is not None}))
+    return s
+
+
+was = dates()
+for options, word in ((("-g", 32), "--grid 48 and not 32"), (("-g", G, "--ps-elements", "delaunay"), "--ps-elements quadratic and not delaunay"),
+                      (("-g", G, "--ps-subdivide", 3), "--ps-subdivide 2 and not 3"),
+                      (("-g", G, "--grid-window", 0, 20, 0, 20, 0, 20), "--grid-window none and not 0")):
+    rc, out, err = lamina("runs", "grids", real, *options)
+    check(f"runs grids with other options than the grids there ({word}): stops, makes nothing", rc != 0 and word in err and "--force" in err and dates() == was,
+          (out + err)[-400:])
+settings(RUNS["050"], redshift=3.0)
+rc, out, err = lamina("runs", "grids", real, "-g", G)
+now = dates()
+check("  grids of another redshift: made again, the others not", rc == 0 and "of z = 3" in out and now["050"] != was["050"] and now["099"] == was["099"]
+      and settings(RUNS["050"])["redshift"] != 3.0, (out + err)[-400:])
+rc, out, err = lamina("voids", RUNS["099"], "--smooth-cells", 1.5, "--footprint", 3)
+voids = list(RUNS["099"].parent.glob("ps_output.voids_*.h5"))
+Path(f"{RUNS['099']}.a_velDivMean").write_bytes(b"of the run before")
+rc, out, err = lamina("twin", real, "--sim", "custom", "--code", "pm", "--box", L, "--particles", N, "--redshifts", "1,0", "--pm-steps", 14, "--pm-factor", 2,
+                      "--seed", 7, "--reuse-ics")
+rc1, out, err = lamina("runs", "grids", real, "-g", G)
+aside = sorted(p.name for p in RUNS["099"].parent.glob("ps_output.superseded/*/*"))
+c = np.fromfile(f"{RUNS['099']}.a_den", REAL)
+check("  the twin run again: its grids are made again, the catalogue and mean-field grid of the old ones set aside", rc == rc1 == 0 and len(voids) == 1
+      and out.count(": made again") == 2 and c.size == G**3 and not np.array_equal(a, c) and not voids[0].exists()
+      and {voids[0].name, "ps_output.a_velDivMean"} <= set(aside), f"{rc} {rc1} {aside} {[v.exists() for v in voids]} {[l for l in out.splitlines() if 'snapshot' in l][:6]} {np.array_equal(a, c)}")
+was = dates()
+rc, out, err = lamina("runs", "grids", real, "-g", G)
+check("  and skipped from then on", rc == 0 and out.count("skipped") == 2 and "Not known" not in out and dates() == was, (out + err)[-400:])
+# a run copied elsewhere: other paths and dates; and grids whose settings do not say of which file they are
+copy = TMP / "copied/small-twin"
+shutil.copytree(real, copy, copy_function=shutil.copyfile)
+for f in (copy / "output").glob("snapshot_*.hdf5"):
+    os.utime(f, ns=(now_ns := time.time_ns() + 10**9, now_ns))
+den = copy / "snapdir_099/ps_output.a_den"
+stamp = den.stat().st_mtime_ns
+rc, out, err = lamina("runs", "grids", copy, "-g", G)
+check("  a copied run keeps its grids, with a word", rc == 0 and out.count("Not known to be this snapshot's") == 2 and den.stat().st_mtime_ns == stamp, (out + err)[-400:])
+Path(f"{RUNS['050']}.gui.json").unlink()
+settings(RUNS["099"], input_size=None, input_mtime_ns=None)
+rc, out, err = lamina("runs", "grids", real, "-g", G)
+check("  without settings too; settings without the snapshot's size and date go by the grids' date", rc == 0 and out.count("skipped") == 2
+      and out.count("Not known") == 1 and dates() == was, (out + err)[-400:])
+rc, out, err = lamina("runs", "grids", real, "-g", 28, "--force", "--snapshots", 0)      # (28^3 as 48^3 in the table below: "8^3")
+check("  --force makes them with the new options", rc == 0 and Path(f"{RUNS['050']}.a_den").stat().st_size == 28**3 * a.itemsize
+      and settings(RUNS["050"])["grid"] == 28, (out + err)[-400:])
 
 # ---- a window, as a zoom has: any edges become a cube of whole cells ----
 zoom = ROOT / "TNG300/small-zoom"

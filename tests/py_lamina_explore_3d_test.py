@@ -426,6 +426,47 @@ def t_voids():
     return f"{len(rows)} voids, {images} periodic images; close-up on void {edge}"
 
 
+def t_run_again():
+    """A run made again under the name of the volume shown: Refresh loads the new one, in its own range; a range set by
+    hand stays."""
+    root = TMP / "again" / "ps_output"
+    shutil.copytree(RUN.parent, root.parent, dirs_exist_ok=True)
+    den, first, new = Path(f"{root}.a_den"), TMP / "first.den", TMP / "new.den"
+    shutil.copy(den, first)
+    (100 * np.roll(np.fromfile(den, np.float32).reshape((N,) * 3), 7, 0)).tofile(new)
+    wait = {"wait3d": 120000, "dump": True}
+    d = dumps(steps({"select": str(root)}, {"set": {"view3d_toggle": True}}, wait, {"copy": [[str(new), str(den)]]}, {"refresh": True}, wait,
+                    {"press": "view3d_default", "dump": True}, {"set": {"view3d_lo": 300, "view3d_hi": 700}, "dump": True},
+                    {"copy": [[str(first), str(den)]]}, {"refresh": True}, wait, dirs=(root.parent,)))
+    old, again, reset, hand, back = ((v["volume"]["qrange"], (v["tf"]["lo"], v["tf"]["hi"])) for v in (x["view3d"] for x in d))
+    assert np.allclose(again[0], np.add(old[0], 2)), (old, again)
+    assert again[1] == reset[1] != old[1], (old, again, reset)
+    assert back[0] == old[0] and back[1] == hand[1] != reset[1], (back, hand, reset)
+    return f"range {again[0][0]:.2f} to {again[0][1]:.2f} after {old[0][0]:.2f} to {old[0][1]:.2f}"
+
+
+def t_open_box():
+    """A close-up in a box that is not periodic ends at the box's faces, for the volume and the planes."""
+    root = TMP / "open3d" / "ps_output"
+    shutil.copytree(RUN.parent, root.parent, dirs_exist_ok=True)
+    Path(f"{root}.gui.json").write_text(json.dumps({"estimator": "ps", "box_mpc": [0, BOX] * 3, "redshift": 0.0, "periodic": False}))
+    show = ({"select": str(root)}, {"set": {"voids": True, "void_sigma": SIG}}, {"set": {"view3d_toggle": True}})
+    wait = {"wait3d": 120000, "dump": True}
+    v = dumps(steps(*show, wait, dirs=(root.parent,)))[-1]["view3d"]
+    row, *c = min(v["void_places"], key=lambda p: min(min(p[1:]), BOX - max(p[1:])))
+    d = dumps(steps(*show, wait, {"set": {"view3d_void": {"data": int(row)}}}, {"press": "view3d_close"}, wait,
+                    {"set": {"view3d_style": "planes"}}, wait, dirs=(root.parent,)))
+    v, planes = d[1]["view3d"], d[2]["view3d"]
+    lo, hi = np.array(v["window"])
+    half = np.max([hi - c, c - lo])                    # the window of a periodic box: as far each way
+    assert v["close"] and np.allclose(lo, np.maximum(np.subtract(c, half), 0)) and np.allclose(hi, np.minimum(np.add(c, half), BOX)), (c, lo, hi)
+    assert np.any(lo == 0) or np.any(hi == BOX), (c, lo, hi)
+    cells = [int(np.ceil(b * N / BOX - 1e-9) - np.floor(a * N / BOX + 1e-9)) for a, b in zip(lo, hi)]
+    assert v["volume"]["cells"] == cells and min(cells) < max(cells), (v["volume"], cells)
+    assert planes["window"] == v["window"] and None not in planes["planes"], planes
+    return f"void {row} at {np.round(c, 1)}: {np.round(lo, 1)} to {np.round(hi, 1)}, {cells} cells"
+
+
 def t_shells():
     """Contours on the volume: lit shells of the map's levels on the voids' side (49) -- the density's below the shown
     range, the velocity divergence's above 0 (51), none for the shear (its tick greyed); a close-up draws its void's
@@ -529,7 +570,7 @@ def t_flat_and_state():
 if __name__ == "__main__":
     try:
         for t in (t_volume, t_planes, t_computed, t_derivative, t_computed_refused,
-                  t_change_while_computing, t_save, t_voids, t_shells, t_greyed, t_no_box,
+                  t_change_while_computing, t_save, t_voids, t_run_again, t_open_box, t_shells, t_greyed, t_no_box,
                   t_flat_and_state):
             words.check(t.__name__, t, windows=None)
     finally:

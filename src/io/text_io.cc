@@ -146,8 +146,19 @@ void writeTextFile(std::vector< Pvector<Real,N> > &dataToWrite,
 
 
 
+// Stops where a field to write holds not one value per cell of the grid the files hold.
+static void checkCellCount(size_t const noValues, User_options const &userOptions, std::string const &variableName)
+{
+    if ( userOptions.userDefinedSampling ) return;      // (one value per sampling point)
+    size_t grid[NO_DIM], cells = 1;
+    userOptions.outputGridSize( grid );
+    for (int d=0; d<NO_DIM; ++d) cells *= grid[d];
+    if ( noValues != cells )
+        throwError( "The ", variableName + " holds ", noValues, " values for a grid of ", std::to_string( cells ) + " cells: it is not written." );
+}
+
 // Writes the field to a text file, one line per grid cell: grid indices followed by the field value
-// (one column per component).
+// (one column per component). A partition's indices are those of the whole grid, a window's count from its first cell.
 void writeTextFile_gridIndex(std::vector<Real> &dataToWrite,
                              std::string filename,
                              std::string variableName,
@@ -160,11 +171,12 @@ void writeTextFile_gridIndex(std::vector<Real> &dataToWrite,
         throwError( "You cannot use the function 'writeTextFile_gridIndex' to write the data to a text file when using user defined coordinates since there are no grid indices associated to each sampling point." );
 
 
+    checkCellCount( dataToWrite.size(), userOptions, variableName );
     std::fstream outputFile;
     openOutputTextFile( outputFile, filename );
 
 
-    size_t gridArr[NO_DIM];            // the grid the files hold: the --grid-window cells, else the full grid
+    size_t gridArr[NO_DIM];            // the grid the files hold: the window's cells, the partition's or the full grid
     userOptions.outputGridSize( gridArr );
     size_t const *grid = gridArr;
     size_t totalGrid = 1;
@@ -173,7 +185,7 @@ void writeTextFile_gridIndex(std::vector<Real> &dataToWrite,
     {
         size_t gridIdx[NO_DIM], rem = flatIdx;
         for (int d=NO_DIM-1; d>=0; --d) { gridIdx[d] = rem % grid[d]; rem /= grid[d]; }
-        for (int d=0; d<NO_DIM; ++d) outputFile << gridIdx[d] << "\t";
+        for (int d=0; d<NO_DIM; ++d) outputFile << userOptions.partLo[d] + gridIdx[d] << "\t";    // (of the whole grid)
         outputFile << dataToWrite[flatIdx] << "\n";
     }
 
@@ -195,11 +207,12 @@ void writeTextFile_gridIndex(std::vector< Pvector<T,N> > &dataToWrite,
         throwError( "You cannot use the function 'writeTextFile_gridIndex' to write the data to a text file when using user defined coordinates since there are no grid indices associated to each sampling point." );
 
 
+    checkCellCount( dataToWrite.size(), userOptions, variableName );
     std::fstream outputFile;
     openOutputTextFile( outputFile, filename );
 
 
-    size_t gridArr[NO_DIM];            // the grid the files hold: the --grid-window cells, else the full grid
+    size_t gridArr[NO_DIM];            // the grid the files hold: the window's cells, the partition's or the full grid
     userOptions.outputGridSize( gridArr );
     size_t const *grid = gridArr;
     size_t totalGrid = 1;
@@ -208,7 +221,7 @@ void writeTextFile_gridIndex(std::vector< Pvector<T,N> > &dataToWrite,
     {
         size_t gridIdx[NO_DIM], rem = flatIdx;
         for (int d=NO_DIM-1; d>=0; --d) { gridIdx[d] = rem % grid[d]; rem /= grid[d]; }
-        for (int d=0; d<NO_DIM; ++d) outputFile << gridIdx[d] << "\t";
+        for (int d=0; d<NO_DIM; ++d) outputFile << userOptions.partLo[d] + gridIdx[d] << "\t";    // (of the whole grid)
         for (size_t i1=0; i1<N; ++i1)
             outputFile << dataToWrite[flatIdx][i1] << "\t";
         outputFile << "\n";
@@ -235,14 +248,16 @@ void writeTextFile_samplingPosition(std::vector<Real> &dataToWrite,
         throwError( "You cannot use the function 'writeTextFile_samplingPosition' to write the data to a text file when using redshift cone or user defined coordinates since the sampling coordinates are incorrect in this case." );
 
 
+    checkCellCount( dataToWrite.size(), userOptions, variableName );
     std::fstream outputFile;
     openOutputTextFile( outputFile, filename );
 
 
-    size_t gridArr[NO_DIM];            // the grid the files hold: the --grid-window cells, else the full grid
+    size_t gridArr[NO_DIM];            // the grid the files hold: the window's cells, the partition's or the full grid
     userOptions.outputGridSize( gridArr );
     size_t const *grid = gridArr;
-    Box boxCoordinates = userOptions.region;    // boundaries of the box the fields were interpolated on
+    Box boxCoordinates;                // the box of those cells
+    userOptions.outputBox( boxCoordinates );
     Real dx[NO_DIM];
     for (size_t i=0; i<NO_DIM; ++i) dx[i] = (boxCoordinates[2*i+1]-boxCoordinates[2*i]) / grid[i];
     
@@ -275,14 +290,16 @@ void writeTextFile_samplingPosition(std::vector< Pvector<T,N> > &dataToWrite,
         throwError( "You cannot use the function 'writeTextFile_samplingPosition' to write the data to a text file when using redshift cone or user defined coordinates since the sampling coordinates are incorrect in this case." );
 
 
+    checkCellCount( dataToWrite.size(), userOptions, variableName );
     std::fstream outputFile;
     openOutputTextFile( outputFile, filename );
 
 
-    size_t gridArr[NO_DIM];            // the grid the files hold: the --grid-window cells, else the full grid
+    size_t gridArr[NO_DIM];            // the grid the files hold: the window's cells, the partition's or the full grid
     userOptions.outputGridSize( gridArr );
     size_t const *grid = gridArr;
-    Box boxCoordinates = userOptions.region;    // boundaries of the box the fields were interpolated on
+    Box boxCoordinates;                // the box of those cells
+    userOptions.outputBox( boxCoordinates );
     Real dx[NO_DIM];
     for (size_t i=0; i<NO_DIM; ++i) dx[i] = (boxCoordinates[2*i+1]-boxCoordinates[2*i]) / grid[i];
     
@@ -322,11 +339,12 @@ void writeTextFile_redshiftConePosition(std::vector<Real> &dataToWrite,
     if ( not userOptions.redshiftConeOn )
         throwError( "The function 'writeTextFile_redshiftConePosition' can be used to write the data to a text file only when using redshift cone coordinates since it writes the redshift cone coordinates in the file too." );
 
+    checkCellCount( dataToWrite.size(), userOptions, variableName );
     std::fstream outputFile;
     openOutputTextFile( outputFile, filename );
 
 
-    size_t gridArr[NO_DIM];            // the grid the files hold: the --grid-window cells, else the full grid
+    size_t gridArr[NO_DIM];            // the grid the files hold: the window's cells, the partition's or the full grid
     userOptions.outputGridSize( gridArr );
     size_t const *grid = gridArr;
     Box coneCoordinates = userOptions.redshiftCone;    // redshift cone coordinates
@@ -389,11 +407,12 @@ void writeTextFile_redshiftConePosition(std::vector< Pvector<T,N> > &dataToWrite
     if ( not userOptions.redshiftConeOn )
         throwError( "The function 'writeTextFile_redshiftConePosition' can be used to write the data to a text file only when using redshift cone coordinates since it writes the redshift cone coordinates in the file too." );
 
+    checkCellCount( dataToWrite.size(), userOptions, variableName );
     std::fstream outputFile;
     openOutputTextFile( outputFile, filename );
 
 
-    size_t gridArr[NO_DIM];            // the grid the files hold: the --grid-window cells, else the full grid
+    size_t gridArr[NO_DIM];            // the grid the files hold: the window's cells, the partition's or the full grid
     userOptions.outputGridSize( gridArr );
     size_t const *grid = gridArr;
     Box coneCoordinates = userOptions.redshiftCone;    // redshift cone coordinates

@@ -345,8 +345,8 @@ CubeStats<T> density_cube(const FieldSet& fset, int64_t n, double sigma, bool sl
     return cube_stats(g);
 }
 
-// a scalar field: its smoothed middle slices and the cube's min / max / mean (streams: also the multi-stream share of
-// the cube and of each slice)
+// a scalar field: its smoothed middle slices and the cube's min / max / mean (streams: also the shares of the cube and of
+// each slice in 'multi', cells with 2 streams or more, and 'touched', cells a fold reaches at all, as lamina convergence)
 template <class T>
 void scalar_cube(const FieldSet& fset, const std::string& name, const std::string& stem, int64_t n, double sigma,
                  Writer& w) {
@@ -359,16 +359,24 @@ void scalar_cube(const FieldSet& fset, const std::string& name, const std::strin
     w.t.attr(stem + "_max", st.max);
     w.t.attr(stem + "_mean", st.mean);
     if (name == "streams") {
-        int64_t multi = 0;
-        for (T x : g.v) multi += double(x) > 1.0 + kStreamTol;
-        w.t.attr("streams_multi_percent", 100.0 * double(multi) / double(g.size()));
+        const auto shares = [](const auto& v) {
+            int64_t multi = 0, touched = 0;
+            for (T x : v) multi += double(x) >= 2.0, touched += double(x) > 1.0 + kStreamTol;
+            return std::array<double, 2>{double(multi) / double(v.size()), double(touched) / double(v.size())};
+        };
+        const auto cube = shares(g.v);
+        w.t.attr("streams_multi", cube[0]);
+        w.t.attr("streams_touched", cube[1]);
+        say("lamina slices: multi-stream (2 or more) " + fmt_g(100.0 * cube[0], 4) + "% of the volume, touched by a fold " +
+            fmt_g(100.0 * cube[1], 4) + "%");
         for (int d = 0; d < 3; d++) {
             const auto& v = mp.pl[size_t(d)];
-            int64_t m = 0;
+            const auto of = shares(v);
             double mx = -INFINITY;
-            for (T x : v) m += double(x) > 1.0 + kStreamTol, mx = std::max(mx, double(x));
+            for (T x : v) mx = std::max(mx, double(x));
             w.t.attr("streams_slice_max_" + std::to_string(d), mx);
-            w.t.attr("streams_slice_multi_percent_" + std::to_string(d), 100.0 * double(m) / double(v.size()));
+            w.t.attr("streams_slice_multi_" + std::to_string(d), of[0]);
+            w.t.attr("streams_slice_touched_" + std::to_string(d), of[1]);
         }
     }
 }

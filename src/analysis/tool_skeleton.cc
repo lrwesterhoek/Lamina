@@ -419,6 +419,7 @@ int run_skeleton(int argc, char** argv) {
     try {
         const OutputInput in = find_output(path, ov);
         if (in.kind != "grids" || in.dim != 3) throw std::runtime_error(in.root + ": the skeleton needs a 3D grid set");
+        if (!in.frame.periodic) throw std::runtime_error(in.root + ": this needs the whole periodic box, not a region of it");
         const std::filesystem::path root(in.root);
         const FieldSet fs(root.parent_path().generic_string(), in.method.empty() ? estimator : in.method, true,
                           root.filename().generic_string() + ".");

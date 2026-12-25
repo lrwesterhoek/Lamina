@@ -41,10 +41,10 @@ H, N = hsim.H, hsim.N
 NAN = float("nan")
 
 
-def lamina(*args, check_rc=True):
+def lamina(*args, check_rc=True, snapdir=SNAPDIR):
     if not LAMINA.is_file():
         raise Skip(f"{LAMINA} is not built (make lamina)")
-    full = [str(LAMINA), "phase-halos", str(SNAPDIR), *map(str, args)]
+    full = [str(LAMINA), "phase-halos", str(snapdir), *map(str, args)]
     p = subprocess.run(full, capture_output=True, text=True, timeout=900)
     if check_rc:
         assert p.returncode == 0, f"lamina phase-halos failed ({p.returncode}): {p.stderr.strip()[-800:]}"
@@ -933,6 +933,9 @@ def t_accretion():
     prof = t["profiled"].astype(bool)
     nu_bins = np.array([fmed(nu32[prof & (t["halo_gamma_bin"] == k)]) for k in range(3)])
     close("gamma_stack_nu200m", t["gamma_stack_nu200m"], nu_bins, rel=1e-12)
+    # the bins' median R200m / R200, from M200m and the mean matter density
+    r200m = (np.cbrt(3 * m200 / (4 * np.pi * 200 * rho_m0)) / np.where(t["halo_r200_mpc"] > 0, t["halo_r200_mpc"], NAN)).astype(np.float32)
+    close("gamma_stack_r200m", t["gamma_stack_r200m"], [fmed(r200m[prof & (t["halo_gamma_bin"] == k)]) for k in range(3)], rel=1e-6)
     nu_all = np.median(nu[np.isfinite(g) & np.isfinite(nu)])
     close("nu200m_median", t["@nu200m_median"], nu_all, rel=1e-12)
     om = float(t["@omega_m_z"])
@@ -1092,6 +1095,61 @@ def t_refusals():
     assert p.returncode == 2 and "-o" in p.stderr
 
 
+def t_published_radii():
+    """The published splashback radii, in R200m, on the figure's axis in R200c: at each Gamma bin's median times the halos'
+    median R200m / R200c, here halos of one NFW profile whose two radii are known; as they are on an axis in R200m, and named
+    so where the table has no ratio"""
+    import shutil
+
+    import h5py
+    import plot_phase_halos as P
+    from scipy.optimize import brentq
+    z, c = hsim.ZOF[hsim.SNAP], 5.0
+
+    def m(x):
+        return np.log(1 + x) - x / (1 + x)
+    om_z = OM * (1 + z) ** 3 / e_of_z(z) ** 2
+    ratio = brentq(lambda y: m(c * y) / m(c) - om_z * y ** 3, 1, 5)          # R200m / R200c
+    assert 1.2 < ratio < 1.3, ratio
+    sim = TMP / "nfw" / SIM.sim.name
+    shutil.copytree(SIM.sim, sim)
+    for f in (sim / f"groups_{hsim.SNAP:03d}").glob("*.hdf5"):
+        with h5py.File(f, "r+") as h5:
+            g = h5["Group"]
+            msun = g["Group_M_Crit200"][()].astype(float) * 1e10 / H
+            r = np.cbrt(3 * msun / (800 * np.pi * 2.77536627e11 * H ** 2 * e_of_z(z) ** 2)) * (1 + z)       # comoving Mpc
+            g["Group_R_Crit200"][...] = r * H * 1000
+            g["Group_M_Mean200"][...] = g["Group_M_Crit200"][()] * m(c * ratio) / m(c)
+    for f in (sim / "Merger Trees").glob("*.hdf5"):
+        with h5py.File(f, "r+") as h5:                                     # (1.1 M200c in the fixture)
+            h5["Group_M_Mean200"][...] = h5["Group_M_Mean200"][()] / 1.1 * m(c * ratio) / m(c)
+    drawn, line = {}, P.style.line
+
+    def published(t):
+        drawn.clear()
+        P.style.line = lambda ax, x, y, **kw: (drawn.__setitem__(str(kw.get("label")), np.array(y)), line(ax, x, y, **kw))[1]
+        try:
+            assert P.plot_accretion(t, ("test", "$z=0.5$"), TMP / "published.png")
+        finally:
+            P.style.line = line
+        return {k: v for k, v in drawn.items() if k.startswith(("More", "Diemer"))}
+    args = ("--profile-min-cells", "0.3", "--n-boot", "10", "--min-count", "4", "--log-x-max", "3", "--accretion", "--gamma-edges", "0.3", "1")
+    lamina("-o", TMP / "nfw.h5", *args, snapdir=sim / SNAPDIR.name)
+    lamina("-o", TMP / "nfw_m200m.h5", *args, "--mass", "m200m", snapdir=sim / SNAPDIR.name)
+    c200, m200 = read_table(TMP / "nfw.h5"), read_table(TMP / "nfw_m200m.h5")
+    fits = {"More et al. (2015)": "more15_rsp_r200m", "Diemer (2020)": "diemer20_p75_rsp_r200m"}
+    for t, want in ((c200, ratio), (m200, 1.0)):
+        got = published(t)
+        assert sorted(got) == sorted(fits), got.keys()
+        for name, key in fits.items():
+            close(f"{name} on the axis of {t['@mass']}", got[name], want * t[key], rel=1e-6)
+    close("gamma_stack_r200m", c200["gamma_stack_r200m"], [ratio] * 3, rel=1e-6)
+    got = published({k: v for k, v in c200.items() if k != "gamma_stack_r200m"})
+    assert sorted(got) == sorted(f"{name} in $R_\\mathrm{{200m}}$" for name in fits), got.keys()
+    np.testing.assert_array_equal(next(iter(got.values())), c200["more15_rsp_r200m"])
+    return f"R200m / R200c {ratio:.3f}: {got.popitem()[0]}"
+
+
 def t_plot():
     import plot_phase_halos as P
     for name, args in (("profiles.h5", ("--profile-min-cells", "0.3", "--x-max", "8", "--x-bins", "16", "--n-boot",
@@ -1102,7 +1160,21 @@ def t_plot():
         if args is None:
             lamina("-o", path, "--particles", "no", "--halos", "subhalos", "--min-particles", "20")
         figs = TMP / f"figs_{path.stem}"
-        drawn = P.draw(P.lamina.read_table(path), figs / "phase", "test")
+        texts, save = {}, P.style.save_figure
+
+        def spy(fig, to, **kw):
+            texts[Path(to).stem] = [t for ax in fig.axes for t in (ax.get_ylabel(), *(x.get_text() for x in (ax.get_legend().get_texts() if ax.get_legend() else ())))]
+            return save(fig, to, **kw)
+        P.style.save_figure = spy
+        try:
+            drawn = P.draw(P.lamina.read_table(path), figs / "phase", "test")
+        finally:
+            P.style.save_figure = save
+        # cells above 1 stream, not those with 2 or more: the labels say so
+        assert not any("several streams" in x for v in texts.values() for x in v), texts
+        if args is not None:
+            assert "share of the shell touched by a fold" in texts["phase_profiles_multi"], texts
+            assert "share of its volume touched by a fold" in texts["phase_halos_streams"], texts
         pngs = sorted(p.name for p in figs.glob("*.png"))
         assert len(drawn) >= 3 and all(any(p.startswith(f"phase_{s}") for p in pngs) for s in drawn), (pngs, drawn)
         assert P.summary(P.lamina.read_table(path))
@@ -1123,4 +1195,5 @@ check("the particles in smaller blocks: the same table", t_blocks)
 check("without the caustic grid or the particles; --particles yes / no", t_missing)
 check("bad arguments refused", t_refusals)
 check("plot_phase_halos.py draws the table", t_plot)
+check("the published splashback radii on the figure's axis (an NFW halo's R200m / R200c)", t_published_radii)
 raise SystemExit(summary())

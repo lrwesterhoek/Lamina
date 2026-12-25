@@ -17,6 +17,8 @@
 #       '--window-runs' and too little memory take the window runs
 #   E8  the time of each finished stack is kept, by the way it was made, for the app's expected times; not of one that
 #       found its tessellations built
+#   E9  a stopped stack goes on with its own snapshot and initial positions only (also when the snapshot got more columns),
+#       and is refused (exit 3) when another file is at either path; a stack.json that does not name the files only warns
 # Usage: tests/pointeval_stack_check.sh [--no-build]
 
 set -euo pipefail
@@ -168,6 +170,68 @@ for n in 1 2; do
     die_on_failed_run "$rc" "${TMP}/E8${n}.log" "lamina stack"
 done
 mv "${LAMINA_CACHE_DIR}/run-times.jsonl" "${LAMINA_CACHE_DIR}/run-times.jsonl.E8"
+echo ">> E9: a stopped stack whose snapshot or initial positions are replaced"
+cat > "${TMP}/e9.py" <<'PY'
+import json, os, sys
+import h5py, numpy as np
+what, d = sys.argv[1], sys.argv[2]
+snap, ics, side = f"{d}/snap9.hdf5", f"{d}/ics9.hdf5", f"{d}/R/stack.json"
+def keep_time(path, change):
+    t = os.stat(path)
+    change()
+    os.utime(path, ns=(t.st_atime_ns, t.st_mtime_ns))
+def scale(path, z=None):                      # another state of the same particles, in a file of the same size
+    with h5py.File(path, "r+") as f:
+        f["PartType1/Coordinates"][...] = f["PartType1/Coordinates"][...] * 0.999
+        if z is not None:
+            f["Header"].attrs["Redshift"] = z
+def column():
+    with h5py.File(snap, "r+") as f:
+        f["PartType1/Extra"] = np.zeros(len(f["PartType1/Coordinates"]), dtype="f4")
+if what == "make":
+    with h5py.File(f"{d}/snap.hdf5") as f, h5py.File(snap, "w") as s, h5py.File(ics, "w") as i:
+        for o in (s, i):
+            f.copy("Header", o)
+            for k in ("Coordinates", "Velocities", "ParticleIDs"):
+                src = "InitialCoordinates" if o is i and k == "Coordinates" else k
+                f.copy(f"PartType1/{src}", o, name=f"PartType1/{k}")
+elif what == "column":
+    keep_time(snap, column)
+elif what == "snapshot":
+    scale(snap)
+elif what == "ics":
+    scale(ics)
+elif what == "redshift":                      # (the file's time kept: the header tells)
+    keep_time(snap, lambda: scale(snap, 1.0))
+elif what == "old":                           # a stack.json without the files' stamps
+    j = json.load(open(side))
+    j = {k: v for k, v in j.items() if not k.endswith("_stamp")}
+    json.dump(j, open(side, "w"))
+PY
+nine() {  # $1 = log name, $2 = change made first; prints the exit code
+    "${PY}" "${TMP}/e9.py" "$2" "${TMP}"
+    set +e
+    ./lamina stack --combined "${TMP}/snap9.hdf5" --ics "${TMP}/ics9.hdf5" --mpc-unit 1 --padding 15 --binary "${PS_BIN}" \
+        --no-caffeinate --cache "${CACHE}/nine" --method exact --nu 32 --slices 16 --fields density --max-slices 2 \
+        -o "${TMP}/R" > "${TMP}/E9$1.log" 2>&1
+    local rc=$?
+    set -e
+    echo "$rc"
+}
+r1="$(nine a make)"; r2="$(nine b none)"; r3="$(nine c column)"
+check_ok "E9 the same files, and a snapshot with one more column: the stack goes on (exits ${r1} ${r2} ${r3})" \
+    "$([ "${r1}${r2}${r3}" = 000 ] && has "${TMP}/E9c.log" "6/16 slices written" && ! has "${TMP}/E9c.log" "does not say" && echo 1 || echo 0)"
+r1="$(nine d redshift)"
+check_ok "E9 a snapshot of another redshift is refused (exit ${r1})" \
+    "$([ "$r1" = 3 ] && has "${TMP}/E9d.log" "redshift: the folder has" && echo 1 || echo 0)"
+rm -rf "${TMP}/R"; r1="$(nine e none)"; r2="$(nine f snapshot)"
+check_ok "E9 another snapshot at the same path is refused (exit ${r2})" "$([ "${r1}${r2}" = 03 ] && has "${TMP}/E9f.log" "snapshot: the file at" && echo 1 || echo 0)"
+rm -rf "${TMP}/R"; r1="$(nine g none)"; r2="$(nine h ics)"
+check_ok "E9 other initial positions at the same path are refused (exit ${r2})" \
+    "$([ "${r1}${r2}" = 03 ] && has "${TMP}/E9h.log" "initial_positions: the file at" && echo 1 || echo 0)"
+r1="$(nine i old)"
+check_ok "E9 a stack.json that does not name the files warns and goes on (exit ${r1})" \
+    "$([ "$r1" = 0 ] && has "${TMP}/E9i.log" "does not say which files" && has "${TMP}/E9i.log" "4/16 slices written" && echo 1 || echo 0)"
 ref "${TMP}/refx" "32 64 64" --field density_a --ps-caustics
 ref "${TMP}/refy" "64 64 64" --field density_a --ps-caustics
 

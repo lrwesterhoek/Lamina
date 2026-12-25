@@ -278,9 +278,9 @@ int run_veldiv(int argc, char** argv) {
         ("linear-lo", po::value(&lin_lo), "the linear regime's lowest delta (default -0.5)")
         ("linear-hi", po::value(&lin_hi), "the linear regime's highest delta (default 1)")
         ("redshift", po::value(&redshift), "the redshift linear theory is taken at (default: the snapshot header's)")
-        ("h0", po::value(&h0), "H0, km/s/Mpc (default: 100 x the snapshot header's HubbleParam, else 67.74)")
-        ("omega-m", po::value(&omega_m), "Omega_m today (default: the header's Omega0, else 0.3089)")
-        ("omega-lambda", po::value(&omega_l), "Omega_Lambda today (default: the header's OmegaLambda, else 0.6911)")
+        ("h0", po::value(&h0), "H0, km/s/Mpc (default: the snapshot's, else 67.74)")
+        ("omega-m", po::value(&omega_m), "Omega_m today (default: the snapshot's, else 0.3089)")
+        ("omega-lambda", po::value(&omega_l), "Omega_Lambda today (default: the snapshot's, else 0.6911)")
         ("sample", po::value(&sample), "points kept for the scatter (default 100000)")
         ("seed", po::value(&seed), "the sample's random seed (default 42)")
         ("threads", po::value(&threads), "threads (default: all cores)");
@@ -351,10 +351,9 @@ int run_veldiv(int argc, char** argv) {
             return div;
         };
         if (!source.empty()) say("lamina veldiv: PS divergence: " + source);
-        // linear theory (fields.get_cosmology_params) at the given redshift, in the snapshot header's cosmology where
-        // no option names one (Planck 2015 where the header has none)
+        // linear theory at the given redshift, in the snapshot's cosmology where no option names one
         std::string cosmo_source;
-        theory::Cosmo cosmo = theory::snapshot_cosmology(snapdir, &cosmo_source);
+        theory::Cosmo cosmo = theory::snapshot_cosmology(fs.root(), &cosmo_source);
         const int given = int(std::isfinite(h0)) + int(std::isfinite(omega_m)) + int(std::isfinite(omega_l));
         if (std::isfinite(h0)) cosmo.h = h0 / 100.0;
         if (std::isfinite(omega_m)) cosmo.omega_m = omega_m;
@@ -371,7 +370,7 @@ int run_veldiv(int argc, char** argv) {
         const double e2 = theory::e2_of_z(z, cosmo);
         const double H_z = h0 * std::sqrt(e2);
         const double om_z = omega_m * p3 / e2;
-        const double f_growth = std::pow(om_z, 0.55);
+        const double f_growth = theory::growth_rate(z, cosmo);
         const double slope_theory = -a_scale * H_z * f_growth;
         TableWriter t(out);
         auto run = [&](auto tag) {

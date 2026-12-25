@@ -535,7 +535,7 @@ inline double autoTunePadWidths(User_options const &u, double const padFracAxis,
    CHUNK_MARKER there, KEEP IN STEP; cache_key_lines.h), plus periodicity and length unit. */
 struct CachedSplitKey
 {
-    std::string input, build, other, scalar;
+    std::string input, build, other, scalar, blocks, paddingTest;
 #ifdef PHASE_SPACE
     std::string lagrange, lagPadding;
 #endif
@@ -557,6 +557,8 @@ struct CachedSplitKey
         o << "MpcUnit=" << u.MpcValue << '\n' << "periodic=" << (u.periodicInput ? 1 : 0) << '\n';
         other = o.str();
         if ( not u.scalarDataset.empty() ) scalar = "\nscalarDataset=" + u.scalarDataset + '\n';
+        blocks = cacheBlocksLine( u );
+        paddingTest = cachePaddingTestLine( u );
     }
     // the split's numbers in 'split' (false: another snapshot's, another build's, one tessellation)
     bool matches(std::string const &desc, std::array<int,3> &split) const
@@ -574,6 +576,8 @@ struct CachedSplitKey
             return false;
         // (the particle value of another run, or none: such a file would miss)
         if ( scalar.empty() ? desc.find( "\nscalarDataset=" ) != std::string::npos : desc.find( scalar ) == std::string::npos ) return false;
+        if ( blocks.empty() ? desc.find( "\nblocks=" ) != std::string::npos : desc.find( '\n' + blocks ) == std::string::npos ) return false;
+        if ( ( desc.find( "\npaddingTest=0\n" ) != std::string::npos ) != ( not paddingTest.empty() ) ) return false;
 #ifdef PHASE_SPACE
         if ( desc.find( lagrange ) == std::string::npos ) return false;
         // the partition padding: a split cached under another padding (the Eulerian rule writes no line)

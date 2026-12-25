@@ -39,6 +39,7 @@ struct AfterSteps {
 struct DiskPlan {
     std::vector<PlannedFile> files;   // the run's, then each step's
     std::string error;                // the binary gave no plan (a stand-in or older binary, a refused option): why
+    std::string gradient;             // where the run takes its velocity gradient from: "face", "per-tet" or "none" (no such field)
     struct Need {
         std::string dir;              // an existing folder on the file system (the output folder's first)
         int64_t bytes = 0;            // all that lands there

@@ -32,9 +32,9 @@ struct BinaryFile {
     bool sure = true;
 };
 
-// The binary's answer: its files and whether its velocity gradient takes the face route; false (and 'error') when the
-// answer holds no complete plan.
-bool read_binary_plan(const std::string& text, std::vector<BinaryFile>& files, bool& face, std::string& error) {
+// The binary's answer: its files and the route of its velocity gradient; false (and 'error') when the answer holds no
+// complete plan.
+bool read_binary_plan(const std::string& text, std::vector<BinaryFile>& files, std::string& gradient, std::string& error) {
     std::istringstream in(text);
     std::string line;
     bool total = false;
@@ -55,7 +55,7 @@ bool read_binary_plan(const std::string& text, std::vector<BinaryFile>& files, b
             sum += f.bytes;
             files.push_back(f);
         } else if (starts_with(line, "OUTPUT-PLAN-ROUTE ")) {
-            face = line.find("velocity-gradient face") != std::string::npos;
+            std::istringstream(line.substr(18)) >> gradient >> gradient;   // ('velocity-gradient face')
         } else if (starts_with(line, "OUTPUT-PLAN-TOTAL ")) {
             std::istringstream w(line.substr(18));
             total = bool(w >> total_bytes >> total_files);
@@ -131,8 +131,7 @@ DiskPlan disk_plan(const std::vector<std::string>& run_cmd, const AfterSteps& af
         return plan;
     }
     std::vector<BinaryFile> bin;
-    bool face = false;
-    if (!read_binary_plan(*text, bin, face, plan.error)) return plan;
+    if (!read_binary_plan(*text, bin, plan.gradient, plan.error)) return plan;
     const std::string root = run_cmd[2];
     for (const auto& b : bin) plan.files.push_back({root + b.suffix, b.bytes, b.sure, "run", b.why});
     auto find = [&](const std::string& sfx) -> const BinaryFile* {
@@ -151,7 +150,7 @@ DiskPlan disk_plan(const std::vector<std::string>& run_cmd, const AfterSteps& af
     const bool ps = find(".a_streams") || find(".streams");
     const std::vector<std::string> wanted = ps ? after.meanfield : std::vector<std::string>{};
     std::vector<std::string> run_wrote;
-    if (face)
+    if (plan.gradient == "face")
         for (const auto& nm : wanted)
             if (const FieldInfo* fi = field_info(nm); fi && find(".a_" + fi->suffix)) run_wrote.push_back(nm);
     const BinaryFile* vel = find(".a_vel");

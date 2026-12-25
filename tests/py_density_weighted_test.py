@@ -225,6 +225,26 @@ def t_driver():
         assert "a_den" in names and "a_velDiv" in names, sorted(names)
 
 
+def t_driver_left_out():
+    """A driver run on the GPU leaves the four out; the same command on the CPU makes them, once."""
+    need()
+    root = TMP / "drv_gpu"
+    d = root / SIM / f"snapdir_{SNAP}"
+    d.mkdir(parents=True)
+    subprocess.run([sys.executable, str(REPO / "tests" / "generate_ps_test_data.py"), "--out", str(d / f"combined_{SNAP}.hdf5"),
+                    "--n", "16", "--box", "40000", "--crossed-waves", "--seed", "3"], check=True, capture_output=True)
+    e = {**ENV, "LAMINA_DATA_ROOT": str(root), "THREADS": "2", "SPACE_CHECK": "0", "KEEP_TESSELLATION": "0", "VOIDS": "0",
+         "BRICK_GRIDS": "0", "PS_DENSITY_WEIGHTED": "all", "LAMINA_CACHE_DIR": str(root / "cache")}
+    there, ran = [], []
+    for gpu in ("1", "0", "0", "1"):
+        pr = subprocess.run([str(LAMINA), "run", "ps", "-s", SIM, "-g", "16", SNAP], cwd=REPO, env={**e, "LAMINA_GPU": gpu},
+                            stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, timeout=900)
+        assert pr.returncode == 0, (gpu, pr.stdout[-3000:])
+        ran.append("RUNNING:" in pr.stdout)
+        there.append((d / "ps_output.a_velVortRho").is_file())
+    assert ran == [True, True, False, False] and there == [False, True, True, True], (ran, there)
+
+
 check("velRho x density = the exact momentum", t_momentum)
 check("the bulk flow: + c moves velRho by c, not its divergence, shear or vorticity", t_bulk_flow)
 check("the unjittered pancake: no vorticity, no off-diagonal shear, periodic divergence rows", t_pancake)
@@ -232,4 +252,5 @@ check("a 2x2x2 split and each field alone give the single domain's grids", t_spl
 check("uniform density, one stream: velRho = velocity_a, the derivatives = the volume-weighted ones", t_uniform)
 check("refusals and --exact-extras-cpu-only's notes", t_refusals)
 check("lamina run: PS_DENSITY_WEIGHTED=all writes the four grids", t_driver)
+check("lamina run: the four that a run on the GPU left out are made by the same command on the CPU", t_driver_left_out)
 summary()

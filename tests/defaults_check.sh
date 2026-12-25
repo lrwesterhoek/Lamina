@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # The programs' own choice of the device: '--gpu', LAMINA_GPU (1 = GPU, 0 = CPU, unset/empty/'auto' = the program picks),
-# the run log's device line, the checkpoint key's device line, the header's padding, PS-DTFE's default GPU share and the
-# 2^32-cell grid limit of the GPU kernels. Other defaults: tests/run_mode_check.sh, ps_2d_check.sh.
+# the run log's device line, the checkpoint key's device line, the header's padding, PS-DTFE's default GPU share, the
+# 2^32-cell grid limit of the GPU kernels, PS-DTFE's fields without '_a' and where it takes '--mean-density'. Other
+# defaults: tests/run_mode_check.sh, ps_2d_check.sh.
 # Usage: tests/defaults_check.sh [--no-build]   (--no-build is accepted and ignored: the binaries are used as built)
 set -uo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -428,6 +429,31 @@ for b in STD PS; do
     ga "$o.xs" "$bin" -- "${M[@]}" --exact --sampled; r1=$?
     [ "$r1" = 1 ] && has "$o.xs.log" "'--exact' and '--sampled' exclude each other" && [ ! -e "$o.xs.a_den" ]
     check "A9 $b: '--exact --sampled' is refused at option parsing, naming both (exit $r1)" $?
+done
+
+# ---- N: PS-DTFE's fields without '_a' are the deposit with one sample a cell (the help says so), not the values at the centres;
+# '--mean-density' is refused where the sheet's own mean cancels it, and divides the density where it does not
+M=(--input-format 105 --mpc-unit 1 --grid 24 --verbose 3)
+ga "$TMP/np" "$PS" -- "${M[@]}" --periodic --field density velocity; r1=$?
+ga "$TMP/ns" "$PS" -- "${M[@]}" --periodic --field density_a velocity_a --sampled --subsamples 1; r2=$?
+[ "$r1$r2" = 00 ] && cmp -s "$TMP/np.den" "$TMP/ns.a_den" && cmp -s "$TMP/np.vel" "$TMP/ns.a_vel"
+check "N1 PS: 'density velocity' is 'density_a velocity_a --sampled --subsamples 1' (exit $r1, $r2)" $?
+for h in -h --full-help; do   # (their words on one line)
+    "$PS" "$h" 2>&1 | tr -s ' \n' ' ' > "$TMP/ps$h.txt"; "$STD" "$h" 2>&1 | tr -s ' \n' ' ' > "$TMP/std$h.txt"
+done
+grep -q "one sample a cell" "$TMP/ps-h.txt" && grep -q "one sample a cell" "$TMP/ps--full-help.txt" && grep -q "without _a: at the cell centres" "$TMP/std-h.txt" \
+    && ! grep -q "without _a: at the cell centres" "$TMP/ps-h.txt" && ! grep -q "one sample a cell" "$TMP/std--full-help.txt"
+check "N1 PS: both helps say so, and standard DTFE's still the values at the centres" $?
+for more in "--periodic" "--periodic --ps-vertex-mass --ps-elements quadratic" "--ps-vertex-mass" "--periodic --partition 2 2 2"; do
+    read -r -a o <<< "$more"
+    ga "$TMP/nm" "$PS" -- "${M[@]}" --field density_a "${o[@]}" --mean-density 2; r1=$?
+    [ "$r1" = 1 ] && has "$TMP/nm.log" "'--mean-density' has no effect on the phase-space sheet" && [ ! -e "$TMP/nm.a_den" ]
+    check "N2 PS: '--mean-density' with '$more' is refused (exit $r1)" $?
+done
+for more in "--ps-vertex-mass" "--tsc"; do
+    for d in 1 2; do ga "$TMP/nm$d" "$PS" -- "${M[@]}" --periodic --field density_a "$more" --mean-density "$d" || echo "    exit $? (--mean-density $d)"; done
+    "$PY" -c "import sys, numpy as np; a, b = (np.fromfile(f + '.a_den', '<f8' if '$LAMINA_TEST_PRECISION' == 'double' else '<f4') for f in sys.argv[1:]); sys.exit(int(abs(a.mean() / b.mean() - 2) > 1e-5))" "$TMP/nm1" "$TMP/nm2"
+    check "N3 PS: '--mean-density' with '$more' divides the density" $?
 done
 
 echo ""

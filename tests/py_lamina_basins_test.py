@@ -209,7 +209,7 @@ def figure_numbers(t, at, ref, sigma):
         for s in range(len(SNAPS)):
             c = t[f"snap{s}_cls"][voids]
             want = np.array([shares(c[b == j]) for j in range(nb)])
-            err = np.sqrt(np.maximum(want * (1 - want), np.where(want > 0, 0.25 / n[:, None], 0)) / n[:, None])
+            err = np.sqrt(np.maximum(want * (1 - want), 0.25 / n[:, None]) / n[:, None]) * (s != at["ref"])
             test(f"snap{s} by {by}", np.allclose(t[f"snap{s}_share_by_{by}"], want) and np.allclose(t[f"snap{s}_share_by_{by}_err"], err))
     test("the share of all", np.allclose(t["snap3_share"], [shares(t["snap3_cls"][voids])]))
     # the slab: two smoothing lengths deep, where most of the voids that are gone at the last snapshot had their minimum

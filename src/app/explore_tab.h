@@ -240,6 +240,8 @@ private:
     std::shared_ptr<explore::OutputSet> current_output() const;
     std::vector<std::shared_ptr<const explore::OutputSet>> output_list() const;
     double cell_mpc(const explore::OutputSet& o) const;     // the cell's side (Mpc; 1 without a box: cells)
+    double smoothing() const;                               // the smoothing's width (none in a box with unequal sides)
+    std::shared_ptr<const explore::OutputSet> compared_output() const;      // the one compared with (null: none)
     int64_t map_cells() const;                              // the map's cells a side: beside a coarser output, that one's
     std::string gradient() const;
 

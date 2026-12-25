@@ -47,6 +47,7 @@ int run_satellites(int argc, char** argv);       // satellite orbits: infall, pe
 int run_slices(int argc, char** argv);      // the density, velocity, divergence and shear maps of the middle slices
 int run_export(int argc, char** argv);      // the void catalogue as CSV + HDF5 with units and settings
 int run_run(int argc, char** argv);         // the batch drivers (run_ps_dtfe.sh, run_dtfe.sh): their dry run
+void supersede_earlier_run(const std::string& root);     // after a run of the program: an earlier run's other files at 'root' set aside
 int run_runs(int argc, char** argv);        // earlier runs read back from their run logs (the Runs browser)
 int run_runs_list(int argc, char** argv);   // ... every set of grids on disk, as Explore lists them
 int run_runs_grids(int argc, char** argv);  // ... the grids of a twin's, zoom's or box's snapshots, in their place

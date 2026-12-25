@@ -135,7 +135,7 @@ echo ">> the device line with LAMINA_GPU unset"
 RUN "$TMP/dv_ps"  env -u LAMINA_GPU ./PS-DTFE-2d "$TMP/pan.hdf5" "$TMP/dv_ps"  --grid 32 --periodic --mpc-unit 1 --verbose 2 --field density_a
 RUN "$TMP/dv_std" env -u LAMINA_GPU ./DTFE-2d    "$TMP/pan.hdf5" "$TMP/dv_std" --grid 32 --periodic --mpc-unit 1 --verbose 2 --field density_a
 "$PY" - "$TMP" "$G" "$ROOT" <<'PYEOF'
-import numpy as np, sys
+import numpy as np, re, sys
 from pathlib import Path
 tmp = Path(sys.argv[1]); G = int(sys.argv[2]); L = 100.0
 sys.path.insert(0, str(Path(sys.argv[3]) / "python"))
@@ -257,6 +257,9 @@ mass = float(cl.sum() * (L / G) ** 2 / area)
 lo, hi = int(0.3 * G), int(0.7 * G)
 check("S non-periodic clump", abs(mass - 1) < 0.02 and (cl[lo:hi, lo:hi] > 0).all(),
       f"recovered mass {mass:.4f}, interior covered {(cl[lo:hi, lo:hi] > 0).mean():.1%}")
+said = re.search(r"mean spacings of ([0-9.]+)", re.sub(r"\x1b\[[0-9;]*m", "", (tmp / "clump.log").read_text()))
+check("S --ps-alpha-shape counts mean spacings in the plane", said and abs(float(said[1]) / spacing - 1) < 0.05,
+      f"the log says {said and said[1]}, the particles are {spacing:.4f} apart")
 log2 = (tmp / "pan_c2.log").read_text()
 same = all((tmp / f"pan_c1.{e}").read_bytes() == (tmp / f"pan_c2.{e}").read_bytes() for e in ("a_den", "a_streams"))
 check("S tessellation cache", "Reused the cached tessellation" in log2 and same, "the second run hits and its grids are identical")

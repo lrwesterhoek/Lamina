@@ -1,6 +1,7 @@
 #!/bin/bash
 # --grid-window: a window run equals the full run's window cells (sampled, exact, vertex mass, halo release, partitions, resume).
-# Also the launcher's zoom shape, the window's own fixed-point units (single build only) and the occupancy-map skip. Labels name each run.
+# Also the text formats, the launcher's zoom shape, the window's own fixed-point units (single build only) and the
+# occupancy-map skip. Labels name each run.
 # Usage: tests/ps_window_check.sh [--no-build]   (--no-build is accepted and ignored)
 set -uo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -56,6 +57,29 @@ for mode in sampled exact; do
             || { echo "  FAIL $mode: lazy vertex degrees ($nchk checks, $nbad differ)"; exit 1; }
     fi
 done
+echo ">> the text formats of a window run (112 with the grid index, 113 with the position): 4x5x20 cells, and across the box edge in x"
+TEXT=(--periodic --mpc-unit 1 --field density_a --exact --grid 20)
+run "$TMP/text_full" "$PS_BIN" "$SNAP" "$TMP/text_full" "${TEXT[@]}" --output-format 101
+for f in 112 113; do
+    run "$TMP/text_in_$f"   "$PS_BIN" "$SNAP" "$TMP/text_in_$f"   "${TEXT[@]}" --output-format $f --grid-window 20 40 50 75 0 100
+    run "$TMP/text_seam_$f" "$PS_BIN" "$SNAP" "$TMP/text_seam_$f" "${TEXT[@]}" --output-format $f --grid-window 90 110 50 75 0 100
+done
+"$PY" - "$TMP" <<'PYEOF3' || exit 1
+import numpy as np, sys
+import os as _os; REAL = np.dtype(_os.environ.get("LAMINA_TEST_REAL", "float32"))   # tests/precision.sh
+t, bad = sys.argv[1], 0
+full = np.fromfile(f"{t}/text_full.a_den", REAL).reshape(20, 20, 20)
+for w, lo in (("in", 4), ("seam", 18)):
+    n = np.stack(np.meshgrid(np.arange(4), np.arange(5), np.arange(20), indexing="ij"), -1).reshape(-1, 3)      # counted from the window's first cell
+    at = n + [lo, 10, 0]
+    want = full[at[:, 0] % 20, at[:, 1], at[:, 2]]
+    for f, x in (("112", n), ("113", 5. * (at + 0.5))):
+        a = np.loadtxt(f"{t}/text_{w}_{f}.a_den")
+        ok = a.shape == (400, 4) and np.abs(a[:, :3] - x).max() < 1e-3 and np.abs(a[:, 3] / want - 1.).max() < 1e-4
+        print(f"  {'PASS' if ok else 'FAIL'} format {f}, window '{w}': {len(a)} rows that name their own cells, the first {a[0, :3]} (to be {x[0]})")
+        bad += not ok
+sys.exit(1 if bad else 0)
+PYEOF3
 echo ">> a window run split 2x2x2 (--max-concurrent 2, two threads, exact deposit): killed after 2 partitions, resumed"
 # its own options ('--max-concurrent 2' in place of BASE's 1); a stale checkpoint or output of an earlier pass of the
 # suite would stand in for this one's, so they go first

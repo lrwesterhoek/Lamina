@@ -6,7 +6,7 @@ tetrahedra cut by their shared faces, the grids written plane by plane) against 
   W1  Poisson points of unequal mass: every field, to float rounding
   W2  a perfect lattice whose planes are the grid's own, and one between them: every face lies along a grid line
   W3  dense clumps in an almost empty box: the empty cells beside them too
-  W4  particles at one place: their masses together, none lost (the partitioned way drops one of two)
+  W4  particles at one place: their masses together, none lost; the partitioned way too, however it inserts them
   W5  a box and a grid of three different sides
   W6  a scalar, the density alone, the velocity alone: the same bytes as in the run of all
   W7  the bytes do not depend on the threads, nor on whether the grids are written as they are made
@@ -259,11 +259,15 @@ def main():
     y = x.copy()
     y[1000:1400] = y[:400]
     y[2000:2010] = y[0]
-    write("doubles.bin", y, side, m)
+    write("doubles.bin", y, side, m, x)     # (each with a velocity of its own)
     log = run("doubles.bin", "d1", 40)
     mean = grid_of("d1", "density_a").mean()
     check("W4 particles at one place: no mass lost", abs(mean - 1) < 1e-7, f"mean density 1 {mean - 1:+.1e}")
     check("W4 ... and the run says how many", "at another one's place" in log)
+    for what, more in (("partitioned way", ()), ("2 x 2 x 2 parts", ("--partition", "2", "2", "2")), ("parallel insert", ("--parallel-triangulation",))):
+        log = run("doubles.bin", "d0", 40, sweep=False, more=more)
+        close(f"W4 the {what} as the sweep", "d1", "d0", 3e-5, relative=1e-5)
+        check("W4 ... and says so", "at another one's place" in log)
 
     sides = np.array([100.0, 60.0, 37.0])
     write("slab.bin", rng.uniform(0, 1, (50000, 3)) * sides, sides)

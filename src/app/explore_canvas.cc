@@ -761,8 +761,8 @@ void MapCanvas::draw_arrows(QPainter& p, const QRectF& t) {
     if (!arrows_ || arrows_->x.empty()) return;
     const ArrowLayer& a = *arrows_;
     const QRectF f = full(t);
-    const double s = f.width() / w_;
-    const double unit = kArrowLength * a.spacing * s;            // one unit of dx, dy on screen
+    const double sx = f.width() / w_, sy = f.height() / h_;
+    const double unit = kArrowLength * a.spacing * std::min(sx, sy);            // one unit of dx, dy on screen
     std::vector<QLineF> lines;
     auto arrow = [&](double x0, double y0, double ex, double ey) {
         const double n = std::hypot(ex, ey);
@@ -774,7 +774,7 @@ void MapCanvas::draw_arrows(QPainter& p, const QRectF& t) {
     };
     for (size_t k = 0; k < a.x.size(); k++) {
         const double ex = a.dx[k] * unit, ey = a.dy[k] * unit;
-        arrow(f.left() + a.x[k] * s - ex / 2, f.top() + a.y[k] * s - ey / 2, ex, ey);     // centred on the block
+        arrow(f.left() + a.x[k] * sx - ex / 2, f.top() + a.y[k] * sy - ey / 2, ex, ey);     // centred on the block
     }
     p.setRenderHint(QPainter::Antialiasing, true);
     auto stroke = [](QPainter& q, const std::vector<QLineF>& ls) {

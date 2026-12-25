@@ -153,6 +153,26 @@ def t_slab():
     return f"{int(plane(three, 3).sum())} fold cells in the middle one"
 
 
+def t_slab_face():
+    """A slab across the face of a periodic box: the cells on both sides of it, as the map's; of standard DTFE too."""
+    a = [16.0, 24.0]
+    said = []
+    for prefix in ("ps_output", "output"):
+        first, last, *one = zoom(*(req(prefix, a0=a, a1=a, res=4, index=i, thickness=k)
+                                   for i, k in ((0, 3), (N - 1, 3), (N - 2, 1), (N - 1, 1), (0, 1), (1, 1))))
+        for m, i0, parts in ((first, -1, one[1:]), (last, N - 2, one[:3])):
+            assert (m["k"], m["i0"]) == (3, i0), (prefix, m["k"], m["i0"], i0)
+            rho, vx = (np.array([plane(p, k) for p in parts]) for k in (0, 1))
+            off = np.abs(plane(m, 0) / rho.mean(axis=0) - 1).max()
+            mean = (rho * vx).sum(axis=0) / rho.sum(axis=0)
+            off_v = np.abs(plane(m, 1) - mean).max() / np.abs(vx).max()
+            said.append(f"{prefix} {off:.1g}, {off_v:.1g}")
+            assert off < 5e-6 and off_v < 5e-6, said
+            if prefix == "ps_output":
+                np.testing.assert_array_equal(plane(m, 3), plane(parts[1], 3))       # the fold flag: the middle cell's
+    return "off the mean of the cells (density, velocity): " + "; ".join(said)
+
+
 def t_lattice():
     """A run on curved lattice cells: the zoom's command cuts the same cells (no tessellation, partition or face route),
     and its cells are the full lattice run's on the zoom's virtual grid."""
@@ -193,6 +213,10 @@ def t_lattice():
     got = plane(me, 0)
     err = np.abs(got - want).max() / want.max()
     assert err < 1e-5, err
+    # a slab across the face of the periodic box: the full run's cells on both sides
+    face = zoom(req("lattice", index=0, thickness=3, a0=[x0 + 8.0, x0 + 24.0], a1=[x0 + 8.0, x0 + 24.0], fields=[["density", ""]]))[0]
+    both = g[8:24, 8:24][..., [N - 1, 0, 1]].astype(float).mean(axis=2)
+    assert np.abs(plane(face, 0) - both).max() < 1e-5 * both.max(), np.abs(plane(face, 0) - both).max() / both.max()
     assert np.isfinite(plane(me, 1)).all()
     # a run started elsewhere (no sidecar): its cells from the program call in its run log
     for ext in ("a_den", "a_vel", "a_streams"):
@@ -259,9 +283,12 @@ def t_smooth():
     subprocess.run([str(REPO / "PS-DTFE"), str(snap), str(full), "--input-format", "105", "--mpc-unit", "1000",
                     "--periodic", "--exact", "--grid", "40", "40", str(N), "--field", "density_a", "--ps-elements", "smooth",
                     "--ps-smooth-sites", sites], check=True, capture_output=True, timeout=900)
-    want = np.fromfile(str(full) + ".a_den", np.float32).reshape(40, 40, N)[8:24, 8:24, 12].astype(float)
+    g = np.fromfile(str(full) + ".a_den", np.float32).reshape(40, 40, N)[8:24, 8:24].astype(float)
+    want, both = g[..., 12], g[..., [N - 2, N - 1, 0]].mean(axis=2)
     err = np.abs(plane(me, 0) - want).max() / want.max()
     assert err < 1e-5, err
+    face = zoom(req("ps_smooth", index=N - 1, thickness=3, **region))[0]         # across the face of the periodic box
+    assert np.abs(plane(face, 0) - both).max() < 1e-5 * both.max(), np.abs(plane(face, 0) - both).max() / both.max()
     listed = json.loads(subprocess.run([str(LAMINA), "runs", "list", "--json", "--root", str(ROOT)], capture_output=True, text=True,
                                        check=True, timeout=120).stdout)
     method = {Path(g["root"]).name: g["method"] for g in listed}
@@ -783,6 +810,21 @@ def t_qt_magnify_back_slab():
     return f"magnified x2 then back; slab zoom {s['n0']}x{s['n1']}"
 
 
+def t_qt_slab_face():
+    """The title of a thick slice across the face of a periodic box, and of its zoom: the cells both are made from."""
+    face = {**SLICE, "index": 0, "thickness": 3}
+    d = app({"set": face, "dump": True}, {"drag": DRAG, "dump": True}, {"press": "zoom_out"}, {"set": {"zoom_kind_point": True}},
+            {"drag": DRAG, "dump": True})
+    cell = 40.0 / N
+    place = f"z = {-cell:.2f}–{2 * cell:.2f} Mpc (3 cells)"
+    assert all(place in x["title"] for x in d), [x["title"] for x in d]
+    assert [x["zoom"]["shown"]["i0"] for x in d[1:]] == [-1, -1] and all(x["map"]["zoomed"] for x in d[1:]), [x["zoom"]["shown"] for x in d[1:]]
+    s = d[1]["zoom"]["shown"]
+    me = zoom(req("ps_output", a0=s["a0"], a1=s["a1"], res=64, index=0, thickness=3, fields=[["density", ""]]))[0]
+    assert np.allclose(mplane(d[1]["map"]), plane(me, 0), rtol=1e-12, atol=0)
+    return place
+
+
 def t_qt_window():
     """One window before a zoom, only for a long one (its time) or one whose memory, as its program plans it, may not fit
     beside a run (a process named PS-DTFE: pgrep's pattern). Under --explore-steps it is answered (yes, or as {"heavy": ..}
@@ -840,6 +882,7 @@ check("the caustic class in a zoom: its own cells' classes, in the map's colours
 check("choice 31: square cells (PS-DTFE's virtual grid, standard DTFE's region about the dragged centre)", t_square_cells)
 check("choice 33: a slab of 3 cells averages as the map does (density by volume, velocity by mass, folds from the "
       "middle cell)", t_slab)
+check("an exact zoom of a slab across the face of a periodic box (PS-DTFE, DTFE)", t_slab_face)
 words.check("standard DTFE's exact zoom runs; an output without its snapshot gets a note", t_dtfe_and_gone, windows=None)
 words.check("a run on curved lattice cells: the zoom cuts the same cells in the window (no tessellation) and gets the full "
       "run's cells", t_lattice, windows=None)
@@ -980,6 +1023,7 @@ check("the Qt tab: the folder of the tessellation: the settings', the scratch fo
 words.check("the Qt tab: a zoom takes the colours of another Range, Clip or Smoothing as the map does", t_qt_colours, windows=None)
 words.check("the Qt tab: a deep zoom's window on another slice, about its middle", t_qt_deep_window, windows=None)
 words.check("the Qt tab: Magnify, Back through the view and the zoom level, a 3-cell slab's zoom (33)", t_qt_magnify_back_slab, windows=None)
+check("the Qt tab: a thick slice across the face of a periodic box and its zoom: the same cells, the same title", t_qt_slab_face)
 words.check("the Qt tab: the figure grid's nested zoom evaluated by exact runs (the cells of lamina explore zoom), none "
       "started by a slice step, from the store, Evaluate", t_qt_grid_exact, windows=None)
 check("the Qt tab: a zoom's flow lines seeded over the zoomed region", t_qt_flow_zoom)

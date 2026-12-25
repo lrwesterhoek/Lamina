@@ -37,9 +37,9 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 
 def _early_env(argv) -> None:
-    """--sim NAME / --data-root DIR into LAMINA_SIM / LAMINA_DATA_ROOT BEFORE config is imported: config reads the
-    simulation's box at import, and every step this driver starts (the compute subprocess, the plot scripts) takes
-    them from the environment. The parser below registers both, so they show in --help and are checked there."""
+    """--sim NAME / --data-root DIR into LAMINA_SIM / LAMINA_DATA_ROOT, before config is imported: every step this driver
+    starts (the compute subprocess, the plot scripts) takes them from the environment. The parser below registers both,
+    so they show in --help and are checked there."""
     for flag, var in (("--sim", "LAMINA_SIM"), ("--data-root", "LAMINA_DATA_ROOT")):
         for i, tok in enumerate(argv):
             if tok == "--":
@@ -337,7 +337,7 @@ def main():
     parser.add_argument('--data-root', default=None,
                         help="the folder that holds the simulations (default LAMINA_DATA_ROOT)")
     add_list_arg(parser, '--snaps', default=[], metavar='SNAP',
-                 help="the snapshots, e.g. --snaps 099 050 (default: every one on disk)")
+                 help="the snapshots, e.g. --snaps 099 050 (default: every one on disk); not with 'voids'")
     add_estimator_arg(parser)
     parser.add_argument('--prefix', default=None, help="another output prefix of the grids, such as ps_mw")
     parser.add_argument('--only', nargs='*', default=None,
@@ -366,6 +366,8 @@ def main():
         parser.error("--prune / --move / --keep-mpc / --keep-cells go with 'cache' only")
     if args.move and (args.prune or args.keep_mpc or args.keep_cells):
         parser.error("--move goes alone (prune before or after it)")
+    if args.mode == 'voids' and args.snaps:
+        parser.error("--snaps does not go with 'voids': its scripts take every snapshot with grids")
     if args.mode == 'cache' and args.move:
         sys.exit(move_cache(args.move, args.yes))
     if args.mode == 'cache':

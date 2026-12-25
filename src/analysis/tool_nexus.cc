@@ -260,7 +260,6 @@ int run_nexus(int argc, char** argv) {
         std::string cosmology_from;
         const std::vector<std::string> snapshots = snapshot.empty() ? snapshot_files(in) : std::vector<std::string>{snapshot};
         const theory::Cosmo cosmo = theory::snapshot_cosmology(snapshots.empty() ? in.root : snapshots.front(), &cosmology_from);
-        if (cosmology_from == "planck2015") say("no cosmology found with the output: Planck 2015's taken");
         if (!std::isfinite(in.redshift) && !(delta > 0.)) say("no redshift found with the output: a virialised halo's density today taken (--delta)");
         const double z = std::isfinite(in.redshift) ? in.redshift : 0., h = cosmo.h;
 

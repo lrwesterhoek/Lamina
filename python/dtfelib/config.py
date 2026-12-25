@@ -36,13 +36,13 @@ def panel_snapshots(have, usual=None) -> list:
     return [have[round(i * (len(have) - 1) / (len(usual) - 1))] for i in range(len(usual))]
 
 # ---- Active simulation & box geometry ---------------------------------------------------
-# One simulation is analysed at a time, named by LAMINA_SIM (None when unset; no default). The box-derived constants
-# below exist only once a simulation is named: reading one without it raises dtfelib.cli.NoSimulation.
+# One simulation is analysed at a time: a script's --sim (use_sim), else LAMINA_SIM (None without either; no default). The
+# constants of its box are worked out when they are first read (__getattr__, below).
 from dtfelib.cli import FIGURES_ROOT, require_sim, sim_dir, smooth_mpc_env
 SIMULATION = os.environ.get("LAMINA_SIM") or None
 
 # Comoving box sizes in h-free Mpc (raw BoxSize[ckpc/h] / h / 1000). A simulation not in this table gets its
-# box from a combined_*.hdf5 header on disk.
+# box from a combined_*.hdf5 header on disk, else from the settings beside its grids.
 SIMULATION_BOX_MPC = {
     "TNG50-3-Dark":  51.668142899320934,
     "TNG50-4-Dark":  51.668142899320934,
@@ -65,9 +65,6 @@ def _box_size_mpc(sim):
 
 
 FIELD_RESOLUTION = 512     # grid of the C++ field outputs; FieldSet.grid_n reads the true value per file
-if SIMULATION:
-    BOX_SIZE = _box_size_mpc(SIMULATION)
-    CELL_SIZE = BOX_SIZE / FIELD_RESOLUTION
 
 HUBBLE_H = 0.6774          # identical for every IllustrisTNG run (Planck 2015)
 COSMOLOGY = {
@@ -102,16 +99,25 @@ def footprint_for(sigma_cells):
 
 
 # A smoothing length FIXED IN Mpc: LAMINA_SMOOTH_MPC (dtfelib.cli.smooth_mpc_env) smooths every box at the same
-# physical scale, and the footprint follows it (footprint_for). For the void scripts and 'analyze.py export';
-# analyze.py compute/plot/all refuse to run under it. The cells are rounded to 1e-9 so that 10 x CELL_SIZE
-# gives exactly 10.0 cells and the production caches.
+# physical scale, and the footprint follows it (footprint_for): both are constants of the box then. For the void scripts
+# and 'analyze.py export'; analyze.py compute/plot/all refuse to run under it. The cells are rounded to 1e-9 so that
+# 10 x CELL_SIZE gives exactly 10.0 cells and the production caches.
+_OF_THE_BOX = ("BOX_SIZE", "CELL_SIZE", "SMOOTHING_SIGMA_MPC")
 _SMOOTH_MPC_ENV = smooth_mpc_env()
 if _SMOOTH_MPC_ENV:
-    SMOOTHING_SIGMA_CELLS = round(float(_SMOOTH_MPC_ENV)
-                                  / (_box_size_mpc(require_sim(SIMULATION)) / FIELD_RESOLUTION), 9)
-    FOOTPRINT_SIZE = footprint_for(SMOOTHING_SIGMA_CELLS)
-if SIMULATION:
-    SMOOTHING_SIGMA_MPC = SMOOTHING_SIGMA_CELLS * CELL_SIZE
+    del SMOOTHING_SIGMA_CELLS, FOOTPRINT_SIZE
+    _OF_THE_BOX += ("SMOOTHING_SIGMA_CELLS", "FOOTPRINT_SIZE")
+
+
+def use_sim(sim: str) -> None:
+    """Make 'sim' this process's simulation, whatever LAMINA_SIM names (cli.new_parser, for --sim): the constants of the
+    box are its own from here on."""
+    global SIMULATION
+    if sim != SIMULATION:
+        SIMULATION = sim
+        for name in _OF_THE_BOX:
+            globals().pop(name, None)
+
 
 # The cross-box comparison's common smoothing length in Mpc: 10.0002 TNG100-3-Dark cells (110.7 Mpc / 512).
 # ONE number every Python user imports: it names cache namespaces, so 2.16 next to 2.1625 would make a
@@ -387,8 +393,20 @@ def verify_snapshot_redshifts(base_dir=None, tolerance=0.02):
 
 
 def __getattr__(name):
-    """The box-derived constants exist only once a simulation is named (LAMINA_SIM): without one, reading
-    BOX_SIZE, CELL_SIZE or SMOOTHING_SIGMA_MPC raises NoSimulation instead of using a default box."""
-    if name in ("BOX_SIZE", "CELL_SIZE", "SMOOTHING_SIGMA_MPC"):
-        require_sim(SIMULATION)
-    raise AttributeError(f"module 'dtfelib.config' has no attribute {name!r}")
+    """A constant of the simulation's box, worked out when it is first read and kept until use_sim names another one.
+    NoSimulation without a simulation: there is no default box."""
+    if name not in _OF_THE_BOX:
+        raise AttributeError(f"module 'dtfelib.config' has no attribute {name!r}")
+    from dtfelib import config as own           # (a missing constant is looked up here only through the module)
+    if name == "BOX_SIZE":
+        value = _box_size_mpc(require_sim(SIMULATION))
+    elif name == "CELL_SIZE":
+        value = own.BOX_SIZE / FIELD_RESOLUTION
+    elif name == "SMOOTHING_SIGMA_CELLS":
+        value = round(float(_SMOOTH_MPC_ENV) / own.CELL_SIZE, 9)
+    elif name == "FOOTPRINT_SIZE":
+        value = footprint_for(own.SMOOTHING_SIGMA_CELLS)
+    else:
+        value = own.SMOOTHING_SIGMA_CELLS * own.CELL_SIZE
+    globals()[name] = value
+    return value

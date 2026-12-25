@@ -135,12 +135,12 @@ def _distance(t) -> str:
 
 def plot_profiles(t, where, path):
     """In shells of r / R200 per mass bin, with bands: '<path>_streams.png' the median of the mean stream count,
-    '<path>_multi.png' the mean multi-stream fraction with the median phase-space boundary dotted."""
+    '<path>_multi.png' the mean share of the cells a fold touches, with the median phase-space boundary dotted."""
     counts, multi, boundary = t["stack_mean_streams"], t["stack_multi_fraction"], t["stack_boundary_x"]
     if not np.isfinite(multi[..., 0]).any():
         return False
     rows = style.mass_labels(t["mass_edges"])
-    for name, s, ylabel in (("streams", counts, "median number of streams"), ("multi", multi, "share of the shell with several streams")):
+    for name, s, ylabel in (("streams", counts, "median number of streams"), ("multi", multi, "share of the shell touched by a fold")):
         fig, ax = style.line_figure()
         for m, color in enumerate(style.bin_colours(len(rows))):
             if np.isfinite(s[m, :, 0]).any():
@@ -172,7 +172,7 @@ def plot_halos(t, where, path):
         return False
     fig, ax = style.map_figure()
     dots = ax.scatter(m[oks], ms[oks], c=t["r200_multi_fraction"][oks], cmap="magma", s=10, lw=0, vmin=0, vmax=1)
-    bar = fig.colorbar(dots, ax=ax, label="share of its volume with several streams")
+    bar = fig.colorbar(dots, ax=ax, label="share of its volume touched by a fold")
     style.percent(bar.ax.yaxis)
     ax.set_xscale("log")
     ax.set_yscale("log")
@@ -212,17 +212,17 @@ def plot_outside(t, where, path):
     style.percent(ax.yaxis)
     if "particle_bin_counts" in t:
         p = np.asarray(t["particle_bin_counts"], float) / np.sum(t["particle_bin_counts"])
-        print(f"    particles: one stream {p[0, 0]:.1%} in halos, {p[0, 1]:.1%} outside; several streams {p[1:, 0].sum():.1%} in halos, "
+        print(f"    particles: one stream {p[0, 0]:.1%} in halos, {p[0, 1]:.1%} outside; touched by a fold {p[1:, 0].sum():.1%} in halos, "
               f"{p[1:, 1].sum():.1%} outside")
     style.finish(fig, ax, path, "mass that has not collapsed", *where)
     return True
 
 
 def _boundary_text(t):
-    """What the table's boundary is: the stream count's steepest fall or a multi-stream fraction level."""
+    """What the table's boundary is: the stream count's steepest fall or a level of the share that a fold touches."""
     if t.get("@boundary_method", "fraction") == "steepest":
         return "steepest fall of the streams"
-    return f"{float(t.get('@boundary_level', 0.5)):.0%} with several streams"
+    return f"{float(t.get('@boundary_level', 0.5)):.0%} touched by a fold"
 
 
 def _r_name(t):
@@ -309,7 +309,8 @@ def plot_accretion(t, where, path):
     """The splashback test per bin of the accretion rate Gamma, '<path>_<name>.png': the density's and the stream count's
     log slopes (density_slope, streams_slope), the multi-stream fraction (multi), the phase-space boundary against Gamma
     (boundary) and the splashback radius against Gamma beside the fits of More, Diemer & Kravtsov (2015) and Diemer
-    (2020, at the sample's median nu200m) (radius)."""
+    (2020, at the sample's median nu200m) (radius). The fits are in R200m: on an axis in R200c they are multiplied by the
+    halos' median R200m / R200c, taken linearly in Gamma between the bins' medians."""
     if not bool(t.get("@accretion", False)) or "gamma_stack_multi_fraction" not in t:
         return False
     gf, gb = t["gamma_stack_multi_fraction"], t["gamma_stack_boundary_x"]
@@ -338,7 +339,7 @@ def plot_accretion(t, where, path):
                     ax.axvline(gb[k, 0], color=color, lw=1.2, ls=":")
         if np.isfinite(gb[:, 0]).any():
             style.dashed(ax, _boundary_text(t), ":")
-        ax.set(xlabel=_distance(t), ylabel="share of the shell with several streams", ylim=(0, 1.02))
+        ax.set(xlabel=_distance(t), ylabel="share of the shell touched by a fold", ylim=(0, 1.02))
         style.percent(ax.yaxis)
         style.finish(fig, ax, style.part(path, "multi"), *heading)
 
@@ -363,14 +364,26 @@ def plot_accretion(t, where, path):
         binned(ax, f"gamma_stack_sp_{density}", style.COLORS[0], "o", "steepest fall of the density")
         binned(ax, f"gamma_stack_dk14_rsp_{density}", style.COLORS[1], "D", "fit of Diemer & Kravtsov (2014)")
     gg = np.asarray(t["more15_gamma"], float)
-    style.line(ax, gg, t["more15_rsp_r200m"], color=style.INK, lw=1.4, marker=None, label="More et al. (2015)")
+    scale, unit = published_scale(t, gg)
+    style.line(ax, gg, scale * t["more15_rsp_r200m"], color=style.INK, lw=1.4, marker=None, label="More et al. (2015)" + unit)
     if "diemer20_p75_rsp_r200m" in t and np.isfinite(t["diemer20_p75_rsp_r200m"]).any():
-        style.line(ax, gg, t["diemer20_p75_rsp_r200m"], color=style.INK, lw=1.4, ls="--", marker=None, label="Diemer (2020)")
-    if t["@mass"] != "m200m":
-        print("    published fits are in R200m, these halos are not: compare the trend only")
+        style.line(ax, gg, scale * t["diemer20_p75_rsp_r200m"], color=style.INK, lw=1.4, ls="--", marker=None,
+                   label="Diemer (2020)" + unit)
     ax.set(xlabel="accretion rate Γ = dln M/dln a", ylabel=f"splashback radius / ${r_name}$", xlim=(left, None))
     style.finish(fig, ax, style.part(path, "radius"), "splashback radius", *where)
     return True
+
+
+def published_scale(t, gamma):
+    """What turns a radius in R200m into the figure's R200 at these accretion rates, and what the legend adds where the
+    table cannot tell."""
+    if t["@mass"] == "m200m":
+        return np.ones(len(gamma)), ""
+    g, ratio = (np.asarray(t.get(k, []), float) for k in ("gamma_stack_median", "gamma_stack_r200m"))
+    ok = np.isfinite(g) & np.isfinite(ratio) if len(ratio) else np.zeros(0, bool)
+    if not ok.any():
+        return np.ones(len(gamma)), " in $R_\\mathrm{200m}$"
+    return np.interp(gamma, g[ok], ratio[ok]), ""
 
 
 def _gamma_text(t):
@@ -430,7 +443,7 @@ def main(argv=None):
     g.add_argument("--min-count", type=int, default=DEFAULTS["min_count"])
     g = parser.add_argument_group("boundary and splashback radius")
     g.add_argument("--boundary", choices=("steepest", "fraction"), default=DEFAULTS["boundary"],
-                   help="steepest: the steepest fall of the stream count; fraction: where the multi-stream share falls below --boundary-level")
+                   help="steepest: the steepest fall of the stream count; fraction: where the share touched by a fold falls below --boundary-level")
     g.add_argument("--boundary-level", type=float, default=DEFAULTS["boundary_level"])
     g.add_argument("--log-x-min", type=float, default=DEFAULTS["log_x_min"])
     g.add_argument("--log-x-max", type=float, default=DEFAULTS["log_x_max"])

@@ -21,30 +21,39 @@ def _e_of_a(a: float, om: float, ol: float) -> float:
     return np.sqrt(om / a ** 3 + ol + (1.0 - om - ol) / a ** 2)
 
 
+def _growth_raw(a: float, om: float, ol: float) -> float:
+    """H(a) integral_0^a da' / (a' H(a'))^3, proportional to D(a) (exact for LambdaCDM with the cosmological constant)."""
+    x = np.linspace(1e-8, a, 4000)
+    f = 1.0 / (x * _e_of_a(x, om, ol)) ** 3
+    return _e_of_a(a, om, ol) * _trapz(f, x)
+
+
 def growth_factor(z, cosmo: dict | None = None) -> np.ndarray:
-    """D(z), the linear growth factor normalised to D(z=0) = 1: D(a) proportional to
-    H(a) integral_0^a da' / (a' H(a'))^3 (exact for LambdaCDM with the cosmological constant)."""
+    """D(z), the linear growth factor normalised to D(z=0) = 1."""
     c = cosmo or _COSMO
     om, ol = c["Omega_m"], c["Omega_Lambda"]
     zz = np.atleast_1d(np.asarray(z, dtype=np.float64))
-
-    def raw(a):
-        x = np.linspace(1e-8, a, 4000)
-        f = 1.0 / (x * _e_of_a(x, om, ol)) ** 3
-        return _e_of_a(a, om, ol) * _trapz(f, x)
-    d0 = raw(1.0)
-    out = np.array([raw(1.0 / (1.0 + v)) / d0 for v in zz])
+    d0 = _growth_raw(1.0, om, ol)
+    out = np.array([_growth_raw(1.0 / (1.0 + v), om, ol) / d0 for v in zz])
     return out if np.ndim(z) else out[0]
 
 
-def growth_rate(z, cosmo: dict | None = None, eps: float = 1e-3) -> np.ndarray:
-    """f(z) = dlnD / dlna by a centred difference of growth_factor in ln a."""
-    zz = np.atleast_1d(np.asarray(z, dtype=np.float64))
-    a = 1.0 / (1.0 + zz)
-    ap, am = a * np.exp(eps), a * np.exp(-eps)
-    dp, dm = growth_factor(1.0 / ap - 1.0, cosmo), growth_factor(1.0 / am - 1.0, cosmo)
-    out = (np.log(dp) - np.log(dm)) / (2.0 * eps)
-    return out if np.ndim(z) else out[0]
+def growth_rate(z, cosmo: dict | None = None) -> float:
+    """f(z) = dlnD / dlna of that D: dlnE / dlna + (a / (a E)^3) / the integral."""
+    c = cosmo or _COSMO
+    om, ol, a = c["Omega_m"], c["Omega_Lambda"], 1.0 / (1.0 + float(z))
+    e2 = _e_of_a(a, om, ol) ** 2
+    return (1.0 / (a ** 2 * _growth_raw(a, om, ol)) - 1.5 * om / a ** 3 - (1.0 - om - ol) / a ** 2) / e2
+
+
+def get_cosmology_params(z, H0=67.74, Omega_m0=0.3089, Omega_Lambda0=0.6911) -> dict:
+    """a, H(z) [km/s/Mpc], Omega_m(z), f = dlnD / dlna and linear theory's slope of the divergence against the contrast."""
+    a_scale = 1.0 / (1.0 + z)
+    e2 = Omega_m0 * (1 + z)**3 + Omega_Lambda0
+    H_z = H0 * np.sqrt(e2)
+    f_growth = growth_rate(z, {"Omega_m": Omega_m0, "Omega_Lambda": Omega_Lambda0})
+    return {'a': a_scale, 'H_z': H_z, 'Omega_m_z': Omega_m0 * (1 + z)**3 / e2, 'f_growth': f_growth,
+            'slope_theory': -a_scale * H_z * f_growth}
 
 
 def transfer_eh98(k_mpc, cosmo: dict | None = None, h: float = _H, t_cmb: float = T_CMB) -> np.ndarray:

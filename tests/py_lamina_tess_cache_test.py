@@ -124,11 +124,13 @@ def build_cache(rng):
         if k == 0:
             write_tess(d / f"tess_l{k:02d}_p{k}.tess", dd)
     write_tess(d / "tess_k00_p0.tess", desc(snap, None, ((2, 2), 0), region=(0, 40, 0, 40)))   # a 2D split
-    # a whole 3x1x1 split of a run with a particle value ('--scalar-dataset'): the app's server and its zooms load none of it
-    for k in range(3):
-        dd = desc(snap, lag, ((3, 1, 1), k), extra="\nscalarDataset=Potential")
-        write_tess(d / f"tess_s{k:02d}_p{k}.tess", dd)
-        write_flat3(d / f"tess_s{k:02d}_p{k}.tess.flat", dd, rng.random((64, 64, 64)) < 0.01, 700 + k)
+    # a whole 3x1x1 split of a run with a particle value ('--scalar-dataset') and a 6x1x1 one of a run without velocities
+    # ('--input-format 105 3'): the app's server and its zooms load none of them
+    for tag, parts, extra in (("s", 3, "scalarDataset=Potential"), ("t", 6, "blocks=1100000000")):
+        for k in range(parts):
+            dd = desc(snap, lag, ((parts, 1, 1), k), extra="\n" + extra + "\n")
+            write_tess(d / f"tess_{tag}{k:02d}_p{k}.tess", dd)
+            write_flat3(d / f"tess_{tag}{k:02d}_p{k}.tess.flat", dd, rng.random((64, 64, 64)) < 0.01, 700 + k)
     # a 4x4x4 split of Lagrangian-padded partitions (a 'lagPadding=' line) written by two runs of another Eulerian
     # '--padding' (the binary loads either twin: cache_key_lines.h cacheMatchKey), and a double build's partitions
     for k in range(6):
@@ -201,7 +203,7 @@ def t_sets_state_globals():
                             assert m == {0: ["m"] * 6 + ["o"] * 3, 4: ["m"] * 6, 8: ["o"] * 3}[real], (real, m)
                             m = [Path(e["tess"]).suffix for e in py.get((7, 1, 1), [])]
                             assert m == [".tess"] + [".flat"] * 4, m
-                            assert (3, 1, 1) not in py
+                            assert (3, 1, 1) not in py and (6, 1, 1) not in py
                     for ps in (True, False):
                         me = tess(dict(q, op="state", phase_space=ps))[0]
                         py = G.tessellation_state(d, s, lg, per, ps)

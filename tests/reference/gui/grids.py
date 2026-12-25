@@ -2454,7 +2454,7 @@ def cached_partition_sets(cache_dir, snapshot, lagrangian=None, periodic: bool |
         if not desc:
             continue
         fl = _descriptor_fields(desc)
-        if "scalarDataset" in fl:       # (a run's with a particle value: the app's server and its zooms read none, so never this)
+        if "scalarDataset" in fl or "blocks" in fl:   # (a run's with a particle value or other data blocks: the app's server and its zooms never load it)
             continue
         if fl.get("format") not in _TESS_FORMATS or fl.get("input") != want_input:
             continue
@@ -2537,7 +2537,7 @@ def tessellation_state(cache_dir, snapshot, lagrangian=None, periodic: bool | No
         if not desc:
             continue
         fl = _descriptor_fields(desc)
-        if "scalarDataset" in fl:       # (a run's with a particle value: the app's server and its zooms read none, so never this)
+        if "scalarDataset" in fl or "blocks" in fl:   # (a run's with a particle value or other data blocks: the app's server and its zooms never load it)
             continue
         if fl.get("format") not in _TESS_FORMATS or fl.get("input") != want_input:
             continue

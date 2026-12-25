@@ -85,8 +85,7 @@ def table(snapdir, *extra, name="t.h5", seed=42, sample=100000):
 def reference(snapdir, method, mean_field=True, sigma=0.0, seed=42, sample=100000):
     import _veldiv_ref as R
     from scipy.stats import pearsonr
-    from dtfelib import FieldSet
-    from dtfelib import fields as dtfe
+    from dtfelib import FieldSet, spectra
     fs = FieldSet(snapdir, method=method)
     density = fs.density(units="mean")
     div = fs.load("divergence", mean_field=mean_field)
@@ -95,7 +94,7 @@ def reference(snapdir, method, mean_field=True, sigma=0.0, seed=42, sample=10000
     slope, dreg, vreg = R.compute_regression(delta, div, 1e-3, delta_range=LINEAR)
     R.RNG = np.random.default_rng(seed)
     ds, vs = R.sample_scatter_data(dreg, vreg, sample, delta_range=LINEAR)
-    cp = dtfe.get_cosmology_params(Z, 67.74, 0.3089, 0.6911)
+    cp = spectra.get_cosmology_params(Z, 67.74, 0.3089, 0.6911)
     return {"full": full, "slope": slope, "n_full": int(np.sum(np.abs(delta) > np.float32(1e-3))),
             "n_lin": len(dreg), "pearson": float(pearsonr(dreg, vreg)[0]),
             "rms": float(np.std(vreg - slope * dreg)), "ds": ds, "vs": vs, "delta": delta, "div": div,
@@ -108,7 +107,7 @@ def same(t, ref, exact_div=True):
     assert t["@n_linear"] == ref["n_lin"] and t["@n_full"] == ref["n_full"], (t["@n_linear"], ref["n_lin"])
     assert abs(t["@pearson_r"] - ref["pearson"]) < 2e-6, (t["@pearson_r"], ref["pearson"])
     assert t["@residual_rms"] == ref["rms"], (t["@residual_rms"], ref["rms"])
-    assert t["@slope_theory"] == ref["theory"], (t["@slope_theory"], ref["theory"])
+    assert abs(t["@slope_theory"] / ref["theory"] - 1) < 1e-13, (t["@slope_theory"], ref["theory"])
     assert t["@density_mean"] == float(ref["mean"])
     assert np.array_equal(t["sample_delta"], ref["ds"].astype(float)), "the scatter sample's contrasts"
     assert np.array_equal(t["sample_divergence"], ref["vs"].astype(float)), "the scatter sample's divergences"
@@ -177,26 +176,26 @@ def t_header_cosmology():
     what it lacks); the options override it. The measured numbers do not move."""
     need_lamina()
     import h5py
-    from dtfelib import fields as dtfe
+    from dtfelib.spectra import get_cosmology_params
     d = TMP / "COS" / "snapdir_050"
     make_output(d, "output", 1)
     with h5py.File(d / "combined_050.hdf5", "a") as f:
         f["Header"].attrs["Omega0"], f["Header"].attrs["OmegaLambda"] = 0.25, 0.75
         f["Header"].attrs["HubbleParam"] = 0.72
     t = table(d, "--estimator", "dtfe", name="cos.h5", sample=1000)
-    cp = dtfe.get_cosmology_params(Z, 72.0, 0.25, 0.75)
+    cp = get_cosmology_params(Z, 72.0, 0.25, 0.75)
     assert t["@cosmology"] == "header" and (t["@omega_m"], t["@omega_lambda"], t["@hubble_h"]) == (0.25, 0.75, 0.72)
-    assert t["@slope_theory"] == cp["slope_theory"] and t["@H_z"] == cp["H_z"], (t["@slope_theory"], cp)
+    assert abs(t["@slope_theory"] / cp["slope_theory"] - 1) < 1e-13 and t["@H_z"] == cp["H_z"], (t["@slope_theory"], cp)
     base = table(DT, "--estimator", "dtfe", name="cos_base.h5", sample=1000)
-    assert base["@cosmology"] == "header+planck2015" and base["@slope_theory"] == dtfe.get_cosmology_params(Z)[
-        "slope_theory"], base["@cosmology"]
+    assert base["@cosmology"] == "header+planck2015" and abs(
+        base["@slope_theory"] / get_cosmology_params(Z)["slope_theory"] - 1) < 1e-13, base["@cosmology"]
     for k in ("@slope", "@slope_full", "@pearson_r", "@residual_rms"):
         assert t[k] == base[k], k
     t = table(d, "--estimator", "dtfe", "--h0", "67.74", "--omega-m", "0.3089", "--omega-lambda", "0.6911",
               name="cos_opt.h5", sample=1000)
     assert t["@cosmology"] == "options" and t["@slope_theory"] == base["@slope_theory"], t["@cosmology"]
     t = table(d, "--estimator", "dtfe", "--h0", "70", name="cos_h0.h5", sample=1000)
-    assert t["@cosmology"] == "options+header" and t["@H_z"] == dtfe.get_cosmology_params(Z, 70.0, 0.25, 0.75)["H_z"]
+    assert t["@cosmology"] == "options+header" and t["@H_z"] == get_cosmology_params(Z, 70.0, 0.25, 0.75)["H_z"]
 
 
 def t_script():

@@ -229,6 +229,7 @@ std::string fields_table(const FieldsRequest& r) {
                 TableReader t(file.generic_string());
                 bool ok = t.attr_str("format") == kFormat && t.attr_str("grid") == in.density_path &&
                           t.attr_i64("grid_size") == in.stamp.at(0) && t.attr_i64("grid_mtime_ns") == in.stamp.at(1) &&
+                          t.attr_f64("cell_mpc") == cell && t.attr_f64("box_mpc") == in.full_box_mpc &&
                           t.attr_f64("sigma_cells") == sigma && t.attr_i64("footprint") == fp &&
                           t.attr_f64("gradient_threshold") == grad_threshold && t.attr_str("hessian") == hessian;
                 if (ok && tidal) ok = t.has("tidal_eigenvalues") && t.attr_str("catalogue") == cr.file &&

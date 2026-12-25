@@ -51,12 +51,12 @@ def make_snapshot():
 make_snapshot()
 
 
-def shapes(*args, smooth=2.5):
+def shapes(*args, smooth=2.5):                  # smooth: cells of this grid; None: the default catalogue, or args' own
     if not LAMINA.is_file():
         raise Skip(f"{LAMINA} is not built (make lamina)")
     out = TMP / f"shapes{len(list(TMP.glob('shapes*.h5')))}.h5"
-    p = subprocess.run([str(LAMINA), "shapes", str(ROOT), "--smooth-cells", repr(smooth), "-o", str(out), *map(str, args)],
-                       capture_output=True, text=True, timeout=900)
+    p = subprocess.run([str(LAMINA), "shapes", str(ROOT), *([] if smooth is None else ["--smooth-cells", repr(smooth)]),
+                        "-o", str(out), *map(str, args)], capture_output=True, text=True, timeout=900)
     assert p.returncode == 0, f"lamina shapes failed ({p.returncode}): {p.stderr.strip()[-600:]}"
     from dtfelib import lamina
     return lamina.read_table(out)
@@ -178,7 +178,7 @@ def t_theory():
 
 
 def t_another_smoothing():
-    """plot_smoothing_comparison's numbers at another smoothing come from the same command."""
+    """A smoothing in cells of the grid at hand."""
     t2 = shapes(smooth=3.5)
     assert abs(t2["@sigma_cells"] - 3.5) < 1e-12 and t2["@n_voids"] < table()["@n_voids"], (t2["@sigma_cells"], t2["@n_voids"])
 
@@ -272,32 +272,45 @@ def t_shape_filter_script():
 
 
 def t_smoothing_script():
-    """plot_smoothing_comparison draws one table per smoothing: its figures and its table's rows are those tables'."""
+    """plot_smoothing_comparison draws one table per smoothing: 5, 10 and 20 cells of a 512^3 grid of the box on this 96^3
+    one, in Mpc, all with the default catalogue's footprint, each point at its own length (5 cells: 0.94 of a cell here), the
+    dashed line at the default catalogue's; the text table's rows are those tables'."""
     import sys
     import matplotlib.pyplot as plt
     import plot_smoothing_comparison as M
-    from dtfelib import config, lamina
-    undo = _box_config()
-    argv = sys.argv
+    from dtfelib import cli, config
+    argv, save, drawn = sys.argv, M.style.save_figure, {}
+
+    def spy(fig, path, **kw):
+        ax = fig.axes[0]
+        drawn[Path(path).name] = [(np.asarray(ln.get_xdata(), float), np.asarray(ln.get_ydata(), float)) for ln in ax.lines]
+        save(fig, path, **kw)
+    M.style.save_figure = spy
     try:
-        M.SIGMAS = [2.5, 3.5]
         sys.argv = ["plot_smoothing_comparison.py", "--sim", "SIM", "--snap", "50", "--estimator", "ps",
                     "--data-root", str(TMP)]
         M.main()
-        t2 = lamina.shapes_of("SIM", "050", "ps", None, TMP, sigma_cells=3.5, say=None)
     finally:
-        sys.argv = argv
-        undo()
+        sys.argv, M.style.save_figure = argv, save
+        cli.use_data_root(None)
+        config.use_sim(os.environ["LAMINA_SIM"])
         plt.close("all")
+    own = shapes(smooth=None)
+    assert own["@sigma_mpc"] == 10 * BOX / 512 and own["@footprint"] == 3, (own["@sigma_mpc"], own["@footprint"])
+    want = [own if s == 10 else shapes("--smooth-mpc", s * BOX / 512, "--footprint", own["@footprint"], smooth=None)
+            for s in (5, 10, 20)]
+    assert want[0]["@n_voids"] > want[1]["@n_voids"] > want[2]["@n_voids"] > 5, [t["@n_voids"] for t in want]
     out = Path(config.figures_path("smoothing_comparison", "SIM", "ps"))
-    for name in ("smoothing_n_voids.png", "smoothing_mean_e.png", "smoothing_mean_p.png", "smoothing_prolate_fraction.png",
-                 "smoothing_prolate_fraction_T.png", "smoothing_mean_ca.png"):
+    for name, attr in (("smoothing_n_voids.png", "@n_voids"), ("smoothing_mean_e.png", "@mean_e"),
+                       ("smoothing_mean_p.png", "@mean_p"), ("smoothing_prolate_fraction.png", "@prolate_p"),
+                       ("smoothing_prolate_fraction_T.png", "@prolate_T"), ("smoothing_mean_ca.png", "@mean_ca")):
         assert (out / name).is_file(), name
+        (x, y), (dashed, _) = drawn[name]
+        assert x.tolist() == [s * BOX / 512 for s in (5, 10, 20)] and y.tolist() == [t[attr] for t in want], (name, x, y)
+        assert set(dashed.tolist()) == {own["@sigma_mpc"]}, (name, dashed)
     rows = (out / "smoothing_comparison.txt").read_text().splitlines()[2:]
-    assert len(rows) == 2, rows
-    want = (f"{Z:7.2f} {'050':>5} {3.5:6g} {t2['@n_voids']:8d} {t2['@mean_ca']:7.3f} {t2['@mean_e']:7.3f} "
-            f"{t2['@mean_p']:7.3f} {t2['@prolate_p']:9.1f} {t2['@prolate_T']:8.1f}")
-    assert rows[1] == want, (rows[1], want)
+    assert rows == [f"{Z:7.2f} {'050':>5} {s:6g} {t['@n_voids']:8d} {t['@mean_ca']:7.3f} {t['@mean_e']:7.3f} "
+                    f"{t['@mean_p']:7.3f} {t['@prolate_p']:9.1f} {t['@prolate_T']:8.1f}" for s, t in zip((5, 10, 20), want)], rows
 
 
 for name, fn in [("columns, counts, means, fractions", t_columns_and_stats), ("e and p histograms", t_histograms),

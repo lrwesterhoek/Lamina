@@ -10,7 +10,7 @@ from pathlib import Path
 import numpy as np
 from dtfelib import lamina
 from dtfelib.cli import add_series_arg, grids_read, make_parser, snapdir_path, add_ps_gradient_arg, use_snaps
-from dtfelib.cli import snapshot_series, run_series, report_series
+from dtfelib.cli import snapshot_series, run_series, report_series, end_series, no_such_grid
 from dtfelib import config
 from dtfelib import figures as style
 
@@ -85,8 +85,9 @@ def process_snapshot(snapshot, redshift, args):
         with tempfile.TemporaryDirectory(prefix="veldiv_") as work:
             t, dtype = veldiv_table(snapdir, redshift, args, work)
     except RuntimeError as e:                 # lamina's own message: no folder, no density or divergence grid...
-        print(f"  snapshot {snapshot}: left out: {e}")
-        return None
+        absent = no_such_grid(e) or not lamina.has_grids(args.sim, snapshot, args.method, args.prefix, args.data_root)
+        print(f"  snapshot {snapshot}: {'left out' if absent else 'FAILED'}: {e}")
+        return None if absent else False
 
     output_path = Path(OUTPUT_DIR) / f'snapshot_{snapshot}_z{redshift:.2f}'
     output_path.mkdir(parents=True, exist_ok=True)
@@ -154,7 +155,7 @@ def process_snapshot(snapshot, redshift, args):
         print(f"  Error processing snapshot {snapshot}: {e}")
         import traceback
         traceback.print_exc()
-        return None
+        return False
 
 def create_evolution_summary(results):
     """The redshift evolution from THIS run's snapshots (process_snapshot's numbers), not from the
@@ -231,7 +232,7 @@ def main():
     outcomes, failed_snapshots = run_series(snapshot_items,
                                             lambda snapshot, redshift: process_snapshot(snapshot, redshift, args),
                                             catch=True)
-    results = [r for r in outcomes if r is not None]   # a skipped snapshot (no grids) or a failed one is not processed
+    results = [r for r in outcomes if r]   # a skipped snapshot (no grids) or a failed one is not processed
     processed_count = len(results)
 
     if processed_count > 1:
@@ -243,6 +244,7 @@ def main():
     report_series(processed_count, len(snapshot_items), failed_snapshots, listed=True)
 
     print(f"\nOutput saved to: {OUTPUT_DIR}/")
+    end_series(outcomes)
 
 if __name__ == "__main__":
     main()

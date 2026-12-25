@@ -122,7 +122,7 @@ def measure_grid(density, centers_frac, r_v_mpc, cell_mpc: float, factor: float 
     if velocity is not None:
         lo_, hi_ = CRITERION_SHELL["velocity"]
         gv = velocity_shell_grid(velocity, centers_frac, r_cells, inner=lo_, outer=hi_)
-        from .fields import get_cosmology_params
+        from .spectra import get_cosmology_params
         c = get_cosmology_params(float(redshift))
         v_kms, kept["velocity"] = gv["v_shell"], gv["kept"]
         v_norm = v_kms / (c["H_z"] * c["a"] * r_v)

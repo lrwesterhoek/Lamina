@@ -95,6 +95,8 @@ void SPH_interpolation(vector<Particle_data> *particles,
     {
         size_t const *grid = &(userOptions.gridSize[0]);
         Box box = userOptions.redshiftCone;
+        for (size_t i=2; i<2*NO_DIM; ++i)
+            box[i] *= Real(PI/180.);           // angles degrees -> radians
         Real const *origin = &(userOptions.originPosition[0]);
         Real dx[NO_DIM];
         for (size_t i=0; i<NO_DIM; ++i)
@@ -202,7 +204,7 @@ void SPH_interpolation(vector<Particle_data> &p,
     else if ( not userOptions.redshiftConeOn )
         message << "The interpolation takes place inside the box of coordinates " << userOptions.region.print() << " on a " << MESSAGE::printElements( userOptions.gridSize, "*" ) << " grid:\n" << MESSAGE::Flush;
     else if ( userOptions.redshiftConeOn )
-        message << "The interpolation takes place inside the spherical coordinates " << userOptions.region.print() << " on a " << MESSAGE::printElements( userOptions.gridSize, "*" ) << " grid:\n" << MESSAGE::Flush;
+        message << "The interpolation takes place inside the spherical coordinates " << userOptions.redshiftCone.print() << " on a " << MESSAGE::printElements( userOptions.gridSize, "*" ) << " grid:\n" << MESSAGE::Flush;
     
     
     message << "Computing the kdtree for the SPH interpolation ... " << MESSAGE::Flush;
@@ -351,11 +353,11 @@ void SPH_interpolation(vector<Particle_data> &p,
             if ( userOptions.aField.velocity ) q->velocity[id] += p[i].velocity() * temp1;
             if ( userOptions.extensive )
             {
-                if ( userOptions.aField.scalar ) q->scalar[id] += p[i].scalar() * temp1;
+                if ( userOptions.aField.scalar ) q->scalar[id] += p[i].scalar() * temp1 / d[i];
             }
             else
             {
-                if ( userOptions.aField.scalar ) q->scalar[id] += p[i].scalar() * temp1 / d[i];
+                if ( userOptions.aField.scalar ) q->scalar[id] += p[i].scalar() * temp1;
             }
         }
     }

@@ -4,6 +4,7 @@
 #include "runlog.h"
 #include "run_layout.h"
 
+#include "../field_table.h"
 #include "../posix_compat.h"
 #include <signal.h>
 
@@ -507,6 +508,31 @@ std::string log_prefix(const std::string& name) {
     return name;
 }
 
+std::vector<std::string> set_files(const std::string& dir, const std::string& prefix) {
+    const std::string head = prefix + ".";
+    std::set<std::string> names;
+    for (const auto& name : list_dir(dir))
+        if (starts_with(name, head)) names.insert(name);
+    std::map<std::string, bool> known;         // is there a set of this longer prefix?
+    const auto is_set = [&](const std::string& p) {
+        const auto [it, fresh] = known.emplace(p, false);
+        if (!fresh) return it->second;
+        bool found = names.count(p + ".manifest.json") > 0;
+        for (const char* sfx : kLogSuffixes) found = found || names.count(p + sfx) > 0;
+        for (const auto& row : fieldtable::kRows)
+            found = found || names.count(p + "." + row.suffix) > 0 || names.count(p + ".a_" + row.suffix) > 0;
+        return it->second = found;
+    };
+    std::vector<std::string> out;
+    for (const auto& name : names) {
+        bool other = false;
+        for (size_t k = name.find('.', head.size()); k != std::string::npos && !other; k = name.find('.', k + 1))
+            other = is_set(name.substr(0, k));
+        if (!other) out.push_back(name);
+    }
+    return out;
+}
+
 // ===================================================================================================== durations
 std::optional<double> parse_duration(std::string_view t) {
     double total = 0;
@@ -844,6 +870,23 @@ std::vector<std::string> RunRecord::fields() const {   // `--field ((?:(?!--)\S+
         if (reps) return py_split(s.substr(k + lit.size(), i - k - lit.size()));
     }
     return {};
+}
+
+std::string RunRecord::stream_twins() const {
+    const std::vector<std::string> words = py_split(command);
+    std::string twins;
+    if (auto it = std::find(words.begin(), words.end(), "--ps-stream-twins"); it != words.end())
+        while (++it != words.end() && it->rfind("--", 0) != 0) twins += (twins.empty() ? "" : " ") + *it;
+    return !twins.empty() ? twins : has("--ps-no-stream-average") || has("--per-tet-gradient") ? "" : "all";
+}
+
+std::string RunRecord::density_weighted() const {
+    const auto f = fields();
+    std::string out;
+    for (const char* name : {"velocity", "divergence", "shear", "vorticity"})
+        if (std::find(f.begin(), f.end(), std::string(name) + "Rho_a") != f.end())
+            out += (out.empty() ? "" : " ") + std::string(name);
+    return out;
 }
 
 std::string RunRecord::merge() const {   // `(?:^|\s)--ps-merge[ =](\S+)`
@@ -1340,9 +1383,8 @@ RunRecord parse_runlog(const std::string& path_in, const std::string& sim, std::
     }
     const auto inputs_v = run_inputs(rec);
     const std::set<std::string> inputs(inputs_v.begin(), inputs_v.end());
-    const std::string dir = parent_of(rec.path), log = rec.prefix + ".runlog", head = rec.prefix + ".";
-    for (const auto& name : list_dir(dir)) {
-        if (!starts_with(name, head)) continue;
+    const std::string dir = parent_of(rec.path), log = rec.prefix + ".runlog";
+    for (const auto& name : set_files(dir, rec.prefix)) {
         const std::string p = join(dir, name), sfx = pathlib_suffix(name);
         if (!is_file(p) || sfx == ".runlog" || sfx == ".json" || starts_with(name, log) || is_run_file(name)) continue;
         const std::string low = lower_ascii(sfx);

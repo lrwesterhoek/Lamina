@@ -68,13 +68,14 @@ void randomSample(std::vector<Particle_data> particles,
 
 
 
-// Generate a Poisson distribution of particles in a unit box.
+// Replace the particles by a Poisson distribution in a unit box.
 void randomParticles(std::vector<Particle_data> *particles,
                      User_options *userOptions )
 {
     size_t noParticles = 1;
     for (int i=0; i<NO_DIM; ++i)
         noParticles *= userOptions->poisson;
+    particles->clear();
     particles->reserve( noParticles );
     MESSAGE::Message message( userOptions->verboseLevel );
     message << "\nGenerating a Poisson distribution of " << noParticles << " particles of equal weight in a box of size unity ... " << MESSAGE::Flush;

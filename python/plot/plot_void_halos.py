@@ -151,6 +151,13 @@ def _poisson_1sigma(n):
     return lo, hi
 
 
+def _share_1sigma(k, n):
+    """Wilson (1927): the 1-sigma lower and upper limits of the share k / n of k halos that are among the n."""
+    p, w = k / n, 1.0 / (1.0 + 1.0 / n)
+    half = w * np.sqrt(p * (1.0 - p) / n + 0.25 / n ** 2)
+    return w * (p + 0.5 / n) - half, w * (p + 0.5 / n) + half
+
+
 def plot_hmf(t, where, path):
     """'<path>_counts': dn/dlog10 M of the halos within --hmf-x R of a void (the union of those spheres) and in the whole
     box; '<path>_ratio': the one over the other."""
@@ -186,8 +193,9 @@ def plot_hmf(t, where, path):
     if not ok.any():
         return True                                    # no halo in the voids: nothing to compare
     fig, ax = style.line_figure()
-    r = (nv[ok] / vv) / (nb[ok] / vb)
-    style.line(ax, mass[ok], r, err=r * np.sqrt(1 / nv[ok] + 1 / nb[ok]), color=style.COLORS[0])
+    p, r = nv[ok] / nb[ok], vb / vv
+    lo, hi = _share_1sigma(nv[ok], nb[ok])             # (the halos in the voids are among those of the box)
+    style.line(ax, mass[ok], r * p, err=[r * (p - lo), r * (hi - p)], color=style.COLORS[0])
     style.level(ax, 1)
     mass_axis(ax)
     ax.set_ylabel(f"halos {inside} / in the box")

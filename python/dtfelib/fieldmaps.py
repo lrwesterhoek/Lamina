@@ -12,7 +12,7 @@ import numpy as np
 
 from . import config, drawn, lamina, names
 from . import figures as style
-from .cli import no_grids, snapdir_path
+from .cli import no_grids, no_such_grid, snapdir_path
 
 #: the maps by name: the field of 'lamina slices', and whether --smooth / --smooth-mpc applies to it
 MAPS = {
@@ -105,10 +105,19 @@ def plot_shear(shear_slice, slice_dim, box_size, redshift=None, save_path=None, 
     return True
 
 
+def _shares(t, name, of, end="") -> str:
+    """How much of the volume or slice is in cells with 2 streams or more, and in cells that a fold touches at all (the
+    only share in a table of an older lamina, there called multi_percent)."""
+    if f"@{name}_multi{end}" not in t:
+        return f"{t[f'@{name}_multi_percent{end}']:.2f}% of the {of} touched by a fold"
+    return (f"{100 * t[f'@{name}_multi{end}']:.2f}% of the {of} multi-stream (2 or more), "
+            f"{100 * t[f'@{name}_touched{end}']:.2f}% touched by a fold")
+
+
 def _draw(name, t, d, box, z, path, run) -> bool:
     if name == "density": return plot_density(t[f"density_{d}"], d, box, z, path, run)
     if name == "streams":
-        print(f"    streams: max {t[f'@streams_slice_max_{d}']:.2f}, {t[f'@streams_slice_multi_percent_{d}']:.1f}% multi-stream")
+        print(f"    streams: max {t[f'@streams_slice_max_{d}']:.2f}, {_shares(t, 'streams_slice', 'slice', f'_{d}')}")
         return plot_streams(t[f"streams_{d}"], d, box, z, path, run)
     if name == "velocity": return plot_velocity(t, d, box, z, path, run)
     if name == "speed": return plot_scalar_log(t[f"velMag_{d}"], d, box, "speed", z, path, run)
@@ -140,7 +149,7 @@ def slices_table(snap_dir, args, maps):
 
 def draw_snapshot(args, snap, maps, force=False) -> int:
     """Draw the maps 'maps' of a snapshot, those its grids hold: how many figures were drawn, -1 when there is nothing to
-    draw. args: a map script's (add_map_args)."""
+    draw, -2 when lamina cannot read the grids. args: a map script's (add_map_args)."""
     if args.smooth > 0 and args.smooth_mpc > 0:
         raise SystemExit("give --smooth (cells) or --smooth-mpc, not both")
     snap_dir = snapdir_path(args.sim, snap, args.data_root)
@@ -148,8 +157,9 @@ def draw_snapshot(args, snap, maps, force=False) -> int:
         info = _slices(snap_dir, args, maps, "--info")
     except RuntimeError as e:
         why = str(e).replace("lamina slices: ", "")
-        print(f"snapshot {snap:03d}: {no_grids(args.method)}, left out" if why.startswith("no DTFE output fields") else f"Error: snapshot {snap:03d}: {why}")
-        return -1
+        absent = no_such_grid(e) or not lamina.has_grids(args.sim, snap, args.method, args.prefix, args.data_root)
+        print(f"snapshot {snap:03d}: {no_grids(args.method)}, left out" if absent else f"Error: snapshot {snap:03d}: {why}")
+        return -1 if absent else -2
     has = [n for n in maps if MAPS[n][0] in info["@fields"]]
     z, ps = info["@redshift"], info["@method"] == "ps"
     label = "PS-DTFE" if ps else "DTFE"
@@ -181,8 +191,7 @@ def draw_snapshot(args, snap, maps, force=False) -> int:
     if "density" in t["@fields"]:
         print(f"  density / mean: min {t['@density_min']:.4e}, max {t['@density_max']:.4e}, mean {t['@density_mean']:.4e}")
     if "streams" in t["@fields"]:
-        print(f"  streams: max {t['@streams_max']:.2f}, mean {t['@streams_mean']:.2f}, "
-              f"{t['@streams_multi_percent']:.2f}% multi-stream")
+        print(f"  streams: max {t['@streams_max']:.2f}, mean {t['@streams_mean']:.2f}, {_shares(t, 'streams', 'volume')}")
     if "velmag" in t["@fields"]:
         print(f"  speed: mean {t['@velMag_mean']:.4g} km/s")
     if "velocity" in t["@fields"]:                  # the arrows' block means: as the deposit weighted the cells

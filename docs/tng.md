@@ -29,8 +29,12 @@ The app offers these folders by default; `lamina twin` and `lamina box-set` take
   the box are in Mpc, as in TNG's outputs.
 - `./lamina runs grids <run>` makes the grids of a twin's, zoom's or box's snapshots there, with the PS-DTFE options its
   `twin.json` or `zoom.json` gives, and skips the snapshots that have them (`--snapshots N...`, `--name ps_output512`,
-  `--dry-run`; other options go to PS-DTFE). `./lamina runs place <snapshot>` prints the output name a script of your own
-  should give to PS-DTFE, and `--settings` writes the `.gui.json`.
+  `--dry-run`; other options go to PS-DTFE). Grids of an earlier snapshot in its place (another redshift, size or date in
+  the `.gui.json`) are made again, and the void catalogues and mean-field grids made from them move to
+  `<prefix>.superseded/`. Where that cannot be told (a run copied with new dates, no `.gui.json`) they are kept and a line
+  says so. It stops when the grids there have another grid size, window or cells than asked for: `--force` makes them
+  again, `--name` keeps both. `./lamina runs place <snapshot>` prints the output name a script of your own should give to
+  PS-DTFE, and `--settings` writes the `.gui.json`.
 - `./lamina runs list` lists the grids of every run by kind of simulation, box, particles, redshift and grid (`--json` for
   a script).
 
@@ -46,7 +50,9 @@ Settings write, `TNG_API_KEY` or `-k KEY`); without snapshot numbers it fetches 
 (`--groupcats`), `-t` (`--trees`) and `-i` (`--ics`) fetch the group catalogues, the merger trees and the initial
 conditions. `./lamina merge` merges the chunks into one h-free file per snapshot (`--ics` writes `combined_ics.hdf5`,
 the initial positions PS-DTFE reads; `--add-fields` adds the per-particle datasets to an older file; `--verify`
-compares a file with its chunks; `--delete-chunks` removes chunks only after they verify).
+compares a file with its chunks; `--delete-chunks` removes chunks only after they verify, and keeps those of a snapshot
+with gas, stars or black holes, which the merged file does not carry, unless `--drop-other-types` is given; `--trees`
+merges only when the chunks' numbers have no gap).
 
 ```bash
 LAMINA_SIM=TNG100-3-Dark scripts/download_snapshots.sh 50 99
@@ -75,8 +81,9 @@ scalar field (`<prefix>.a_scalar`); give such a run its own `OUTPUT_PREFIX` (for
 ## The pipeline
 
 `scripts/run_ps_pipeline.sh` runs `run_ps_dtfe.sh` over every snapshot of every simulation in
-`SIMS` and evaluates a full-box hi-res slice per snapshot. It skips a snapshot whose outputs are newer than its inputs
-and whose run log shows the same settings; `FORCE=1` recomputes everything.
+`SIMS` and evaluates a full-box hi-res slice per snapshot. It skips a snapshot whose outputs are newer than its inputs,
+whose run log shows the same settings, and whose grids are still as the run's record says, made with the initial
+positions that are there now; `FORCE=1` recomputes everything.
 
 ```bash
 SIMS=all scripts/run_ps_pipeline.sh
@@ -93,8 +100,9 @@ a second driver on it. A run that finished and wrote every file it planned is re
 program, arguments, the stamps of its input files and each file's size and time;
 [output-files.md](output-files.md#the-manifest)), beside the records of the mean-field grids and coarse copies. A
 snapshot whose manifest records the very run a driver would start (the same build of the program, the same arguments,
-its input files unchanged and every file as the run left them) is not run again: the driver says *Up to date* and runs
-only the steps after it, each of which makes only what is missing (the mean-field grids, the coarse copies, the void
+its input files unchanged, every file as the run left them, the velocity gradient of the same kind, and no field left out
+that this run would make, such as those a GPU run leaves to the CPU) is not run again: the driver says *Up to date* and
+runs only the steps after it, each of which makes only what is missing (the mean-field grids, the coarse copies, the void
 catalogue, the kept tessellation; a smooth sheet that is not there is left to Explore's first exact zoom). `FORCE=1`
 runs it again (the app's *Start over* tick sets it, with `LAMINA_RESUME=0`); a killed run's checkpoint is always taken
 up; a dry run counts such snapshots as up to date.
@@ -215,10 +223,10 @@ or `swift/params.yml`), `run_twin.sh` and `twin.json`, and prints the run's memo
   the largest scales. `--ics-only` stops after the initial conditions; a later run with the same
   settings starts from them, and with `--reuse-ics` from any that are there.
 - A folder that holds a twin's snapshots is refused, except with `--continue` (a run that stopped), with `--reuse-ics`
-  (the same twin once more; its snapshots are kept as `snapshot_NNN.hdf5.earlier` until the new run is done) and with
-  `--ics-only` (its own initial conditions again, for example for a zoom after they were deleted; its settings and
-  snapshots stay). So is a folder in which a twin, a zoom or a box set is running at that moment, also one that
-  `run_twin.sh` started: two programs would write the same files.
+  (the same twin once more, with the same dark energy; its snapshots are kept as `snapshot_NNN.hdf5.earlier` until the
+  new run is done) and with `--ics-only` (its own initial conditions again, for example for a zoom after they were
+  deleted; its settings and snapshots stay). So is a folder in which a twin, a zoom or a box set is running at that
+  moment, also one that `run_twin.sh` started: two programs would write the same files.
 - `gadget4/param.txt` and `swift/params.yml` name their files relative to the twin folder (Gadget-4 reads a value
   only up to its first space, so absolute paths broke in folders like `/Volumes/Samsung T7/...`): start the codes from
   there, as `run_twin.sh` and `lamina twin` do. A stopped Gadget-4 run continues from its restart files (every 2 hours,
@@ -227,7 +235,8 @@ or `swift/params.yml`), `run_twin.sh` and `twin.json`, and prints the run's memo
 - On a Slurm cluster (Snellius, Hábrók) `lamina twin` takes the job's tasks, CPUs and memory, starts Gadget-4 with
   `srun`, and stops it with restart files before the job's time limit (exit 75) for the next job to `--continue`;
   `scripts/cluster/twin_gadget4.sbatch` chains the jobs. See [cluster.md](cluster.md).
-- The output redshifts come from `--redshifts` or from a TNG folder's snapshots (`--redshifts-of`, `--snaps`).
+- The output redshifts come from `--redshifts` or from the snapshots in a TNG folder (`--redshifts-of`); `--snaps` names
+  numbers instead, also ones the folder lacks (a redshift that no header there has is interpolated, and it says so).
   Gadget-4 writes each output at the nearest point of its largest-timestep grid, so a snapshot's redshift can be a
   little off the one asked for (a = 0.5 came out as 0.496): its Header/Time holds the real one. The
   `#OUTPUT_NON_SYNCHRONIZED_ALLOWED` line in `gadget4/Config.sh` gives the exact times (untested).
@@ -596,7 +605,7 @@ python3 python/plot/plot_anti_halos.py --twin /path/to/twin300 --mirror /path/to
   anti-halo that holds each void's minimum, beside the volume the anti-halos fill (random points), and the share of the
   anti-halos of each mass that hold a minimum and a catalogued void. It also gives the anti-halo that shares most with
   the sphere of R_v (Jaccard index, matched when each is the other's best and above `--min-jaccard 0.2`), beside the
-  same catalogue moved at random `--n-random` times.
+  same catalogue moved at random `--n-random` times. A catalogue of another redshift's grid or of the mirror's is refused.
 - Two warnings from that pair (z = 0, the catalogue's 5.9 Mpc smoothing): the ellipsoid's directions match the
   anti-halo's only for voids larger than about 2.5 smoothing lengths (for smaller ones the long axis points across it),
   and a catalogue made with `--gate ellipsoid` leaves out most of the largest voids (of the anti-halos above 4e14 Msun
@@ -682,8 +691,9 @@ pixels across the box (or a `--range` and `--window` of it), one request per sli
 server with its tessellation cache and compact copies, the TNG runs' `--ps-vertex-mass`, initial positions and
 `--padding 50`). It writes float32 stacks (`density`, `streams`, `caustic` by default; `velocity`, `dispTrace`, `velDiv`
 on request) to `<snapdir>/pointeval_stack_<axis><nu>x<slices>/` and marks each slice in `done.u8` once it is on the
-disk, so a stopped run continues where it was. `--estimate` prints the points, disk and memory first; `--max-slices 3`
-times a few slices and prints the time left. `dtfelib.pointstack.PointStack` reads a stack (slices, the plane across them,
+disk, so a stopped run continues where it was; it refuses to when another snapshot or other initial positions are at
+their paths by then. `--estimate` prints the points, disk and memory first; `--max-slices 3` times a few
+slices and prints the time left. `dtfelib.pointstack.PointStack` reads a stack (slices, the plane across them,
 thick-slab means) and `python/plot/plot_pointeval_stack.py` draws them or a fly-through movie. A finished stack with a
 density gets its void catalogue at the end (`voids_gatenone.h5` in the stack folder, `./lamina voids`; `--no-voids`
 skips it).

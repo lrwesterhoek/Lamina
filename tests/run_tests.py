@@ -1074,6 +1074,248 @@ def test_unreadable_hdf5_input(tmpdir):
         report(name, False, str(e))
 
 
+def test_header_format(tmpdir):
+    """'--output-format 100': a command line longer than the header's 760-byte block is shortened in it, the file is whole and
+    its id is 1; a scalar gradient has a type of its own (21, a scalar 20)."""
+    name = "header_format"
+    import struct
+    infile = os.path.join(tmpdir, f"{name}.txt")
+    write_text_input(infile, make_lattice_particles(8, 10.0), (0, 10, 0, 10, 0, 10))
+    real = 8 if PRECISION == "double" else 4
+    try:
+        for length in (700, 762, 900):         # (macOS takes no path over 1024)
+            folder = tmpdir
+            while len(folder) < length:
+                folder = os.path.join(folder, "d" * min(100, max(1, length - len(folder))))
+            os.makedirs(folder)
+            ok, output = _run_raw(["-i", "111", "-o", "100", "-g", "4", "-f", "density", "scalar", "scalarGradient",
+                                   "--mpc-unit", "1", "--periodic"], infile, os.path.join(folder, "o"))
+            if not ok:
+                raise AssertionError(f"DTFE failed with an output name of {len(folder)} characters")
+            for ext, comps, kind in ((".den", 1, 1), (".scalar", 1, 20), (".scalarGrad", 3, 21)):
+                with open(os.path.join(folder, "o" + ext), "rb") as f:
+                    data = f.read()
+                if len(data) != 8 + 1024 + 8 + 8 + 64 * comps * real + 8:
+                    raise AssertionError(f"{ext}: {len(data)} bytes")
+                head = data[8:8 + 1024]
+                text = head[256:256 + 760].split(b"\0")[0].decode()
+                if struct.unpack("<Q", head[1016:])[0] != 1:
+                    raise AssertionError(f"{ext}, a command of {length} characters and more: the file id is {head[1016:].hex()}")
+                if struct.unpack("<i", head[32:36])[0] != kind:
+                    raise AssertionError(f"{ext}: type {struct.unpack('<i', head[32:36])[0]}, not {kind}")
+                if infile not in text or not text.endswith(" ;  "):
+                    raise AssertionError(f"{ext}: the header's command is {text!r}")
+        report(name, True)
+    except AssertionError as e:
+        report(name, False, str(e))
+
+
+def test_partition_index_text(tmpdir):
+    """'--partition-index' in the text formats: a row for every cell of the partition and no other, its index (112) and its
+    position (113) those of the whole grid's cell with that value. The header format keeps the whole grid, the partition grid
+    and the index."""
+    name = "partition_index_text"
+    import struct
+    box, grid, split = 100.0, (14, 15, 16), ["2", "1", "2"]
+    infile = os.path.join(tmpdir, f"{name}.txt")
+    write_text_input(infile, make_seeded_random_particles(4000, box, seed=5), (0, box, 0, box, 0, box))
+    common = ["-i", "111", "-f", "density", "--mpc-unit", "1", "--periodic", "-g"] + [str(g) for g in grid]
+    try:
+        whole = os.path.join(tmpdir, f"{name}_whole")
+        if not _run_raw(common + ["-o", "101"], infile, whole)[0]:
+            raise AssertionError("the whole run failed")
+        ref = _read_float32(whole + ".den")
+        rows = 0
+        for part in range(4):
+            for fmt in (112, 113, 100):
+                out = os.path.join(tmpdir, f"{name}_{part}_{fmt}")
+                ok, output = _run_raw(common + ["-o", str(fmt), "--partition"] + split + ["--partition-index", str(part)], infile, out)
+                if not ok:
+                    raise AssertionError(f"format {fmt} failed")
+                if fmt == 100:
+                    with open(out + ".den", "rb") as f:
+                        head = f.read(1032)[8:]
+                    if struct.unpack("<4Q", head[:32]) != grid + (14 * 15 * 16,) or struct.unpack("<4i", head[40:56]) != (2, 1, 2, part):
+                        raise AssertionError(f"the header holds the grid {struct.unpack('<4Q', head[:32])}, the split and index "
+                                             f"{struct.unpack('<4i', head[40:56])}")
+                    continue
+                with open(out + ".den") as f:
+                    lines = [[float(w) for w in line.split()] for line in f]
+                if fmt == 112:
+                    rows += len(lines)
+                for x, y, z, value in lines:
+                    c = [x, y, z] if fmt == 112 else [q / box * n - 0.5 for q, n in zip((x, y, z), grid)]
+                    i, j, k = (int(round(q)) for q in c)
+                    if max(abs(q - r) for q, r in zip(c, (i, j, k))) > 1e-3 or not (0 <= i < 14 and 0 <= j < 15 and 0 <= k < 16):
+                        raise AssertionError(f"format {fmt}, partition {part}: {x} {y} {z} is no cell")
+                    if abs(value - ref[(i * 15 + j) * 16 + k]) > 1e-4 * abs(value) + 1e-5:
+                        raise AssertionError(f"format {fmt}, partition {part}: {value} at cell {i} {j} {k}, the whole run has "
+                                             f"{ref[(i * 15 + j) * 16 + k]}")
+        if rows != 14 * 15 * 16:
+            raise AssertionError(f"the four partitions hold {rows} rows for {14 * 15 * 16} cells")
+        report(name, True)
+    except AssertionError as e:
+        report(name, False, str(e))
+
+
+def test_poisson(tmpdir):
+    """'--poisson n': n^3 random particles and nothing else, with the output name alone or after a snapshot, which is not
+    read: the mean density is 1. PS-DTFE refuses it."""
+    name = "poisson"
+    args = ["--poisson", "20", "--seed", "3", "--periodic", "-g", "8", "-f", "density_a", "--mpc-unit", "1", "-o", "101"]
+    infile = os.path.join(tmpdir, f"{name}.txt")
+    write_text_input(infile, make_lattice_particles(8, 10.0, weight=2.0), (0, 10, 0, 10, 0, 10))
+    try:
+        grids = []
+        for tag, inputs, extra in (("alone", [], []), ("option", ["--output-file"], []), ("snap", [infile], ["-i", "111"]),
+                                   ("split", [], ["--partition", "2", "1", "1"])):
+            out = os.path.join(tmpdir, f"{name}_{tag}")
+            r = subprocess.run([DTFE_BIN] + inputs + [out] + args + extra, capture_output=True, text=True, timeout=120)
+            if r.returncode != 0:
+                raise AssertionError(f"{tag}: exit {r.returncode}: {(r.stdout + r.stderr).strip().splitlines()[-1:]}")
+            grids.append(_read_float32(out + ".a_den"))
+            assert_close(sum(grids[-1]) / 512, 1.0, 1e-3, f"{tag}: the mean density")
+            worst = max(abs(a - b) for a, b in zip(grids[0], grids[-1]))
+            if worst > 1e-5:
+                raise AssertionError(f"{tag}: {worst:.2e} off the grid without a snapshot")
+        ps_bin = os.path.join(os.path.dirname(DTFE_BIN), "PS-" + os.path.basename(DTFE_BIN))
+        if os.path.isfile(ps_bin):
+            r = subprocess.run([ps_bin, infile, os.path.join(tmpdir, f"{name}_ps"), "-i", "111"] + args, capture_output=True,
+                               text=True, timeout=120)
+            if r.returncode == 0 or "no initial positions" not in r.stdout + r.stderr:
+                raise AssertionError(f"PS-DTFE did not refuse it: exit {r.returncode}")
+        report(name, True)
+    except AssertionError as e:
+        report(name, False, str(e))
+
+
+def test_voronoi(tmpdir):
+    """'--voronoi': every grid cell holds the mass over the Voronoi volume of the particle nearest to its centre, against
+    scipy's Voronoi cells of the periodically copied particles; on a lattice whose cells are all cubes, 1 everywhere;
+    too few particles for a tessellation: 0. A redshift cone is refused."""
+    name = "voronoi"
+    try:
+        import numpy as np
+        from scipy.spatial import ConvexHull, Voronoi, cKDTree
+    except ImportError:
+        skip(name, "numpy/scipy not importable", required=False)
+        return
+    box, n, g = 100.0, 10, 24
+    infile = os.path.join(tmpdir, f"{name}.txt")
+    parts = [(x, y, z, 1.0 + i % 3) for i, (x, y, z, _) in enumerate(make_seeded_random_particles(n ** 3, box, seed=3))]
+    write_text_input(infile, parts, (0, box, 0, box, 0, box))
+    x, m = np.array(parts)[:, :3], np.array(parts)[:, 3]
+    copies = np.concatenate([x + box * np.array([i, j, k]) for i in (0, -1, 1) for j in (0, -1, 1) for k in (0, -1, 1)])
+    vor = Voronoi(copies[((copies > -0.35 * box) & (copies < 1.35 * box)).all(axis=1)])     # (the originals stay first)
+    volume = np.array([ConvexHull(vor.vertices[vor.regions[vor.point_region[i]]]).volume for i in range(len(x))])
+    centre = (np.stack(np.meshgrid(*[np.arange(g)] * 3, indexing="ij"), -1).reshape(-1, 3) + 0.5) * box / g
+    want = (m / volume / (m.sum() / box ** 3))[cKDTree(x, boxsize=box).query(centre)[1]]
+    lattice = os.path.join(tmpdir, f"{name}_lattice.txt")
+    write_text_input(lattice, make_lattice_particles(8, box), (0, box, 0, box, 0, box))
+    try:
+        assert_close(volume.sum(), box ** 3, 1e-9, "scipy's volumes")
+        for tag, extra in (("single", ["-f", "density", "density_a"]), ("split", ["-f", "density_a", "--partition", "2", "1", "2"])):
+            out = os.path.join(tmpdir, f"{name}_{tag}")
+            ok, output = _run_raw(["-i", "111", "-o", "101", "-g", str(g), "--mpc-unit", "1", "--periodic", "--voronoi"] + extra, infile, out)
+            if not ok:
+                raise AssertionError(f"DTFE --voronoi failed ({tag})")
+            for ext in (".a_den",) + ((".den",) if tag == "single" else ()):
+                off = np.abs(np.array(_read_float32(out + ext)) / want - 1.0)
+                if off.max() > 1e-4:
+                    raise AssertionError(f"{tag}, {ext}: {int((off > 1e-4).sum())} of {g ** 3} cells are not the Voronoi density of "
+                                         f"their nearest particle (up to {off.max():.2f} off)")
+        ok, output = _run_raw(["-i", "111", "-o", "101", "-g", "16", "-f", "density", "--mpc-unit", "1", "--periodic", "--voronoi"],
+                              lattice, os.path.join(tmpdir, f"{name}_lattice"))
+        den = np.array(_read_float32(os.path.join(tmpdir, f"{name}_lattice.den"))) if ok else np.zeros(1)
+        if not ok or np.abs(den - 1.0).max() > 1e-4:
+            raise AssertionError(f"the lattice's density runs from {den.min()} to {den.max()}, not 1")
+        # three particles, no cell of the tessellation: a density of 0; and no cone grid
+        few, args = os.path.join(tmpdir, f"{name}_few"), ["-i", "111", "-o", "101", "-g", "4", "--mpc-unit", "1", "--voronoi"]
+        write_text_input(few + ".txt", parts[:3], (0, box, 0, box, 0, box))
+        if not _run_raw(args + ["-f", "density", "--no-padding-test"], few + ".txt", few)[0] or any(_read_float32(few + ".den")):
+            raise AssertionError("three particles without a tessellation: not a density of 0")
+        ok, output = _run_raw(args + ["--redshift-cone", "5", "40", "30", "150", "10", "350", "--cone-origin", "50", "50", "50"], infile, few)
+        if ok or "Conflicting options" not in output:
+            raise AssertionError("'--voronoi' with '--redshift-cone' was not refused")
+        report(name, True)
+    except AssertionError as e:
+        report(name, False, str(e))
+
+
+def test_snapshot_part(tmpdir):
+    """One file of a snapshot in several, given by its own name, is refused by both binaries (it would be read as the whole
+    box) with the name that stands for them all; that name, a file merged from the parts whose header still gives their
+    number, and a header without totals are read. The totals' high word counts. Gadget HDF5 and Gadget-2 binary."""
+    name = "snapshot_part"
+    import struct
+    try:
+        import h5py
+        import numpy as np
+    except ImportError:
+        skip(name, "h5py/numpy not importable", required=False)
+        return
+    n, box, parts = 12, 10.0, 3
+    q = (np.indices((n, n, n)).reshape(3, -1).T + 0.5) * (box / n)
+    x = (q + 0.2 * box / n * np.sin(2 * np.pi * q[:, [1, 2, 0]] / box)) % box
+
+    def hdf5(file, rows, files, total, high=0):
+        with h5py.File(os.path.join(tmpdir, file), "w") as f:
+            h = f.create_group("Header")
+            h.attrs.create("NumPart_ThisFile", np.array([0, len(rows), 0, 0, 0, 0], np.int32))
+            if total is not None:
+                h.attrs.create("NumPart_Total", np.array([0, total, 0, 0, 0, 0], np.uint32))
+                h.attrs.create("NumPart_Total_HighWord", np.array([0, high, 0, 0, 0, 0], np.uint32))
+            h.attrs.create("MassTable", np.array([0, 1.0, 0, 0, 0, 0]))
+            h.attrs.create("NumFilesPerSnapshot", np.int32(files))
+            for k, v in (("BoxSize", box), ("Time", 1.0), ("Redshift", 0.0), ("Omega0", 0.3), ("OmegaLambda", 0.7), ("HubbleParam", 0.7)):
+                h.attrs.create(k, np.float64(v))
+            g = f.create_group("PartType1")
+            for k, v in (("Coordinates", x[rows]), ("InitialCoordinates", q[rows]), ("Velocities", 0 * x[rows])):
+                g.create_dataset(k, data=v.astype(np.float32))
+            g.create_dataset("ParticleIDs", data=np.asarray(rows, np.uint64))
+
+    def binary(file, rows, files, total):
+        header = struct.pack("<6i6d2d2i6i2id", 0, len(rows), 0, 0, 0, 0, 0, 1.0, 0, 0, 0, 0, 1.0, 0.0, 0, 0,
+                             0, total, 0, 0, 0, 0, 0, files, box).ljust(256, b"\0")
+        with open(os.path.join(tmpdir, file), "wb") as f:
+            for block in (header, x[rows].astype("<f4").tobytes(), np.zeros((len(rows), 3), "<f4").tobytes(), np.asarray(rows, "<u4").tobytes()):
+                f.write(struct.pack("<i", len(block)) + block + struct.pack("<i", len(block)))
+
+    every = np.arange(n ** 3)
+    for i, rows in enumerate(np.array_split(every, parts)):
+        hdf5(f"part_099.{i}.hdf5", rows, parts, n ** 3)
+        binary(f"part_004.{i}", rows, parts, n ** 3)
+    hdf5("merged.hdf5", every, parts, n ** 3)
+    hdf5("no_totals.hdf5", every, parts, 0)
+    hdf5("no_total.hdf5", every, parts, None)
+    hdf5("high_word.hdf5", every, parts, n ** 3, high=1)
+    ps_bin = os.path.join(os.path.dirname(DTFE_BIN), "PS-" + os.path.basename(DTFE_BIN))
+    lattice = ["--ps-elements", "lattice-linear", "--ps-lattice-ids"]
+    # the file, its options, the name the refusal gives (None: it is read)
+    cases = [("part_099.1.hdf5", [], "part_099.%i.hdf5"), ("part_099.%i.hdf5", [], None), ("merged.hdf5", [], None), ("no_totals.hdf5", [], None),
+             ("no_total.hdf5", [], None), ("high_word.hdf5", [], "of the 4294969024 particles"),
+             ("part_004.0", ["-i", "101"], "part_004.%i"), ("part_004.%i", ["-i", "101"], None)]
+    runs = [(DTFE_BIN, *c) for c in cases]
+    if os.path.isfile(ps_bin):
+        runs += [(ps_bin, *c) for c in cases if not c[1]] + [(ps_bin, "part_099.1.hdf5", lattice, "part_099.%i.hdf5"), (ps_bin, "part_099.%i.hdf5", lattice, None)]
+    try:
+        for b, file, options, want in runs:
+            what = f"{os.path.basename(b)} {file} {' '.join(options)}"
+            r = subprocess.run([b, os.path.join(tmpdir, file), os.path.join(tmpdir, "out_part"), "-g", "8", "-f", "density_a", "--mpc-unit", "1",
+                                "--periodic", *options], capture_output=True, text=True, timeout=120, stdin=subprocess.DEVNULL)
+            out = r.stdout + r.stderr
+            if want is None:
+                if r.returncode:
+                    raise AssertionError(f"{what}: exit {r.returncode}, {out.strip().splitlines()[-1:]}")
+                den = np.fromfile(os.path.join(tmpdir, "out_part.a_den"), "<f8" if PRECISION == "double" else "<f4")
+                assert_close(den.mean(), 1.0, 1e-3, what)
+            elif r.returncode != 1 or want not in out or "'%i'" not in out:
+                raise AssertionError(f"{what}: exit {r.returncode}, not refused with '{want}': {out.strip().splitlines()[-1:]}")
+        report(name, True)
+    except AssertionError as e:
+        report(name, False, str(e))
+
+
 def main():
     global VERBOSE
 
@@ -1119,6 +1361,11 @@ def main():
         test_fractional_region_noncubic(tmpdir)
         test_hi_reader_species_guard(tmpdir)
         test_unreadable_hdf5_input(tmpdir)
+        test_header_format(tmpdir)
+        test_partition_index_text(tmpdir)
+        test_poisson(tmpdir)
+        test_voronoi(tmpdir)
+        test_snapshot_part(tmpdir)
         test_exact_average_lattice(tmpdir)
         test_exact_average_convergence(tmpdir)
         test_regression(tmpdir, update_ref=args.update_ref)

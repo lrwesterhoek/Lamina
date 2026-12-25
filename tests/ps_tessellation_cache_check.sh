@@ -5,6 +5,8 @@
 #   F partitioned hit bit-identical   G standard binary caches thread sub-domains   G2 ... and per partition
 #   H chunked format=4, format 2 misses (and a float format 3)   I block-wise reader/writer (runs or maps) match CGAL   J symlinked or relative input name hits
 #   K libdeflate and zlib read each other's files   L concurrent writers   M dead writers' temp files removed   N canonical vertex order
+#   O other data blocks (--input-format), their mean density and a run without the padding test miss; velocities without their
+#     block are refused
 # Usage: tests/ps_tessellation_cache_check.sh [--no-build]
 
 set -euo pipefail
@@ -112,8 +114,10 @@ check_yes "$([ "$(hits)" -ge "1" ] && echo 1 || echo 0)" "different --grid still
 
 echo ""
 echo "(D) staleness is detected"
-run "${TMP}/ptc_out_dens" "${GRID}" --tessellation-cache "${CACHE}" --mean-density 2.5
-check_yes "$([ "$(hits)" = "0" ] && echo 1 || echo 0)" "changed --mean-density MISSES"
+run "${TMP}/ptc_out_vmass" "${GRID}" --tessellation-cache "${CACHE}" --ps-vertex-mass
+check_yes "$([ "$(hits)" -ge "1" ] && echo 1 || echo 0)" "'--ps-vertex-mass' HITS"
+run "${TMP}/ptc_out_dens" "${GRID}" --tessellation-cache "${CACHE}" --ps-vertex-mass --mean-density 2.5
+check_yes "$([ "$(hits)" = "0" ] && [ -f "${TMP}/ptc_out_dens.den" ] && echo 1 || echo 0)" "... and with another --mean-density MISSES"
 touch "${SNAP}"
 run "${TMP}/ptc_out_touched" "${GRID}" --tessellation-cache "${CACHE}"
 check_yes "$([ "$(hits)" = "0" ] && echo 1 || echo 0)" "touched input file MISSES"
@@ -538,6 +542,63 @@ ok=0
 if [ -n "${rw}" ] && [ -n "${lo}" ] && [ -n "${ls}" ] && [ "${lo}" -lt "${ls}" ]; then ok=1; fi
 check_yes "${ok}" "the run that writes the cache orders its cells (${rw:-no line} renumbered) before it saves (log lines ${lo:-?} < ${ls:-?})"
 rm -rf "${OCACHE}"
+
+echo ""
+echo "(O) the blocks that are read and the padding test's points are part of the identity"
+# A cache of a run without velocities ('--input-format 105 3') has zeros for them, one of '--no-padding-test' no points at the
+# edge of a box that is not periodic: neither may answer the default run. The default's key has no line for either.
+BCACHE="${CACHE}-blocks"
+files() { ls -1 "${BCACHE}"/*.tess 2>/dev/null | wc -l | tr -d ' '; }
+alike() {   # two grids to rounding (standard DTFE's run without a cache is one sweep)
+    "${PY}" - "$1" "$2" "${LAMINA_TEST_PRECISION}" <<'EOF'
+import sys
+import numpy as np
+a, b = (np.fromfile(f, "<f8" if sys.argv[3] == "double" else "<f4").astype(float) for f in sys.argv[1:3])
+sys.exit(0 if a.size == b.size > 0 and a.std() > 0 and np.abs(a - b).max() < 1e-4 * a.std() else 1)
+EOF
+}
+for b in "${BIN}" "${DTFE_BIN}"; do
+    [ -x "${b}" ] || continue
+    name="$(basename "${b}")"; rm -rf "${BCACHE}"; mkdir -p "${BCACHE}"
+    blk=("${b}" "${SNAP}"); opt=(--periodic --mpc-unit 1 --grid 24 --verbose 3 --seed 1)
+    "${blk[@]}" "${TMP}/ptc_blk_ref" "${opt[@]}" --field density_a velocity_a > /dev/null 2>&1 || true
+    "${blk[@]}" "${TMP}/ptc_blk_3" "${opt[@]}" --field density_a --input-format 105 3 --tessellation-cache "${BCACHE}" > /dev/null 2>&1 || true
+    n3=$(files)
+    "${blk[@]}" "${TMP}/ptc_blk_7" "${opt[@]}" --field density_a velocity_a --tessellation-cache "${BCACHE}" > /dev/null 2>&1 || true
+    n7=$(files)
+    ok=0; if [ "${n3}" -ge 1 ] && [ "${n7}" -gt "${n3}" ] && alike "${TMP}/ptc_blk_ref.a_vel" "${TMP}/ptc_blk_7.a_vel"; then ok=1; fi
+    check_yes "${ok}" "${name}: a density run without the velocity block is no cache for the velocities (${n3} file(s), then ${n7})"
+    ok=1; [ "$( { grep -l -a '^blocks=' "${BCACHE}"/*.tess || true; } | wc -l | tr -d ' ')" = "${n3}" ] || ok=0
+    check_yes "${ok}" "${name}: only the run with other blocks names them in its key"
+    log="$("${blk[@]}" "${TMP}/ptc_blk_v" "${opt[@]}" --field density_a velocity_a --input-format 105 3 2>&1)" && ok=0 || ok=1
+    [[ "${log}" == *"velocities, which the second value of '--input-format' leaves out: give '105 7'"* ]] || ok=0
+    check_yes "${ok}" "${name}: velocities without their block are refused"
+done
+# ... nor may the mean density of a run without the masses ('105 5'): a window run takes it from the folder, not from the particles
+"${PY}" -c "
+import sys, shutil, h5py, numpy as np
+shutil.copy(sys.argv[1], sys.argv[2])
+with h5py.File(sys.argv[2], 'r+') as f:
+    f['Header'].attrs['MassTable'] = np.zeros(6)
+    f['PartType1/Masses'] = np.random.default_rng(1).uniform(1, 5, len(f['PartType1/Coordinates'])).astype('f4')" "${SNAP}" "${TMP}/ptc_heavy.hdf5"
+rm -rf "${BCACHE}"; mkdir -p "${BCACHE}"
+heavy=("${BIN}" "${TMP}/ptc_heavy.hdf5"); opt=(--periodic --mpc-unit 1 --grid 24 --verbose 3 --seed 1 --field density_a --ps-vertex-mass --partition 2 2 2)
+win=(--grid-window 0 50 0 100 0 100)
+"${heavy[@]}" "${TMP}/ptc_heavy_ref" "${opt[@]}" "${win[@]}" > /dev/null 2>&1 || true
+"${heavy[@]}" "${TMP}/ptc_heavy_5" "${opt[@]}" --input-format 105 5 --tessellation-cache "${BCACHE}" > /dev/null 2>&1 || true
+"${heavy[@]}" "${TMP}/ptc_heavy_win" "${opt[@]}" "${win[@]}" --tessellation-cache "${BCACHE}" > /dev/null 2>&1 || true
+ok=0; if [ -n "$(ls "${BCACHE}"/globals_*.txt 2>/dev/null)" ] && alike "${TMP}/ptc_heavy_ref.a_den" "${TMP}/ptc_heavy_win.a_den"; then ok=1; fi
+check_yes "${ok}" "a window run does not start from the mean density of a run without the masses"
+if [ -x "${DTFE_BIN}" ]; then
+    rm -rf "${BCACHE}"; mkdir -p "${BCACHE}"
+    edge=("${DTFE_BIN}" "${SNAP}"); opt=(--mpc-unit 1 --grid 24 --verbose 3 --seed 1 --field density_a)
+    "${edge[@]}" "${TMP}/ptc_edge_ref" "${opt[@]}" > "${TMP}/ptc_edge_ref.log" 2>&1 || true
+    "${edge[@]}" "${TMP}/ptc_edge_no" "${opt[@]}" --no-padding-test --tessellation-cache "${BCACHE}" > /dev/null 2>&1 || true
+    "${edge[@]}" "${TMP}/ptc_edge_yes" "${opt[@]}" --tessellation-cache "${BCACHE}" > "${TMP}/ptc_edge_yes.log" 2>&1 || true
+    ok=0; if ! cmp -s "${TMP}/ptc_edge_ref.a_den" "${TMP}/ptc_edge_no.a_den" && cmp -s "${TMP}/ptc_edge_ref.a_den" "${TMP}/ptc_edge_yes.a_den"; then ok=1; fi
+    check_yes "${ok}" "DTFE: a cache made with --no-padding-test does not answer a run with the test (a box that is not periodic)"
+fi
+rm -rf "${BCACHE}"
 
 echo ""
 echo "------------------------------------------------------------"

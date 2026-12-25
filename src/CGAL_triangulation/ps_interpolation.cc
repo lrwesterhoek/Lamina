@@ -299,6 +299,7 @@ void interpolateGrid_phaseSpace(DT &dt,
     // arrays (an upper bound when the pass does not run).
     size_t psKeptCells = noTotalCells;
     bool const windowMode = userOptions.psWindowOn;   // --grid-window: the sub-box is a window of the full grid
+    int const streamPart = psCellStreams::partition();   // --ps-cell-streams: this thread's partition, for its team
     // a window-loaded partition (TessellationCache::readTriangulationWindow): only the cells within reach of the window are
     // here; the file's cell ordinals keep the blocks of the full load (PSPassCtx::cellOrd). Its record lives to the pass's end.
     std::shared_ptr<TessellationCache::WindowLoad const> windowLoad;
@@ -1544,7 +1545,7 @@ void interpolateGrid_phaseSpace(DT &dt,
                                     vb[j] = double( cell->vertex(0)->info().velocity(j) );
                                     for (int i = 0; i < NO_DIM; ++i) vb[j] += double(velGrad[i][j]) * mc[1+i] * invV;
                                 }
-                                psCellStreams::add( g, streamKey, exW[c] * shareFac, mc[0], vb );
+                                psCellStreams::add( streamPart, g, streamKey, exW[c] * shareFac, mc[0], vb );
                             }
                         }
                         double const *m = &exMom[c*size_t(nMomL)];

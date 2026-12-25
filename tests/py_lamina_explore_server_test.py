@@ -380,6 +380,19 @@ def t_point_zoom():
             f"(mass mean, dispersion +{spread:.1f} km/s at most), slab 3, 16×8 rectangle")
 
 
+def t_point_slab_face():
+    """A slab across the face of a periodic box: the one-cell zooms on both sides of the face averaged, points in the box."""
+    a = [16.0, 24.0]
+    first, last, *one = server(*(zoom_req("ps_output", a0=a, a1=a, res=8, index=i, thickness=k)
+                                 for i, k in ((0, 3), (N - 1, 3), (N - 2, 1), (N - 1, 1), (0, 1), (1, 1))))
+    for m, i0, depths, parts in ((first, -1, (N - 1, 0, 1), one[1:]), (last, N - 2, (N - 2, N - 1, 0), one[:3])):
+        assert "error" not in m and (m["k"], m["i0"]) == (3, i0), (m.get("error"), m["k"], m["i0"], i0)
+        assert np.allclose(m["along"], (np.array(depths) + 0.5) * 40.0 / N), m["along"]
+        want = np.mean([plane(p, 0) for p in parts], axis=0)
+        assert np.allclose(plane(m, 0), want, rtol=1e-12), np.abs(plane(m, 0) / want - 1).max()
+        np.testing.assert_array_equal(plane(m, 3), plane(parts[1], 3))       # (the fold flag: the middle cell's)
+    return f"slabs of cells {N - 1}, 0, 1 and {N - 2}, {N - 1}, 0"
+
 
 def app(*st, env=None, every=False):
     """lamina-app --explore-steps (offscreen) on the test root, the dumps only; Explore is tab 5. every: the steps'
@@ -953,6 +966,7 @@ check("the fields at points bit for bit, the click readout's numbers as ServerMi
 words.check("the tessellation's line, a build's progress, why a load failed, a click", t_texts)
 words.check("the Qt tab: one window before a tessellation is built", t_qt_window)
 check("point zoom: Python's plane, 2×2 per pixel (34), slab (33), square pixels (31)", t_point_zoom)
+check("point zoom: a slab across the face of a periodic box", t_point_slab_face)
 words.check("the Qt tab: Point values load the tessellation, the same plane, a click's streams, Unload", t_qt, windows=None)
 words.check("the Qt tab: the Tessellation group opens where it must be built first; the zoom's rows", t_qt_group, windows=None)
 check("the Qt tab: the streams under the map go with their slice and output", t_qt_place)

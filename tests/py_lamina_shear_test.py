@@ -234,7 +234,7 @@ def t_cube():
     assert t2["@cube_mean_magnitude"] == t["@cube_mean_magnitude"] and t2["@sigma_stats"] == t["@sigma_stats"]
     t3 = lamina_table(d, "--estimator", "dtfe", "--sigma-stats-mpc", "5.0", name="cmpc5.h5")
     assert t3["@sigma_stats"] == 4.0 and t3["@sigma_stats_mpc"] == 5.0, (t3["@sigma_stats"], t3["@sigma_stats_mpc"])
-    # --sigma-stats-grid: cells of another grid of the box (plot_shear_triaxial without a configured simulation)
+    # --sigma-stats-grid: cells of another grid of the box (plot_shear_triaxial)
     t4 = lamina_table(d, "--estimator", "dtfe", "--sigma-stats", "10", "--sigma-stats-grid", "512", name="cgrid.h5")
     assert t4["@sigma_stats_mpc"] == 10.0 * BOX / 512 and t4["@sigma_stats"] == t["@sigma_stats"], (
         t4["@sigma_stats_mpc"], t4["@sigma_stats"])
@@ -281,8 +281,8 @@ def t_script():
     make(d, n, 0.5, {"a_den": np.ones((n, n, n), np.float32), "a_velGrad": smooth_random(rng, n, 9, 60.0, np.float32)},
          "output")
     p = subprocess.run([sys.executable, str(REPO / "python/plot/plot_shear_triaxial.py"), "--sim", "TNG50-4-Dark",
-                        "--data-root", str(data), "--snap", "50", "--estimator", "dtfe"],
-                       capture_output=True, text=True, timeout=300, cwd=REPO)
+                        "--data-root", str(data), "--snap", "50", "--estimator", "dtfe"], capture_output=True, text=True,
+                       timeout=300, cwd=REPO, env=dict(os.environ, LAMINA_SIM="TNG300-3-Dark"))     # (--sim counts)
     assert p.returncode == 0, p.stdout[-2000:] + p.stderr[-2000:]
     figs = TMP / "figures"
     pngs = sorted(q.name for q in figs.rglob("*.png"))
@@ -291,8 +291,8 @@ def t_script():
     assert len(summ) == 1, summ
     text = summ[0].read_text()
     from dtfelib import config
-    # the statistics: the whole cube at config's smoothing length in Mpc (lamina's table for the same settings)
-    sig_mpc = float(config.SMOOTHING_SIGMA_CELLS) * float(config.CELL_SIZE)
+    # the statistics: the whole cube at the void catalogue's smoothing length, 10 cells of a 512^3 grid of the snapshot's box
+    sig_mpc = 10.0 * BOX / 512
     t = lamina_table(d, "--estimator", "dtfe", "--sigma-stats-mpc", repr(sig_mpc), "--sigma-maps",
                      repr(float(config.SHEAR_MAPS_SIGMA)), name="script.h5")
     assert f"  Mean: {t['@cube_mean_magnitude']:.3f}\n" in text and f"  Max: {t['@cube_max_magnitude']:.3f}\n" in text

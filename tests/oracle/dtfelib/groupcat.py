@@ -189,7 +189,7 @@ def redshift_table(sim: str) -> dict[int, float]:
     if len(anchors) >= 2:
         snaps = np.array(sorted(anchors))
         loga = np.log(1.0 / (1.0 + np.array([anchors[s] for s in snaps])))
-        full = np.arange(snaps.min(), 100)
+        full = np.arange(snaps.min(), max(99, snaps.max()) + 1)
         interp = np.interp(full, snaps, loga)
         return {int(s): float(np.exp(-la) - 1.0) for s, la in zip(full, interp)}
     return anchors

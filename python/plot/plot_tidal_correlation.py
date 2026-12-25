@@ -4,11 +4,12 @@
 Draws 'lamina fieldstats --tidal' tables (lamina.fieldstats_of); this script only lays them out.
 """
 import _bootstrap  # noqa: F401  (puts python/ on sys.path)
+import sys
 from pathlib import Path
 
 import numpy as np
 
-from dtfelib.cli import add_series_arg, grids_read, make_parser, no_grids, use_snaps
+from dtfelib.cli import add_series_arg, end_series, grids_read, make_parser, no_grids, use_snaps
 from dtfelib import config
 from dtfelib import figures as style
 from dtfelib import lamina
@@ -79,7 +80,7 @@ def analyze_snapshot(snapshot, redshift, output_root, sim, method, prefix=None, 
         print(f"  Error processing snapshot {snapshot}: {e}")
         import traceback
         traceback.print_exc()
-        return None
+        return False
 
 
 def main():
@@ -102,17 +103,14 @@ def main():
         want = f"{args.snap:03d}"
         items = [(s, z) for s, z in items if s == want]
         if not items:
-            print(f"snapshot {want} is not in the series")
-            return
+            sys.exit(f"snapshot {want} is not in the series")
 
-    rows = []
-    for snapshot, redshift in items:
-        r = analyze_snapshot(snapshot, redshift, output_root,
-                             sim=args.sim, method=args.method, prefix=args.prefix, data_root=args.data_root)
-        if r is not None:
-            rows.append(r)
+    outcomes = [analyze_snapshot(snapshot, redshift, output_root, sim=args.sim, method=args.method, prefix=args.prefix,
+                                 data_root=args.data_root) for snapshot, redshift in items]
+    rows = [r for r in outcomes if r]
     if not rows:
         print("nothing to draw")
+        end_series(outcomes, args, [s for s, _ in items])
         return
 
     for combo in COMBOS:
@@ -135,6 +133,7 @@ def main():
     table = output_root / 'tidal_alignment_stats.txt'
     table.write_text('\n'.join(lines) + '\n')
     print(f"Output saved to: {OUTPUT_DIR}/")
+    end_series(outcomes, args, [s for s, _ in items])
 
 
 if __name__ == "__main__":

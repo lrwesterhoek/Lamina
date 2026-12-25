@@ -16,6 +16,7 @@
 #include <set>
 #include <sstream>
 #include <stdexcept>
+#include <utility>
 #include "../env_knobs.h"
 #include "../posix_compat.h"
 #include <cerrno>
@@ -400,11 +401,11 @@ Cosmology cosmology(const OutputSet& o) {
         const std::string& s = *src;
         auto ends = [&](const char* e) { return s.size() >= std::strlen(e) && s.compare(s.size() - std::strlen(e), std::string::npos, e) == 0; };
         if (ends(".hdf5") || ends(".h5")) {
-            const auto om = header_value(s, "Omega0"), h = header_value(s, "HubbleParam");
-            if (om && h) {
+            const double h = o.header_hubble().value_or(0.6774);        // (a twin's header has none: its twin.json's)
+            if (const auto om = header_value(s, "Omega0")) {
                 const auto ol = header_value(s, "OmegaLambda");
-                if (0.0 < *om && *om <= 1.5 && 0.1 < *h && *h < 2.0) {
-                    Cosmology c{100.0 * *h, *om, ol ? *ol : 1.0 - *om};
+                if (0.0 < *om && *om <= 1.5 && 0.1 < h && h < 2.0) {
+                    Cosmology c{100.0 * h, *om, ol ? *ol : 1.0 - *om};
                     if (const auto w0 = header_value(s, "DarkEnergyW0"))
                         c.de = {*w0, header_value(s, "DarkEnergyWa").value_or(0.0)};
                     if (const auto ok = header_value(s, "OmegaCurvature"); ok && *ok == 0.0) c.curvature = false;
@@ -616,20 +617,6 @@ void FlowGrid::prepare(const double* x, int64_t k, const std::atomic<bool>* canc
     if (!missing.empty()) reader_->read(std::move(missing), cancel);
 }
 
-// the output's box wraps (its sidecar's 'periodic', true when it says nothing)
-static bool output_periodic(const OutputSet& o) {
-    bool periodic = true;
-    if (const auto sc = sidecar(o.root))
-        if (const json::value* p = sc->if_contains("periodic")) {
-            if (p->is_bool()) periodic = p->as_bool();
-            else if (p->is_int64()) periodic = p->as_int64() != 0;
-            else if (p->is_double()) periodic = p->as_double() != 0;
-            else if (p->is_null()) periodic = false;
-            else if (p->is_string()) periodic = !p->as_string().empty();
-        }
-    return periodic;
-}
-
 int64_t flow_level(int64_t n, int64_t at_most) {
     const int64_t N = at_most > 0 ? at_most : settings().flow_n;
     if (n <= N) return n;
@@ -826,7 +813,7 @@ std::shared_ptr<const FlowGrid> flow_grid(const std::shared_ptr<const OutputSet>
     std::vector<int64_t> shape(size_t(d), m);
     shape.push_back(d);
     const float fac = float(o->velocity_factor("velocity"));
-    const bool periodic = output_periodic(*o);
+    const bool periodic = o->wraps();
     const double a_grid = z ? 1.0 / (1.0 + *z) : 1.0;
     std::shared_ptr<const FlowGrid> grid;
     // a large grid at its own cells: the lines pass through a small part of its file, and only that part is read, once
@@ -930,7 +917,7 @@ std::shared_ptr<const FlowGrid> flow_slice(const std::shared_ptr<const OutputSet
     // (the grid's frame, as flow_grid makes it: which two planes of cells the slice lies between)
     auto g = std::make_shared<FlowGrid>(std::vector<float>(size_t(2 * one)), float(o->velocity_factor("velocity")), axis,
                                         m, o->lo(), o->length(), o->redshift ? 1.0 / (1.0 + *o->redshift) : 1.0,
-                                        output_periodic(*o), o->redshift, s.words);
+                                        o->wraps(), o->redshift, s.words);
     int64_t cell[2];
     axis_cells(*g, axis, position, cell);
     for (int c = 0; c < 2; c++) {
@@ -1137,7 +1124,7 @@ Flow::Flow(const std::vector<std::shared_ptr<const OutputSet>>& outs, const std:
         const int64_t m = flow_level(o->n, at_most);
         const auto len = o->length();
         for (int q = 0; q < o->dim; q++) hmin = std::min(hmin, len[size_t(q)] / double(m));
-        periodic = periodic && output_periodic(*o);
+        periodic = periodic && o->wraps();
     }
     grids.assign(outs_.size(), nullptr);
     const auto& o0 = *outs_[0];
@@ -1224,7 +1211,8 @@ std::vector<double> Flow::steps(double a0, double a1) const {
 }
 
 std::vector<double> Flow::advance(const std::vector<double>& x, double from, double to,
-                                  std::vector<char>* alive, const std::atomic<bool>* cancel) const {
+                                  std::vector<char>* alive, const std::atomic<bool>* cancel,
+                                  std::vector<double>* rate0) const {
     ensure(from, to);
     const double da = to - from, h = 0.5 * da;
     // rate() at one point: the grids either side of the time and their weights
@@ -1272,6 +1260,12 @@ std::vector<double> Flow::advance(const std::vector<double>& x, double from, dou
     };
     auto fetches = [](const At& r) { return (r.g0 && r.g0->fetches()) || (r.g1 && r.g1->fetches()); };
     const bool two = fetches(first) || fetches(middle);
+    if (rate0) rate0->resize(x.size());
+    double* const r0 = rate0 ? rate0->data() : nullptr;
+    auto keep = [three = d == 3](double* to, const double* v) {       // (a loop here becomes a call, for every point)
+        to[0] = v[0], to[1] = v[1];
+        if (three) to[2] = v[2];
+    };
     std::vector<double> half(two ? x.size() : 0);
     if (two) {
         prepare(first, x);
@@ -1281,6 +1275,7 @@ std::vector<double> Flow::advance(const std::vector<double>& x, double from, dou
             double k1[3];
             first(xp, d, k1);
             for (int q = 0; q < d; q++) half[size_t(p * d + q)] = xp[q] + h * k1[q];
+            if (r0) keep(r0 + p * d, k1);
         }
         prepare(middle, half);
     }
@@ -1293,6 +1288,7 @@ std::vector<double> Flow::advance(const std::vector<double>& x, double from, dou
         } else {
             first(xp, d, k1);
             for (int q = 0; q < d; q++) mid[q] = xp[q] + h * k1[q];
+            if (r0) keep(r0 + p * d, k1);
         }
         middle(mid, d, k2);
         for (int q = 0; q < d; q++) nx[size_t(p * d + q)] = xp[q] + da * k2[q];
@@ -1316,6 +1312,44 @@ std::vector<double> Flow::advance(const std::vector<double>& x, double from, dou
     return nx;
 }
 
+namespace {
+// the speeds in km/s of rates dx/da at one time (k(a), which makes a velocity a rate, runs linearly between two
+// snapshots, as the rate does)
+std::vector<double> speeds_of(const Flow& flow, const std::vector<double>& rates, double at) {
+    double k = flow.k[0];
+    if (const int64_t n = int64_t(flow.a.size()); n > 1) {
+        const size_t j = size_t(std::clamp<int64_t>(search_right(flow.a, at) - 1, 0, n - 2));
+        const double w = std::clamp((at - flow.a[j]) / (flow.a[j + 1] - flow.a[j]), 0.0, 1.0);
+        k = (1.0 - w) * flow.k[j] + w * flow.k[j + 1];
+    }
+    const int d = flow.d;
+    const int64_t points = int64_t(rates.size()) / d;
+    std::vector<double> speed(static_cast<size_t>(points));
+#pragma omp parallel for schedule(static) if (points >= 4096)
+    for (int64_t i = 0; i < points; i++) {
+        double s2 = 0;
+        for (int q = 0; q < d; q++) s2 += rates[i * d + q] * rates[i * d + q];
+        speed[i] = std::sqrt(s2) / k;
+    }
+    return speed;
+}
+
+// rate() where the grids may be read only as they are needed
+std::vector<double> rates_at(const Flow& flow, const std::vector<double>& x, double at, Progress* prog) {
+    flow.ensure(at, at);
+    const int64_t n = int64_t(flow.grids.size());
+    const int64_t j = n < 2 ? 0 : std::clamp<int64_t>(search_right(flow.a, at) - 1, 0, n - 2);
+    for (int64_t i = j; i <= std::min(j + 1, n - 1); i++) {
+        if (n > 1 && (i == j ? at >= flow.a[j + 1] : at <= flow.a[j])) continue;       // (of no weight at this time)
+        const auto& g = flow.grids[i];
+        if (g && g->fetches()) g->prepare(x.data(), int64_t(x.size()) / flow.d, prog ? &prog->cancel : nullptr);
+    }
+    check(prog);
+    for (const auto& g : flow.grids) check_lost(g);
+    return flow.rate(x, at);
+}
+}  // namespace
+
 Paths path_lines(const Flow& flow, const std::vector<double>& seeds, double a_seed, double a_other, int keep,
                  Progress* prog) {
     const auto st = flow.steps(a_seed, a_other);
@@ -1324,23 +1358,36 @@ Paths path_lines(const Flow& flow, const std::vector<double>& seeds, double a_se
     for (double v : linspace(0, double(L - 1), std::min<int64_t>(keep, L))) rec.insert(int64_t(std::nearbyint(v)));
     std::vector<double> x = seeds;
     std::vector<char> alive(size_t(k), 1);
-    std::vector<std::vector<double>> out{x};
+    std::vector<std::vector<double>> out{x}, speed;
+    std::vector<double> rates;
+    Paths p;
+    p.a = {st[0]};
     for (int64_t s = 0; s + 1 < L; s++) {
         check(prog);
-        x = flow.advance(x, st[s], st[s + 1], &alive, prog ? &prog->cancel : nullptr);
-        if (rec.count(s + 1)) out.push_back(x);
+        const bool kept = rec.count(s);
+        x = flow.advance(x, st[s], st[s + 1], &alive, prog ? &prog->cancel : nullptr, kept ? &rates : nullptr);
+        if (kept) speed.push_back(speeds_of(flow, rates, st[s]));
+        if (rec.count(s + 1)) out.push_back(x), p.a.push_back(st[s + 1]);
     }
-    Paths p;
+    speed.push_back(speeds_of(flow, rates_at(flow, x, st[L - 1], prog), st[L - 1]));
     p.k = k;
     p.p = int64_t(out.size());
     p.d = int(d);
     p.x.resize(size_t(k * p.p * d));
+    p.speed.resize(size_t(k));
     const bool fwd = a_other >= a_seed;
-    for (int64_t i = 0; i < k; i++)
+    if (!fwd) std::reverse(p.a.begin(), p.a.end());
+#pragma omp parallel for schedule(static) if (k >= 512)
+    for (int64_t i = 0; i < k; i++) {
+        std::vector<double> own(static_cast<size_t>(p.p));
         for (int64_t t = 0; t < p.p; t++) {
-            const auto& src = out[fwd ? t : p.p - 1 - t];
+            const int64_t from = fwd ? t : p.p - 1 - t;
+            const auto& src = out[from];
             for (int64_t q = 0; q < d; q++) p.x[(i * p.p + t) * d + q] = src[i * d + q];
+            own[t] = speed[from][i];
         }
+        p.speed[i] = std::move(own);
+    }
     return p;
 }
 
@@ -1386,6 +1433,9 @@ Paths streak_lines(const Flow& flow, const std::vector<double>& seeds, double a_
     for (int64_t i = 0; i < k; i++)
         for (int64_t r = 0; r < R; r++)
             for (int q = 0; q < d; q++) p.x[(i * R + r) * d + q] = x[(i * R + (R - 1 - r)) * d + q];
+    p.a.assign(rel.rbegin(), rel.rend());
+    const auto speed = speeds_of(flow, rates_at(flow, p.x, a_late, prog), a_late);      // (of the matter where it lies now)
+    for (int64_t i = 0; i < k; i++) p.speed.emplace_back(speed.begin() + i * R, speed.begin() + (i + 1) * R);
     return p;
 }
 
@@ -1467,17 +1517,81 @@ private:
     std::vector<std::vector<Entry>> b_;
 };
 
+// How far apart the streamlines are at a point, over their mean distance: by the mass there (even_streamlines), 1
+// everywhere without a density
+class Spacing {
+public:
+    Spacing(const FlowGrid* g, int axis, double position, std::array<int, 2> rest, Pt lo, Pt hi, int count)
+        : lo_(lo), hi_(hi) {
+        if (!g || !g->has_rho()) return;
+        const double dsep = (hi[0] - lo[0]) / count;
+        for (int q = 0; q < 2; q++) n_[q] = std::clamp<int64_t>(int64_t(std::ceil(4 * (hi[q] - lo[q]) / dsep)), 4, 1024);
+        std::vector<Pt> cells;
+        for (int64_t i = 0; i < n_[0]; i++)
+            for (int64_t j = 0; j < n_[1]; j++)
+                cells.push_back({lo[0] + (i + 0.5) * (hi[0] - lo[0]) / n_[0], lo[1] + (j + 0.5) * (hi[1] - lo[1]) / n_[1]});
+        std::vector<double> rho = g->sample_rho(lift(cells, g->d, axis, rest, position));
+        for (double& r : rho) r = std::isfinite(r) ? std::max(r, 0.0) : 0.0;
+        for (int q = 0; q < 2; q++) smooth(rho, q, 0.5 * dsep / ((hi[q] - lo[q]) / n_[q]));
+        double mean = 0;
+        for (double r : rho) mean += r / double(rho.size());
+        if (!(mean > 0)) return;
+        for (double& r : rho) r = r > 0 ? std::clamp(1.0 / std::sqrt(r / mean), kSpacing[0], kSpacing[1]) : kSpacing[1];
+        const auto [low, high] = std::minmax_element(rho.begin(), rho.end());
+        if (*high - *low < 1e-6) return;                 // (one density: the even lines, not a rounding's)
+        least = *low;
+        f_ = std::move(rho);
+    }
+    double least = 1;
+    double at(Pt p) const {
+        if (f_.empty()) return 1;
+        int64_t c[2][2];
+        double w[2];
+        for (int q = 0; q < 2; q++) {
+            const double u = std::clamp((p[q] - lo_[q]) / (hi_[q] - lo_[q]) * n_[q] - 0.5, 0.0, double(n_[q] - 1));
+            c[q][0] = int64_t(u), c[q][1] = std::min(c[q][0] + 1, n_[q] - 1), w[q] = u - double(c[q][0]);
+        }
+        auto f = [&](int i, int j) { return f_[size_t(c[0][i] * n_[1] + c[1][j])]; };
+        return (1 - w[0]) * ((1 - w[1]) * f(0, 0) + w[1] * f(0, 1)) + w[0] * ((1 - w[1]) * f(1, 0) + w[1] * f(1, 1));
+    }
+
+private:
+    // a Gaussian of 'sigma' cells along one direction, over the cells there are at the window's edges
+    void smooth(std::vector<double>& v, int along, double sigma) const {
+        const int64_t r = int64_t(std::ceil(3 * sigma)), n = n_[along], rows = n_[1 - along];
+        std::vector<double> kernel, line(static_cast<size_t>(n));
+        for (int64_t i = -r; i <= r; i++) kernel.push_back(std::exp(-0.5 * double(i * i) / (sigma * sigma)));
+        const int64_t step = along == 0 ? n_[1] : 1, next = along == 0 ? 1 : n_[1];
+        for (int64_t k = 0; k < rows; k++) {
+            double* x = v.data() + k * next;
+            for (int64_t i = 0; i < n; i++) {
+                double sum = 0, all = 0;
+                for (int64_t j = std::max<int64_t>(0, i - r); j <= std::min(n - 1, i + r); j++) {
+                    sum += kernel[size_t(j - i + r)] * x[j * step];
+                    all += kernel[size_t(j - i + r)];
+                }
+                line[size_t(i)] = sum / all;
+            }
+            for (int64_t i = 0; i < n; i++) x[i * step] = line[size_t(i)];
+        }
+    }
+    Pt lo_, hi_;
+    std::array<int64_t, 2> n_{};
+    std::vector<double> f_;
+};
+
 }  // namespace
 
 Streamlines even_streamlines(const FlowGrid& g, int axis, double position, std::array<int, 2> rest, Pt lo, Pt hi,
-                             int count) {
+                             int count, const FlowGrid* dense) {
     Streamlines out;
     const SliceFlow fl{g, axis, position, rest};
     const double W = hi[0] - lo[0], H = hi[1] - lo[1];
     if (!(W > 0 && H > 0) || count < 1) return out;
-    const double dsep = W / count, dtest = 0.5 * dsep;
-    const double h = std::min(dsep / 10.0, 0.5 * std::min(g.h[rest[0]], g.h[rest[1]]));
-    const int64_t lag = int64_t(std::ceil(2.0 * dsep / h));
+    const Spacing spacing(dense, axis, position, rest, lo, hi, count);
+    const double mean_sep = W / count;
+    auto sep = [&](Pt p) { return mean_sep * spacing.at(p); };
+    const double h = std::min(mean_sep * spacing.least / 10.0, 0.5 * std::min(g.h[rest[0]], g.h[rest[1]]));
     const int64_t max_steps = std::min<int64_t>(50000, int64_t(4.0 * (W + H) / h) + 10);
     // the speed that counts as stalled: a thousandth of the window's typical in-plane speed
     std::vector<double> speeds;
@@ -1497,7 +1611,7 @@ Streamlines even_streamlines(const FlowGrid& g, int axis, double position, std::
         ok = std::isfinite(s) && s > stall;
         return ok ? Pt{v[0] / s, v[1] / s} : Pt{0, 0};
     };
-    PointHash hash(lo, hi, dtest);
+    PointHash hash(lo, hi, 0.5 * mean_sep);
     std::vector<Line> lines;
     int64_t next_id = 0;
     // one line from a seed, or none (too short); its points go into the hash
@@ -1519,14 +1633,15 @@ Streamlines even_streamlines(const FlowGrid& g, int axis, double position, std::
                 if (!(o1 && o2 && o3 && o4)) break;
                 const Pt q{p[0] + hs / 6.0 * (k1[0] + 2 * k2[0] + 2 * k3[0] + k4[0]),
                            p[1] + hs / 6.0 * (k1[1] + 2 * k2[1] + 2 * k3[1] + k4[1])};
-                if (!inside(q) || hash.near(q, dtest, id, sgn * t, lag)) break;
+                const double dsep = sep(q);
+                if (!inside(q) || hash.near(q, 0.5 * dsep, id, sgn * t, int64_t(std::ceil(2.0 * dsep / h)))) break;
                 part.push_back(q);
                 hash.add({q, id, sgn * t});
                 length += std::hypot(q[0] - p[0], q[1] - p[1]);
                 p = q;
             }
         }
-        if (length < dsep) {
+        if (length < sep(seed)) {
             hash.remove_line(id, {&fwd, &bwd});
             return false;
         }
@@ -1538,20 +1653,24 @@ Streamlines even_streamlines(const FlowGrid& g, int axis, double position, std::
     auto seed_ok = [&](Pt p) {
         bool ok;
         dir(p, ok);
-        return ok && inside(p) && !hash.near(p, dsep, -1, 0, 0);
+        return ok && inside(p) && !hash.near(p, sep(p), -1, 0, 0);
     };
     // seeds d_sep to either side of each line, line after line; then a lattice for what they cannot reach
     size_t done = 0;
     auto spread = [&] {
         while (done < lines.size()) {
             const Line ln = lines[done++];
-            const int64_t stride = std::max<int64_t>(1, int64_t(0.5 * dsep / h));
+            const int64_t stride = std::max<int64_t>(1, int64_t(0.5 * mean_sep * spacing.least / h));
             for (size_t i = 0; i + 1 < ln.size(); i += size_t(stride)) {
                 const double tx = ln[i + 1][0] - ln[i][0], ty = ln[i + 1][1] - ln[i][1];
                 const double tl = std::hypot(tx, ty);
                 if (!(tl > 0)) continue;
                 for (int side : {1, -1}) {
-                    const Pt c{ln[i][0] - side * dsep * ty / tl, ln[i][1] + side * dsep * tx / tl};
+                    auto beside = [&](double dsep) {
+                        return Pt{ln[i][0] - side * dsep * ty / tl, ln[i][1] + side * dsep * tx / tl};
+                    };
+                    const double dsep = sep(ln[i]), there = sep(beside(dsep));
+                    const Pt c = beside(std::max(dsep, there));       // (as far as the lines are apart there)
                     if (seed_ok(c)) grow(c);
                 }
             }
@@ -1772,26 +1891,41 @@ std::string particles_why(const OutputSet& o) {
 
 Paths particle_paths(const OutputSet& shown, const std::vector<ParticleSnap>& snaps, const Cosmology& c, int axis,
                      std::array<int, 2> rest, double position, double half_width, std::array<double, 2> lo,
-                     std::array<double, 2> hi, int count, Progress* prog, int64_t chunk) {
+                     std::array<double, 2> hi, int count, Progress* prog, int64_t chunk, bool uniform) {
     if (shown.dim != 3) throw std::invalid_argument("particle paths need a 3D output");
     if (snaps.size() < 2) throw std::invalid_argument("particle paths need the snapshot files of both redshifts");
     if (chunk <= 0) chunk = std::max<int64_t>(1, settings().particle_chunk);
-    const std::vector<double> blo = shown.lo(), blen = shown.length();
+    // the box the particles are in: the output's own, of a window the simulation's
+    const double whole_box = shown.wraps() ? 0.0 : simulation_box(shown);
+    const std::vector<double> blo = shown.wraps() ? shown.lo() : std::vector<double>(3, 0.0),
+                              blen = shown.wraps() ? shown.length() : std::vector<double>(3, whole_box);
     const double a_shown = shown.redshift ? 1.0 / (1.0 + *shown.redshift) : 1.0;
     size_t at = 0;                             // the snapshot shown: the one nearest in a
     for (size_t i = 0; i < snaps.size(); i++)
         if (std::fabs(snaps[i].a - a_shown) < std::fabs(snaps[at].a - a_shown)) at = i;
-    if (!(half_width > 0)) half_width = 0.5 * blen[size_t(axis)] / double(std::max<int64_t>(shown.n, 1));
+    if (!(half_width > 0)) half_width = 0.5 * shown.cell(axis);
     const size_t want = size_t(std::max(1, count) * std::max(1, count));
 
     // 1. the particles on the slice at the snapshot shown: the 'want' smallest keys among those inside. The keys are a
     // bijection of the unique IDs, so the set does not depend on the order looked at: each thread keeps its own heap
-    // over its share of a chunk, merged at the end, and the next chunk is read while this one is looked at
+    // over its share of a chunk, merged at the end, and the next chunk is read while this one is looked at.
+    // 'uniform': the smallest key in each of the window's count x count parts instead (a list with a place for each)
     say(prog, "finding the particles on the slice");
     std::vector<Picked> heap;                  // a max-heap on key
     auto cmp = [](const Picked& a, const Picked& b) { return a.key < b.key; };
+    const int64_t side = std::max(1, count);
+    auto part_of = [&](const std::array<double, 3>& x) {
+        int64_t c[2];
+        for (size_t j = 0; j < 2; j++)
+            c[j] = std::clamp<int64_t>(int64_t((x[size_t(rest[j])] - lo[j]) / (hi[j] - lo[j]) * double(side)), 0, side - 1);
+        return size_t(c[0] * side + c[1]);
+    };
     auto keep = [&](std::vector<Picked>& h, const Picked& p) {
-        if (h.size() < want) {
+        if (uniform) {
+            if (h.empty()) h.assign(want, Picked{0, 0, -1, {}});
+            Picked& in = h[part_of(p.x)];
+            if (in.row < 0 || p.key < in.key) in = p;
+        } else if (h.size() < want) {
             h.push_back(p);
             std::push_heap(h.begin(), h.end(), cmp);
         } else if (p.key < h.front().key) {
@@ -1827,9 +1961,10 @@ Paths particle_paths(const OutputSet& shown, const std::vector<ParticleSnap>& sn
     for (int j = 0; j < 2; j++) share *= std::clamp((hi[size_t(j)] - lo[size_t(j)]) / blen[size_t(rest[size_t(j)])], 0.0, 1.0);
     const double cost = double(settings().row_cost), whole = double(pf.n) * 32;    // (its place and ID: 32 bytes at most)
     bool picked = false;
-    if (slabs && slabs->rows_to_read(s0, s1, int64_t(want), share) * cost < whole) {
+    const int64_t few = uniform ? pf.n : int64_t(want);     // (uniform: an empty part of the window takes them all)
+    if (slabs && slabs->rows_to_read(s0, s1, few, share) * cost < whole) {
         // the rows of the thin slabs the slice lies in, known since an earlier slice: each slab's particles in the
-        // order of their keys until 'want' of them are in the window
+        // order of their keys until 'want' of them are in the window (uniform: one in each of its parts)
         const int S = SlabRows::kSlabs;
         int64_t read = 0;
         picked = true;
@@ -1837,6 +1972,7 @@ Paths particle_paths(const OutputSet& shown, const std::vector<ParticleSnap>& sn
             const int slab = int(((s % S) + S) % S);
             int64_t done = slabs->begin(slab), batch = std::max<int64_t>(4096, int64_t(want));
             const int64_t end = slabs->end(slab);
+            std::vector<char> filled(uniform ? want : 0, 0);
             for (size_t got = 0; done < end && got < want; batch *= 2) {
                 check(prog);
                 const int64_t m = std::min(batch, end - done);
@@ -1861,7 +1997,9 @@ Paths particle_paths(const OutputSet& shown, const std::vector<ParticleSnap>& sn
                 std::vector<uint64_t> id(in.size());
                 pf.raw_ids->read(in, id.data());
                 for (size_t i = 0; i < in.size(); i++) keep(heap, Picked{mix64(id[i]), id[i], in[i], at_x[i]});
-                got += in.size();
+                if (!uniform) got += in.size();
+                else
+                    for (const auto& x : at_x) got += !std::exchange(filled[part_of(x)], 1);
             }
         }
     }
@@ -1919,9 +2057,11 @@ Paths particle_paths(const OutputSet& shown, const std::vector<ParticleSnap>& sn
             std::swap(cur, next);
         }
         for (const auto& h : heaps)
-            for (const Picked& p : h) keep(heap, p);
+            for (const Picked& p : h)
+                if (p.row >= 0) keep(heap, p);
         if (parts) keep_slab_rows(snaps[at].file, read_as, axis, std::move(parts));
     }
+    if (uniform) std::erase_if(heap, [](const Picked& p) { return p.row < 0; });      // (parts without a particle)
     if (heap.empty()) throw std::invalid_argument("no particles on this slice");
     std::sort(heap.begin(), heap.end(), [](const Picked& a, const Picked& b) { return a.id < b.id; });
     const size_t k = heap.size();
@@ -2025,9 +2165,12 @@ Paths particle_paths(const OutputSet& shown, const std::vector<ParticleSnap>& sn
     const int P = kPathPoints;
     std::vector<double> samples(static_cast<size_t>(P));
     for (int t = 0; t < P; t++) samples[size_t(t)] = a_lo + (a_hi - a_lo) * t / (P - 1);
+    std::vector<double> kms;                   // km/s of a rate dx/da of 1 at each: a^2 H
+    for (double a : samples) kms.push_back(a * a * hubble_rate(a, c));
     Paths out;
     out.d = 3;
     out.p = P;
+    out.a = samples;
     for (size_t i = 0; i < k; i++) {
         bool all = true;
         for (size_t s = 0; s < S; s++) all = all && found[s * k + i];
@@ -2056,6 +2199,8 @@ Paths particle_paths(const OutputSet& shown, const std::vector<ParticleSnap>& sn
             for (size_t q = 0; q < 3; q++) M[j][q] = da > 0 ? (X[r][q] - X[l][q]) / da : 0.0;
         }
         size_t j = 0;
+        std::vector<double> speed;
+        speed.reserve(size_t(P));
         for (int t = 0; t < P; t++) {
             const double a = samples[size_t(t)];
             while (j + 2 < S && a > snaps[order[j + 1]].a) j++;
@@ -2063,9 +2208,16 @@ Paths particle_paths(const OutputSet& shown, const std::vector<ParticleSnap>& sn
             const double u = h > 0 ? std::clamp((a - a0) / h, 0.0, 1.0) : 0.0;
             const double h00 = (1 + 2 * u) * (1 - u) * (1 - u), h10 = u * (1 - u) * (1 - u), h01 = u * u * (3 - 2 * u),
                          h11 = u * u * (u - 1);
-            for (size_t q = 0; q < 3; q++)
+            const double d0 = h > 0 ? 6 * u * (1 - u) / h : 0.0, d1 = (1 - u) * (1 - 3 * u), d2 = u * (3 * u - 2);
+            double s2 = 0;                     // (dx/da)^2, the curve's own
+            for (size_t q = 0; q < 3; q++) {
                 out.x.push_back(h00 * X[j][q] + h10 * h * M[j][q] + h01 * X[j + 1][q] + h11 * h * M[j + 1][q]);
+                const double v = d0 * (X[j + 1][q] - X[j][q]) + d1 * M[j][q] + d2 * M[j + 1][q];
+                s2 += v * v;
+            }
+            speed.push_back(std::sqrt(s2) * kms[size_t(t)]);
         }
+        out.speed.push_back(std::move(speed));
         out.k++;
     }
     return out;
@@ -2111,17 +2263,26 @@ std::string at_snapshot(const OutputSet& b, size_t i, size_t n) {
 }
 }  // namespace
 
+std::string own_seeding(const std::string& mode) { return mode == "path" || mode == "particles" ? "mass" : "area"; }
+
 Result compute(const Request& req) {
     Result res;
     res.mode = req.mode;
     Progress* prog = req.progress;
     const auto& o = req.output;
+    res.seeding = req.seeding.empty() ? own_seeding(req.mode) : req.seeding;
+    const bool by_mass = res.seeding != "area";
     if (req.mode == "stream") {
         say(prog, "reading the velocity");
         const auto g = flow_slice(o, req.axis, req.position, prog, req.resolution);
         check(prog);
-        Streamlines sl = even_streamlines(*g, req.axis, req.position, req.rest, req.lo, req.hi, req.count);
+        // spread by mass: a grid at the cells' own size has no density, the quick grid's then
+        const auto dense = !by_mass || g->has_rho() ? g : flow_grid(o, prog);
+        if (!dense->has_rho()) res.seeding = "area";
+        Streamlines sl = even_streamlines(*g, req.axis, req.position, req.rest, req.lo, req.hi, req.count,
+                                          by_mass ? dense.get() : nullptr);
         check_lost(g);
+        check_lost(dense);
         res.lines = std::move(sl.lines);
         res.across = std::move(sl.across);
         res.speed = std::move(sl.speed);
@@ -2157,8 +2318,9 @@ Result compute(const Request& req) {
                     throw std::invalid_argument((why.empty() ? std::string("no snapshot file") : why) + " at z = " +
                                                 fixed2(*b->redshift));
             }
-            ends = particle_paths(*o, snaps, cosmology(*o), req.axis, req.rest, req.position, req.half_width,
-                                  req.lo, req.hi, req.count, prog);
+            const Cosmology c = cosmology(*o);
+            ends = particle_paths(*o, snaps, c, req.axis, req.rest, req.position, req.half_width,
+                                  req.lo, req.hi, req.count, prog, 0, !by_mass);
             for (const auto& sn : snaps) res.grids.push_back(file_name(sn.file));
             res.snapshots = int(snaps.size());
         } else {
@@ -2233,20 +2395,19 @@ Result compute(const Request& req) {
             }
             const Flow& flow = *flow_p;
             // seeds by mass need the density; a grid at the cells' own size has none: the quick grid's then
-            if (req.seeding != "area" && req.mode == "path" && (!seed_grid || !seed_grid->has_rho()))
-                seed_grid = flow_grid(seed_out, prog);
+            if (by_mass && (!seed_grid || !seed_grid->has_rho())) seed_grid = flow_grid(seed_out, prog);
+            if (by_mass && !seed_grid->has_rho()) res.seeding = "area";
             if (!lazy) say(prog, "following the flow");
-            if (req.mode == "path") {
-                const auto seeds2 = req.seeding == "area"
-                                        ? seed_points(req.lo, req.hi, req.count)
-                                        : mass_seed_points(*seed_grid, req.axis, req.position, req.rest, req.lo,
-                                                           req.hi, req.count);
-                ends = path_lines(flow, lift(seeds2, flow.d, req.axis, req.rest, req.position), a_now, a_other,
-                                  kPathPoints, prog);
+            const bool path = req.mode == "path";
+            const int side = path ? req.count : std::max(3, (req.count + 1) / 2);
+            const uint64_t rng = path ? 0 : 1;
+            const auto seeds2 = by_mass ? mass_seed_points(*seed_grid, req.axis, req.position, req.rest, req.lo, req.hi, side, rng)
+                                        : seed_points(req.lo, req.hi, side, rng);
+            const auto from = lift(seeds2, flow.d, req.axis, req.rest, req.position);
+            if (path) {
+                ends = path_lines(flow, from, a_now, a_other, kPathPoints, prog);
             } else {
-                const auto seeds2 = seed_points(req.lo, req.hi, std::max(3, (req.count + 1) / 2), 1);
-                ends = streak_lines(flow, lift(seeds2, flow.d, req.axis, req.rest, req.position),
-                                    std::min(a_now, a_other), std::max(a_now, a_other), kReleases, prog);
+                ends = streak_lines(flow, from, std::min(a_now, a_other), std::max(a_now, a_other), kReleases, prog);
                 res.dots = seeds2;
             }
             for (const auto& g : grids) check_lost(g);
@@ -2260,12 +2421,15 @@ Result compute(const Request& req) {
             res.snapshots = int(run.size());
         }
         project(ends, req.axis, req.rest, res.lines, res.heads);
-        if (ends.d == 3)
-            for (int64_t i = 0; i < ends.k; i++) {
-                std::vector<double> off(static_cast<size_t>(ends.p));
-                for (int64_t t = 0; t < ends.p; t++) off[t] = ends.x[(i * ends.p + t) * 3 + req.axis] - req.position;
-                res.across.push_back(std::move(off));
-            }
+        res.when = ends.a;
+        res.speed = std::move(ends.speed);
+        if (ends.d == 3) res.across.resize(size_t(ends.k));
+#pragma omp parallel for schedule(static) if (ends.k >= 512)
+        for (int64_t i = 0; i < int64_t(res.across.size()); i++) {
+            std::vector<double> off(static_cast<size_t>(ends.p));
+            for (int64_t t = 0; t < ends.p; t++) off[t] = ends.x[(i * ends.p + t) * 3 + req.axis] - req.position;
+            res.across[i] = std::move(off);
+        }
         res.z = {std::max(z_now, z_other), std::min(z_now, z_other)};
         res.z_other = z_other;
         std::vector<double> moved, out;

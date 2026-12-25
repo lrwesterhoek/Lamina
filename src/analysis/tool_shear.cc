@@ -555,7 +555,7 @@ int run_shear(int argc, char** argv) {
         fftw_threads(omp_get_max_threads());
         // the statistics' sigma: in cells as given, else from Mpc (the catalogue's rule: rounded to 9 digits)
         const double cell = fs.meta.box_mpc / double(n);
-        if (sigma_grid > 0 && sigma_stats > 0) {      // plot_shear_triaxial's rule without a configured simulation
+        if (sigma_grid > 0 && sigma_stats > 0) {      // plot_shear_triaxial's rule
             sigma_stats_mpc = sigma_stats * fs.meta.box_mpc / double(sigma_grid);
             sigma_stats = py_round(sigma_stats_mpc / cell, 9);
         } else if (!vm.count("sigma-stats")) {

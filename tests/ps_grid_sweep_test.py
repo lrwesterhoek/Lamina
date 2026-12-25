@@ -197,7 +197,7 @@ def main():
     points = os.path.join(TMP, "points.bin")
     np.random.default_rng(1).uniform(0, BOX, (50, 3)).tofile(points)
     swept = []
-    for options in ("--box 0 50 0 100 0 100", "--face-gradient", "--interlace", "--mean-density 0.001", "--output-format 100", "--padding 10", "--per-tet-gradient", "--poisson 8",
+    for options in ("--box 0 50 0 100 0 100", "--face-gradient", "--interlace", "--ps-vertex-mass --mean-density 0.001", "--output-format 100", "--padding 10", "--per-tet-gradient", "--poisson 8",
                     "--ps-alpha-shape 20", "--ps-caustics --ps-caustic-cusps", "--ps-flat-tets", "--ps-halo-release 100", "--ps-lagrangian-padding 30", "--ps-no-diagnostics",
                     "--ps-no-mass-flux", "--ps-no-stream-average", "--ps-tet-touch", "--region 0 0.5 0 0.5 0 0.5", "--scalar-dataset Masses", "--subsamples 20",
                     f"--sample-points {points}", f"--scratch-dir {TMP}", "--field density", "--field dispersion_a"):

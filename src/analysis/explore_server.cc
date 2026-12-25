@@ -386,8 +386,8 @@ PointZoomPlan point_zoom_plan(const OutputSet& o, const ZoomRegion& z, int sub) 
             p.k = 1;
             p.i0 = std::min(std::max<int64_t>(0, z.index), o.n - 1);
         }
-        for (int64_t i = p.i0; i < p.i0 + p.k; i++)
-            p.along.push_back(lo3[size_t(p.axis)] + (double(i) + 0.5) * len[size_t(p.axis)] / double(o.n));
+        for (int64_t i = p.i0; i < p.i0 + p.k; i++)          // (across the face of a periodic box: at its other end)
+            p.along.push_back(lo3[size_t(p.axis)] + (double((i % o.n + o.n) % o.n) + 0.5) * len[size_t(p.axis)] / double(o.n));
     } else if (p.points() > uint64_t(kPointZoomMax) && p.sub > 1) {
         p.thinned = kOnePointText;
         p.sub = 1;

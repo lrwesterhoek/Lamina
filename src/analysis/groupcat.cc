@@ -180,7 +180,8 @@ std::map<int64_t, double> redshift_table(const fs::path& root) {
         loga.push_back(std::log(1.0 / (1.0 + z)));
     }
     std::map<int64_t, double> out;
-    for (int64_t s = anchors.begin()->first; s < 100; s++) {
+    const int64_t last = std::max<int64_t>(99, anchors.rbegin()->first);     // (a run past z = 0 has 100, 101, ...)
+    for (int64_t s = anchors.begin()->first; s <= last; s++) {
         const double x = double(s);
         double la;
         if (x <= xs.front()) la = loga.front();      // np.interp: the end values outside

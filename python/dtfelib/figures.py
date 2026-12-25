@@ -76,7 +76,7 @@ def part(path: str | Path, name: str) -> Path:
 
 def at_redshift(z: float | None) -> str:
     """'redshift 0.50' for a title ('' without one)."""
-    return "" if z is None else f"redshift {z:.2f}"
+    return "" if z is None else f"redshift {round(z, 2) + 0.0:.2f}"            # (+ 0.0: never -0.00)
 
 
 def save_figure(fig, path: str | Path, dpi: float | None = None, alone: bool | None = None) -> None:
@@ -120,9 +120,9 @@ def by_redshift(ax, zs) -> list:
     lz = np.log10(1 + zs)
     norm = colors.Normalize(lz.min(), lz.max() if lz.max() > lz.min() else lz.min() + 1)
     cmap = colors.ListedColormap(shades(256)[::-1])
-    ticks = [z for z in (0, 0.2, 0.5, 1, 2, 3, 5, 10, 20) if zs.min() - 0.01 <= z <= zs.max() * 1.02]
+    ticks, labels = redshift_ticks(np.unique(zs), 0.04)
     ax.figure.colorbar(mpl.cm.ScalarMappable(norm, cmap), ax=ax, label="redshift", ticks=np.log10(1 + np.asarray(ticks))
-                       ).set_ticklabels([f"{z:g}" for z in ticks])
+                       ).set_ticklabels(labels)
     return [(cmap(norm(v)), None) for v in lz]
 
 
@@ -226,19 +226,35 @@ def log_ticks(axis, plain: bool = True) -> None:
     axis.set_minor_formatter(NullFormatter())
 
 
+# past z = 0: the scale factors 1.25, 1.5, 2, 3, 5 and 10
+ROUND_REDSHIFTS = (-0.9, -0.8, -0.67, -0.5, -0.33, -0.2, 0, 0.2, 0.5, 1, 2, 3, 5, 10, 20, 50)
+
+
+def redshift_ticks(z, gap: float, most: int = 0) -> tuple:
+    """(values, labels) for a log axis of 1 + z over the sorted redshifts 'z': themselves up to 'most' of them, else round
+    ones; from the one nearest today outwards, no two closer than 'gap' of the axis."""
+    ticks = list(z) if len(z) <= most else [v for v in ROUND_REDSHIFTS if z[0] - 0.01 <= v <= max(z[-1] * 1.05, z[-1] + 0.01)]
+    ticks = ticks or [z[0], z[-1]]
+    span, first = max(np.log10((1 + z[-1]) / (1 + z[0])), 0.1), int(np.argmin(np.abs(ticks)))
+    keep = [ticks[first]]
+    for side in (ticks[first + 1:], ticks[:first][::-1]):
+        last = ticks[first]
+        for v in side:
+            if abs(np.log10((1 + v) / (1 + last))) > gap * span:
+                keep.append(v)
+                last = v
+    keep.sort()
+    return keep, [f"{v:.2g}".replace("-", "\N{MINUS SIGN}") for v in keep]
+
+
 def redshift_axis(ax, z) -> None:
     """The x axis as 1 + z on a log scale, early times on the left; draw at 1 + z. The ticks are the redshifts 'z', or
     round ones where there are many."""
-    z = np.unique(np.round(np.maximum(np.asarray(z, dtype=float), -0.99), 2))
-    x = np.log10(1 + z)
-    span = max(x[-1] - x[0], 0.1)
-    ticks = z if len(z) <= 7 else [v for v in (0, 0.2, 0.5, 1, 2, 3, 5, 10, 20, 50) if z[0] - 0.01 <= v <= z[-1] * 1.05]
-    keep = []
-    for v in ticks:                          # no two labels on top of each other
-        if not keep or np.log10((1 + v) / (1 + keep[-1])) > 0.07 * span:
-            keep.append(v)
+    z = np.unique(np.round(np.maximum(np.asarray(z, dtype=float), -0.99), 2) + 0.0)          # (+ 0.0: never -0)
+    span = max(np.log10((1 + z[-1]) / (1 + z[0])), 0.1)
+    ticks, labels = redshift_ticks(z, 0.07, most=7)
     ax.set_xscale("log")
-    ax.set_xticks([1 + v for v in keep], [f"{v:.2g}".replace("-", "\N{MINUS SIGN}") for v in keep])
+    ax.set_xticks([1 + v for v in ticks], labels)
     ax.xaxis.set_minor_formatter(NullFormatter())
     ax.tick_params(axis="x", which="minor", length=0)
     ax.set_xlim((1 + z[-1]) * 10 ** (0.03 * span), (1 + z[0]) * 10 ** (-0.03 * span))

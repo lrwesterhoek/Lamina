@@ -114,8 +114,9 @@ Bins equal_bins(const std::vector<double>& x) {
     return b;
 }
 // '<name>': of the voids in each bin the shares that merged, were crushed, and either of the two; '<name>_err' their
-// binomial errors (for a share next to 0 or 1, at least that of half a void)
-void write_shares(TableWriter& tw, const std::string& name, const std::vector<int64_t>& cls, const std::vector<int64_t>& bin, size_t nb) {
+// binomial errors, at least that of half a void. 'own': the snapshot the voids are of, where the shares are 0 without one
+void write_shares(TableWriter& tw, const std::string& name, const std::vector<int64_t>& cls, const std::vector<int64_t>& bin,
+                  size_t nb, bool own) {
     std::vector<double> share, err, n(nb, 0.), hit(3 * nb, 0.);
     for (size_t i = 0; i < cls.size(); i++) {
         const size_t b = size_t(bin[i]);
@@ -125,7 +126,7 @@ void write_shares(TableWriter& tw, const std::string& name, const std::vector<in
     for (size_t j = 0; j < hit.size(); j++) {
         const double m = n[j / 3], p = m > 0 ? hit[j] / m : std::nan("");
         share.push_back(p);
-        err.push_back(m > 0 ? std::sqrt(std::max(p * (1. - p), p > 0 ? 0.25 / m : 0.) / m) : std::nan(""));
+        err.push_back(!(m > 0) ? std::nan("") : own ? 0. : std::sqrt(std::max(p * (1. - p), 0.25 / m) / m));
     }
     tw.f64(name, share, {hsize_t(nb), 3});
     tw.f64(name + "_err", err, {hsize_t(nb), 3});
@@ -540,10 +541,10 @@ int run_basins(int argc, char** argv) {
             if (!voids.empty()) {
                 std::vector<int64_t> c;
                 for (size_t v : voids) c.push_back(cls[v]);
-                write_shares(tw, pre + "share", c, std::vector<int64_t>(c.size(), 0), 1);
-                write_shares(tw, pre + "share_by_size", c, by_size.of, by_size.size());
-                write_shares(tw, pre + "share_by_surroundings", c, by_around.of, by_around.size());
-                write_shares(tw, pre + "share_by_wall", c, by_wall.of, by_wall.size());
+                write_shares(tw, pre + "share", c, std::vector<int64_t>(c.size(), 0), 1, s == ref);
+                write_shares(tw, pre + "share_by_size", c, by_size.of, by_size.size(), s == ref);
+                write_shares(tw, pre + "share_by_surroundings", c, by_around.of, by_around.size(), s == ref);
+                write_shares(tw, pre + "share_by_wall", c, by_wall.of, by_wall.size(), s == ref);
             }
             std::vector<int64_t> cc(kClasses.size(), 0);
             std::vector<double> cv;

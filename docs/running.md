@@ -8,14 +8,16 @@ Both programs take an input file, an output root and options:
 ```
 
 The input is Gadget HDF5 by default; `--input-format` selects binary Gadget or text (the binary Gadget format is
-also recognised by itself). Lengths are in kpc unless `--mpc-unit 1`. `-h` lists the common options, `--full-help`
-all of them. The log on the screen is short; `--verbose` prints every step. The output files are described in
-[output-files.md](output-files.md).
+also recognised by itself). A snapshot in several files is given with `%i` for the file's number
+(`snap_099.%i.hdf5`); one of its files by its own name is refused. Lengths are in kpc unless `--mpc-unit 1`. `-h`
+lists the common options, `--full-help` all of them. The log on the screen is short; `--verbose` prints every step.
+The output files are described in [output-files.md](output-files.md).
 
 ## Exact and Sampled cell averages
 
-Fields whose names end in `_a` (`density_a`, `velocity_a`, ...) are averages over each grid cell; the others are
-values at the cell centre. Both programs compute the cell averages in one of two modes:
+Fields whose names end in `_a` (`density_a`, `velocity_a`, ...) are averages over each grid cell. The others are values
+at the cell centre in standard DTFE; in PS-DTFE they come from one sample a cell of the same deposit, near the average,
+and `--point-values` gives the values at the centres. Both programs compute the cell averages in one of two modes:
 
 - **Exact** (`--exact`, the default): standard DTFE integrates its linear interpolant exactly over every cell;
   PS-DTFE gives every cell the exact share of each tetrahedron that overlaps it, and in 3D takes the velocity
@@ -239,10 +241,10 @@ neighbouring cubes (`LAMINA_CELL_STREAMS_LAG` mean particle spacings, default 0.
 across faces, 2 also across edges (the default), 3 also across corners).
 
 - It needs `--exact`, `density_a` and `velocity_a`, and runs the deposit on the CPU (a GPU request falls back with a
-  warning). It combines with `--grid-window` and `--partition`, but not with `--serve` or `--sample-points`.
+  warning). It combines with `--grid-window` and `--partition`, but not with `--serve`, `--sample-points` or `--interlace`.
 - Memory and time grow with the deposit's pieces (tetrahedra x cells each reaches), so use it with a modest grid
   or a `--grid-window`. The records (40 B each) are kept per x slab of the output grid. Past
-  `LAMINA_CELL_STREAMS_GB` (default a quarter of RAM) they spill to `<root>.streams-spill.slab<k>` files in
+  `LAMINA_CELL_STREAMS_GB` (default a quarter of RAM) they spill to `<root>.streams-spill.<i>.slab<k>` files in
   `--scratch-dir` (else beside the output), which the run removes at the end, and the end reads them back in groups
   of cells that fit that budget. A run takes 2 to 3 times as long with them. On a 128^3-particle test box at grid 256
   it held 343 million records, and on the middle 1/27 of TNG50-3 at grid 512 (172^3 cells) 1 billion.

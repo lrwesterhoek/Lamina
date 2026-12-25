@@ -8,7 +8,8 @@ synthetic lognormal field:
   * the catalogue file is reused, --json carries the Explore keys, --cache-dir writes nothing beside the data,
     2D grids and regions with edges build;
   * the single-stream regions are those of a plain distance transform, none where every cell is single-stream; one
-    thread and four give the same file.
+    thread and four give the same file;
+  * grids of a part of the box, as DTFE and PS-DTFE leave them, are not taken for the whole one.
 Usage:  python3 tests/py_lamina_voids_test.py            (exit 0 = pass; ./lamina is built with 'make lamina')"""
 
 import json
@@ -505,6 +506,63 @@ def t_all_single_stream():
     return f"{a_cell:.1f} bytes a cell"
 
 
+def t_part_of_a_box():
+    """What the programs write beside a window's or a region's grids: a window is refused unless --region gives its
+    place, a region keeps its own; a run of the whole box over it takes the note away."""
+    import h5py
+    from dtfelib.io import FieldSet
+    for b in ("DTFE", "PS-DTFE"):
+        if not (REPO / b).is_file():
+            raise Skip(f"{b} is not built")
+    d = TMP / "part"
+    d.mkdir()
+    snap = d / "combined_099.hdf5"
+    subprocess.run([sys.executable, str(REPO / "tests/generate_ps_test_data.py"), "--out", str(snap), "--n", "16", "--box", "40000",
+                    "--crossed-waves"], check=True, capture_output=True)
+
+    def grids(prog, root, n, *more):
+        p = subprocess.run([str(REPO / prog), str(snap), str(d / root), "--periodic", "--input-format", "105", "--mpc-unit", "1000",
+                            "--field", "density_a", "velocity_a", "--grid", str(n), *map(str, more)], capture_output=True, text=True)
+        assert p.returncode == 0, p.stdout[-600:] + p.stderr[-600:]
+
+    def tool(*args):
+        p = subprocess.run([str(LAMINA), *map(str, args)], capture_output=True, text=True, timeout=600)
+        return p.returncode, p.stdout + p.stderr
+
+    def refused(word, *args):
+        rc, log = tool(*args)
+        assert rc != 0 and word in log, (args, rc, log[-300:])
+
+    def frame(root, *more):
+        rc, log = tool("voids", d / root, "--smooth-cells", "1", "--footprint", "3", "--force", "-o", d / "v.h5", *more)
+        assert rc == 0, log[-400:]
+        with h5py.File(d / "v.h5") as f:
+            return [round(float(x), 5) for x in (f.attrs["box_mpc"], f.attrs["cell_mpc"], *f.attrs["lo_mpc"])] + [int(f.attrs["periodic"])]
+
+    grids("PS-DTFE", "w", 32, "--grid-window", 8, 18, 8, 18, 8, 18)
+    refused("--grid-window", "voids", d / "w")
+    refused("--grid-window", "nexus", d / "w", "--no-grid", "-o", d / "n.h5")
+    refused("--grid-window", "spectrum", d, "--prefix", "w", "-o", d / "s.h5")
+    side = json.loads((d / "w.extent.json").read_text())["window"]
+    assert frame("w", "--region", *side) == [side[1] - side[0], round((side[1] - side[0]) / 9, 5), *side[::2], 0], (side, frame("w", "--region", *side))
+    grids("PS-DTFE", "w", 20)
+    assert not (d / "w.extent.json").exists() and frame("w") == [40, 2, 0, 0, 0, 1], frame("w")
+    grids("DTFE", "g", 20, "--box", 0, 40000, 0, 40000, 0, 40000)      # (with --periodic the whole one)
+    assert (d / "g.extent.json").exists() and frame("g") == [40, 2, 0, 0, 0, 1], frame("g")
+    assert FieldSet(d, "dtfe", prefix="g").meta.box_mpc == 40
+    grids("DTFE", "g", 16, "--region-mpc", 8, 18, 10, 20, 12.1, 22.1)
+    assert frame("g") == [10, 0.625, 8, 10, 12.1, 0], frame("g")
+    refused("whole periodic box", "nexus", d / "g", "--no-grid", "-o", d / "n.h5")
+    grids("DTFE", "slab", 16, "--region-mpc", 0, 40, 0, 40, 10, 20)       # (as long as the box along x and y)
+    for root in ("g", "slab"):
+        refused("part of the box", "spectrum", d, "--prefix", root, "-o", d / "s.h5")
+        try:
+            FieldSet(d, "dtfe", prefix=root)
+            raise AssertionError(f"dtfelib took a region for the box: {root}")
+        except ValueError as e:
+            assert "part of the box" in str(e), e
+
+
 if __name__ == "__main__":
     for name, fn in (("--python rebuilds the Python catalogue", t_python_rules),
                      ("default rules: underdense gate, half-depth axes, first ridge, double Hessian", t_default_rules),
@@ -517,6 +575,7 @@ if __name__ == "__main__":
                      ("2D grids and regions with edges", t_two_d_and_region),
                      ("--smoothing fourier: the double-precision smoothing rounded once, its own catalogue", t_fourier_smoothing),
                      ("the single-stream regions from the plain distances; the same on one thread and on four", t_single_stream),
-                     ("no multi-stream cell: no region, and no more memory", t_all_single_stream)):
+                     ("no multi-stream cell: no region, and no more memory", t_all_single_stream),
+                     ("a window's grids are refused, a region's are placed, by the programs' note beside them", t_part_of_a_box)):
         check(name, fn, required=True)
     sys.exit(summary())

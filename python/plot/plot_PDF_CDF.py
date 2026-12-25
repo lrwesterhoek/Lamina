@@ -8,7 +8,7 @@ from pathlib import Path
 
 import numpy as np
 from dtfelib.cli import add_series_arg, grids_read, make_parser, no_grids, use_snaps
-from dtfelib.cli import run_series, report_series
+from dtfelib.cli import run_series, report_series, end_series
 from dtfelib import config
 from dtfelib import figures as style
 from dtfelib import lamina
@@ -132,7 +132,7 @@ def process_snapshot(snapshot, redshift, args):
         return None
     except Exception as e:
         print(f"  Error: {e}")
-        return None
+        return False
 
 def create_evolution_summary(results):
     """The redshift evolution from THIS run's snapshots (process_snapshot's numbers), not from the
@@ -176,7 +176,7 @@ def main():
 
     outcomes, failed_snapshots = run_series(list(config.SNAPSHOT_TO_REDSHIFT.items()),
                                             lambda snapshot, redshift: process_snapshot(snapshot, redshift, args))
-    results = [r for r in outcomes if r is not None]
+    results = [r for r in outcomes if r]
     processed_snapshots = len(results)
 
     if processed_snapshots > 1:
@@ -188,6 +188,7 @@ def main():
     report_series(processed_snapshots, len(config.SNAPSHOT_TO_REDSHIFT), failed_snapshots)
 
     print(f"Output saved to: {OUTPUT_DIR}/")
+    end_series(outcomes, args, config.SNAPSHOT_TO_REDSHIFT)
 
 if __name__ == "__main__":
     main()

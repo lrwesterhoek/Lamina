@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """The python CLIs' option names: each script's command line in the current names parses to the values given; no
-option is guessed from an abbreviation (allow_abbrev=False); LAMINA_SMOOTH_MPC fixes the void smoothing in Mpc.
+option is guessed from an abbreviation (allow_abbrev=False); LAMINA_SMOOTH_MPC fixes the void smoothing in Mpc; every
+figure script takes the box from its --sim, whatever LAMINA_SIM names.
 Usage:  python3 tests/py_cli_alias_test.py            (exit 0 = pass)"""
 
 import json
@@ -154,6 +155,63 @@ def t_smooth_mpc_env():
     assert new != plain, (plain, new)
 
 
+# every figure script imported afresh and '--sim SIM' parsed, with what else it must be given: config's constants of the box
+# then, or why there is none
+BOX_MORE = {"plot_void_crossbox.py": ["--worker", "/x", "--smooth-mpc", "2"]}
+NO_SIM = {f"plot_{k}.py" for k in ("box_set", "explore_figure", "fold_class", "pointeval", "pointeval_panels", "pointeval_stack",
+                                   "stream_velocities", "zoom")}
+BOX_DRIVER = r'''
+import argparse, contextlib, glob, io, json, os, runpy, sys
+sim, more = sys.argv[1], json.loads(sys.argv[2])
+sys.path[:0] = [os.path.abspath("plot"), os.getcwd()]
+class Parsed(Exception):
+    pass
+orig = argparse.ArgumentParser.parse_args
+def grab(self, args=None, namespace=None):
+    orig(self, args, namespace)
+    raise Parsed
+argparse.ArgumentParser.parse_args = grab
+out = {}
+for script in sorted(glob.glob("plot/plot_*.py")):
+    for m in [m for m in sys.modules if m.startswith(("dtfelib", "plot_"))]:
+        del sys.modules[m]
+    name, said = os.path.basename(script), io.StringIO()
+    sys.argv = [script, "--sim", sim, *more.get(name, [])]
+    try:
+        with contextlib.redirect_stderr(said), contextlib.redirect_stdout(said):
+            runpy.run_path(script, run_name="__main__")
+    except Parsed:
+        from dtfelib import config
+        out[name] = [config.SIMULATION, config.BOX_SIZE, config.CELL_SIZE * 512, config.SMOOTHING_SIGMA_CELLS,
+                     config.FOOTPRINT_SIZE, config.SMOOTHING_SIGMA_MPC]
+    except SystemExit:
+        out[name] = said.getvalue()[-300:]
+    except Exception as e:
+        out[name] = f"{type(e).__name__}: {e}"
+print("@@" + json.dumps(out))
+'''
+
+
+def t_sim_box():
+    """Each figure script's --sim names the simulation of config's box, its cells and the smoothing in them, with LAMINA_SIM
+    naming a smaller box and without it; LAMINA_SMOOTH_MPC is in that box's cells."""
+    box = 110.71744906997343
+    for env, cells, footprint in (({"LAMINA_SIM": "TNG50-4-Dark"}, 10.0, 11), ({}, 10.0, 11),
+                                  ({"LAMINA_SIM": "TNG50-4-Dark", "LAMINA_SMOOTH_MPC": "5"}, 5 / (box / 512), 25)):
+        with tempfile.TemporaryDirectory() as tmp:
+            e = {k: v for k, v in os.environ.items() if k not in ("LAMINA_SMOOTH_MPC", "LAMINA_SIM", "LAMINA_DATA_ROOT")}
+            e.update(env, MPLBACKEND="Agg", LAMINA_FIGURES_ROOT=tmp)
+            r = subprocess.run([sys.executable, "-c", BOX_DRIVER, SIM, json.dumps(BOX_MORE)], capture_output=True, text=True,
+                               env=e, cwd=str(PY), timeout=300)
+        line = next((ln for ln in r.stdout.splitlines() if ln.startswith("@@")), None)
+        assert line, f"no result ({r.returncode}): {r.stderr[-800:]}"
+        got = {k: v for k, v in json.loads(line[2:]).items() if k not in NO_SIM}
+        want = [SIM, box, box, cells, footprint, cells * box / 512]
+        bad = {k: v for k, v in got.items() if isinstance(v, str) or v[0] != SIM or v[4] != footprint
+               or max(abs(a / b - 1) for a, b in zip(v[1:], want[1:])) > 1e-9}
+        assert len(got) > 30 and not bad, (env, len(got), want, bad)
+
+
 def main():
     print("python CLI option names")
     for script in CURRENT:
@@ -163,6 +221,7 @@ def main():
           t_plane_window_spread)
     check("no abbreviation is guessed (allow_abbrev=False; ./lamina too)", t_no_abbreviation)
     check("LAMINA_SMOOTH_MPC fixes the void smoothing in Mpc", t_smooth_mpc_env)
+    check("each figure script's --sim names the box, the cells and the smoothing, whatever LAMINA_SIM says", t_sim_box)
     return summary(blank_line=True, show_zero_skips=False)
 
 

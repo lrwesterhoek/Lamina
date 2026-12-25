@@ -45,7 +45,7 @@ def draw(zoom: dict, report: dict, out: Path) -> str:
     style.log_ticks(ax.xaxis)
     ax.text(halo["r200c_mpc_h"] / h, 0.97, " R200c", transform=ax.get_xaxis_transform(), va="top", color=style.MUTED)
     return style.finish(fig, ax, out / "zoom_cluster_profile.png", "density around the cluster", f"${style.mass_text(halo['m200c_msun'])}$ $M_⊙$",
-                        style.at_redshift(max(0.0, report["redshift"])))
+                        style.at_redshift(report["redshift"]))
 
 
 def depth_cells(box: float, lo: float, hi: float):
@@ -119,7 +119,7 @@ def draw_maps(folder: Path, zoom: dict, report: dict, twin: bool, cells: int, ou
         style.field_image(ax, rho.T, extent, "density", style.norm_log_range(rho, tuple(limits)))
         half = (zoom["window"]["mpc_h"][1] - zoom["window"]["mpc_h"][0]) / 2 / zoom["cosmology"]["h"]
         ax.set(xlabel="x [Mpc]", ylabel="y [Mpc]", xlim=(-half, half), ylim=(-half, half), aspect="equal")
-        style.title(ax, what, f"${style.mass_text(halo['m200c_msun'])}$ $M_⊙$", style.at_redshift(max(0.0, report["redshift"])))
+        style.title(ax, what, f"${style.mass_text(halo['m200c_msun'])}$ $M_⊙$", style.at_redshift(report["redshift"]))
         path = out / f"cluster_density_{name}.png"
         path.parent.mkdir(parents=True, exist_ok=True)
         dpi = max(config.DPI, config.DPI * np.ceil(2 * max(rho.shape) / (ax.get_window_extent().width * config.DPI / fig.dpi)))   # two pixels a cell

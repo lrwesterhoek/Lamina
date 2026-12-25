@@ -103,11 +103,10 @@ def t_hsw_fit():
 
 def t_linear_normalised():
     """The panel-(b) units: linear_v_r(R = 1) / (a H) = -(1/3) f x Delta(<x), whatever z (a flat profile here)."""
-    from dtfelib import profiles
-    from dtfelib import fields as dtfe
+    from dtfelib import profiles, spectra
     x = np.asarray(profiles.DEFAULT_BINS)
     for z in (0.0, 1.0, 5.0):
-        c = dtfe.get_cosmology_params(z)
+        c = spectra.get_cosmology_params(z)
         v = profiles.linear_v_r(x, np.full(x.size, 0.3), 1.0, z) / (c["a"] * c["H_z"])
         assert np.allclose(v, -(1 / 3) * c["f_growth"] * x * (-0.7), rtol=1e-4), (z, v[:3], (-(1 / 3) * c["f_growth"] * x * (-0.7))[:3])
 
@@ -135,7 +134,7 @@ def _pin_config(root, saved, n=64, box=64.0):
     """tests/py_dtfelib_test.py's _void_pin_config: the synthetic ladder's frame and the current catalogue knobs."""
     from dtfelib import config
     pins = {"CACHE_DIR": Path(root) / "cache", "LOCAL_FIGURES_ROOT": str(Path(root) / "figures"),
-            "CELL_SIZE": box / n, "BOX_SIZE": box, "FIELD_RESOLUTION": n, "SMOOTHING_SIGMA_CELLS": 1.5,
+            "SIMULATION": "SYN", "CELL_SIZE": box / n, "BOX_SIZE": box, "FIELD_RESOLUTION": n, "SMOOTHING_SIGMA_CELLS": 1.5,
             "PRODUCTION_SMOOTHING": (1.5, 11),
             "ELLIPSOID_CUT_RULES": {"min_axis_cells": 0.1, "max_axis_sigma": 10.0 / 1.5, "max_axis_box_frac": 0.5,
                                     "max_axis_ratio": 10.0},

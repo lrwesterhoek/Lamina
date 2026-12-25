@@ -499,6 +499,71 @@ def t_grid():
     return info["stem"]
 
 
+def t_fine_grid():
+    """A figure grid of maps with more cells than the figure has pixels, by the app and by the script: every bright line one
+    cell wide is there; a class map has the classes' own colours, and 'match the data' the cells'."""
+    from PIL import Image
+    n, lines = 1024, np.arange(15, 1000, 30)
+    d = TMP / "lines"
+    d.mkdir(exist_ok=True)
+    for k in (1, 2):
+        rho, cls = np.ones((n, n), np.float32), np.full((n, n), 4, np.float32)
+        rho[lines], cls[lines] = 1000, 8                     # (1 << 3: the classes' next)
+        rho.tofile(d / f"p{k}.a_den")
+        cls.tofile(d / f"p{k}.causticClass")
+        (d / f"p{k}.gui.json").write_text(json.dumps({"estimator": "ps", "box_mpc": [0, 10, 0, 10], "dim": 2}))
+
+    def runs(a):
+        """the bright lines across a picture's middle row"""
+        row = a[a.shape[0] // 2].astype(int).sum(axis=-1)
+        on = np.concatenate([[False], row > row.min() + 0.25 * (row.max() - row.min())])
+        return int((on[1:] & ~on[:-1]).sum())
+    bare = {"margins": "none", "width": 900, "width_unit": "px"}
+    for name, env in (("app", ALONE), ("script", {"LAMINA_NATIVE_FIGURES": "0"})):
+        out = TMP / f"fine_{name}"
+        out.mkdir(exist_ok=True)
+        s = []
+        for field, saves in (("density", {"grid": bare, "match": {"margins": "none", "match_data": True}}),
+                             ("caustic_class", {"class": bare})):
+            done = steps({"tab": 5}, {"select": str(d / "p1")}, {"set": {"field": field, "grid_layout": "1x2"}},
+                         {"set": {"grid_toggle": True}},
+                         *({"save": {"path": str(out / f"{k}.png"), "options": o}} for k, o in saves.items()), dirs=(d,), env=env)
+            s += [x for x in done if "saved" in x]
+        assert len(s) == 3 and all(x["saved"] for x in s), [x["message"] for x in s]
+        pic = {k: np.asarray(Image.open(out / f"{k}.png").convert("RGB")) for k in ("grid", "match", "class")}
+        assert pic["grid"].shape[1] == 900 and pic["match"].shape == (n, 2 * n, 3), {k: v.shape for k, v in pic.items()}
+        got = [runs(pic["grid"][:, :450]), runs(pic["grid"][:, 450:]), runs(pic["match"][:, :n])]
+        assert got == [len(lines)] * 3, (name, got)
+        assert len(np.unique(pic["match"].reshape(-1, 3), axis=0)) == 2, "the cells were mixed"
+        colours = np.unique(pic["class"][225:].reshape(-1, 3), axis=0)     # (below the panels' names)
+        assert len(colours) == 2, (name, "colours that are no class's", colours[:5])
+
+
+def t_ranges():
+    """The colour bars of a nested zoom's figure: one for its panels, which have one range; the script draws one for each
+    range a figure's data has."""
+    import sys
+    out = TMP / "ranges"
+    out.mkdir(exist_ok=True)
+    d = steps({"tab": 5}, {"set": {"range_mode": "slice", "grid_layout": "1x2", "grid_shared": False}},
+              {"set": {"grid_zoom": True}, "dump": True}, {"save_bundle": {"dir": str(out), "options": {}}})
+    f = json.loads((out / "figure.json").read_text())
+    ranges = [(p["lo"], p["hi"]) for p in f["panels"]]
+    grid = next(x["grid"] for x in d if "grid" in x)
+    assert ranges[0] == ranges[1] == tuple(grid["bar"][:2]), (ranges, grid["bar"])
+    # (the script, saying each bar's range)
+    code = ("import sys, plot_explore_figure as P; from matplotlib.figure import Figure as F; bar = F.colorbar\n"
+            "F.colorbar = lambda self, im, **kw: (print(*map(float, im.get_clim()), file=sys.stderr), bar(self, im, **kw))[1]\n"
+            "raise SystemExit(P.main(sys.argv))")
+    for hi in (ranges[0][1], ranges[0][1] - 0.5):
+        f["panels"][1]["hi"] = hi
+        (out / "figure.json").write_text(json.dumps(f))
+        p = subprocess.run([sys.executable, "-c", code, str(out), str(out / "f.png")], capture_output=True, text=True, cwd=REPO / "python" / "plot")
+        assert p.returncode == 0, p.stderr[-800:]
+        bars = [tuple(map(float, ln.split())) for ln in p.stderr.splitlines()]
+        assert bars == sorted({ranges[0], (ranges[1][0], hi)}, reverse=True), (bars, ranges, hi)
+
+
 def t_voids_csv():
     root = void_run()
     out = TMP / "voids"
@@ -609,6 +674,8 @@ words.check("the app's own drawer: PNG, PDF, a width in pixels, full resolution 
 words.check("the figure grid saved: figure, full resolution, no margins; its data", t_grid, windows=None)
 check("the figure grid drawn by the app itself: separate panels, a width, PDF, full resolution (PNG, PDF, SVG), no "
       "margins, merged, a nested zoom; as large as the script's", t_native_grid)
+check("the figure grid of maps finer than the figure: thin lines, classes, the data matched (the app and the script)", t_fine_grid)
+check("the colour bars of a nested zoom's figure: one for each range", t_ranges)
 words.check("the voids' CSV beside a saved map and on its own", t_voids_csv, windows=None)
 check("flow lines the same share of the map in a full-resolution file as in the figure", t_flow_scale)
 raise SystemExit(summary())

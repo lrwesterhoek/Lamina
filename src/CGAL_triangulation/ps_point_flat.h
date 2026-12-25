@@ -213,7 +213,7 @@ class CellTree
     typedef uint16_t EightShort __attribute__(( vector_size( 16 ), aligned( 2 ), may_alias ));
     struct Node { float lo[3][8], hi[3][8]; };
     struct Leaf { uint16_t x[4][3][8]; };        // the corners of its cells
-    static size_t const LEAF = 8;
+    static constexpr size_t LEAF = 8;
 
     std::vector<uint32_t> order;                 // the cells along the curve
     std::vector<Leaf> corners;

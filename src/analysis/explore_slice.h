@@ -342,8 +342,10 @@ Plane map_plane(const OutputSet& o, const std::string& name, int axis, int64_t i
 // whether a map can be averaged over cells: not a class map or a set of flags (the fold and caustic flags, the
 // hidden-streams bit); '' when it can, else why not
 std::string average_why_not(const std::string& name);
+// a mean over cells of 'name' is the matter's: weighted by the density beside it (a velocity, also PS-DTFE's density-weighted one)
+bool mass_weighted(const OutputSet& o, const std::string& name);
 // The mean over planes i0 .. i0+k-1 along 'axis' (wrapped on a periodic box; elsewhere the window moved inside it)
-// and over f x f blocks in the plane: rows and columns n / f. The velocity (its components and norm) is averaged by
+// and over f x f blocks in the plane: rows and columns n / f. A velocity (its components and norm) is averaged by
 // mass where the density grid is beside it (sum rho v / sum rho, the norm of that mean); everything else by volume.
 Plane averaged_plane(const OutputSet& o, const std::string& name, int axis, int64_t i0, int64_t k, int64_t f,
                      const std::string& component, const std::string& gradient = "stored",
@@ -383,7 +385,7 @@ struct ArrowOptions {
     bool mass = true;                  // false: the plain block mean (grids.py)
     bool p95 = true;                   // false: scaled to the largest block speed (grids.py)
     std::optional<bool> wrap;          // the smoothing's edges (default: OutputSet::wraps)
-    int64_t thickness = 1;             // the mean over slab_plane's planes, by mass for the velocity
+    int64_t thickness = 1;             // the mean over slab_plane's planes, by mass for a velocity
 };
 struct Arrows {
     std::vector<double> x, y, dx, dy;          // block centres (image cells from the top-left), scaled vectors

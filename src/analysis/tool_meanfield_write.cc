@@ -25,7 +25,8 @@
 // Laplacian with the true wave numbers, the odd operators' i k with the Nyquist mode zeroed) and the momentum, cell by
 // cell. One output at a time by three-dimensional transforms (FFTW's, in the grid's precision): its components staged
 // in --stage-dir (default: the system's temporary folder), then interleaved. The stamp records the density grid too, and
-// vouches for the density's extras only while it is unchanged (fieldset.h extra_fields).
+// vouches for the density's extras only while it is unchanged (fieldset.h extra_fields); it also has the factor each of those
+// that hang on the cosmology was made with (cosmo_factors), and one with another factor now is written again.
 //
 // Each quantity from its best source: where the output holds the run's own gradient of the mean flow ('.a_velGrad'
 // of standard DTFE, or of a face-gradient PS run: exact cell averages from the tessellation), the gradient family
@@ -76,10 +77,14 @@ namespace {
 // analysis read them and never compute them.
 const std::vector<std::pair<std::string, int>>& written_fields() { return mean_field_defaults(); }
 
-// The cosmology the density's extras need: a, H0 and H(z) in km/s/Mpc, Omega_m, f = Omega_m(z)^0.55.
-struct MeanFieldCosmo {
-    double a, h0, omega_m, h_z, f;
-};
+// The factors of the density's extras that hang on the snapshot's cosmology: 3/2 Omega_m H0^2 / a of the potential and the
+// acceleration, a H f of the linear-theory velocity (H in km/s/Mpc, f = dlnD / dlna).
+using CosmoFactors = std::map<std::string, double>;
+CosmoFactors cosmo_factors(const theory::Cosmo& c, double z) {
+    const double a = 1.0 / (1.0 + z), h0 = 100.0 * c.h, poisson = 1.5 * c.omega_m * h0 * h0 / a;
+    return {{"potential", poisson}, {"acceleration", poisson},
+            {"velocity_linear", a * h0 * std::sqrt(theory::e2_of_z(z, c)) * theory::growth_rate(z, c)}};
+}
 
 // The density grid a stamp records: 'den' when one of 'names' was made from it (else '').
 std::string stamp_density(const std::vector<std::string>& names, const std::string& den) {
@@ -435,7 +440,7 @@ void write_helmholtz(const std::string& vel_path, size_t n, double box, const st
 // velocity -a H f grad psi; the density gradient i k D. The momentum rho / <rho> v is made cell by cell.
 template <class R>
 void write_density_extras(const std::string& den_path, const std::string& vel_path, size_t n, double box,
-                          const MeanFieldCosmo& cosmo, const std::string& tmp, const std::vector<std::string>& names,
+                          const CosmoFactors& factors, const std::string& tmp, const std::vector<std::string>& names,
                           const std::map<std::string, std::string>& partial, double t0) {
     std::vector<std::unique_ptr<Padded<R>>> dv;
     dv.push_back(std::make_unique<Padded<R>>(n));
@@ -516,8 +521,7 @@ void write_density_extras(const std::string& den_path, const std::string& vel_pa
                     out.p[2 * m + 1] = R(a * di + b * dr);
                 }
     };
-    const double C = 1.5 * cosmo.omega_m * cosmo.h0 * cosmo.h0 / cosmo.a;
-    const double vlin = cosmo.a * cosmo.h_z * cosmo.f;
+    const double C = factors.at("potential"), vlin = factors.at("velocity_linear");
     static const int kSym[6][2] = {{0, 0}, {0, 1}, {0, 2}, {1, 1}, {1, 2}, {2, 2}};
     try {
         for (const auto& nm : names) {
@@ -649,6 +653,19 @@ std::string write_output(const std::string& root_in, const std::string& stage_di
                 ++it;
             }
         }
+    // nor those made with another cosmology or growth rate (a velocity_linear without its factor: from before it was recorded)
+    CosmoFactors factors;
+    if (need_den) factors = cosmo_factors(theory::snapshot_cosmology(root), fset.meta.redshift);
+    CosmoFactors made_with = record ? mean_field_factors(*record) : CosmoFactors{};
+    std::string other_cosmology;
+    for (const auto& [nm, factor] : factors) {
+        if (!listed_in(extras, nm) || !have.count(nm)) continue;
+        const auto was = made_with.find(nm);
+        if (was == made_with.end() ? nm == "velocity_linear" : std::fabs(was->second - factor) > 1e-9 * std::fabs(factor)) {
+            other_cosmology += (other_cosmology.empty() ? "" : ", ") + nm;
+            have.erase(nm);
+        }
+    }
     const MeanFieldWork work = mean_field_work(now, run_wrote, extras, have);
     const std::vector<std::string>&grad_names = work.grad_names, &helm_names = work.helm_names,
                                   &den_names = work.den_names;
@@ -701,14 +718,6 @@ std::string write_output(const std::string& root_in, const std::string& stage_di
     if (disk_free_bytes(dir) < written + 1e9) {
         throw std::runtime_error(root + ": " + dir + " needs " + gb::disk(written) + " free");
     }
-    MeanFieldCosmo cosmo{};
-    if (!den_names.empty()) {
-        // the snapshot's cosmology; H(z) and f = Omega_m(z)^0.55 as void_stats' cosmology_at
-        const theory::Cosmo c = theory::snapshot_cosmology(root);
-        const double z = fset.meta.redshift;
-        cosmo = {1.0 / (1.0 + z), 100.0 * c.h, c.omega_m, 100.0 * c.h * std::sqrt(theory::e2_of_z(z, c)),
-                 std::pow(theory::omega_m_of_z(z, c), 0.55)};
-    }
 
     const double t0 = now_s();
     const auto paths = mean_field_paths(vel);
@@ -741,13 +750,13 @@ std::string write_output(const std::string& root_in, const std::string& stage_di
             item == 8 ? write_helmholtz<double>(vel, n, box, tmp_dir, helm_names, partial, t0)
                       : write_helmholtz<float>(vel, n, box, tmp_dir, helm_names, partial, t0);
         if (!den_names.empty())
-            item == 8 ? write_density_extras<double>(den, vel, n, box, cosmo, tmp_dir, den_names, partial, t0)
-                      : write_density_extras<float>(den, vel, n, box, cosmo, tmp_dir, den_names, partial, t0);
+            item == 8 ? write_density_extras<double>(den, vel, n, box, factors, tmp_dir, den_names, partial, t0)
+                      : write_density_extras<float>(den, vel, n, box, factors, tmp_dir, den_names, partial, t0);
         for (const auto& nm : names) put_in_place(partial[nm], paths.at(nm));
     } catch (...) {
         for (const auto& [nm, p] : partial) fs::remove(p, ec);
         if (!kept.empty())
-            write_mean_field_stamp(vel, box, kept, stamp_density(kept, den), grad_file, from_gradient(kept, false));
+            write_mean_field_stamp(vel, box, kept, stamp_density(kept, den), grad_file, from_gradient(kept, false), made_with);
         throw;
     }
     std::vector<std::string> stamped;                     // the defaults' then the extras' order: the new and those kept
@@ -760,7 +769,9 @@ std::string write_output(const std::string& root_in, const std::string& stage_di
     for (const auto& f : extra_fields())
         if (listed(f.name)) stamped.push_back(f.name);
     // last: the grids are complete
-    write_mean_field_stamp(vel, box, stamped, stamp_density(stamped, den), grad_file, from_gradient(stamped, true));
+    for (const auto& nm : den_names)
+        if (factors.count(nm)) made_with[nm] = factors.at(nm);
+    write_mean_field_stamp(vel, box, stamped, stamp_density(stamped, den), grad_file, from_gradient(stamped, true), made_with);
     double total = 0;
     std::string list;
     for (const auto& nm : names) {
@@ -778,6 +789,7 @@ std::string write_output(const std::string& root_in, const std::string& stage_di
         }
     }
     std::string notes = skip;
+    if (!other_cosmology.empty()) from += (from.empty() ? "" : "; ") + ("made again for the cosmology and growth rate: " + other_cosmology);
     if (!from.empty()) notes += (notes.empty() ? "" : "; ") + from;
     return root + ": wrote " + list + b + (notes.empty() ? "" : " (" + notes + ")");
 }

@@ -149,6 +149,12 @@ std::string detail::file_stamp(const std::string& path) {
     return std::to_string(size) + "/" + std::to_string(static_cast<long long>(when.time_since_epoch().count()));
 }
 
+std::string detail::output_stamps(const std::string& folder, const std::string& name) {
+    std::string out;
+    for (const auto& f : runlog::set_files(folder, name)) out += f + ' ' + file_stamp(join(folder, f)) + ' ';
+    return out;
+}
+
 ToCompute RunSpec::to_compute() const {
     ToCompute out;
     const std::set<int64_t> all(snapshots.begin(), snapshots.end());
@@ -161,13 +167,7 @@ ToCompute RunSpec::to_compute() const {
             const std::string folder = join(sim_path(), "snapdir_" + snap3(n)), name = estimator_ == "ps" ? output_prefix : "output";
             if (!is_file(join(folder, name + ".manifest.json"))) continue;
             done.snapshots.push_back(n);
-            state += file_stamp(join(folder, "combined_" + snap3(n) + ".hdf5")) + ' ';
-            std::map<std::string, std::string> files;
-            std::error_code ec;
-            for (std::filesystem::directory_iterator it(folder, ec), end; !ec && it != end; it.increment(ec))
-                if (const std::string f = it->path().filename().generic_string(); f.rfind(name + ".", 0) == 0)
-                    files[f] = file_stamp(it->path().generic_string());
-            for (const auto& [f, stamp] : files) state += f + ' ' + stamp + ' ';
+            state += file_stamp(join(folder, "combined_" + snap3(n) + ".hdf5")) + ' ' + output_stamps(folder, name);
         }
     UpToDate said;
     if (!done.snapshots.empty()) {

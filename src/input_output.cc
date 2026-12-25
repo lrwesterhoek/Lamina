@@ -45,6 +45,7 @@ namespace bfs=boost::filesystem;
 #include "particle_data.h"
 #include "quantities.h"
 #include "user_options.h"
+#include "interpolations.h"
 #include "message.h"
 #include "ps_point_eval.h"
 #include "output_plan.h"
@@ -282,6 +283,8 @@ void readInputData(std::vector<Particle_data> *p,
                    std::vector<Sample_point> *samplingCoordinates,
                    User_options *userOptions)
 {
+    if ( userOptions->poisson != 0 )        // random particles instead of a snapshot's
+        return randomParticles( p, userOptions );
     std::string filename = userOptions->inputFilename;
     Read_data<Real> readData; // stores the data read from the input file
 
@@ -774,6 +777,58 @@ void writeOutputData(Quantities &uQuantities,
 
 
 
+namespace {
+// the run writes grids of cells in space
+bool extentHasGrids(User_options const &o)
+{
+    Field u = o.uField, a = o.aField;
+    return ( u.selected() or a.selected() ) and not o.psServe and not o.psAnnihilation;
+}
+} // namespace
+
+bool writesExtent(User_options const &u)
+{
+    return extentHasGrids( u ) and not u.redshiftConeOn and not u.userDefinedSampling
+           and ( u.psWindowOn or u.regionOn or u.partNo >= 0 or u.userGivenBoxCoordinates );
+}
+
+void writeExtent(User_options const &userOptions)
+{
+    if ( not writesExtent( userOptions ) ) return;
+    Box const &box = ( userOptions.regionOn or userOptions.partNo >= 0 ) ? userOptions.region : userOptions.boxCoordinates;
+    std::ostringstream text;
+    text.precision( sizeof(Real) > 4 ? 17 : 9 );
+    auto list = [&](char const *key, Box const &b)
+    {
+        text << " \"" << key << "\": [";
+        for (int i = 0; i < 2*NO_DIM; ++i) text << ( i ? ", " : "" ) << b.coords[i];
+        text << "],\n";
+    };
+    text << "{\n \"dim\": " << NO_DIM << ",\n";
+    list( "box_mpc", box );
+    if ( userOptions.psWindowOn )
+    {
+        Box window;
+        userOptions.outputBox( window );
+        list( "window", window );
+    }
+    bool const whole = userOptions.periodic and not userOptions.psWindowOn and not userOptions.regionOn and userOptions.partNo < 0;
+    text << " \"periodic\": " << ( whole ? "true" : "false" ) << "\n}\n";
+    std::fstream f;
+    std::string name = userOptions.outputFilename + ".extent.json";
+    openOutputTextFile( f, name );
+    f << text.str();
+    f.close();
+    checkFileOperations( f, "write to" );
+}
+
+void dropExtent(User_options const &userOptions)
+{
+    if ( extentHasGrids( userOptions ) and not writesExtent( userOptions ) )
+        std::remove( ( userOptions.outputFilename + ".extent.json" ).c_str() );
+}
+
+
 /* ---- '--list-outputs' (output_plan.h): the files writeOutputData and psPointEvalWriteOutputs above write, from the options
    alone. KEEP IN STEP with them: every condition below mirrors one there (or in the pass that fills the grid it writes),
    and tests/output_plan_check.sh compares the plan with real runs' files. ---- */
@@ -1006,6 +1061,16 @@ std::vector<OutputPlanFile> outputPlan(User_options const &userOptions)
 #else
     (void)otherMethod;
 #endif
+    if ( writesExtent( userOptions ) )
+    {
+        OutputPlanFile f;
+        f.suffix = ".extent.json";
+        f.values = 1;
+        f.bytes = 1024;
+        f.sure = false;
+        f.why = "the part of the box that the grids cover: the size estimated (an upper bound)";
+        plan.push_back( f );
+    }
 
     // the point evaluation's raw files (ps_point_eval.cc psPointEvalWriteOutputs; float64 unless named), of a slice that
     // does not exist yet too (auto_tune.cc)

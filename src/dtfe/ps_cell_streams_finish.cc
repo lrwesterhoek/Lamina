@@ -6,6 +6,7 @@
 #include "../CGAL_triangulation/ps_cell_streams.h"
 
 #include <chrono>
+#include <numeric>
 
 // before the deposit: the join (LAMINA_CELL_STREAMS_JOIN faces|cubes), the Lagrangian box, the cube size
 // (LAMINA_CELL_STREAMS_LAG mean spacings, default 0.5), the output grid's slabs and the memory budget
@@ -58,7 +59,8 @@ static void psCellStreamsBegin(DTFE_State &state, User_options &userOptions)
     while ( S.layers > 1 && S.layers * plane > size_t( UINT32_MAX ) ) S.layers /= 2;
     S.nSlabs = ( S.G[0] + S.layers - 1 ) / S.layers;
     S.held = 0;
-    S.spilled.assign( S.nSlabs, 0 );
+    S.spilled.clear();
+    S.saved.clear();
     std::string dir = userOptions.scratchDir;
     std::string base = userOptions.outputFilename;
     if ( !dir.empty() )
@@ -67,7 +69,7 @@ static void psCellStreamsBegin(DTFE_State &state, User_options &userOptions)
         base = dir + "/" + ( slash == std::string::npos ? base : base.substr( slash + 1 ) );
     }
     S.spillRoot = base + ".streams-spill";
-    for (size_t k = 0; k < S.nSlabs; ++k) std::remove( psCellStreams::slabFile( S, k ).c_str() );
+    psCellStreams::removeSpills( S );
 }
 
 static void psCellStreamsFinish(User_options &userOptions, Quantities *aQuantities)
@@ -89,16 +91,16 @@ static void psCellStreamsFinish(User_options &userOptions, Quantities *aQuantiti
     unsigned long long pieces = 0;
     for (auto &c : S.collectors)
     {
-        for (auto const &e : c->cache) if ( e.cell != ~uint64_t(0) ) psCellStreams::push( *c, e );
-        std::vector<psCellStreams::Slot>().swap( c->cache );
+        psCellStreams::flush( *c );
         pieces += c->pieces;
     }
-    bool const spilled = std::any_of( S.spilled.begin(), S.spilled.end(), [](size_t v) { return v > 0; } );
+    for (auto const &kv : S.saved) pieces += kv.second.pieces;
+    bool const spilled = not S.spilled.empty();
     // once anything spilled, the held records follow, so that the reduction's groups have the whole budget
     if ( spilled ) for (auto &c : S.collectors) psCellStreams::spill( *c );
     if ( S.failed )
     {
-        for (size_t k = 0; k < S.nSlabs; ++k) std::remove( psCellStreams::slabFile( S, k ).c_str() );
+        psCellStreams::removeSpills( S );
         std::cerr << "\n~~~ WARNING ~~~ " << S.failure << ": no per-stream files are written. The other grids are, and the "
                      "run ends with exit status 1.\n\n" << std::flush;
         return;
@@ -239,24 +241,34 @@ static void psCellStreamsFinish(User_options &userOptions, Quantities *aQuantiti
         // the slab's records, spilled and held, read twice: once to count them per cell, then group by group
         // (consecutive cells holding at most the memory budget) into their cells' places -- a slab that holds more
         // records than its estimate (dense halo cores) is never loaded whole
-        size_t const nSlabRecs = S.spilled[k] + [&]{ size_t h = 0; for (auto &c : S.collectors) h += c->slab[k].size(); return h; }();
+        struct Filed { std::string path; long long at; size_t n; };        // (n of the slab's records from byte 'at' of a file)
+        std::vector<Filed> files;
+        for (auto const &kv : S.spilled)
+            if ( kv.second[k] > 0 ) files.push_back( { psCellStreams::slabFile( S, kv.first, k ), 0, kv.second[k] } );
+        for (auto const &kv : S.saved)
+        {
+            std::vector<size_t> const &n = kv.second.count;
+            size_t const before = std::accumulate( n.begin(), n.begin() + long(k), size_t(0) );
+            if ( n[k] > 0 ) files.push_back( { kv.second.path, kv.second.start + (long long)( before * sizeof(Rec) ), n[k] } );
+        }
+        size_t nSlabRecs = 0;
+        for (Filed const &e : files) nSlabRecs += e.n;
+        for (auto const &c : S.collectors) nSlabRecs += c->slab[k].size();
         auto forEach = [&](auto &&fn)
         {
-            if ( S.spilled[k] > 0 )
+            std::vector<Rec> buf( files.empty() ? 0 : size_t(1) << 21 );
+            for (Filed const &e : files)
             {
-                std::FILE *f = std::fopen( psCellStreams::slabFile( S, k ).c_str(), "rb" );
-                if ( !f ) throwError( "'--ps-cell-streams': cannot read the spill file '", psCellStreams::slabFile( S, k ), "'." );
-                std::vector<Rec> buf( size_t(1) << 21 );
-                size_t left = S.spilled[k];
-                while ( left > 0 )
+                std::ifstream f( e.path, std::ios::binary );
+                f.seekg( e.at );
+                for (size_t left = e.n; left > 0; )
                 {
                     size_t const n = std::min( left, buf.size() );
-                    if ( std::fread( buf.data(), sizeof(Rec), n, f ) != n )
-                        throwError( "'--ps-cell-streams': cannot read the spill file '", psCellStreams::slabFile( S, k ), "'." );
+                    if ( !f.read( reinterpret_cast<char *>( buf.data() ), std::streamsize( n * sizeof(Rec) ) ) )
+                        throwError( "'--ps-cell-streams': cannot read the stream records '", e.path, "'." );
                     for (size_t i = 0; i < n; ++i) fn( buf[i] );
                     left -= n;
                 }
-                std::fclose( f );
             }
             for (auto &c : S.collectors) for (Rec const &e : c->slab[k]) fn( e );
         };
@@ -281,7 +293,7 @@ static void psCellStreamsFinish(User_options &userOptions, Quantities *aQuantiti
             reduceGroup( all, start, x0 * plane + cb, gc );
             cb = ce;
         }
-        if ( S.spilled[k] > 0 ) std::remove( psCellStreams::slabFile( S, k ).c_str() );
+        for (auto const &kv : S.spilled) std::remove( psCellStreams::slabFile( S, kv.first, k ).c_str() );
         for (auto &c : S.collectors) std::vector<Rec>().swap( c->slab[k] );
     }
     S.collectors.clear();
@@ -297,7 +309,7 @@ static void psCellStreamsFinish(User_options &userOptions, Quantities *aQuantiti
             << ( S.faces ? "tetrahedron" : "Lagrangian cube" ) << ") records (" << total * sizeof(Rec) / gb::kMemory << " GB; "
             << joinText << "; " << S.nSlabs << " x slab(s) of "
             << S.layers << " layers, reduced in " << nGroups << " group(s), the largest " << slabMax * sizeof(Rec) / gb::kMemory << " GB"
-            << ( spilled ? ", spilled to '" + S.spillRoot + ".slab*'" : "" ) << "), " << nRecords
+            << ( spilled ? ", spilled to '" + S.spillRoot + ".*'" : "" ) << "), " << nRecords
             << " streams kept (" << double( nRecords ) / double( cells ) << " a cell, at most " << maxStreams << ", "
             << nCapped << " cells over the cap of " << cap << "), " << secs << " s -> '" << cntName << "' and '"
             << recName << "'\n" << MESSAGE::Flush;

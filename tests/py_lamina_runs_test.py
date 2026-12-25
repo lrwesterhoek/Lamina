@@ -222,6 +222,26 @@ def t_scan():
     assert mine["custom_settings"]["grid"] == 64 and [Path(o).name for o in mine["outputs"]] == ["mine.a_den"], mine
 
 
+def t_longer_prefixes():
+    """The files of 'ps_output' beside other sets whose prefixes start with its name and a dot: each run lists its own. (The
+    Python reader takes every '<prefix>.*'.)"""
+    need_lamina()
+    d = TMP / "prefixes" / "TNG50" / "TNG50-3-Dark" / "snapdir_099"
+    own = {"ps_output": ["a_den", "causticClass", "a_phi", "voids_gatenone.csv", "v5"], "ps_output.v2": ["a_den", "a_vel"],
+           "ps_output.v2.b": ["a_den"]}
+    for k, (prefix, files) in enumerate(own.items()):
+        write(d / f"{prefix}.runlog", f"RUNNING: ./PS-DTFE in {prefix} --grid 32\n  run mode : balanced\n  total wall time: 3s\n")
+        for f in files:
+            write(d / f"{prefix}.{f}", "g" * 10 ** k)
+    for other in ("ps_output.v3.a_den", "ps_output.v3.a_phi", "ps_output.v4.manifest.json", "ps_output.v4.voids.csv"):      # (no run log)
+        write(d / other, "g" * 5000)
+    (d / "ps_output.superseded").mkdir()
+    got = {r["prefix"]: r for r in lamina_json("scan", "--root", str(TMP / "prefixes"))}
+    for k, (prefix, files) in enumerate(own.items()):
+        assert [Path(p).name for p in got[prefix]["outputs"]] == sorted(f"{prefix}.{f}" for f in files), got[prefix]["outputs"]
+        assert got[prefix]["size_bytes"] == len(files) * 10 ** k, (prefix, got[prefix]["size_bytes"])
+
+
 def t_kinds():
     """The warning on missing tetrahedron masses is for TNG's own boxes (their start is no lattice of equal masses), not
     for a twin of one, whatever its folder is called."""
@@ -437,6 +457,7 @@ try:
     check("lamina runs scan == results.scan_runs, every field of every record", t_scan,
           windows="the made-up runs carry POSIX process ids, which the launcher's Python reference and lamina read differently there (a live check of a pid that never ran)")
     check("lamina runs log == results.parse_runlog", t_log)
+    check("lamina runs: a run's files without those of a longer prefix ('ps_output' beside 'ps_output.v2')", t_longer_prefixes)
     words.check("lamina runs: the note on tetrahedron masses for TNG's boxes, not for a twin's run", t_kinds, windows=None)
     check("lamina runs diagnose: the action of results.diagnose (log tails, exit codes)", t_diagnose)
     words.check("what lamina runs diagnose says of them", t_diagnose_words)
