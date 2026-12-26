@@ -30,7 +30,7 @@ SCRIPT = "scripts/run_ps_pipeline.sh"
 # every knob the pipeline and run_ps_dtfe.sh read: cleared, so the caller's environment never leaks into a case
 KNOBS = """LAMINA_DATA_ROOT LAMINA_SIM GRID_SIZE PADDING SPACE_CHECK PARTITION MAX_CONCURRENT SUBSAMPLES THREADS SCRATCH_DIR PARTICLE_STORE
 SAMPLE_POINTS PTS_VEL_GRAD GPU_SHARE PS_MERGE LAMINA_RESUME AUTO_TUNE_REPORT PS_VERTEX_MASS PS_CAUSTICS PS_CAUSTIC_CUSPS
-PS_MASS_FLUX PS_STREAM_AVERAGE PS_STREAM_TWINS PS_DENSITY_WEIGHTED MEAN_FIELD_GRIDS MEAN_FIELD_EXTRA COARSE_GRIDS BRICK_GRIDS VOIDS TESSELLATION_CACHE LAMINA_EXACT_AVERAGE FACE_GRADIENT
+PS_MASS_FLUX PS_STREAM_AVERAGE PS_STREAM_TWINS PS_DENSITY_WEIGHTED MEAN_FIELD_GRIDS MEAN_FIELD_EXTRA TNG_FIELDS COARSE_GRIDS BRICK_GRIDS VOIDS TESSELLATION_CACHE LAMINA_EXACT_AVERAGE FACE_GRADIENT
 PARALLEL_TRIANGULATION PS_LAGRANGIAN_PADDING PS_LAGRANGIAN_INPUT PS_ELEMENTS PS_SMOOTH_SITES PS_STARTS_AS_GIVEN OUTPUT_PREFIX DRY_RUN FIELDS SCALAR_DATASET
 LAMINA_PRECISION LAMINA_GPU LAMINA_RUN_MODE OMP_NUM_THREADS CLICOLOR_FORCE SLURM_JOB_ID PBS_JOBID LAMINA_REPO
 LAMINA_BIN SIMS SNAPS NU AXIS CENTER PLANES THICKNESS SUPERSAMPLE PLANE_WINDOW FORCE PYTHON""".split()
@@ -142,6 +142,7 @@ same({**D, "SIMS": "HASIC"}, "an empty first argument is no argument", rc=0, arg
 same({**D, "SIMS": "HASIC", "LAMINA_DATA_ROOT": None}, "no data folder", rc=2)
 same(D, "no SIMS", rc=2)
 same({**D, "SIMS": "HASIC", "PS_MERGE": "sideways"}, "PS_MERGE refused", rc=2)
+same({**D, "SIMS": "HASIC", "TNG_FIELDS": "gas"}, "an unknown TNG_FIELDS refused", rc=2)
 same({**D, "SIMS": "HASIC", "PLANE_WINDOW": "0 10 0"}, "PLANE_WINDOW with three numbers", rc=2)
 same({**D, "SIMS": "HASIC", "PLANE_WINDOW": "0 10 0 10 4"}, "PLANE_WINDOW with five numbers", rc=2)
 same({**D, "SIMS": "HASIC", "PLANE_WINDOW": " 0  10\t0 10 "}, "PLANE_WINDOW, blanks around the numbers", rc=0)
@@ -196,6 +197,9 @@ def same_logs():
 
 same({**D, "SIMS": "PL"}, "the same settings: up to date", rc=0, prep=same_logs,
      must=["up to date (same settings)", "all snapshots up to date"])
+same({**D, "SIMS": "PL", "TNG_FIELDS": "gas_density, tng_potential"}, "... which still get TNG's own fields", rc=0, prep=same_logs,
+     must=["lamina tng-fields", "snapdir_050/ps_output --fields tng_potential,gas_density", "snapdir_099/ps_output --fields"])
+same({**D, "SIMS": "PL", "GRID_SIZE": "24", "TNG_FIELDS": "all"}, "... those computed not from here", rc=0, prep=same_logs)
 same({**D, "SIMS": "PL", "GRID_SIZE": "24"}, "another grid: was/now", rc=0, prep=same_logs,
      must=["was: --grid 16", "now: --grid 24"])
 same({**D, "SIMS": "PL", "PS_CAUSTICS": "0", "PS_VERTEX_MASS": "0", "FIELDS": "density_a vorticity_a"},

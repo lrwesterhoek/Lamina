@@ -125,7 +125,7 @@
   "    button Make fast-read copies  (hidden)",
   "  row Thickness",
   "    number 1 cell  (1 to 256)",
-  "      tip: Mean along the axis, velocity weighted by mass",
+  "      tip: Mean along the axis; velocity, temperature and metallicity by mass",
   "    text 2.19 Mpc",
   "    text   (hidden)",
   "  row",
@@ -810,6 +810,11 @@
   "smooth: Not in a box with unequal sides",
   "smooth2d: Not in a box with unequal sides",
   "smooth3d: Not in 3D: the box is not a cube"
+ ],
+ "the velocity as arrows": [
+  "<b>velocity, in-plane</b> · y = 15.25 Mpc",
+  "x = 10.250, z = 27.750 Mpc   ·   cell (20, 30, 55)   ·   282.98",
+  "vectors: The map is arrows already"
  ],
  "the readout under the mouse, density and velocity": [
   "y = 7.656, z = 22.969 Mpc   ·   cell (8, 3, 10)   ·   2.8188",

@@ -4,6 +4,7 @@
 #pragma once
 #include <optional>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "jobs.h"
@@ -37,12 +38,14 @@ WriteNeed write_need(const JobSpec& s, const json::object& plan);
 double bytes_to_write(const WriteNeed& w, int64_t n, double free);
 
 // The files the Runs tab's jobs would add to a finished run, those that are there already left out: the coarse and
-// fast-read copies, and the mean-field grids ('extra': 'lamina meanfield --extra' options).
+// fast-read copies, the mean-field grids ('extra': 'lamina meanfield --extra' options), and of TNG's own fields (by name)
+// those whose columns are beside the snapshot.
 struct NewFiles {
     int files = 0;
     double bytes = 0;
 };
 NewFiles copies_to_make(const runlog::RunRecord& r, bool coarse = true, bool bricks = true);
 NewFiles mean_field_to_make(const runlog::RunRecord& r, bool defaults, const std::string& extra);
+std::vector<std::pair<std::string, NewFiles>> tng_fields_to_make(const runlog::RunRecord& r);
 
 }  // namespace lamina::jobs

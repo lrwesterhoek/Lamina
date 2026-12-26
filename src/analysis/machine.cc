@@ -132,7 +132,7 @@ double monotonic_s() {
     return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();
 }
 
-const char* const kTools[] = {"twin", "zoom", "box-set", "stack", "voids", "run", "meanfield", "coarse", "bricks", "merge"};
+const char* const kTools[] = {"twin", "zoom", "box-set", "stack", "voids", "run", "meanfield", "tng-fields", "coarse", "bricks", "merge"};
 const char* const kGadget = "Gadget-4";
 
 // The words up to the first option, or to the end: a path that may hold spaces

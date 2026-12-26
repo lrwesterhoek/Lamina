@@ -566,6 +566,39 @@
      "row": ""
     },
     {
+     "key": "fields",
+     "label": "Fields",
+     "kind": "multi",
+     "default": "density,v_r,single",
+     "choices": [
+      "density",
+      "v_r",
+      "single",
+      "dispersion",
+      "potential",
+      "tng_dispersion",
+      "tng_potential",
+      "gas_density",
+      "gas_temperature",
+      "gas_metallicity",
+      "gas_magnetic"
+     ],
+     "names": {
+      "v_r": "radial velocity",
+      "single": "single-stream fraction",
+      "dispersion": "velocity dispersion",
+      "tng_dispersion": "TNG's velocity dispersion",
+      "tng_potential": "TNG's potential",
+      "gas_density": "gas density",
+      "gas_temperature": "gas temperature",
+      "gas_metallicity": "gas metallicity",
+      "gas_magnetic": "magnetic field"
+     },
+     "help": "Fields the output lacks are left out",
+     "limits": [],
+     "row": ""
+    },
+    {
      "key": "keep_overlaps",
      "label": "keep overlapping voids",
      "kind": "bool",

@@ -263,7 +263,8 @@ def t_keys():
 def t_greyed():
     """What does nothing is greyed with the reason, or its row hidden: arrows and 3D smoothing in a comparison or a zoom, a
     comparison's look without one, the choice between two derivatives where a run has one."""
-    d = steps({"tab": 5, "dump": True}, {"set": {"field": "velocity", "vectors": True, "smooth": 3.0, "smooth3d": True}, "dump": True},
+    d = steps({"tab": 5, "dump": True}, {"set": {"field": "velocity"}},
+              {"set": {"component": "norm", "vectors": True, "smooth": 3.0, "smooth3d": True}, "dump": True},
               {"set": {"compare": COARSE}, "dump": True}, {"set": {"compare": ""}, "dump": True},
               {"set": {"thickness": 3}, "dump": True}, {"set": {"field": "streams"}, "dump": True},
               {"select": str(CUSTOM / "plane")}, {"set": {"field": "density"}, "dump": True})
@@ -716,7 +717,8 @@ def t_unequal_arrows():
     (d / "output.vel").write_bytes(vel.tobytes())
     (d / "output.den").write_bytes(np.ones((n,) * 3, np.float32).tobytes())
     (d / "output.gui.json").write_text(json.dumps({"estimator": "dtfe", "box_mpc": [0, 40, 0, 20, 0, 10], "periodic": False}))
-    steps({"tab": 5}, {"select": str(d / "output")}, {"set": {"field": "velocity", "vectors": True, "axis": 2}}, {"grab": str(d / "seen.png")},
+    steps({"tab": 5}, {"select": str(d / "output")}, {"set": {"field": "velocity", "axis": 2}}, {"set": {"component": "norm", "vectors": True}},
+          {"grab": str(d / "seen.png")},
           {"save_bundle": {"dir": str(d / "figure")}}, dirs=(d,))
     ar = json.loads((d / "figure" / "figure.json").read_text())["panels"][0]["overlay"]["arrows"]
     x, y, u, v = (np.array(ar[k]) for k in "xyuv")
@@ -749,9 +751,9 @@ def t_arrow_key():
 
 def t_readout_arrows_contours():
     d = steps({"tab": 5}, {"hover": [3, 5], "dump": True},
-              {"set": {"field": "velocity", "vectors": True}, "dump": True},
+              {"set": {"field": "velocity"}}, {"set": {"component": "norm", "vectors": True}, "dump": True},
               {"set": {"field": "density", "contours": True}, "dump": True},
-              {"set": {"field": "velocity", "contours": False, "thickness": 5}, "dump": True},
+              {"set": {"field": "velocity", "contours": False, "thickness": 5}}, {"set": {"component": "norm"}, "dump": True},
               {"set": {"field": "streams"}, "dump": True}, {"set": {"field": "vorticity", "thickness": 1}, "dump": True})
     a = G[(4, "ps_output", "a_den")]
     cell = BOX / N
@@ -773,6 +775,154 @@ def t_readout_arrows_contours():
     assert (curl["of"], curl["weighting"]) == ("vorticity", "volume") and curl["count"] == ar["count"], curl
     ct = d[2]["map"].get("contours")
     assert ct and ct["lines"] > 0 and len(ct["levels"]) >= 3, ct
+
+
+def vector_run(n=96):
+    """A DTFE-like run of n^3 cells: (its root, density, velocity, shear, divergence)."""
+    d = TMP / "vector_run"
+    root, rng = d / "ps_output", np.random.default_rng(21)
+    x = np.indices((n,) * 3) * (2 * np.pi / n)
+    wave = [np.sin(x[(k + 1) % 3] + k) + np.cos(2 * x[(k + 2) % 3] - x[k]) for k in range(3)]
+    fields = {"a_den": np.exp(wave[0] + 0.5 * rng.standard_normal((n,) * 3)),
+              "a_vel": np.stack([150 * w + 20 * rng.standard_normal((n,) * 3) for w in wave], -1),
+              "a_velShear": rng.standard_normal((n, n, n, 5)) * 30 * np.exp(wave[1])[..., None],
+              "a_velDiv": rng.standard_normal((n,) * 3) * 40 * np.exp(wave[2]) - 20}
+    d.mkdir(exist_ok=True)
+    for sfx, a in fields.items():
+        fields[sfx] = a.astype(np.float32)
+        fields[sfx].tofile(f"{root}.{sfx}")
+    Path(f"{root}.gui.json").write_text(json.dumps({"estimator": "ps", "box_mpc": [0, 48] * 3, "redshift": 0.0}))
+    return root, *(a.astype(float) for a in fields.values())
+
+
+def mean_blocks(u, v, w, s):
+    """The means of u and v by w over blocks of s x s cells."""
+    lo = np.arange(0, len(u), s)
+    total = lambda a: np.add.reduceat(np.add.reduceat(a, lo, 0), lo, 1)                    # noqa: E731
+    return total(w * u) / total(w), total(w * v) / total(w)
+
+
+def t_vector_map():
+    """The velocity as a vector field, the first of its components: an arrow a block of cells, the density-weighted mean in the
+    slice, its length and its colour the speed; smaller blocks zoomed in; a colour range of the whole cube's arrows; a slab,
+    smoothed in 3D; no arrows in a comparison, in 3D and in the other components."""
+    root, den, vel, *_ = vector_run()
+    n = len(den)
+
+    def blocks(axis, index, s):
+        """The velocity along x and z of a slice, blocks of s x s cells: their middles, their means."""
+        at = [np.take(a, index, axis) for a in (den, vel[..., 0], vel[..., 2])]
+        lo = np.arange(0, n, s)
+        mid = (lo + np.minimum(lo + s, n)) / 2
+        return *np.meshgrid(mid, mid, indexing="ij"), *mean_blocks(at[1], at[2], at[0], s)
+
+    fast = np.concatenate([np.hypot(*blocks(0, int((k + 0.5) * n / 16), 2)[2:]) for k in range(16)])
+    d = [x for x in steps({"tab": 5}, {"select": str(root)}, {"set": {"axis": 1, "index": 30}}, {"set": {"field": "velocity"}},
+                          {"hover": [20, 40], "dump": True},
+                          {"zoom_view": 3.0}, {"dump": True}, {"zoom_view": 0.01}, {"set": {"log": True}, "dump": True}, {"set": {"log": False}},
+                          {"set": {"component": "x"}, "dump": True}, {"set": {"field": "density"}}, {"set": {"field": "velocity"}, "dump": True},
+                          {"set": {"component": "vectors"}}, {"set": {"view3d_style": "planes", "view3d_toggle": True}}, {"wait3d": 60000, "dump": True},
+                          {"set": {"view3d_toggle": False}, "dump": True}, {"set": {"component": "norm"}}, {"set": {"view3d_toggle": True}}, {"wait3d": 60000},
+                          {"set": {"view3d_toggle": False}, "dump": True}, dirs=(root.parent,)) if "outputs" in x]
+    whole, zoomed, log, one, again, solid, back, norm = d
+    assert whole["components"] == ["vectors", "norm", "x", "y", "z"] and "velocity, in-plane" in whole["title"], (whole["components"], whole["title"])
+    assert "vectors" in whole["greyed"] and "arrows" not in whole["map"], whole["greyed"]
+    for x, s, scale in ((whole, 2, "lin"), (zoomed, 1, "lin"), (log, 2, "log")):
+        m, a = x["map"], {k: np.array(v) for k, v in x["map"]["vectors"].items()}
+        span = np.percentile(np.log10(fast) if scale == "log" else fast, (0.5, 99.5))
+        assert a["spacing"] == s and m["component"] == "vectors" and m["cube_range"], (a["spacing"], m["component"])
+        if x is not zoomed:
+            np.testing.assert_allclose((m["lo"], m["hi"]), span, rtol=1e-6)
+        r, c, u, v = blocks(1, 30, s)
+        speed = np.hypot(u, v)
+        # each arrow the block's that it stands on
+        i, j = np.round(a["x"] / s - 0.5).astype(int), np.round((n - a["y"]) / s - 0.5).astype(int)
+        assert len(set(zip(i, j))) == len(i) and (x is zoomed or len(i) == speed.size), len(i)
+        np.testing.assert_allclose((a["x"], n - a["y"]), (r[i, j], c[i, j]))
+        assert (np.diff(speed[i, j]) >= -1e-9).all(), "the fastest on top"
+        top = 10 ** m["hi"] if scale == "log" else m["hi"]
+        size = 3.2 * np.minimum(speed[i, j] / top, 1) / speed[i, j]
+        np.testing.assert_allclose((a["dx"], a["dy"]), (u[i, j] * size, -v[i, j] * size), rtol=1e-5, atol=1e-6)
+        rgb = view({"op": "colorize", "values": speed[i, j].tolist(), "cmap": "viridis", "log": scale == "log", "clip_lo": 0.0, "clip_hi": 100.0,
+                    "symmetric": False, "vrange": [m["lo"], m["hi"]]})["rgb"]
+        off = np.abs(np.array(rgb).reshape(-1, 3) - np.stack([a["colours"] >> 16 & 255, a["colours"] >> 8 & 255, a["colours"] & 255], -1))
+        assert off.max() <= 3, off.max()                             # (the file's float32 against these sums)
+        np.testing.assert_allclose(plane_of(m), np.hypot(*np.moveaxis(np.delete(vel[:, 30], 1, -1), -1, 0)).ravel(), rtol=1e-6)
+    x0, y0, x1, y1 = zoomed["view"]
+    shown = [(i, j) for i in range(int(x0 * n), int(np.ceil(x1 * n))) for j in range(int((1 - y1) * n), int(np.ceil((1 - y0) * n)))]
+    at = {(int(p), int(n - q)) for p, q in zip(zoomed["map"]["vectors"]["x"], zoomed["map"]["vectors"]["y"])}
+    assert len(shown) >= 32 ** 2 and set(shown) <= at, (len(shown), len(at))
+    # its other components are pictures; another field and back: arrows; its length chosen: that, also after 3D, which has no arrows
+    assert (one["map"]["component"], one["map"]["cmap"]) == ("x", "viridis") and "vectors" not in one["map"], one["map"]["component"]
+    assert again["map"]["component"] == back["map"]["component"] == "vectors" and "vectors" not in solid["components"], (again["map"]["component"], back["map"]["component"])
+    assert "in-plane" not in solid["title"] and norm["map"]["component"] == "norm" and "vectors" not in norm["map"], (solid["title"], norm["map"]["component"])
+    # its length kept for it, also by way of a field without one
+    st = {"set": {"field": "density"}}, {"set": {"field": "velocity"}, "dump": True}
+    length, *thick, one, two, smooth, flat = [x["map"] for x in steps(
+        {"tab": 5}, {"select": str(root)}, {"set": {"axis": 1, "index": 30, "field": "velocity"}}, {"set": {"component": "norm"}}, *st, {"set": {"component": "vectors"}},
+        {"set": {"thickness": 5}, "dump": True}, {"set": {"thickness": 12}, "dump": True}, {"set": {"thickness": 1, "smooth": 1.5, "smooth3d": True}},
+        {"set": {"component": "x"}, "dump": True}, {"set": {"component": "z"}, "dump": True}, {"set": {"component": "vectors"}, "dump": True}, {"set": {"smooth2d": True}, "dump": True},
+        dirs=(root.parent,)) if "map" in x]
+    assert length["component"] == "norm", length["component"]
+
+    def drawn(m, u, v, w):
+        a = {k: np.array(x) for k, x in m["vectors"].items()}
+        bu, bv = mean_blocks(u, v, w, 2)
+        i, j = np.round(a["x"] / 2 - 0.5).astype(int), np.round((n - a["y"]) / 2 - 0.5).astype(int)
+        size = 3.2 * np.minimum(np.hypot(bu, bv)[i, j] / m["hi"], 1) / np.hypot(bu, bv)[i, j]
+        np.testing.assert_allclose((a["dx"], -a["dy"]), (bu[i, j] * size, bv[i, j] * size), rtol=1e-4, atol=1e-4)
+        assert len(i) == bu.size, len(i)
+    # a slab: the mean by mass through it, the colours those of slabs all through the cube
+    for m, t in zip(thick, (5, 12)):
+        def slab(at):
+            rows = np.arange(at - (t - 1) // 2, at - (t - 1) // 2 + t) % n
+            rho, vx, vz = (np.take(a, rows, 1) for a in (den, vel[..., 0], vel[..., 2]))
+            return (rho * vx).sum(1) / rho.sum(1), (rho * vz).sum(1) / rho.sum(1), rho.sum(1)
+        drawn(m, *slab(30))
+        speeds = np.concatenate([np.hypot(*mean_blocks(*slab(int((k + 0.5) * n / 16)), 2)).ravel() for k in range(16)])
+        np.testing.assert_allclose((m["lo"], m["hi"]), np.percentile(speeds, (0.5, 99.5)), rtol=1e-6)
+    # smoothed in 3D: its two components' maps smoothed so, by the density of the slice
+    drawn(smooth, *(plane_of(m).reshape(n, n) for m in (one, two)), den[:, 30])
+    assert smooth["smooth3d"] and not flat["smooth3d"] and smooth["vectors"]["dx"] != flat["vectors"]["dx"], (smooth["smooth3d"], flat["smooth3d"])
+    c = [x["map"] for x in steps({"tab": 5}, {"set": {"field": "velocity"}}, {"set": {"compare": COARSE}, "dump": True}, {"set": {"compare": ""}, "dump": True}) if "map" in x]
+    assert c[0]["compared"] and "vectors" not in c[0] and c[1]["vectors"]["x"], [list(x) for x in c]
+    words.say("the velocity as arrows", [whole["title"], whole["readout"], *(f"{k}: {t}" for k, t in whole["greyed"].items())])
+    return f"{len(whole['map']['vectors']['x'])} arrows, {len(at)} zoomed in"
+
+
+def t_own_looks():
+    """The shear as its magnitude, plasma on a log scale, 0.5% left out at each end; a component of it and the divergence blue to
+    red on a linear scale around 0, 2% left out; each field's clipping kept apart; a session of an older version."""
+    root, _, _, shear, div = vector_run()
+    n = len(div)
+    xx, xy, xz, yy, yz = np.moveaxis(shear, -1, 0)
+    size = np.sqrt(xx ** 2 + yy ** 2 + (xx + yy) ** 2 + 2 * (xy ** 2 + xz ** 2 + yz ** 2))
+    stored = {"ps_gradient": "stored"}
+    d = [x for x in steps({"tab": 5}, {"select": str(root)}, {"set": {"axis": 0, "index": 40}}, {"set": {"field": "shear"}}, {"set": stored, "dump": True},
+                          {"set": {"component": "xy"}, "dump": True}, {"set": {"field": "divergence"}, "dump": True}, {"set": {"clip": 5.0}, "dump": True},
+                          {"set": {"field": "density"}, "dump": True}, {"set": {"field": "divergence"}, "dump": True}, {"state": True}, dirs=(root.parent,))
+         if "outputs" in x or "state" in x]
+    st = d.pop()["state"]
+    maps = [x["map"] for x in d]
+    planes = [int((k + 0.5) * n / 16) for k in range(16)]
+
+    def span(a, clip, log=False):
+        v = a[planes].ravel()
+        lo, hi = np.percentile(np.log10(v) if log else v, (clip, 100 - clip))
+        return (lo, hi) if log or a.min() >= 0 else (-max(-lo, hi), max(-lo, hi))
+    want = (("magnitude", "plasma", True, size, 0.5), ("xy", "RdBu_r", False, xy, 2), ("value", "RdBu_r", False, div, 2), ("value", "RdBu_r", False, div, 5))
+    for m, (comp, cmap, log, a, clip) in zip(maps, want):
+        assert (m["component"], m["cmap"], m["log"]) == (comp, cmap, log), (m["component"], m["cmap"], m["log"])
+        np.testing.assert_allclose(plane_of(m), a[40].ravel(), rtol=1e-6)
+        np.testing.assert_allclose((m["lo"], m["hi"]), span(a, clip, log), rtol=1e-6)
+    assert d[0]["components"] == ["magnitude", "xx", "xy", "xz", "yy", "yz"], d[0]["components"]
+    assert [m["clip"] for m in maps] == [0.5, 2, 2, 5, 0, 5], [m["clip"] for m in maps]
+    assert st["looks"] == {"divergence": {"cmap": "RdBu_r", "log": False, "clip": 5.0}}, st["looks"]
+    # an older version kept one clipping for all fields, and showed the velocity's length and the shear's first component
+    old = {**{k: v for k, v in st.items() if k != "looks"}, "clip": 1.0, "looks": {"density": {"cmap": "inferno", "log": True}}}
+    for field, comp, now in (("velocity", "norm", "vectors"), ("shear", "xx", "magnitude"), ("velocity", "y", "y"), ("gradient", "xx", "xx")):
+        m = steps({"tab": 5}, {"select": str(root)}, {"restore": {**old, "field": field, "component": comp}, "dump": True}, dirs=(root.parent,))[-1]
+        assert m["restored"] and m["map"]["component"] == now, (field, m["map"]["component"])
 
 
 def t_2d_and_runs():
@@ -2071,13 +2221,13 @@ def t_grid_follow():
     fill, vel, comp, z3, z4, sim, box = shown({"press": "grid_fill_z"}, {"set": {"field": "velocity"}}, {"set": {"component": "y"}},
                                               {"set": {"snap": 0}}, {"set": {"snap": 1}}, {"set": {"sim": b}}, {"set": {"sim": c}})
     assert fill == [(a, 3, out, "density"), (a, 4, out, "density")], fill
-    assert vel == [(a, 3, out, "velocity.norm"), (a, 4, out, "velocity.norm")] and comp == [(a, 3, out, "velocity.y"), (a, 4, out, "velocity.y")], (vel, comp)
+    assert vel == [(a, 3, out, "velocity.vectors"), (a, 4, out, "velocity.vectors")] and comp == [(a, 3, out, "velocity.y"), (a, 4, out, "velocity.y")], (vel, comp)
     assert z3 == [comp[0], comp[0]] and z4 == comp, (z3, z4)
     assert sim == [(b, 7, out, "velocity.y"), (b, 9, out, "velocity.y")] and box == [(c, 4, out, "velocity.y")] * 2, (sim, box)
     # across fields: the map's field to its panel alone, a redshift to all
     fill, vel, back, z3 = shown({"press": "grid_fill_f"}, {"set": {"field": "velocity"}}, {"set": {"field": "density"}}, {"set": {"snap": 0}}, layout="1x3")
     fields = [q[3] for q in fill]
-    assert len(set(fields)) == 3 and "velocity.norm" in fields[1:] and [q[3] for q in vel] == ["velocity.norm", *fields[1:]] and back == fill, (fill, vel, back)
+    assert len(set(fields)) == 3 and "velocity.vectors" in fields[1:] and [q[3] for q in vel] == ["velocity.vectors", *fields[1:]] and back == fill, (fill, vel, back)
     assert z3 == [(a, 3, *q[2:]) for q in fill], z3
     # across outputs: another type to the panel of the old one; a redshift to both, each of its own type
     fill, z3, kind = shown({"press": "grid_fill_t"}, {"set": {"snap": 0}}, {"set": {"prefix": "ps_coarse"}})
@@ -2086,7 +2236,7 @@ def t_grid_follow():
     # no panel of the map's: the first takes it; a panel chosen in the table stays
     none, more = shown({"press": "grid_fill_z"}, {"set": {"grid_0_3": "velocity", "grid_1_3": "velocity"}}, {"set": {"field": "streams"}},
                        {"set": {"field": "density"}})[2:]
-    assert none == [(a, 4, out, "streams"), (a, 4, out, "velocity.norm")] and more == [(a, 4, out, "density"), none[1]], (none, more)
+    assert none == [(a, 4, out, "streams"), (a, 4, out, "velocity.vectors")] and more == [(a, 4, out, "density"), none[1]], (none, more)
 
 
 def t_grid_panels():
@@ -2116,7 +2266,7 @@ def t_grid_panels():
     T, gap = right["grid"]["size"][2:]
     i, j = (300 - T - gap) * N // T, N - 1 - 40 * N // T
     said(right["readout"], [5, i, j], a[5, i, j])
-    said(vel["readout"], [5, i, j], np.linalg.norm(G[(4, "ps_output", "a_vel")][5, i, j].astype(float)) * np.sqrt(1 / 2.5))   # (km/s)
+    said(vel["readout"], [5, i, j], np.linalg.norm(G[(4, "ps_output", "a_vel")][5, i, j, 1:].astype(float)) * np.sqrt(1 / 2.5))   # (km/s, in the plane)
     assert between["readout"].strip() == "", between["readout"]                 # (between two panels)
     T, gap = in_nested["grid"]["size"][2:]
     r = in_nested["grid"]["panels"][1]["cells"]
@@ -2291,10 +2441,10 @@ def t_full_load():
     assert vel["map"]["field"] == "velocity" and over(vel["full_load"]), vel["full_load"]
     v = G[(4, "ps_output", "a_vel")].astype(np.float64) * np.sqrt(1 / 2.5)      # (stored: sqrt(a) times km/s)
     comp = vel["map"]["component"]
-    want = {"norm": np.sqrt((v ** 2).sum(-1)), "x": v[..., 0], "y": v[..., 1], "z": v[..., 2]}[comp]
-    got = plane_of(vel["map"])
-    assert np.allclose(got, want[:, :, 3].ravel(), rtol=2e-7, atol=0), (comp, float(np.abs(got - want[:, :, 3].ravel()).max()))
-    np.testing.assert_allclose(plane_of(y["map"]), want[:, 5, :].ravel(), rtol=2e-7, atol=0)
+    assert comp == y["map"]["component"] == "vectors", comp
+    got, want = plane_of(vel["map"]), np.hypot(v[:, :, 3, 0], v[:, :, 3, 1]).ravel()       # (the speed in the slice)
+    assert np.allclose(got, want, rtol=2e-7, atol=0), float(np.abs(got - want).max())
+    np.testing.assert_allclose(plane_of(y["map"]), np.hypot(v[:, 5, :, 0], v[:, 5, :, 2]).ravel(), rtol=2e-7, atol=0)
     if sys.platform == "win32":     # (no mincore there: whether the file is in the file cache is not known, no gather)
         return f"cube note '{fl['note']}', z-plane equal (waited for), velocity {comp} from its component cube"
     # a file in the file cache: the z-plane gathered from it at once, the load still going, the same plane
@@ -2481,10 +2631,12 @@ def t_state():
     assert (o["map"]["lo"], o["map"]["hi"], o["range"]["mode"]) == (m["lo"], m["hi"], "fixed"), (o["map"], o["range"])
     # the Display page's settings, a comparison with its output, colours and log for each field; the field's own look otherwise
     st2 = steps({"tab": 5}, {"set": {"clip": 1.5, "smooth": 3.0, "smooth3d": True, "vectors": False, "range_mode": "slice", "cmap": "inferno"}},
-                {"set": {"field": "velocity", "vectors": True, "log": True}}, {"set": {"component": "x", "cmap": "cividis"}},
+                {"set": {"field": "velocity", "clip": 3.0}}, {"set": {"component": "norm", "vectors": True, "log": True}},
+                {"set": {"component": "x", "cmap": "cividis"}},
                 {"set": {"compare_mode": "ratio", "compare": COARSE}}, {"state": True})[-1]["state"]
-    assert st2["looks"] == {"density": {"cmap": "inferno", "log": True}, "velocity": {"cmap": "viridis", "log": True},
-                            "velocity|component": {"cmap": "cividis", "log": False}}, st2["looks"]
+    assert st2["looks"] == {"density": {"cmap": "inferno", "log": True, "clip": 1.5}, "velocity": {"cmap": "viridis", "log": True, "clip": 0.0},
+                            "velocity|vectors": {"cmap": "viridis", "log": False, "clip": 3.0},
+                            "velocity|component": {"cmap": "cividis", "log": False, "clip": 0.0}}, st2["looks"]
     r = steps({"tab": 5}, {"restore": st2, "dump": True}, {"state": True}, {"set": {"compare": ""}, "dump": True},
               {"set": {"component": "norm"}, "dump": True}, {"set": {"field": "density"}, "dump": True},
               {"set": {"field": "streams"}, "dump": True})
@@ -2573,10 +2725,16 @@ def t_ahead():
         np.testing.assert_array_equal(plane_of(a["map"]), plane_of(b["map"]))
         assert (a["map"]["lo"], a["map"]["hi"]) == (b["map"]["lo"], b["map"]["hi"]), (a["map"]["field"], a["map"], b["map"])
     # a slab and the arrows switched on over a plane made ahead: not the thin map kept without them
-    st = [{"tab": 5}, {"set": {"field": "velocity", "axis": 2, "index": 3}}, {"sleep": 1500}, {"set": {"index": 4}}]
-    for change in ({"thickness": 5}, {"index": 5}, {"thickness": 1}, {"vectors": True}, {"index": 6}, {"field": "density"}, {"index": 7}):
-        st += [{"set": change, "dump": True}, {"sleep": 600}]
-    slabs = [[x["map"] for x in steps(*st, env={**env, **e}) if "map" in x] for e in ({}, {"LAMINA_NO_GRID_AHEAD": "1"})]
+    # (the velocity as arrows and as its length)
+    def played(component, *changes):
+        st = [{"tab": 5}, {"set": {"field": "velocity", "axis": 2, "index": 3}}, {"set": {"component": component}}, {"sleep": 1500}, {"set": {"index": 4}}]
+        for change in changes:
+            st += [{"set": change, "dump": True}, {"sleep": 600}]
+        return [[x["map"] for x in steps(*st, env={**env, **e}) if "map" in x] for e in ({}, {"LAMINA_NO_GRID_AHEAD": "1"})]
+
+    for a, b in zip(*played("vectors", {"thickness": 5}, {"index": 5}, {"thickness": 1}, {"index": 6}, {"index": 7})):
+        assert a == b and a["component"] == "vectors" and a["vectors"]["x"], [k for k in b if a.get(k) != b[k]]
+    slabs = played("norm", {"thickness": 5}, {"index": 5}, {"thickness": 1}, {"vectors": True}, {"index": 6}, {"field": "density"}, {"index": 7})
     assert [m["thickness"] for m in slabs[1]] == [5, 5, 1, 1, 1, 1, 1], [m["thickness"] for m in slabs[1]]
     for a, b in zip(*slabs):
         np.testing.assert_array_equal(plane_of(a), plane_of(b))
@@ -2728,6 +2886,8 @@ words.check("a field of classes: one plane, not smoothed, no contour lines", t_c
 words.check("a box with unequal sides: positions and thickness by each axis's own side", t_unequal_sides, windows=None)
 check("the velocity's arrows in a box with unequal sides", t_unequal_arrows)
 check("the arrows' key over flow lines", t_arrow_key)
+words.check("the velocity as a vector field: an arrow a block of cells, its length and colour the speed", t_vector_map, windows=None)
+check("the colours, scale and clipping of shear and divergence; the clipping of each field apart", t_own_looks)
 words.check("readout under the mouse, mass-weighted arrows, contour lines", t_readout_arrows_contours, windows=None)
 check("contour lines switched on and off without making the map again: the same maps and lines", t_contour_switch)
 check("contour lines follow a turned wheel and the number of levels: those of the part shown in the end", t_lines_follow)

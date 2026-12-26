@@ -47,14 +47,24 @@ struct Profiles {
 Profiles profile_grids(const ProfileGrids& g, const std::vector<std::array<double, 3>>& centres_frac,
                        const std::vector<double>& radius_cells, const std::vector<double>& bins, int m);
 
+// Another grid around the voids that 'at' has, on the same points: the mean and the median of each shell, (rows, bins).
+struct FieldProfile {
+    std::string name;
+    std::vector<double> mean, median;
+    double box = NAN;                            // the grid's own mean
+};
+FieldProfile profile_field(const Grid<float>& g, const std::vector<std::array<double, 3>>& centres_frac,
+                           const std::vector<double>& radius_cells, const Profiles& at);
+
 // profiles.interior_single_fraction: per void the fraction of the cells within x R of its cell centre that are
 // single-stream; (rows, xs) row-major, NaN without a finite positive radius. 'single' holds 1 / 0 per cell.
 std::vector<double> interior_single_fraction(const Grid<float>& single, const std::vector<Cell>& coords,
                                              const std::vector<double>& radius_cells, const std::vector<double>& xs);
 
 // The stack of the profiles in bins of their radius 'r' (profiles.stack): count per bin, and per field the mean and
-// the 16/84% band of bootstrap means (numpy's default_rng(seed)); bins below min_count stay NaN.
-struct StackField {
+// the 16/84% band of bootstrap means (numpy's default_rng(seed)); bins below min_count stay NaN. 'median': the median over
+// the voids in place of the mean, and of each resample.
+struct StackedField {
     std::vector<double> mean, lo, hi;            // (nbin, nb)
 };
 struct Stack {
@@ -62,10 +72,10 @@ struct Stack {
     std::vector<int64_t> count;
     int n_boot = 0, min_count = 0;
     bool has_density = false, has_v_r = false, has_single = false;
-    StackField density, v_r, single;
+    StackedField density, v_r, single;
 };
 Stack stack_profiles(const Profiles& p, const std::vector<double>& r, const std::vector<double>& edges, int n_boot,
-                     uint64_t seed, int min_count);
+                     uint64_t seed, int min_count, bool median = false);
 
 // profiles.stack_scatter: per bin the mean and std / sqrt(n) (ddof 1) of a field (rows, nb), NaN below
 // max(min_count, 2) voids.

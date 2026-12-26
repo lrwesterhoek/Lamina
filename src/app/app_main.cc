@@ -853,13 +853,14 @@ private:
         };
         if (kind == "data") {
             const auto d = jb::DataSpec::from_dict(spec);
-            std::string what;
+            std::string what, done = " merged";
             if (d.merge_snapshots) what = " " + jb::snaps_text(d.snapshots);
             else if (d.merge_groupcats) what = " " + jb::snaps_text(d.snapshots) + ": group catalogues";
-            else what = d.convert_ics ? ": initial conditions" : ": merger trees";
+            else if (d.convert_ics || d.merge_trees) what = d.convert_ics ? ": initial conditions" : ": merger trees";
+            else what = " " + jb::snaps_text(d.snapshots) + ": TNG's own fields", done = " downloaded";
             if (!here(d.data_root)) return;
             const auto snaps = d.merge_snapshots ? d.snapshots : d.sim == tabs_->spec.sim ? tabs_->spec.snapshots : std::vector<int64_t>{};
-            return say(d.sim + what + " merged", {"Use on the Grids tab", [this, sim = d.sim, snaps] { tabs_->use_snapshots(sim, snaps); }});
+            return say(d.sim + what + done, {"Use on the Grids tab", [this, sim = d.sim, snaps] { tabs_->use_snapshots(sim, snaps); }});
         }
         std::string root, what;
         if (kind == "custom") {

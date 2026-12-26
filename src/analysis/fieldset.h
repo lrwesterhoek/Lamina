@@ -88,10 +88,10 @@ inline const std::vector<int> kCoarseLevels{512, 256};
 // The grid files 'lamina coarse' copies, by suffix without the dot ('a_den', 'den', ...): io.FIELDS' files of both
 // passes, the scalar's, the velocity's spread and the mean-field divergence and shear.
 std::vector<std::string> coarse_grid_suffixes();
-std::string coarse_mode(const std::string& suffix);          // "mean" | "or" | "mass"
+std::string coarse_mode(const std::string& suffix);          // "mean" | "or" | "mass" | "gas-mass"
 // The rule the copy of '<root>.<suffix>' takes: coarse_mode, the dispersion's "mass" with the same pass's density and
 // velocity beside it, "mass-den" with the density alone, else "mean"; the velocity's "mass-vel" (sum rho v / sum rho)
-// with its density beside it. A copy is vouched for only under today's rule, its weighting grids unchanged ("deps").
+// with its density beside it; "gas-mass" with the gas's density beside it, else "mean". A copy is vouched for only under today's rule, its weighting grids unchanged ("deps").
 std::string copy_mode(const std::string& root, const std::string& suffix);
 std::string coarse_dir(const std::string& root, int level);
 // A level's record: the manifest's "coarse" section under the level ("512"), else the stamp

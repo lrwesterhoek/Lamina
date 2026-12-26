@@ -8,6 +8,7 @@
 //   or    a bitwise OR (the bitmasks and flags)
 //   mass  the velocity dispersion over the block's mass: sum_i rho_i (sigma_i^2 + (v_i - V)(v_i - V)) / sum_i rho_i,
 //         V the block's density-weighted velocity (the trace and the tensor; 'mass-den' without a velocity grid)
+//   gas-mass  the gas's temperature and metallicity over the block's gas: sum_i g_i T_i / sum_i g_i, g the gas's density
 //   mass-vel  the velocity: the block's momentum over its mass, sum_i rho_i v_i / sum_i rho_i (the mean where it holds
 //         no mass); a copy weighted by other grids names them in its stamp record ('deps') and goes stale with them
 // One pass over each file makes every level. The full grids are only read.
@@ -142,7 +143,7 @@ void coarsen_file(const std::string& root, const std::string& sfx, const std::st
                   int64_t n, int item, int64_t ncomp, const std::string& mode) {
     std::sort(levels.begin(), levels.end(), [](const Level& a, const Level& b) { return a.lv > b.lv; });  // finest first
     const int64_t fmax = n / levels.back().lv;
-    const bool mass = mode == "mass" || mode == "mass-den" || mode == "mass-vel";
+    const bool mass = mode == "mass" || mode == "mass-den" || mode == "mass-vel" || mode == "gas-mass";
     // a slab: kSlabBytes of this file and the density and velocity read beside it (two slabs read at a time)
     const int64_t layer = n * n * (ncomp + (mass ? 1 : 0) + (mode == "mass" ? 3 : 0)) * item;
     int64_t step = std::max<int64_t>(fmax, (kSlabBytes / layer) / fmax * fmax);
@@ -150,7 +151,7 @@ void coarsen_file(const std::string& root, const std::string& sfx, const std::st
     const std::string pass = starts_with(sfx, "a_") ? "a_" : "";
     std::unique_ptr<LayerFile> den, vel;
     if (mass) {
-        den = std::make_unique<LayerFile>(root + "." + pass + "den", n, 1, item);
+        den = std::make_unique<LayerFile>(root + "." + pass + (mode == "gas-mass" ? "gasDen" : "den"), n, 1, item);
         if (mode == "mass") vel = std::make_unique<LayerFile>(root + "." + pass + "vel", n, 3, item);
     }
     const bool tensor = ncomp == 6;
@@ -416,9 +417,9 @@ std::string write_output(const std::string& root_in, const std::vector<int>& lev
         const int64_t ncomp = st.size / (n * n * n * sh.item);
         const std::string mode = copy_mode(root, sfx);
         std::vector<std::pair<std::string, FileStamp>> dep_stamps;     // the mass rule reads these too
-        if (mode == "mass" || mode == "mass-den" || mode == "mass-vel") {
+        if (mode == "mass" || mode == "mass-den" || mode == "mass-vel" || mode == "gas-mass") {
             const std::string pass = starts_with(sfx, "a_") ? "a_" : "";
-            for (const char* dep : {"den", "vel"})
+            for (const char* dep : mode == "gas-mass" ? std::vector<const char*>{"gasDen"} : std::vector<const char*>{"den", "vel"})
                 if (pass + dep != sfx && fs::is_regular_file(root + "." + pass + dep))
                     dep_stamps.emplace_back(pass + dep, file_stamp(root + "." + pass + dep));
         }

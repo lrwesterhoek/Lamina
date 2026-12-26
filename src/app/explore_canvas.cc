@@ -22,8 +22,12 @@
 #include <mutex>
 #include <thread>
 
+#include <omp.h>
+
 #include "../analysis/explore_view.h"
+#include "quiver.h"
 #include "stroke_fill.h"
+#include "vector_arrows.h"
 
 namespace lamina::app {
 
@@ -31,7 +35,6 @@ namespace ex = lamina::explore;
 
 namespace {
 constexpr double kContourAlpha = 0.7;                   // contours.ALPHA: the layer laid over the map
-constexpr double kArrowLength = 0.9;                    // a unit vector: 0.9 of a block
 constexpr size_t kStrokeLater = 30000;                   // contour points: more are stroked again by a thread
 constexpr double kMarginLeft = 54, kMarginBottom = 34, kMarginTop = 6, kMarginRight = 10;
 
@@ -146,6 +149,8 @@ void MapCanvas::clear(const QString& message) {
     contours_.clear();
     labels_.clear();
     arrows_.reset();
+    panel_vectors_.clear();
+    vectors_ = nullptr;
     arrow_pic_ = QImage();
     voids_.reset();
     void_mark_.reset();
@@ -172,8 +177,28 @@ void MapCanvas::set_contours(std::vector<ContourLayer> layers, std::vector<Conto
 
 void MapCanvas::set_arrows(std::optional<ArrowLayer> arrows, const CanvasPrep& prep) {
     arrows_ = std::move(arrows);
+    panel_vectors_.clear();
+    vectors_ = nullptr;
     arrow_pic_ = prep.arrows, arrow_key_ = prep.arrows_key;
     update();
+}
+
+void MapCanvas::set_panel_vectors(std::vector<ArrowLayer> panels, const CanvasPrep& prep) {
+    set_arrows(std::nullopt, prep);
+    panel_vectors_ = std::move(panels);
+}
+
+void MapCanvas::set_vectors(std::function<ArrowLayer(const std::array<double, 4>&)> of, ArrowLayer made,
+                            const std::array<double, 4>& view, const CanvasPrep& prep) {
+    set_arrows(std::move(made), prep);
+    vectors_ = std::move(of), vectors_view_ = view;
+}
+
+void MapCanvas::follow_vectors() {
+    if (!vectors_ || vectors_view_ == view_) return;
+    arrows_ = vectors_(view_);
+    vectors_view_ = view_;
+    arrow_pic_ = QImage();
 }
 
 CanvasLayout canvas_layout(const CanvasGeom& g, int w, int h, double aspect) {
@@ -899,11 +924,68 @@ std::array<QPen, 2> arrow_pens() {               // the dark edges first
     return {QPen(QColor(0, 0, 0, 170), 2.6, Qt::SolidLine, Qt::RoundCap), QPen(QColor("white"), 1.2, Qt::SolidLine, Qt::RoundCap)};
 }
 double arrow_unit(const ArrowLayer& a, const QRectF& f, int w, int h) {      // one unit of dx, dy on screen
-    return kArrowLength * a.spacing * std::min(f.width() / w, f.height() / h);
+    return a.length * a.spacing * std::min(f.width() / w, f.height() / h);
 }
 }  // namespace
 
+QPolygonF painted_arrow(const ArrowLayer& a, size_t k, const QPointF& at, double sx) {
+    const double unit = a.length * a.spacing * sx, shaft = std::max(1e-9, kVectorShaft * a.spacing * sx);
+    const double ex = a.dx[k] * unit, ey = a.dy[k] * unit;
+    return placed(arrow_poly(std::hypot(ex, ey) / shaft, 3, 5, 4.5, "middle"), at, ex, ey, shaft);
+}
+
+namespace {
+// maps' vectors: filled, in bands side by side
+QImage fill_arrows(const ArrowLayer* of, size_t count, const ContourKey& key) {
+    const double sx = key.f.width() / key.w, sy = key.f.height() / key.h;
+    QImage pic = clear_layer(key.dev);
+    std::vector<std::vector<QPolygonF>> shapes(count);
+    std::vector<QRectF> clips(count, key.t);
+    for (size_t i = 0; i < count; i++) {
+        const ArrowLayer& a = of[i];
+        const size_t n = a.x.size();
+        shapes[i].resize(n);
+        if (!a.clip.isNull())
+            clips[i] = key.t.intersected(QRectF(key.f.left() + a.clip.x() * sx, key.f.top() + a.clip.y() * sy, a.clip.width() * sx,
+                                                a.clip.height() * sy));
+#pragma omp parallel for schedule(static)
+        for (size_t k = 0; k < n; k++)
+            shapes[i][k] = painted_arrow(a, k, {key.f.left() + a.x[k] * sx, key.f.top() + a.y[k] * sy}, sx);
+    }
+    const int bands = std::max(1, std::min(omp_get_max_threads(), pic.height() / 64));
+    uchar* const bits = pic.bits();
+    const qsizetype line = pic.bytesPerLine();
+#pragma omp parallel for schedule(static)
+    for (int b = 0; b < bands; b++) {
+        const int y0 = int(int64_t(pic.height()) * b / bands), y1 = int(int64_t(pic.height()) * (b + 1) / bands);
+        QImage part(bits + y0 * line, pic.width(), y1 - y0, line, pic.format());
+        const QRectF shown(0, y0 / key.dpr, pic.width() / key.dpr, (y1 - y0) / key.dpr);
+        QPainter p(&part);
+        p.setTransform(QTransform(key.dpr, 0, 0, key.dpr, 0, -y0));
+        p.setRenderHint(QPainter::Antialiasing, true);
+        p.setPen(Qt::NoPen);
+        for (size_t i = 0; i < count; i++) {
+            if (!clips[i].intersects(shown)) continue;
+            p.setClipRect(clips[i]);
+            for (size_t k = 0; k < shapes[i].size(); k++) {
+                const QRectF box = shapes[i][k].boundingRect();
+                if (box.bottom() < shown.top() - 1 || box.top() > shown.bottom() + 1) continue;
+                p.setBrush(QColor(of[i].colours[k]));
+                p.drawPolygon(shapes[i][k]);
+            }
+        }
+    }
+    pic.setDevicePixelRatio(key.dpr);
+    return pic;
+}
+}  // namespace
+
+QImage stroke_arrows(const std::vector<ArrowLayer>& painted, const ContourKey& key) {
+    return fill_arrows(painted.data(), painted.size(), key);
+}
+
 QImage stroke_arrows(const ArrowLayer& a, const ContourKey& key) {
+    if (a.painted) return fill_arrows(&a, 1, key);
     const double sx = key.f.width() / key.w, sy = key.f.height() / key.h, unit = arrow_unit(a, key.f, key.w, key.h);
     std::vector<QLineF> lines;
     for (size_t k = 0; k < a.x.size(); k++) {
@@ -936,12 +1018,12 @@ QImage stroke_arrows(const ArrowLayer& a, const ContourKey& key) {
 }
 
 void MapCanvas::draw_arrows(QPainter& p, const QRectF& t) {
-    if (!arrows_ || arrows_->x.empty()) return;
-    const ArrowLayer& a = *arrows_;
+    follow_vectors();
+    if (panel_vectors_.empty() && (!arrows_ || arrows_->x.empty())) return;
     p.setRenderHint(QPainter::Antialiasing, true);
     // on a layer of their own, kept until the map or its place changes: a repaint does not stroke them again
     const ContourKey key = stroke_key();
-    if (arrow_pic_.isNull() || !(arrow_key_ == key)) arrow_pic_ = stroke_arrows(a, key), arrow_key_ = key;
+    if (arrow_pic_.isNull() || !(arrow_key_ == key)) arrow_pic_ = arrows_ ? stroke_arrows(*arrows_, key) : stroke_arrows(panel_vectors_, key), arrow_key_ = key;
     p.drawImage(QPointF(0, 0), arrow_pic_);
 }
 
@@ -1016,17 +1098,19 @@ void MapCanvas::draw_axes(QPainter& p, const QRectF& t) {
     if (len > 0 && !axes_.unit.isEmpty()) {
         const double px = len / span * t.width();
         const QPointF a(t.left() + 12, t.bottom() - 14), b(a.x() + px, a.y());
+        const bool on_white = arrows_ && arrows_->painted;
+        const QColor bar = on_white ? Qt::black : Qt::white, halo = on_white ? QColor(255, 255, 255, 230) : QColor(0, 0, 0, 170);
         p.setRenderHint(QPainter::Antialiasing, true);
-        p.setPen(QPen(QColor(0, 0, 0, 170), 4.5, Qt::SolidLine, Qt::FlatCap));
+        p.setPen(QPen(halo, on_white ? 7.0 : 4.5, Qt::SolidLine, Qt::FlatCap));
         p.drawLine(a, b);
-        p.setPen(QPen(Qt::white, 2.0, Qt::SolidLine, Qt::FlatCap));
+        p.setPen(QPen(bar, 2.0, Qt::SolidLine, Qt::FlatCap));
         p.drawLine(a, b);
         const QString text = QString::fromStdString(ex::tick_text(len, {len})) + " " + axes_.unit;
         QPainterPath path;
         path.addText(a.x(), a.y() - 6, p.font(), text);
-        p.setPen(QPen(QColor(0, 0, 0, 170), 2.5));
+        p.setPen(QPen(halo, on_white ? 5.0 : 2.5));
         p.drawPath(path);
-        p.fillPath(path, Qt::white);
+        p.fillPath(path, bar);
     }
 }
 

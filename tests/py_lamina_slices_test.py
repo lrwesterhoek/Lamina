@@ -8,7 +8,7 @@ dtfelib's FieldSet), on synthetic snapshot folders:
   * PS-DTFE: the mean flow's divergence and shear derived from the velocity grid (to the transforms' rounding), the
     grids 'lamina meanfield' wrote and '--ps-gradient stored' (to the last bit), a mass-weighted run's arrow
     weights, a face-gradient run's own grids;
-  * --fields, a missing grid, errors; plot_DTFE.py draws the table, its arrows (--quiver-step) as the old ones;
+  * --fields, a missing grid, errors; plot_DTFE.py draws the table, its arrows (--quiver-step) those of the old maps;
   * the raw fields without smoothing, read once: every value as numpy's float32 or float64 of the whole cubes, with NaN
     velocities, a density in physical units, the density's slices and statistics from one read, at 1 and 3 threads;
   * plot_PS_DTFE's raw fields (streams, dispersion, the tensor's magnitude, |v|, the cube statistics) as its old whole-cube numpy / scipy code; plot_PS_DTFE.py draws the table.
@@ -278,19 +278,21 @@ def t_up_to_date():
 def t_arrows():
     """--quiver-step: the maps' arrows (block means of the slice's in-plane velocity, a mass-weighted run's density
     weights, the blocks' centres, half the 95th percentile of the lengths as the scale) == the old whole-cube arrows
-    (extract_velocity_slice, block_mean_slice); plot_velocity draws them."""
+    (extract_velocity_slice, block_mean_slice); plot_velocity draws them, the fastest last, none longer than ARROW_LENGTH
+    blocks, about 64 a side."""
     need_lamina()
     from dtfelib import fieldmaps as P
     from dtfelib import FieldSet
     from dtfelib import figures as style
     from dtfelib.fields import extract_2d_slice, extract_velocity_slice, block_mean_slice
-    n = 20                                                      # 20 = 2 x 8 + 4: remainder blocks at the edge
+    n, step = 20, 8                                             # 20 = 2 x 8 + 4: remainder blocks at the edge
+    assert [P.arrow_step(m) for m in (16, 64, 256, 512, 2048)] == [1, 1, 4, 8, 32]
     rng = np.random.default_rng(6)
     for weighted, log in ((True, "PS-DTFE run\n  grid : 20\n"), (False, "  velocity moments : volume-weighted\n")):
         d = TMP / f"arrows{int(weighted)}" / "snapdir_033"
         make(d, n, 1.0, {"a_den": np.exp(smooth_random(rng, n, 1, 0.8, np.float64)).astype(np.float32),
                          "a_vel": smooth_random(rng, n, 3, 300.0, np.float32, 2.0)}, "ps_output", runlog=log)
-        t = table(d, "--estimator", "ps", "--quiver-step", str(P.VELOCITY_QUIVER_STEP), name=f"arrows{weighted}.h5")
+        t = table(d, "--estimator", "ps", "--quiver-step", str(step), name=f"arrows{weighted}.h5")
         assert ("weight_0" in t) == weighted, sorted(t)
         fs = FieldSet(d, method="ps")
         vel, den = fs.load("velocity"), fs.density(units="mean")
@@ -300,8 +302,8 @@ def t_arrows():
             for k in (0, 1, 2):
                 _, _, U, V = extract_velocity_slice(vel, k)              # the old plot_velocity's arrows
                 W = extract_2d_slice(den, k).T if weighted else None
-                Uq, yc, xc = block_mean_slice(U.T, P.VELOCITY_QUIVER_STEP, W)
-                Vq, _, _ = block_mean_slice(V.T, P.VELOCITY_QUIVER_STEP, W)
+                Uq, yc, xc = block_mean_slice(U.T, step, W)
+                Vq, _, _ = block_mean_slice(V.T, step, W)
                 mag = np.sqrt(Uq ** 2 + Vq ** 2)
                 for got, want, what in ((t[f"quiver_u_{k}"], Uq, "U"), (t[f"quiver_v_{k}"], Vq, "V"),
                                         (t[f"quiver_x_{k}"], xc * BOX / n, "x"), (t[f"quiver_y_{k}"], yc * BOX / n, "y"),
@@ -310,8 +312,11 @@ def t_arrows():
                 assert abs(t[f"@quiver_scale_{k}"] - np.percentile(mag, 95) * 0.5) <= 1e-12 * np.abs(mag).max(), k
                 seen.clear()
                 P.plot_velocity(t, k, BOX, 1.0, TMP / "v.png")
-                q = seen[0]
-                assert np.array_equal(np.ravel(np.ma.getdata(q.U)), t[f"quiver_u_{k}"].ravel()), k
+                q, order, top = seen[0], np.argsort(mag, axis=None, kind="stable"), np.percentile(mag, 99.5)
+                length, block = np.hypot(q.U, q.V) / q.scale, step * BOX / n
+                assert np.array_equal(np.ma.getdata(q.get_array()), t[f"quiver_mag_{k}"].ravel()[order]), k
+                assert np.allclose(np.arctan2(q.V, q.U), np.arctan2(Vq, Uq).ravel()[order], atol=1e-9), k
+                assert np.allclose(length, P.ARROW_LENGTH * block * np.minimum(mag.ravel()[order] / top, 1), rtol=1e-9), k
         finally:
             style.save_figure = old_save
 

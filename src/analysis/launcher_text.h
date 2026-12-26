@@ -17,6 +17,7 @@ namespace json = boost::json;
 std::string ui(const std::string& key);           // group titles and buttons ('' when unknown)
 std::string field_label(const std::string& name, const std::string& fallback);   // a run tab's field name
 std::string extra_label(const std::string& option);                              // an optional field's ('lamina meanfield --extra')
+std::string tng_label(const std::string& field);                                 // ... of TNG's own fields, where the row or list says whose
 
 struct Choice {
     std::string key, text, tip;

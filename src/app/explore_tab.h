@@ -295,17 +295,19 @@ private:
     int keep_axis_ = 0;
     int hover_x_ = -1, hover_y_ = -1;             // the image pixel under the mouse (-1: off the map)
     double keep_frac_ = -1;                       // the slice's place in the box, kept across outputs
-    // the colour map and log scale of each field (look_key), where they were picked by hand; those of the field shown
+    // the colour map, log scale and clipping of each field (look_key), where they were picked by hand; those of the field shown
     struct Look {
         std::string cmap;
         bool log = false;
-        bool operator==(const Look& o) const { return cmap == o.cmap && log == o.log; }
+        double clip = 0;                          // percent of the values left out at each end
+        bool operator==(const Look& o) const { return cmap == o.cmap && log == o.log && clip == o.clip; }
     };
     std::map<std::string, Look> looks_;
     std::string look_of_;
     Look look_own_;                               // ... what that field starts with
     static Look own_look(const explore::OutputSet& o, const std::string& field, const std::string& component);
     void keep_look(std::map<std::string, Look>& in) const;
+    Look look_kept(const explore::OutputSet& o, const std::string& field, const std::string& component) const;     // ... or as picked
     void take_look();
     void panel_look(GridPanelSpec& p) const;
 
@@ -313,7 +315,11 @@ private:
     QComboBox *sim_ = nullptr, *snap_ = nullptr, *prefix_ = nullptr;
     QLabel *info_ = nullptr, *slab_note_ = nullptr, *smooth_note_ = nullptr;
     QComboBox *field_ = nullptr, *component_ = nullptr, *axis_ = nullptr;
-    QString component_kept_;                      // the component picked, while a hi-res slice shows the magnitude
+    // the component picked, while the menu lacks it (beside a hi-res slice, in 3D)
+    QString component_kept_;
+    std::set<std::string> lengths_picked_;        // the velocities shown as their length by choice, not as vectors
+    std::string component_name() const;           // the grid's component that the map shows (vectors: their length)
+    std::string grid_component() const;           // ... that a figure grid's panel of the same field shows
     QCheckBox* vectors_ = nullptr;                // Arrows, on the Overlays tab
     QSpinBox *index_ = nullptr, *thickness_ = nullptr;
     QDoubleSpinBox* position_ = nullptr;          // the slice's place in Mpc

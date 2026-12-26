@@ -9,6 +9,7 @@
 
 #include "jobs_detail.h"
 #include "launcher_text.h"
+#include "tng_columns.h"
 
 namespace lamina::jobqueue {
 
@@ -254,6 +255,11 @@ MeanFieldJob MeanFieldJob::from_dict(const json::object& d) {
         if (!v->is_bool()) throw std::invalid_argument("'defaults' is not true or false");
         j.defaults = v->as_bool();
     }
+    if (const json::value* v = d.if_contains("tng")) {
+        if (!v->is_string()) throw std::invalid_argument("'tng' is not text");
+        j.tng = std::string(v->as_string());
+        (void)tng_fields_of(j.tng);                  // throws on an unknown field
+    }
     return j;
 }
 
@@ -261,28 +267,46 @@ json::object MeanFieldJob::to_dict() const {
     json::object d{{"root", root}, {"title", title}};
     if (!extra.empty()) d["extra"] = extra;          // (written only when set: the old dict as before)
     if (!defaults) d["defaults"] = false;
+    if (!tng.empty()) d["tng"] = tng;
     return d;
 }
 
 std::vector<jb::Step> MeanFieldJob::steps() const {
-    std::vector<std::string> cmd{jb::places().repo + "/lamina", "meanfield", root};
-    if (!extra.empty()) cmd.insert(cmd.end(), {"--extra", extra});
-    if (!defaults) cmd.push_back("--no-defaults");
-    return {jb::Step{"Mean-field grids " + (title.empty() ? root : title), cmd, jb::Env{}, "", ""}};
+    const std::string lam = jb::places().repo + "/lamina", name = title.empty() ? root : title;
+    std::vector<jb::Step> out;
+    if (defaults || !extra.empty()) {
+        std::vector<std::string> cmd{lam, "meanfield", root};
+        if (!extra.empty()) cmd.insert(cmd.end(), {"--extra", extra});
+        if (!defaults) cmd.push_back("--no-defaults");
+        out.push_back(jb::Step{"Mean-field grids " + name, cmd, jb::Env{}, "", ""});
+    }
+    if (!tng.empty()) {
+        std::string named = tng;
+        std::replace(named.begin(), named.end(), ' ', ',');
+        out.push_back(jb::Step{"TNG's own fields " + name, {lam, "tng-fields", root, "--fields", named}, jb::Env{}, "", ""});
+    }
+    return out;
 }
 
 jb::Problems MeanFieldJob::problems() const {
     jb::Problems out;
     if (!jb::detail::is_file(jb::places().repo + "/lamina")) out.emplace_back("error", "lamina is not built: open Settings");
-    if (root.empty() || !(jb::detail::is_file(root + ".a_vel") || jb::detail::is_file(root + ".vel")))
-        out.emplace_back("error", "the run's velocity grid is gone" + (root.empty() ? std::string() : ": " + root));
+    const auto need = [&](const char* grid, const std::string& suffix) {
+        if (root.empty() || !(jb::detail::is_file(root + ".a_" + suffix) || jb::detail::is_file(root + "." + suffix)))
+            out.emplace_back("error", std::string("the run's ") + grid + " grid is gone" + (root.empty() ? std::string() : ": " + root));
+    };
+    if (defaults || !extra.empty()) need("velocity", "vel");
+    if (!tng.empty()) need("density", "den");
     return out;
 }
 
 std::string MeanFieldJob::summary() const {
     std::string more;
-    for (const auto& option : jb::words(extra)) more += (more.empty() ? " (+ " : ", ") + texts::extra_label(option);
-    return "Mean-field grids: " + (title.empty() ? root : title) + more + (more.empty() ? "" : ")");
+    const bool alone = !defaults && extra.empty() && !tng.empty();
+    const auto add = [&](const std::string& label) { more += (!more.empty() ? ", " : alone ? " (" : " (+ ") + label; };
+    for (const auto& option : jb::words(extra)) add(texts::extra_label(option));
+    for (const auto& field : jb::words(tng)) add(alone ? texts::tng_label(field) : texts::field_label(field, field));
+    return (alone ? "TNG's own fields: " : "Mean-field grids: ") + (title.empty() ? root : title) + more + (more.empty() ? "" : ")");
 }
 
 CopiesJob CopiesJob::from_dict(const json::object& d) {
@@ -344,12 +368,12 @@ std::vector<std::string> fields_of(const std::string& kind) {
     if (run_kind(kind)) out.emplace_back("advanced");
     // the keys a dict holds only when set (left out at their defaults, so the default's dict is as before)
     if (kind == "grids" || kind == "pipeline") out.insert(out.end(), {"tess_folder", "brick_grids", "mean_field_grids", "mean_field_extra",
-                                                                     "stream_twins", "density_weighted"});
+                                                                     "tng_fields", "stream_twins", "density_weighted"});
     if (kind == "grids") out.emplace_back("plan_only");
     if (kind == "pipeline") out.insert(out.end(), {"snapshots", "own_snapshots", "slice", "maps", "plan_nu"});
     if (kind == "custom") out.insert(out.end(), {"elements", "lattice_sites", "subdivide", "cell_streams", "flat_tets", "tess_folder",
                                                  "keep_tess", "brick_grids", "mean_field_extra", "stream_twins", "density_weighted", "start_over"});
-    if (kind == "meanfield") out.insert(out.end(), {"extra", "defaults"});
+    if (kind == "meanfield") out.insert(out.end(), {"extra", "defaults", "tng"});
     return out;
 }
 const std::vector<std::string>& advanced_keys_of(const std::string& kind) {

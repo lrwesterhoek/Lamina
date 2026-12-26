@@ -31,6 +31,7 @@
 
 #include "../analysis/explore_data.h"
 #include "../analysis/explore_nested.h"
+#include "../analysis/explore_slice.h"
 #include "../analysis/explore_zoom.h"
 #include "../analysis/explore_voids.h"
 #include "explore_canvas.h"
@@ -67,11 +68,11 @@ struct GridContext {
     bool smooth3d = false, contours = false;
     int axis = 0, detail = 0;
     int64_t index = 0;
-    double clip = 0.0, smooth_mpc = 0;
+    double smooth_mpc = 0;
     std::string position;              // the map's place as text ('x = 17.50 Mpc'; '' for a 2D output)
     int64_t thickness = 1;             // the map's slab, in its cells
     std::string slab;                  // ... as text ('x = 16.41–18.05 Mpc'; '' for one cell)
-    std::function<void(GridPanelSpec&)> look;      // a panel's colour map, scale and fixed range: those its field has on the map
+    std::function<void(GridPanelSpec&)> look;      // a panel's colour map, scale, clipping and fixed range: its field's on the map
     // GridRequest's, in whole-cube colours
     std::function<GridColours(const GridRequest&, const GridPanelSpec&, int64_t, bool)> cube_range;
     std::function<bool(const GridRequest&)> cube_slow;
@@ -91,6 +92,7 @@ struct GridHires {                     // a panel on the map's slice stack: its 
 // region it covers (Mpc and fractions of the box) and how it was made
 struct GridEvaluated {
     std::vector<double> plane;
+    std::shared_ptr<const explore::VectorField> vectors;     // (a panel of vectors: them, 'plane' their length)
     int64_t n0 = 0, n1 = 0;
     std::array<double, 4> ext{0, 1, 0, 1};
     explore::Square region{0, 1, 0, 1};
@@ -107,24 +109,27 @@ struct GridZoom {                      // the request's nested zoom (explore_gri
 struct GridPanelSpec {
     std::shared_ptr<const explore::OutputSet> out;
     std::string field, component, cmap;
+    bool vectors = false;                              // as arrows (vector_arrows.h; 'component': their length)
     bool log = false;
+    double clip = 0;
     std::optional<GridHires> hires;                    // the map's slice stack (the map's own output, a field it holds)
     std::shared_ptr<const explore::VoidSet> voids;     // its own catalogue's voids as drawn (null: none)
     std::shared_ptr<const GridEvaluated> evaluated;    // a nested zoom square's evaluation
     bool zoom_wait = false;                            // ... on its way
     int64_t thickness = 1;                             // the slab averaged along the axis, in its cells
     GridColours fixed;                                 // its colours' fixed range
+    std::string shows() const { return vectors ? explore::kVectors : component; }      // as the Component menu names it
 };
 struct GridRequest {
     uint64_t serial = 0;
     std::vector<std::optional<GridPanelSpec>> panels;
     int rows = 1, cols = 2, axis = 0, detail = 0;
     double position = 0, rel = 0.5;     // the map's slice: its place along the axis (Mpc), and as a fraction
-    double clip = 0.0, smooth_mpc = 0;
+    double smooth_mpc = 0;
     bool smooth3d = false, shared = true, merged = false, contours = false;
     std::string gradient = "stored", position_text;
     int64_t max_tile = 1024;
-    bool enlarge = true;                // a small grid's tiles enlarged to >= 256 pixels (not in a full-resolution save)
+    bool enlarge = true;                // a small grid's tiles enlarged to >= 256 pixels (not in a full-resolution save: kFullVectorTile)
     std::optional<GridZoom> zoom;       // the nested zoom (panels in step order)
     std::optional<explore::Square> part;                // the figure grid: the part of the slice every panel shows
                                         // (fractions of the box; none: the whole slice)
@@ -162,6 +167,7 @@ struct GridSavePanel {                 // what a saved figure draws of one panel
     std::array<std::string, 2> names{"x", "y"};
     std::optional<double> hubble;
     size_t contours_begin = 0, contours_end = 0;    // its contour layers in GridResult::contours
+    int vectors = -1;                               // its arrows in GridResult::vectors
     std::optional<explore::Overlay> voids;          // its voids in the panel's own pixels (1 per Mpc of the extent)
     int step = -1;                                  // a nested zoom's step
     std::string zoom_shown;
@@ -189,6 +195,7 @@ struct GridResult {
     bool bar_log = false;
     int64_t bar_nodata = 0;
     std::vector<ContourLayer> contours;
+    std::vector<ArrowLayer> vectors;                // the panels of vectors' arrows, each clipped to its tile
     std::vector<std::optional<GridSavePanel>> save;   // per panel, for a saved picture
     std::string save_title;                         // the saved figure's title (grid_suptitle)
     VoidLayer voids;                                // every panel's voids over the picture, each clipped to its tile
@@ -199,6 +206,7 @@ struct GridResult {
     CanvasPrep prep;                                // what the canvas shows, made by the worker for its size
     int traced = 0, stroked = 0;                    // the panels whose contour lines were followed, drawn anew (tests)
 };
+constexpr int64_t kFullVectorTile = 1024;      // a full-resolution save with panels of vectors: its tiles at least this wide
 // the grid's picture (runs on a worker thread; throws on a file that cannot be read)
 // 'before_lines' gets the picture without its contour lines when some panel's are to be made
 // (raised 'newer': left without them, lines_pending)

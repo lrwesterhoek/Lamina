@@ -1168,7 +1168,7 @@ std::vector<std::vector<Polyline>> image_lines(const MapLines& lines, double sca
 std::string shell_side(const std::string& field, const std::string& scalar_dataset) {
     if (field == "density") return "below";
     if (field == "divergence" || field == "divergence_streams") return "above";      // outflow: the voids' centres
-    if (field == "scalar" && scalar_dataset == "Potential") return "above";
+    if (field == "tng_potential" || (field == "scalar" && scalar_dataset == "Potential")) return "above";
     return "";
 }
 

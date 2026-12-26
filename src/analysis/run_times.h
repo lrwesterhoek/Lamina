@@ -50,8 +50,9 @@ std::optional<Expected> expect(const Timing& wanted);      // from the recorded 
 // The largest peak memory of the last three similar runs of this very size; nullopt when it has not run.
 std::optional<double> similar_peak_gb(const std::vector<Timing>& runs, const Timing& wanted);
 
-// The steps after a snapshot's grid run that are timed together ("after grids"), as Timing::like; bricks: "0", "1", "all"
-std::string steps_after(bool mean_field, const std::string& mean_field_extra, bool coarse, const std::string& bricks, bool voids);
+// The steps after a snapshot's grid run that are timed together ("after grids"), as Timing::like; bricks: "0", "1", "all";
+// tng: TNG_FIELDS
+std::string steps_after(bool mean_field, const std::string& mean_field_extra, bool coarse, const std::string& bricks, bool voids, const std::string& tng);
 
 // A search for the voids or the critical points of a grid of n cells a side smoothed over sigma_cells: the size, and as
 // 'like' the smoothing where it is short (the many small extrema take the time then), after 'how'

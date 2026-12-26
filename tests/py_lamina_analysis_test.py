@@ -9,11 +9,14 @@ catalogue built with --python:
     (numpy's x**3 may use another pow);
   * the environment: every criterion's measure, the flags and the summary (fractions, bootstrap band, agreement,
     per-type percentiles);
-  * --centres measures given voids without a catalogue.
+  * --centres measures given voids without a catalogue;
+  * further grids (--fields): the shells' means and medians and their stacks: identical.
 Usage:  python3 tests/py_lamina_analysis_test.py            (exit 0 = pass; ./lamina is built with 'make lamina')"""
 
+import json
 import os
 import subprocess
+import time
 from pathlib import Path
 
 import numpy as np
@@ -476,6 +479,109 @@ def t_overlay_and_restack():
     assert c["hsw_at_bound"].shape == c["hsw_params"].shape, c["hsw_at_bound"].shape
 
 
+def shells_of(grid, c):
+    """The mean and the median of 'grid' over the 400 points of each shell of the table's voids, as dtfelib samples them."""
+    from dtfelib import environment, profiles
+    dirs = profiles.fibonacci_sphere(400)
+    centres = (catalogue()["coords"][c["index"]] + 0.5) / N
+    radii = c["r_mpc"][:, None] / (BOX / len(grid)) * c["bins"]
+    points = centres[:, None, None] + radii[..., None, None] * dirs / len(grid)
+    v = environment.sample_grid(grid, points.reshape(-1, 3)).reshape(*radii.shape, 400)
+    return v.mean(axis=-1), np.median(v, axis=-1)
+
+
+def t_fields():
+    """--fields: each grid's shell means and medians are dtfelib's, the dispersion's in (km/s)^2 at z = 0.5; stacked as
+    profiles.stack stacks, and as the median over the voids, which stays 0 where most voids have a shell of zeros; the rest
+    of the table does not move. --restack keeps them; --reuse takes them from a table that has the same ones."""
+    from dtfelib import io, profiles
+    if not (TMP / "prof.h5").is_file():
+        t_profiles()
+    base = read_table(TMP / "prof.h5")
+    rng = np.random.default_rng(12)
+    rho = np.fromfile(f"{ROOT}.a_den", np.float32).reshape(N, N, N)
+    heat, cold = np.exp(2 * _smooth(rng, (N, N, N), 2.0)), rho < 1
+    made = {"a_gasTemp": 1e5 * rho * heat, "a_velDisp": np.where(cold, 0, 900 * rho * heat).astype(np.float32)}      # (the first in double precision)
+    names = ("gas_temperature", "dispersion", "potential")
+
+    def potential():
+        p = subprocess.run([str(LAMINA), "meanfield", "--no-defaults", "--force", "--extra", "potential", str(ROOT)], capture_output=True, text=True)
+        assert p.returncode == 0, p.stderr[-600:]
+        return np.fromfile(f"{ROOT}.a_phi", np.float32).reshape(N, N, N)
+    try:
+        for suffix, g in made.items():
+            g.tofile(f"{ROOT}.{suffix}")
+            os.utime(f"{ROOT}.{suffix}", (1e9, 1e9))
+        disp = io.FieldSet(SNAP, method="ps").load("dispersion")
+        assert np.allclose(disp, made["a_velDisp"] / (1 + Z), rtol=1e-6) and disp.dtype == np.float32
+        grids = dict(zip(names, (made["a_gasTemp"].astype(np.float32), disp, potential())))
+        out = TMP / "prof_fields.h5"
+        p = lamina("profiles", "-o", str(out), "--fields", ",".join(names[:2]) + ", gas_density," + names[2])
+        assert "no gas_density grid, left out" in p.stderr, p.stderr[-600:]
+        c = read_table(out)
+        for k, v in base.items():
+            if k != "@made_from":
+                same(f"{k} (with --fields)", c[k], v) if isinstance(v, np.ndarray) else same(k, [c[k]], [v])
+        parts = ("mean", "lo", "hi", "median", "median_lo", "median_hi")
+        assert set(c) - set(base) == {f"{k}_{q}" for k in names for q in parts} | {f"profile_{k}{q}" for k in names for q in ("", "_median")} \
+            | {f"@{k}_{q}" for k in names for q in ("label", "unit", "log", "box")} | {"@fields"}, set(c) ^ set(base)
+        assert c["@fields"] == ",".join(names) and [c[f"@{k}_log"] for k in names] == [1, 1, 0], c["@fields"]
+        assert c["@dispersion_unit"] == "(km/s)²" and c["@gas_temperature_unit"] == "K", c["@dispersion_unit"]
+        edges, r = c["edges"], c["r_mpc"]
+        for k, g in grids.items():
+            mean, median = shells_of(g, c)
+            same(f"{k}: shell means", c[f"profile_{k}"], mean)
+            same(f"{k}: shell medians", c[f"profile_{k}_median"], median)
+            assert abs(c[f"@{k}_box"] - g.mean(dtype=np.float64)) < 1e-9 * g.std(), f"{k}: the box's mean"
+            st = profiles.stack({"bins": c["bins"], "r_mpc": r, "density": mean}, edges_mpc=edges, n_boot=200)["density"]
+            for q in ("mean", "lo", "hi"):
+                same(f"{k} {q}", c[f"{k}_{q}"], st[q])
+            draw = np.random.default_rng(0)
+            for i in range(len(edges) - 1):
+                v = median[(r >= edges[i]) & (r < edges[i + 1])]
+                if len(v) < 5:
+                    assert np.isnan(c[f"{k}_median"][i]).all()
+                    continue
+                again = np.median(v[draw.integers(0, len(v), size=(200, len(v)))], axis=1)
+                same(f"{k} median, bin {i}", c[f"{k}_median"][i], np.median(v, axis=0))
+                same(f"{k} median band, bin {i}", [c[f"{k}_median_lo"][i], c[f"{k}_median_hi"][i]], np.percentile(again, [16, 84], axis=0))
+        full = np.argmax(c["count"])
+        zero = c["dispersion_median"][full] == 0                                  # (most voids have one stream there, not all)
+        assert (c["dispersion_mean"][full][zero] > 0).any() and not zero.all(), c["dispersion_median"][full]
+        # on averages of 2^3 cells, where the grids do not fit in memory (kVoidPlanSpare: 4e9 bytes stay free)
+        lamina("profiles", "-o", str(TMP / "prof_blocks.h5"), "--fields", "dispersion", "--coarsen", "1", "--memory-gb", repr(4.01e9 / 2 ** 30))
+        b = read_table(TMP / "prof_blocks.h5")
+        assert b["@profile_coarsen"] == 2, b["@profile_coarsen"]
+        same("the same voids", b["index"], c["index"])
+        mean, median = shells_of(disp.reshape(N // 2, 2, N // 2, 2, N // 2, 2).mean(axis=(1, 3, 5), dtype=np.float64), b)
+        assert np.allclose(b["profile_dispersion"], mean, rtol=1e-5, atol=1e-6) and np.allclose(b["profile_dispersion_median"], median, rtol=1e-5, atol=1e-6)
+        # restacked, and taken for a request of the same fields alone
+        p = subprocess.run([str(LAMINA), "profiles", "--restack", str(out), "-o", str(TMP / "again.h5")], capture_output=True, text=True)
+        r2 = read_table(TMP / "again.h5")
+        assert p.returncode == 0 and set(r2) == set(c) | {"@restacked_from"}, (p.stderr[-600:], set(r2) ^ set(c))
+        for k in c:
+            same(f"restack {k}", r2[k], c[k]) if isinstance(c[k], np.ndarray) else same(k, [r2[k]], [c[k]])
+        for f in SNAP.glob("ps_output.a_*"):
+            os.utime(f, (1e9, 1e9))
+        p = lamina("profiles", "-o", str(out), "--fields", ",".join(names))
+        assert "the potential grid is not of these grids" in p.stderr and "@potential_unit" not in read_table(out), p.stderr[-600:]     # of other times
+        potential()
+        time.sleep(3)                          # (--reuse takes nothing of a grid changed under two seconds ago)
+        ask = lambda fields: "its profiles are taken" in lamina("profiles", "-o", str(TMP / "again.h5"), "--reuse", str(out), *fields).stderr      # noqa: E731
+        lamina("profiles", "-o", str(out), "--fields", ",".join(names))
+        c = read_table(out)
+        assert ask(["--fields", ",".join(names)]), "the same grids are measured again"
+        r2 = read_table(TMP / "again.h5")
+        for k in c:
+            same(f"reuse {k}", r2[k], c[k]) if isinstance(c[k], np.ndarray) else same(k, [r2[k]], [c[k]])
+        assert not ask([]) and not ask(["--fields", names[0]]), "a table with other fields is taken"
+        os.utime(f"{ROOT}.a_gasTemp", (1.1e9, 1.1e9))
+        assert not ask(["--fields", ",".join(names)]), "a table of an older temperature grid is taken"
+    finally:
+        for suffix in (*made, "a_phi"):
+            Path(f"{ROOT}.{suffix}").unlink(missing_ok=True)
+
+
 def t_header_cosmology():
     """The snapshot header's cosmology (Omega0, OmegaLambda, HubbleParam) reaches linear theory: v_r_linear and the
     environment's v / (a H R_v) scale by a H(z) f(z) of the header's numbers; the measured profiles do not move. A
@@ -527,6 +633,15 @@ def t_refusals():
     p = subprocess.run([str(LAMINA), "profiles", str(ROOT), "--restack", str(TMP / "prof.h5"), "-o",
                         str(TMP / "x.h5")], capture_output=True, text=True)
     assert p.returncode == 2, p.stderr
+    for field in ("density", "divergence", "velocity", "fold_class", "gas"):       # measured anyway, in km/s, a vector, a class, unknown
+        p = subprocess.run([str(LAMINA), "profiles", str(ROOT), "-o", str(TMP / "x.h5"), "--fields", f"scalar,{field}"], capture_output=True, text=True)
+        assert p.returncode == 2 and f"'{field}'" in p.stderr and "gas_temperature" in p.stderr, (field, p.stderr)
+    sets = json.loads((REPO / "src/analysis/figure_sets.json").read_text("utf-8"))["sets"]          # the app's list: all of it is taken
+    offered = next(o["choices"] for s in sets if s["key"] == "voidprof" for o in s["opts"] if o["key"] == "fields")
+    p = subprocess.run([str(LAMINA), "profiles", str(TMP / "nowhere"), "-o", str(TMP / "x.h5"), "--fields", ",".join(offered[3:])], capture_output=True, text=True)
+    assert offered[:3] == ["density", "v_r", "single"] and p.returncode == 1 and "no density grid" in p.stderr, p.stderr
+    p = subprocess.run([str(LAMINA), "profiles", "--restack", str(TMP / "prof.h5"), "-o", str(TMP / "x.h5"), "--fields", "scalar"], capture_output=True, text=True)
+    assert p.returncode == 2 and "--restack" in p.stderr, p.stderr
     p = subprocess.run([str(LAMINA), "environment", str(ROOT), "-o", str(TMP / "x.h5"), "--criterion", "mass"],
                        capture_output=True, text=True)
     assert p.returncode == 2 and "criterion" in p.stderr, p.stderr
@@ -535,6 +650,7 @@ def t_refusals():
 for name, fn in (("profiles, stacks and bands identical to dtfelib.profiles", t_profiles),
                  ("HSW fits to scipy's tolerance, linear-theory v_r", t_fits_and_linear),
                  ("--overlay as the evolution script's own stack; --restack reproduces the table", t_overlay_and_restack),
+                 ("--fields: shell means and medians as dtfelib's at z = 0.5, the stacks, zeros; the rest bit for bit; --restack, --reuse", t_fields),
                  ("--radius r_eff, --edges, --n-boot; the catalogue reused", t_r_eff_and_options),
                  ("environment: every criterion, flags and summary as classify + plot_void_environment", t_environment),
                  ("environment --centres measures given voids", t_centres),

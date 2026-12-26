@@ -672,9 +672,10 @@ std::vector<Step> CustomSpec::steps() const {
     out.push_back(Step{label + ": grids", argv, run_env(), root + ".runlog", ""});
     if (const std::string driver = after_driver(); !driver.empty()) {
         Env env = after_run_env(*this);
-        if (!whole_box()) {                                // (a derivative over the box needs all of it)
+        if (!whole_box()) {                                // (a derivative over the box needs all of it, TNG's own fields too)
             env.set("MEAN_FIELD_GRIDS", "0");
             env.set("MEAN_FIELD_EXTRA", "");
+            env.set("TNG_FIELDS", "");
         }
         const bool part = !window.empty() && estimator_ == "ps";
         env.set("GRID_SIZE", part ? "0" : std::to_string(grid));                                     // (a window: no copies)
@@ -984,7 +985,7 @@ std::optional<times::Expected> snapshots_time(const JobSpec& s, const std::vecto
     };
     times::Timing after, tess;
     after.like = s.estimator() + ": " + times::steps_after(ps && s.mean_field_grids, s.mean_field_extra, ps && grid >= 512,
-                                                           s.brick_grids && grid >= 512 ? "1" : "0", true);
+                                                           s.brick_grids && grid >= 512 ? "1" : "0", true, s.tng_fields);
     after.cells = std::pow(double(grid), 3);
     add(after, "after grids", snapshots.size());
     if (s.keep_tess && !s.smooth()) {               // (the smooth sheet: kept by the run itself)

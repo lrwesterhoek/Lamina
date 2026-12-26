@@ -26,7 +26,8 @@ MAPS = {
     "dispersion_tensor": ("dispersion_tensor", True),
 }
 PLANES = (0, 1, 2)
-VELOCITY_QUIVER_STEP = 8        # cells an arrow stands for, along each axis
+ARROWS = 64                     # the velocity's arrows a side, about, and as Explore draws them (src/app/vector_arrows.h):
+ARROW_LENGTH, ARROW_SHAFT = 3.2, 0.19       # in blocks: the arrow at the upper end of the colours, none longer; a shaft's width
 
 _HERE = Path(__file__).resolve().parent
 _CODE = [_HERE / f for f in ("fieldmaps.py", "figures.py", "config.py", "names.py")] + [_HERE.parents[1] / "src" / "analysis" / "tool_slices.cc"]
@@ -69,16 +70,28 @@ def plot_scalar_log(fslice, slice_dim, box_size, field, redshift=None, save_path
     return True
 
 
+def arrow_step(n: int) -> int:
+    """The cells an arrow stands for along each axis of a grid of n^3."""
+    return max(1, round(n / ARROWS))
+
+
 def plot_velocity(t, slice_dim, box_size, redshift=None, save_path=None, run=""):
     """The velocity slice as arrows, each the MEAN in-plane velocity of a block of cells drawn at the block's centre
     (lamina slices --quiver-step: every cell counts, density-weighted where the run deposited mass-weighted velocities),
-    coloured by length, half the 95th percentile of the lengths per unit of the axes."""
+    its length and its colour the speed, the fastest on top."""
     d = slice_dim
-    U_q, V_q, mag = t[f"quiver_u_{d}"], t[f"quiver_v_{d}"], t[f"quiver_mag_{d}"]
-    X_q, Y_q = np.meshgrid(t[f"quiver_x_{d}"], t[f"quiver_y_{d}"], indexing='xy')
+    mag = np.ravel(t[f"quiver_mag_{d}"])
+    lo, top = np.percentile(mag, config.PERCENTILE_CLIP)
+    top = top if top > 0 else float(mag.max()) or 1.0
+    order = np.argsort(mag, kind="stable")
+    X, Y = np.meshgrid(t[f"quiver_x_{d}"], t[f"quiver_y_{d}"], indexing='xy')
+    block = t["@quiver_step"] * box_size / t["@n_grid"]
+    cut = np.minimum(1.0, top / np.maximum(mag, top))
+    x, y, u, v = (np.ravel(a)[order] for a in (X, Y, np.ravel(t[f"quiver_u_{d}"]) * cut, np.ravel(t[f"quiver_v_{d}"]) * cut))
     fig, ax = style.map_figure()
-    arrows = ax.quiver(X_q, Y_q, U_q, V_q, mag, angles='xy', scale_units='xy', scale=t[f"@quiver_scale_{d}"], pivot='middle',
-                       cmap=style.MAP_CMAPS.get('speed', 'viridis'), width=0.003)
+    arrows = ax.quiver(x, y, u, v, mag[order], angles='xy', scale_units='xy', scale=top / (ARROW_LENGTH * block), units='xy',
+                       width=ARROW_SHAFT * block, pivot='middle', cmap=style.MAP_CMAPS.get('speed', 'viridis'),
+                       clim=(min(lo, 0.999 * top), top))
     fig.colorbar(arrows, ax=ax, label=style.MAP_LABELS['speed'])
     style.slice_axes(ax, slice_dim, box_size)
     style.title(ax, "velocity in the slice", run, style.at_redshift(redshift))
@@ -89,7 +102,7 @@ def plot_velocity(t, slice_dim, box_size, redshift=None, save_path=None, run="")
 def plot_divergence(div_slice, slice_dim, box_size, redshift=None, save_path=None, run=""):
     div_slice = np.asarray(div_slice).T
     style.slice_map(div_slice, box_size, slice_dim, 'divergence', save_path, redshift=redshift, run=run,
-                    norm=style.norm_symmetric(div_slice))                   # centred on 0: white = no divergence
+                    norm=style.norm_symmetric(div_slice, 98))               # centred on 0: white = no divergence
     return True
 
 
@@ -97,11 +110,11 @@ def plot_shear(shear_slice, slice_dim, box_size, redshift=None, save_path=None, 
     """shear_slice: the shear's magnitude sqrt(sum_ij s_ij^2) (lamina slices: the traceless tensor's 5 stored
     components, s_zz = -(s_xx + s_yy))."""
     shear_slice = np.asarray(shear_slice).T
-    norm = style.norm_log_range(shear_slice)                                # the slice's own positive range
-    if norm is None:                                                        # an empty slice crashed on the min of nothing
+    if not (shear_slice > 0).any():
         print("    shear: nothing above 0 here, no map")
         return False
-    style.slice_map(shear_slice, box_size, slice_dim, 'shear', save_path, redshift=redshift, run=run, norm=norm)
+    style.slice_map(shear_slice, box_size, slice_dim, 'shear', save_path, redshift=redshift, run=run,
+                    norm=style.norm_positive_log(shear_slice, 'shear'))
     return True
 
 
@@ -140,9 +153,9 @@ def _slices(snap_dir, args, maps, *more):
         return lamina.read_table(out)
 
 
-def slices_table(snap_dir, args, maps):
-    """The numbers of the maps 'maps': smoothed by --smooth cells or --smooth-mpc, with the arrows."""
-    return _slices(snap_dir, args, maps, "--quiver-step", str(VELOCITY_QUIVER_STEP),
+def slices_table(snap_dir, args, maps, n):
+    """The numbers of the maps 'maps' of grids of n^3: smoothed by --smooth cells or --smooth-mpc, with the arrows."""
+    return _slices(snap_dir, args, maps, "--quiver-step", str(arrow_step(n)),
                    *(["--smooth-mpc", repr(float(args.smooth_mpc))] if args.smooth_mpc > 0 else ["--smooth", repr(float(args.smooth))]),
                    *(["--stats"] if "density" in maps else []))
 
@@ -186,7 +199,7 @@ def draw_snapshot(args, snap, maps, force=False) -> int:
     if not todo:
         print("  up to date")
         return 0
-    t = slices_table(snap_dir, args, [n for n in has if any((n, d) in todo for d in PLANES)])
+    t = slices_table(snap_dir, args, [n for n in has if any((n, d) in todo for d in PLANES)], info["@n_grid"])
     box = t["@box_mpc"]
     if "density" in t["@fields"]:
         print(f"  density / mean: min {t['@density_min']:.4e}, max {t['@density_max']:.4e}, mean {t['@density_mean']:.4e}")
@@ -195,7 +208,7 @@ def draw_snapshot(args, snap, maps, force=False) -> int:
     if "velmag" in t["@fields"]:
         print(f"  speed: mean {t['@velMag_mean']:.4g} km/s")
     if "velocity" in t["@fields"]:                  # the arrows' block means: as the deposit weighted the cells
-        print(f"  velocity arrows: {t['@velocity_weighting']}-weighted means of {VELOCITY_QUIVER_STEP}^2 cells")
+        print(f"  velocity arrows: {t['@velocity_weighting']}-weighted means of {t['@quiver_step']}^2 cells")
     count = 0
     for d in PLANES:
         print(f"  {config.SLICE_PLANES[d]['name']}")

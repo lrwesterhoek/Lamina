@@ -19,6 +19,7 @@
 #ifndef STD_SWEEP_HEADER
 #define STD_SWEEP_HEADER
 
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <functional>
@@ -60,6 +61,38 @@ struct Report
     double planeBytes = 0.;
     meshDeposit::Report deposit;
 };
+
+/* How many threads and how large tasks fit into 'left' bytes, on at most 'most' threads. The planes that wait: about 85 mean
+   spacings of them when no thread ever waits, 50 when the box's slabs (26 spacings) are made one after the other, at some 15% more
+   time. A task of half the particles takes about half the memory, with more of its surroundings made twice. Of what fits the
+   fastest; where nothing does (fits: false), the least there is. */
+struct Share
+{
+    int threads = 1;
+    size_t taskPoints = 0;
+    double tasks = 0., planes = 0.;       // bytes
+    bool fits = false;
+};
+struct TaskKind { size_t points; double bytes, speed; };
+constexpr TaskKind taskKinds[3] = { { 200000, 350e6, 1. }, { 100000, 190e6, .97 }, { 50000, 105e6, .93 } };
+// spacing: the particles' mean one, in cells along x; plane: bytes of one plane in the making; nx: the grid's planes
+inline Share share(double const left, double const nx, double const spacing, double const plane, int const most)
+{
+    Share P;
+    double const all = std::min( nx, 85. * spacing + 10. ) * plane, least = std::min( nx, 50. * spacing + 12. ) * plane;
+    double best = 0.;
+    for (TaskKind const &k : taskKinds)
+        for (int t = most; t >= 1; --t)
+        {
+            double const tasks = k.bytes * double( t ), rest = left - tasks, speed = double( t ) * k.speed * ( rest < all ? .85 : 1. );
+            if ( rest < least or speed <= best ) continue;
+            best = speed;
+            P.threads = t; P.taskPoints = k.points; P.tasks = tasks; P.planes = std::min( rest, all );
+            P.fits = true;
+        }
+    if ( not P.fits ) { P.threads = 1; P.taskPoints = taskKinds[2].points; P.tasks = taskKinds[2].bytes; P.planes = least; }
+    return P;
+}
 
 // False, with why, when the sweep does not take the particles or its own checks fail (the rows handed out are then void)
 bool run(Input const &in, Row const &row, Progress const &progress, Report &report, std::string &why);

@@ -2,6 +2,7 @@
 // simulation under the data root, run_layout.h, and the custom-snapshot output folders), and what each run's grids are
 // (dimension, cells, precision, box, redshift, the fields a map can show and how their velocity derivatives are meant).
 #pragma once
+#include <cmath>
 #include <cstdint>
 #include <map>
 #include <memory>
@@ -32,13 +33,38 @@ std::string field_unit(const std::string& name);          // FIELD_UNITS ('' for
 std::optional<double> scale_exp(const std::string& name); // u-units -> peculiar km/s exponent of a
 int ncomp_of(const std::string& name, int dim = 3);
 std::vector<std::string> components(const std::string& name, int ncomp, int dim = 3);
+// how a map reads a cell's values: the one at 'at'; the length of all; the trace of a d x d tensor (d = at); or the
+// magnitude of a traceless symmetric tensor (shear_magnitude). A component the field doesn't have: its first
+struct ComponentRule {
+    enum class Kind { one, norm, trace, magnitude } kind = Kind::one;
+    int at = 0;
+};
+ComponentRule component_rule(const std::string& name, int ncomp, int dim, const std::string& component);
+// sqrt(s_ij s_ij) of a shear tensor as the grids store it, (xx, xy, xz, yy, yz) or (xx, xy): the last diagonal value is
+// minus the others' sum
+constexpr bool shear_diagonal(int c) { return c == 0 || c == 3; }
+template <class T>
+inline double shear_magnitude(const T* s, int ncomp) {
+    double acc = 0.0, sum = 0.0;
+    for (int c = 0; c < ncomp; c++) {
+        const double x = double(s[c]);
+        if (shear_diagonal(c)) acc += x * x, sum += x;
+        else acc += 2.0 * (x * x);
+    }
+    return std::sqrt(acc + sum * sum);
+}
 bool is_gradient_field(const std::string& name);          // the velocity derivatives (MEAN_FIELD_NAMES)
 bool is_curl_field(const std::string& name);
 bool is_vector_field(const std::string& name);
+bool is_shear_field(const std::string& name);
+// the Component menu's first entry for a velocity: the vectors in the slice's plane drawn as arrows. No component of the
+// grid: such a map's other numbers are the 'norm''s
+inline constexpr const char* kVectors = "vectors";
+bool shows_vectors(const std::string& name, int ncomp, int dim);
 bool log_default_name(const std::string& name);           // LOG_DEFAULT
 bool diverging_name(const std::string& name);             // DIVERGING
 std::string component_text(const std::string& component);     // as the menus say it
-std::string component_suffix(const std::string& component);
+std::string component_suffix(const std::string& component);     // ... after the field's name in a title or on a colour bar
 // A map of 'caustic_class' shows one part of a cell's flags (src/CGAL_triangulation/ps_caustic_class.h): "class", how many
 // axes have collapsed at most; "umbilic", "cusp", "swallowtail", 1 where flagged, else 0. NaN: a cell without a class
 bool is_class_part(const std::string& component);
@@ -131,7 +157,7 @@ public:
     std::string field_label(const std::string& name, const std::string& family = "",
                             std::optional<bool> qualify = std::nullopt) const;
     bool diverging(const std::string& name, const std::string& component = "") const;
-    bool log_default(const std::string& name) const;
+    bool log_default(const std::string& name, const std::string& component = "") const;
     std::optional<json::object> sidecar() const;
 
 private:

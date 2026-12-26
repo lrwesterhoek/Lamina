@@ -473,6 +473,48 @@ def t_app_voids_column():
     words.say("the Runs tab: the missing files of several runs", [*outline(shown["dialog"]), *queued["queue"]])
 
 
+def t_app_tng_fields():
+    """Make missing files offers those of TNG's own fields whose columns are beside the snapshot (here its potential, and of the gas
+    the density: no spread, no temperature) and which the output has not, of a run of the whole periodic box."""
+    import h5py
+    if not APP.is_file():
+        raise Skip("./lamina-app is not built (make lamina-app)")
+    root = TMP / "tng fields"
+    now = time.time()
+    for sim, box in (("TNG50-3", "--periodic"), ("TNG50-4", "--periodic --grid-window 0 9 0 9 0 9")):
+        d = root / "TNG" / sim / "snapdir_033"
+        (d / "columns").mkdir(parents=True)
+        for file, group, columns in (("combined_033.hdf5", "PartType1", ("Coordinates", "Potential")),
+                                     ("columns/snap_033.0.hdf5", "PartType0", ("Coordinates", "Masses", "InternalEnergy"))):
+            with h5py.File(d / file, "w") as h:
+                h.create_group("Header").attrs.update(BoxSize=35000.0, HubbleParam=0.6774, Redshift=2.0, Time=1 / 3, NumFilesPerSnapshot=1)
+                for c in columns:
+                    h[f"{group}/{c}"] = [[1.0] * 3] * 8 if c == "Coordinates" else [1.0] * 8
+        write(d / "ps_output.a_den", bytes(4 * 32**3), now - 120, raw=True)
+        cmd = f"./PS-DTFE {d}/combined_033.hdf5 {d}/ps_output --grid 32 {box} --exact --field density_a"
+        write(d / "ps_output.runlog", PS_HEAD.format(binary="PS-DTFE", cmd=cmd, mode="balanced", avg="EXACT tetrahedron-cell intersection moments (...)",
+                                                     nsub=1, grad="from EXACT FACE sums", dev="CPU") + PS_TAIL, now - 60)
+    steps = TMP / "tng fields.json"
+    window = {"results": "Runs", "button": "Make missing files…", "dialog": str(TMP / "window.png")}
+
+    def ask(*rest):
+        steps.write_text(json.dumps({"steps": [{"rescan": True}, {"results": "Runs"}, *rest]}))
+        pr = subprocess.run([str(APP), "--root", str(root), "--explore-steps", str(steps)], capture_output=True, text=True, timeout=120,
+                            env=plain_env(TMP, HOME=TMP / "home", LAMINA_CACHE_DIR=TMP / "tng cache", LAMINA_FREE_DISK_GB="2000"))
+        assert pr.returncode == 0, pr.stderr[-500:]
+        return json.loads(pr.stdout)[2:]
+    both, one, other = ask({**window, "rows": [0, 1]}, {**window, "row": 0, "tick": ["gas density ρ/ρ̄"]}, {**window, "row": 1})
+    lines = [outline(x["dialog"]) for x in (both, one, other)]
+    whose = [next(ln for ln in x if "snapshot 033" in ln) for x in lines[1:]]
+    whole, window_only = (lines[1], lines[2]) if "TNG50-3 " in whose[0] else (lines[2], lines[1])
+    assert "group TNG's own fields" in whole and "group TNG's own fields" not in window_only, (whole, window_only)
+    assert [ln.strip()[4:] for ln in whole if "φ" in ln or "gas" in ln or "dispersion" in ln] == ["potential φ", "gas density ρ/ρ̄"], whole
+    write(root / "TNG" / "TNG50-3" / "snapdir_033" / "ps_output.a_gasDen", bytes(4 * 32**3), raw=True)
+    left = outline(ask({**window, "rows": [0, 1]})[0]["dialog"])
+    assert "  [ ] potential φ" in left and "gas density" not in str(left), left
+    words.say("the Runs tab: TNG's own fields among the missing files", [*lines[0], *one["queue"]])
+
+
 try:
     ROOT, CUSTOM, LIVE = build_root()
     words = AppGolden("py_lamina_runs_test", TMP, mask=[(r"(?<!built )\d{4}-\d\d-\d\d \d\d:\d\d", "<time>")])
@@ -486,6 +528,7 @@ try:
     check("lamina runs: the table", t_table)
     words.check("lamina-app's Runs tab: the runs of lamina runs scan, and what the tab and the table say of them", t_app_runs_tab)
     words.check("lamina-app's Runs tab: the windows it asks in", t_app_windows)
+    words.check("lamina-app's Runs tab: TNG's own fields among the missing files", t_app_tng_fields, windows=None)
     check("lamina-app quits while it looks for runs", t_app_quits)
     words.check("lamina-app's Voids column: lamina's catalogue absent, cached, stale after a rewrite, an unreadable grid",
                 t_app_voids_column, windows=None)

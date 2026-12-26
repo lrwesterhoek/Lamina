@@ -13,10 +13,13 @@
 #                         '-Dark' simulation the '-Dark' suffix is stripped for the API call
 #                         (same ICs). Feed the file to './lamina ics' to produce
 #                         the h-free combined_ics.hdf5 that run_ps_dtfe.sh expects.
+#   TNG's own fields (-f, --tng-fields) : of the snapshots named, only the columns that './lamina tng-fields' reads,
+#                         as chunks -> <DATA_DIR>/snapdir_NNN/columns/
 #
 # Usage:
-#   ./download_snapshots.sh [-k API_KEY] [-c|-t|-i] [-d SIM_DIR] [-s SIMULATION] [snapshot ...]
-# Long forms: --api-key, --groupcats, --trees, --ics, --sim-dir, --sim (the names 'lamina merge' and the drivers use).
+#   ./download_snapshots.sh [-k API_KEY] [-c|-t|-i|-f] [-d SIM_DIR] [-s SIMULATION] [snapshot ...]
+# Long forms: --api-key, --groupcats, --trees, --ics, --tng-fields, --sim-dir, --sim (the names 'lamina merge' and the
+# drivers use).
 # LAMINA_DATA_ROOT, the folder that holds the simulations, is required unless -d names the simulation's folder, and so
 # is the simulation (-s or LAMINA_SIM); the files land in the simulation's folder under it (config.sh sim_dir) or in -d.
 #
@@ -25,6 +28,7 @@
 #   ./download_snapshots.sh --groupcats --sim TNG300-3-Dark 99 50   # groupcats, snapshots 99+50 only
 #   ./download_snapshots.sh -k 0123456789abcdef 1 2 3     # raw snapshots
 #   ./download_snapshots.sh -i -s TNG100-3-Dark           # ICs (served as TNG100-3)
+#   ./download_snapshots.sh -f -s TNG100-3 99             # the gas, the potential and the dispersion of snapshot 99
 #
 set -uo pipefail
 
@@ -39,7 +43,7 @@ if [ -z "${API_KEY}" ] && [ -r "${HOME}/.tng_api_key" ]; then
     API_KEY="$(head -n1 "${HOME}/.tng_api_key" | tr -d '[:space:]')"
 fi
 DATA_DIR=""                       # default: sim_dir <SIMULATION> (config.sh)
-MODE="snapshot"                   # 'snapshot' or 'groupcat' (-c)
+MODE="snapshot"                   # 'snapshot', 'groupcat' (-c), 'tree' (-t), 'ics' (-i) or 'column' (-f)
 
 # Snapshot numbers (each corresponds to a redshift) to download; overrides the
 # short default list from config.sh with the full redshift ladder.
@@ -115,6 +119,41 @@ sys.exit(1 if kept else 0)
 PYEOF
 }
 
+# The chunks this run has just fetched (<dir>'s *.hdf5 not among the names <before>) that were cut off, by the rules of
+# prune_incomplete: removed, so that wget -nc fetches them again. One that still grows is another download's.
+cut_off() {                 # <dir> <names before>  -> 0 when there was one
+    local py="${PYTHON:-python3}"
+    "${py}" -c "import h5py" >/dev/null 2>&1 || return 1
+    BEFORE="$2" HDF5_USE_FILE_LOCKING=FALSE "${py}" - "$1" <<'PYEOF'
+import os, sys, time
+from pathlib import Path
+import h5py
+before, cut = set(os.environ["BEFORE"].splitlines()), {}
+for p in sorted(Path(sys.argv[1]).glob("*.hdf5")):
+    if p.name in before:
+        continue
+    try:
+        with h5py.File(p, "r"):
+            pass
+    except OSError as e:
+        why, size = str(e), p.stat().st_size if p.exists() else -1
+        if size >= 0 and (size < 4096 or any(k in why for k in ("truncated file", "file signature not found", "bad byte number"))):
+            cut[p] = size
+if cut:
+    time.sleep(3)
+for p, size in cut.items():
+    if p.exists() and p.stat().st_size == size:
+        p.unlink()
+        print(f"  {p.name} was cut off: removed")
+sys.exit(0 if cut else 1)
+PYEOF
+}
+names_in() {                # <dir>: its *.hdf5, a line each
+    local f
+    for f in "$1"/*.hdf5; do [ -e "$f" ] && printf '%s\n' "${f##*/}"; done
+    return 0
+}
+
 # After prune_incomplete: a chunk that does not open is still there -> this run cannot complete the product
 kept_error() {              # <what>
     echo "  Error downloading $1: an unreadable chunk is still in place (see the note above); wget -nc skips it. Run again in a minute, or remove it."
@@ -128,31 +167,64 @@ fetched_none() {            # <dir> <glob>
     return 0
 }
 
+# TNG's full snapshots: the mini ones between them lack the potential, the dispersion and the magnetic field
+# (src/analysis/tng_columns.cc tng_full_snapshot has the same list)
+FULL_SNAPSHOTS="2 3 4 6 8 11 13 17 21 25 33 40 50 59 67 72 78 84 91 99"
+
+# The columns 'lamina tng-fields' reads that this snapshot has, as the server's cutout query. Always the same for one kind
+# of run and snapshot: a chunk's name does not say which columns it holds, and wget -nc keeps what is there. The server
+# refuses a chunk for a column it does not have.
+column_query() {            # <simulation> <snapshot>  -> '' when it has none
+    local gas="gas=Coordinates,Masses,Density,InternalEnergy,ElectronAbundance,StarFormationRate,GFM_Metallicity" dm=""
+    case " ${FULL_SNAPSHOTS} " in
+        *" $2 "*) gas="${gas},MagneticField"; dm="dm=Potential,SubfindVelDisp" ;;
+    esac
+    case "$1" in
+        *-Dark) printf '%s\n' "${dm}" ;;
+        *)      printf '%s\n' "${gas}${dm:+&${dm}}" ;;
+    esac
+}
+
 # Fetch every chunk a product's listing names. The listing links its chunks over plain http://, which a recursive
 # '--https-only' crawl skips: read the JSON listing, upgrade each link to https (the key header never travels over
-# plain http) and fetch exactly those links.
-fetch_listing() {           # <listing URL, no query> <dest dir>  -> 1 when the listing or a chunk failed
-    local listing urls
+# plain http) and fetch exactly those links. With a column query, only those columns of each chunk.
+fetch_listing() {           # <listing URL, no query> <dest dir> [column query]  -> 1 when the listing or a chunk failed
+    local listing urls url name
     listing="$(wget --config="${WGET_CONFIG}" -q -O - --https-only "$1?format=json")" || return 1
     urls="$(printf '%s\n' "${listing}" | grep -o '"https\{0,1\}://[^"]*\.hdf5"' | tr -d '"' | sed 's|^http://|https://|')"
     [ -n "${urls}" ] || return 0            # nothing listed: fetched_none names it
+    if [ -n "${3:-}" ]; then
+        # (wget -nc asks the server before it knows the name: the columns of a chunk that is here would be cut out again)
+        urls="$(printf '%s\n' "${urls}" | while IFS= read -r url; do
+            name="${url##*/snapshot-}"      # 99.0.hdf5, served as snap_099.0.hdf5
+            [ -e "$2/$(printf 'snap_%03d' "${name%%.*}").${name#*.}" ] || printf '%s?%s\n' "${url}" "$3"
+        done)"
+        [ -n "${urls}" ] || { echo "  every chunk is there already"; return 0; }
+    fi
     # the data host sometimes answers a chunk with a 403: try the list up to three times; -nc skips chunks already here.
-    local try
+    # A chunk whose transfer broke off keeps what came: it goes, or -nc would take it for whole.
+    local try before rc
+    before="$(names_in "$2")"
     for try in 1 2 3; do
+        rc=0
         printf '%s\n' "${urls}" | wget --config="${WGET_CONFIG}" -nc -nv --https-only --content-disposition \
-            -P "$2" -i - && return 0
+            -P "$2" -i - || rc=1
+        cut_off "$2" "${before}" && rc=1
+        [ "${rc}" -eq 0 ] && return 0
         [ "${try}" -lt 3 ] && echo "  a chunk failed; trying the listing again (attempt $((try + 1)) of 3)"
     done
     return 1
 }
 
 usage() {
-    echo "Usage: $0 [-k|--api-key KEY] [-c|--groupcats | -t|--trees | -i|--ics] [-d|--sim-dir SIM_DIR] [-s|--sim SIMULATION] [snapshot ...]"
+    echo "Usage: $0 [-k|--api-key KEY] [-c|--groupcats | -t|--trees | -i|--ics | -f|--tng-fields] [-d|--sim-dir SIM_DIR] [-s|--sim SIMULATION] [snapshot ...]"
     echo "  -c, --groupcats  download FoF/Subfind group catalogs instead of raw snapshots"
     echo "  -t, --trees      download the SubLink merger trees (whole simulation; snapshot list ignored)"
     echo "  -i, --ics        download the initial conditions ics.hdf5 (whole simulation; snapshot list"
     echo "      ignored; '-Dark' is stripped for the API call -- ICs are served under the"
     echo "      baryonic run's name only)"
+    echo "  -f, --tng-fields download only the columns that './lamina tng-fields' reads, of the snapshots named: the gas,"
+    echo "      and TNG's potential and velocity dispersion (a '-Dark' run's merged full snapshots hold these already)"
     echo "  API key: ~/.tng_api_key file (recommended), TNG_API_KEY env, or -k/--api-key (other programs on this"
     echo "      computer can see it there during the download)."
 }
@@ -164,11 +236,16 @@ own_option() {   # <letter>: this script's own options; -d, -s, -h and the data 
         c) MODE="groupcat" ;;
         t) MODE="tree" ;;
         i) MODE="ics" ;;
+        f) MODE="column" ;;
     esac
 }
-driver_options "k:cti" own_option "$@"   # then the data root (unless -d) and the simulation are required
+driver_options "k:ctif" own_option "$@"   # then the data root (unless -d) and the simulation are required
 shift $((OPTIND - 1))
 
+if [ "${MODE}" = "column" ] && [ "$#" -eq 0 ]; then
+    echo "Error: --tng-fields has no default snapshots (the gas columns are large): name them, e.g. --tng-fields 99." >&2
+    exit 2
+fi
 snapshot_args "$@"              # positional arguments override the default snapshot list (config.sh)
 
 if [ -z "${API_KEY}" ]; then
@@ -242,12 +319,22 @@ fi
 for i in "${SNAPSHOTS[@]}"; do
     # Format snapshot number with leading zeros (e.g. 1 -> 001)
     n_str=$(printf "%03d" "$i")
+    query=""
     if [ "${MODE}" = "groupcat" ]; then
         dest_dir="${DATA_DIR}/groups_${n_str}"      # fof_subhalo_tab_NNN.X.hdf5 chunks
         endpoint="groupcat-${i}"
         # already merged? 'lamina merge --groupcats' replaces the chunks
         if [ -f "${dest_dir}/combined_fof_subhalo_tab_${n_str}.hdf5" ]; then
             echo "Skipping ${endpoint}: ${dest_dir}/combined_fof_subhalo_tab_${n_str}.hdf5 already exists (delete it to re-download)."
+            echo ""
+            continue
+        fi
+    elif [ "${MODE}" = "column" ]; then
+        dest_dir="${DATA_DIR}/${INPUT_SUBDIR}_${n_str}/columns"      # apart: 'lamina merge' takes the folder above for whole chunks
+        endpoint="snapshot-${i}"
+        query="$(column_query "${SIMULATION}" "$i")"
+        if [ -z "${query}" ]; then
+            echo "Skipping ${endpoint}: a mini snapshot of a '-Dark' run has none of TNG's own fields."
             echo ""
             continue
         fi
@@ -272,7 +359,7 @@ for i in "${SNAPSHOTS[@]}"; do
     fi
     prune_incomplete "${dest_dir}" "${chunk_glob}" || kept_error "${endpoint}"
 
-    if fetch_listing "https://www.tng-project.org/api/${SIMULATION}/files/${endpoint}/" "${dest_dir}"; then
+    if fetch_listing "https://www.tng-project.org/api/${SIMULATION}/files/${endpoint}/" "${dest_dir}" "${query}"; then
         if fetched_none "${dest_dir}" "${chunk_glob}"; then
             echo "  Error downloading ${endpoint}: no chunk was fetched (the listing named no .hdf5 file)"
             errors=$((errors + 1))

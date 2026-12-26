@@ -5,6 +5,7 @@
 //                ('--list-outputs'); the drivers skip a run whose record still holds (resumable steps);
 //   "meanfield"  'lamina meanfield': the velocity (and density) grid it was made from and the files it wrote
 //                (the object '<prefix>.meanfield.json' held before);
+//   "tng_fields" 'lamina tng-fields': per field, the grid it wrote, the files its columns came from and how they were sampled;
 //   "coarse"     'lamina coarse': per level ("512", "256"), the full grids each copy was made from and its rule
 //                (the object 'coarse<L>/<prefix>.coarse.json' held before);
 //   "bricks"     'lamina bricks': the fast-read copies '<dir>/bricks/<prefix>.<suffix>' and the grids they copy

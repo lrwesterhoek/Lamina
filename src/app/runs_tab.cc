@@ -643,7 +643,7 @@ void RunsTab::show_detail() {
     b_explore_->setEnabled(row && row->grids());
     const auto rows = chosen();
     b_missing_->setEnabled(std::any_of(rows.begin(), rows.end(), [this](const RunRow* x) {
-        return x->log && !missing_files(*x->log, void_state(*x).first).empty();
+        return x->log && !missing_files(*x->log, void_state(*x).first, true).empty();
     }));
     detail_->setPlainText(row            ? q(runs_detail(*row, void_state(*row)))
                           : rows.empty() ? QString("Select a run for its details")
@@ -679,7 +679,7 @@ void RunsTab::make_missing() {
     for (const Run& run : todo) {
         const rl::RunRecord& r = run.record;
         bool fields = false, coarse = false, bricks = false;
-        std::string extra;
+        std::string extra, tng;
         for (const auto& m : run.missing) {
             if (std::none_of(ticked.begin(), ticked.end(), [&m](const MissingFile& t) { return t.place() == m.place(); })) continue;
             if (m.what == MissingFile::voids)
@@ -692,13 +692,15 @@ void RunsTab::make_missing() {
                                     {"cache_dir", jobs::void_cache_dir()}});
             fields |= m.what == MissingFile::mean_field;
             if (m.what == MissingFile::extra_field) extra += (extra.empty() ? "" : " ") + m.option;
+            if (m.what == MissingFile::tng_field) tng += (tng.empty() ? "" : " ") + m.option;
             coarse |= m.what == MissingFile::coarse;
             bricks |= m.what == MissingFile::bricks;
         }
-        if (fields || !extra.empty()) {
+        if (fields || !extra.empty() || !tng.empty()) {
             rl::json::object spec{{"root", run.root}, {"title", run.title}};
             if (!extra.empty()) spec["extra"] = extra;
             if (!fields) spec["defaults"] = false;
+            if (!tng.empty()) spec["tng"] = tng;
             queue_job("meanfield", spec);
         }
         if (coarse || bricks) {

@@ -590,6 +590,7 @@ int run_slices(int argc, char** argv) {
         TableWriter t(out);
         if (info) {
             write_info(fset, t, fields, mean_field);
+            t.attr("n_grid", n);
             t.attr("format", kFormat);
             t.close();
             return 0;

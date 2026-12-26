@@ -42,25 +42,13 @@ static StdSweepPlan stdSweepPlan(User_options &u, size_t const n)
     for (int d = 0; d < 3; ++d) side[d] = double( u.boxCoordinates.coords[2*d+1] ) - double( u.boxCoordinates.coords[2*d] );
     double const spacing = double( u.gridSize[0] ) * std::cbrt( side[1] / side[0] * ( side[2] / side[0] ) / double( std::max<size_t>( n, 1 ) ) );
     P.plane = plane * 8. * ( gradient ? 13. : a.velocity or a.scalar ? 4. : 1. );
-    /* The planes that wait: about 85 mean spacings of them when no thread ever waits, 50 when the box's slabs (26 spacings) are made one
-       after the other, at some 15% more time. A task of half the particles takes about half the memory, with more of its surroundings
-       made twice. Of what the budget holds the fastest; where it holds nothing, the least there is. */
-    double const nx = double( u.gridSize[0] ), all = std::min( nx, 85. * spacing + 10. ) * P.plane, least = std::min( nx, 50. * spacing + 12. ) * P.plane;
-    struct { size_t points; double bytes, speed; } const kinds[3] = { { 200000, 350e6, 1. }, { 100000, 190e6, .97 }, { 50000, 105e6, .93 } };
-    double best = 0.;
-    for (auto const &k : kinds)
-        for (int t = most; t >= 1; --t)
-        {
-            double const tasks = k.bytes * double( t ), left = P.budget - P.particles - P.grids - tasks, speed = double( t ) * k.speed * ( left < all ? .85 : 1. );
-            if ( left < least or speed <= best ) continue;
-            best = speed;
-            P.threads = t; P.taskPoints = k.points; P.tasks = tasks; P.planes = std::min( left, all );
-        }
-    if ( best == 0. and Env::integer( "LAMINA_STD_SWEEP", -1 ) == 1 )
+    stdSweep::Share const s = stdSweep::share( P.budget - P.particles - P.grids, double( u.gridSize[0] ), spacing, P.plane, most );
+    P.threads = s.threads; P.taskPoints = s.taskPoints; P.tasks = s.tasks; P.planes = s.planes;
+    if ( not s.fits and Env::integer( "LAMINA_STD_SWEEP", -1 ) == 1 )
     {
-        P.threads = most; P.taskPoints = kinds[0].points; P.tasks = kinds[0].bytes * double( most ); P.planes = all;
+        P.threads = most; P.taskPoints = stdSweep::taskKinds[0].points; P.tasks = stdSweep::taskKinds[0].bytes * double( most );
+        P.planes = std::min( double( u.gridSize[0] ), 85. * spacing + 10. ) * P.plane;
     }
-    else if ( best == 0. ) { P.threads = 1; P.taskPoints = kinds[2].points; P.tasks = kinds[2].bytes; P.planes = least; }
     return P;
 }
 

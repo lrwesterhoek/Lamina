@@ -444,7 +444,7 @@
   "  | ",
   "  | Commands:",
   "  | mkdir -p <TMP>/queue-zoom",
-  "  | ./lamina zoom <TMP>/queue-done --halo 2 --number 50 --refine 2 --snapshot 0 --redshifts 0 --out <TMP>/queue-zoom 2>&1 | tee <TMP>/queue-zoom/zoom.runlog",
+  "  | ./lamina zoom <TMP>/queue-done --halo 2 --number 50 --refine 2 --snapshot 0 --redshifts 0 --out <TMP>/queue-zoom 2>&1 | tee <TMP>/queue-zoom/zoom.runlog &&",
   "  | '<PYTHON>' python/plot/plot_zoom.py <TMP>/queue-zoom --map",
   "Twin of TNG100, 32³ particles",
   "  | State: waiting",

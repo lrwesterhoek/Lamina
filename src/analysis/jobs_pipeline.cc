@@ -308,6 +308,7 @@ PipelineSpec PipelineSpec::from_dict(const json::object& d) {
     boolean("brick_grids", s.brick_grids);
     boolean("mean_field_grids", s.mean_field_grids);
     str("mean_field_extra", s.mean_field_extra);
+    str("tng_fields", s.tng_fields);
     str("stream_twins", s.stream_twins);
     str("density_weighted", s.density_weighted);
     boolean("start_over", s.start_over);
@@ -389,6 +390,7 @@ json::object PipelineSpec::to_dict() const {
     if (!brick_grids) d["brick_grids"] = false;
     if (!mean_field_grids) d["mean_field_grids"] = false;
     if (!mean_field_extra.empty()) d["mean_field_extra"] = mean_field_extra;   // (written only when set)
+    if (!tng_fields.empty()) d["tng_fields"] = tng_fields;                     // (written only when set)
     if (!stream_twins.empty()) d["stream_twins"] = stream_twins;               // (written only when set)
     if (!density_weighted.empty()) d["density_weighted"] = density_weighted;   // (written only when set)
     d["start_over"] = start_over;
@@ -417,7 +419,8 @@ json::object PipelineSpec::to_dict() const {
 std::string PipelineSpec::memory_key() const {
     std::vector<std::string> ignore = {"sims",         "snapshots", "own_snapshots", "maps", "nu", "force",  "plan_only", "adaptive",  "plan",
                                        "plan_key",     "plan_nu", "figures_root", "center", "thickness",
-                                       "start_over",   "tess_folder", "brick_grids", "mean_field_grids", "mean_field_extra"};
+                                       "start_over",   "tess_folder", "brick_grids", "mean_field_grids", "mean_field_extra",
+                                       "tng_fields"};
     for (const char* k : kPipelineRenderKeys) ignore.push_back(k);
     return memory_key_of(*this, ignore);
 }
@@ -731,6 +734,7 @@ Problems PipelineSpec::problems() const {
                     if (std::find(c.todo.begin(), c.todo.end(), snap) == c.todo.end()) set_aside[sim].insert(snap);
             }
         for (auto& p : initial_position_problems(sp, c.todo)) out.push_back(p);
+        for (auto& p : tng_problems(*this, sp, c.todo, sims.size() > 1)) out.push_back(p);
     }
     if (!empty.empty())
         out.emplace_back("warning", "No merged snapshots: " + joined(empty, ", ") + (empty.size() > 1 ? " are" : " is") + " left out");

@@ -130,6 +130,8 @@ json::array contours_json(const std::vector<ContourLayer>& layers, const std::ve
 // the labels' text in the colour bar's units (Luuk's choice 30): on a log map the level's log10, not 10^level
 json::array labels_json(const std::vector<ContourLabel>& labels, const Frame& f, bool log = false);
 json::object arrows_json(const ArrowLayer& a, const Frame& f);
+// a map's vectors (painted arrows): each one's place, extent and colour, their shafts' width, the part they are cut to
+json::object vectors_json(const ArrowLayer& a, const Frame& f);
 json::object voids_json(const VoidLayer& v, const Frame& f);
 json::array critical_json(const CritLayer& c, const Frame& f);
 json::object flow_json(const FlowLayer& fl, const Frame& f);    // the flow layer is in fractions of the picture

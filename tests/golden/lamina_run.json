@@ -107,6 +107,10 @@
   0,
   "Starting DTFE processing...\nData folder: <TMP>/data root (x)/HASIC\nGrid size: 16   Fields: density_a velocity_a gradient_a divergence_a shear_a vorticity_a   Output prefix: output\nCell averages: exact\n'_a' interpolation: the program's pick\nRun mode: the program's default\n\nProcessing snapshot 099...\n  Running DTFE on <TMP>/data root (x)/HASIC/snapdir_099/combined_099.hdf5...\n  DRY RUN -- would run:\n    ./DTFE    <TMP>/data\\ root\\ \\(x\\)/HASIC/snapdir_099/combined_099.hdf5    <TMP>/data\\ root\\ \\(x\\)/HASIC/snapdir_099/output    --grid    16    --padding    15    --periodic    --field    density_a    velocity_a    gradient_a    divergence_a    shear_a    vorticity_a    --tessellation-cache    <TMP>/tess\\ cache    --exact\n  input:   <TMP>/data root (x)/HASIC/snapdir_099/combined_099.hdf5 (exists)\n  outputs: <TMP>/data root (x)/HASIC/snapdir_099/output.* and the run log <TMP>/data root (x)/HASIC/snapdir_099/output.runlog\n\nDRY RUN: 1 snapshot(s) planned, 0 skipped for missing inputs; nothing was run.\n"
  ],
+ "dtfe: TNG_FIELDS": [
+  0,
+  "Starting DTFE processing...\nData folder: <TMP>/data root (x)/HASIC\nGrid size: 16   Fields: density_a velocity_a gradient_a divergence_a shear_a vorticity_a   Output prefix: output\nCell averages: exact\n'_a' interpolation: the program's pick\nRun mode: the program's default\n\nProcessing snapshot 099...\n  Running DTFE on <TMP>/data root (x)/HASIC/snapdir_099/combined_099.hdf5...\n  DRY RUN -- would run:\n    ./DTFE    <TMP>/data\\ root\\ \\(x\\)/HASIC/snapdir_099/combined_099.hdf5    <TMP>/data\\ root\\ \\(x\\)/HASIC/snapdir_099/output    --grid    16    --padding    15    --periodic    --field    density_a    velocity_a    gradient_a    divergence_a    shear_a    vorticity_a    --exact\n  input:   <TMP>/data root (x)/HASIC/snapdir_099/combined_099.hdf5 (exists)\n  outputs: <TMP>/data root (x)/HASIC/snapdir_099/output.* and the run log <TMP>/data root (x)/HASIC/snapdir_099/output.runlog\n\nDRY RUN: 1 snapshot(s) planned, 0 skipped for missing inputs; nothing was run.\n"
+ ],
  "dtfe: a SCALAR_DATASET with a slash": [
   2,
   "Error: SCALAR_DATASET must be the NAME of a per-particle dataset, e.g. Potential (got 'a/b').\n"
@@ -182,6 +186,10 @@
  "dtfe: an unknown MEAN_FIELD_EXTRA refused": [
   2,
   "Error: unknown MEAN_FIELD_EXTRA 'tweb' (one of potential, qcriterion, helicity, helmholtz, tidal, acceleration, velocity_linear, momentum, density_gradient, or all)\n"
+ ],
+ "dtfe: an unknown TNG_FIELDS refused": [
+  2,
+  "Error: TNG_FIELDS: unknown field 'gas' (one of tng_potential, tng_dispersion, gas_density, gas_temperature, gas_metallicity, gas_magnetic, or all)\n"
  ],
  "dtfe: an unknown letter": [
   1,
@@ -399,6 +407,10 @@
   0,
   "Starting PS-DTFE processing...\nData folder: <TMP>/data root (x)/HASIC\nGrid size: 16   Partition: [auto]   Fields: density_a velocity_a gradient_a divergence_a shear_a vorticity_a\nCell averages: exact\nDeposit: the program's pick   caustics: 1   face gradient: default   prefix: ps_output\nRun mode: the program's default\n\nProcessing snapshot 099...\n  Running PS-DTFE on <TMP>/data root (x)/HASIC/snapdir_099/combined_099.hdf5...\n  DRY RUN -- would run:\n    ./PS-DTFE    <TMP>/data\\ root\\ \\(x\\)/HASIC/snapdir_099/combined_099.hdf5    <TMP>/data\\ root\\ \\(x\\)/HASIC/snapdir_099/ps_output    --grid    16    --padding    50    --periodic    --ps-merge    index-order    --input-format    105    --mpc-unit    1000    --field    density_a    velocity_a    gradient_a    divergence_a    shear_a    vorticity_a    --exact    --ps-vertex-mass    --ps-no-stream-average    --ps-caustics    --tessellation-cache    <TMP>/tess\\ cache    --ps-lagrangian-input    <TMP>/data\\ root\\ \\(x\\)/HASIC/combined_ics.hdf5\n  input:   <TMP>/data root (x)/HASIC/snapdir_099/combined_099.hdf5 (exists)\n  outputs: <TMP>/data root (x)/HASIC/snapdir_099/ps_output.* and the run log <TMP>/data root (x)/HASIC/snapdir_099/ps_output.runlog\n\nDRY RUN: 1 snapshot(s) planned, 0 skipped for missing inputs; nothing was run.\n"
  ],
+ "ps: TNG_FIELDS": [
+  0,
+  "Starting PS-DTFE processing...\nData folder: <TMP>/data root (x)/HASIC\nGrid size: 16   Partition: [auto]   Fields: density_a velocity_a gradient_a divergence_a shear_a vorticity_a\nCell averages: exact\nDeposit: the program's pick   caustics: 1   face gradient: default   prefix: ps_output\nRun mode: the program's default\n\nProcessing snapshot 099...\n  Running PS-DTFE on <TMP>/data root (x)/HASIC/snapdir_099/combined_099.hdf5...\n  DRY RUN -- would run:\n    ./PS-DTFE    <TMP>/data\\ root\\ \\(x\\)/HASIC/snapdir_099/combined_099.hdf5    <TMP>/data\\ root\\ \\(x\\)/HASIC/snapdir_099/ps_output    --grid    16    --padding    50    --periodic    --ps-merge    index-order    --input-format    105    --mpc-unit    1000    --field    density_a    velocity_a    gradient_a    divergence_a    shear_a    vorticity_a    --exact    --ps-vertex-mass    --ps-no-stream-average    --ps-caustics    --ps-lagrangian-input    <TMP>/data\\ root\\ \\(x\\)/HASIC/combined_ics.hdf5\n  input:   <TMP>/data root (x)/HASIC/snapdir_099/combined_099.hdf5 (exists)\n  outputs: <TMP>/data root (x)/HASIC/snapdir_099/ps_output.* and the run log <TMP>/data root (x)/HASIC/snapdir_099/ps_output.runlog\n\nDRY RUN: 1 snapshot(s) planned, 0 skipped for missing inputs; nothing was run.\n"
+ ],
  "ps: a PS_LAGRANGIAN_INPUT that is not there": [
   1,
   "Starting PS-DTFE processing...\nData folder: <TMP>/data root (x)/HASIC\nGrid size: 16   Partition: [auto]   Fields: density_a velocity_a gradient_a divergence_a shear_a vorticity_a\nCell averages: exact\nDeposit: the program's pick   caustics: 1   face gradient: default   prefix: ps_output\nRun mode: the program's default\n\nProcessing snapshot 099...\n  Warning: snapshot 099 has no initial positions: no 'InitialCoordinates' in it, and no <TMP>/elsewhere.hdf5\n  Skipping snapshot 099\nDRY RUN: 0 snapshot(s) planned, 1 skipped for missing inputs; nothing was run.\nERROR: nothing to run (looked under '<TMP>/data root (x)/HASIC').\n"
@@ -482,6 +494,10 @@
  "ps: an unknown PS_STREAM_TWINS refused": [
   2,
   "Error: unknown PS_STREAM_TWINS 'curl' (divergence, gradient, shear, vorticity, or all or none)\n"
+ ],
+ "ps: an unknown TNG_FIELDS refused": [
+  2,
+  "Error: TNG_FIELDS: unknown field 'gas' (one of tng_potential, tng_dispersion, gas_density, gas_temperature, gas_metallicity, gas_magnetic, or all)\n"
  ],
  "ps: an unknown letter": [
   1,

@@ -10,6 +10,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <fstream>
+#include <filesystem>
 #include <map>
 #include <mutex>
 #include <set>
@@ -18,6 +19,7 @@
 #include "ascii.h"
 #include "proc.h"
 #include "tess_cache.h"
+#include "tng_columns.h"
 #include "util.h"
 #include "../env_knobs.h"
 #include "../memory_budget.h"
@@ -680,6 +682,23 @@ Problems run_option_problems(const JobSpec& s) {
     return out;
 }
 
+Problems tng_problems(const JobSpec& s, const std::string& sim_path, const std::vector<int64_t>& snapshots, bool several) {
+    const std::string sim = std::filesystem::path(sim_path).filename().generic_string();
+    const bool dark = sim.size() >= 5 && sim.compare(sim.size() - 5, 5, "-Dark") == 0;
+    std::vector<int64_t> lack;
+    for (const int64_t n : std::set<int64_t>(snapshots.begin(), snapshots.end())) {
+        const std::string folder = join(sim_path, "snapdir_" + snap3(n));
+        if (s.tng_fields.empty() || !is_dir(folder)) continue;
+        const std::vector<std::string> there = tng_columns_beside(folder);
+        bool all = true;
+        for (const TngField& f : tng_fields())
+            if (contains(words(s.tng_fields), std::string(f.name)) && !(dark && f.type == 0)) all = all && contains(there, std::string(f.name));
+        if (!all) lack.push_back(n);
+    }
+    if (lack.empty()) return {};
+    return {{"warning", "TNG's own fields: columns missing for " + snapshots_text(lack) + (several ? " of " + sim : "")}};
+}
+
 // the steps after a good run: the drivers' knobs
 Env after_run_env(const JobSpec& s) {
     Env env;
@@ -688,6 +707,7 @@ Env after_run_env(const JobSpec& s) {
     if (!s.brick_grids) env.set("BRICK_GRIDS", "0");                           // (on: the drivers' default)
     if (!s.mean_field_grids) env.set("MEAN_FIELD_GRIDS", "0");                 // (on: the drivers' default)
     if (!s.mean_field_extra.empty()) env.set("MEAN_FIELD_EXTRA", s.mean_field_extra);
+    if (!s.tng_fields.empty()) env.set("TNG_FIELDS", s.tng_fields);
     return env;
 }
 
@@ -899,7 +919,8 @@ json::object Step::to_json() const {
 
 std::string script_text(const std::vector<Step>& steps) {
     std::string out;
-    for (size_t k = 0; k < steps.size(); k++) out += (k ? "\n" : "") + steps[k].line();
+    for (size_t k = 0; k < steps.size(); k++)               // (a step that waits for the one before it: only where that one succeeds)
+        out += (k ? !steps[k].after.empty() && steps[k].after == steps[k - 1].label ? " &&\n" : "\n" : "") + steps[k].line();
     return out;
 }
 
@@ -911,11 +932,12 @@ Step cluster_step(const Step& st) {
         if (c.argv[i] == "--run-mode") c.argv[i + 1] = "performance";
     return c;
 }
-std::string export_line(const Step& st) {
-    if (st.tee.empty()) return st.line() + " || failed=$((failed + 1))";
+// 'mark': what a failure sets too (Step::after of a later step)
+std::string export_line(const Step& st, const std::string& mark) {
+    if (st.tee.empty()) return st.line() + (mark.empty() ? " || failed=$((failed + 1))" : " || { failed=$((failed + 1)); " + mark + "; }");
     const std::string log = q(st.tee), part = q(st.tee + ".partial"), failed = q(st.tee + ".failed");
     return "if " + piped(st, st.tee + ".partial") + "; then\n    mv -f " + part + " " + log +
-           " && rm -f " + failed + "\nelse\n    mv -f " + part + " " + failed + "; failed=$((failed + 1))\nfi";
+           " && rm -f " + failed + "\nelse\n    mv -f " + part + " " + failed + "; failed=$((failed + 1))" + (mark.empty() ? "" : "; " + mark) + "\nfi";
 }
 }  // namespace
 
@@ -972,9 +994,23 @@ std::string export_script(const std::vector<Step>& steps_in, const std::string& 
     }
     lines.push_back("set -o pipefail");
     lines.push_back("failed=0");
+    // (as the app runs them: a step whose Step::after failed is left out, and counts as failed)
+    std::map<std::string, std::string> marks;
+    for (const auto& st : steps)
+        if (!st.after.empty()) marks.emplace(st.after, "failed_" + std::to_string(marks.size() + 1));
     for (const auto& st : steps) {
+        const auto own = marks.find(st.label);
+        const std::string mark = own == marks.end() ? "" : own->second + "=1";
+        const bool waits = std::any_of(steps.begin(), steps.end(), [&](const Step& s) { return !st.after.empty() && s.label == st.after; });
         lines.push_back("# " + st.label);
-        lines.push_back(export_line(st));
+        if (waits) {
+            lines.push_back("if [ -n \"${" + marks.at(st.after) + ":-}\" ]; then");
+            lines.push_back("    echo " + q("skipped: " + st.label + ": '" + st.after + "' failed") + " >&2; failed=$((failed + 1))" +
+                            (mark.empty() ? "" : "; " + mark));
+            lines.push_back("else");
+        }
+        lines.push_back(export_line(st, mark));
+        if (waits) lines.push_back("fi");
     }
     lines.push_back("[ \"$failed\" -eq 0 ] || echo \"$failed step(s) failed\" >&2");
     lines.push_back("exit \"$failed\"");
@@ -1377,6 +1413,7 @@ RunSpec RunSpec::from_dict(const json::object& d) {
     boolean("brick_grids", s.brick_grids);
     boolean("mean_field_grids", s.mean_field_grids);
     str("mean_field_extra", s.mean_field_extra);
+    str("tng_fields", s.tng_fields);
     str("stream_twins", s.stream_twins);
     str("density_weighted", s.density_weighted);
     boolean("start_over", s.start_over);
@@ -1415,6 +1452,7 @@ json::object RunSpec::to_dict() const {
     if (!brick_grids) d["brick_grids"] = false;   // (written only when off)
     if (!mean_field_grids) d["mean_field_grids"] = false;
     if (!mean_field_extra.empty()) d["mean_field_extra"] = mean_field_extra;   // (written only when set)
+    if (!tng_fields.empty()) d["tng_fields"] = tng_fields;                     // (written only when set)
     if (!stream_twins.empty()) d["stream_twins"] = stream_twins;               // (written only when set)
     if (!density_weighted.empty()) d["density_weighted"] = density_weighted;   // (written only when set)
     d["start_over"] = start_over;
@@ -1447,7 +1485,8 @@ std::string memory_key_of(const JobSpec& s, const std::vector<std::string>& igno
 }
 
 std::string RunSpec::memory_key() const {
-    return memory_key_of(*this, {"snapshots", "tess_cache", "tess_folder", "brick_grids", "mean_field_grids", "mean_field_extra", "start_over", "plan_only"});
+    return memory_key_of(*this, {"snapshots", "tess_cache", "tess_folder", "brick_grids", "mean_field_grids", "mean_field_extra", "tng_fields", "start_over",
+                                 "plan_only"});
 }
 
 std::vector<std::string> JobSpec::run_fields() const {
@@ -1500,6 +1539,7 @@ Problems RunSpec::problems() const {
     } else if (!slice_plane.empty() && !is_file(slice_plane)) {
         out.emplace_back("error", "Hi-res slice not found: " + slice_plane);
     }
+    add(tng_problems(*this, sim_path(), snapshots));
     return out;
 }
 

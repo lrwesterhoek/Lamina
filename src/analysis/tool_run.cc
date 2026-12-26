@@ -67,6 +67,7 @@ extern char** environ;   // (Windows: the C runtime's, a macro)
 #include "jobs.h"
 #include "manifest.h"
 #include "run_times.h"
+#include "tng_columns.h"
 #include "../split_log.h"
 #include "runlog.h"
 #include "explore_zoom.h"
@@ -542,7 +543,7 @@ struct Driver {
     // the drivers'
     std::string PARTITION, MAX_CONCURRENT, SUBSAMPLES, THREADS, SCRATCH_DIR, SAMPLE_POINTS, PTS_VEL_GRAD, GPU_SHARE,
         PARTICLE_STORE, PS_MERGE, LAMINA_RESUME, AUTO_TUNE_REPORT, PS_VERTEX_MASS, PS_CAUSTICS, PS_CAUSTIC_CUSPS, PS_MASS_FLUX,
-        PS_STREAM_AVERAGE, PS_STREAM_TWINS, PS_DENSITY_WEIGHTED, MEAN_FIELD_GRIDS, MEAN_FIELD_EXTRA, COARSE_GRIDS, BRICK_GRIDS, VOIDS, KEEP_TESSELLATION, TESSELLATION_FOLDER, TESSELLATION_CACHE, caller_exact, LAMINA_EXACT_AVERAGE, FACE_GRADIENT,
+        PS_STREAM_AVERAGE, PS_STREAM_TWINS, PS_DENSITY_WEIGHTED, MEAN_FIELD_GRIDS, MEAN_FIELD_EXTRA, TNG_FIELDS, COARSE_GRIDS, BRICK_GRIDS, VOIDS, KEEP_TESSELLATION, TESSELLATION_FOLDER, TESSELLATION_CACHE, caller_exact, LAMINA_EXACT_AVERAGE, FACE_GRADIENT,
         DATA_DIR, PARALLEL_TRIANGULATION, PS_LAGRANGIAN_PADDING, PS_ELEMENTS, PS_SMOOTH_SITES, PS_STARTS_AS_GIVEN, OUTPUT_PREFIX, DRY_RUN, FIELDS, SCALAR_DATASET,
         LAMINA_PRECISION, PS_LAGRANGIAN_INPUT, BIN, DTFE_GPU, OMP, FORCE;
     std::string MPC_UNIT = "1000";
@@ -615,7 +616,7 @@ struct Driver {
                 static const std::pair<const char*, const char*> table[] = {
                     {"--sim", "s"}, {"--sim-dir", "d"}, {"--grid", "g"}, {"--gpu", "m"}, {"--exact", "e"},
                     {"--sampled", "S"}, {"--subsamples", "n"}, {"--help", "h"}, {"--run-mode", "R"},
-                    {"--groupcats", "c"}, {"--trees", "t"}, {"--ics", "i"}, {"--api-key", "k"}};
+                    {"--groupcats", "c"}, {"--trees", "t"}, {"--ics", "i"}, {"--tng-fields", "f"}, {"--api-key", "k"}};
                 for (const auto& [n, l] : table)
                     if (name == n) letter = l;
                 if (spec.find(letter) == std::string::npos) letter.clear();
@@ -1284,6 +1285,7 @@ struct Driver {
         AfterSteps after;
         if (ps) after.meanfield = mean_field_wanted(words(FIELDS));
         after.meanfield_extra = MEAN_FIELD_EXTRA;
+        after.tng_fields = tng_fields_of(TNG_FIELDS);
         after.coarse = ps && integer_ge(GRID_SIZE, 512);
         after.bricks = after.bricks_all = integer_ge(GRID_SIZE, 512);
         after.tessellation = true;
@@ -1419,6 +1421,15 @@ struct Driver {
             }
         }
     }
+    // tng_fields_check: TNG_FIELDS's words are fields of lamina tng-fields, or 'all'
+    void tng_fields_check() const {
+        try {
+            (void)tng_fields_of(TNG_FIELDS);
+        } catch (const std::exception& e) {
+            err(std::string("Error: TNG_FIELDS: ") + e.what());
+            throw Stop{2};
+        }
+    }
     // exact_extras_resolve (both drivers, after FIELDS): the MEAN_FIELD_EXTRA fields the run can deposit exactly itself,
     // 'momentum_a' and 'densityGradient_a', join FIELDS with '--exact-extras-cpu-only': the program makes them where its
     // exact CPU deposit runs and leaves them out (a note) where the deposit runs on the GPU or cannot make them (sampled;
@@ -1448,12 +1459,13 @@ struct Driver {
     }
     // the after-steps a good run takes (the disk preflight counts their files): PS-DTFE's mean-field grids
     // (MEAN_FIELD_GRIDS, MEAN_FIELD_EXTRA) and coarse copies (COARSE_GRIDS, a grid of 512 and up); standard DTFE's
-    // optional mean-field fields. None without ./lamina (the steps then only say so).
+    // optional mean-field fields; TNG's own fields (TNG_FIELDS). None without ./lamina (the steps then only say so).
     AfterSteps ps_after_steps() const {
         AfterSteps a;
         if (!is_exec(repo + "/lamina")) return a;
         if (MEAN_FIELD_GRIDS == "1") a.meanfield = mean_field_wanted(words(FIELDS));
         a.meanfield_extra = MEAN_FIELD_EXTRA;
+        a.tng_fields = tng_fields_of(TNG_FIELDS);
         a.coarse = COARSE_GRIDS == "1" && integer_ge(GRID_SIZE, 512);
         return a;
     }
@@ -1461,6 +1473,7 @@ struct Driver {
         AfterSteps a;
         if (!is_exec(repo + "/lamina")) return a;
         a.meanfield_extra = MEAN_FIELD_EXTRA;
+        a.tng_fields = tng_fields_of(TNG_FIELDS);
         return a;
     }
     // mean_field_grids (both drivers): after a run, './lamina meanfield <root>' for the velocity derivatives FIELDS
@@ -1480,6 +1493,36 @@ struct Driver {
         std::vector<std::string> cmd{lam, "meanfield"};
         cmd.insert(cmd.end(), a.begin(), a.end());
         if (wait_rc(spawn(cmd, -1)) != 0) out("  WARNING: the mean-field grids were not written");
+    }
+    // tng_command: './lamina tng-fields <root>' for the fields that TNG_FIELDS names ({}: none). All of them: those whose
+    // columns are there; a -Dark simulation is not asked for gas, which would keep it from the others
+    std::vector<std::string> tng_command(const std::string& root) const {
+        const std::vector<std::string> asked = tng_fields_of(TNG_FIELDS);
+        if (asked.empty()) return {};
+        std::vector<std::string> cmd{repo + "/lamina", "tng-fields", root};
+        if (asked.size() == tng_fields().size()) return cmd;
+        const std::string sim = std::filesystem::path(dir_name(dir_name(root))).filename().generic_string();
+        std::string named;
+        bool gas = false;
+        for (const TngField& f : tng_fields()) {
+            if (std::find(asked.begin(), asked.end(), f.name) == asked.end()) continue;
+            if (f.type == 0 && ends_with(sim, "-Dark")) gas = true;
+            else named += (named.empty() ? "" : ",") + std::string(f.name);
+        }
+        if (gas) out("  Note: " + sim + " has no gas");
+        if (named.empty()) return {};
+        cmd.insert(cmd.end(), {"--fields", named});
+        return cmd;
+    }
+    // tng_grids (both drivers): TNG's own fields after a run, from the columns beside the snapshot
+    void tng_grids(const std::string& root) const {
+        const std::vector<std::string> cmd = tng_command(root);
+        if (cmd.empty()) return;
+        if (!is_exec(cmd[0])) {
+            out("  Note: none of TNG's own fields: lamina is not built");
+            return;
+        }
+        if (wait_rc(spawn(cmd, -1)) != 0) out("  WARNING: not all of TNG's own fields were written (see the log)");
     }
     // void_catalogue: './lamina voids <root>' after a run that wrote the density
     void void_catalogue(const std::string& root) const {
@@ -1632,13 +1675,15 @@ struct Driver {
         if (wait_rc(spawn(cmd, -1)) != 0)
             out("  WARNING: the fast-read copies were not written");
     }
-    // the steps after a good PS-DTFE run, in order: the mean-field grids (MEAN_FIELD_GRIDS, MEAN_FIELD_EXTRA), the coarse
-    // copies Explore previews (COARSE_GRIDS, a grid of 512 and up), the fast-read copies (BRICK_GRIDS, 512 and up), the
-    // void catalogue and the kept tessellation. Each makes only what is not up to date, so they also run after a
-    // snapshot that was up to date ('timed': after a run, so all of them are made: run_times.h keeps their time).
+    // the steps after a good PS-DTFE run, in order: the mean-field grids (MEAN_FIELD_GRIDS, MEAN_FIELD_EXTRA), TNG's own
+    // fields (TNG_FIELDS), the coarse copies Explore previews (COARSE_GRIDS, a grid of 512 and up), the fast-read copies
+    // (BRICK_GRIDS, 512 and up), the void catalogue and the kept tessellation. Each makes only what is not up to date, so
+    // they also run after a snapshot that was up to date ('timed': after a run, so all of them are made: run_times.h keeps
+    // their time).
     void ps_after(const std::string& root, bool timed = false) const {
         const auto t0 = std::chrono::steady_clock::now();
         mean_field_grids(root, MEAN_FIELD_GRIDS == "1");
+        tng_grids(root);
         if (COARSE_GRIDS == "1" && integer_ge(GRID_SIZE, 512)) {
             const std::string lam = repo + "/lamina";
             if (is_exec(lam)) {
@@ -1653,7 +1698,7 @@ struct Driver {
         const bool large = integer_ge(GRID_SIZE, 512);
         if (timed)
             keep_time("ps: " + times::steps_after(MEAN_FIELD_GRIDS == "1", MEAN_FIELD_EXTRA, COARSE_GRIDS == "1" && large,
-                                                  large ? BRICK_GRIDS : "0", VOIDS == "1"), t0);
+                                                  large ? BRICK_GRIDS : "0", VOIDS == "1", TNG_FIELDS), t0);
         if (!smooth_sheet()) keep_tessellation(root);
         else if (KEEP_TESSELLATION == "1") sheet_kept(root);
     }
@@ -1664,15 +1709,16 @@ struct Driver {
         t.seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count(), t.peak_gb = times::own_peak_gb(true);
         times::record(t);
     }
-    // the same after a good standard DTFE run: its optional mean-field fields, the fast-read copies, the void catalogue,
-    // the tessellation
+    // the same after a good standard DTFE run: its optional mean-field fields, TNG's own fields, the fast-read copies, the
+    // void catalogue, the tessellation
     void dtfe_after(const std::string& root, bool timed = false) const {
         const auto t0 = std::chrono::steady_clock::now();
         mean_field_grids(root, false);
+        tng_grids(root);
         fast_read_copies(root);
         void_catalogue(root);
         if (timed)
-            keep_time("dtfe: " + times::steps_after(false, MEAN_FIELD_EXTRA, false, integer_ge(GRID_SIZE, 512) ? BRICK_GRIDS : "0", VOIDS == "1"), t0);
+            keep_time("dtfe: " + times::steps_after(false, MEAN_FIELD_EXTRA, false, integer_ge(GRID_SIZE, 512) ? BRICK_GRIDS : "0", VOIDS == "1", TNG_FIELDS), t0);
         keep_tessellation(root);
     }
     // snapshot_outcome: the wall time and the snapshot's line; true when it was processed
@@ -1717,6 +1763,7 @@ struct Driver {
         PS_DENSITY_WEIGHTED = envd("PS_DENSITY_WEIGHTED", "none");
         MEAN_FIELD_GRIDS = envd("MEAN_FIELD_GRIDS", "1");
         MEAN_FIELD_EXTRA = env("MEAN_FIELD_EXTRA");
+        TNG_FIELDS = env("TNG_FIELDS");
         COARSE_GRIDS = envd("COARSE_GRIDS", "1");
         BRICK_GRIDS = envd("BRICK_GRIDS", "1");
         VOIDS = envd("VOIDS", "1");
@@ -1744,6 +1791,7 @@ struct Driver {
             knob_bool(*k);
         auto_tune_report_check();
         mean_field_extra_check();
+        tng_fields_check();
         stream_twins_check();
         density_weighted_check();
         brick_grids_check();
@@ -2016,6 +2064,7 @@ struct Driver {
         }
         SCALAR_DATASET = env("SCALAR_DATASET");
         MEAN_FIELD_EXTRA = env("MEAN_FIELD_EXTRA");
+        TNG_FIELDS = env("TNG_FIELDS");
         BRICK_GRIDS = envd("BRICK_GRIDS", "1");
         VOIDS = envd("VOIDS", "1");
         KEEP_TESSELLATION = envd("KEEP_TESSELLATION", "0");
@@ -2026,6 +2075,7 @@ struct Driver {
             knob_bool(*k);
         auto_tune_report_check();
         mean_field_extra_check();
+        tng_fields_check();
         brick_grids_check();
 
         help_version(args.empty() ? "" : args[0]);
@@ -2737,6 +2787,8 @@ struct Pipeline {
         d.LAMINA_EXACT_AVERAGE = env("LAMINA_EXACT_AVERAGE");
         d.SUBSAMPLES = env("SUBSAMPLES");
         d.average_resolve("");
+        d.TNG_FIELDS = env("TNG_FIELDS");
+        d.tng_fields_check();
         if (smooth && NU != "0") {
             err("Error: PS_ELEMENTS=smooth makes no image planes (points are evaluated on the particles' tetrahedra): "
                 "set NU=0 for its grids alone.");
@@ -2972,6 +3024,12 @@ struct Pipeline {
             } else {
                 say("-- " + sim + ": all snapshots up to date");
             }
+            // (the drivers make them for the snapshots computed)
+            for (long long n : snaps) {
+                if (std::find(compute.begin(), compute.end(), std::to_string(n)) != compute.end()) continue;
+                const auto tng = d.tng_command(simdir + "/snapdir_" + pad3(n) + "/" + PREFIX);
+                if (!tng.empty() && run(tng) != 0) say("  WARNING: not all of TNG's own fields were written (see the log)");
+            }
         }
 
         say("");
@@ -3082,6 +3140,7 @@ int run_after(const std::string& repo, const std::vector<std::string>& a) {
     d.FIELDS = env("FIELDS");
     d.MEAN_FIELD_GRIDS = envd("MEAN_FIELD_GRIDS", "1");
     d.MEAN_FIELD_EXTRA = env("MEAN_FIELD_EXTRA");
+    d.TNG_FIELDS = env("TNG_FIELDS");
     d.COARSE_GRIDS = envd("COARSE_GRIDS", "1");
     d.BRICK_GRIDS = envd("BRICK_GRIDS", "1");
     d.VOIDS = envd("VOIDS", "1");
@@ -3090,6 +3149,7 @@ int run_after(const std::string& repo, const std::vector<std::string>& a) {
     for (std::string* k : {&d.MEAN_FIELD_GRIDS, &d.COARSE_GRIDS, &d.VOIDS, &d.KEEP_TESSELLATION}) knob_bool(*k);
     try {
         d.mean_field_extra_check();
+        d.tng_fields_check();
         d.brick_grids_check();
         const bool timed = integer_ge(d.GRID_SIZE, 1);
         describe_own_run(a[1]);
@@ -3207,7 +3267,11 @@ int run_run(int argc, char** argv) {
         sa.sa_handler = pipeline_on_int;
         sigemptyset(&sa.sa_mask);
         sigaction(SIGINT, &sa, nullptr);
-        return p.main(rest);
+        try {
+            return p.main(rest);
+        } catch (const Stop& s) {
+            return s.code;
+        }
     }
     int rc;
     try {

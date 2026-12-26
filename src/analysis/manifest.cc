@@ -11,7 +11,7 @@ namespace lamina {
 
 namespace {
 
-const char* const kSections[] = {"run", "meanfield", "coarse", "bricks"};   // the order they are written in
+const char* const kSections[] = {"run", "meanfield", "tng_fields", "coarse", "bricks"};   // the order they are written in
 
 // The folder's lock, held while the manifest is read, changed and written. Where the file system has no locks
 // (some network shares), the write goes ahead without one: still whole, by the rename.

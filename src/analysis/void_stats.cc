@@ -125,6 +125,17 @@ void nanmean_rows(const std::vector<double>& a, size_t nb, const std::vector<int
     }
 }
 
+// numpy's nanmedian over axis 0 of those rows.
+void nanmedian_rows(const std::vector<double>& a, size_t nb, const std::vector<int64_t>& rows, double* out) {
+    std::vector<double> v;
+    for (size_t j = 0; j < nb; j++) {
+        v.clear();
+        for (int64_t r : rows)
+            if (const double x = a[size_t(r) * nb + j]; !std::isnan(x)) v.push_back(x);
+        out[j] = np_median(v);
+    }
+}
+
 // 3 x^-3 (inner + integral) for the shells: the integral of d x'^2 from the first shell on a fine grid
 // (classify.enclosed_contrast's arithmetic).
 std::vector<double> enclosed_of_delta(const std::vector<double>& x, const std::vector<double>& d) {
@@ -262,6 +273,28 @@ Profiles profile_grids(const ProfileGrids& g, const std::vector<std::array<doubl
     return out;
 }
 
+FieldProfile profile_field(const Grid<float>& g, const std::vector<std::array<double, 3>>& centres_frac,
+                           const std::vector<double>& radius_cells, const Profiles& at) {
+    const size_t rows = at.rows(), nb = at.bins.size();
+    FieldProfile out;
+    out.mean.assign(rows * nb, kNaN);
+    out.median.assign(rows * nb, kNaN);
+    const std::vector<double> dirs = shell_directions(at.m, 3);
+#pragma omp parallel
+    {
+        std::vector<double> buf;
+#pragma omp for schedule(dynamic)
+        for (int64_t t = 0; t < int64_t(rows); t++) {
+            const size_t i = size_t(at.index[size_t(t)]);
+            for (size_t j = 0; j < nb; j++) {
+                out.mean[size_t(t) * nb + j] = shell_mean(g, centres_frac[i].data(), at.bins[j] * radius_cells[i], dirs, buf);
+                out.median[size_t(t) * nb + j] = np_median(buf);        // (of the samples the mean left there)
+            }
+        }
+    }
+    return out;
+}
+
 std::vector<double> interior_single_fraction(const Grid<float>& single, const std::vector<Cell>& coords,
                                              const std::vector<double>& radius_cells, const std::vector<double>& xs) {
     const int64_t n = single.n0;
@@ -302,7 +335,8 @@ std::vector<double> interior_single_fraction(const Grid<float>& single, const st
 }
 
 Stack stack_profiles(const Profiles& p, const std::vector<double>& r, const std::vector<double>& edges, int n_boot,
-                     uint64_t seed, int min_count) {
+                     uint64_t seed, int min_count, bool median) {
+    const auto over_rows = median ? nanmedian_rows : nanmean_rows;
     Stack st;
     st.edges = edges;
     st.bins = p.bins;
@@ -312,7 +346,7 @@ Stack stack_profiles(const Profiles& p, const std::vector<double>& r, const std:
     st.count.assign(nbin, 0);
     struct F {
         const std::vector<double>* v;
-        StackField* out;
+        StackedField* out;
     };
     std::vector<F> fields;
     st.has_density = !p.density.empty() || p.rows() == 0;
@@ -335,7 +369,7 @@ Stack stack_profiles(const Profiles& p, const std::vector<double>& r, const std:
         st.count[i] = int64_t(sel.size());
         if (st.count[i] < min_count) continue;
         for (auto& f : fields) {
-            nanmean_rows(*f.v, nb, sel, &f.out->mean[i * nb]);
+            over_rows(*f.v, nb, sel, &f.out->mean[i * nb]);
             const int64_t n = int64_t(sel.size());
             if (n < 2) continue;                     // _band: NaN, no draws
             draws.clear();
@@ -344,7 +378,7 @@ Stack stack_profiles(const Profiles& p, const std::vector<double>& r, const std:
             std::vector<int64_t> rows(static_cast<size_t>(n));
             for (int b = 0; b < n_boot; b++) {
                 for (int64_t k = 0; k < n; k++) rows[size_t(k)] = sel[size_t(draws[size_t(b * n + k)])];
-                nanmean_rows(*f.v, nb, rows, &means[size_t(b) * nb]);
+                over_rows(*f.v, nb, rows, &means[size_t(b) * nb]);
             }
             std::vector<double> col(static_cast<size_t>(n_boot));
             for (size_t j = 0; j < nb; j++) {

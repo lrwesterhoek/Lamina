@@ -65,7 +65,7 @@ def t_rows_consistent():
     assert len(set(run)) == len(run) and len(set(after)) == len(after), "two rows share a file"
     assert not set(run) & set(after), "a run grid and a mean-field grid share a file"
     for r in rows:
-        assert r["group"] in ("grid", "aux", "mean", "extra") and r["coarse"] in ("mean", "or", "mass", ""), r
+        assert r["group"] in ("grid", "aux", "mean", "extra") and r["coarse"] in ("mean", "or", "mass", "gas-mass", ""), r
         assert 1 <= r["ncomp2d"] <= r["ncomp"] <= 9, r
         if r["velocity_exp"] is not None:
             assert "km/s" in r["unit"], f"{r['name']}: stored in u-units but no km/s in its unit"

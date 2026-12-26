@@ -4,11 +4,14 @@ app replaces: the same Data job (downloads and merges) worked out from the same 
     initial conditions are raw chunks, merged, half merged (a stopped merge's '.partial') or missing, with and
     without an API key: whether it may start, the download and merge steps and their order, the byte estimates, what
     is on disk, the snapshot list;
+  * TNG's own fields, which the launcher does not have: which snapshots' columns are fetched, with what else the job does and
+    what is on the disk; the script's lists of columns and of full snapshots are lamina's.
   * words: what the app says of these jobs, as in tests/golden/app/py_lamina_data_job_test.json (_app_golden.py).
 Usage:  python3 tests/py_lamina_data_job_test.py      (exit 0 = pass; needs ./lamina)"""
 import json
 import os
 import random
+import re
 import subprocess
 from pathlib import Path
 
@@ -143,11 +146,142 @@ def t_missing_only():
     assert asked == [False, True, True, True, False, True, False, True], asked
 
 
+FIELDS_ROOT = TMP / "fields root"
+SCRIPT = REPO / "scripts" / "download_snapshots.sh"
+
+
+def script_says(line):
+    """What a line of bash prints with the script's own FULL_SNAPSHOTS and column_query"""
+    text = SCRIPT.read_text("utf-8")
+    parts = re.search(r"^FULL_SNAPSHOTS=.*$", text, re.M)[0], re.search(r"^column_query\(\).*?^}$", text, re.M | re.S)[0]
+    return subprocess.run(["bash", "-uc", "\n".join([*parts, line])], capture_output=True, text=True, check=True).stdout.strip()
+
+
+def query(sim, n):
+    """{particle type: its columns} of the script's query for a snapshot"""
+    ask = script_says(f"column_query {sim} {n}")
+    return {{"gas": 0, "dm": 1}[part.split("=")[0]]: part.split("=")[1].split(",") for part in ask.split("&") if part}
+
+
+def snapshot(sim, n, place, columns, files=2, of=None):
+    """A snapshot's files with these columns {type: names}: its chunks in a folder of it, or its merged file"""
+    import h5py
+    import numpy as np
+    folder = FIELDS_ROOT / sim / f"snapdir_{n:03d}"
+    names = [folder / f"combined_{n:03d}.hdf5"] if place == "merged" else [folder / place / f"snap_{n:03d}.{k}.hdf5" for k in range(files)]
+    for p in names:
+        p.parent.mkdir(parents=True, exist_ok=True)
+        with h5py.File(p, "w") as h:
+            total = np.array([10 * len(names) if t in columns else 0 for t in range(6)], np.uint32)
+            h.create_group("Header").attrs.update({"NumFilesPerSnapshot": 1 if place == "merged" else of or files, "NumPart_Total": total,
+                                                   "Time": 1.0, "BoxSize": 1000.0, "HubbleParam": 0.7})
+            for t, cols in columns.items():
+                for c in cols:
+                    h[f"PartType{t}/{c}"] = np.zeros((10, 3) if c in ("Coordinates", "MagneticField") else 10, np.float32)
+    return names
+
+
+def fields_jobs(make=True):
+    """[(where the columns are, job, the snapshots whose columns it fetches)]; make: the files first"""
+    gas, dark = "TNG300-3", "TNG300-3-Dark"
+    only = {"data_root": str(FIELDS_ROOT), "tng_fields": True, "download_snapshots": False, "merge_snapshots": False}
+    both = {"data_root": str(FIELDS_ROOT), "tng_fields": True}
+    full, mini = query(gas, 99), query(gas, 5)
+    whole = {0: [*full[0], "ParticleIDs"], 1: ["Coordinates", "ParticleIDs", *full[1]]}
+    if make:
+        import shutil
+        shutil.rmtree(FIELDS_ROOT, ignore_errors=True)
+        for sim in (gas, dark):
+            (FIELDS_ROOT / sim).mkdir(parents=True)
+        snapshot(gas, 99, "merged", {1: ["Coordinates"]})                        # merged long ago, the gas gone with its chunks
+        snapshot(gas, 91, "columns", full), snapshot(gas, 5, "columns", mini)    # their columns, without particles
+        snapshot(gas, 84, ".", whole)                                            # whole chunks, not merged
+        snapshot(gas, 78, ".", whole), snapshot(gas, 78, "columns", full)
+        snapshot(gas, 72, "columns", full, files=1, of=4)                        # a stopped download of the columns
+        cut = snapshot(gas, 67, "columns", full)[-1]
+        cut.write_bytes(cut.read_bytes()[:-500])
+        snapshot(gas, 59, "merged", {1: ["Coordinates", *full[1]]}), snapshot(gas, 59, "gas", {0: full[0]})
+        snapshot(gas, 50, "columns", {**full, 0: [c for c in full[0] if c != "ElectronAbundance"]})
+        snapshot(dark, 99, "merged", {1: ["Coordinates", "Potential", "SubfindVelDisp"]})
+        snapshot(dark, 50, "merged", {1: ["Coordinates"]})
+        snapshot(dark, 33, ".", {1: ["Coordinates", "Potential", "SubfindVelDisp"]})
+    ends = {"delete_chunks": True}
+    return [
+        ("nothing there", {**only, "sim": gas, "snapshots": [4, 25]}, [4, 25]),
+        ("merged, without the columns", {**only, "sim": gas, "snapshots": [99]}, [99]),
+        ("their columns are there", {**only, "sim": gas, "snapshots": [5, 91]}, []),
+        ("a mini one, of which there is nothing", {**only, "sim": gas, "snapshots": [1, 5]}, [1]),
+        ("in whole chunks", {**only, "sim": gas, "snapshots": [84]}, []),
+        ("in whole chunks that are merged", {**both, "sim": gas, "snapshots": [84]}, []),
+        ("in whole chunks that go", {**both, **ends, "sim": gas, "snapshots": [84]}, [84]),
+        ("in chunks that go, and by themselves", {**both, **ends, "sim": gas, "snapshots": [78]}, []),
+        ("in the chunks this job downloads", {**both, "sim": gas, "snapshots": [17, 1]}, []),
+        ("in downloaded chunks that go", {**both, **ends, "sim": gas, "snapshots": [1, 17]}, [1, 17]),
+        ("some of the columns' chunks, one cut short", {**only, "sim": gas, "snapshots": [67, 72]}, [67, 72]),
+        ("the merged file and 'gas/'", {**only, "sim": gas, "snapshots": [59]}, []),
+        ("one column is missing", {**only, "sim": gas, "snapshots": [50]}, [50]),
+        ("no tick", {**both, "tng_fields": False, "sim": gas, "snapshots": [99, 4]}, []),
+        ("-Dark: in the merged file", {**only, "sim": dark, "snapshots": [99]}, []),
+        ("-Dark: not in the merged file, mini", {**only, "sim": dark, "snapshots": [1, 50]}, [50]),
+        ("-Dark: mini only", {**only, "sim": dark, "snapshots": [1, 5]}, []),
+        ("-Dark: in chunks that go", {**both, **ends, "sim": dark, "snapshots": [33]}, []),
+        ("-Dark: in downloaded chunks that go", {**both, **ends, "sim": dark, "snapshots": [40]}, []),
+    ]
+
+
+def t_tng_fields():
+    jobs = fields_jobs()
+    got = lamina_job([d for _, d, _ in jobs], plain_env(TMP, TNG_API_KEY="k"))
+    for (what, d, want), r in zip(jobs, got):
+        steps = [st for st in r["steps"] if st["label"].startswith("download TNG's own fields")]
+        numbers = [str(n) for n in want]
+        assert [st["argv"][1:] for st in steps] == ([["--tng-fields", "-s", d["sim"], *numbers]] if want else []), (what, r["steps"])
+        assert not steps or (steps[0]["argv"][0].endswith("scripts/download_snapshots.sh")
+                             and steps[0]["label"] == "download TNG's own fields " + " ".join(numbers)), (what, steps)
+        # a merge that deletes the gas waits for the chunks and for the columns; no other step waits for these
+        after = {st["label"].rstrip(" 0123456789"): st["after"].rstrip(" 0123456789") for st in r["steps"]}
+        chunks, fields, merge = "download snapshots", "download TNG's own fields", "merge snapshots"
+        ends = "delete_chunks" in d and fields in after
+        assert after.get(fields, "") == (chunks if ends and chunks in after else ""), (what, after)
+        assert after.get(merge, "") == (fields if ends else chunks if chunks in after else ""), (what, after)
+        assert r["dict"]["tng_fields"] is d["tng_fields"], what
+        assert bool([st for st in r["steps"] if st not in steps]) == ("merge_snapshots" not in d), (what, "the particles", r["steps"])
+        if not r["steps"]:
+            assert r["problems"][0][0] == "error" and len(r["problems"]) == 1, (what, r["problems"])
+    assert lamina_job([{}], plain_env(TMP))[0]["dict"]["tng_fields"] is False
+    n = 625 ** 3
+    size = {tuple(d["snapshots"]) + (d["sim"],): r["download_bytes"] for (_, d, _), r in zip(jobs, got) if "merge_snapshots" in d}
+    assert size[4, 25, "TNG300-3"] == [2 * n * 68, 0] and size[1, 5, "TNG300-3"] == [n * 48, 0], size
+    assert size[1, 50, "TNG300-3-Dark"] == [n * 8, 0] and size[67, 72, "TNG300-3"] == [n * 68 * 3 // 4, 0], size
+
+
+def t_script_lists():
+    every = {"data_root": str(TMP / "no snapshots"), "tng_fields": True, "download_snapshots": False, "merge_snapshots": False, "snapshots": list(range(100))}
+    Path(every["data_root"]).mkdir(exist_ok=True)
+    dark, gas = lamina_job([{**every, "sim": "TNG100-3-Dark"}, {**every, "sim": "TNG100-3"}], plain_env(TMP, TNG_API_KEY="k"))
+    full = script_says('echo "$FULL_SNAPSHOTS"').split()
+    assert dark["steps"][0]["argv"][4:] == full and len(full) == 20, (dark["steps"], full)
+    assert f"({' '.join(full)})" in " ".join((REPO / "docs" / "tng.md").read_text("utf-8").split()), "docs/tng.md names them too"
+    assert gas["steps"][0]["argv"][4:] == [str(n) for n in range(100)]
+    assert query("TNG100-3-Dark", 5) == {} and query("TNG100-3-Dark", 99) == {1: ["Potential", "SubfindVelDisp"]}
+    # every column that lamina looks for is in the query: without one of them the snapshot is fetched again (the density serves
+    # the magnetic field, which a mini snapshot does not have)
+    jobs = {"data_root": str(FIELDS_ROOT), "sim": "TNG50-4", "tng_fields": True, "download_snapshots": False, "merge_snapshots": False}
+    for n in (99, 5):
+        all_of = query("TNG50-4", n)
+        for t, c in [(None, None)] + [(t, c) for t, cols in all_of.items() for c in cols]:
+            snapshot("TNG50-4", n, "columns", {k: [x for x in v if (k, x) != (t, c)] for k, v in all_of.items()})
+            steps = lamina_job([{**jobs, "snapshots": [n]}], plain_env(TMP, TNG_API_KEY="k"))[0]["steps"]
+            assert bool(steps) == (c is not None and (n, c) != (5, "Density")), (n, c, steps)
+
+
 def t_words():
     _job_reports.say_jobs(words, "data", lamina_job(random_jobs(4242, 300), plain_env(TMP)))
     key = plain_env(TMP, TNG_API_KEY="k")
     words.messages("data: checks, with an API key", (f"{level}: {text}" for r in lamina_job(random_jobs(4242, 300), key) for level, text in r["problems"]),
                    beside="data: checks")
+    for what, r in zip([w for w, *_ in fields_jobs()], lamina_job([d for _, d, _ in fields_jobs(make=False)], key)):
+        words.say(f"data, TNG's own fields: {what}", [r["summary"], *(f"{level}: {text}" for level, text in r["problems"]), *(st["label"] for st in r["steps"])])
 
 
 def t_api_key():
@@ -178,5 +312,7 @@ if __name__ == "__main__":
     check("300 random Data jobs: whether they may start, download and merge steps, byte estimates, disk state", t_random)
     check("the API key: none, a key file, an empty or set TNG_API_KEY", t_api_key)
     check("only what is missing is downloaded, and only then a key is needed", t_missing_only)
-    words.check("what the app says of the random jobs, with and without an API key", t_words)
+    check("TNG's own fields: fetched where a snapshot lacks columns that it can have and that the job's chunks do not leave", t_tng_fields)
+    check("the full snapshots and the columns of download_snapshots.sh are those of tng_columns.cc", t_script_lists)
+    words.check("what the app says of the random jobs, with and without an API key, and of TNG's own fields", t_words)
     raise SystemExit(summary())

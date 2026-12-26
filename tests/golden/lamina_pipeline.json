@@ -19,6 +19,14 @@
   0,
   "Simulations:PL\nSlice: axis z, 8 px, centre box/2, planes 1, 1x1 sub-samples   Grid: 16^3   GPU: the program's pick   deposit: exact   vel-grad: 0   force: 0\nRun mode: the program's default\n\n== PL: snapshots 50 99\n-- reusing <TMP>/data root (x)/PL/hires_plane_z8.bin\n-- snap 50: settings differ from its ps_output.runlog, recomputing\n     was: --pts-vel-grad\n     now: --ps-no-stream-average\n-- snap 99: settings differ from its ps_output.runlog, recomputing\n     was: --pts-vel-grad\n     now: --ps-no-stream-average\n+ env SAMPLE_POINTS=<TMP>/data root (x)/PL/hires_plane_z8.bin PTS_VEL_GRAD=0 LAMINA_EXACT_AVERAGE=1 <REPO>/scripts/run_ps_dtfe.sh -s PL -g 16 50 99\n\nALL DONE\n"
  ],
+ "pipeline: ... those computed not from here": [
+  0,
+  "Simulations:PL\nSlice: axis z, 8 px, centre box/2, planes 1, 1x1 sub-samples   Grid: 24^3   GPU: the program's pick   deposit: exact   vel-grad: 1   force: 0\nRun mode: the program's default\n\n== PL: snapshots 50 99\n-- reusing <TMP>/data root (x)/PL/hires_plane_z8.bin\n-- snap 50: settings differ from its ps_output.runlog, recomputing\n     was: --grid 16\n     now: --grid 24\n     now: --ps-no-stream-average\n-- snap 99: settings differ from its ps_output.runlog, recomputing\n     was: --grid 16\n     now: --grid 24\n     now: --ps-no-stream-average\n+ env SAMPLE_POINTS=<TMP>/data root (x)/PL/hires_plane_z8.bin PTS_VEL_GRAD=1 LAMINA_EXACT_AVERAGE=1 <REPO>/scripts/run_ps_dtfe.sh -s PL -g 24 50 99\n\nALL DONE\n"
+ ],
+ "pipeline: ... which still get TNG's own fields": [
+  0,
+  "Simulations:PL\nSlice: axis z, 8 px, centre box/2, planes 1, 1x1 sub-samples   Grid: 16^3   GPU: the program's pick   deposit: exact   vel-grad: 1   force: 0\nRun mode: the program's default\n\n== PL: snapshots 50 99\n-- reusing <TMP>/data root (x)/PL/hires_plane_z8.bin\n-- snap 50: ps_output.pts_den up to date (same settings), skipping compute\n-- snap 99: ps_output.pts_den up to date (same settings), skipping compute\n-- PL: all snapshots up to date\n+ <REPO>/lamina tng-fields <TMP>/data root (x)/PL/snapdir_050/ps_output --fields tng_potential,gas_density\n+ <REPO>/lamina tng-fields <TMP>/data root (x)/PL/snapdir_099/ps_output --fields tng_potential,gas_density\n\nALL DONE\n"
+ ],
  "pipeline: FIELDS and GRID_SIZE handed on": [
   0,
   "Simulations:HASIC\nSlice: axis z, 8 px, centre box/2, planes 1, 1x1 sub-samples   Grid: 24^3   GPU: the program's pick   deposit: exact   vel-grad: 1   force: 0\nRun mode: the program's default\n\n== HASIC: snapshots 7 99\n+ <REPO>/lamina plane --combined <TMP>/data root (x)/HASIC/snapdir_007/combined_007.hdf5 --axis z --nu 8 --planes 1 --thickness 2 --supersample 1 -o <TMP>/data root (x)/HASIC/hires_plane_z8\n+ env SAMPLE_POINTS=<TMP>/data root (x)/HASIC/hires_plane_z8.bin PTS_VEL_GRAD=1 LAMINA_EXACT_AVERAGE=1 FIELDS=density_a vorticity_a <REPO>/scripts/run_ps_dtfe.sh -s HASIC -g 24 7 99\n\nALL DONE\n"
@@ -158,6 +166,10 @@
  "pipeline: an empty first argument is no argument": [
   0,
   "Simulations:HASIC\nSlice: axis z, 8 px, centre box/2, planes 1, 1x1 sub-samples   Grid: 16^3   GPU: the program's pick   deposit: exact   vel-grad: 1   force: 0\nRun mode: the program's default\n\n== HASIC: snapshots 7 99\n+ <REPO>/lamina plane --combined <TMP>/data root (x)/HASIC/snapdir_007/combined_007.hdf5 --axis z --nu 8 --planes 1 --thickness 2 --supersample 1 -o <TMP>/data root (x)/HASIC/hires_plane_z8\n+ env SAMPLE_POINTS=<TMP>/data root (x)/HASIC/hires_plane_z8.bin PTS_VEL_GRAD=1 LAMINA_EXACT_AVERAGE=1 <REPO>/scripts/run_ps_dtfe.sh -s HASIC -g 16 7 99\n\nALL DONE\n"
+ ],
+ "pipeline: an unknown TNG_FIELDS refused": [
+  2,
+  "Error: TNG_FIELDS: unknown field 'gas' (one of tng_potential, tng_dispersion, gas_density, gas_temperature, gas_metallicity, gas_magnetic, or all)\n"
  ],
  "pipeline: an unreadable plane sidecar: regenerated": [
   0,

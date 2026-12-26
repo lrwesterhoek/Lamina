@@ -43,7 +43,8 @@ const std::map<std::string, std::string> kMeanFieldFiles = [] {
     for (const auto* r : rows_of(fieldtable::kMean)) m[r->name] = std::string(r->suffix).substr(3);
     return m;
 }();
-// the suffixes a coarse copy takes by a rule other than the mean: bitmasks and flags ("or"), the dispersion ("mass")
+// the suffixes a coarse copy takes by a rule other than the mean: bitmasks and flags ("or"), the dispersion ("mass"),
+// the gas's temperature and metallicity ("gas-mass")
 std::vector<std::string> coarse_rule_suffixes(const char* rule) {
     std::vector<std::string> out;
     for (const auto& r : fieldtable::kRows)
@@ -52,6 +53,7 @@ std::vector<std::string> coarse_rule_suffixes(const char* rule) {
 }
 const std::vector<std::string> kCoarseOr = coarse_rule_suffixes("or");
 const std::vector<std::string> kCoarseMass = coarse_rule_suffixes("mass");
+const std::vector<std::string> kCoarseGasMass = coarse_rule_suffixes("gas-mass");
 
 bool contains(const std::vector<std::string>& v, const std::string& s) { return std::find(v.begin(), v.end(), s) != v.end(); }
 
@@ -398,7 +400,7 @@ std::vector<std::string> coarse_grid_suffixes() {
 
 std::string coarse_mode(const std::string& suffix) {
     const std::string s = starts_with(suffix, "a_") ? suffix.substr(2) : suffix;
-    return contains(kCoarseOr, s) ? "or" : contains(kCoarseMass, s) ? "mass" : "mean";
+    return contains(kCoarseOr, s) ? "or" : contains(kCoarseMass, s) ? "mass" : contains(kCoarseGasMass, s) ? "gas-mass" : "mean";
 }
 
 std::string copy_mode(const std::string& root, const std::string& sfx) {
@@ -406,6 +408,7 @@ std::string copy_mode(const std::string& root, const std::string& sfx) {
     const std::string pass = starts_with(sfx, "a_") ? "a_" : "";
     if (sfx == pass + "vel")                // the velocity: the block's momentum over its mass, with the density beside
         return fs::is_regular_file(root + "." + pass + "den") ? "mass-vel" : "mean";
+    if (m == "gas-mass") return fs::is_regular_file(root + "." + pass + "gasDen") ? m : "mean";
     if (m != "mass") return m;
     if (!fs::is_regular_file(root + "." + pass + "den")) return "mean";
     return fs::is_regular_file(root + "." + pass + "vel") ? "mass" : "mass-den";

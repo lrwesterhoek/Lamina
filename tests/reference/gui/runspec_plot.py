@@ -281,6 +281,9 @@ class PlotSpec:
                 a = base + ["--sim", self.sim] + ([] if every else ["--snaps", *map(str, snaps)]) + self._common()
                 if key == "voidprof" and self.opt(key, "sample") != "resolved":
                     a += ["--sample", str(self.opt(key, "sample"))]
+                fields = _rs.words(self.opt(key, "fields")) if key == "voidprof" else []
+                if fields and fields != ["density", "v_r", "single"]:
+                    a += ["--fields", *fields]
                 if key == "pk":
                     if int(self.opt(key, "nbins")) != 40:
                         a += ["--n-bins", str(int(self.opt(key, "nbins")))]

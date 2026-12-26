@@ -41,7 +41,8 @@ MAP_LABELS = {
     'potential': 'potential φ (grid units)',
 }
 MAP_CMAPS = {'density': 'magma', 'dispersion': 'magma', 'dispersion_tensor': 'magma', 'sigma': 'magma', 'probability': 'magma',
-             'delta': 'RdBu_r', 'divergence': 'RdBu_r', 'residual': 'RdBu_r', 'potential': 'RdBu_r', 'eigenvalue': 'RdBu_r'}      # others: viridis
+             'delta': 'RdBu_r', 'divergence': 'RdBu_r', 'residual': 'RdBu_r', 'potential': 'RdBu_r', 'eigenvalue': 'RdBu_r',
+             'shear': 'plasma'}             # others: viridis
 
 
 def apply() -> None:

@@ -246,6 +246,7 @@ const std::vector<CommandGroup>& command_groups() {
           {"stream-velocities", "every stream at chosen points: density, velocity, origin", run_stream_velocities},
           {"fold-class", "void, wall, filament or halo from the folds of the matter", run_fold_class},
           {"nexus", "node, filament, wall or void from the shape of the density", run_nexus},
+          {"tng-fields", "TNG's own potential, velocity dispersion and gas as grids", run_tng_fields},
           {"coarse", "coarse copies of an output's grids", run_coarse},
           {"bricks", "fast-read copies of an output's grids", run_bricks},
           {"compare", "two outputs of one snapshot compared", run_compare},

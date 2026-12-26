@@ -5,6 +5,8 @@
 #pragma once
 #include <QImage>
 #include <QPainterPath>
+#include <QPolygonF>
+#include <QRgb>
 #include <QWidget>
 
 #include <array>
@@ -34,7 +36,14 @@ struct ArrowLayer {                        // explore::Arrows in image cells, th
     double spacing = 0;
     double key_speed = 0, key_length = 0;  // a round speed and its length in spacings (0: no key)
     QString unit;                          // the field's
+    double length = 0.9;                   // a unit vector: this many spacings
+    // a map of vectors (vector_arrows.h): filled arrows, each in its own colour; else white ones with dark edges
+    bool painted = false;
+    std::vector<QRgb> colours;
+    QRectF clip = {};                      // drawn inside this part of the picture only (a grid panel's tile; null: all)
 };
+// the filled arrows' outlines for a picture's pixel of sx x sy: the k-th's, its middle at 'at'
+QPolygonF painted_arrow(const ArrowLayer& a, size_t k, const QPointF& at, double sx);
 struct VoidLayer {                         // explore::void_overlay + the field's extrema, in IMAGE pixels
     struct Ring {
         double x, y, rx, ry, angle;        // angle (degrees) turns an ellipsoid's section
@@ -120,6 +129,7 @@ ContourKey contour_key(const CanvasGeom& g, int w, int h, double aspect);
 QImage stroke_contours(const std::vector<ContourLayer>& layers, const ContourKey& key, int threads = 0,
                        const QRect& part = {});
 QImage stroke_arrows(const ArrowLayer& arrows, const ContourKey& key);      // the layer of the arrows, their key aside
+QImage stroke_arrows(const std::vector<ArrowLayer>& painted, const ContourKey& key);
 QImage clear_layer(QSize size);            // a layer without a stroke
 // the shown part of an RGB picture shrunk by area to the screen's pixels (null: no shrinking needed)
 QImage shrink_shown(const uint8_t* rgb, int w, int h, const QRect& src, QSize size);
@@ -165,6 +175,11 @@ public:
     void finish_strokes();
     CanvasGeom geom() const;
     void set_arrows(std::optional<ArrowLayer> arrows, const CanvasPrep& prep = {});
+    void set_panel_vectors(std::vector<ArrowLayer> panels, const CanvasPrep& prep = {});     // a figure grid's painted arrows
+    // the arrows of a map of vectors: 'of' makes them for a part of the picture (view()'s fractions), 'made' those of
+    // the part 'view'
+    void set_vectors(std::function<ArrowLayer(const std::array<double, 4>&)> of, ArrowLayer made,
+                     const std::array<double, 4>& view, const CanvasPrep& prep = {});
     void set_voids(std::optional<VoidLayer> voids);
     void set_void_mark(std::optional<VoidMark> mark);   // (drawn while there are voids)
     QImage picture();                                   // the canvas as an image to save: without the void's mark
@@ -182,7 +197,8 @@ public:
     const std::vector<uint8_t>& rgb() const { return rgb_; }
     const std::vector<ContourLayer>& contour_layers() const { return contours_; }
     const std::vector<ContourLabel>& contour_labels() const { return labels_; }
-    const std::optional<ArrowLayer>& arrow_layer() const { return arrows_; }
+    const std::vector<ArrowLayer>& panel_vectors() const { return panel_vectors_; }
+    const std::optional<ArrowLayer>& arrow_layer() const { return const_cast<MapCanvas*>(this)->follow_vectors(), arrows_; }
     const std::optional<VoidLayer>& void_layer() const { return voids_; }
     const std::optional<VoidMark>& void_mark() const { return void_mark_; }
     const std::optional<CritLayer>& crit_layer() const { return crit_; }
@@ -249,6 +265,7 @@ private:
     void draw_links(QPainter& p, const QRectF& t);
     std::optional<QRectF> band_rect(const QPointF& pos) const;   // the rectangle dragged out to 'pos' (view coords)
     ContourKey stroke_key() const;                      // the contour layer's for the canvas as it is
+    void follow_vectors();                              // a map of vectors: its arrows for the part shown now
 
     std::vector<uint8_t> rgb_;
     int w_ = 0, h_ = 0;
@@ -266,6 +283,9 @@ private:
     std::unique_ptr<Stroker> stroker_;
     size_t contour_points_ = 0;
     std::optional<ArrowLayer> arrows_;
+    std::vector<ArrowLayer> panel_vectors_;
+    std::function<ArrowLayer(const std::array<double, 4>&)> vectors_;     // ... of a map of vectors
+    std::array<double, 4> vectors_view_{0, 0, 1, 1};                      // ... the part arrows_ was made for
     QImage arrow_pic_;                       // the arrows drawn for arrow_key_ (null: not yet)
     ContourKey arrow_key_;
     std::optional<VoidLayer> voids_;

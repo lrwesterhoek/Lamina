@@ -161,8 +161,9 @@ CURL_FIELDS = frozenset({"vorticity", "vorticity_streams", "vorticity_rho"})
 # vector fields that can be drawn as arrows (their in-plane components) over the colour map
 VECTOR_FIELDS = {"velocity", "velocity_rho"} | CURL_FIELDS
 # which component menu a field offers; 'norm' = the vector's length
-# the shear's five: the traceless symmetric tensor's xx, xy, xz, yy, yz (zz = -xx - yy; src/web_fields.cc velocityShear)
-COMPONENTS = {3: ["norm", "x", "y", "z"], 5: ["xx", "xy", "xz", "yy", "yz"], 6: ["xx", "xy", "xz", "yy", "yz", "zz"],
+# the shear's five: the traceless symmetric tensor's xx, xy, xz, yy, yz (zz = -xx - yy; src/web_fields.cc velocityShear);
+# 'magnitude' = sqrt(s_ij s_ij) (the Qt app, 26 Dec: a map of its shear opens with it)
+COMPONENTS = {3: ["norm", "x", "y", "z"], 5: ["magnitude", "xx", "xy", "xz", "yy", "yz"], 6: ["xx", "xy", "xz", "yy", "yz", "zz"],
               9: ["trace (divergence)", "xx", "xy", "xz", "yx", "yy", "yz", "zx", "zy", "zz"]}
 # A 2D build's grids (NO_DIM = 2, define.h): the fields whose component count differs from 3D --
 # velocity 2, the gradient 2x2, the symmetric dispersion tensor (xx, xy, yy), the traceless shear
@@ -174,10 +175,10 @@ NCOMP_2D.update({"gradient_streams": 4, "shear_streams": 2, "vorticity_streams":
                  "velocity_linear": 2, "density_gradient": 2, "momentum": 2, "velocity_curl_free": 2,
                  "velocity_rotational": 2, "velocity_rho": 2, "shear_rho": 2, "vorticity_rho": 1})
 COMPONENTS_2D = {"velocity": ["norm", "x", "y"], "gradient": ["trace (divergence)", "xx", "xy", "yx", "yy"],
-                 "dispersion_tensor": ["xx", "xy", "yy"], "shear": ["xx", "xy"], "shear_streams": ["xx", "xy"],
+                 "dispersion_tensor": ["xx", "xy", "yy"], "shear": ["magnitude", "xx", "xy"], "shear_streams": ["magnitude", "xx", "xy"],
                  "scalar_gradient": ["norm", "x", "y"],
                  "gradient_streams": ["trace (divergence)", "xx", "xy", "yx", "yy"],
-                 "shear_rho": ["xx", "xy"], "velocity_rho": ["norm", "x", "y"]}
+                 "shear_rho": ["magnitude", "xx", "xy"], "velocity_rho": ["norm", "x", "y"]}
 # the unit of each field's values as a map shows them (the velocity and its derivatives in peculiar km/s after
 # velocity_factor; the dispersion is the trace of sigma^2); the colour bars and saved figures
 # say it (colourbar_label). The per-particle scalar names its own (scalar_units)
@@ -310,14 +311,16 @@ def diverging(o, name: str, component: str | None = None) -> bool:
     """Whether a map of a field is diverging, about 0 (a symmetric range, RdBu_r): the DIVERGING fields, and the
     'scalar' of an output whose dataset is signed (SIGNED_SCALARS: the potential); never a vector's norm (it is
     never negative: a sequential map of it)."""
-    if component == "norm":
+    if component in ("norm", "magnitude"):
         return False
     return name in DIVERGING or (name == "scalar" and o is not None and scalar_dataset(o) in SIGNED_SCALARS)
 
 
-def log_default(o, name: str) -> bool:
+def log_default(o, name: str, component: str | None = None) -> bool:
     """Whether a map of a field opens on a log scale: the LOG_DEFAULT fields, and the 'scalar' of an output whose
     dataset spans decades (LOG_SCALARS: the Subfind densities)."""
+    if component == "magnitude" and name in ("shear", "shear_streams", "shear_rho"):
+        return True
     return name in LOG_DEFAULT or (name == "scalar" and o is not None and scalar_dataset(o) in LOG_SCALARS)
 
 
@@ -906,11 +909,21 @@ class OutputSet:
                     c = f64(arr[..., i])
                     acc += c * c
                 arr = np.sqrt(acc)
+            elif component == "magnitude":      # the last diagonal value is minus the others' sum
+                acc, tr = np.zeros(arr.shape[:-1]), np.zeros(arr.shape[:-1])
+                for i in range(arr.shape[-1]):
+                    c = f64(arr[..., i])
+                    if i in (0, 3):
+                        acc += c * c
+                        tr += c
+                    else:
+                        acc += 2.0 * (c * c)
+                arr = np.sqrt(acc + tr * tr)
             elif component.startswith("trace"):
                 d = int(round(nc ** 0.5))
                 arr = sum(f64(arr[..., i * d + i]) for i in range(d))
             else:
-                idx = comps.index(component) - (1 if comps[0] == "norm" or comps[0].startswith("trace") else 0)
+                idx = comps.index(component) - (1 if comps[0] in ("norm", "magnitude") or comps[0].startswith("trace") else 0)
                 arr = f64(arr[..., idx])
         factor = self.velocity_factor(name)
         if fresh:

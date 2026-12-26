@@ -225,23 +225,26 @@ def mean_field_files(velocity, box_mpc: float) -> dict:
 COARSE_LEVELS = tuple(FIELD_TABLE["coarse_levels"])
 COARSE_OR = tuple(r["suffix"] for r in _ROWS if r["coarse"] == "or")      # bitmasks and flags: OR over the block
 COARSE_MASS = tuple(r["suffix"] for r in _ROWS if r["coarse"] == "mass")  # the dispersion over the block's mass
+COARSE_GAS_MASS = tuple(r["suffix"] for r in _ROWS if r["coarse"] == "gas-mass")  # the gas's temperature over its gas
 
 
 def coarse_mode(suffix: str) -> str:
-    """How a grid file's suffix ('a_den', 'causticClass') is coarsened: 'mean', 'or' or 'mass'."""
+    """How a grid file's suffix ('a_den', 'causticClass') is coarsened: 'mean', 'or', 'mass' or 'gas-mass'."""
     s = suffix[2:] if suffix.startswith("a_") else suffix
-    return "or" if s in COARSE_OR else "mass" if s in COARSE_MASS else "mean"
+    return "or" if s in COARSE_OR else "mass" if s in COARSE_MASS else "gas-mass" if s in COARSE_GAS_MASS else "mean"
 
 
 def copy_mode(root, suffix: str) -> str:
     """The rule the copy of '<root>.<suffix>' takes: coarse_mode, the dispersion's 'mass' with the same pass's density
     and velocity grids beside it, 'mass-den' with the density alone, else 'mean'; the velocity's 'mass-vel' (its
-    block's momentum over its mass) with the density beside it."""
+    block's momentum over its mass) with the density beside it; 'gas-mass' with the gas's density beside it, else 'mean'."""
     m = coarse_mode(suffix)
     root = Path(root)
     pas = "a_" if suffix.startswith("a_") else ""
     if suffix == f"{pas}vel":       # the velocity: the block's momentum over its mass (sum rho v / sum rho)
         return "mass-vel" if (root.parent / f"{root.name}.{pas}den").is_file() else "mean"
+    if m == "gas-mass":
+        return m if (root.parent / f"{root.name}.{pas}gasDen").is_file() else "mean"
     if m != "mass":
         return m
     if not (root.parent / f"{root.name}.{pas}den").is_file():

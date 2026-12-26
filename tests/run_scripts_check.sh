@@ -935,7 +935,8 @@ touch -t 209901010000 "${DL2}/snapdir_099/snap_099.2.hdf5"   # ... and stays "ju
 cat > "${TMP}/fakebin/wget" <<'WEOF'
 #!/usr/bin/env bash
 # no network: records every argument and URL, and the mode and lines of the --config file (CONF:), fails for snapshot-98; '-i -' REFUSES plain http. FAKE_WGET_EMPTY=1: empty
-# listing; FAKE_WGET_COUNT=<file> counts '-i -' calls; the first FAKE_WGET_CHUNK_FAIL of them fail with a 403 (exit 8).
+# listing; FAKE_WGET_CHUNKS=<n>: n chunks instead of one; FAKE_WGET_COUNT=<file> counts '-i -' calls; the first FAKE_WGET_CHUNK_FAIL of them fail with a 403 (exit 8),
+# the first FAKE_WGET_CUT of them break off half-way (exit 4). What it fetches is a copy of FAKE_WGET_FILE.
 url=""; dest=""; out=""; list=""; conf=""; all="$*"
 while [ $# -gt 0 ]; do case "$1" in --config=*) conf="${1#--config=}" ;; http*) url="$1" ;; -P) dest="$2"; shift ;; -O) out="$2"; shift ;; -i) list="$2"; shift ;; esac; shift; done
 echo "ARGS: $all" >> "${FAKE_WGET_LOG}"; [ -n "$url" ] && echo "$url" >> "${FAKE_WGET_LOG}"
@@ -943,19 +944,24 @@ echo "ARGS: $all" >> "${FAKE_WGET_LOG}"; [ -n "$url" ] && echo "$url" >> "${FAKE
 case "$url" in *snapshot-98*) echo "fake wget: 404 for $url" >&2; exit 8 ;; esac
 if [ "$out" = "-" ]; then
     [ -n "${FAKE_WGET_EMPTY:-}" ] && { echo '{"files":[]}'; exit 0; }
-    base="${url%%\?*}"; base="${base%/}"
-    echo "{\"files\":[\"$(echo "$base" | sed 's|^https://|http://|').0.hdf5\"]}"; exit 0
+    base="${url%%\?*}"; base="${base%/}"; base="$(echo "$base" | sed 's|^https://|http://|')"
+    more=""; for (( k = 1; k < ${FAKE_WGET_CHUNKS:-1}; k++ )); do more="${more},\"${base}.${k}.hdf5\""; done
+    echo "{\"files\":[\"${base}.0.hdf5\"${more}]}"; exit 0
 fi
 fetch_one() {
     local u="$1" f name=""
-    f="${u##*/}"
+    f="${u##*/}"; f="${f%%\?*}"           # (a cutout is served under its chunk's name)
     case "$f" in
         snapshot-*) name=$(echo "$f" | sed -n 's|^snapshot-\([0-9]*\)\.\([0-9]*\)\.hdf5$|\1 \2|p' | { read -r n k; printf "snap_%03d.%d.hdf5" "$n" "$k"; }) ;;
         groupcat-*) name=$(echo "$f" | sed -n 's|^groupcat-\([0-9]*\)\.\([0-9]*\)\.hdf5$|\1 \2|p' | { read -r n k; printf "fof_subhalo_tab_%03d.%d.hdf5" "$n" "$k"; }) ;;
         sublink.*)  name="tree_extended.${f#sublink.}" ;;
         ics.hdf5)   name="ics.hdf5" ;;
     esac
-    [ -n "$name" ] && [ -n "$dest" ] && [ ! -e "$dest/$name" ] && echo fake > "$dest/$name"
+    [ -n "$name" ] && [ -n "$dest" ] && [ ! -e "$dest/$name" ] && if [ "${call:-0}" -gt 0 ] && [ "${call:-0}" -le "${FAKE_WGET_CUT:-0}" ]; then
+        head -c 20000 "${FAKE_WGET_FILE}" > "$dest/$name"; refused=4
+    else
+        cp "${FAKE_WGET_FILE}" "$dest/$name"
+    fi
     return 0
 }
 if [ "$list" = "-" ]; then
@@ -971,13 +977,14 @@ if [ "$list" = "-" ]; then
         fi
         fetch_one "$u"
     done
-    [ -n "${refused}" ] && exit 8
+    [ -n "${refused}" ] && exit $(( refused == 4 ? 4 : 8 ))
     exit 0
 fi
 fetch_one "$url"
 exit 0
 WEOF
 chmod +x "${TMP}/fakebin/wget"
+export FAKE_WGET_FILE="${TMP}/snap_099.2.keep"
 printf 'user_agent = mine' > "${TMP}/i_wgetrc"                                             # no line end on purpose
 rc=0; PATH="${TMP}/fakebin:${PATH}" FAKE_WGET_LOG="${TMP}/i_urls.log" WGETRC="${TMP}/i_wgetrc" TNG_API_KEY=dummykey \
     scripts/download_snapshots.sh -d "${DL2}" -s SIMX 98 99 >"${TMP}/i_download.log" 2>&1 || rc=$?
@@ -1053,12 +1060,63 @@ check_rc "$([ "$(cat "${TMP}/i_refused.count" 2>/dev/null)" = "3" ] && [ "$(has0
       "... after three tries, no fourth ($(cat "${TMP}/i_refused.count" 2>/dev/null || echo none))"
 check_rc "$([ "$(has01 "${TMP}/i_dl_refused.log" '^  Error downloading snapshot-99$')" = 0 ] && [ "$(has01 "${TMP}/i_dl_refused.log" 'Download finished with 1 error')" = 0 ] \
          && [ "$(lacks "${TMP}/i_dl_refused.log" 'Download complete!')" = 0 ] && echo 0 || echo 1)" "... named as a failed snapshot and counted in the last line"
+# a transfer that breaks off leaves a cut chunk, which wget -nc would take for a whole one on the next try
+for i_cut in 1 99; do
+    DL7="${TMP}/DL7_${i_cut}/SIMX"; mkdir -p "${DL7}"; rm -f "${TMP}/i_cut.count"
+    rc=0; PATH="${TMP}/fakebin:${PATH}" FAKE_WGET_LOG="${TMP}/i_urls7.log" FAKE_WGET_COUNT="${TMP}/i_cut.count" FAKE_WGET_CUT="${i_cut}" \
+        TNG_API_KEY=dummykey scripts/download_snapshots.sh -d "${DL7}" -s SIMX 99 >"${TMP}/i_dl_cut.log" 2>&1 || rc=$?
+    if [ "${i_cut}" = 1 ]; then
+        check_rc "$([ "${rc}" = "0" ] && [ "$(has01 "${TMP}/i_dl_cut.log" 'snap_099\.0\.hdf5 was cut off: removed')" = 0 ] \
+                 && cmp -s "${FAKE_WGET_FILE}" "${DL7}/snapdir_099/snap_099.0.hdf5" && echo 0 || echo 1)" "a chunk whose transfer broke off is fetched again, whole (${rc})"
+    else
+        check_rc "$([ "${rc}" = "1" ] && [ ! -e "${DL7}/snapdir_099/snap_099.0.hdf5" ] && [ "$(lacks "${TMP}/i_dl_cut.log" 'Download complete!')" = 0 ] \
+                 && echo 0 || echo 1)" "... and one that breaks off every time is an error, with no cut chunk left (${rc})"
+    fi
+done
 check_rc "$([ ! -e "${DL6}/snapdir_099/snap_099.0.hdf5" ] && echo 0 || echo 1)" "... and no chunk was left in place"
 check_rc "$(lacks "${TMP}/i_dl_refused.log" 'dummykey')" "... the key in none of the retries' output"
 rc=0; PATH="${TMP}/fakebin:${PATH}" FAKE_WGET_LOG="${TMP}/i_urls3.log" TNG_API_KEY=dummykey PYTHON=/nonexistent/python3 \
     scripts/download_snapshots.sh -d "${DL2}" -s SIMX 99 >"${TMP}/i_download_nopy.log" 2>&1 || rc=$?
 check_rc "$([ "${rc}" = "0" ] && echo 0 || echo 1)" "without a python with h5py the check is skipped, the download still runs (${rc})"
 check_rc "$(has01 "${TMP}/i_download_nopy.log" 'has no h5py; existing chunks are not checked')" "... and says so"
+# TNG's own fields (-f): a cutout of each chunk with only the columns 'lamina tng-fields' reads, in a folder apart
+fields_dl() {   # <log> <listed chunks> <simulation's folder> <arguments...>
+    local log="$1" n="$2" dir="$3"; shift 3
+    PATH="${TMP}/fakebin:${PATH}" FAKE_WGET_LOG="${TMP}/${log}.urls" FAKE_WGET_CHUNKS="${n}" TNG_API_KEY=dummykey \
+        scripts/download_snapshots.sh -d "${dir}" "$@" >"${TMP}/${log}.log" 2>&1
+}
+chunk_urls() { { grep '^https://.*\.hdf5' "${TMP}/$1.urls" || true; } | sed 's|.*/files/||' | tr '\n' ' ' | sed 's/ $//'; }
+GASQ="gas=Coordinates,Masses,Density,InternalEnergy,ElectronAbundance,StarFormationRate,GFM_Metallicity"
+DMQ="dm=Potential,SubfindVelDisp"
+DL7="${TMP}/DL7/SIMX"; mkdir -p "${DL7}"
+rc=0; fields_dl i_fields 2 "${DL7}" -s SIMX --tng-fields 99 5 || rc=$?
+check_rc "$([ "${rc}" = "0" ] && echo 0 || echo 1)" "--tng-fields of a full and a mini snapshot: exit 0 (${rc})"
+got="$(chunk_urls i_fields)"
+want="snapshot-99.0.hdf5?${GASQ},MagneticField&${DMQ} snapshot-99.1.hdf5?${GASQ},MagneticField&${DMQ} snapshot-5.0.hdf5?${GASQ} snapshot-5.1.hdf5?${GASQ}"
+check_rc "$([ "${got}" = "${want}" ] && echo 0 || echo 1)" "... each chunk asked for by its columns, the magnetic field, the potential and the dispersion of the full one alone (${got})"
+check_rc "$([ "$(cd "${DL7}" && find . -type f | sort | tr '\n' ' ')" = "./snapdir_005/columns/snap_005.0.hdf5 ./snapdir_005/columns/snap_005.1.hdf5 ./snapdir_099/columns/snap_099.0.hdf5 ./snapdir_099/columns/snap_099.1.hdf5 " ] && echo 0 || echo 1)" \
+      "... all in snapdir_NNN/columns/, none where a merge looks for whole chunks"
+check_rc "$([ "$(has01 "${TMP}/i_fields.urls" '^ARGS: .*--https-only')" = 0 ] && [ "$(has01 "${TMP}/i_fields.urls" '^CONF: header = API-Key: dummykey$')" = 0 ] \
+         && [ "$(lacks "${TMP}/i_fields.urls" '^(https?:|ARGS: ).*dummykey')" = 0 ] && [ "$(lacks "${TMP}/i_fields.log" 'dummykey')" = 0 ] && echo 0 || echo 1)" \
+      "... https alone, the key a header: in no argument, URL or line of the output"
+cols="${DL7}/snapdir_099/columns"                                                         # a stopped download: one chunk whole, one cut short, one missing
+cp "${TMP}/snap_099.2.keep" "${cols}/snap_099.0.hdf5"
+head -c 20000 "${TMP}/snap_099.2.keep" > "${cols}/snap_099.1.hdf5"; touch -t 202001010000 "${cols}/snap_099.1.hdf5"
+rc=0; fields_dl i_fields2 3 "${DL7}" -s SIMX -f 99 || rc=$?
+check_rc "$([ "${rc}" = "0" ] && [ "$(has01 "${TMP}/i_fields2.log" 'Removed incomplete chunk snap_099\.1\.hdf5')" = 0 ] \
+         && [ "$(chunk_urls i_fields2 | sed 's/?[^ ]*//g')" = "snapshot-99.1.hdf5 snapshot-99.2.hdf5" ] && echo 0 || echo 1)" "a stopped download goes on with what is missing (${rc}: $(chunk_urls i_fields2 | sed 's/?[^ ]*//g'))"
+cp "${TMP}/snap_099.2.keep" "${cols}/snap_099.1.hdf5"; cp "${TMP}/snap_099.2.keep" "${cols}/snap_099.2.hdf5"
+rc=0; fields_dl i_fields3 3 "${DL7}" -s SIMX -f 99 || rc=$?
+check_rc "$([ "${rc}" = "0" ] && [ -z "$(chunk_urls i_fields3)" ] && [ "$(has01 "${TMP}/i_fields3.log" 'every chunk is there already')" = 0 ] \
+         && [ "$(has01 "${TMP}/i_fields3.log" '^Download complete!$')" = 0 ] && echo 0 || echo 1)" "a snapshot whose columns are there whole: no chunk is asked for, exit 0 (${rc})"
+DL8="${TMP}/DL8/SIMX-Dark"; mkdir -p "${DL8}"
+rc=0; fields_dl i_fields4 1 "${DL8}" -s SIMX-Dark -f 5 99 || rc=$?
+check_rc "$([ "${rc}" = "0" ] && [ "$(chunk_urls i_fields4)" = "snapshot-99.0.hdf5?${DMQ}" ] && echo 0 || echo 1)" "a -Dark run: the potential and the dispersion of the full snapshot alone (${rc}: $(chunk_urls i_fields4))"
+check_rc "$([ "$(has01 "${TMP}/i_fields4.log" "^Skipping snapshot-5: a mini snapshot of a '-Dark' run has none of TNG's own fields")" = 0 ] && [ ! -e "${DL8}/snapdir_005" ] && echo 0 || echo 1)" \
+      "... of a mini one nothing, which is said"
+rc=0; fields_dl i_fields5 1 "${DL8}" -s SIMX -f || rc=$?
+check_rc "$([ "${rc}" = "2" ] && [ ! -e "${TMP}/i_fields5.urls" ] && [ "$(has01 "${TMP}/i_fields5.log" '^Error: --tng-fields has no default snapshots')" = 0 ] && echo 0 || echo 1)" \
+      "--tng-fields without snapshots: exit 2, nothing fetched (${rc})"
 
 echo ""
 echo "(J) --help runs nothing, --version prints the revision, DRY_RUN=1 prints the commands and runs nothing."
@@ -2069,6 +2127,22 @@ for pair in "run_dtfe.sh output" "run_ps_dtfe.sh ps_output"; do
         check_rc "$([ "${rc}" = "0" ] && [ "$(lacks "${lg}_nomf.log" 'lamina: meanfield')" = 0 ] && echo 0 || echo 1)" \
               "... with none: not asked (exit ${rc})"
     fi
+    # TNG_FIELDS (none by default): './lamina tng-fields <root>', before the copies that are made of its grids too
+    check_rc "$([ "$(lacks "${lg}_on.log" 'lamina: tng-fields')" = 0 ] && echo 0 || echo 1)" \
+          "... none of TNG's own fields without TNG_FIELDS"
+    rc=$(vdrive "${scr}" "${lg}_tng.log" FAKE_MODE=write TNG_FIELDS="gas_density, tng_potential")
+    check_rc "$([ "${rc}" = "0" ] && [ "$(has01s "${lg}_tng.log" "^fake lamina: tng-fields ${nroot} --fields tng_potential,gas_density\$")" = 0 ] && echo 0 || echo 1)" \
+          "... TNG_FIELDS=\"gas_density, tng_potential\": './lamina tng-fields' makes the two (exit ${rc})"
+    rc=$(VGRID=512 vdrive "${scr}" "${lg}_tng_all.log" FAKE_MODE=write SPACE_CHECK=0 TNG_FIELDS=all MEAN_FIELD_EXTRA=potential)
+    check_rc "$([ "${rc}" = "0" ] && [ "$(has01s "${lg}_tng_all.log" "^fake lamina: tng-fields ${nroot}\$")" = 0 ] \
+             && [ "$(sed -n 's/^fake lamina: \([a-z-]*\).*/\1/p' "${lg}_tng_all.log" | grep -v coarse | tr '\n' ' ')" = "meanfield tng-fields bricks " ] && echo 0 || echo 1)" \
+          "... TNG_FIELDS=all: without '--fields', after the mean-field grids and before the copies (exit ${rc})"
+    rc=$(vdrive "${scr}" "${lg}_tng_fail.log" FAKE_MODE=write TNG_FIELDS=all FAKE_LAMINA_RC=1)
+    check_rc "$([ "${rc}" = "0" ] && [ "$(has01 "${lg}_tng_fail.log" "WARNING: not all of TNG's own fields were written")" = 0 ] && echo 0 || echo 1)" \
+          "... ./lamina failing: a WARNING line, and the run still exits 0 (exit ${rc})"
+    rc=$(vdrive "${scr}" "${lg}_tng_no.log" FAKE_MODE=write TNG_FIELDS=gas)
+    check_rc "$([ "${rc}" = "2" ] && [ "$(has01 "${lg}_tng_no.log" "Error: TNG_FIELDS: unknown field 'gas'")" = 0 ] && [ "$(lacks "${lg}_tng_no.log" '^RUNNING:')" = 0 ] && echo 0 || echo 1)" \
+          "... an unknown word: refused before anything runs (exit ${rc})"
     # BRICK_GRIDS (on by default, a grid of 512 and up): './lamina bricks <root> --keep-free-gb 100' after a good run, with
     # '--all' for BRICK_GRIDS=all; never for a smaller grid or with BRICK_GRIDS=0. (SPACE_CHECK=0: the stand-in writes a
     # few bytes, while the free-space check would ask for a real 512^3 run's grids, 26 GB in double precision)

@@ -183,7 +183,7 @@ thread_local int t_qos_before = -1;                             // its QoS class
 thread_local int t_urgent = 0;                                  // this thread's UrgentWorks holding
 thread_local MfPass* t_pass = nullptr;                          // the mean-field pass this thread makes
 thread_local bool t_boosted = false;                            // ... sped up for one waiting on it (boost_pass)
-thread_local bool t_passing = false;                            // this thread reads planes no map shows (slab_planes)
+thread_local bool t_passing = false;                            // this thread reads planes no map shows (PlanesPassing)
 std::mutex& g_sums_lock = *new std::mutex;                       // (never destroyed: workers may ask at exit)
 std::shared_ptr<GradientSums>& g_sums = *new std::shared_ptr<GradientSums>;
 std::shared_ptr<GradientSums> gradient_sums() {
@@ -1639,6 +1639,12 @@ std::vector<std::string> shown_components(const OutputSet& o, const std::string&
     return out;
 }
 
+std::vector<std::string> map_components(const OutputSet& o, const std::string& name) {
+    auto out = shown_components(o, name);
+    if (shows_vectors(name, o.ncomp(name), o.dim)) out.insert(out.begin(), kVectors);
+    return out;
+}
+
 std::vector<double> component_values(const OutputSet& o, const std::string& name, const std::vector<double>& arr_in,
                                      int64_t cells, const std::string& component_in) {
     if (name == "caustic_class" && is_class_part(component_in)) {
@@ -1667,10 +1673,8 @@ std::vector<double> component_values(const OutputSet& o, const std::string& name
     }
     std::vector<double> out(static_cast<size_t>(cells));
     if (nc > 1) {
-        const auto comps = components(name, nc, o.dim);
-        const std::string component =
-            std::find(comps.begin(), comps.end(), component_in) == comps.end() ? comps[0] : component_in;
-        if (component == "norm") {
+        const ComponentRule rule = component_rule(name, nc, o.dim, component_in);
+        if (rule.kind == ComponentRule::Kind::norm) {
 #pragma omp parallel for schedule(static) if (cells >= 65536)
             for (int64_t i = 0; i < cells; i++) {
                 double acc = 0.0;
@@ -1680,8 +1684,11 @@ std::vector<double> component_values(const OutputSet& o, const std::string& name
                 }
                 out[size_t(i)] = std::sqrt(acc);
             }
-        } else if (component.rfind("trace", 0) == 0) {
-            const int d = int(std::lround(std::sqrt(double(nc))));
+        } else if (rule.kind == ComponentRule::Kind::magnitude) {
+#pragma omp parallel for schedule(static) if (cells >= 65536)
+            for (int64_t i = 0; i < cells; i++) out[size_t(i)] = shear_magnitude(&arr[size_t(i * nc)], nc);
+        } else if (rule.kind == ComponentRule::Kind::trace) {
+            const int d = rule.at;
 #pragma omp parallel for schedule(static) if (cells >= 65536)
             for (int64_t i = 0; i < cells; i++) {
                 double s = 0.0;                 // Python's sum(): 0 + the first, then the rest
@@ -1689,8 +1696,7 @@ std::vector<double> component_values(const OutputSet& o, const std::string& name
                 out[size_t(i)] = s;
             }
         } else {
-            const int shift = comps[0] == "norm" || comps[0].rfind("trace", 0) == 0 ? 1 : 0;
-            const int idx = int(std::find(comps.begin(), comps.end(), component) - comps.begin()) - shift;
+            const int idx = rule.at;
 #pragma omp parallel for schedule(static) if (cells >= 65536)
             for (int64_t i = 0; i < cells; i++) out[size_t(i)] = arr[size_t(i * nc + idx)];
         }
@@ -2254,19 +2260,15 @@ DerivedField derived_field_of(const std::string& name, const std::string& compon
     DerivedField f;
     std::vector<int> take;
     if (nc > 1) {
-        const auto comps = components(name, nc, 3);
-        const std::string component =
-            std::find(comps.begin(), comps.end(), component_in) == comps.end() ? comps[0] : component_in;
-        if (component == "norm") {
-            f.value = DerivedField::Value::norm;
+        const ComponentRule rule = component_rule(name, nc, 3, component_in);
+        if (rule.kind == ComponentRule::Kind::norm || rule.kind == ComponentRule::Kind::magnitude) {
+            f.value = rule.kind == ComponentRule::Kind::norm ? DerivedField::Value::norm : DerivedField::Value::magnitude;
             for (int c = 0; c < nc; c++) take.push_back(c);
-        } else if (component.rfind("trace", 0) == 0) {
+        } else if (rule.kind == ComponentRule::Kind::trace) {
             f.value = DerivedField::Value::sum;
-            const int d = int(std::lround(std::sqrt(double(nc))));
-            for (int c = 0; c < d; c++) take.push_back(c * d + c);
+            for (int c = 0; c < rule.at; c++) take.push_back(c * rule.at + c);
         } else {
-            const int shift = comps[0] == "norm" || comps[0].rfind("trace", 0) == 0 ? 1 : 0;
-            take.push_back(int(std::find(comps.begin(), comps.end(), component) - comps.begin()) - shift);
+            take.push_back(rule.at);
         }
     } else {
         take.push_back(0);
@@ -2459,7 +2461,7 @@ struct CellValues {
     const float* v = nullptr;
     int64_t n = 0;
     int ncomp = 1, at = 0;                       // the values a cell, the one shown
-    bool norm = false;                           // ... or the length of all of them
+    bool norm = false, magnitude = false;        // ... or the length of all of them, the shear tensor's magnitude
     double factor = 1.0;
     // row r of the plane 'index' normal to 'axis'
     void row(int axis, int64_t index, int64_t r, double* out) const {
@@ -2473,6 +2475,8 @@ struct CellValues {
                 for (int q = 0; q < ncomp; q++) acc += double(p[q]) * double(p[q]);
                 out[c] = std::sqrt(acc) * f;
             }
+        } else if (magnitude) {
+            for (int64_t c = 0; c < n; c++, p += step) out[c] = shear_magnitude(p, ncomp) * f;
         } else if (step == 1) {
             for (int64_t c = 0; c < n; c++) out[c] = double(p[c]) * f;
         } else {
@@ -2490,12 +2494,11 @@ std::optional<CellValues> plain_values(const OutputSet& o, const std::string& na
     c.n = o.n;
     c.ncomp = f->ncomp;
     if (f->ncomp > 1) {
-        const auto comps = components(name, f->ncomp, 3);
-        const std::string shown = std::find(comps.begin(), comps.end(), component) == comps.end() ? comps[0] : component;
-        if (shown.rfind("trace", 0) == 0) return std::nullopt;
-        c.norm = shown == "norm";
-        const int shift = comps[0] == "norm" || comps[0].rfind("trace", 0) == 0 ? 1 : 0;
-        if (!c.norm) c.at = int(std::find(comps.begin(), comps.end(), shown) - comps.begin()) - shift;
+        const ComponentRule rule = component_rule(name, f->ncomp, 3, component);
+        if (rule.kind == ComponentRule::Kind::trace) return std::nullopt;
+        c.norm = rule.kind == ComponentRule::Kind::norm;
+        c.magnitude = rule.kind == ComponentRule::Kind::magnitude;
+        c.at = rule.at;
     }
     c.cube = cached_cube(f->path, o.n * o.n * o.n * f->ncomp * o.bytes, std::nullopt);
     if (!c.cube) return std::nullopt;
@@ -2534,43 +2537,77 @@ Plane make_slice(const OutputSet& o, const std::string& name, int axis, std::opt
     p.v = component_values(o, name, slice_source(o, name, axis, index, gradient), n * n, component);
     return p;
 }
+
+// a stored grid's file a slice of it is kept by (g_recent); none: not a stored grid's, or not as it was listed
+std::optional<CubeKey> recent_key(const OutputSet& o, const std::string& name, int64_t index, const std::string& gradient) {
+    const FieldFile* f = o.dim == 3 && name != "caustic" && !o.from_velocity(name, gradient) ? o.file(name) : nullptr;
+    const auto key = f ? cube_key(f->path) : std::nullopt;
+    const int64_t listed = f ? o.n * o.n * o.n * f->ncomp * o.bytes : 0;
+    if (key) as_listed(f->path, key->size, listed);
+    return key && key->size == listed && index >= 0 && index < o.n ? key : std::nullopt;
+}
+Doubles recent_plane(const CubeKey& key, const std::string& name, const std::string& component, int axis, int64_t index) {
+    std::lock_guard<std::mutex> l(g_lock);
+    for (auto it = g_recent.begin(); it != g_recent.end(); ++it)
+        if (it->axis == axis && it->index == index && it->name == name && it->component == component && it->key == key) {
+            g_recent.splice(g_recent.end(), g_recent, it);
+            return g_recent.back().v;
+        }
+    return nullptr;
+}
+void keep_recent(const CubeKey& key, const std::string& name, const std::string& component, int axis, int64_t index,
+                 const std::vector<double>& plane) {
+    if (t_passing) return;
+    auto v = std::make_shared<const std::vector<double>>(plane);
+    std::lock_guard<std::mutex> l(g_lock);
+    g_recent.remove_if([&](const RecentPlane& r) {
+        return r.key.path == key.path && (!(r.key == key) || (r.axis == axis && r.index == index && r.name == name && r.component == component));
+    });
+    g_recent.push_back(RecentPlane{key, name, component, axis, index, std::move(v)});
+    int64_t used = 0;
+    for (const auto& r : g_recent) used += int64_t(r.v->size() * sizeof(double));
+    while (g_recent.size() > 1 && used > recent_budget()) {
+        used -= int64_t(g_recent.front().v->size() * sizeof(double));
+        g_recent.pop_front();
+    }
+}
+
+// two components of one slice, off one reading of it
+std::array<Plane, 2> two_slices(const OutputSet& o, const std::string& name, int axis, int64_t index,
+                                const std::array<std::string, 2>& components, const std::string& gradient) {
+    const int64_t n = o.n;
+    const auto key = recent_key(o, name, index, gradient);
+    std::array<Plane, 2> out{make_plane(0, 0), make_plane(0, 0)};
+    Doubles kept[2];
+    if (key)
+        for (int j : {0, 1}) kept[j] = recent_plane(*key, name, components[size_t(j)], axis, index);
+    std::vector<double> src;
+    if (!kept[0] || !kept[1]) src = slice_source(o, name, axis, index, gradient);
+    for (int j : {0, 1}) {
+        Plane& p = out[size_t(j)];
+        p.n0 = p.n1 = n;
+        p.v = kept[j] ? *kept[j] : component_values(o, name, src, n * n, components[size_t(j)]);
+        if (key && !kept[j]) keep_recent(*key, name, components[size_t(j)], axis, index, p.v);
+    }
+    return out;
+}
 }  // namespace
+
+PlanesPassing::PlanesPassing() : before_(t_passing) { t_passing = true; }
+PlanesPassing::~PlanesPassing() { t_passing = before_; }
 
 Plane slice(const OutputSet& o, const std::string& name, int axis, std::optional<int64_t> index_in,
             const std::string& component, const std::string& gradient) {
     const int64_t index = index_in ? *index_in : o.n / 2;
-    const FieldFile* f =
-        o.dim == 3 && name != "caustic" && !o.from_velocity(name, gradient) ? o.file(name) : nullptr;
-    const auto key = f ? cube_key(f->path) : std::nullopt;
-    const int64_t listed = f ? o.n * o.n * o.n * f->ncomp * o.bytes : 0;
-    if (key) as_listed(f->path, key->size, listed);
-    if (!key || key->size != listed || index < 0 || index >= o.n)
-        return make_slice(o, name, axis, index_in, component, gradient);
-    {
-        std::lock_guard<std::mutex> l(g_lock);
-        for (auto it = g_recent.begin(); it != g_recent.end(); ++it)
-            if (it->axis == axis && it->index == index && it->name == name && it->component == component &&
-                it->key == *key) {
-                g_recent.splice(g_recent.end(), g_recent, it);
-                Plane p = make_plane(o.n, o.n);
-                p.v = *g_recent.back().v;
-                return p;
-            }
+    const auto key = recent_key(o, name, index, gradient);
+    if (!key) return make_slice(o, name, axis, index_in, component, gradient);
+    if (const auto v = recent_plane(*key, name, component, axis, index)) {
+        Plane p = make_plane(o.n, o.n);
+        p.v = *v;
+        return p;
     }
     Plane p = make_slice(o, name, axis, index_in, component, gradient);
-    if (t_passing) return p;
-    auto v = std::make_shared<const std::vector<double>>(p.v);
-    {
-        std::lock_guard<std::mutex> l(g_lock);
-        g_recent.remove_if([&](const RecentPlane& r) { return r.key.path == key->path && !(r.key == *key); });
-        g_recent.push_back(RecentPlane{*key, name, component, axis, index, std::move(v)});
-        int64_t used = 0;
-        for (const auto& r : g_recent) used += int64_t(r.v->size() * sizeof(double));
-        while (g_recent.size() > 1 && used > recent_budget()) {
-            used -= int64_t(g_recent.front().v->size() * sizeof(double));
-            g_recent.pop_front();
-        }
-    }
+    keep_recent(*key, name, component, axis, index, p.v);
     return p;
 }
 
@@ -2638,9 +2675,13 @@ std::string average_why_not(const std::string& name) {
     return "";
 }
 
-bool mass_weighted(const OutputSet& o, const std::string& name) {
-    return (name == "velocity" || name == "velocity_rho") && o.has("density");
+std::string weight_of(const OutputSet& o, const std::string& name) {
+    const std::string by = name == "velocity" || name == "velocity_rho"                ? "density"
+                         : name == "gas_temperature" || name == "gas_metallicity" ? "gas_density" : "";
+    return !by.empty() && o.has(by) ? by : "";
 }
+
+bool mass_weighted(const OutputSet& o, const std::string& name) { return !weight_of(o, name).empty(); }
 
 namespace {
 // ... of any field, kept in memory in one form or another (slice()'s order of choice)
@@ -2713,6 +2754,70 @@ Plane volume_average(const OutputSet& o, const std::string& name, int axis, int6
 }
 }  // namespace
 
+namespace {
+// the mass W of averaged_plane's blocks (k planes from i0 on, f x f cells) and the sums M of mass times the field: of a vector
+// the components wanted, of one value a cell M[0]
+struct MassSums {
+    std::vector<double> W, M[3];
+};
+std::string part_of(const OutputSet& o, const std::string& name, const std::string& component, int q) {
+    return o.ncomp(name) > 1 ? std::string(1, "xyz"[q]) : component;
+}
+MassSums mass_sums(const OutputSet& o, const std::string& name, const std::string& component, int axis, int64_t i0, int64_t k,
+                   int64_t f, const std::vector<int>& wanted) {
+    const int64_t n = o.n, m = n / f;
+    const std::string by = weight_of(o, name);
+    MassSums s;
+    s.W.assign(size_t(m * m), 0.0);
+    for (int q : wanted) s.M[q].assign(size_t(m * m), 0.0);
+    // the t-th plane's rows of the density and the field's components: off the grids in memory, else its planes
+    std::optional<CellValues> grid[4];
+    bool memory = o.dim == 3 && (grid[0] = cell_values(o, by, "value", "stored"));
+    for (int q : wanted) memory = memory && (grid[q + 1] = cell_values(o, name, part_of(o, name, component, q), "stored"));
+    auto add = [&](int64_t planes, const auto& row_of) {
+#pragma omp parallel if (planes * n * n >= 65536)
+        {
+            std::vector<double> buf(static_cast<size_t>(4 * n));
+#pragma omp for schedule(static)
+            for (int64_t b = 0; b < m; b++)
+                for (int64_t t = 0; t < planes; t++)
+                    for (int64_t r = b * f; r < b * f + f; r++) {
+                        const double* rho = row_of(0, t, r, buf.data());
+                        double* const w = buf.data() + 3 * n;           // (after the rows read: no negative mass)
+                        for (int64_t c = 0; c < n; c++) w[c] = std::isfinite(rho[c]) && rho[c] > 0 ? rho[c] : 0.0;
+                        for (int q : wanted) {
+                            const double* vq = row_of(q + 1, t, r, buf.data() + n);
+                            double* to = s.M[q].data() + b * m;
+                            for (int64_t c = 0; c < m; c++)
+                                for (int64_t e = c * f; e < c * f + f; e++) to[c] += w[e] * vq[e];
+                        }
+                        double* to = s.W.data() + b * m;
+                        for (int64_t c = 0; c < m; c++)
+                            for (int64_t e = c * f; e < c * f + f; e++) to[c] += w[e];
+                    }
+        }
+    };
+    auto plane_at = [&](int64_t t) { return ((i0 + t) % n + n) % n; };
+    if (memory) {
+        add(k, [&](int which, int64_t t, int64_t r, double* buf) {
+            grid[which]->row(axis, plane_at(t), r, buf);
+            return static_cast<const double*>(buf);
+        });
+        if (grid[0]->cube) check_lost(o.file(by)->path, grid[0]->cube);
+        for (int q : wanted)
+            if (grid[q + 1]->cube) check_lost(o.file(name)->path, grid[q + 1]->cube);
+    } else {
+        for (int64_t t = 0; t < k; t++) {
+            Plane p[4];
+            p[0] = slice(o, by, axis, plane_at(t), "value");
+            for (int q : wanted) p[q + 1] = slice(o, name, axis, plane_at(t), part_of(o, name, component, q));
+            add(1, [&](int which, int64_t, int64_t r, double*) { return p[which].v.data() + r * n; });
+        }
+    }
+    return s;
+}
+}  // namespace
+
 Plane averaged_plane(const OutputSet& o, const std::string& name, int axis, int64_t i0, int64_t k, int64_t f,
                      const std::string& component, const std::string& gradient, std::optional<bool> wrap_in) {
     const int64_t n = o.n;
@@ -2725,68 +2830,26 @@ Plane averaged_plane(const OutputSet& o, const std::string& name, int axis, int6
         if (!why.empty()) throw std::runtime_error("not averaged: " + why);
     }
     if (!wrap_in.value_or(o.wraps())) i0 = std::min(std::max<int64_t>(0, i0), n - k);
+    const bool vector = o.ncomp(name) > 1;
     const bool mass = mass_weighted(o, name) &&
-                      (component == "norm" || component == "x" || component == "y" || component == "z");
+                      (!vector || component == "norm" || component == "x" || component == "y" || component == "z");
     if (!mass) return volume_average(o, name, axis, i0, k, f, component, gradient);
     const int64_t m = n / f;
-    const int comps = o.dim == 2 ? 2 : 3;
-    std::vector<double> W(size_t(m * m), 0.0), M[3];
-    for (auto& v : M) v.assign(size_t(m * m), 0.0);
-    // the t-th plane's rows of the density and the velocity's components: off the grids in memory, else its planes
-    std::optional<CellValues> grid[4];
-    static const char* const kXyz[3] = {"x", "y", "z"};
-    if (o.dim == 3 && (grid[0] = cell_values(o, "density", "value", "stored")))
-        for (int q = 0; q < comps; q++)
-            if (!(grid[q + 1] = cell_values(o, name, kXyz[q], "stored"))) break;
-    const bool memory = grid[0] && grid[1] && grid[2] && grid[3];
-    auto add = [&](int64_t planes, const auto& row_of) {
-#pragma omp parallel if (planes * n * n >= 65536)
-        {
-            std::vector<double> buf(static_cast<size_t>(4 * n));
-#pragma omp for schedule(static)
-            for (int64_t b = 0; b < m; b++)
-                for (int64_t t = 0; t < planes; t++)
-                    for (int64_t r = b * f; r < b * f + f; r++) {
-                        const double* rho = row_of(0, t, r, buf.data());
-                        double* const w = buf.data() + 3 * n;           // (after the rows read: no negative mass)
-                        for (int64_t c = 0; c < n; c++) w[c] = std::isfinite(rho[c]) && rho[c] > 0 ? rho[c] : 0.0;
-                        for (int q = 0; q < comps; q++) {
-                            const double* vq = row_of(q + 1, t, r, buf.data() + n);
-                            double* to = M[q].data() + b * m;
-                            for (int64_t c = 0; c < m; c++)
-                                for (int64_t e = c * f; e < c * f + f; e++) to[c] += w[e] * vq[e];
-                        }
-                        double* to = W.data() + b * m;
-                        for (int64_t c = 0; c < m; c++)
-                            for (int64_t e = c * f; e < c * f + f; e++) to[c] += w[e];
-                    }
-        }
-    };
-    auto plane_at = [&](int64_t t) { return ((i0 + t) % n + n) % n; };
-    if (memory) {
-        add(k, [&](int which, int64_t t, int64_t r, double* buf) {
-            grid[which]->row(axis, plane_at(t), r, buf);
-            return static_cast<const double*>(buf);
-        });
-        if (grid[0]->cube) check_lost(o.file("density")->path, grid[0]->cube);
-        if (grid[1]->cube) check_lost(o.file(name)->path, grid[1]->cube);
-    } else {
-        for (int64_t t = 0; t < k; t++) {
-            Plane p[4];
-            p[0] = slice(o, "density", axis, plane_at(t), "value");
-            for (int q = 0; q < comps; q++) p[q + 1] = slice(o, name, axis, plane_at(t), kXyz[q]);
-            add(1, [&](int which, int64_t, int64_t r, double*) { return p[which].v.data() + r * n; });
-        }
-    }
+    std::vector<int> wanted{0, 1, 2};
+    if (!vector) wanted = {0};
+    else if (o.dim == 2) wanted = {0, 1};
+    else if (component != "norm") wanted = {component[0] - 'x'};
+    const MassSums sums = mass_sums(o, name, component, axis, i0, k, f, wanted);
+    const std::vector<double>& W = sums.W;
     std::vector<double> plain[3];               // a block without mass: its plain mean
     if (std::any_of(W.begin(), W.end(), [](double w) { return !(w > 0); }))
-        for (int q = 0; q < comps; q++)
-            plain[q] = volume_average(o, name, axis, i0, k, f, std::string(1, "xyz"[q]), gradient).v;
+        for (int q : wanted)
+            plain[q] = volume_average(o, name, axis, i0, k, f, part_of(o, name, component, q), gradient).v;
     Plane out = make_plane(m, m);
     for (size_t b = 0; b < out.v.size(); b++) {
         double v[3] = {0, 0, 0};
-        for (int q = 0; q < comps; q++) v[q] = W[b] > 0 ? M[q][b] / W[b] : plain[q][b];
-        out.v[b] = component == "norm" ? std::sqrt(v[0] * v[0] + v[1] * v[1] + v[2] * v[2]) : v[component[0] - 'x'];
+        for (int q : wanted) v[q] = W[b] > 0 ? sums.M[q][b] / W[b] : plain[q][b];
+        out.v[b] = !vector ? v[0] : component == "norm" ? std::sqrt(v[0] * v[0] + v[1] * v[1] + v[2] * v[2]) : v[component[0] - 'x'];
     }
     return out;
 }
@@ -2799,10 +2862,7 @@ Plane slab_plane(const OutputSet& o, const std::string& name, int axis, int64_t 
 
 std::vector<Plane> slab_planes(const OutputSet& o, const std::string& name, int axis, const std::vector<int64_t>& indices,
                                int64_t thickness, const std::string& component, const std::string& gradient) {
-    struct Passing {
-        Passing() { t_passing = true; }
-        ~Passing() { t_passing = false; }
-    } const passing;
+    const PlanesPassing passing;
     prefetch_derived(o, name, component, gradient);     // (a mean-field derivative's values in one go, when they fit)
     std::vector<Plane> out;
     for (int64_t i : indices) out.push_back(slab_plane(o, name, axis, i, thickness, component, gradient));
@@ -2885,73 +2945,75 @@ std::vector<std::string> source_files(const OutputSet& o, const std::string& nam
     return out;
 }
 
-std::optional<Arrows> arrow_field(const OutputSet& o, const std::string& name, int axis, std::optional<int64_t> index_in,
-                                  int per_side, double smooth_sigma, const std::string& gradient,
-                                  const ArrowOptions& opt) {
+namespace {
+// is the field a vector with a component along every axis?
+bool has_vectors(const OutputSet& o, const std::string& name, const std::string& gradient) {
     const FieldFile* ff = o.file(name);
-    if (o.from_velocity(name, gradient) ? o.ncomp(name) != o.dim : !ff || ff->ncomp != o.dim) return std::nullopt;
-    int rest[2] = {0, 1};
-    if (o.dim == 3) {
-        int r = 0;
-        for (int a = 0; a < 3; a++)
-            if (a != axis) rest[r++] = a;
-    }
-    const int64_t index = index_in ? *index_in : o.n / 2;
+    return o.from_velocity(name, gradient) ? o.ncomp(name) == o.dim : ff && ff->ncomp == o.dim;
+}
+
+// the axes in a slice's plane, its rows' first
+std::array<int, 2> plane_axes(const OutputSet& o, int axis) {
+    std::array<int, 2> rest{0, 1};
+    if (o.dim == 3)
+        for (int a = 0, r = 0; a < 3; a++)
+            if (a != axis) rest[size_t(r++)] = a;
+    return rest;
+}
+
+// two components of a vector field on a slice (or averaged over a slab), smoothed
+struct TwoComponents {
+    Plane u, v;                     // times the weights when there are any
+    // the weights: the density (the velocity's mass), smoothed with the momentum so the ratio stays a velocity
+    std::optional<Plane> rho;
+    std::vector<double> ru, rv;     // the velocity itself, for a block without mass
+};
+TwoComponents two_components(const OutputSet& o, const std::string& name, int axis, int64_t index, double smooth_sigma,
+                             const std::string& gradient, const ArrowOptions& opt, const std::array<int, 2>& axes) {
     const int64_t n = o.n;
     const bool wrap = opt.wrap.value_or(o.wraps());
     const bool mass = opt.mass && mass_weighted(o, name);
-    const std::string along[2] = {std::string(1, "xyz"[rest[0]]), std::string(1, "xyz"[rest[1]])};
+    const std::array<std::string, 2> along{std::string(1, "xyz"[axes[0]]), std::string(1, "xyz"[axes[1]])};
     // the slab's planes (slab_plane's)
     const int64_t thick = o.dim == 2 ? 1 : std::clamp<int64_t>(opt.thickness, 1, n);
     int64_t first = index - (thick - 1) / 2;
     if (thick > 1 && !wrap) first = std::clamp<int64_t>(first, 0, n - thick);
-    auto at = [&](int64_t t) { return thick > 1 ? ((first + t) % n + n) % n : index; };
-    auto read = [&](int64_t i, Plane& a, Plane& b) {
-        const auto src = slice_source(o, name, axis, i, gradient);
-        a.v = component_values(o, name, src, n * n, along[0]);
-        b.v = component_values(o, name, src, n * n, along[1]);
-    };
-    Plane u = make_plane(n, n), v = make_plane(n, n);
+    TwoComponents out{make_plane(n, n), make_plane(n, n), std::nullopt, {}, {}};
+    Plane &u = out.u, &v = out.v;
+    std::optional<Plane>& rho = out.rho;
+    std::vector<double>&ru = out.ru, &rv = out.rv;
     if (thick > 1 && !mass) {
         u = slab_plane(o, name, axis, index, thick, along[0], gradient, wrap);
         v = slab_plane(o, name, axis, index, thick, along[1], gradient, wrap);
-    } else {
-        read(at(0), u, v);
-    }
-    // the weights: the density (the velocity's mass), smoothed with the momentum so the ratio stays a velocity
-    std::optional<Plane> rho;
-    std::vector<double> ru, rv;     // the velocity itself, for a block without mass
-    if (mass) {
-        const int64_t cells = n * n;
-        auto weigh = [cells](Plane& d, Plane& a, Plane& b) {
-            double *const m = d.v.data(), *const a0 = a.v.data(), *const a1 = b.v.data();
-#pragma omp parallel for schedule(static) if (cells >= 65536)
-            for (int64_t k = 0; k < cells; k++) {
-                const double w = std::isfinite(m[k]) ? std::max(m[k], 0.0) : 0.0;
-                m[k] = w;
-                a0[k] *= w;
-                a1[k] *= w;
-            }
-        };
-        auto add = [cells](std::vector<double>& to, const std::vector<double>& from) {
-            double* const s = to.data();
-            const double* const x = from.data();
-#pragma omp parallel for schedule(static) if (cells >= 65536)
-            for (int64_t k = 0; k < cells; k++) s[k] += x[k];
-        };
-        rho = slice(o, "density", axis, at(0));
-        ru = u.v, rv = v.v;
-        weigh(*rho, u, v);
-        for (int64_t t = 1; t < thick; t++) {
-            Plane d = slice(o, "density", axis, at(t)), a = make_plane(n, n), b = make_plane(n, n);
-            read(at(t), a, b);
-            add(ru, a.v), add(rv, b.v);
-            weigh(d, a, b);
-            add(rho->v, d.v), add(u.v, a.v), add(v.v, b.v);
+    } else if (thick > 1) {
+        MassSums s = mass_sums(o, name, "", axis, first, thick, 1, {axes[0], axes[1]});
+        // the velocity itself: the momentum over the mass, without mass the plain mean
+        const bool empty = std::any_of(s.W.begin(), s.W.end(), [](double w) { return !(w > 0); });
+        for (int j : {0, 1}) {
+            std::vector<double>& plain = j ? rv : ru;
+            if (empty) plain = volume_average(o, name, axis, first, thick, 1, along[j], gradient).v;
+            else plain.assign(s.W.size(), 0.0);
+            const std::vector<double>& m = s.M[axes[size_t(j)]];
+            for (size_t k = 0; k < plain.size(); k++)
+                if (s.W[k] > 0) plain[k] = m[k] / s.W[k];
         }
-        if (thick > 1) {
-            for (double& x : ru) x /= double(thick);
-            for (double& x : rv) x /= double(thick);
+        rho = make_plane(n, n);
+        rho->v = std::move(s.W), u.v = std::move(s.M[axes[0]]), v.v = std::move(s.M[axes[1]]);
+    } else {
+        auto two = two_slices(o, name, axis, index, along, gradient);
+        u = std::move(two[0]), v = std::move(two[1]);
+    }
+    if (mass && thick <= 1) {
+        const int64_t cells = n * n;
+        rho = slice(o, "density", axis, index);
+        ru = u.v, rv = v.v;
+        double *const m = rho->v.data(), *const a0 = u.v.data(), *const a1 = v.v.data();
+#pragma omp parallel for schedule(static) if (cells >= 65536)
+        for (int64_t k = 0; k < cells; k++) {
+            const double w = std::isfinite(m[k]) ? std::max(m[k], 0.0) : 0.0;
+            m[k] = w;
+            a0[k] *= w;
+            a1[k] *= w;
         }
     }
     if (smooth_sigma > 0) {
@@ -2959,6 +3021,21 @@ std::optional<Arrows> arrow_field(const OutputSet& o, const std::string& name, i
         smooth(v, smooth_sigma, wrap);
         if (rho) smooth(*rho, smooth_sigma, wrap);
     }
+    return out;
+}
+}  // namespace
+
+std::optional<Arrows> arrow_field(const OutputSet& o, const std::string& name, int axis, std::optional<int64_t> index_in,
+                                  int per_side, double smooth_sigma, const std::string& gradient,
+                                  const ArrowOptions& opt) {
+    if (!has_vectors(o, name, gradient)) return std::nullopt;
+    const std::array<int, 2> rest = plane_axes(o, axis);
+    const int64_t index = index_in ? *index_in : o.n / 2;
+    const int64_t n = o.n;
+    const TwoComponents two = two_components(o, name, axis, index, smooth_sigma, gradient, opt, rest);
+    const Plane &u = two.u, &v = two.v;
+    const std::optional<Plane>& rho = two.rho;
+    const std::vector<double>&ru = two.ru, &rv = two.rv;
     const int64_t n0 = n, n1 = n;
     const int64_t step = std::max<int64_t>(1, int64_t(std::nearbyint(double(std::max(n0, n1)) / per_side)));
     const int64_t m0 = n0 / step * step, m1 = n1 / step * step;
@@ -3040,6 +3117,119 @@ std::optional<Arrows> arrow_field(const OutputSet& o, const std::string& name, i
     a.axes[0] = rest[0];
     a.axes[1] = rest[1];
     return a;
+}
+
+// ------------------------------------------------------------------------------------------------ a map of vectors
+Plane VectorField::speed() const {
+    Plane p = make_plane(n0, n1);
+    const int64_t cells = n0 * n1;
+#pragma omp parallel for schedule(static) if (cells >= 65536)
+    for (int64_t i = 0; i < cells; i++) {
+        const double a = u[size_t(i)], b = v[size_t(i)];
+        p.v[size_t(i)] = std::sqrt(a * a + b * b);
+    }
+    return p;
+}
+
+VectorField vector_field(const Plane& u, const Plane& v, const Plane* weights) {
+    VectorField f;
+    f.n0 = u.n0, f.n1 = u.n1;
+    const int64_t cells = f.n0 * f.n1;
+    if (v.n0 != f.n0 || v.n1 != f.n1 || (weights && (weights->n0 != f.n0 || weights->n1 != f.n1)))
+        throw std::runtime_error("the components' planes differ in size");
+    f.u.resize(size_t(cells)), f.v.resize(size_t(cells));
+    if (weights) f.w.resize(size_t(cells));
+#pragma omp parallel for schedule(static) if (cells >= 65536)
+    for (int64_t i = 0; i < cells; i++) {
+        f.u[size_t(i)] = float(u.v[size_t(i)]);
+        f.v[size_t(i)] = float(v.v[size_t(i)]);
+        if (weights) {
+            const double w = weights->v[size_t(i)];
+            f.w[size_t(i)] = std::isfinite(w) && w > 0 ? float(w) : 0.0f;
+        }
+    }
+    return f;
+}
+
+std::optional<VectorField> vector_field(const OutputSet& o, const std::string& name, int axis, int64_t index, double sigma,
+                                        const std::string& gradient, int64_t thickness,
+                                        std::optional<std::array<int, 2>> along, bool smooth3d) {
+    if (!has_vectors(o, name, gradient)) return std::nullopt;
+    ArrowOptions opt;
+    opt.thickness = thickness;
+    const auto axes = along.value_or(plane_axes(o, axis));
+    const std::string first(1, "xyz"[axes[0]]), second(1, "xyz"[axes[1]]);
+    smooth3d = smooth3d && sigma > 0 && thickness <= 1 && smooth3d_kind(o, name, gradient).empty();
+    if (thickness <= 1 && (smooth3d || !(sigma > 0))) {       // one plane, of the grid or of its cubes smoothed in 3D
+        Plane u = make_plane(0, 0), v = u;
+        if (smooth3d) {
+            u = map_plane(o, name, axis, index, first, gradient, sigma, true);
+            v = map_plane(o, name, axis, index, second, gradient, sigma, true);
+        } else {
+            auto two = two_slices(o, name, axis, index, {first, second}, gradient);
+            u = std::move(two[0]), v = std::move(two[1]);
+        }
+        if (!mass_weighted(o, name)) return vector_field(u, v);
+        const Plane rho = slice(o, "density", axis, index);
+        return vector_field(u, v, &rho);
+    }
+    TwoComponents two = two_components(o, name, axis, index, sigma, gradient, opt, axes);
+    if (two.rho) {                          // the momentum over the mass
+        const int64_t cells = o.n * o.n;
+        double *const u = two.u.v.data(), *const v = two.v.v.data();
+        const double *const m = two.rho->v.data(), *const u0 = two.ru.data(), *const v0 = two.rv.data();
+#pragma omp parallel for schedule(static) if (cells >= 65536)
+        for (int64_t i = 0; i < cells; i++) {
+            const bool some = m[i] > 0;
+            u[i] = some ? u[i] / m[i] : u0[i];
+            v[i] = some ? v[i] / m[i] : v0[i];
+        }
+    }
+    return vector_field(two.u, two.v, two.rho ? &*two.rho : nullptr);
+}
+
+VectorBlocks vector_blocks(const VectorField& f, int64_t s0, int64_t s1, const std::array<int64_t, 4>& part) {
+    VectorBlocks b;
+    b.s0 = s0 = std::max<int64_t>(1, s0), b.s1 = s1 = std::max<int64_t>(1, s1);
+    // a last block of at least half its cells counts too
+    auto count = [](int64_t n, int64_t s) { return std::max<int64_t>(1, (n + s / 2) / s); };
+    const int64_t all0 = count(f.n0, s0), all1 = count(f.n1, s1);
+    const int64_t i0 = std::clamp<int64_t>(part[0] / s0, 0, all0), i1 = std::clamp<int64_t>((part[1] + s0 - 1) / s0, i0, all0);
+    const int64_t j0 = std::clamp<int64_t>(part[2] / s1, 0, all1), j1 = std::clamp<int64_t>((part[3] + s1 - 1) / s1, j0, all1);
+    const int64_t rows = i1 - i0, cols = j1 - j0;
+    std::vector<std::array<double, 4>> at(static_cast<size_t>(rows * cols));
+#pragma omp parallel for schedule(static) if (rows * cols * s0 * s1 >= 65536)
+    for (int64_t k = 0; k < rows * cols; k++) {
+        const int64_t r0 = (i0 + k / cols) * s0, r1 = std::min(f.n0, r0 + s0);
+        const int64_t c0 = (j0 + k % cols) * s1, c1 = std::min(f.n1, c0 + s1);
+        double su = 0, sv = 0, sw = 0, pu = 0, pv = 0;
+        int64_t cells = 0;
+        for (int64_t r = r0; r < r1; r++)
+            for (int64_t c = c0; c < c1; c++) {
+                const size_t i = size_t(r * f.n1 + c);
+                const double u = f.u[i], v = f.v[i];
+                if (!std::isfinite(u) || !std::isfinite(v)) continue;
+                const double w = f.w.empty() ? 1.0 : double(f.w[i]);
+                su += w * u, sv += w * v, sw += w, pu += u, pv += v, cells++;
+            }
+        const double nan = std::numeric_limits<double>::quiet_NaN();
+        at[size_t(k)] = {0.5 * double(r0 + r1), 0.5 * double(c0 + c1),
+                         !cells ? nan : sw > 0 ? su / sw : pu / double(cells),
+                         !cells ? nan : sw > 0 ? sv / sw : pv / double(cells)};
+    }
+    for (const auto& [r, c, u, v] : at) {
+        if (!std::isfinite(u) || !std::isfinite(v)) continue;
+        b.r.push_back(r), b.c.push_back(c), b.u.push_back(u), b.v.push_back(v);
+        b.speed.push_back(std::sqrt(u * u + v * v));
+    }
+    return b;
+}
+
+int64_t vector_step(int64_t n, double shown, int per_side) {
+    const double base = std::max(1.0, std::nearbyint(double(n) / std::max(1, per_side)));
+    // two steps for every halving of the part shown, so that the arrows stay in place while the view zooms between
+    const double halvings = shown > 0 && shown < 1 ? 0.5 * std::floor(2.0 * std::log2(1.0 / shown) + 0.5) : 0.0;
+    return std::max<int64_t>(1, int64_t(std::ceil(base / std::exp2(halvings) - 0.25)));
 }
 
 
@@ -3372,13 +3562,14 @@ double smooth3d_need(const OutputSet& o, const std::string& name, double sigma) 
     return raw + values + 4.0 * cells + 2 * kSmooth3dChunk;
 }
 
-std::string smooth3d_why(const OutputSet& o, const std::string& name, const std::string& gradient, bool hires, double sigma) {
+std::string smooth3d_why(const OutputSet& o, const std::string& name, const std::string& gradient, bool hires, double sigma,
+                         int cubes) {
     const std::string why = smooth3d_kind(o, name, gradient, hires);
     if (!why.empty()) return why;
-    if ((half_smooths(o, sigma) ? double(HalfSmoothed::kept_bytes(o.n)) : 4.0 * double(o.n) * double(o.n) * double(o.n)) >
-        double(budget_now()))
+    const double one = half_smooths(o, sigma) ? double(HalfSmoothed::kept_bytes(o.n)) : 4.0 * double(o.n) * double(o.n) * double(o.n);
+    if (cubes * one > double(budget_now()))
         return g_capped ? "not enough memory while a job runs" : "the cube is larger than the memory Explore may use";
-    const double need = smooth3d_need(o, name, sigma);
+    const double need = smooth3d_need(o, name, sigma) + (cubes - 1) * one;
     if (need > 0) {
         const double free_b = available_memory_bytes();
         if (free_b > 0 && need / gb::kMemory > free_b / gb::kMemory - kSmooth3dHeadroomGB)
@@ -3663,10 +3854,10 @@ bool loading(const std::string& key) {
 
 namespace {
 // component_values for a whole chunk of a grid file, straight from its bytes, for a field that is not a curl: a scalar,
-// a vector's norm, one component or a tensor's trace (the same numbers, in the same order of operations); mode -1:
-// another case (component_values itself)
+// a vector's norm, one component, a tensor's trace or magnitude (the same numbers, in the same order of operations);
+// mode -1: another case (component_values itself)
 struct DirectValues {
-    int mode = -1;                       // 0 the value, 1 the norm, 2 component idx, 3 the trace of a d x d tensor
+    int mode = -1;                       // 0 the value, 1 the norm, 2 component idx, 3 the trace of a d x d tensor, 4 its magnitude
     int idx = 0, d = 0;
     double factor = 1.0;
     DirectValues(const OutputSet& o, const std::string& name, const std::string& component_in) {
@@ -3677,18 +3868,12 @@ struct DirectValues {
             mode = 0;
             return;
         }
-        const auto comps = components(name, nc, o.dim);
-        const std::string component =
-            std::find(comps.begin(), comps.end(), component_in) == comps.end() ? comps[0] : component_in;
-        if (component == "norm") {
-            mode = 1;
-        } else if (component.rfind("trace", 0) == 0) {
-            mode = 3;
-            d = int(std::lround(std::sqrt(double(nc))));
-        } else {
-            const int shift = comps[0] == "norm" || comps[0].rfind("trace", 0) == 0 ? 1 : 0;
-            idx = int(std::find(comps.begin(), comps.end(), component) - comps.begin()) - shift;
-            mode = 2;
+        const ComponentRule rule = component_rule(name, nc, o.dim, component_in);
+        switch (rule.kind) {
+            case ComponentRule::Kind::norm: mode = 1; break;
+            case ComponentRule::Kind::trace: mode = 3, d = rule.at; break;
+            case ComponentRule::Kind::magnitude: mode = 4; break;
+            case ComponentRule::Kind::one: mode = 2, idx = rule.at; break;
         }
     }
     template <class T>
@@ -3712,6 +3897,10 @@ struct DirectValues {
                 v = std::sqrt(acc);
             } else if (mode == 2) {
                 v = at(b + idx);
+            } else if (mode == 4) {
+                T own[9];
+                std::memcpy(own, bytes + b * int64_t(sizeof(T)), size_t(std::min<int64_t>(nc, 9)) * sizeof(T));
+                v = shear_magnitude(own, int(std::min<int64_t>(nc, 9)));
             } else {
                 double s = 0.0;
                 for (int c = 0; c < d; c++) s += at(b + c * d + c);

@@ -506,6 +506,110 @@ def t_native_grid():
         sizes.append(f"{kind} {a[0]}x{a[1]} (script {b[0]}x{b[1]})")
     return ", ".join(sizes)
 
+def t_vectors():
+    """The velocity's arrows in a saved figure, one map, a figure grid's panels and a nested zoom, also without the option Arrows and
+    flow lines: the app's drawing and the script's are the same picture, on white; the figure's data."""
+    from PIL import Image
+    out = TMP / "vectors"
+    kinds = {"figure": {"arrows": False}, "full": {"kind": "full"}, "bare": {"margins": "none", "width": 480, "width_unit": "px"}}
+    views = {"map": [], "grid": [{"press": "grid_fill_f"}, {"set": {"grid_layout": "1x2", "grid_0_3": "velocity", "grid_1_3": "density", "view": "grid"}}],
+             "nested": [{"set": {"nested_layout": "1x2", "view": "nested"}}]}
+    seen, said = {}, []
+    rc = TMP / "mplrc"
+    rc.mkdir(exist_ok=True)
+    (rc / "matplotlibrc").write_text("")
+    for who, env in (("app", ALONE), ("script", {"LAMINA_NATIVE_FIGURES": "0", "MATPLOTLIBRC": str(rc)})):
+        st = [{"tab": 5}, {"set": {"field": "velocity", "axis": 2}}]
+        for v, on in views.items():
+            (out / who / v).mkdir(parents=True)
+            st += [*on, {"save_bundle": {"dir": str(out / who / v)}},
+                   *({"save": {"path": str(out / who / f"{v}-{k}.png"), "options": o}} for k, o in kinds.items())]
+        d = steps(*st, env=env)
+        assert all(x.get("saved", True) for x in d), [x["message"] for x in d if not x.get("saved", True)]
+        for f in (out / who).glob("*.png"):
+            seen[who, f.stem] = np.asarray(Image.open(f).convert("RGB")).astype(float)
+    for v in views:
+        for k in kinds:
+            a, b = seen["app", f"{v}-{k}"], seen["script", f"{v}-{k}"]
+            assert max(abs(p - q) for p, q in zip(a.shape, b.shape)) <= (0.01 * max(a.shape) if k == "figure" else 0), (v, k, a.shape, b.shape)
+            assert (a.min(-1) > 250).mean() > 0.1, (v, k)
+            if k != "figure":
+                h, w = (m // 8 * 8 for m in a.shape[:2])
+                a, b = (x[:h, :w].reshape(h // 8, 8, w // 8, 8, 3).mean((1, 3)) for x in (a, b))
+                said.append(float(np.abs(a - b).mean()))
+                assert said[-1] < 6, (v, k, said[-1])
+    p = json.loads((out / "app" / "map" / "figure.json").read_text())["panels"][0]
+    layer, = p["overlay"]["vectors"]
+    assert "arrows" not in p["overlay"] and len(layer["x"]) == N * N == len(layer["colours"]) and layer["shaft"] > 0, list(p["overlay"])
+    of = json.loads((out / "app" / "grid" / "figure.json").read_text())["panels"]
+    assert [len(q["overlay"].get("vectors", [])) for q in of] == [1, 0], [list(q["overlay"]) for q in of]
+    return "mean differences " + ", ".join(f"{x:.1f}" for x in said)
+
+
+def t_vectors_shape():
+    """The velocity's arrows of a box with unequal sides and of a part shown: their length in the saved figure, in every unit, kept
+    inside the axes; a full-resolution picture large enough to see them, in a figure grid with an edge round them."""
+    from PIL import Image
+    n, out = 48, TMP / "vectors_shape"
+    d, cube, flat = (out / q for q in ("box", "cube", "flat"))
+    for q, sides in ((d, [0, 40, 0, 20, 0, 10]), (cube, [0, 40] * 3), (flat, [0, 40] * 2)):
+        q.mkdir(parents=True)
+        dim = len(sides) // 2
+        x = np.indices((n,) * dim) * (2 * np.pi / n)
+        np.stack([300 * np.sin(x[1]), 300 * np.cos(x[0]), 0 * x[0]][:dim], -1).astype(np.float32).tofile(q / "ps_output.a_vel")
+        np.exp(2 * np.sin(3 * x[0]) + 2 * np.cos(4 * x[1])).astype(np.float32).tofile(q / "ps_output.a_den")
+        (q / "ps_output.gui.json").write_text(json.dumps({"estimator": "ps", "box_mpc": sides, "dim": dim, "periodic": False, "h": 0.7}))
+    svg = native_svg()
+    save = lambda f, **o: {"save": {"path": str(out / f), "options": o}}                        # noqa: E731
+    bare = {"margins": "none", "width": 480, "width_unit": "px"}
+    to = lambda f: {"save_bundle": {"dir": str(out / f)}}                                        # noqa: E731
+    for f in ("whole", "part", "alone", "panel"):
+        (out / f).mkdir()
+    start, cubic, plane = ([{"tab": 5}, {"select": str(q / "ps_output")}, {"set": {"field": "velocity"}}, {"set": {"axis": 2}}] for q in (d, cube, flat))
+    grid = [{"set": {"grid_layout": "1x2"}}, {"press": "grid_fill_f"}, {"set": {"grid_0_3": "velocity", "grid_1_3": "density", "view": "grid"}}]
+    r = steps(*start, to("whole"), {"zoom_view": 4.0}, to("part"), save("part.png", kind="full"), *([save("part.svg")] if svg else []),
+              {"zoom_view": 0.01}, *grid, save("grid.png", kind="full"), dirs=(d,), env=ALONE)
+    r += steps(*plane[:3], {"set": {"smooth": 3.0}}, to("alone"), *grid, {"set": {"grid_1_3": "velocity"}}, {"set": {"view": "map"}}, *cubic[1:],
+               {"set": {"field": "density", "smooth": 3.0, "smooth3d": True}, "dump": True}, {"set": {"view": "grid"}}, to("panel"),
+               dirs=(flat, cube), env=ALONE)
+    assert [e["map"]["smooth3d"] for e in r if "map" in e] == [True], "the map smoothed in 3D"
+    script = {"LAMINA_NATIVE_FIGURES": "0"}
+    r += steps(*start, *(save(f"{u}.png", unit=u, **bare) for u in ("mpc", "mpc_h", "cells")), dirs=(d,), env=script)
+    r += steps(*cubic, *grid, *(save(f"grid_{u}.png", unit=u, **bare) for u in ("mpc", "cells")), dirs=(cube,), env=script)
+    assert all(e.get("saved", True) for e in r), [e["message"] for e in r if not e.get("saved", True)]
+    for f in ("whole", "part"):
+        p, = json.loads((out / f / "figure.json").read_text())["panels"]
+        a, = p["overlay"]["vectors"]
+        side = np.diff(np.unique(np.round(a["x"], 6)))[0]
+        long = np.hypot(a["u"], a["v"]).max() / side
+        assert (3.19 if f == "whole" else 2.5) < long < 3.201 and abs(a["shaft"] / side - 0.19) < 0.001, (f, side, long, a["shaft"])
+    a, b, c = (np.asarray(Image.open(out / f"{u}.png").convert("RGB")).astype(float) for u in ("mpc", "mpc_h", "cells"))
+    assert a.shape == b.shape and np.abs(a - b).mean() < 0.5, (a.shape, b.shape, np.abs(a - b).mean())
+    assert all((q[:, -(q.shape[1] // 8):].min(-1) < 200).mean() > 0.1 for q in (a, b, c)), "arrows up to the edge"
+    a, b = (np.asarray(Image.open(out / f"grid_{u}.png").convert("RGB")).astype(float) for u in ("mpc", "cells"))
+    assert a.shape == b.shape and np.abs(a - b).mean() < 0.5, ("a figure grid", a.shape, b.shape, np.abs(a - b).mean())
+    # a panel of a 2D run beside a map smoothed in 3D: smoothed as the run's own map
+    alone, panel = (json.loads((out / f / "figure.json").read_text())["panels"][0]["overlay"]["vectors"][0] for f in ("alone", "panel"))
+    assert len(alone["u"]) == len(panel["u"]) == n * n, (len(alone["u"]), len(panel["u"]))
+    assert np.hypot(alone["u"], alone["v"]).max() > 1, "arrows"
+    np.testing.assert_allclose([alone[k] for k in "xyuv"], [panel[k] for k in "xyuv"], atol=1e-6)
+    size = Image.open(out / "part.png").size
+    assert max(size) >= 2048, size
+    g = np.asarray(Image.open(out / "grid.png").convert("RGB")).astype(int)
+    edge = (np.abs(g - 150).max(-1) == 0)
+    half = edge[0, :g.shape[1] // 2 - 6].mean(), edge[:, 0].mean()                               # (the arrows over it)
+    assert min(half) > 0.3 and not edge[:, -1].any(), half
+    if svg:
+        text = (out / "part.svg").read_text()
+        x0, y0, w, h = (float(v) for v in re.findall(r'<rect x="([\d.]+)" y="([\d.]+)" width="([\d.]+)" height="([\d.]+)"/>', text)[1])     # the frame
+        # (each arrow a <path d=...>, since Qt 6.12 a <polygon points=...>; those of one colour can share a <g>)
+        shapes = [q for g in re.findall(r'<g fill="#(?!000000|ffffff)[^>]*>(.*?)</g>', text, re.S)
+                  for q in re.findall(r'<(?:path|polygon)\b[^>]*?\s(?:d|points)="([^"]+)"', g)]
+        ends = [np.array(re.findall(r"(-?[\d.]+),(-?[\d.]+)", q), float) for q in shapes]
+        assert len(ends) > 50 and all((q >= (x0 - 0.01, y0 - 0.01)).all() and (q <= (x0 + w + 0.01, y0 + h + 0.01)).all() for q in ends), len(ends)
+    return f"part shown {size[0]} x {size[1]}"
+
+
 def t_grid():
     out = TMP / "grid"
     out.mkdir(exist_ok=True)
@@ -713,6 +817,8 @@ words.check("the app's own drawer: PNG, PDF, a width in pixels, full resolution 
 words.check("the figure grid saved: figure, full resolution, no margins; its data", t_grid, windows=None)
 check("the figure grid drawn by the app itself: separate panels, a width, PDF, full resolution (PNG, PDF, SVG), no "
       "margins, merged, a nested zoom; as large as the script's", t_native_grid)
+check("the velocity's arrows saved: a map, a figure grid, a nested zoom (the app and the script)", t_vectors)
+check("the velocity's arrows saved of a box with unequal sides, of a part shown, in other units: their length and their size", t_vectors_shape)
 check("the figure grid of maps finer than the figure: thin lines, classes, the data matched (the app and the script)", t_fine_grid)
 check("the colour bars of a nested zoom's figure: one for each range", t_ranges)
 words.check("the voids' CSV beside a saved map and on its own", t_voids_csv, windows=None)

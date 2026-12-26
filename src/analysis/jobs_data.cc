@@ -1,5 +1,5 @@
 // The launcher's Data job (see jobs.h): runspec_data.py's DataSpec, getting a TNG simulation onto disk with
-// download_snapshots.sh (snapshots, group catalogues, merger trees, initial conditions) and 'lamina merge'.
+// download_snapshots.sh (snapshots, TNG's own fields, group catalogues, merger trees, initial conditions) and 'lamina merge'.
 #include "../posix_compat.h"
 
 #include <algorithm>
@@ -10,10 +10,12 @@
 #include <map>
 #include <mutex>
 #include <sstream>
+#include <tuple>
 
 #include "jobs.h"
 #include "jobs_detail.h"
 #include "proc.h"
+#include "tng_columns.h"
 #include "util.h"
 #include "../env_knobs.h"
 #include "../gb_units.h"
@@ -196,6 +198,53 @@ SnapshotState snapshot_state(const std::string& sim_path, int64_t n) {
     return st;
 }
 
+static bool dark_run(const std::string& sim) { return sim.size() >= 5 && sim.compare(sim.size() - 5, 5, "-Dark") == 0; }
+
+std::set<std::string> tng_fields_there(const std::string& sim_path, int64_t n, bool raw_gas, bool glance) {
+    const std::string s3 = snap3(n), sd = join(sim_path, "snapdir_" + s3);
+    const std::vector<std::string> places = tng_column_places(sd, {join(sd, "combined_" + s3 + ".hdf5")});
+    std::string files;                                    // each with its size and time: they are read again when one changed
+    for (const std::string& p : places) {
+        std::vector<std::string> in = {p};
+        if (!glance && is_dir(p)) {
+            in.clear();
+            for (const auto& e : list_dir(p))
+                if (e.rfind("snap_" + s3 + ".", 0) == 0) in.push_back(join(p, e));
+        }
+        for (const auto& f : in)
+            if (const std::string s = file_stamp(f); s != "-") files += f + ' ' + s + '\n';
+    }
+    if (files.empty()) return {};
+    static std::mutex m;
+    static std::map<std::tuple<std::string, bool, bool>, std::pair<std::string, std::set<std::string>>> kept;
+    const std::lock_guard<std::mutex> lock(m);
+    auto& [of, there] = kept[{sd, raw_gas, glance}];
+    if (of == files) return there;
+    of = files;
+    there.clear();
+    for (const int type : {0, 1}) {
+        std::vector<std::string> at = places;
+        if (type == 0 && !raw_gas) at.pop_back();         // (the snapshot's own folder is the last)
+        try {
+            const TngColumns columns(type, at, s3, glance);
+            // (the gas brings its positions; the dark matter's are the snapshot's particles, which may come later)
+            for (const TngField& f : tng_fields())
+                if (f.type == type && (type == 1 || !columns.place("Coordinates").empty()) &&
+                    std::none_of(f.columns.begin(), f.columns.end(), [&](const std::string& c) { return columns.place(c).empty(); }))
+                    there.insert(f.name);
+        } catch (const std::exception&) {                 // (places that do not belong together: lamina tng-fields says so)
+        }
+    }
+    return there;
+}
+
+bool all_tng_fields_there(const std::string& sim_path, const std::string& sim, int64_t n) {
+    const std::vector<TngField> fields = tng_fields_for(dark_run(sim), n);
+    if (fields.empty()) return false;
+    const std::set<std::string> there = tng_fields_there(sim_path, n, true, true);
+    return std::all_of(fields.begin(), fields.end(), [&](const TngField& f) { return there.count(f.name) > 0; });
+}
+
 SimState sim_state(const std::string& sim_path) {
     const std::string td = join(sim_path, "Merger Trees");
     SimState st;
@@ -247,6 +296,7 @@ DataSpec DataSpec::from_dict(const json::object& d) {
     boolean("merge_trees", s.merge_trees);
     boolean("convert_ics", s.convert_ics);
     boolean("delete_chunks", s.delete_chunks);
+    boolean("tng_fields", s.tng_fields);
     return s;
 }
 
@@ -264,10 +314,12 @@ json::object DataSpec::to_dict() const {
             {"merge_groupcats", merge_groupcats},
             {"merge_trees", merge_trees},
             {"convert_ics", convert_ics},
-            {"delete_chunks", delete_chunks}};
+            {"delete_chunks", delete_chunks},
+            {"tng_fields", tng_fields}};
 }
 
-static bool dark_run(const std::string& sim) { return sim.size() >= 5 && sim.compare(sim.size() - 5, 5, "-Dark") == 0; }
+// the merge of this job deletes the gas and the stars with the chunks
+static bool drops_gas(const DataSpec& s) { return s.merge_snapshots && s.delete_chunks && !dark_run(s.sim); }
 
 DataSpec::Todo DataSpec::todo() const {
     Todo t;
@@ -278,8 +330,17 @@ DataSpec::Todo DataSpec::todo() const {
         const SnapshotState& st = t.states.back().second;
         if (!st.merged) t.snaps.push_back(n);
         if (!st.gc_merged) t.gcs.push_back(n);
-        if (download_snapshots && !st.merged && !st.whole) t.fetch_snaps.push_back(n);
+        const bool chunks = download_snapshots && !st.merged && !st.whole;
+        if (chunks) t.fetch_snaps.push_back(n);
         if (download_groupcats && !st.gc_merged && !st.gc_whole) t.fetch_gcs.push_back(n);
+        if (!tng_fields) continue;
+        // the chunks this job downloads have every column, and the merge keeps the dark matter's
+        const bool gas_goes = drops_gas(*this) && !st.merged;
+        std::vector<TngField> fields = tng_fields_for(dark_run(sim), n);
+        if (chunks) std::erase_if(fields, [&](const TngField& f) { return f.type == 1 || !gas_goes; });
+        if (fields.empty()) continue;
+        const std::set<std::string> there = tng_fields_there(sp, n, !gas_goes);
+        if (std::any_of(fields.begin(), fields.end(), [&](const TngField& f) { return !there.count(f.name); })) t.fetch_fields.push_back(n);
     }
     t.whole = sim_state(sp);
     t.trees = !t.whole.tree_merged;
@@ -297,15 +358,15 @@ std::vector<Step> DataSpec::steps() const {
         return out;
     };
     const std::vector<std::string> snaps = numbers(t.snaps), gcs = numbers(t.gcs);
-    const std::vector<std::string> fetch_snaps = numbers(t.fetch_snaps), fetch_gcs = numbers(t.fetch_gcs);
+    const std::vector<std::string> fetch_snaps = numbers(t.fetch_snaps), fetch_gcs = numbers(t.fetch_gcs), fetch_fields = numbers(t.fetch_fields);
     Env env;
     env.set("LAMINA_DATA_ROOT", data_root);
     env.set("PYTHON", analysis_python());
     const std::string dl = places().repo + "/scripts/download_snapshots.sh";
     std::vector<Step> out;
     std::map<std::string, std::string> have;     // what a download step fetches -> its label
-    auto add_download = [&](const std::string& what, const std::string& which, std::vector<std::string> argv) {
-        out.push_back(Step{"download " + what + which, std::move(argv), env, "", ""});
+    auto add_download = [&](const std::string& what, const std::string& which, std::vector<std::string> argv, const std::string& after = "") {
+        out.push_back(Step{"download " + what + which, std::move(argv), env, "", after});
         have.emplace(what, out.back().label);
     };
     auto with = [](std::vector<std::string> a, const std::vector<std::string>& more) {
@@ -316,18 +377,23 @@ std::vector<Step> DataSpec::steps() const {
     if (!fetch_gcs.empty()) add_download("group catalogues", " " + joined(fetch_gcs, " "), with({dl, "-c", "-s", sim}, fetch_gcs));
     if (t.fetch_trees) add_download("merger trees", "", {dl, "-t", "-s", sim});
     if (t.fetch_ics) add_download("initial conditions", "", {dl, "-i", "-s", sim});
+    // (a merge that deletes the gas waits for its columns too, so they wait for the chunks; the last download: the merge
+    // is the next step, and the copied commands say so with '&&')
+    if (!fetch_fields.empty())
+        add_download("TNG's own fields", " " + joined(fetch_fields, " "), with({dl, "--tng-fields", "-s", sim}, fetch_fields),
+                     drops_gas(*this) && have.count("snapshots") ? have["snapshots"] : "");
     const std::vector<std::string> merge = {places().repo + "/lamina", "merge", "-d", sim_path()};
     const std::vector<std::string> tail = delete_chunks ? std::vector<std::string>{"--delete-chunks"}
                                                         : std::vector<std::string>{};
     std::vector<std::string> snap_tail = tail;                  // (the gas and stars go too: problems() says so)
-    if (delete_chunks && !dark_run(sim)) snap_tail.push_back("--drop-other-types");
+    if (drops_gas(*this)) snap_tail.push_back("--drop-other-types");
     auto after = [&](const char* k) {
         const auto it = have.find(k);
         return it == have.end() ? std::string() : it->second;
     };
     if (merge_snapshots && !snaps.empty())
         out.push_back(Step{"merge snapshots " + joined(snaps, " "), with(with(with(merge, {"--snaps"}), snaps), snap_tail),
-                           Env{}, "", after("snapshots")});
+                           Env{}, "", after(drops_gas(*this) && have.count("TNG's own fields") ? "TNG's own fields" : "snapshots")});
     if (merge_groupcats && !gcs.empty())
         out.push_back(Step{"merge group catalogues " + joined(gcs, " "),
                            with(with(with(merge, {"--groupcats", "--snaps"}), gcs), tail), Env{}, "", after("group catalogues")});
@@ -368,6 +434,12 @@ std::pair<int64_t, int64_t> DataSpec::download_bytes() const {
         if (download_ics && !st.ics_whole) raw += n_part * kIcsBytesPerParticle;
         if (convert_ics) merged += n_part * kIcsBytesPerParticle;
     }
+    for (const auto n : tng_fields ? todo().fetch_fields : std::vector<int64_t>{}) {
+        const bool full = tng_full_snapshot(n);
+        const int64_t bytes = (dark_run(sim) ? 0 : kGasColumnBytes + (full ? kMagneticColumnBytes : 0)) + (full ? kDmColumnBytes : 0);
+        const Chunks c = chunks_in(join(sim_path(), "snapdir_" + snap3(n) + "/columns"), "snap_" + snap3(n) + ".", "NumFilesPerSnapshot");
+        raw += int64_t(double(n_part * bytes) * (c.of ? double(std::max<int64_t>(0, c.of - c.there)) / double(c.of) : 1.));
+    }
     return {raw, merged};
 }
 
@@ -379,12 +451,26 @@ Problems DataSpec::problems() const {
     for (unsigned char c : sim)
         name_ok = name_ok && (std::isalnum(c) || c == '_' || c == '.' || c == '+' || c == '-') && c < 0x80;
     if (!name_ok) return {{"error", "Not a simulation name: " + sim}};
-    const bool per_snap = download_snapshots || download_groupcats || merge_snapshots || merge_groupcats;
+    const bool per_snap = download_snapshots || download_groupcats || merge_snapshots || merge_groupcats || tng_fields;
     const bool whole = download_trees || download_ics || merge_trees || convert_ics;
     if (!(per_snap || whole)) return {{"hint", "Tick what to get"}};
     if (per_snap && snapshots.empty() && !whole) return {{"hint", "Tick the snapshots to get"}};
     const Todo t = todo();
-    if (steps().empty()) return {{"error", "Everything ticked is there already"}};
+    const bool dark = dark_run(sim);
+    std::vector<std::string> none, few, had, alone;               // TNG's own fields: not in this snapshot, not all of them, there, without particles
+    if (tng_fields)
+        for (const auto& [n, st] : t.states) {
+            const auto in = [n = n](const std::vector<int64_t>& v) { return std::find(v.begin(), v.end(), n) != v.end(); };
+            if (tng_fields_for(dark, n).empty()) {
+                none.push_back(snap3(n));
+                continue;
+            }
+            if (!tng_full_snapshot(n)) few.push_back(snap3(n));
+            if (!in(t.fetch_fields) && !in(t.fetch_snaps)) had.push_back(snap3(n));
+            if (!st.merged && !st.chunks && !download_snapshots) alone.push_back(snap3(n));
+        }
+    const std::string no_fields = none.empty() ? "" : "Mini snapshot " + joined(none, " ") + ": none of TNG's own fields";
+    if (steps().empty()) return {{"error", none.empty() ? "Everything ticked is there already" : no_fields}};
     if (per_snap && snapshots.empty()) {
         std::vector<std::string> once;
         if ((download_trees || merge_trees) && t.trees) once.push_back("merger trees");
@@ -392,7 +478,6 @@ Problems DataSpec::problems() const {
         out.emplace_back("warning", "No snapshot ticked: only the " + joined(once, " and "));
     }
     const auto sims = tng_simulations();
-    const bool dark = dark_run(sim);
     if (t.fetches() && sim.rfind("Quijote-", 0) == 0) {
         out.emplace_back("error", "Quijote boxes come through Globus: use Quijote box… under Other simulations");
     } else if (t.fetches()) {
@@ -415,6 +500,10 @@ Problems DataSpec::problems() const {
     if ((download_ics || convert_ics) && !t.ics) skipped.push_back("initial conditions");
     if (!skipped.empty())
         out.emplace_back("warning", "Already merged, left out: " + joined(skipped, ", "));
+    if (!had.empty()) out.emplace_back("warning", "Already there, left out: TNG's own fields " + joined(had, " "));
+    if (!none.empty()) out.emplace_back("warning", no_fields);
+    if (!few.empty()) out.emplace_back("warning", "Mini snapshot " + joined(few, " ") + ": no TNG potential, dispersion or magnetic field");
+    if (!alone.empty()) out.emplace_back("warning", "No particles for snapshot " + joined(alone, " ") + ": TNG's own fields need them too");
     auto state_of = [&](int64_t n) {
         for (const auto& [m, st] : t.states)
             if (m == n) return st;
@@ -455,7 +544,7 @@ Problems DataSpec::problems() const {
 
 std::string DataSpec::summary() const {
     std::vector<std::string> parts;
-    if (download_snapshots || download_groupcats || download_trees || download_ics) parts.push_back("download");
+    if (download_snapshots || download_groupcats || download_trees || download_ics || tng_fields) parts.push_back("download");
     if (merge_snapshots || merge_groupcats || merge_trees || convert_ics) parts.push_back("merge");
     const std::string sep = " \xC2\xB7 ";
     return "Data" + sep + sim + sep + snaps_text(snapshots) + sep + (parts.empty() ? "nothing" : joined(parts, " + "));

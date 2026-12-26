@@ -37,6 +37,7 @@
 #include "../analysis/jobs.h"
 #include "../analysis/util.h"
 #include "figure_draw.h"
+#include "vector_arrows.h"
 
 namespace lamina::app::save {
 
@@ -530,12 +531,27 @@ json::array labels_json(const std::vector<ContourLabel>& labels, const Frame& f,
     return out;
 }
 
+json::object vectors_json(const ArrowLayer& a, const Frame& f) {
+    const double side = std::abs(f.sx()), up = f.sy() < 0 ? -1.0 : 1.0;      // (a block's side counts the rows' cells)
+    json::array x, y, u, v, colours;
+    for (size_t k = 0; k < a.x.size(); k++) {
+        x.push_back(f.x(a.x[k]));
+        y.push_back(f.y(a.y[k]));
+        u.push_back(a.dx[k] * a.length * a.spacing * side);
+        v.push_back(-a.dy[k] * a.length * a.spacing * side * up);
+        colours.push_back(int64_t(a.colours[k] & 0xffffff));
+    }
+    json::object o{{"x", x}, {"y", y}, {"u", u}, {"v", v}, {"colours", colours}, {"shaft", kVectorShaft * a.spacing * side}};
+    if (!a.clip.isNull())
+        o["clip"] = json::array{f.x(a.clip.left()), f.x(a.clip.right()), f.y(a.clip.bottom()), f.y(a.clip.top())};
+    return o;
+}
+
 json::object arrows_json(const ArrowLayer& a, const Frame& f) {
-    constexpr double kArrowLength = 0.9;                       // explore_canvas: a unit vector is 0.9 of a block
     const double side = std::min(f.sx(), f.sy());              // (the same along both axes: a velocity keeps its direction)
     json::array x, y, u, v;
     for (size_t k = 0; k < a.x.size(); k++) {
-        const double ex = a.dx[k] * kArrowLength * a.spacing, ey = a.dy[k] * kArrowLength * a.spacing;
+        const double ex = a.dx[k] * a.length * a.spacing, ey = a.dy[k] * a.length * a.spacing;
         x.push_back(f.x(a.x[k]));
         y.push_back(f.y(a.y[k]));
         u.push_back(ex * side);
@@ -543,7 +559,7 @@ json::object arrows_json(const ArrowLayer& a, const Frame& f) {
     }
     json::object o{{"x", x}, {"y", y}, {"u", u}, {"v", v}, {"key", nullptr}};
     if (a.key_speed > 0 && a.key_length > 0)
-        o["key"] = json::object{{"length", a.key_length * kArrowLength * a.spacing * side},
+        o["key"] = json::object{{"length", a.key_length * a.length * a.spacing * side},
                                 {"text", ss(QString::number(a.key_speed, 'g', 6) + " " + a.unit)}};
     return o;
 }

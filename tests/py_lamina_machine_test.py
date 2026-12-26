@@ -175,7 +175,7 @@ def build():
     (first / "run").write_text("sleep 300\n")
     procs.append(at(first, [str(lam), "run", "dtfe", "--as", "run_dtfe.sh", "--", "-g", "64", "-s", "TNG100-3", "33", "50"]))
     procs.append(at(first, [str(lam), "run", "ps", "--dry-run", "-s", "TNG100-3", "33"]))
-    for what, *args in (("meanfield", str(at50)), ("coarse", str(at50)), ("bricks", str(at50), "--all"),
+    for what, *args in (("meanfield", str(at50)), ("tng-fields", str(at50), "--fields", "gas_density"), ("coarse", str(at50)), ("bricks", str(at50), "--all"),
                         ("merge", "--snaps", "4", "50", "-d", str(batch / "TNG300-3-Dark"))):
         (steps / what).write_text("sleep 300\n")
         procs.append(at(steps, [str(lam), what, *args]))
@@ -198,13 +198,13 @@ def t_tools():
     of = [*children(twin.pid), *children(ranks.pid)]
     tools = [t for t in got["processes"]["tools"] if t[0] in mine or t[0] in of]
     assert sorted(t[1] for t in tools) == ["Gadget-4", "lamina bricks", "lamina coarse", "lamina meanfield", "lamina merge",
-                                           "lamina twin", "lamina voids"], tools
+                                           "lamina tng-fields", "lamina twin", "lamina voids"], tools
     rows = {e["name"]: e for e in got["running"] if e["pid"] in mine or e["pid"] in of}
     assert (rows["lamina twin"]["sim"], rows["lamina twin"]["output"]) == ("my twin", str(ROOT / "TNG300" / "my twin")), rows
     assert (rows["lamina voids"]["sim"], rows["lamina voids"]["snap"]) == ("TNG50-3", 99), rows
     assert rows["Gadget-4"]["sim"] == "by hand", rows
     assert all((rows[f"lamina {what}"]["sim"], rows[f"lamina {what}"]["snap"]) == ("TNG300-3-Dark", 50)
-               for what in ("meanfield", "coarse", "bricks")) and rows["lamina merge"]["sim"] == "TNG300-3-Dark", rows
+               for what in ("meanfield", "tng-fields", "coarse", "bricks")) and rows["lamina merge"]["sim"] == "TNG300-3-Dark", rows
     runs = {e["pid"]: (e["name"], e["sim"], e["snap"], (e["progress"] or {}).get("done")) for e in got["running"]}
     assert runs[batch.pid] == ("lamina run", "TNG300-3-Dark", 50, 1) and runs[first.pid] == ("lamina run", "TNG100-3", None, None), runs
     assert not set(children(batch.pid)) & set(runs), (children(batch.pid), runs)       # (its PS-DTFE: in the same row)
@@ -349,7 +349,7 @@ def t_app_running_tab():
             cells[4] = "<pid>"
             cells[9] = "<elapsed>"                       # (ps's clock moves on)
         said.append(f"{kind}: " + " | ".join(cells))
-    assert outputs == [e["output"] for e in entries] and len(outputs) == 10, (outputs, entries)
+    assert outputs == [e["output"] for e in entries] and len(outputs) == 11, (outputs, entries)
     words.say("the Running now tab", said)
     table = lamina("now", "--root", str(ROOT), "--dir", str(CUSTOM), env=env).splitlines()
     words.say("lamina runs now: the table's columns", " | ".join(re.split(r"  +", table[1])))

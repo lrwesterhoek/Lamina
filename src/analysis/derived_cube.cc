@@ -9,6 +9,7 @@
 
 #include <omp.h>
 
+#include "explore_data.h"
 #include "line_filter.h"
 
 namespace lamina {
@@ -133,7 +134,7 @@ bool derived_cube(const float* vel, int64_t n, double box, const DerivedField& f
                 AlignedArray<double> x(d.buffer()), work(d.buffer());
                 std::vector<double> dy(ya.size() * size_t(n * sy)), dz(za.size() * size_t(P * n));
                 std::vector<float> layer_of(static_cast<size_t>(3 * n * sv));   // the layer, a component after another
-                std::vector<double> sum(static_cast<size_t>(nk)), acc(static_cast<size_t>(nk));
+                std::vector<double> sum(static_cast<size_t>(nk)), acc(static_cast<size_t>(nk)), trace(static_cast<size_t>(nk));
 #pragma omp for schedule(dynamic, 1)
                 for (int64_t i = i0; i < std::min(n, i0 + group); i++) {
                     const float* v = vel + i * layer;
@@ -184,7 +185,7 @@ bool derived_cube(const float* vel, int64_t n, double box, const DerivedField& f
                             for (size_t q = 0; q < za.size(); q++) g[za[q]][2] = dz.data() + q * size_t(P * n) + l * nk;
                             float* to = out + (i * n + j) * n + k0;
                             const bool one = field.value == DerivedField::Value::single;
-                            std::fill(acc.begin(), acc.end(), 0.0);
+                            std::fill(acc.begin(), acc.end(), 0.0), std::fill(trace.begin(), trace.end(), 0.0);
                             for (size_t c = 0; c < field.comps.size(); c++) {
                                 std::fill(sum.begin(), sum.end(), 0.0);
                                 for (const auto& t : field.comps[c]) {
@@ -203,11 +204,22 @@ bool derived_cube(const float* vel, int64_t n, double box, const DerivedField& f
                                         const double y = double(float(s[z])) * f;
                                         ac[z] += y * y;
                                     }
+                                } else if (field.value == DerivedField::Value::magnitude) {
+                                    const bool diagonal = explore::shear_diagonal(int(c));
+                                    double* tr = trace.data();
+                                    for (int64_t z = 0; z < nk; z++) {
+                                        const double y = double(float(s[z])) * f;
+                                        if (diagonal) ac[z] += y * y, tr[z] += y;
+                                        else ac[z] += 2.0 * (y * y);
+                                    }
                                 } else {
                                     for (int64_t z = 0; z < nk; z++) ac[z] += double(float(s[z])) * f;
                                 }
                             }
-                            if (field.value == DerivedField::Value::norm)
+                            if (field.value == DerivedField::Value::magnitude)
+                                for (int64_t z = 0; z < nk; z++)
+                                    to[z] = float(std::sqrt(acc[size_t(z)] + trace[size_t(z)] * trace[size_t(z)]));
+                            else if (field.value == DerivedField::Value::norm)
                                 for (int64_t z = 0; z < nk; z++) to[z] = float(std::sqrt(acc[size_t(z)]));
                             else if (!one)
                                 for (int64_t z = 0; z < nk; z++) to[z] = float(acc[size_t(z)]);

@@ -88,7 +88,7 @@ const json::object* JobTabs::plan_of(const std::string& key) const {
 
 std::string JobTabs::plan_key(const jobs::JobSpec& s, const std::string& sim, std::optional<int64_t> nu) const {
     const std::string program = jobs::places().repo + "/" + jobs::binary_name(s.estimator(), jobs::job_precision(s), s.dim());
-    std::string key = s.memory_key() + "|" + s.mean_field_extra + "|" + sim + "|" + (nu ? std::to_string(*nu) : "") + "|" + jobs::detail::file_stamp(program);
+    std::string key = s.memory_key() + "|" + s.mean_field_extra + "|" + s.tng_fields + "|" + sim + "|" + (nu ? std::to_string(*nu) : "") + "|" + jobs::detail::file_stamp(program);
     if (s.is_custom()) key += "|" + custom.output_dir + "|" + jobs::detail::file_stamp(jobs::detail::expanded(custom.input_file));
     return key;
 }
@@ -510,6 +510,7 @@ void JobTabs::sync_sizes(const std::string& tab) {
         for (const auto& f : extra_fields_of(x.first)) n += extra_field(f)->ncomp;
         field_tip(x.second, n);
     }
+    for (const auto& x : w.tng) field_tip(x.second, 1);
     static const std::map<std::string, int> components = {{"velocity", 3}, {"divergence", 1}, {"shear", 5}, {"vorticity", 3}, {"gradient", 9}};
     for (const auto* row : {&w.twins, &w.rho})
         for (const auto& x : *row) field_tip(x.second, components.at(x.first));

@@ -707,6 +707,9 @@ std::vector<Step> PlotSpec::steps() const {
             if (!every) a = cat(cat(a, {"--snaps"}), snap_words);
             a = cat(a, common_args(key));
             if (key == "voidprof" && !is_str(opt(key, "sample"), "resolved")) a.insert(a.end(), {"--sample", str(opt(key, "sample"))});
+            if (key == "voidprof")
+                if (const auto drawn = words(str(opt(key, "fields"))); !drawn.empty() && drawn != std::vector<std::string>{"density", "v_r", "single"})
+                    a = cat(cat(a, {"--fields"}), drawn);
             if (key == "pk") {
                 if (as_int(opt(key, "nbins")) != 40) a.insert(a.end(), {"--n-bins", std::to_string(as_int(opt(key, "nbins")))});
                 if (!truthy(opt(key, "ref"))) a.insert(a.end(), {"--ref-snap", "-1"});

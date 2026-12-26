@@ -608,18 +608,23 @@ def t_qt_magnitude():
                   {"set": {"field": "vorticity"}, "dump": True}, {"set": {"field": "shear"}},
                   {"set": {"view3d_style": "planes", "view3d_toggle": True}}, {"wait3d": 60000, "dump": True},
                   {"set": {"view3d_toggle": False}, "dump": True}, {"set": {"hires": ""}, "dump": True},
-                  {"set": {"hires": side}}, {"set": {"field": "density"}, "dump": True}, notes=True)
+                  {"set": {"hires": side}}, {"set": {"field": "density"}, "dump": True},
+                  {"set": {"hires": "", "field": "shear"}}, {"set": {"component": "magnitude"}, "dump": True}, {"set": {"hires": side}},
+                  {"set": {"view3d_style": "planes", "view3d_toggle": True}}, {"wait3d": 60000, "dump": True}, notes=True)
     finally:
         for sfx in ("a_vel", "a_velShear", "a_velVort"):
             Path(f"{PREFIX}.{sfx}").unlink()
     st = next(x["state"] for x in e if "state" in x)
-    grid, shear, vort, solid, plane, back, den = (x for x in e if "outputs" in x)
+    grid, shear, vort, solid, plane, back, den, whole, again = (x for x in e if "outputs" in x)
     assert (grid["map"]["component"], grid["map"]["cmap"]) == ("xy", "RdBu_r") and not grid["greyed"].get("component"), grid["map"]["component"]
     assert "xy" in solid["components"] and "component" not in solid["greyed"] and ", xy" in solid["title"], (solid["components"], solid["title"])
-    for d in (shear, vort, plane):
-        assert (d["map"]["component"], d["map"]["cmap"]) == ("magnitude", "viridis") and "component" in d["greyed"], \
+    assert "xy" in again["components"] and "component" not in again["greyed"] and ", magnitude" in again["title"], (again["greyed"], again["title"])
+    for d, cmap in ((shear, "plasma"), (vort, "viridis"), (plane, "plasma")):
+        assert (d["map"]["component"], d["map"]["cmap"]) == ("magnitude", cmap) and "component" in d["greyed"], \
             (d["map"]["component"], d["map"]["cmap"], d["greyed"])
         assert np.nanmin(map_plane(d)) >= 0 and d["map"]["lo"] >= 0, (d["map"]["lo"], d["map"]["hi"])
+    assert whole["map"]["component"] == "magnitude" and [shear["map"][k] for k in ("lo", "hi")] == [whole["map"][k] for k in ("lo", "hi")], \
+        "not the grid map's colours"
     assert den["map"]["component"] == "value" and st["component"] == "xy", (den["map"]["component"], st["component"])
     assert (back["map"]["component"], back["map"]["cmap"]) == ("xy", "RdBu_r"), back["map"]["component"]
     words.say("greyed on a hi-res slice", [f"{k}: {t}" for k, t in shear["greyed"].items()])

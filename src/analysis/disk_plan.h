@@ -1,10 +1,11 @@
 // The disk one pipeline step fills, counted before it starts: the binary's own files, as it lists them itself
 // ('--list-outputs', src/output_plan.h), then what the after-steps make of them: the mean-field grids and their stage
-// folder ('lamina meanfield', fieldset.h mean_field_work) and the coarse copies ('lamina coarse'). lamina run's
-// preflight checks each file system against it ('lamina diskplan --check' does it for any caller). The fast-read
-// copies ('lamina bricks') and the tessellation kept for Explore are listed where asked for, and are no part of the
-// need: their steps leave them out where they would leave less than kKeepFreeBytes (util.h) free. Not counted: the void
-// catalogue (small), a partition checkpoint (skipped without room) and '--scratch-dir' files (freed as the run ends).
+// folder ('lamina meanfield', fieldset.h mean_field_work), TNG's own fields ('lamina tng-fields', tng_columns.h) and the
+// coarse copies ('lamina coarse'). lamina run's preflight checks each file system against it ('lamina diskplan --check'
+// does it for any caller). The fast-read copies ('lamina bricks') and the tessellation kept for Explore are listed where
+// asked for, and are no part of the need: their steps leave them out where they would leave less than kKeepFreeBytes
+// (util.h) free. Not counted: the void catalogue (small), a partition checkpoint (skipped without room) and
+// '--scratch-dir' files (freed as the run ends).
 #pragma once
 #include <cstdint>
 #include <string>
@@ -18,8 +19,8 @@ struct PlannedFile {
     std::string path;     // where it lands
     int64_t bytes = 0;
     bool sure = true;     // false: it may be left out, or its size is an upper bound (why)
-    std::string step;     // "run", "meanfield", "meanfield-extra", "meanfield-stage" (removed as the step ends), "coarse",
-                          // "bricks", "bricks-extra" (BRICK_GRIDS=all) or "tessellation"
+    std::string step;     // "run", "meanfield", "meanfield-extra" (TNG's own fields too), "meanfield-stage" (removed as the
+                          // step ends), "coarse", "bricks", "bricks-extra" (BRICK_GRIDS=all) or "tessellation"
     std::string why;
 };
 
@@ -27,6 +28,7 @@ struct PlannedFile {
 struct AfterSteps {
     std::vector<std::string> meanfield;       // MEAN_FIELD_GRIDS: those of the default four that a PS-DTFE run's FIELDS name
     std::string meanfield_extra;              // MEAN_FIELD_EXTRA
+    std::vector<std::string> tng_fields;      // TNG_FIELDS: counted are those whose columns are there
     std::string stage_dir;                    // meanfield's --stage-dir; '' = the temporary folder
     bool coarse = false;                      // COARSE_GRIDS, for a grid of 512^3 and up (the drivers' rule)
     std::vector<int> coarse_levels = kCoarseLevels;

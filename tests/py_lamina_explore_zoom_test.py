@@ -677,6 +677,65 @@ def t_qt_exact():
     return f"colours {m['lo']:.3f}..{m['hi']:.3f} kept, stretched {st['map']['lo']:.3f}.."
 
 
+def weighted_blocks(me, step):
+    """The density-weighted means of a zoom's two in-plane components over its whole blocks of step x step cells: (u, v)."""
+    rho, *uv = (plane(me, k)[:me["grid"][0] // step * step, :me["grid"][1] // step * step] for k in range(3))
+    n = len(rho)
+    total = lambda a: a.reshape(n // step, step, n // step, step).sum((1, 3))
+    return [total(np.clip(rho, 0, None) * a) / total(np.clip(rho, 0, None)) for a in uv]
+
+
+def t_qt_vectors():
+    """The velocity's arrows of a zoom, on the map and in a nested zoom's square: the density-weighted means of its own cells; the
+    shear's magnitude from its components."""
+    bundle = TMP / "vbundle"
+    shutil.rmtree(bundle, ignore_errors=True)
+    bundle.mkdir()
+    z, shear, *raw = [x for x in app({"set": SLICE}, {"set": {"field": "velocity"}}, {"set": {"zoom_res": 256, "range_mode": "zoom"}}, {"drag": DRAG, "dump": True},
+                                     {"set": {"field": "shear"}, "dump": True}, {"press": "step_0"}, {"set": {"field": "velocity", "nested_layout": "1x2"}},
+                                     {"set": {"view": "nested"}}, {"set": {"zoom_kind_exact": True}}, {"set": {"zoom_res": 128}}, {"press": "zoom_run"},
+                                     {"save_bundle": {"dir": str(bundle)}}, {"dump": True}, dumps=False) if "outputs" in x]
+    uv, parts = [["density", ""], ["velocity", "x"], ["velocity", "y"]], ["xx", "xy", "xz", "yy", "yz"]
+    s = z["zoom"]["shown"]
+    p1 = raw[-1]["grid"]["panels"][1]
+    assert p1["zoom_shown"] == "exact" and p1["component"] == "vectors", p1
+    o = outputs()["ps_output"]
+    ends = [[float(o.lo[j]) + p1["region"][2 * j + e] * float(o.length[j]) for e in (0, 1)] for j in (0, 1)]
+    me, nested = zoom(req("ps_output", a0=s["a0"], a1=s["a1"], res=256, fields=[*uv, ["shear", "magnitude"], *(["shear", c] for c in parts)]),
+                      req("ps_output", a0=ends[0], a1=ends[1], res=128, fields=uv))
+    a = {k: np.array(v) for k, v in z["map"]["vectors"].items()}
+    step = int(a["spacing"])
+    u, v = weighted_blocks(me, step)
+    i, j = (a["x"] // step).astype(int), ((256 - a["y"]) // step).astype(int)
+    assert step == 4 and len(i) == u.size, (step, len(i))
+    size = 3.2 * np.minimum(np.hypot(u, v) / z["map"]["hi"], 1) / np.hypot(u, v)
+    np.testing.assert_allclose((a["dx"], -a["dy"]), ((u * size)[i, j], (v * size)[i, j]), rtol=1e-4, atol=1e-4)
+    # the nested zoom's square: the same rule, the saved arrows in Mpc
+    layer, = json.loads((bundle / "figure.json").read_text())["panels"][1]["overlay"]["vectors"]
+    x, y, dx, dy = (np.array(layer[k]) for k in "xyuv")
+    side = layer["shaft"] / 0.19
+    step = round(side / ((ends[0][1] - ends[0][0]) / 128))
+    u, v = weighted_blocks(nested, step)
+    i, j = ((q - e[0]) // side for q, e in zip((x, y), ends))
+    inside = (i >= 0) & (j >= 0) & (i < len(u)) & (j < len(u))
+    i, j, dx, dy = (q[inside] for q in (i.astype(int), j.astype(int), dx, dy))
+    near = np.abs(dx * v[i, j] - dy * u[i, j]) <= 1e-3 * np.hypot(dx, dy) * np.hypot(u, v)[i, j]
+    assert inside.sum() == u.size and step > 1 and near.all() and (dx * u[i, j] + dy * v[i, j] >= 0).all(), (inside.sum(), step, near.mean())
+    # smoothed in 3D: a zoom in the colours of the map it was dragged on, as under a 2D one
+    for in3d in (False, True):
+        whole, part = app({"set": {**SLICE, "field": "velocity", "smooth": 4, "smooth3d": in3d, "smooth2d": not in3d, "range_mode": "slice"}, "dump": True},
+                          {"drag": DRAG, "dump": True})
+        assert whole["map"]["smooth3d"] == in3d and part["map"]["zoomed"], (in3d, whole["map"]["smooth3d"])
+        assert [whole["map"][k] for k in ("lo", "hi")] == [part["map"][k] for k in ("lo", "hi")], (in3d, part["map"]["lo"], part["map"]["hi"])
+    # the shear
+    m = shear["map"]
+    xx, xy, xz, yy, yz = (plane(me, 4 + k) for k in range(5))
+    want = np.sqrt(xx ** 2 + yy ** 2 + (xx + yy) ** 2 + 2 * (xy ** 2 + xz ** 2 + yz ** 2))
+    np.testing.assert_allclose(plane(me, 3), want, rtol=1e-6)
+    np.testing.assert_array_equal(mplane(m), plane(me, 3))
+    assert (m["component"], m["log"]) == ("magnitude", True), (m["component"], m["log"])
+
+
 def t_qt_colours():
     """Another Range, Clip or Smoothing chosen on a zoom: the colours the map has with it; its own range in place of a
     fixed one, which is there again after it; that of the part shown where it is magnified."""
@@ -1196,6 +1255,7 @@ words.check("the Qt tab: an exact zoom of a dragged square (the same cells as la
 check("the Qt tab: the menu's Whole slice, the first step over the map, a zoom that runs then", t_qt_whole_slice)
 check("the Qt tab: the zoom's, the nested zoom's and the figure grid's settings after a restart, an older version's too", t_qt_remembered)
 check("the Qt tab: the folder of the tessellation: the settings', the scratch folder's, beside the data, or where it is kept", t_qt_folders)
+check("the velocity's arrows of a zoom, on the map and in a nested zoom: density-weighted; the shear's magnitude", t_qt_vectors)
 words.check("the Qt tab: a zoom takes the colours of another Range, Clip or Smoothing as the map does", t_qt_colours, windows=None)
 words.check("the Qt tab: a deep zoom's window on another slice, about its middle", t_qt_deep_window, windows=None)
 words.check("the Qt tab: Magnify, a step back and forward without a run, a 3-cell slab's zoom (33)", t_qt_magnify_back_slab, windows=None)

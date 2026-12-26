@@ -1874,6 +1874,22 @@ def t_void_scripts():
         code, text = run(pvp, ["--snaps", "99", "--out", str(own), "--edges", "0", "7.5", "20"])
         assert code == 0 and (own / "void_profiles_ps_resolved_edges0-7.5-20_z0.00.h5").is_file(), sorted(q.name for q in own.iterdir())
         assert pvp.edges_tag([0.0, 7.5, 20.0], [0.0, 3.75, 5.25]) == "_edges0-7.5-20" and pvp.edges_tag([0, 3.75, 10.67], [0.0, 3.750001, 32.0 / 3.0]) == ""
+        # --fields: the ticked ones alone, a further grid of the output among them; one that is not there is said and left out,
+        # and a snapshot with none of them fails, as does a name lamina does not take
+        rng = np.random.default_rng(5)
+        (1e4 * np.exp(rng.standard_normal((n, n, n)))).astype(np.float32).tofile(data / "SYN" / "snapdir_099" / "ps_output.a_gasTemp")
+        np.zeros((n, n, n), np.float32).tofile(data / "SYN" / "snapdir_099" / "ps_output.a_gasMetal")
+        gas = root / "gas"
+        code, text = run(pvp, ["--snaps", "99", "--out", str(gas), "--fields", "v_r", "gas_temperature", "gas_metallicity", "gas_density"])
+        assert code == 0 and "no gas_density grid, left out" in text, (code, text[-600:])
+        assert sorted(q.name for q in gas.iterdir()) == ["void_profiles_ps_resolved_z0.00.h5"] \
+            + _figs("void_profiles_ps_resolved_z0.00", "gas_metallicity", "gas_temperature", "v_r"), sorted(q.name for q in gas.iterdir())
+        g, own_table = (_lam.read_table(q / "void_profiles_ps_resolved_z0.00.h5") for q in (gas, own))
+        assert g["@fields"] == "gas_temperature,gas_metallicity" and g["@gas_temperature_label"] == "gas temperature" and (g["gas_metallicity_median_hi"][g["count"] >= 5] == 0).all()
+        assert all(np.array_equal(g[f"profile_{k}"], own_table[f"profile_{k}"]) for k in PROFILES), "--fields moves the density, v_r or single"
+        for fields, why in ((["gas_density"], "no gas_density grid"), (["gas"], "cannot take 'gas'")):
+            code, text = run(pvp, ["--snaps", "99", "--out", str(gas), "--fields", *fields])
+            assert code == 1 and why in text and "failed: [99]" in text, (code, text[-600:])
         # an unreadable snapshot FIRST: counted failed, the next snapshot still profiled, exit 1; a missing one too
         d98 = garbage(98)
         shutil.rmtree(out)
@@ -3017,14 +3033,14 @@ def t_slice_maps():
                 assert s["axes"] == tuple(f"{a} [Mpc]" for a in config.SLICE_PLANES[d]["axis_labels"]), (rel, s["axes"])
                 assert s["title"].startswith(name.split(" [")[0] + " · ") and s["title"].endswith(" · redshift 0.50"), (rel, s["title"])
                 lo, hi = s["clim"]
-                if field == "divergence":                                   # linear, centred on 0 (white = no divergence) at the |div| percentile
-                    m = float(np.percentile(np.abs(values), config.PERCENTILE_CLIP[1]))
+                if field == "divergence":                                   # linear, centred on 0 (white = no divergence), 2% of |div| left out
+                    m = float(np.percentile(np.abs(values), 98))
                     assert s["label"] == name and lo == -hi and abs(hi - m) <= 1e-6 * m, (rel, s["label"], lo, hi, m)
                     shown = values
                 else:                                                       # the log10 of the values: the density's fixed range, the
-                    pos = values[values > 0]                                # streams' rule, else the 1st percentile (shear: its minimum) to the maximum
+                    pos = values[values > 0]                                # streams' rule, else the 1st percentile (shear: 0.5% left out each end) to the maximum
                     want = {"density": config.DENSITY_MAP_RANGE, "streams": (0.5, max(float(values.max()), 2.0)),
-                            "shear": (max(float(pos.min()), 1e-6), float(pos.max()))}.get(field, (float(np.percentile(pos, 1)), float(pos.max())))
+                            "shear": tuple(np.percentile(pos, config.PERCENTILE_CLIP))}.get(field, (float(np.percentile(pos, 1)), float(pos.max())))
                     if field == "streams" and values.max() <= 1.0:
                         assert (s["label"], lo, hi) == (name, 0.0, 1.0), (rel, s["label"], lo, hi)
                         shown = values

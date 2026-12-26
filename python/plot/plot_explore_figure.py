@@ -55,6 +55,27 @@ def name_classes(cb, p: dict) -> None:
         cb.set_ticks(range(len(p["classes"])), labels=[name for name, _ in p["classes"]])
 
 
+def draw_vectors(ax, layers, um) -> None:
+    """A map of vectors as on screen: filled arrows in their own colours (a layer's 'clip': cut to its panel's tile)."""
+    from matplotlib.patches import Rectangle
+    k0, k1 = um.k
+    for a in layers or ():
+        c = np.asarray(a["colours"], int)
+        q = ax.quiver(um.x(np.asarray(a["x"], float)), um.y(np.asarray(a["y"], float)), np.asarray(a["u"], float) * k0,
+                      np.asarray(a["v"], float) * k1, color=np.column_stack([c >> 16, c >> 8 & 255, c & 255]) / 255,
+                      linewidth=0, angles="xy", scale_units="xy", scale=1.0, pivot="middle", units="x",
+                      width=float(a["shaft"]) * abs(k0), zorder=2.5)
+        if a.get("clip"):
+            x0, x1, y0, y1 = um.ext(a["clip"])
+            q.set_clip_path(Rectangle((x0, y0), x1 - x0, y1 - y0, transform=ax.transData))
+
+
+def hide_picture(im, p: dict) -> None:
+    """A map of vectors is arrows on the page: its picture only gives the colour bar."""
+    if (p.get("overlay") or {}).get("vectors"):
+        im.set_visible(False)
+
+
 def draw_contours(ax, contours, um) -> None:
     """The contour lines as on screen: each level in its colour, width and dash (data coordinates)."""
     from matplotlib.collections import LineCollection
@@ -277,6 +298,7 @@ def draw_critical(ax, pts, um) -> None:
 
 def overlays(ax, p: dict, opts: dict, um, raw_opts: dict, size: float = 6.0) -> None:
     ov = p.get("overlay") or {}
+    draw_vectors(ax, ov.get("vectors"), um)
     draw_contours(ax, ov.get("contours"), um)
     draw_labels(ax, ov.get("labels"), um, size)
     if opts["arrows"]:
@@ -327,9 +349,9 @@ def map_file(folder: Path, b: dict, out: str, fmt: str, opts: dict) -> str:
     h = b.get("hubble") if opts["unit"] == "mpc_h" else None
     if FS.writes_pixels(opts):                  # the data's own pixels, the screen's colours (explore_save)
         rgb = np.load(folder / p["rgb"])
-        ext = list(p["ext"])
+        ext = list(p.get("rgb_ext") or p["ext"])            # ('rgb_ext': a picture of the part shown alone)
         v = b.get("view")
-        if v and list(v) != [0, 0, 1, 1]:
+        if v and list(v) != [0, 0, 1, 1] and not p.get("rgb_ext"):
             import math
             ih, iw = rgb.shape[:2]
             c0, r0 = int(math.floor(v[0] * iw + 1e-9)), int(math.floor(v[1] * ih + 1e-9))
@@ -340,7 +362,7 @@ def map_file(folder: Path, b: dict, out: str, fmt: str, opts: dict) -> str:
                    y1 - r0 / ih * (y1 - y0)]
         um = FS.UnitMap()
         ov = p.get("overlay") or {}
-        need = bool(ov.get("contours")) or (opts["arrows"] and (ov.get("arrows") or ov.get("flow"))) or \
+        need = bool(ov.get("vectors") or ov.get("contours")) or (opts["arrows"] and (ov.get("arrows") or ov.get("flow"))) or \
             (opts["voids"] and ov.get("voids")) or (raw.get("critical", True) and ov.get("critical"))
 
         def overlay(ax):
@@ -369,6 +391,7 @@ def map_file(folder: Path, b: dict, out: str, fmt: str, opts: dict) -> str:
             if bare:
                 kw["aspect"] = "auto"
             im = ax.imshow(data, origin="lower", extent=ext, cmap=cmap_of(p), vmin=p["lo"], vmax=p["hi"], **kw)
+            hide_picture(im, p)
             if not bare:
                 FS.style_axes(ax, opts, p["names"], um.name)
                 if opts["title"]:
@@ -480,6 +503,7 @@ def grid_file(folder: Path, b: dict, out: str, fmt: str, opts: dict) -> str:
     if FS.writes_pixels(opts):
         rgb = np.load(folder / b["rgb"])
         lines = b.get("pixel_contours") or []
+        vectors = b.get("pixel_vectors") or []
         pv = b.get("pixel_voids") if opts["voids"] else None
         links = b.get("pixel_links")
 
@@ -487,12 +511,13 @@ def grid_file(folder: Path, b: dict, out: str, fmt: str, opts: dict) -> str:
             H, W = rgb.shape[:2]
             ax.set_xlim(0, W)
             ax.set_ylim(H, 0)
+            draw_vectors(ax, vectors, FS.UnitMap())
             draw_contours(ax, lines, FS.UnitMap())
             if pv:
                 draw_pixel_voids(ax, pv)
             if links:
                 draw_pixel_links(ax, links)
-        FS.write_pixels(out, rgb, fmt, overlay if (lines or pv or links) else None, transparent=opts["transparent"])
+        FS.write_pixels(out, rgb, fmt, overlay if (vectors or lines or pv or links) else None, transparent=opts["transparent"])
         return ""
     note = ""
     if opts["unit"] == "mpc_h" and not all(p.get("hubble") for p in live):    # grid_unit: one unit in every panel
@@ -544,6 +569,8 @@ def grid_file(folder: Path, b: dict, out: str, fmt: str, opts: dict) -> str:
             hi = p["hi"] if p["hi"] > p["lo"] else p["lo"] + 1.0
             kw = {"interpolation": "nearest"} if opts["match_data"] or p.get("classes") else {}
             im = ax.imshow(data, origin="lower", extent=e, cmap=cmap_of(p), vmin=p["lo"], vmax=hi, aspect="equal", **kw)
+            hide_picture(im, p)
+            draw_vectors(ax, (p.get("overlay") or {}).get("vectors"), um)
             draw_contours(ax, (p.get("overlay") or {}).get("contours"), um)
             draw_labels(ax, (p.get("overlay") or {}).get("labels"), um, 5.0 * fs)     # choice 30
             if opts["voids"]:                                    # the panel's own voids, as on screen

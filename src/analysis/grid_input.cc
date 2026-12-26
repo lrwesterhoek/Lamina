@@ -16,6 +16,7 @@
 #include <boost/json.hpp>
 #include <hdf5.h>
 
+#include "../field_table.h"
 #include "fieldset.h"
 #include "numpy_ops.h"
 
@@ -320,6 +321,8 @@ std::string OutputInput::field_path(const std::string& field) const {
     if (field == "scalar") return existing(root, {"a_scalar", "scalar"});
     if (field == "caustic_class") return existing(root, {"causticClass", "a_causticClass"});
     if (field == "cell_streams") return existing(root, {"a_cellStreams", "cellStreams"});
+    for (const auto& r : fieldtable::kRows)          // (a mean row shares its run field's name)
+        if (r.group != fieldtable::kMean && field == r.name) return existing(root, {"a_" + std::string(r.suffix), r.suffix});
     return "";
 }
 

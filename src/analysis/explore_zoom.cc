@@ -952,11 +952,20 @@ std::optional<Plane> zoom_plane(const ZoomFields& f, const std::string& name, co
                 auto it = named.find(component);
                 if (it != named.end()) ij = it->second;
             }
-            q = [G, trace, ij, D](int64_t i) {
-                double s = 0.5 * (G(i, ij.first, ij.second) + G(i, ij.second, ij.first));
-                if (ij.first == ij.second) s -= trace(i) / double(D);
-                return s;
+            auto part = [G, trace, D](int64_t i, int a, int b) {
+                const double s = 0.5 * (G(i, a, b) + G(i, b, a));
+                return a == b ? s - trace(i) / double(D) : s;
             };
+            if (component.empty() || component == "magnitude") {
+                q = [part, D](int64_t i) {
+                    double s = 0;
+                    for (int a = 0; a < D; a++)
+                        for (int b = 0; b < D; b++) s += part(i, a, b) * part(i, a, b);
+                    return std::sqrt(s);
+                };
+            } else {
+                q = [part, ij](int64_t i) { return part(i, ij.first, ij.second); };
+            }
         }
     } else {
         return std::nullopt;

@@ -17,7 +17,8 @@ struct DerivedField {
     // the field's components, each a sum of terms in this order, rounded to float32, then times its scale
     std::vector<std::vector<Term>> comps;
     std::vector<double> scale;
-    enum class Value { single, norm, sum } value = Value::single;   // the one component, the root of their squares' sum, their sum
+    // the one component, the root of their squares' sum, their sum, the shear tensor's magnitude (shear_magnitude)
+    enum class Value { single, norm, sum, magnitude } value = Value::single;
     // values kept for every cell of a part of the box while it is computed (the derivatives along x)
     int x_terms() const;
 };

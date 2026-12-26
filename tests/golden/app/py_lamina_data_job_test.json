@@ -52,5 +52,108 @@
  "data: checks, with an API key": [
   "as data: checks, but:",
   "- error: No TNG API key: enter it in Settings   (111x)"
+ ],
+ "data, TNG's own fields: nothing there": [
+  "Data · TNG300-3 · 004 025 · download",
+  "warning: No particles for snapshot 004 025: TNG's own fields need them too",
+  "download TNG's own fields 4 25"
+ ],
+ "data, TNG's own fields: merged, without the columns": [
+  "Data · TNG300-3 · 099 · download",
+  "download TNG's own fields 99"
+ ],
+ "data, TNG's own fields: their columns are there": [
+  "Data · TNG300-3 · 005 091 · download",
+  "error: Everything ticked is there already"
+ ],
+ "data, TNG's own fields: a mini one, of which there is nothing": [
+  "Data · TNG300-3 · 001 005 · download",
+  "warning: Already there, left out: TNG's own fields 005",
+  "warning: Mini snapshot 001 005: no TNG potential, dispersion or magnetic field",
+  "warning: No particles for snapshot 001 005: TNG's own fields need them too",
+  "download TNG's own fields 1"
+ ],
+ "data, TNG's own fields: in whole chunks": [
+  "Data · TNG300-3 · 084 · download",
+  "error: Everything ticked is there already"
+ ],
+ "data, TNG's own fields: in whole chunks that are merged": [
+  "Data · TNG300-3 · 084 · download + merge",
+  "warning: Already there, left out: TNG's own fields 084",
+  "merge snapshots 84"
+ ],
+ "data, TNG's own fields: in whole chunks that go": [
+  "Data · TNG300-3 · 084 · download + merge",
+  "warning: Deleting the chunks loses the gas, the stars and the double-precision positions",
+  "download TNG's own fields 84",
+  "merge snapshots 84"
+ ],
+ "data, TNG's own fields: in chunks that go, and by themselves": [
+  "Data · TNG300-3 · 078 · download + merge",
+  "warning: Already there, left out: TNG's own fields 078",
+  "warning: Deleting the chunks loses the gas, the stars and the double-precision positions",
+  "merge snapshots 78"
+ ],
+ "data, TNG's own fields: in the chunks this job downloads": [
+  "Data · TNG300-3 · 001 017 · download + merge",
+  "warning: Downloads the gas and stars too, but merges only the dark matter",
+  "warning: Mini snapshot 001: no TNG potential, dispersion or magnetic field",
+  "download snapshots 1 17",
+  "merge snapshots 1 17"
+ ],
+ "data, TNG's own fields: in downloaded chunks that go": [
+  "Data · TNG300-3 · 001 017 · download + merge",
+  "warning: Downloads the gas and stars too, but merges only the dark matter",
+  "warning: Mini snapshot 001: no TNG potential, dispersion or magnetic field",
+  "warning: Deleting the chunks loses the gas, the stars and the double-precision positions",
+  "download snapshots 1 17",
+  "download TNG's own fields 1 17",
+  "merge snapshots 1 17"
+ ],
+ "data, TNG's own fields: some of the columns' chunks, one cut short": [
+  "Data · TNG300-3 · 067 072 · download",
+  "warning: No particles for snapshot 067 072: TNG's own fields need them too",
+  "download TNG's own fields 67 72"
+ ],
+ "data, TNG's own fields: the merged file and 'gas/'": [
+  "Data · TNG300-3 · 059 · download",
+  "error: Everything ticked is there already"
+ ],
+ "data, TNG's own fields: one column is missing": [
+  "Data · TNG300-3 · 050 · download",
+  "warning: No particles for snapshot 050: TNG's own fields need them too",
+  "download TNG's own fields 50"
+ ],
+ "data, TNG's own fields: no tick": [
+  "Data · TNG300-3 · 004 099 · download + merge",
+  "warning: Downloads the gas and stars too, but merges only the dark matter",
+  "warning: Already merged, left out: snapshot 099",
+  "download snapshots 4",
+  "merge snapshots 4"
+ ],
+ "data, TNG's own fields: -Dark: in the merged file": [
+  "Data · TNG300-3-Dark · 099 · download",
+  "error: Everything ticked is there already"
+ ],
+ "data, TNG's own fields: -Dark: not in the merged file, mini": [
+  "Data · TNG300-3-Dark · 001 050 · download",
+  "warning: Mini snapshot 001: none of TNG's own fields",
+  "download TNG's own fields 50"
+ ],
+ "data, TNG's own fields: -Dark: mini only": [
+  "Data · TNG300-3-Dark · 001 005 · download",
+  "error: Mini snapshot 001 005: none of TNG's own fields"
+ ],
+ "data, TNG's own fields: -Dark: in chunks that go": [
+  "Data · TNG300-3-Dark · 033 · download + merge",
+  "warning: Already there, left out: TNG's own fields 033",
+  "warning: Deleting the chunks loses the double-precision positions",
+  "merge snapshots 33"
+ ],
+ "data, TNG's own fields: -Dark: in downloaded chunks that go": [
+  "Data · TNG300-3-Dark · 040 · download + merge",
+  "warning: Deleting the chunks loses the double-precision positions",
+  "download snapshots 40",
+  "merge snapshots 40"
  ]
 }

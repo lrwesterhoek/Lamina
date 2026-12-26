@@ -344,7 +344,8 @@ def t_add_snapshots(tmp):
 
 def t_data_page(tmp):
     """The Data tab: the simulations on the disk before the others in its menu, the snapshots first on the page; the initial
-    conditions of a TNG simulation that lacks them ticked, counted and with their size, until they are unticked for it."""
+    conditions of a TNG simulation that lacks them ticked, counted and with their size, until they are unticked for it; TNG's
+    own fields: the snapshots that have their columns counted, the tick kept."""
     import h5py
     from PySide6.QtCore import QSettings
     root, _ = tab_root(tmp / "data page")
@@ -353,6 +354,8 @@ def t_data_page(tmp):
     snap.mkdir(parents=True, exist_ok=True)
     with h5py.File(snap / "combined_099.hdf5", "w") as h:
         h.create_group("Header").attrs["Redshift"] = 0.0
+        for name in ("Potential", "SubfindVelDisp"):
+            h[f"PartType1/{name}"] = [0.0] * 8
     (root / "TNG50" / "TNG50-4-Dark").mkdir(exist_ok=True)                     # (its folder only)
     ini = tmp / "data page.ini"
     ini.unlink(missing_ok=True)
@@ -380,6 +383,10 @@ def t_data_page(tmp):
     assert not ask({"get_ics": False})[2] and not ask()[2], "unticked by hand: kept"
     assert ask(choose=there)[2] and not ask(choose=here)[2], "for that simulation"
     assert ask({"get_ics": True})[2] and ask()[2]
+    assert "1 there" not in ask()[3] and "1 there" in ask(choose=there)[3], "the snapshot whose merged file has the columns"
+    ask(choose=here)
+    assert ask({"get_tng_fields": True})[0]["jobs"]["data"]["tng_fields"] and ask()[0]["jobs"]["data"]["tng_fields"], "kept"
+    assert not ask({"get_tng_fields": False})[0]["jobs"]["data"]["tng_fields"]
     with h5py.File(root / "TNG50" / here / "combined_ics.hdf5", "w") as h:
         h.create_group("Header")
     got, tab, ticked, text = ask()
@@ -822,6 +829,7 @@ def t_own_presets(tmp):
     base["spec"].update(slice_plane="", quality="fast", run_mode="gentle", caustics=True, caustic_cusps=True, keep_tess=True, brick_grids=False, mean_field_extra="potential",
                         stream_twins="shear", density_weighted="velocity", advanced={"precision": "double", "nsub": 3, "partition": 4, "mem_budget_gb": 8},
                         start_over=True, output_prefix="mine", stack_fields=["velocity"], stack_columns=True, stack_method="point")
+    base["spec"]["tng_fields"] = "tng_potential gas_density"
     base["pipeline"].update(slice=True, nu=4096, adaptive=True, axis="y", center="5", planes=20, thickness=1.5, supersample=3, window="1 2 3 4", render=False)
     base["custom"].update(sample_points="", halo_release=300.0, cell_streams=8, extra_args="--foo 1", window=[1, 5, 1, 5, 1, 5])
     fresh = [{"preset": ["choose", "grids", "plain"]}]

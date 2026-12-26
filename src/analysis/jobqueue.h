@@ -44,11 +44,12 @@ struct ColumnsJob {
 };
 
 // The Runs tab's 'Make missing files…': lamina meanfield on one PS-DTFE output written before the pipeline wrote
-// them itself (MEAN_FIELD_GRIDS), so Explore and the analysis read them instead of computing them
+// them itself (MEAN_FIELD_GRIDS), so Explore and the analysis read them instead of computing them; and lamina tng-fields
 struct MeanFieldJob {
     std::string root, title;           // the output '<dir>/<prefix>'; the run's name for the queue
     std::string extra;                 // the optional fields too (lamina meanfield --extra; '' none)
     bool defaults = true;              // the default four (false: --no-defaults, only the extras)
+    std::string tng;                   // TNG's own fields beside them (lamina tng-fields --fields; '' none)
     static MeanFieldJob from_dict(const json::object& d);
     json::object to_dict() const;
     std::vector<jobs::Step> steps() const;

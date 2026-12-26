@@ -83,6 +83,7 @@
 #include "../analysis/explore_view.h"
 #include "widgets.h"
 #include "folders.h"
+#include "vector_arrows.h"
 #include "wrap_row.h"
 
 namespace lamina::app {
@@ -101,6 +102,7 @@ struct MapRequest {
     int64_t index = 0, thickness = 1;
     double smooth_mpc = 0, clip = 0.0;
     bool smooth3d = false, log = false, symmetric = false, arrows = false, contours = false;
+    bool vectors = false;                                 // the vectors in the slice's plane as arrows ('component': their length)
     std::optional<std::pair<double, double>> fixed;       // a fixed range in the bar's units
     int detail = ct::kDetail;
     int64_t target = 1024;                                // the map's larger side on screen (device pixels)
@@ -143,6 +145,8 @@ struct MapResult {
     std::string read_from;              // the grid files the plane was read from, as they were then (sources_of)
     std::optional<ex::Arrows> arrows;
     std::atomic<bool> arrows_pending{false};            // still to come: their planes take a long read (ArrowWorker)
+    std::shared_ptr<const ex::VectorField> vectors;     // a map of vectors: them ('plane': their length)
+    ArrowLayer vector_arrows;                           // ... the arrows of the part shown
     std::optional<ct::MapLines> lines;
     std::vector<ContourLayer> layers;   // the contour lines: per level a path in image pixels, its colour, width, dash
     std::vector<ContourLabel> labels;
@@ -194,14 +198,17 @@ bool smoothed_cube(const MapRequest& q) { return q.smooth3d && q.smooth_mpc > 0 
 // the axis a slab map's range is averaged along: x, the quickest to read, unless the component of a vector or tensor is
 // shown, which averages out differently along each
 int slab_range_axis(const MapRequest& q) {
-    return !q.component.empty() && q.component.find_first_not_of("xyz") == std::string::npos ? q.axis : 0;
+    return q.vectors || (!q.component.empty() && q.component.find_first_not_of("xyz") == std::string::npos) ? q.axis : 0;
 }
 
-// the files a map of 'o' is read from (a mean over cells of a velocity is weighted by the density)
+// what a map shows of its field, as the Component menu names it
+std::string shown_as(const MapRequest& q) { return q.vectors ? ex::kVectors : q.component; }
+
+// the files a map of 'o' is read from (a mean over cells of some is weighted by the mass in them)
 std::vector<std::string> map_files(const ex::OutputSet& o, const MapRequest& q) {
     auto files = ex::source_files(o, q.field, q.gradient);
-    if ((q.thickness > 1 || (q.other && q.out->n != q.other->n)) && ex::mass_weighted(o, q.field))
-        for (const auto& f : ex::source_files(o, "density")) files.push_back(f);
+    if ((q.thickness > 1 || q.vectors || (q.other && q.out->n != q.other->n)) && ex::mass_weighted(o, q.field))
+        for (const auto& f : ex::source_files(o, ex::weight_of(o, q.field))) files.push_back(f);
     return files;
 }
 // ... as they are now ('' when one cannot be read)
@@ -447,9 +454,11 @@ std::string kept_key(const MapRequest& q, double sigma) {
     std::string of;                      // the map's values where they are not the grid's own cells
     if (q.thickness > 1) of = std::to_string(q.thickness) + "xyz"[slab_range_axis(q)] + "|";
     else if (smoothed_cube(q)) of = "3d|";
+    // (vectors: those in the planes along this axis, whose blocks of cells the arrows stand for)
+    const std::string component = q.vectors ? std::string(ex::kVectors) + "xyz"[q.axis] : q.component;
     char key[512];
     std::snprintf(key, sizeof key, "%s|%s|%s|%s|%d|%.6g|%d|%s%.6g", q.out->root.c_str(), q.field.c_str(),
-                  q.component.c_str(), q.gradient.c_str(), int(q.log), q.clip, int(q.symmetric), of.c_str(), sigma);
+                  component.c_str(), q.gradient.c_str(), int(q.log), q.clip, int(q.symmetric), of.c_str(), sigma);
     return key;
 }
 
@@ -478,6 +487,61 @@ std::optional<std::pair<double, double>> kept_cube_range(const MapRequest& q) {
     return g_ranges.get(range_key(q));
 }
 
+// the slabs or planes a whole-cube range is found from (thick slabs: fewer, at most twice the grid's cells)
+int range_slabs(const ex::OutputSet& o, int64_t thickness) {
+    return thickness > 1 ? int(std::clamp<int64_t>(2 * o.n / thickness, 1, 16)) : 16;
+}
+// the two components of a map of vectors
+std::array<std::string, 2> vector_parts(int dim, int axis) {
+    const auto rest = rest_of(dim == 2 ? 2 : axis);
+    return {std::string(1, "xyz"[rest[0]]), std::string(1, "xyz"[rest[1]])};
+}
+// is the cube smoothed in 3D that a map is of (of vectors: both) in memory
+bool smoothed_ready(const MapRequest& q, double sigma) {
+    if (!q.vectors) return ex::smoothed3d_kept(*q.out, q.field, q.component, sigma);
+    const auto parts = vector_parts(q.out->dim, q.axis);
+    return std::all_of(parts.begin(), parts.end(), [&](const auto& c) { return ex::smoothed3d_kept(*q.out, q.field, c, sigma); });
+}
+
+// the whole cube's range of a map of vectors: the speeds of the arrows on planes or slabs through it
+std::pair<double, double> vectors_cube_range(const MapRequest& q, double sigma) {
+    const ex::OutputSet& o = *q.out;
+    // the last maps' speeds are kept: another clip or scale only counts them again
+    constexpr size_t kKept = 8;
+    static std::mutex m;
+    static std::list<std::pair<std::string, std::vector<double>>> kept;
+    MapRequest any = q;
+    any.log = false, any.clip = 0;
+    const std::string of = range_key(any, sigma);
+    std::vector<double> speeds;
+    {
+        std::lock_guard<std::mutex> g(m);
+        const auto at = std::find_if(kept.begin(), kept.end(), [&](const auto& k) { return k.first == of; });
+        if (at != kept.end()) kept.splice(kept.begin(), kept, at), speeds = at->second;
+    }
+    if (speeds.empty()) {
+        const bool cube3 = smoothed_cube(q);          // (off the cubes the map keeps in memory, never made for this)
+        if (cube3 && !smoothed_ready(q, sigma)) throw ex::Smooth3DRefused("the smoothed cube is gone");
+        const auto planes = o.dim == 2 ? std::vector<int64_t>{0} : ex::range_planes(o.n, range_slabs(o, q.thickness));
+        const int across = o.dim == 2 ? 2 : q.thickness > 1 ? q.axis : 0;       // (x-planes are the quickest to read)
+        const auto rest = rest_of(o.dim == 2 ? 2 : q.axis);
+        const ex::PlanesPassing passing;
+        for (int64_t i : planes) {
+            const auto f = ex::vector_field(o, q.field, across, i, sigma, q.gradient, q.thickness, rest, cube3);
+            if (!f) throw std::runtime_error("no vectors in " + q.field);
+            const auto b = blocks_shown(*f, {}, ex::kVectorsPerSide);
+            speeds.insert(speeds.end(), b.speed.begin(), b.speed.end());
+        }
+        std::lock_guard<std::mutex> g(m);
+        kept.emplace_front(of, speeds);
+        if (kept.size() > kKept) kept.pop_back();
+    }
+    const auto v = ex::value_range(speeds, q.log, q.clip, 100.0 - q.clip);
+    g_ranges.put(range_key(q, sigma), v);
+    g_kept_ranges.keep(q, sigma, v);
+    return v;
+}
+
 // 'also' (axis, index): a mean-field derivative's map plane found in the same pass over the velocity grid (kept for
 // the map_plane after it)
 std::pair<double, double> whole_cube_range(const MapRequest& q, double sigma,
@@ -486,6 +550,7 @@ std::pair<double, double> whole_cube_range(const MapRequest& q, double sigma,
     const std::string key = range_key(q, sigma);
     g_kept_ranges.load(q);
     if (auto v = g_ranges.get(key)) return *v;
+    if (q.vectors) return vectors_cube_range(q, sigma);
     static const bool times = std::getenv("LAMINA_RANGE_TIMES") != nullptr;     // (timing checks)
     QElapsedTimer clk;
     clk.start();
@@ -493,7 +558,7 @@ std::pair<double, double> whole_cube_range(const MapRequest& q, double sigma,
     // (thick slabs: fewer, at most twice the grid's cells)
     const bool slab = q.thickness > 1, cube3 = smoothed_cube(q);
     const auto planes = o.dim == 2 ? std::vector<int64_t>{0}
-                                   : ex::range_planes(o.n, slab ? int(std::clamp<int64_t>(2 * o.n / q.thickness, 1, 16)) : 16);
+                                   : ex::range_planes(o.n, range_slabs(o, q.thickness));
     std::string pkey = o.root + "|" + q.field + "|" + q.component + "|" + q.gradient;
     if (slab) pkey += "|" + std::to_string(q.thickness) + "xyz"[slab_range_axis(q)];
     pkey += files_key(q);                       // (a rewritten grid: read again)
@@ -504,7 +569,7 @@ std::pair<double, double> whole_cube_range(const MapRequest& q, double sigma,
     if (!all.v) {
         std::shared_ptr<const std::vector<ex::Plane>> got = cube3 ? nullptr : g_range_planes.get(pkey);
         if (cube3) {                         // (off the smoothed cube the map keeps in memory, never made for this)
-            if (!ex::smoothed3d_kept(o, q.field, q.component, sigma)) throw ex::Smooth3DRefused("the smoothed cube is gone");
+            if (!smoothed_ready(q, sigma)) throw ex::Smooth3DRefused("the smoothed cube is gone");
             std::vector<ex::Plane> p;
             for (int64_t i : planes) p.push_back(ex::map_plane(o, q.field, 0, i, q.component, q.gradient, sigma, true));
             got = std::make_shared<const std::vector<ex::Plane>>(std::move(p));
@@ -572,11 +637,11 @@ bool provisional_first(const MapRequest& q, std::optional<std::pair<double, doub
 // a figure grid panel as the map of its own output
 MapRequest panel_map(const GridRequest& q, const GridPanelSpec& p, int64_t index) {
     MapRequest m;
-    m.out = p.out, m.field = p.field, m.component = p.component, m.gradient = q.gradient;
+    m.out = p.out, m.field = p.field, m.component = p.component, m.vectors = p.vectors, m.gradient = q.gradient;
     m.axis = p.out->dim == 2 ? 2 : q.axis, m.index = index, m.thickness = p.thickness;
     if (!ex::is_class_field(p.field)) m.smooth_mpc = q.smooth_mpc, m.smooth3d = q.smooth3d && p.thickness <= 1;
     m.log = p.log, m.symmetric = p.out->diverging(p.field, p.component);
-    m.clip = q.clip, m.range_mode = "cube";
+    m.clip = p.clip, m.range_mode = "cube";
     return m;
 }
 bool in_grids(const GridPanelSpec& p) {
@@ -645,7 +710,7 @@ bool same_picture(const MapRequest& a, const MapRequest& b) {
            a.gradient == b.gradient && a.cmap == b.cmap && a.compare_mode == b.compare_mode &&
            a.range_mode == b.range_mode && a.axis == b.axis && a.index == b.index && a.thickness == b.thickness &&
            a.smooth_mpc == b.smooth_mpc && a.clip == b.clip && a.smooth3d == b.smooth3d && a.log == b.log &&
-           a.symmetric == b.symmetric && a.arrows == b.arrows && a.fixed == b.fixed && a.target == b.target &&
+           a.symmetric == b.symmetric && a.arrows == b.arrows && a.vectors == b.vectors && a.fixed == b.fixed && a.target == b.target &&
            a.view == b.view && a.zoom == b.zoom && a.range_view == b.range_view && a.hires == b.hires &&
            a.stack_index == b.stack_index && a.hires_central == b.hires_central && a.written == b.written &&
            geom(a.geom, b.geom) && a.preview == b.preview && a.max_side == b.max_side &&
@@ -763,7 +828,26 @@ CanvasPrep arrows_drawn(const ex::Arrows& a, const MapResult& r, const MapReques
     p.arrows = stroke_arrows(arrow_layer(a, q), p.arrows_key);
     return p;
 }
+VectorView vector_view(const MapResult& r, const std::array<double, 4>& view) {
+    return {r.cell1 > 0 && r.cell > 0 ? r.cell1 / r.cell : 1.0, view};
+}
+// the arrows of a map of vectors for the part 'view' of it
+std::function<ArrowLayer(const std::array<double, 4>&)> vectors_of(const MapResult& r) {
+    const VectorLook look{r.req.cmap, r.lo, r.hi, r.log_scale, ex::kVectorsPerSide};
+    return [f = r.vectors, at = vector_view(r, {}), look](const std::array<double, 4>& view) {
+        VectorView v = at;
+        v.view = view;
+        return vector_layer(*f, v, look);
+    };
+}
 void take_arrows(MapResult& r, const MapRequest& q) {
+    if (r.vectors) {
+        r.vector_arrows = vectors_of(r)(q.view);
+        if (q.geom.size.isEmpty()) return;
+        r.prep.arrows_key = contour_key(q.geom, r.w, r.h, vector_view(r, q.view).aspect);
+        r.prep.arrows = stroke_arrows(r.vector_arrows, r.prep.arrows_key);
+        return;
+    }
     if (!q.arrows || r.compared || q.zoom || !q.hires.empty()) return;
     const auto a = arrows_for(q, false);
     if (!a) r.arrows_pending = true;
@@ -794,6 +878,7 @@ std::shared_ptr<MapResult> map_again(const MapResult& o, const MapRequest& q) {
     r->compared = o.compared, r->cube_range = o.cube_range, r->cell = o.cell, r->shown_field = o.shown_field;
     r->hires = o.hires, r->cell1 = o.cell1, r->range_note = o.range_note, r->note = o.note;
     r->log_scale = o.log_scale, r->sym = o.sym, r->read_from = o.read_from;
+    r->vectors = o.vectors;
     if (same_picture(o.req, q)) r->prep.scaled = o.prep.scaled, r->prep.src = o.prep.src, r->prep.size = o.prep.size;
     else shrink_for(*r, q.geom);
     take_arrows(*r, q);
@@ -812,7 +897,7 @@ std::shared_ptr<MapResult> map_recoloured(const MapResult& o, const MapRequest& 
     r->req = q;
     r->plane = o.plane;
     r->cell = o.cell, r->cell1 = o.cell1, r->hires = o.hires, r->note = o.note, r->compared = o.compared;
-    r->shown_field = o.shown_field, r->read_from = o.read_from;
+    r->shown_field = o.shown_field, r->read_from = o.read_from, r->vectors = o.vectors;
     if (!picture_of(r, q, with_contours, halt)) return nullptr;
     return r;
 }
@@ -835,34 +920,62 @@ std::shared_ptr<MapResult> make_map(const MapRequest& q, bool with_contours = tr
         const auto rest = rest_of(o.dim == 2 ? 2 : q.axis);
         r->cell = o.cell(rest[0], m), r->cell1 = o.cell(rest[1], m);
     };
+    // a map of vectors: the two components in the slice's plane, its values their length
+    const auto along = vector_parts(o.dim, q.axis);
+    auto take_vectors = [&](std::optional<ex::VectorField> f) {
+        if (!f) throw std::runtime_error("no vectors in this field");
+        r->plane = f->speed();
+        r->vectors = std::make_shared<const ex::VectorField>(std::move(*f));
+    };
     if (!q.hires.empty()) {             // a hi-res plane or a stack's (explore_hires): its own frame and cells
         if (ex::is_stack(q.hires) && !q.preview) {
             static const char* slow = std::getenv("LAMINA_SLOW_STACK_PLANE");   // (tests: a plane takes this long)
             if (slow && std::atoi(slow) > 0) std::this_thread::sleep_for(std::chrono::milliseconds(std::atoi(slow)));
         }
-        ex::HiresPlane h = ex::is_stack(q.hires)
-                               ? ex::stack_plane(q.hires, q.stack_index, q.field, q.component, q.axis,
-                                                 q.max_side > 0 ? q.max_side : ex::kHiresMaxSide)
-                               : ex::pts_plane(o, q.hires, q.field, q.component, q.hires_central);
+        auto read = [&](const std::string& field, const std::string& component) {
+            return ex::is_stack(q.hires) ? ex::stack_plane(q.hires, q.stack_index, field, component, q.axis,
+                                                           q.max_side > 0 ? q.max_side : ex::kHiresMaxSide)
+                                         : ex::pts_plane(o, q.hires, field, component, q.hires_central);
+        };
+        ex::HiresPlane h = read(q.field, q.vectors ? along[0] : q.component);
         r->plane = std::move(h.plane);
         const ex::HiresGeom& g = h.geom;
         const double c0 = (g.e0[1] - g.e0[0]) / double(std::max<int64_t>(1, r->plane.n0));
         const double c1 = (g.e1[1] - g.e1[0]) / double(std::max<int64_t>(1, r->plane.n1));
+        std::function<void(ex::Plane&)> smooth;
         if (q.smooth_mpc > 0 && c0 > 0 && c1 > 0) {   // one length in Mpc on every grid (21); wraps only a whole box (10)
             const auto lo = o.lo(), len = o.length();
             auto whole = [&](int a, const std::array<double, 2>& e) {
                 const double L = len[size_t(a)];
                 return o.box && std::abs(e[0] - lo[size_t(a)]) < 1e-6 * L && std::abs(e[1] - lo[size_t(a)] - L) < 1e-6 * L;
             };
-            ex::smooth2_fft(r->plane, q.smooth_mpc / c0, q.smooth_mpc / c1,
-                            o.wraps() && whole(g.rest[0], g.e0) && whole(g.rest[1], g.e1), ex::kSmoothFftAbove);
+            smooth = [s0 = q.smooth_mpc / c0, s1 = q.smooth_mpc / c1,
+                      wrap = o.wraps() && whole(g.rest[0], g.e0) && whole(g.rest[1], g.e1)](ex::Plane& p) {
+                ex::smooth2_fft(p, s0, s1, wrap, ex::kSmoothFftAbove);
+            };
+        }
+        if (q.vectors) {
+            std::optional<ex::Plane> density;
+            if (ex::mass_weighted(o, q.field)) try {
+                    density = read("density", "value").plane;
+                } catch (const std::exception&) {     // (a slice without it: plain means)
+                }
+            take_vectors(hires_vectors(std::move(r->plane), read(q.field, along[1]).plane, std::move(density), smooth));
+        } else if (smooth) {
+            smooth(r->plane);
         }
         r->cell = c0;
         r->cell1 = c1;
         r->hires = g;
         if (g.stale) r->note = "out of date";
     } else if (q.zoom) {                        // the zoom's region (explore_zoom._render_zoom): the comparison shows A alone
-        auto p = zoom_field_plane(*q.zoom, q.field, q.component);
+        auto p = zoom_field_plane(*q.zoom, q.field, q.vectors ? along[0] : q.component);
+        if (p && q.vectors)
+            if (const auto second = zoom_field_plane(*q.zoom, q.field, along[1])) {
+                const auto rho = ex::mass_weighted(o, q.field) ? zoom_field_plane(*q.zoom, "density", "") : std::nullopt;
+                take_vectors(ex::vector_field(*p, *second, rho ? &*rho : nullptr));
+                *p = std::move(r->plane);
+            }
         if (!p) {
             p = zoom_field_plane(*q.zoom, "density", "");
             r->shown_field = "density";
@@ -903,6 +1016,9 @@ std::shared_ptr<MapResult> make_map(const MapRequest& q, bool with_contours = tr
         if (o.n != b.n)
             r->note = "the " + std::to_string(std::max(o.n, b.n)) + "³ grid averaged onto the " + std::to_string(m) +
                       "³ cells";
+    } else if (q.vectors) {
+        take_vectors(ex::vector_field(o, q.field, q.axis, q.index, sigma, q.gradient, slab ? q.thickness : 1, std::nullopt, q.smooth3d));
+        cells_of(o.n);
     } else if (slab) {                   // choice 24: k cells averaged along the axis
         r->plane = ex::slab_plane(o, q.field, q.axis, q.index, q.thickness, q.component, q.gradient);
         ex::smooth(r->plane, sigma, o.wraps());
@@ -968,6 +1084,32 @@ std::string map_colours(const MapResult& r) {
     return r.shown_field != r.req.field && ex::is_class_part(r.req.component) ? "magma" : r.req.cmap;
 }
 
+// the colour range of a map of vectors: of the arrows drawn
+std::pair<double, double> range_of_vectors(MapResult& r, const MapRequest& q) {
+    const auto of = [&q](const ex::VectorField& f, const VectorView& v) { return speed_range(f, v, q.log, q.clip); };
+    if (q.fixed) return *q.fixed;
+    if (q.range_mode == "zoom") return of(*r.vectors, vector_view(r, q.range_view));
+    if (q.preview_range) return *q.preview_range;
+    const ex::OutputSet& o = *q.out;
+    const double sigma = o.smooth_cells(q.smooth_mpc);
+    if (q.range_mode == "slice" && q.zoom && !smoothed_cube(q))        // (the map's colours)
+        if (const auto f = ex::vector_field(o, q.field, q.axis, q.index, sigma, q.gradient, q.thickness)) return of(*f, {});
+    if (q.range_mode == "cube") {
+        MapRequest m = q;                         // the output's own map (of a zoom, a hi-res slice)
+        m.zoom.reset(), m.other.reset();
+        if (!q.hires.empty()) m.hires.clear(), m.thickness = 1;
+        try {
+            const auto v = whole_cube_range(m, sigma);
+            r.cube_range = true;
+            return v;
+        } catch (const std::exception&) {         // (the field is not among the output's grids: the slice's own)
+        }
+    }
+    if (q.zoom)                                   // (the map's colours as dragged)
+        if (const auto& c = q.zoom->colours; c && c->field == q.field && c->component == shown_as(q) && c->log == q.log) return c->range;
+    return of(*r.vectors, vector_view(r, {0, 0, 1, 1}));
+}
+
 // a map's picture from its plane (made by make_map): colours, the shown part shrunk to the canvas, arrows, contour
 // lines (with_contours; false: 'halt' was raised before they were done)
 bool picture_of(const std::shared_ptr<MapResult>& r, const MapRequest& q, bool with_contours,
@@ -975,9 +1117,10 @@ bool picture_of(const std::shared_ptr<MapResult>& r, const MapRequest& q, bool w
     const ex::OutputSet& o = *q.out;
     const double sigma = o.smooth_cells(q.smooth_mpc);
     const int64_t n0 = r->plane.n0, n1 = r->plane.n1;
+    const bool vectors = bool(r->vectors);                // arrows on white
     // the picture: x along the plane's rows, y its columns, upward
-    std::vector<double> img(size_t(n0 * n1));
-    {
+    std::vector<double> img(vectors ? 0 : size_t(n0 * n1));
+    if (!vectors) {
         constexpr int64_t T = 64;                        // in tiles (a column of the plane is a row of the picture)
         const int64_t ty = (n1 + T - 1) / T, tx = (n0 + T - 1) / T;
         const double* pv = r->plane.v.data();
@@ -993,6 +1136,7 @@ bool picture_of(const std::shared_ptr<MapResult>& r, const MapRequest& q, bool w
     const bool log = (q.log || stand_in) && !r->compared;
     const bool sym = r->compared || q.symmetric;
     std::optional<std::pair<double, double>> vr = q.fixed && !stand_in ? q.fixed : q.preview_range;
+    if (vectors) vr = range_of_vectors(*r, q);
     if (!vr && q.range_mode == "zoom") vr = part_range(r->plane, q.range_view, log, q.clip, sym);
     if (!vr && q.zoom && q.range_mode != "zoom") {   // choice 32: the map's colours (the field's, as dragged)
         const auto& c = q.zoom->colours;
@@ -1014,9 +1158,7 @@ bool picture_of(const std::shared_ptr<MapResult>& r, const MapRequest& q, bool w
         // so the colours hold while stepping and between the grid and the hi-res plane; a field the grid lacks: a
         // stack's range sampled through it, a single plane its own
         const auto names = o.field_names();
-        // (the grid holds the shear's components, not its magnitude)
-        const bool magnitude = q.field == "shear" && q.component == "magnitude";
-        if (std::find(names.begin(), names.end(), q.field) != names.end() && o.dim == 3 && !magnitude) {
+        if (std::find(names.begin(), names.end(), q.field) != names.end() && o.dim == 3) {
             try {
                 vr = whole_cube_range(q, sigma);
                 r->cube_range = true;
@@ -1050,15 +1192,17 @@ bool picture_of(const std::shared_ptr<MapResult>& r, const MapRequest& q, bool w
         }
     }
     // (a comparison's typed range as typed, not made symmetric about 0)
-    auto c = ex::colorize(std::move(img), map_colours(*r), log, q.clip, 100.0 - q.clip,
+    ex::Colored c;
+    if (vectors) c.vmin = vr->first, c.vmax = vr->second, c.rgb.assign(size_t(n0 * n1 * 3), 255);
+    else c = ex::colorize(std::move(img), map_colours(*r), log, q.clip, 100.0 - q.clip,
                           sym && !(r->compared && q.fixed), vr, true);
     r->rgb = std::move(c.rgb);
     r->w = int(n0), r->h = int(n1);
     r->lo = c.vmin, r->hi = c.vmax;
     r->nodata = c.nodata;
+    r->log_scale = log, r->sym = sym;
     take_arrows(*r, q);
     ex::ForegroundRead::reads_done();          // (read all it needs: a background grid load goes on while it computes)
-    r->log_scale = log, r->sym = sym;
     // what the canvas would do when it draws the map, done here (off the screen's thread): the shown part shrunk by
     // area to its pixels (and add_contours strokes the contour layer)
     shrink_for(*r, q.geom);
@@ -1105,6 +1249,8 @@ std::optional<ContourPart> trace_contours(const MapResult& rr, const MapRequest&
                           map_colours(*r), r->compared, q.detail, t);
     const qint64 t_lines = clk.elapsed();
     if (cancel && cancel->load()) return std::nullopt;
+    if (lines && r->vectors)
+        std::fill(lines->colours.begin(), lines->colours.end(), kLinesOnWhite);
     if (lines) {
         const auto& m = *lines;
         const auto image_lines = ct::image_lines(m);
@@ -1161,7 +1307,7 @@ std::shared_ptr<MapResult> map_redone(const MapResult& o, const MapRequest& q, b
 // a map's colours, for a zoom of it (provisional ones are no range's)
 ZoomColours colours_of(const MapResult& r) {
     const MapRequest& q = r.req;
-    return {q.field, q.component, q.log, {r.lo, r.hi}, r.provisional ? "" : q.fixed ? "fixed" : q.range_mode, q.clip, q.smooth_mpc};
+    return {q.field, shown_as(q), q.log, {r.lo, r.hi}, r.provisional ? "" : q.fixed ? "fixed" : q.range_mode, q.clip, q.smooth_mpc};
 }
 
 }  // namespace
@@ -1225,7 +1371,7 @@ public:
         auto add = [&](const std::string& x) { f += x + '|'; };
         char b[128];
         add(q.out ? q.out->root : "");
-        add(q.hires), add(q.field), add(q.component), add(q.gradient), add(q.cmap), add(q.range_mode);
+        add(q.hires), add(q.field), add(shown_as(q)), add(q.gradient), add(q.cmap), add(q.range_mode);
         std::snprintf(b, sizeof b, "%d|%.9g|%.9g|%d|%d|%d|%d", q.axis, q.smooth_mpc, q.clip, int(q.log),
                       int(q.symmetric), int(q.hires_central), int(q.smooth3d));
         add(b);
@@ -1255,7 +1401,7 @@ public:
     static std::string range_key(const MapRequest& q) {
         char b[160];
         std::snprintf(b, sizeof b, "|%d|%d|%.9g|%d|%.9g", q.axis, int(q.log), q.clip, int(q.symmetric), q.smooth_mpc);
-        return q.hires + '|' + q.field + '|' + q.component + '|' + q.cmap + b;
+        return q.hires + '|' + q.field + '|' + shown_as(q) + '|' + q.cmap + b;
     }
     // the plane of 'q' is kept (drawn at once: no quick preview needed; one being made still gets its preview)
     bool ready(const MapRequest& q) {
@@ -1458,6 +1604,8 @@ private:
         int64_t n = int64_t(r.plane.v.size() * 8 + r.rgb.size());
         n += int64_t(r.prep.scaled.sizeInBytes() + r.prep.contours.sizeInBytes() + r.prep.arrows.sizeInBytes());
         for (const auto& L : r.layers) n += int64_t(L.path.elementCount()) * 24;
+        if (r.vectors) n += int64_t(r.vectors->u.size() + r.vectors->v.size() + r.vectors->w.size()) * 4;
+        n += int64_t(r.vector_arrows.x.size()) * 36;
         return n;
     }
     void drop_old(int64_t place) {
@@ -1515,8 +1663,8 @@ private:
     }
     // the two maps show the same values of the same field (whatever their plane and colours)
     static bool same_values(const MapRequest& a, const MapRequest& b) {
-        return a.out == b.out && a.field == b.field && a.component == b.component && a.gradient == b.gradient &&
-               a.hires == b.hires;
+        return a.out == b.out && a.field == b.field && a.component == b.component && a.vectors == b.vectors &&
+               a.gradient == b.gradient && a.hires == b.hires;
     }
     bool in_window(const std::pair<std::string, int64_t>& key) const {
         return has_target_ && key.first == last_fam_ && std::llabs(key.second - last_k_) <= reach();
@@ -2212,7 +2360,7 @@ ExploreControls::ExploreControls(ExploreView* view, std::function<std::string()>
         Ctx3D c;
         c.out = current_;
         c.field = ss(field_->currentData().toString());
-        c.component = ss(component_->currentData().toString());
+        c.component = component_name();
         c.gradient = gradient();
         c.cmap = ss(cmap_->currentData().toString());
         c.log = log_->isChecked();
@@ -2542,13 +2690,12 @@ void ExploreControls::ranges_ahead(const MapRequest& q, bool provisional) {
             if (!o.computes_mean_field(name, grad)) continue;
             const auto comps = ex::components(name, o.ncomp(name), o.dim);
             MapRequest v = q;
-            v.field = name;
+            v.field = name, v.vectors = false;
             v.gradient = grad;
             v.component = comps.empty() ? std::string() : comps.front();
             v.symmetric = o.diverging(name, v.component);
-            v.cmap = v.symmetric ? "RdBu_r" : "viridis";
-            v.log = o.log_default(name) && !v.symmetric;
-            if (const auto it = looks_.find(name); it != looks_.end()) v.log = it->second.log;
+            const Look l = look_kept(o, name, v.component);
+            v.cmap = l.cmap, v.log = l.log, v.clip = l.clip;
             jobs.push_back({v, sigma_of(v.smooth_mpc), first && !o.computes_mean_field(q.field, q.gradient)});
             first = false;
         }
@@ -2610,6 +2757,7 @@ void ExploreControls::maybe_load_full(const MapRequest& q) {
     if (q.hires.empty() && !q.other && q.out) {
         try {
             plan = ex::full_load_plan(q.out, q.field, q.component, q.gradient);
+            if (plan && q.vectors && plan->kind == "component") plan.reset();       // (it takes two of them)
         } catch (const std::exception&) {
             plan.reset();
         }
@@ -2894,7 +3042,7 @@ void ExploreControls::build() {
     thickness_->setSuffix(" cells");
     thickness_->setMinimumWidth(thickness_->sizeHint().width());
     thickness_->setSuffix(" cell");
-    thickness_->setToolTip("Mean along the axis, velocity weighted by mass");
+    thickness_->setToolTip("Mean along the axis; velocity, temperature and metallicity by mass");
     slab_note_ = new QLabel;
     slab_note_->setStyleSheet("color: gray");
     auto* trow = new WrapRow;
@@ -2917,7 +3065,13 @@ void ExploreControls::build() {
         if (!building_) field_changed();
     });
     connect(component_, qOverload<int>(&QComboBox::currentIndexChanged), this, [this] {
-        if (!building_) component_changed();
+        if (building_) return;
+        const std::string name = ss(field_->currentData().toString());
+        const QString picked = component_->currentData().toString();
+        component_kept_.clear();
+        if (picked == "norm") lengths_picked_.insert(name);
+        else if (picked == ex::kVectors) lengths_picked_.erase(name);
+        component_changed();
     });
     connect(axis_, qOverload<int>(&QComboBox::currentIndexChanged), this, [this](int a) {
         if (building_ || !current_) return;
@@ -3113,9 +3267,10 @@ void ExploreControls::build() {
     connect(take_range_, &QToolButton::clicked, this, [this] {
         if (!shown_ || v3d_->shown() || grid_->shown()) return;
         const bool lg = shown_->log_scale;
-        const auto r = shown_->req.fixed || view_->canvas->view_zoomed()       // (of what is on screen)
-                           ? part_range(shown_->plane, view_->canvas->view(), lg, clip_->value(), shown_->sym)
-                           : std::pair(shown_->lo, shown_->hi);
+        const auto view = view_->canvas->view();
+        const auto r = !shown_->req.fixed && !view_->canvas->view_zoomed() ? std::pair(shown_->lo, shown_->hi)
+                       : shown_->vectors ? speed_range(*shown_->vectors, vector_view(*shown_, view), lg, clip_->value())
+                                         : part_range(shown_->plane, view, lg, clip_->value(), shown_->sym);      // (of what is on screen)
         range_from(r.first, r.second, lg);
         range_mode_->setCurrentIndex(range_mode_->findData("fixed"));
         render();
@@ -3767,18 +3922,38 @@ void ExploreControls::fill_component() {
     const std::string name = ss(field_->currentData().toString());
     const bool was = building_;
     building_ = true;
-    const QString now = component_->currentData().toString();
-    const QString keep = now == "magnitude" ? component_kept_ : now;
+    // what comes back where the menu has it again: beside a hi-res slice (its shear and vorticity are magnitudes) and in
+    // 3D (no arrows)
+    QString keep = component_kept_.isEmpty() ? component_->currentData().toString() : component_kept_;
     const bool magnitude = !hires_data().empty() && !v3d_->shown() && (name == "shear" || name == "vorticity");
-    component_kept_ = magnitude ? keep : QString();
     component_->clear();
     if (magnitude) component_->addItem("magnitude", "magnitude");
     else
-        for (const auto& c : ex::shown_components(*current_, name)) component_->addItem(qs(ex::component_text(c)), qs(c));
+        for (const auto& c : v3d_->shown() ? ex::shown_components(*current_, name) : ex::map_components(*current_, name))
+            component_->addItem(qs(ex::component_text(c)), qs(c));
+    if (component_->findData(ex::kVectors) >= 0) {       // arrows, or their length where that was picked for this field
+        if (!lengths_picked_.count(name)) keep = keep == "norm" ? ex::kVectors : keep;
+        else if (keep == ex::kVectors || component_->findData(keep) < 0) keep = "norm";
+    }
     const int ci = component_->findData(keep);
+    component_kept_ = ci < 0 && (magnitude || (v3d_->shown() && keep == ex::kVectors)) ? keep : QString();
     component_->setCurrentIndex(ci >= 0 ? ci : 0);
     slice_form_->setRowVisible(component_row_, component_->count() > 1 || magnitude);
     building_ = was;
+}
+
+std::string ExploreControls::component_name() const {
+    const std::string c = ss(component_->currentData().toString());
+    return c == ex::kVectors ? "norm" : c;
+}
+
+std::string ExploreControls::grid_component() const {
+    const std::string name = ss(field_->currentData().toString()), c = ss(component_->currentData().toString()), kept = ss(component_kept_);
+    if (current_ && !kept.empty()) {
+        const auto all = ex::map_components(*current_, name);
+        if (std::find(all.begin(), all.end(), kept) != all.end()) return kept;
+    }
+    return c == "magnitude" && !ex::is_shear_field(name) ? "norm" : c;
 }
 
 void ExploreControls::component_changed() {
@@ -3791,14 +3966,31 @@ void ExploreControls::component_changed() {
 
 void ExploreControls::keep_look(std::map<std::string, Look>& in) const {
     if (look_of_.empty()) return;
-    const Look now{ss(cmap_->currentData().toString()), log_->isChecked()};
+    const Look now{ss(cmap_->currentData().toString()), log_->isChecked(), clip_->value()};
     if (now == look_own_) in.erase(look_of_);
     else in[look_of_] = now;
 }
 
+namespace {
+// percent of the values left out of the colour range at each end: a signed field of velocity derivatives (a few cells in
+// clusters hold values many times those of the cosmic web) and what is never negative
+constexpr double kClipSigned = 2.0, kClipTails = 0.5;
+}
+
 ExploreControls::Look ExploreControls::own_look(const ex::OutputSet& o, const std::string& name, const std::string& comp) {
-    const bool sym = o.diverging(name, comp) && comp != "magnitude";
-    return {sym ? "RdBu_r" : name == "density" || name == "dispersion" ? "magma" : "viridis", o.log_default(name) && !sym};
+    const bool sym = o.diverging(name, comp), shear = comp == "magnitude" && ex::is_shear_field(name);
+    const bool dark = name == "density" || name == "dispersion" || name == "gas_density" || name == "tng_dispersion";
+    return {sym ? "RdBu_r" : shear ? "plasma" : dark ? "magma" : name == "gas_temperature" ? "inferno" : "viridis",
+            o.log_default(name, comp) && !sym, sym && ex::field_unit(name) == "km/s/Mpc" ? kClipSigned : shear || comp == ex::kVectors ? kClipTails : 0.0};
+}
+
+ExploreControls::Look ExploreControls::look_kept(const ex::OutputSet& o, const std::string& name, const std::string& comp) const {
+    const Look own = own_look(o, name, comp);
+    const auto it = looks_.find(look_key(o, name, comp));
+    if (it == looks_.end()) return own;
+    Look l = it->second;
+    if (l.clip < 0) l.clip = own.clip;
+    return l;
 }
 
 void ExploreControls::take_look() {
@@ -3807,12 +3999,12 @@ void ExploreControls::take_look() {
     keep_look(looks_);
     look_of_ = key;
     look_own_ = own_look(*current_, ss(field_->currentData().toString()), ss(component_->currentData().toString()));
-    const auto it = looks_.find(key);
-    const Look& l = it == looks_.end() ? look_own_ : it->second;
+    const Look l = look_kept(*current_, ss(field_->currentData().toString()), ss(component_->currentData().toString()));
     const bool was = building_;
     building_ = true;
     if (const int i = cmap_->findData(qs(l.cmap)); i >= 0) cmap_->setCurrentIndex(i);
     log_->setChecked(l.log);
+    clip_->setValue(l.clip);
     building_ = was;
 }
 
@@ -3893,7 +4085,7 @@ void ExploreControls::sync_controls() {
     const bool classes = ex::is_class_part(comp);
     compare_form_->setRowVisible(compare_mode_, chosen_b && !classes);
     // what does nothing here, greyed with the reason
-    set_use(component_, true, comp == "magnitude" ? "A hi-res slice holds the magnitude" : "");
+    set_use(component_, true, hires && !v3d_->shown() && comp == "magnitude" ? "A hi-res slice holds the magnitude" : "");
     const std::string own = classes ? kClassColours : "";
     set_use(cmap_, true, own);
     set_use(log_, true, own);
@@ -3911,7 +4103,7 @@ void ExploreControls::sync_controls() {
         set_use(w, true, !flat.empty() ? flat : hires && !ex::is_stack(hires_data()) ? "Set by the hi-res slice" : "");
     set_use(compare_, true, on_hires);
     set_use(vectors_, true, arrows_of(o, name).empty() ? "No velocity grid" : hires ? on_hires : zoom_->shown() ? "Not in a zoom"
-                            : compared ? "Not in a comparison" : "");
+                            : compared ? "Not in a comparison" : comp == ex::kVectors && !grid ? "The map is arrows already" : "");
     const std::string why_avg = unless([](const GridPanelSpec& p) { return p.out->dim == 3 && ex::average_why_not(p.field).empty(); }, ex::average_why_not(name));
     const bool squares = grid && grid_->zoom_on() && zoom_->kind() != "view";
     set_use(thickness_, true, !flat.empty() ? flat : hires ? on_hires : !why_avg.empty() ? (numbered ? "Not for classes" : "Not for flags")
@@ -3925,7 +4117,7 @@ void ExploreControls::sync_controls() {
         std::snprintf(b, sizeof b, "%.2f cells", o.smooth_cells(smoothing()));
         smooth_note_->setText(QString::fromUtf8(b));
     } else smooth_note_->clear();
-    std::string why3d = ex::smooth3d_why(o, name, gradient(), hires, o.smooth_cells(smoothing()));
+    std::string why3d = ex::smooth3d_why(o, name, gradient(), hires, o.smooth_cells(smoothing()), comp == ex::kVectors ? 2 : 1);
     if (why3d.empty() && thickness_->isEnabled() && thickness_->value() > 1) why3d = "thicker than 1 cell";
     if (why3d.empty() && compared) why3d = "a comparison";
     if (classes) why3d = "flags";
@@ -4013,9 +4205,9 @@ std::string ExploreControls::compared_as() const {
 
 std::string ExploreControls::look_key(const ex::OutputSet& o, const std::string& name, const std::string& comp) {
     const auto all = ex::components(name, o.ncomp(name), o.dim);
-    const bool one = comp != "norm" && comp != "magnitude" && std::find(all.begin(), all.end(), "norm") != all.end();
+    const bool one = comp != "norm" && comp != "magnitude" && comp != ex::kVectors && std::find(all.begin(), all.end(), "norm") != all.end();
     return name + (name == "scalar" ? ":" + o.scalar_dataset() : "") +
-           (one ? "|component" : comp == "magnitude" && name == "shear" ? "|magnitude" : "");
+           (one ? "|component" : comp == ex::kVectors ? "|vectors" : comp == "magnitude" && ex::is_shear_field(name) ? "|magnitude" : "");
 }
 
 std::string ExploreControls::look_key() const {
@@ -4025,14 +4217,13 @@ std::string ExploreControls::look_key() const {
 
 // a figure grid's panel in the colours, scale and fixed range of its own field, as the map shows that field
 void ExploreControls::panel_look(GridPanelSpec& p) const {
-    const std::string key = look_key(*p.out, p.field, p.component);
-    const auto kept = looks_.find(key);
-    const Look l = key == look_of_ ? Look{ss(cmap_->currentData().toString()), log_->isChecked()}
-                   : kept != looks_.end() ? kept->second : own_look(*p.out, p.field, p.component);
+    const std::string component = p.vectors ? ex::kVectors : p.component, key = look_key(*p.out, p.field, component);
+    const Look l = key == look_of_ ? Look{ss(cmap_->currentData().toString()), log_->isChecked(), clip_->value()}
+                                   : look_kept(*p.out, p.field, component);
     const auto range = fixed_kept_.find(key);
     const FixedRange f = key == fixed_of_ ? fixed_now()
                          : range != fixed_kept_.end() ? range->second : FixedRange{};
-    p.cmap = l.cmap, p.log = l.log, p.fixed = f.use(l.log);
+    p.cmap = l.cmap, p.log = l.log, p.clip = l.clip, p.fixed = f.use(l.log);
     if (const std::string own = ex::class_cmap(p.component, p.out->dim); !own.empty())
         p.cmap = own, p.log = false, p.fixed = ex::named_colours(own)->range();
 }
@@ -4203,7 +4394,7 @@ void ExploreControls::render() {
     q.out = current_;
     q.zoom = zoom_->shown();
     q.field = ss(field_->currentData().toString());
-    q.component = ss(component_->currentData().toString());
+    q.component = component_name();
     q.gradient = gradient();
     q.axis = current_->dim == 2 ? 2 : axis_->currentIndex();
     q.index = index_->value();
@@ -4232,7 +4423,6 @@ void ExploreControls::render() {
         q.thickness = 1;
         q.smooth3d = false;
         q.hires_central = !hires_central_->isHidden() && hires_central_->isChecked();
-        if (q.component == "magnitude") q.symmetric = false;    // (>= 0)
         if (ex::is_stack(q.hires) && current_->dim == 3) {      // the stack's plane; 'index' the grid cell holding it
             try {
                 q.stack_index = index_->value();
@@ -4259,6 +4449,8 @@ void ExploreControls::render() {
         }
     }
     if (q.other && !q.zoom) q.gradient = current_->shared_gradient(*q.other, q.field, q.gradient);
+    q.vectors = component_->currentData().toString() == ex::kVectors && !(q.other && !q.zoom);      // (a comparison: of their length)
+    if (q.vectors) q.arrows = false;
     if (!range_timer_->isActive()) range_asked_ = range_now(pic_key(q) != pic_key_);      // (a map being moved keeps its colours)
     q.range_mode = range_asked_.first == "fixed" ? auto_range_ : range_asked_.first;
     q.range_view = range_asked_.second;
@@ -4421,7 +4613,12 @@ bool ExploreControls::wants_grid_preview(const MapRequest& q) const {
         return false;
     const int64_t min_bytes = preview_min_bytes();
     try {
-        if (ex::plane_ready(*q.out, q.field, q.axis, q.index, q.gradient, min_bytes, q.component)) return false;
+        const auto ready = [&](const std::string& field, const std::string& gradient, const std::string& component) {
+            return ex::plane_ready(*q.out, field, q.axis, q.index, gradient, min_bytes, component);
+        };
+        if (q.vectors ? ready(q.field, q.gradient, "") && (!ex::mass_weighted(*q.out, q.field) || ready("density", "stored", ""))
+                      : ready(q.field, q.gradient, q.component))
+            return false;
         const auto c = ex::preview_output(q.out, q.field, q.gradient, preview_levels());
         return c && (min_bytes < ex::kPreviewMinBytes || ex::preview_sooner(*q.out, *c, q.field, q.gradient));
     } catch (const std::exception&) {
@@ -4430,7 +4627,7 @@ bool ExploreControls::wants_grid_preview(const MapRequest& q) const {
 }
 
 // ... drawn meanwhile from the coarse copy by the preview worker (its plane and slab scaled to the copy's cells, no
-// arrows or contours, the full map's colours when its range is known already)
+// arrows over it or contours, the full map's colours when its range is known already)
 void ExploreControls::grid_preview(const MapRequest& q) {
     std::shared_ptr<const ex::OutputSet> c;
     try {
@@ -4489,7 +4686,7 @@ void ExploreControls::grid_preview_drawn(std::shared_ptr<MapResult> r) {
     if (carry_view_ && q.preview_of == current_) magnify_carried();
     view_->canvas->set_contours({}, {});
     view_->canvas->set_prepared(r->prep);
-    view_->canvas->set_arrows(std::nullopt);
+    show_arrows(*r);
     view_->canvas->set_overlay_frame(std::nullopt);
     view_->canvas->set_voids(std::nullopt);
     view_->canvas->set_critical(std::nullopt);
@@ -4530,7 +4727,7 @@ void ExploreControls::preview_drawn(std::shared_ptr<MapResult> r, uint64_t) {
     pic_key_ = pk, pic_w_ = r->w, pic_h_ = r->h;
     view_->canvas->set_contours({}, {});
     view_->canvas->set_prepared(r->prep);
-    view_->canvas->set_arrows(std::nullopt);
+    show_arrows(*r);
     view_->canvas->set_overlay_frame(std::nullopt);
     view_->canvas->set_voids(std::nullopt);
     view_->canvas->set_critical(std::nullopt);
@@ -4592,7 +4789,8 @@ void ExploreControls::finish_lines() {
 }
 
 void ExploreControls::show_arrows(const MapResult& r) {
-    if (r.arrows) view_->canvas->set_arrows(arrow_layer(*r.arrows, r.req), r.prep);
+    if (r.vectors) view_->canvas->set_vectors(vectors_of(r), r.vector_arrows, r.req.view, r.prep);
+    else if (r.arrows) view_->canvas->set_arrows(arrow_layer(*r.arrows, r.req), r.prep);
     else view_->canvas->set_arrows(std::nullopt);
 }
 
@@ -5211,8 +5409,7 @@ bool ExploreControls::wait_drawn(int ms) {
 namespace {
 // explore.py state(): kept for every output, and kept with its output (the voids' tick last: its catalogue is asked
 // for once, at the remembered smoothing)
-const char* const kStateEvery[] = {"clip",     "smooth",   "ps_gradient", "vectors",
-                                   "contours", "detail",   "compare_mode", "void_shape"};
+const char* const kStateEvery[] = {"smooth", "ps_gradient", "vectors", "contours", "detail", "compare_mode", "void_shape"};
 const char* const kStateOutput[] = {"field",      "component",  "hires",     "hires_central", "axis",
                                     "index",      "compare",    "thickness", "void_sigma",    "void_rmin",
                                     "void_rmax",  "void_depth", "voids"};
@@ -5295,7 +5492,10 @@ json::object ExploreControls::state() const {
     std::map<std::string, Look> looks = looks_;
     keep_look(looks);
     json::object lk;                              // the colours and scale picked, by field
-    for (const auto& [k, l] : looks) lk[k] = json::object{{"cmap", l.cmap}, {"log", l.log}};
+    for (const auto& [k, l] : looks) {
+        lk[k] = json::object{{"cmap", l.cmap}, {"log", l.log}};
+        if (l.clip >= 0) lk[k].as_object()["clip"] = l.clip;
+    }
     d["looks"] = lk;
     d["range_mode"] = auto_range_;
     d["range_zoom"] = zoom_range_;
@@ -5329,9 +5529,9 @@ bool ExploreControls::restore_state(const json::object& d) {
         looks_.clear();
         for (const auto& [k, f] : v->as_object()) {
             if (!f.is_object()) continue;
-            const json::value *c = f.as_object().if_contains("cmap"), *l = f.as_object().if_contains("log");
+            const json::value *c = f.as_object().if_contains("cmap"), *l = f.as_object().if_contains("log"), *p = f.as_object().if_contains("clip");
             if (c && c->is_string() && l && l->is_bool() && cmap_->findData(qs(std::string(c->as_string()))) >= 0)
-                looks_[std::string(k)] = {std::string(c->as_string()), l->as_bool()};
+                looks_[std::string(k)] = {std::string(c->as_string()), l->as_bool(), p && p->is_number() ? p->to_number<double>() : -1.0};
         }
         look_of_.clear();                         // (the field's shown, taken afresh)
         take_look();
@@ -5377,10 +5577,14 @@ bool ExploreControls::restore_state(const json::object& d) {
     if (!current_) unshown_ = d;
     if (!current_ || !root || !root->is_string() || std::string(root->as_string()) != current_->root) return false;
     const json::value* hires = d.if_contains("hires");
+    const bool older = d.contains("clip");        // (one clipping for all fields: a version whose maps had no vectors or shear magnitude)
     for (const char* k : kStateOutput) {
         if (std::string(k) == "index" && hires && hires->is_string() && hires_data() != std::string(hires->as_string()))
             continue;                             // (a cell of a hi-res slice that has gone)
         const json::value* v = d.if_contains(k);
+        // (what the arrows and the shear's magnitude now come before)
+        const QString first = component_->currentData().toString();
+        if (older && v && std::string(k) == "component" && ((*v == "norm" && first == ex::kVectors) || (*v == "xx" && first == "magnitude"))) continue;
         QWidget* w = widget(k);
         const bool grey = w && !w->isEnabled() && current_->dim == 3 && (w == axis_ || w == index_ || w == thickness_);
         if (grey) w->setEnabled(true);            // (under a hi-res slice: the grid's, there again after it)
@@ -5576,7 +5780,7 @@ json::object ExploreControls::dump() const {
     json::object m;
     d["arrows_late"] = arrows_late_;               // the maps whose arrows came after them
     m["field"] = r.req.field;
-    m["component"] = r.req.component;
+    m["component"] = shown_as(r.req);
     m["axis"] = r.req.axis;
     m["index"] = r.req.index;
     m["thickness"] = r.req.thickness;
@@ -5584,6 +5788,7 @@ json::object ExploreControls::dump() const {
     m["cmap"] = r.req.cmap;
     m["smooth3d"] = r.req.smooth3d;
     m["log"] = r.req.log;
+    m["clip"] = r.req.clip;
     m["range_mode"] = r.req.range_mode;
     m["cube_range"] = r.cube_range;
     m["compared"] = r.compared;
@@ -5619,6 +5824,14 @@ json::object ExploreControls::dump() const {
     if (r.arrows)
         m["arrows"] = json::object{{"of", arrows_of(*r.req.out, r.req.field)}, {"count", int64_t(r.arrows->x.size())}, {"weighting", r.arrows->weighting},
                                    {"ref", r.arrows->ref},             {"key_speed", r.arrows->key_speed}};
+    if (const auto& a = view_->canvas->arrow_layer(); r.vectors && a && a->painted) {
+        json::array x, y, dx, dy, colours;           // (as drawn, in the picture's cells, lengths in blocks)
+        for (size_t k = 0; k < a->x.size(); k++) {
+            x.emplace_back(a->x[k]), y.emplace_back(a->y[k]), dx.emplace_back(a->dx[k]), dy.emplace_back(a->dy[k]);
+            colours.push_back(int64_t(a->colours[k] & 0xffffff));
+        }
+        m["vectors"] = json::object{{"spacing", a->spacing}, {"x", x}, {"y", y}, {"dx", dx}, {"dy", dy}, {"colours", colours}};
+    }
     d["map"] = m;
     d["readout"] = ss(view_->readout->text());
     d["voids"] = voids_->dump();
@@ -5684,8 +5897,7 @@ GridContext ExploreControls::grid_context() const {
     c.current = current_;
     for (const auto& [t, o] : outputs_) c.outputs.push_back(o);
     c.field = ss(field_->currentData().toString());
-    c.component = ss(component_->currentData().toString());
-    if (c.component == "magnitude") c.component = ss(component_kept_);       // (a hi-res slice's; the panels are the grid's)
+    c.component = grid_component();
     c.gradient = gradient();
     c.pref_prefix = pref_prefix_;
     c.smooth3d = smooth3d_->isEnabled() && smooth3d_->isChecked();
@@ -5708,7 +5920,6 @@ GridContext ExploreControls::grid_context() const {
         }
     }
     if (grid_at_ > 0 && grid_axis_ == c.axis) c.part = grid_steps_[size_t(grid_at_ - 1)].part;
-    c.clip = clip_->value();
     c.thickness = current_ && c.stack.empty() && thickness_->isEnabled() ? slab_on(current_->n) : 1;
     c.look = [this](GridPanelSpec& p) { panel_look(p); };
     if (auto_range_ == "cube") c.cube_range = panel_cube_range, c.cube_slow = panel_ranges_slow;
@@ -5725,8 +5936,7 @@ GridContext ExploreControls::grid_context() const {
 }
 
 ExploreControls::GridFollow ExploreControls::map_now() const {
-    const std::string comp = ss(component_->currentData().toString());
-    return {current_, ss(field_->currentData().toString()), comp == "magnitude" ? ss(component_kept_) : comp};
+    return {current_, ss(field_->currentData().toString()), grid_component()};
 }
 
 std::string ExploreControls::asked_title() const {
@@ -5753,7 +5963,7 @@ void ExploreControls::grid_shown(std::shared_ptr<GridResult> r) {
     view_->canvas->set_contours(r->contours, {});
     view_->canvas->set_prepared(r->prep);
     if (r->lines_pending && !first_look_) first_look_ = std::chrono::steady_clock::now();
-    view_->canvas->set_arrows(std::nullopt);
+    view_->canvas->set_panel_vectors(r->vectors, r->prep);
     view_->canvas->set_overlay_frame(std::nullopt);
     if (r->voids.outlines.empty() && r->voids.marks.empty()) view_->canvas->set_voids(std::nullopt);
     else view_->canvas->set_voids(r->voids);     // each panel's own, clipped to its tile
@@ -5803,7 +6013,7 @@ std::pair<std::string, std::string> map_labels(const MapResult& r) {
                                   ? ex::compared_label(o, *r.req.other, r.shown_field, r.req.gradient)
                                   : o.field_label(r.shown_field, map_family(r));
     const bool log = r.log_scale;
-    const std::string comp = r.shown_field == r.req.field ? r.req.component : "";
+    const std::string comp = r.shown_field == r.req.field ? shown_as(r.req) : "";
     const bool ratio = r.compared && r.req.compare_mode == "ratio";       // (a ratio has no unit)
     const std::string bar = ratio ? label + ex::component_suffix(comp) : ex::colourbar_label(label, r.shown_field, comp, log);
     return {label, compare_words(r) + bar};
@@ -5844,7 +6054,7 @@ std::string map_where(const MapResult& r) {
 
 // a map's title, the same on screen (html: what it shows in bold) and on a saved figure
 std::string map_title(const MapResult& r, bool html) {
-    const std::string comp = r.shown_field == r.req.field ? r.req.component : "";
+    const std::string comp = r.shown_field == r.req.field ? shown_as(r.req) : "";
     const std::string what = compare_words(r) + map_labels(r).first + ex::component_suffix(comp);
     std::string t = html ? "<b>" + what + "</b>" : what;
     if (r.compared && r.req.other) t += " (B: " + r.req.other->title + ")";
@@ -5914,6 +6124,26 @@ bool ExploreControls::can_save() const {
     return v3d_->shown() ? v3d_->drawn().has_value() : grid_->shown() ? bool(grid_->last()) : bool(shown_);
 }
 
+namespace {
+// arrows drawn over the map (a map of vectors is them)
+bool arrows_over(const MapCanvas* c) { return c->arrow_layer() && !c->arrow_layer()->x.empty() && !c->arrow_layer()->painted; }
+// a full-resolution picture of a map of vectors: the cells shown enlarged by a whole factor to at least this many pixels
+constexpr int64_t kFullVectors = 2048;
+int64_t times_to(int64_t cells, int64_t least) { return cells > 0 && cells < least ? (least + cells - 1) / cells : 1; }
+struct FullVectors {
+    int64_t c0 = 0, c1 = 0, r0 = 0, r1 = 0, k = 1;       // the picture's columns and rows shown, pixels a cell
+    int64_t w() const { return (c1 - c0) * k; }
+    int64_t h() const { return (r1 - r0) * k; }
+};
+FullVectors full_vectors(const MapResult& r, const std::array<double, 4>& view) {
+    FullVectors f;
+    f.c0 = int64_t(std::floor(view[0] * r.w + 1e-9)), f.r0 = int64_t(std::floor(view[1] * r.h + 1e-9));
+    f.c1 = int64_t(std::ceil(view[2] * r.w - 1e-9)), f.r1 = int64_t(std::ceil(view[3] * r.h - 1e-9));
+    f.k = times_to(std::max(f.c1 - f.c0, f.r1 - f.r0), kFullVectors);
+    return f;
+}
+}  // namespace
+
 save::Context ExploreControls::save_context() const {
     save::Context c;
     if (v3d_->shown()) {
@@ -5936,6 +6166,7 @@ save::Context ExploreControls::save_context() const {
             c.box = c.box && p->box;
             T = std::max({T, p->n0, p->n1});
         }
+        if (!last->vectors.empty()) T *= times_to(T, kFullVectorTile);
         if (!all_h) c.hubble.reset();
         c.auto_title = last->save_title;
         const int rows = last->req.rows, cols = last->req.cols, gap = last->req.merged ? 0 : 6;
@@ -5946,13 +6177,17 @@ save::Context ExploreControls::save_context() const {
     }
     if (!shown_) return c;
     const MapCanvas* cv = view_->canvas;
-    c.arrows = (cv->arrow_layer() && !cv->arrow_layer()->x.empty()) || cv->flow_layer().has_value();
+    c.arrows = arrows_over(cv) || cv->flow_layer().has_value();
     c.voids = voids_->outlines_shown() && cv->void_layer().has_value();
     c.critical = cv->crit_layer() && !cv->crit_layer()->points.empty();
     c.hubble = shown_->req.out->hubble();
     c.box = bool(shown_->req.out->box);
     c.auto_title = plain_title();
     c.pixels = std::pair<int64_t, int64_t>{shown_->w, shown_->h};
+    if (shown_->vectors) {
+        const FullVectors full = full_vectors(*shown_, cv->view());
+        c.pixels = std::pair{full.w(), full.h()};
+    }
     return c;
 }
 
@@ -5989,7 +6224,7 @@ std::string ExploreControls::save_stem() const {
                     continue;
                 }
                 save::MapName m;
-                m.out = p->out.get(), m.field = p->field, m.component = p->component, m.log = p->log;
+                m.out = p->out.get(), m.field = p->field, m.component = p->shows(), m.log = p->log;
                 m.thickness = p->thickness;
                 g.panels.push_back(m);
             }
@@ -6003,7 +6238,7 @@ std::string ExploreControls::save_stem() const {
         save::MapName m;
         m.out = r.req.out.get();
         m.other = r.compared ? r.req.other.get() : nullptr;
-        m.field = r.req.field, m.component = r.req.component, m.gradient = r.req.gradient;
+        m.field = r.req.field, m.component = shown_as(r.req), m.gradient = r.req.gradient;
         m.compare_mode = r.req.compare_mode;
         m.axis = r.req.axis, m.index = r.req.index, m.thickness = r.req.thickness;
         m.smooth_mpc = r.req.smooth_mpc, m.smooth3d = r.req.smooth3d, m.log = r.log_scale;
@@ -6028,7 +6263,7 @@ std::string ExploreControls::save_stem() const {
         const json::object& o = save_options_;
         const MapCanvas* cv = view_->canvas;
         if (!cv->contour_layers().empty()) m.overlays.push_back("contours");
-        if (o.at("arrows").as_bool() && cv->arrow_layer() && !cv->arrow_layer()->x.empty()) m.overlays.push_back("arrows");
+        if (o.at("arrows").as_bool() && arrows_over(cv)) m.overlays.push_back("arrows");
         if (o.at("arrows").as_bool() && cv->flow_layer()) m.overlays.push_back(flow_->mode() == "particles" ? "particle-paths" : flow_->mode() + "lines");
         if (o.at("voids").as_bool() && voids_->outlines_shown()) m.overlays.push_back("voids");
         if (o.at("critical").as_bool() && cv->crit_layer() && !cv->crit_layer()->points.empty())
@@ -6085,7 +6320,15 @@ void ExploreControls::write_map_bundle(const std::string& folder, const json::ob
                    {"bar_label", bar},
                    {"dim", o.dim}};
     if (save::writes_pixels(opts)) {
-        save::write_npy_rgb(folder + "/rgb.npy", r.rgb, r.h, r.w);
+        if (r.vectors) {                      // white, of the part shown
+            const FullVectors full = full_vectors(r, view_->canvas->view());
+            save::write_npy_rgb(folder + "/rgb.npy", std::vector<uint8_t>(size_t(full.w() * full.h() * 3), 255), int(full.h()), int(full.w()));
+            const double dx = (ext[1] - ext[0]) / r.w, dy = (ext[3] - ext[2]) / r.h;
+            p["rgb_ext"] = json::array{ext[0] + double(full.c0) * dx, ext[0] + double(full.c1) * dx,
+                                       ext[3] - double(full.r1) * dy, ext[3] - double(full.r0) * dy};
+        } else {
+            save::write_npy_rgb(folder + "/rgb.npy", r.rgb, r.h, r.w);
+        }
         p["rgb"] = "rgb.npy";
     }
     // the overlays as drawn, in the map's frame
@@ -6095,7 +6338,8 @@ void ExploreControls::write_map_bundle(const std::string& folder, const json::ob
     json::object ov;
     ov["contours"] = save::contours_json(cv->contour_layers(), r.lines ? r.lines->levels : std::vector<double>{}, f);
     ov["labels"] = save::labels_json(cv->contour_labels(), f, r.lines && r.lines->log);
-    if (cv->arrow_layer() && !cv->arrow_layer()->x.empty()) ov["arrows"] = save::arrows_json(*cv->arrow_layer(), f);
+    if (arrows_over(cv)) ov["arrows"] = save::arrows_json(*cv->arrow_layer(), f);
+    else if (r.vectors && cv->arrow_layer()) ov["vectors"] = json::array{save::vectors_json(*cv->arrow_layer(), f)};
     save::Frame mf = f;                               // the voids', critical points' and flow lines' frame
     if (r.req.zoom || r.hires) mf.w = int(o.n), mf.h = int(o.n), mf.ext = map_ext;   // (voids, critical points)
     if (cv->flow_layer()) ov["flow"] = save::flow_json(*cv->flow_layer(), cv->flow_own_frame() ? f : mf);
@@ -6106,7 +6350,7 @@ void ExploreControls::write_map_bundle(const std::string& folder, const json::ob
     // only where its own save option draws it)
     json::array words;
     if (!cv->contour_layers().empty()) words.push_back(json::array{"contours", "contours"});
-    if (cv->arrow_layer() && !cv->arrow_layer()->x.empty())
+    if (arrows_over(cv))
         words.push_back(json::array{"arrows", arrows_of(o, r.req.field) == r.req.field ? "arrows" : "velocity arrows"});
     if (cv->flow_layer())
         if (const std::string w = flow_->title_words(); !w.empty()) words.push_back(json::array{"arrows", w});
@@ -6197,7 +6441,8 @@ void ExploreControls::write_grid_bundle(const std::string& folder, const json::o
             {"quantity", sp.quantity},
             {"hubble", opt_num(sp.hubble)},
             {"dim", sp.dim},
-            {"overlay", json::object{{"contours", save::contours_json(mine, sp.levels, f)},
+            {"overlay", json::object{{"vectors", sp.vectors < 0 ? json::array{} : json::array{save::vectors_json(g.vectors[size_t(sp.vectors)], f)}},
+                                     {"contours", save::contours_json(mine, sp.levels, f)},
                                      {"labels", save::labels_json(sp.labels, f, sp.log)},
                                      {"voids", sp.voids ? json::value(grid_voids_json(*sp.voids, sp.ext))
                                                         : json::value(nullptr)}}},
@@ -6232,8 +6477,8 @@ void ExploreControls::write_grid_bundle(const std::string& folder, const json::o
             }
     }
     if (save::writes_pixels(opts)) {
-        // the panels at full resolution (each at the largest panel's own pixels, not enlarged); a borderless figure's
-        // panels touch, so its full-resolution twin is merged
+        // the panels at full resolution (each at the largest panel's own pixels, enlarged only beside arrows); a borderless
+        // figure's panels touch, so its full-resolution twin is merged
         GridRequest q = g.req;
         q.max_tile = int64_t(1) << 30;
         q.enlarge = false;
@@ -6245,6 +6490,11 @@ void ExploreControls::write_grid_bundle(const std::string& folder, const json::o
         save::Frame f;
         f.w = full.w, f.h = full.h, f.ext = {0, double(full.w), double(full.h), 0};
         b["pixel_contours"] = save::contours_json(full.contours, {}, f);
+        if (!full.vectors.empty()) {
+            json::array vectors;
+            for (const auto& a : full.vectors) vectors.push_back(save::vectors_json(a, f));
+            b["pixel_vectors"] = vectors;
+        }
         // each panel's voids clipped to its tile, and the nested zoom's squares and lines (picture pixels, y down)
         if (!full.voids.outlines.empty() || !full.voids.marks.empty()) {
             json::array rings, marks;

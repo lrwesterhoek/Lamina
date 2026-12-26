@@ -1169,7 +1169,8 @@ def shell(argv: list[str], env: dict[str, str]) -> str:
 
 
 def script_text(steps: list[Step]) -> str:
-    return "\n".join(st.line() for st in steps)
+    """(a step that waits for the one before it: only where that one succeeds)"""
+    return "".join(("" if not k else " &&\n" if st.after and st.after == steps[k - 1].label else "\n") + st.line() for k, st in enumerate(steps))
 
 
 def export_script(steps: list[Step], title: str, slurm: dict | None = None) -> str:
@@ -1196,8 +1197,20 @@ def export_script(steps: list[Step], title: str, slurm: dict | None = None) -> s
         lines.append('export OMP_NUM_THREADS="${SLURM_CPUS_PER_TASK:-1}"   # the binaries use OpenMP')
         lines.append("# machine use: performance on the cluster (the launcher's choice is for this machine)")
     lines += ["set -o pipefail", "failed=0"]
+    marks = {}                  # a step that others wait for -> what its failure sets; they are left out then, as the app does
     for st in steps:
-        lines += [f"# {st.label}", _export_line(st)]
+        if st.after:
+            marks.setdefault(st.after, f"failed_{len(marks) + 1}")
+    for st in steps:
+        mark = f"{marks[st.label]}=1" if st.label in marks else ""
+        lines.append(f"# {st.label}")
+        if any(s.label == st.after for s in steps):
+            said = _q(f"skipped: {st.label}: '{st.after}' failed")
+            lines += [f'if [ -n "${{{marks[st.after]}:-}}" ]; then',
+                      f"    echo {said} >&2; failed=$((failed + 1))" + (f"; {mark}" if mark else ""),
+                      "else", _export_line(st, mark), "fi"]
+        else:
+            lines.append(_export_line(st, mark))
     lines += ['[ "$failed" -eq 0 ] || echo "$failed step(s) failed" >&2', 'exit "$failed"', ""]
     return "\n".join(lines)
 
@@ -1214,17 +1227,17 @@ def _cluster_step(st: Step) -> Step:
     return Step(st.label, argv, env, st.tee, st.after)
 
 
-def _export_line(st: Step) -> str:
-    """One step of an exported script."""
+def _export_line(st: Step, mark: str = "") -> str:
+    """One step of an exported script; 'mark': what a failure sets too."""
     if not st.tee:
-        return st.line() + " || failed=$((failed + 1))"
+        return st.line() + (f" || {{ failed=$((failed + 1)); {mark}; }}" if mark else " || failed=$((failed + 1))")
     log, part = _q(st.tee), _q(st.tee + ".partial")
     failed = _q(st.tee + ".failed")
     return (f"if {shell(st.argv, st.env)} 2>&1 | tee {part}; then\n"
             f"    mv -f {part} {log} && rm -f {failed}\n"
             f"else\n"
-            f"    mv -f {part} {failed}; failed=$((failed + 1))\n"
-            f"fi")
+            f"    mv -f {part} {failed}; failed=$((failed + 1))" + (f"; {mark}\n" if mark else "\n") +
+            "fi")
 
 
 def _scratch_problems(scratch_dir: str) -> list[tuple[str, str]]:
@@ -2144,6 +2157,9 @@ FIGURE_SETS: tuple[FigureSet, ...] = (
               "void's radius, per size bin, at the selected snapshots.", "void_profiles/<sim>",
               opts=(_RADIUS, Opt("sample", "Voids", "choice", "resolved", ("resolved", "deep"),
                                  help="deep: only the voids whose centre is below the deep-void threshold"),
+                    Opt("fields", "Fields", "multi", "density,v_r,single",
+                        ("density", "v_r", "single", "dispersion", "potential", "tng_dispersion", "tng_potential", "gas_density",
+                         "gas_temperature", "gas_metallicity", "gas_magnetic"), help="fields the output lacks are left out"),
                     _OVERLAPS, _SMOOTH_MPC)),
     FigureSet("voidhalos", "Halos around voids", "plot/plot_void_halos.py", "series",
               "Halo number profiles and halo bias around the voids per halo-mass bin beside the matter profile, the "

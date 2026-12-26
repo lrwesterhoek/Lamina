@@ -3,6 +3,7 @@
 // peculiar km/s, the exact fold flag, the mean-field velocity derivatives computed from the velocity grid, the 2D
 // smoothing, and the arrows of a vector field.
 #pragma once
+#include <array>
 #include <atomic>
 #include <cstdint>
 #include <functional>
@@ -247,6 +248,8 @@ std::vector<double> raw_plane(const OutputSet& o, const FieldFile& ff, int axis,
 std::optional<std::vector<double>> quick_plane(const OutputSet& o, const FieldFile& ff, int axis, int64_t index);
 // what the Component menu offers for a field: components(), a caustic class's parts with the flags the middle x-plane has
 std::vector<std::string> shown_components(const OutputSet& o, const std::string& name);
+// ... of a map: a vector field's vectors first
+std::vector<std::string> map_components(const OutputSet& o, const std::string& name);
 // the values a map of 'name' shows from its plane as stored: the component ('norm', 'trace ...', or by name), in
 // float64, times the field's velocity factor
 std::vector<double> component_values(const OutputSet& o, const std::string& name, const std::vector<double>& arr,
@@ -296,7 +299,8 @@ void gauss3d_corners(float* v, int64_t n, double sigma, bool wrap);
 std::string smooth3d_kind(const OutputSet& o, const std::string& name, const std::string& gradient = "stored",
                           bool hires = false);   // '' when the map is a slice of a stored 3D grid, else why not
 std::string smooth3d_why(const OutputSet& o, const std::string& name, const std::string& gradient = "stored",
-                         bool hires = false, double sigma = 0);    // ... and the memory: '' when it can be smoothed in 3D
+                         bool hires = false, double sigma = 0,     // ... and the memory: '' when it can be smoothed in 3D
+                         int cubes = 1);                           // (2: the two components of a map of vectors)
 // peak bytes beyond the grid's own copy in memory; 'sigma' the width in cells (0: the most of any width)
 double smooth3d_need(const OutputSet& o, const std::string& name, double sigma = 0);
 bool smoothed3d_kept(const OutputSet& o, const std::string& name, const std::string& component, double sigma);
@@ -344,6 +348,8 @@ Plane map_plane(const OutputSet& o, const std::string& name, int axis, int64_t i
 std::string average_why_not(const std::string& name);
 // a mean over cells of 'name' is the matter's: weighted by the density beside it (a velocity, also PS-DTFE's density-weighted one)
 bool mass_weighted(const OutputSet& o, const std::string& name);
+// ... by the mass in which grid ("" when not weighted): the density, for the gas's temperature and metallicity the gas's
+std::string weight_of(const OutputSet& o, const std::string& name);
 // The mean over planes i0 .. i0+k-1 along 'axis' (wrapped on a periodic box; elsewhere the window moved inside it)
 // and over f x f blocks in the plane: rows and columns n / f. A velocity (its components and norm) is averaged by
 // mass where the density grid is beside it (sum rho v / sum rho, the norm of that mean); everything else by volume.
@@ -354,6 +360,17 @@ Plane averaged_plane(const OutputSet& o, const std::string& name, int axis, int6
 Plane slab_plane(const OutputSet& o, const std::string& name, int axis, int64_t index, int64_t thickness,
                  const std::string& component, const std::string& gradient = "stored",
                  std::optional<bool> wrap = std::nullopt);
+// while it lives this thread reads planes no map shows: those kept of the last maps are left alone
+class PlanesPassing {
+public:
+    PlanesPassing();
+    ~PlanesPassing();
+    PlanesPassing(const PlanesPassing&) = delete;
+    PlanesPassing& operator=(const PlanesPassing&) = delete;
+
+private:
+    const bool before_;
+};
 // ... at each of 'indices', for a colour range: the planes read for them are not kept among the maps' own
 std::vector<Plane> slab_planes(const OutputSet& o, const std::string& name, int axis, const std::vector<int64_t>& indices,
                                int64_t thickness, const std::string& component, const std::string& gradient = "stored");
@@ -401,5 +418,30 @@ struct Arrows {
 std::optional<Arrows> arrow_field(const OutputSet& o, const std::string& name, int axis = 2,
                                   std::optional<int64_t> index = std::nullopt, int per_side = 32, double smooth = 0.0,
                                   const std::string& gradient = "stored", const ArrowOptions& opt = {});
+
+// ---- a map of vectors: a vector field's part in the slice's plane, drawn as arrows in the colours of their speed
+struct VectorField {
+    int64_t n0 = 0, n1 = 0;
+    std::vector<float> u, v;               // the components along the plane's rows' axis and its columns', a cell
+    std::vector<float> w;                  // what a mean over cells weighs them with (a velocity: the density; or empty)
+    Plane speed() const;                   // their length in every cell
+};
+VectorField vector_field(const Plane& u, const Plane& v, const Plane* weights = nullptr);
+// ... of a grid's slice, or its mean over 'thickness' planes, smoothed by 'sigma' cells (in 3D: each component's cube, as
+// map_plane's); 'along': other axes' components than those in the plane; nullopt: no vector field
+std::optional<VectorField> vector_field(const OutputSet& o, const std::string& name, int axis, int64_t index,
+                                        double sigma = 0.0, const std::string& gradient = "stored", int64_t thickness = 1,
+                                        std::optional<std::array<int, 2>> along = std::nullopt, bool smooth3d = false);
+struct VectorBlocks {                      // its means over blocks of s0 x s1 cells
+    int64_t s0 = 1, s1 = 1;
+    std::vector<double> r, c;              // the blocks' centres (rows, columns; cells)
+    std::vector<double> u, v, speed;
+};
+// the blocks that the plane's part (first row, last row + 1, first column, last column + 1) touches; a block without a
+// finite value is left out
+VectorBlocks vector_blocks(const VectorField& f, int64_t s0, int64_t s1, const std::array<int64_t, 4>& part);
+// cells a block along a side of n cells of which the fraction 'shown' is on screen: about 'per_side' arrows across it
+inline constexpr int kVectorsPerSide = 64;
+int64_t vector_step(int64_t n, double shown = 1.0, int per_side = kVectorsPerSide);
 
 }  // namespace lamina::explore

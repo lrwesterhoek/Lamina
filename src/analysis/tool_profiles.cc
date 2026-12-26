@@ -7,6 +7,9 @@
 // and the interior single-stream fractions (plot_void_profile_evolution.evolution); --restack TABLE re-derives the
 // stacks, fits and overlay from the per-void profiles an earlier run saved, without the grids; --reuse TABLE does so by
 // itself where that table was measured from these very grids with these settings, and measures again where not.
+// --fields measures further grids of the output on the same shells: each one's mean and median there, stacked as the mean over
+// the voids of the means and the median over the voids of the medians. The median does not depend on the scale, linear or
+// log, and a void whose shell is 0 (gas without metals, say) counts in it, where a mean of logarithms would lose the void.
 #include <algorithm>
 #include <array>
 #include <cmath>
@@ -18,10 +21,14 @@
 
 #include <omp.h>
 
+#include "../field_table.h"
 #include "cli.h"
+#include "fieldset.h"
 #include "grid_input.h"
 #include "npstats.h"
+#include "pairwise_omp.h"
 #include "proc.h"
+#include "runlog.h"
 #include "spectral.h"
 #include "table_io.h"
 #include "tools.h"
@@ -37,6 +44,31 @@ void say(const std::string& s) { std::cerr << s << std::endl; }
 
 constexpr int kHswCurvePoints = 200;
 
+// Whether --fields takes a grid: one number a cell that can be averaged, in the units it is stored in; and the dispersion,
+// whose factor a is applied. Not what is measured anyway, nor the classes.
+bool takes(const fieldtable::Row& r) {
+    const std::string name = r.name;
+    if (r.group == fieldtable::kMean || name == "density" || name == "streams" || name == "fold_class" || name == "nexus_class") return false;
+    return name == "dispersion" || name == "potential" || (r.ncomp == 1 && r.velocity_exp < 0 && (fieldtable::same(r.coarse, "mean") || fieldtable::same(r.coarse, "gas-mass")));
+}
+const fieldtable::Row* taken(const std::string& name) {
+    for (const auto& r : fieldtable::kRows)
+        if (name == r.name && takes(r)) return &r;
+    return nullptr;
+}
+
+// Such a grid; the dispersion in (km/s)^2, its float32 factor as FieldSet's
+Grid<float> read_taken(const OutputInput& in, const std::string& name, int k) {
+    Grid<float> g = read_field(in, name, k);
+    if (const double e = taken(name)->velocity_exp; e >= 0) {
+        if (!std::isfinite(in.redshift)) throw std::runtime_error(in.field_path(name) + ": no redshift in the snapshot header for its km/s");
+        const float fac = float(std::pow(1.0 / (1.0 + in.redshift), e));
+#pragma omp parallel for schedule(static)
+        for (int64_t i = 0; i < g.size(); i++) g.v[size_t(i)] *= fac;
+    }
+    return g;
+}
+
 // The per-void profiles and what the stacks need of the output (measured from the grids, or read back with --restack).
 struct Measured {
     Profiles prof;
@@ -48,7 +80,17 @@ struct Measured {
     std::string cosmo_source = "planck2015";
     std::string radius;
     std::vector<double> default_edges;
+    std::vector<FieldProfile> fields;            // of --fields
 };
+
+// the words of a list with commas, each once
+std::vector<std::string> names_of(std::string list) {
+    std::replace(list.begin(), list.end(), ',', ' ');
+    std::vector<std::string> out;
+    for (const std::string& w : runlog::py_split(list))
+        if (std::find(out.begin(), out.end(), w) == out.end()) out.push_back(w);
+    return out;
+}
 
 Measured read_back(const std::string& path) {
     const TableReader t(path);
@@ -82,6 +124,12 @@ Measured read_back(const std::string& path) {
     m.radius = t.attr_str("radius");
     m.default_edges = t.f64("default_edges");
     if (m.r.size() != rows || m.index.size() != rows) throw std::runtime_error(path + ": its per-void columns differ in length");
+    if (h5::has_attr(t.id(), "fields"))
+        for (const std::string& name : names_of(t.attr_str("fields"))) {
+            FieldProfile f{name, t.f64("profile_" + name), t.f64("profile_" + name + "_median")};
+            if (f.mean.size() != rows * nb || f.median.size() != rows * nb) throw std::runtime_error(path + ": profile_" + name + " does not match its bins");
+            m.fields.push_back(std::move(f));
+        }
     return m;
 }
 
@@ -163,7 +211,7 @@ struct Origin {
     std::string text;
     int64_t newest_ns = 0;        // the last change of any grid file
 };
-Origin origin_of(const OutputInput& in, const CatalogueOptions& o, const std::string& measured) {
+Origin origin_of(const OutputInput& in, const CatalogueOptions& o, const std::string& measured, const std::vector<std::string>& fields) {
     Origin g;
     if (in.kind != "grids") return g;
     std::string t = "1;" + measured;
@@ -179,9 +227,11 @@ Origin origin_of(const OutputInput& in, const CatalogueOptions& o, const std::st
     };
     if (!file(self_exe_path()).ok()) return g;
     const int64_t now = int64_t(std::time(nullptr)) * 1'000'000'000;
-    for (const char* field : {"density", "velocity", "streams", "hidden_streams"}) {
+    std::vector<std::string> grids{"density", "velocity", "streams", "hidden_streams"};
+    grids.insert(grids.end(), fields.begin(), fields.end());
+    for (const std::string& field : grids) {
         const std::string path = in.field_path(field);
-        t += std::string(";") + field;
+        t += ";" + field;
         if (path.empty()) continue;
         const FileStamp st = file(path);
         if (!st.ok() || st.mtime_ns > now - 2'000'000'000) return g;
@@ -231,9 +281,12 @@ int run_profiles(int argc, char** argv) {
     uint64_t seed = 0;
     bool keep_overlaps = false;
     std::vector<double> edges, overlay;
-    std::string restack, reuse;
+    std::string restack, reuse, fields_text;
     CatalogueOptions o;
     InputOverrides ov;
+    std::string known;
+    for (const auto& r : fieldtable::kRows)
+        if (takes(r)) known += (known.empty() ? "" : ", ") + std::string(r.name);
     po::options_description opts(
         "lamina profiles <output> -o <table.h5> [options]\n\n"
         "The density, radial velocity and single-stream fraction around the voids, stacked in bins of their radius, with HSW "
@@ -249,6 +302,7 @@ int run_profiles(int argc, char** argv) {
         ("keep-overlaps", po::bool_switch(&keep_overlaps), "stack every void of the sample, not only the distinct ones")
         ("edges", po::value(&edges)->multitoken(), "radius bin edges in Mpc (default: a few smoothing lengths)")
         ("points", po::value(&points), "points per shell (default 400)")
+        ("fields", po::value(&fields_text), "further grids of the output to measure, with commas between them (another name lists them)")
         ("n-boot", po::value(&n_boot), "bootstrap resamples for the bands (default 200)")
         ("seed", po::value(&seed), "the bootstrap's random seed (default 0)")
         ("min-count", po::value(&min_count), "voids a radius bin needs to be stacked (default 5)")
@@ -287,6 +341,9 @@ int run_profiles(int argc, char** argv) {
         for (size_t i = 0; rising && i + 1 < edges.size(); i++) rising = edges[i + 1] > edges[i];
         if (!rising) return say("lamina profiles: --edges must be at least two increasing numbers"), 2;
     }
+    const std::vector<std::string> fields = names_of(fields_text);
+    for (const std::string& name : fields)
+        if (!taken(name)) return say("lamina profiles: --fields cannot take '" + name + "', only " + known), 2;
     if (threads > 0) omp_set_num_threads(threads);
     fftw_threads(omp_get_max_threads());
     if (box_mpc > 0) ov.box_mpc = box_mpc;
@@ -301,9 +358,9 @@ int run_profiles(int argc, char** argv) {
         std::string kept;                  // the earlier table whose profiles are taken
         if (!restack.empty()) {
             if (!reuse.empty()) return say("lamina profiles: give --restack or --reuse, not both"), 2;
-            if (vm.count("radius") || vm.count("sample") || vm.count("definition") || keep_overlaps || vm.count("points"))
+            if (vm.count("radius") || vm.count("sample") || vm.count("definition") || keep_overlaps || vm.count("points") || vm.count("fields"))
                 return say("lamina profiles: --restack keeps the earlier table's voids and shells: no --radius, --sample, "
-                           "--definition, --keep-overlaps or --points"), 2;
+                           "--definition, --keep-overlaps, --points or --fields"), 2;
             bool other = o.python;
             for (const char* k : {"smooth-mpc", "smooth-cells", "footprint", "coarsen", "smoothing", "gate", "box-mpc"}) other = other || vm.count(k);
             if (other)
@@ -319,7 +376,7 @@ int run_profiles(int argc, char** argv) {
             return 1;
         }
         origin = origin_of(in, o, sample + ";" + radius + ";" + definition + ";" + (keep_overlaps ? "all" : "distinct") + ";" +
-                                      std::to_string(points));
+                                      std::to_string(points), fields);
         if (!reuse.empty()) {
             std::string why;
             try {
@@ -426,6 +483,25 @@ int run_profiles(int argc, char** argv) {
         }
         clock.mark("interior");
         velocity.release();
+        density.release();
+        single.release();
+        for (const std::string& name : fields) {
+            if (in.field_path(name).empty()) {
+                say("lamina profiles: " + in.root + ": no " + name + " grid, left out");
+                continue;
+            }
+            if (taken(name)->group == fieldtable::kExtra && !mean_field_files(in.field_path("velocity"), 0).count(name)) {
+                say("lamina profiles: " + in.root + ": the " + name + " grid is not of these grids ('lamina meanfield --extra " + name +
+                    "' makes it), left out");
+                continue;
+            }
+            const Grid<float> g = read_taken(in, name, kp);
+            FieldProfile f = profile_field(g, centres, r_cells, prof);
+            f.name = name;
+            f.box = pairwise_parallel<double>([&](int64_t i) { return double(g.v[size_t(i)]); }, g.size()) / double(g.size());
+            m.fields.push_back(std::move(f));
+        }
+        clock.mark("fields");
         m.sigma_mpc = cr.sigma_mpc;
         m.box_mpc = in.full_box_mpc;
         m.redshift = in.redshift;
@@ -493,6 +569,18 @@ int run_profiles(int argc, char** argv) {
         tw.attr("n_overlapping", n_overlapping);
         tw.attr("single_box", m.single_box);
         theory::write_cosmology(tw, m.cosmo, m.cosmo_source);
+        if (!fields.empty()) {                     // what is there of --fields, and how it is drawn
+            std::string there;
+            for (const FieldProfile& f : m.fields) {
+                const fieldtable::Row& row = *taken(f.name);
+                there += (there.empty() ? "" : ",") + f.name;
+                tw.attr(f.name + "_label", row.label);
+                tw.attr(f.name + "_unit", row.unit);
+                tw.attr(f.name + "_log", row.log);
+                tw.attr(f.name + "_box", f.box);
+            }
+            tw.attr("fields", there);
+        }
         }
         tw.attr("n_boot", int64_t(n_boot));
         tw.attr("seed", int64_t(seed));
@@ -507,7 +595,7 @@ int run_profiles(int argc, char** argv) {
         tw.f64("r_eff_mpc", m.r_eff);
         tw.f64("delta_c", m.delta_c);
         const std::vector<hsize_t> stack_dims{hsize_t(nbin), hsize_t(nb)}, row_dims{hsize_t(np_), hsize_t(nb)};
-        auto put = [&](const std::string& k, const StackField& f, const std::vector<double>& per_void) {
+        auto put = [&](const std::string& k, const StackedField& f, const std::vector<double>& per_void) {
             tw.f64(k + "_mean", f.mean, stack_dims);
             tw.f64(k + "_lo", f.lo, stack_dims);
             tw.f64(k + "_hi", f.hi, stack_dims);
@@ -538,11 +626,25 @@ int run_profiles(int argc, char** argv) {
                 tw.f64("single_interior_mean", mean);
             }
         }
+        for (const FieldProfile& f : m.fields) {
+            // (each stacked by itself: the bootstrap draws of the fields above are the same without it)
+            Profiles alone;
+            alone.bins = bins;
+            alone.index = prof.index;
+            alone.density = f.mean;
+            put(f.name, stack_profiles(alone, r_loc, edges, n_boot, seed, min_count).density, f.mean);
+            alone.density = f.median;
+            const StackedField mid = stack_profiles(alone, r_loc, edges, n_boot, seed, min_count, true).density;
+            tw.f64(f.name + "_median", mid.mean, stack_dims);
+            tw.f64(f.name + "_median_lo", mid.lo, stack_dims);
+            tw.f64(f.name + "_median_hi", mid.hi, stack_dims);
+            tw.f64("profile_" + f.name + "_median", f.median, row_dims);
+        }
         if (!overlay.empty()) {
             const Stack& os = ov_st.st;
             tw.f64("overlay_edges", overlay);
             tw.attr("overlay_count", os.count[0]);
-            auto put_o = [&](const std::string& k, const StackField& f) {
+            auto put_o = [&](const std::string& k, const StackedField& f) {
                 tw.f64("overlay_" + k + "_mean", f.mean);
                 tw.f64("overlay_" + k + "_lo", f.lo);
                 tw.f64("overlay_" + k + "_hi", f.hi);

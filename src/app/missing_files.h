@@ -19,26 +19,31 @@
 #include "../analysis/jobqueue.h"
 #include "../analysis/run_plan.h"
 #include "../analysis/runlog.h"
+#include "../analysis/tng_columns.h"
 #include "../gb_units.h"
 #include "mean_field_extras.h"
 
 namespace lamina::app {
 
 struct MissingFile {
-    enum What { voids, mean_field, extra_field, coarse, bricks } what;
-    std::string option;                        // of an extra field: 'lamina meanfield --extra'
+    enum What { voids, mean_field, extra_field, tng_field, coarse, bricks } what;
+    std::string option;                        // of an extra field: 'lamina meanfield --extra'; one of TNG's own: its name
     QString label, tip;
     jobs::NewFiles files;                      // (0 bytes: not known before)
 
     std::pair<int, size_t> place() const {     // in the window; the same kind of file has the same one
         size_t k = 0;
-        while (k < std::size(kMeanFieldExtras) && kMeanFieldExtras[k].option != option) k++;
+        if (what == tng_field)
+            while (k < tng_fields().size() && tng_fields()[k].name != option) k++;
+        else
+            while (k < std::size(kMeanFieldExtras) && kMeanFieldExtras[k].option != option) k++;
         return {int(what), k};
     }
 };
 
-// voids: the state of its catalogue ('lamina voids --status'; '' not known yet)
-inline std::vector<MissingFile> missing_files(const runlog::RunRecord& r, const std::string& voids) {
+// voids: the state of its catalogue ('lamina voids --status'; '' not known yet). any: only whether there are some (TNG's
+// columns are looked for in the snapshot's files last)
+inline std::vector<MissingFile> missing_files(const runlog::RunRecord& r, const std::string& voids, bool any = false) {
     std::vector<MissingFile> out;
     if (runlog::void_candidate(r) && (voids == "absent" || voids == "stale"))
         out.push_back({MissingFile::voids, "", voids == "stale" ? "Void catalogue (out of date)" : "Void catalogue", "", {1, 0}});
@@ -56,6 +61,9 @@ inline std::vector<MissingFile> missing_files(const runlog::RunRecord& r, const 
         add({MissingFile::coarse, "", "Coarse", "", jobs::copies_to_make(r, true, false)});
         add({MissingFile::bricks, "", "Fast-read", "", jobs::copies_to_make(r, false, true)});
     }
+    if (any && !out.empty()) return out;
+    for (const auto& [field, files] : jobs::tng_fields_to_make(r))
+        add({MissingFile::tng_field, field, QString::fromStdString(texts::tng_label(field)), "", files});
     return out;
 }
 
@@ -113,6 +121,7 @@ public:
         // (in the order of missing_files, so that ticks_ goes with missing_)
         part("", [](MissingFile::What w) { return w == MissingFile::voids; });
         part("Mean-field grids", [](MissingFile::What w) { return w == MissingFile::mean_field || w == MissingFile::extra_field; });
+        part("TNG's own fields", [](MissingFile::What w) { return w == MissingFile::tng_field; });
         part("Copies for Explore", [](MissingFile::What w) { return w == MissingFile::coarse || w == MissingFile::bricks; });
         free_ = free;
         total_ = new QLabel;

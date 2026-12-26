@@ -6,8 +6,10 @@ as maps and in 3D. The tabs on the left follow that order. One run writes an *ou
 ## Data
 
 Choose the *Data folder* (*Settings…*) and a *Simulation* (those on the disk stand first), tick snapshots, and tick what
-to *Get*: *Particles*, *Group catalogues*, *Merger trees*, *Initial conditions*. PS-DTFE needs the initial conditions:
-they are ticked where they are missing. *Run* downloads what is missing and merges the parts.
+to *Get*: *Particles*, *TNG's own fields*, *Group catalogues*, *Merger trees*, *Initial conditions*. PS-DTFE needs the initial
+conditions: they are ticked where they are missing. *Run* downloads what is missing and merges the parts.
+*TNG's own fields* gets the columns behind TNG's potential, velocity dispersion and gas
+([more](tng.md#tngs-own-fields)); a -Dark run has no gas, and its merged full snapshots hold the other two already.
 TNG downloads need an API key ([Settings](#settings)). *Delete the chunks after the merge* saves disk space; the merged
 files keep no gas, stars or double-precision positions.
 
@@ -49,8 +51,8 @@ the Plots tab, *Map options…* opens their settings.
 *Run* there chooses between *the ticked snapshots* and *each one's own missing snapshots*, also those out of date.
 
 *More* has *Make everything again*, *Keep a tessellation for zooms*, the fast-read copies, the extra
-[mean-field grids](output-files.md#mean-field-grids), the precision and the memory. *Make everything again* holds for
-one job: it makes finished grids again and drops the progress of a stopped run.
+[mean-field grids](output-files.md#mean-field-grids), [TNG's own fields](tng.md#tngs-own-fields), the precision and the
+memory. *Make everything again* holds for one job: it makes finished grids again and drops the progress of a stopped run.
 
 ### Own file
 
@@ -93,7 +95,10 @@ as you type. A map with voids also gets a table of them.
 
 Colours, the range (*whole cube*, *this slice*, *this zoom* on a zoomed map, or *fixed*) and the *Smoothing*, a Gaussian
 σ in Mpc: *in 2D* of the slice, *in 3D* of the cube before the slice is taken. Classes are not smoothed, nor is a box with
-unequal sides. Colours, logarithm and fixed range are kept for each field.
+unequal sides. Colours, logarithm, clipping and fixed range are kept for each field.
+
+The velocity is drawn as arrows. Each is the mean velocity in the slice of the matter in a block of cells, with the speed as
+its length and its colour. *Component* has the speed and the velocity along each axis as maps.
 
 *PS derivatives* chooses between ∇⟨v⟩, the gradient of the mean velocity, and ⟨∇v⟩, the mean of the streams' own gradients
 ([more](output-files.md#mean-field-grids)).

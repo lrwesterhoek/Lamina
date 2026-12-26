@@ -177,7 +177,7 @@ void GridPanel::open(bool nested, const std::vector<ex::Square>& zoomed) {
         const bool hold = hold_;
         hold_ = true;
         for (int i = 0; i < rows * cols; i++)          // those that showed the map show it still
-            if (const auto p = row(i); p && std::array<std::string, 3>{p->out->root, p->field, p->component} == map_was_)
+            if (const auto p = row(i); p && std::array<std::string, 3>{p->out->root, p->field, p->shows()} == map_was_)
                 set_row(i, c.current, c.field, c.component);
         hold_ = hold;
         map_was_ = now;
@@ -493,12 +493,20 @@ void GridPanel::gz_attach(GridRequest& q) {
         }
         if (hit) {
             const ZoomShot& s = *hit->shot;
-            const std::string plane_of = p->field + "|" + p->component;
+            const std::string plane_of = p->field + "|" + p->shows();
             if (hit->plane && hit->plane_of == plane_of) {
                 p->evaluated = hit->plane;
                 continue;
             }
-            if (auto plane = zoom_field_plane(s, p->field, p->component)) {
+            std::shared_ptr<const ex::VectorField> vectors;
+            const auto along = [&](int a) { return std::string(1, "xyz"[s.region.rest[size_t(a)]]); };
+            auto plane = zoom_field_plane(s, p->field, p->vectors ? along(0) : p->component);
+            if (const auto second = plane && p->vectors ? zoom_field_plane(s, p->field, along(1)) : std::nullopt) {
+                const auto rho = ex::mass_weighted(*p->out, p->field) ? zoom_field_plane(s, "density", "") : std::nullopt;
+                vectors = std::make_shared<const ex::VectorField>(ex::vector_field(*plane, *second, rho ? &*rho : nullptr));
+                *plane = vectors->speed();
+            }
+            if (plane) {
                 const ex::OutputSet& o = *s.out;
                 const auto lo = o.lo(), len = o.length();
                 const auto& r = s.region;
@@ -506,6 +514,7 @@ void GridPanel::gz_attach(GridRequest& q) {
                 auto ev = std::make_shared<GridEvaluated>();
                 ev->n0 = plane->n0, ev->n1 = plane->n1;
                 ev->plane = std::move(plane->v);
+                ev->vectors = std::move(vectors);
                 ev->ext = {r.a0[0], r.a0[1], r.a1[0], r.a1[1]};
                 ev->region = {frac(r.a0[0], r.rest[0]), frac(r.a0[1], r.rest[0]), frac(r.a1[0], r.rest[1]),
                               frac(r.a1[1], r.rest[1])};

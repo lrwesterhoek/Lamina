@@ -78,8 +78,8 @@ driver_options() {
 # driver_long_options <getopts spec> "$@": _drv_args = the arguments with each long option spelled as its letter,
 # token for token (so the caller's 'shift $((OPTIND - 1))' stays right):
 #   --sim S -> -s S, --sim-dir D -> -d D, --help -> -h, --groupcats -> -c, --trees -> -t, --ics -> -i,
-#   --api-key K -> -k K. Only up to the first non-option argument; a letter's value is never translated. An unknown
-# long option, or one whose letter the spec lacks, exits 1.
+#   --tng-fields -> -f, --api-key K -> -k K. Only up to the first non-option argument; a letter's value is never
+# translated. An unknown long option, or one whose letter the spec lacks, exits 1.
 driver_long_options() {
     local spec="$1" t name val letter i c want=0 stop=0
     shift
@@ -93,7 +93,7 @@ driver_long_options() {
                 case "${t}" in *=*) val="${t#*=}" ;; esac
                 case "${name}" in
                     --sim) letter=s ;; --sim-dir) letter=d ;; --help) letter=h ;;
-                    --groupcats) letter=c ;; --trees) letter=t ;; --ics) letter=i ;; --api-key) letter=k ;;
+                    --groupcats) letter=c ;; --trees) letter=t ;; --ics) letter=i ;; --tng-fields) letter=f ;; --api-key) letter=k ;;
                     *) letter="" ;;
                 esac
                 case "${spec}" in *"${letter}"*) ;; *) letter="" ;; esac

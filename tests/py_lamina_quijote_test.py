@@ -599,7 +599,9 @@ def t_app():
         gb, of = map(float, re.fullmatch(r"(?:\N{WARNING SIGN}  )?~([\d.,]+) GB of ([\d.,]+) GB for PS-DTFE on a 512³ grid", text).groups())
         assert text.startswith("\N{WARNING SIGN}") == (gb > of) and of < ram, (name, ram, text)
         need[name, ram] = gb, gb > of
-    assert need["fiducial_HR", 8][1] and not need["fiducial", 1000][1] and need["fiducial_HR", 8][0] > 2 * need["fiducial", 8][0], need
+    # (with 8 GB the particles go to the disk where that has room for them: hardly more for the finer box then)
+    assert need["fiducial_HR", 8][1] and not need["fiducial", 1000][1] and need["fiducial_HR", 8][0] > need["fiducial", 8][0], need
+    assert need["fiducial_HR", 1000][0] > 2 * need["fiducial", 1000][0], need
     into = data / "Quijote" / "download"
     def on(d, name):
         b = d["window"]["buttons"][name]

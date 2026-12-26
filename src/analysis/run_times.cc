@@ -211,7 +211,7 @@ std::optional<double> similar_peak_gb(const std::vector<Timing>& runs, const Tim
     return peak > 0 ? std::optional<double>(peak) : std::nullopt;
 }
 
-std::string steps_after(bool mean_field, const std::string& extra, bool coarse, const std::string& bricks, bool voids) {
+std::string steps_after(bool mean_field, const std::string& extra, bool coarse, const std::string& bricks, bool voids, const std::string& tng) {
     std::string out;
     const auto add = [&](bool on, const std::string& step) {
         if (on) out += (out.empty() ? "" : ", ") + step;
@@ -221,6 +221,7 @@ std::string steps_after(bool mean_field, const std::string& extra, bool coarse, 
     add(coarse, "coarse copies");
     add(bricks != "0", bricks == "all" ? "fast-read copies of all" : "fast-read copies");
     add(voids, "voids");
+    add(!tng.empty(), tng);
     return out;
 }
 

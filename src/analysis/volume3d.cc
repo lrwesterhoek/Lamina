@@ -35,7 +35,8 @@ constexpr int64_t kChunkCells = int64_t(1) << 20;
 constexpr int64_t kSlopeSamples = 2000000;
 constexpr int kBasinCells = 64;
 
-bool is_mass_field(const std::string& n) { return n == "dispersion" || n == "dispersion_tensor"; }
+bool is_gas_average(const std::string& n) { return n == "gas_temperature" || n == "gas_metallicity"; }
+bool is_mass_field(const std::string& n) { return n == "dispersion" || n == "dispersion_tensor" || is_gas_average(n); }
 
 std::string pass_of(const OutputSet& o, const std::string& name) {
     const FieldFile* f = o.file(name);
@@ -208,11 +209,12 @@ private:
 
 constexpr int64_t kLinesAtOnce = 32;       // lines of a grid's row read at a time
 
-// one map value a cell of a float32 grid: a scalar, a vector's or tensor's component, or the length of all of them
+// one map value a cell of a float32 grid: a scalar, a vector's or tensor's component, the length of all of them, or the
+// shear tensor's magnitude
 // (component_values' arithmetic; nullopt: a field it makes another way)
 struct ShownValue {
     int ncomp = 1, at = 0;
-    bool norm = false;
+    bool norm = false, magnitude = false;
     double factor = 1.0;
     void line(const float* p, int64_t cells, double* out) const {
         if (norm) {
@@ -221,6 +223,8 @@ struct ShownValue {
                 for (int q = 0; q < ncomp; q++) acc += double(p[q]) * double(p[q]);
                 out[c] = std::sqrt(acc) * factor;
             }
+        } else if (magnitude) {
+            for (int64_t c = 0; c < cells; c++, p += ncomp) out[c] = shear_magnitude(p, ncomp) * factor;
         } else {
             for (int64_t c = 0; c < cells; c++) out[c] = double(p[c * ncomp + at]) * factor;
         }
@@ -231,12 +235,11 @@ std::optional<ShownValue> shown_value(const OutputSet& o, const std::string& nam
     ShownValue s;
     s.ncomp = ncomp, s.factor = o.velocity_factor(name);
     if (ncomp > 1) {
-        const auto comps = components(name, ncomp, 3);
-        const std::string shown = std::find(comps.begin(), comps.end(), component) == comps.end() ? comps[0] : component;
-        if (shown.rfind("trace", 0) == 0) return std::nullopt;
-        s.norm = shown == "norm";
-        const int shift = comps[0] == "norm" || comps[0].rfind("trace", 0) == 0 ? 1 : 0;
-        if (!s.norm) s.at = int(std::find(comps.begin(), comps.end(), shown) - comps.begin()) - shift;
+        const ComponentRule rule = component_rule(name, ncomp, 3, component);
+        if (rule.kind == ComponentRule::Kind::trace) return std::nullopt;
+        s.norm = rule.kind == ComponentRule::Kind::norm;
+        s.magnitude = rule.kind == ComponentRule::Kind::magnitude;
+        s.at = rule.at;
     }
     return s;
 }
@@ -311,6 +314,7 @@ std::vector<int64_t> block_edges(int64_t count, int64_t m) {
 std::vector<std::string> mass_sources(const OutputSet& o, const std::string& name) {
     std::vector<std::string> out;
     if (!is_mass_field(name) || o.dim != 3) return out;
+    if (is_gas_average(name)) return o.has("gas_density") ? std::vector<std::string>{"gas_density"} : out;
     for (const char* f : {"density", "velocity"}) {
         const FieldFile* ff = o.file(f);
         if (!ff || pass_of(o, f) != pass_of(o, name) || (std::string(f) == "velocity" && ff->ncomp != 3)) break;

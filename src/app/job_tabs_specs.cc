@@ -16,6 +16,7 @@
 
 #include "../analysis/jobs_detail.h"
 #include "../analysis/launcher_text.h"
+#include "../analysis/tng_columns.h"
 #include "../analysis/util.h"
 #include "folders.h"
 #include "job_tabs.h"
@@ -29,7 +30,7 @@ using jobs::detail::one_of;
 
 namespace {
 using Ticks = std::vector<std::pair<std::string, QCheckBox*>>;
-// a list of ticks as the driver's words (MEAN_FIELD_EXTRA, PS_STREAM_TWINS, PS_DENSITY_WEIGHTED; empty: none), and back
+// a list of ticks as the driver's words (MEAN_FIELD_EXTRA, TNG_FIELDS, PS_STREAM_TWINS, PS_DENSITY_WEIGHTED; empty: none), and back
 std::string words_of(const Ticks& ticks) {
     std::string out;
     for (const auto& [opt, cb] : ticks)
@@ -129,6 +130,7 @@ void JobTabs::load_shared(const std::string& tab) {
     w.keep_tess->setChecked(s.keep_tess);
     w.brick_grids->setChecked(s.brick_grids);
     set_words(w.mf_extra, s.mean_field_extra);
+    set_words(w.tng, s.tng_fields);
     set_words(w.twins, s.stream_twins);
     set_words(w.rho, s.density_weighted);
     w.precision->setCurrentIndex(std::max(w.precision->findData(qs(precision_of(s))), 0));
@@ -157,6 +159,7 @@ void JobTabs::read_shared(const std::string& tab) {
     s.brick_grids = w.brick_grids->isChecked();
     s.mean_field_grids = true;
     s.mean_field_extra = words_of(w.mf_extra);
+    s.tng_fields = words_of(w.tng);
     s.stream_twins = smooth ? "" : words_of(w.twins);
     s.density_weighted = smooth ? "" : words_of(w.rho);
     json::object o;
@@ -182,6 +185,7 @@ void JobTabs::load_into_widgets() {
     jobs::DataSpec& d = data;
     if (sim.empty()) sim = !s.sim.empty() ? s.sim : !d.sim.empty() ? d.sim : plots.sim;
     d_snap_->setChecked(d.download_snapshots || d.merge_snapshots);
+    d_fields_->setChecked(d.tng_fields);
     d_gc_->setChecked(d.download_groupcats || d.merge_groupcats);
     d_tree_->setChecked(d.download_trees || d.merge_trees);
     d_ics_->setChecked(d.download_ics || d.convert_ics);
@@ -272,6 +276,7 @@ void JobTabs::read_widgets() {
         if (d_table_->item(r, 0)->checkState() == Qt::Checked)
             data.snapshots.push_back(d_table_->item(r, 0)->data(Qt::UserRole).toLongLong());
     data.download_snapshots = data.merge_snapshots = d_snap_->isChecked();
+    data.tng_fields = d_fields_->isChecked();
     data.download_groupcats = data.merge_groupcats = d_gc_->isChecked();
     data.download_trees = data.merge_trees = d_tree_->isChecked();
     data.download_ics = data.convert_ics = d_ics_->isChecked();
@@ -323,6 +328,13 @@ void JobTabs::read_widgets() {
     p.supersample = p_super_->value();
     p.window_ = text_of(p_window_);
     p.render = p_render_->isChecked();
+    // (of TNG's own fields those that the simulations chosen have)
+    Ticks tng;
+    const auto [any, gas] = tng_has("grids");
+    const Ticks& all = shared_["grids"].tng;
+    for (size_t i = 0; i < all.size(); i++)
+        if (any && (gas || tng_fields()[i].type != 0)) tng.push_back(all[i]);
+    s.tng_fields = p.tng_fields = words_of(tng);
     // Custom snapshot
     jobs::CustomSpec& c = custom;
     RunTabWidgets& ow = shared_["custom"];

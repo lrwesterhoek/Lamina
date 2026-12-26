@@ -21,7 +21,8 @@ VALUES = {}
 APP_ONLY = {("pipeline", "plan_nu"), ("plots", "smooth_mpc"), ("plots", "smooth_maps_mpc"), ("plots", "n_boot"), ("plots", "min_count"), ("plots", "seed"), ("plots", "redraw"),
             ("grids", "tess_folder"), ("pipeline", "tess_folder"), ("grids", "keep_tess"), ("pipeline", "keep_tess"),
             ("custom", "after_steps"), ("custom", "stream_twins"),
-            ("custom", "tess_folder"), ("custom", "keep_tess"), ("pipeline", "slice"), ("pipeline", "snapshots"), ("pipeline", "maps")}
+            ("custom", "tess_folder"), ("custom", "keep_tess"), ("pipeline", "slice"), ("pipeline", "snapshots"), ("pipeline", "maps"),
+            ("data", "tng_fields")}
 # The figure sets' options (plots.options) are held one by one: those without a row in the app ("old" in its table) go with
 # the tab's own rows; a list of what is on disk starts with what is there, so a default is not compared.
 FIGURES = {s["key"]: s for s in json.loads((Path(__file__).resolve().parents[1] / "src/analysis/figure_sets.json").read_text("utf-8"))["sets"]}
@@ -157,7 +158,8 @@ def blocked(problems):
 
 def _commands(script):
     """The exported script without its comments and what it says."""
-    return [re.sub(r'"[^"]*failed"', '"failed"', ln) for ln in script.splitlines() if not ln.startswith("#") or ln.startswith("#!")]
+    lines = [ln for ln in script.splitlines() if not ln.startswith("#") or ln.startswith("#!")]
+    return [re.sub(r"echo 'skipped: .* failed'", "echo 'skipped'", re.sub(r'"[^"]*failed"', '"failed"', ln)) for ln in lines]
 
 
 def _step(st, labels):

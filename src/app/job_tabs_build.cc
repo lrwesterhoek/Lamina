@@ -23,6 +23,7 @@
 
 #include "../analysis/jobs_detail.h"
 #include "../analysis/launcher_text.h"
+#include "../analysis/tng_columns.h"
 #include "job_tabs.h"
 #include "mean_field_extras.h"
 #include "new_methods_ui.h"
@@ -171,6 +172,8 @@ QWidget* JobTabs::build_data_tab() {
         return std::pair<QCheckBox*, QLabel*>(tick, state);
     };
     std::tie(d_snap_, d_snap_state_) = item("get_particles", "Particles");
+    std::tie(d_fields_, d_fields_state_) = item("get_tng_fields", "TNG's own fields");
+    d_fields_->setToolTip("TNG's potential, velocity dispersion and gas, for grids beside an output's own");
     std::tie(d_gc_, d_gc_state_) = item("get_groupcats", "Group catalogues");
     std::tie(d_tree_, d_tree_state_) = item("get_trees", "Merger trees (whole simulation)");
     std::tie(d_ics_, d_ics_state_) = item("get_ics", "Initial conditions (whole simulation)");
@@ -306,17 +309,20 @@ Collapsible* JobTabs::more_group(const std::string& tab, QLineEdit* extra) {
     f->addRow("", sh.keep_tess);
     sh.brick_grids = tick("Keep fast-read copies for Explore");          // (sync_sizes writes the two ticks' sizes and tips)
     f->addRow("", sh.brick_grids);
+    const auto two_across = [](QWidget* box, auto& ticks, const std::string& option, QCheckBox* cb) {     // (three would widen the whole panel)
+        auto* grid = static_cast<QGridLayout*>(box->layout());
+        if (!grid) grid = new QGridLayout(box), grid->setContentsMargins(0, 0, 0, 0);
+        grid->addWidget(cb, int(ticks.size()) / 2, int(ticks.size()) % 2);
+        ticks.emplace_back(option, cb);
+    };
     sh.extra_box = new QWidget;
-    auto* grid = new QGridLayout(sh.extra_box);
-    grid->setContentsMargins(0, 0, 0, 0);
-    int i = 0;
-    for (const auto& x : kMeanFieldExtras) {
-        QCheckBox* cb = tick(qs(extra_label(x.option)), QString::fromUtf8(x.tip));
-        grid->addWidget(cb, i / 2, i % 2);     // (three across would widen the whole panel)
-        sh.mf_extra.emplace_back(x.option, cb);
-        i++;
-    }
+    for (const auto& x : kMeanFieldExtras) two_across(sh.extra_box, sh.mf_extra, x.option, tick(qs(extra_label(x.option)), QString::fromUtf8(x.tip)));
     f->addRow("Extra mean-field grids", sh.extra_box);
+    if (tab == "grids") {
+        sh.tng_box = new QWidget;
+        for (const auto& x : tng_fields()) two_across(sh.tng_box, sh.tng, x.name, tick(qs(tx::tng_label(x.name))));
+        f->addRow("TNG's own fields", sh.tng_box);
+    }
     sh.twins_box = new QWidget;
     auto* trow = new WrapRow(sh.twins_box);
     for (const auto& x : kStreamTwins) {

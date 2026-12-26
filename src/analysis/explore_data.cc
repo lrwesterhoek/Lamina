@@ -42,7 +42,8 @@ constexpr const char* kMenu[] = {
     "stream1_share", "annihilation", "annihilation_same", "velocity", "divergence", "vorticity", "shear", "gradient",
     "divergence_streams", "vorticity_streams", "shear_streams", "gradient_streams", "mass_flux_divergence",
     "velocity_rho", "divergence_rho", "vorticity_rho", "shear_rho",
-    "dispersion", "dispersion_tensor", "caustic", "caustic_class", "fold_class", "nexus_class", "tet_touch", "scalar", "scalar_gradient",
+    "dispersion", "dispersion_tensor", "caustic", "caustic_class", "fold_class", "nexus_class", "tng_potential", "tng_dispersion",
+    "gas_density", "gas_temperature", "gas_metallicity", "gas_magnetic", "tet_touch", "scalar", "scalar_gradient",
     "velocity_std", "qcriterion", "helicity", "velocity_curl_free", "velocity_rotational", "velocity_linear",
     "momentum", "potential", "acceleration", "tidal", "density_gradient"};
 constexpr bool menu_in_table() {
@@ -78,6 +79,12 @@ const std::map<std::string, std::string> kHelp = {
     {"annihilation_same", "The part of each stream with itself"},
     {"fold_class", "Along how many axes the matter has crossed other matter"},
     {"nexus_class", "By the shape of the density, over several smoothing lengths"},
+    {"tng_potential", "Of all the matter in TNG's run; its mean over the box is 0"},
+    {"tng_dispersion", "Squared; of the 64 dark matter particles nearest to each"},
+    {"gas_density", "Over the mean density of the gas"},
+    {"gas_temperature", "By mass; star-forming gas counts as 10⁴ K"},
+    {"gas_metallicity", "By mass; 1 = the Sun's, 0.0127"},
+    {"gas_magnetic", "Root mean square of the physical field"},
 };
 const std::map<std::string, std::string> kUnits = [] {
     std::map<std::string, std::string> m;
@@ -102,15 +109,15 @@ const std::map<std::string, std::vector<std::string>> kComponents2d = {
     {"velocity", {"norm", "x", "y"}},
     {"gradient", {"trace (divergence)", "xx", "xy", "yx", "yy"}},
     {"dispersion_tensor", {"xx", "xy", "yy"}},
-    {"shear", {"xx", "xy"}},
-    {"shear_streams", {"xx", "xy"}},
-    {"shear_rho", {"xx", "xy"}},
+    {"shear", {"magnitude", "xx", "xy"}},
+    {"shear_streams", {"magnitude", "xx", "xy"}},
+    {"shear_rho", {"magnitude", "xx", "xy"}},
     {"velocity_rho", {"norm", "x", "y"}},
     {"scalar_gradient", {"norm", "x", "y"}},
     {"gradient_streams", {"trace (divergence)", "xx", "xy", "yx", "yy"}}};
 const std::map<int, std::vector<std::string>> kComponents = {
     {3, {"norm", "x", "y", "z"}},
-    {5, {"xx", "xy", "xz", "yy", "yz"}},
+    {5, {"magnitude", "xx", "xy", "xz", "yy", "yz"}},
     {6, {"xx", "xy", "xz", "yy", "yz", "zz"}},
     {9, {"trace (divergence)", "xx", "xy", "xz", "yx", "yy", "yz", "zx", "zy", "zz"}}};
 const std::set<std::string> kGradient = {"gradient", "divergence", "shear", "vorticity"};
@@ -480,9 +487,25 @@ std::vector<std::string> components(const std::string& name, int ncomp, int dim)
     for (int i = 0; i < ncomp; i++) out.push_back(std::to_string(i + 1));
     return out;
 }
+ComponentRule component_rule(const std::string& name, int ncomp, int dim, const std::string& component) {
+    using Kind = ComponentRule::Kind;
+    if (ncomp <= 1) return {};
+    const auto comps = components(name, ncomp, dim);
+    const auto it = std::find(comps.begin(), comps.end(), component);
+    const std::string& shown = it == comps.end() ? comps[0] : *it;
+    auto kind = [](const std::string& c) {
+        return c == "norm" ? Kind::norm : c == "magnitude" ? Kind::magnitude : c.rfind("trace", 0) == 0 ? Kind::trace : Kind::one;
+    };
+    ComponentRule r{kind(shown), 0};
+    if (r.kind == Kind::trace) r.at = int(std::lround(std::sqrt(double(ncomp))));
+    if (r.kind == Kind::one) r.at = int(std::find(comps.begin(), comps.end(), shown) - comps.begin()) - (kind(comps[0]) != Kind::one);
+    return r;
+}
 bool is_gradient_field(const std::string& name) { return kGradient.count(name) > 0; }
 bool is_curl_field(const std::string& name) { return kCurl.count(name) > 0; }
+bool is_shear_field(const std::string& name) { return name == "shear" || name == "shear_streams" || name == "shear_rho"; }
 bool is_vector_field(const std::string& name) { return name == "velocity" || name == "velocity_rho" || is_curl_field(name); }
+bool shows_vectors(const std::string& name, int ncomp, int dim) { return ncomp == dim && field_unit(name) == "km/s"; }
 bool log_default_name(const std::string& name) { return kLogDefault.count(name) > 0; }
 bool diverging_name(const std::string& name) { return kDiverging.count(name) > 0; }
 std::string component_text(const std::string& component) {
@@ -491,6 +514,7 @@ std::string component_text(const std::string& component) {
     return is_class_part(component) ? component + "s" : component;
 }
 std::string component_suffix(const std::string& component) {
+    if (component == kVectors) return ", in-plane";
     return component == "value" || component == "class" || component.empty() ? "" : ", " + component_text(component);
 }
 bool is_class_part(const std::string& component) {
@@ -960,12 +984,12 @@ double simulation_box(const OutputSet& o) {
 }
 
 bool OutputSet::diverging(const std::string& name, const std::string& component) const {
-    if (component == "norm") return false;
+    if (component == "norm" || component == "magnitude" || component == kVectors) return false;
     return diverging_name(name) || (name == "scalar" && kSignedScalars.count(scalar_dataset()));
 }
 
-bool OutputSet::log_default(const std::string& name) const {
-    return log_default_name(name) || (name == "scalar" && kLogScalars.count(scalar_dataset()));
+bool OutputSet::log_default(const std::string& name, const std::string& component) const {
+    return (component == "magnitude" && is_shear_field(name)) || log_default_name(name) || (name == "scalar" && kLogScalars.count(scalar_dataset()));
 }
 
 // ------------------------------------------------------------------------------------------------ discovery

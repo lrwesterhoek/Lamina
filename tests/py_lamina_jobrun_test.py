@@ -471,16 +471,18 @@ def t_queue_entries(tmp):
 
 
 def t_queue_kept(tmp):
-    """A job of the Grids tab in the queue keeps every setting of its own; one that an older version queued runs as it did then: its
+    """A job of the Grids or the Data tab in the queue keeps every setting of its own; one that an older version queued runs as it did then: its
     tessellations kept, an own file's run alone and with every stream average."""
     base = {"grid": 256, "fields": ["density_a"], "quality": "fast", "run_mode": "gentle", "caustic_cusps": True, "start_over": True,
             "scratch_dir": "/s", "tess_folder": "/t", "keep_tess": True, "brick_grids": False, "mean_field_extra": "potential",
             "stream_twins": "shear", "density_weighted": "velocity", "output_prefix": "p", "advanced": {"partition": 2, "nsub": 3}}
-    full = {"grids": {**base, "sim": "A", "snapshots": [4], "slice_plane": "/x/p.bin"},
-            "pipeline": {**base, "sims": ["A", "B"], "snapshots": [4, 50], "slice": True, "nu": 1024, "axis": "x", "center": "3", "planes": 3,
+    tng = {"tng_fields": "tng_potential gas_density"}
+    full = {"grids": {**base, **tng, "sim": "A", "snapshots": [4], "slice_plane": "/x/p.bin"},
+            "pipeline": {**base, **tng, "sims": ["A", "B"], "snapshots": [4, 50], "slice": True, "nu": 1024, "axis": "x", "center": "3", "planes": 3,
                          "thickness": 1.5, "window": "1 2 3 4", "maps": {"smooth_px": 2.0}},
             "custom": {**{k: v for k, v in base.items() if k != "output_prefix"}, "input_file": "/x/y.hdf5", "output_dir": "/o", "output_name": "n",
-                       "elements": "quadratic", "lattice_sites": "ids", "cell_streams": 8, "flat_tets": True, "window": [1, 2, 1, 2, 1, 2], "after_steps": True}}
+                       "elements": "quadratic", "lattice_sites": "ids", "cell_streams": 8, "flat_tets": True, "window": [1, 2, 1, 2, 1, 2], "after_steps": True},
+            "data": {"sim": "A", "snapshots": [4], "download_snapshots": False, "merge_snapshots": False, "tng_fields": True}}
     jobs = {}
     for kind, spec in full.items():
         pr = subprocess.run([str(LAMINA), "job", kind], input=json.dumps([spec]), capture_output=True, text=True, env=plain_env(tmp))
@@ -497,8 +499,28 @@ def t_queue_kept(tmp):
         spec = got["dict"]["spec"]
         if got["dict"]["kind"] == "custom":
             assert spec["after_steps"] is False and spec["stream_twins"] == "all", spec
-        else:
+        elif got["dict"]["kind"] != "data":
             assert spec["keep_tess"] is True, spec
+
+
+def t_tng_job(tmp):
+    """TNG's own fields from the Runs tab's 'Make missing files…', in the job of the mean-field grids: alone, beside them, kept in a
+    saved queue; without the density that they lie beside, or of an unknown name."""
+    root = tmp / "tng job" / "ps_output"
+    root.parent.mkdir(exist_ok=True)
+    for grid in ("a_den", "a_vel"):
+        Path(f"{root}.{grid}").touch()
+    specs = [{"root": str(root), "title": "T", "defaults": False, "tng": "tng_potential gas_density"},
+             {"root": str(root), "title": "T", "extra": "potential", "tng": "tng_potential"},
+             {"root": str(root.parent / "none"), "title": "T", "defaults": False, "tng": "gas_density"},
+             {"root": str(root), "title": "T", "tng": "gas"}]
+    got = lamina_queue([{"kind": "meanfield", "spec": s, "title": "T", "state": "waiting", "note": ""} for s in specs], plain_env(tmp))["entries"]
+    assert [g["dict"]["spec"] for g in got] == specs, got
+    run = [[ln.split("/lamina ", 1)[1] for ln in g["detail"].splitlines() if "/lamina " in ln] for g in got]
+    fields, grids = f"tng-fields '{root}' --fields ", f"meanfield '{root}'"
+    assert run[:2] == [[fields + "tng_potential,gas_density"], [grids + " --extra potential", fields + "tng_potential"]], run
+    assert "density grid is gone" in got[2]["detail"] and "velocity" not in got[2]["detail"] and "gone" not in got[0]["detail"], got[2]["detail"]
+    assert not run[3] and "unknown field 'gas'" in got[3]["detail"], got[3]["detail"]
 
 
 def t_queue_words(tmp):
@@ -752,6 +774,7 @@ def app_part():
     check("160 saved queue entries: the same ones read, with the launcher's settings and state (lamina job queue)",
           lambda: t_queue_entries(tmp), required=True)
     check("a queued job of the Grids tab keeps every setting; an older version's runs as it did", lambda: t_queue_kept(tmp), required=True)
+    check("TNG's own fields as a queued job of the Runs tab", lambda: t_tng_job(tmp), required=True)
     words.check("what the Queue tab says of them", lambda: t_queue_words(tmp), required=True)
     check("4 saved queues run by the Qt app and by the launcher: skipped and empty jobs, a failing job with and without "
           "'stop on fail', a missing data folder, a job left running; the states and the commands run",

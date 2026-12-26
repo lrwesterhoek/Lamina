@@ -30,7 +30,7 @@ struct Row {
     double velocity_exp;    // stored in Gadget u-units: FieldSet's km/s are the values times a^velocity_exp (0.5 first
                             // moments, 1 second moments); -1 when the values carry no u-units
     const char *coarse;     // its 'lamina coarse' copy: "mean", "or" (bitmasks and flags), "mass" (the dispersion over the
-                            // block's mass), "" none
+                            // block's mass), "gas-mass" (over the mass of its gas), "" none
     bool from_density;      // an extra made from the density grid (its stamp records the density grid too)
     const char *word;       // what asks for it: the binaries' '--field' word (with '_a' for the cell average), the
                             // option 'lamina meanfield --extra' takes; "" when none does
@@ -117,6 +117,19 @@ inline constexpr Row kRows[] = {
     // 'lamina nexus' (analysis/tool_nexus.cc); 3D only
     {"nexus_class", kAux, "nexusClass", 1, 1, false, -1, "mean", false, "", "lamina nexus", "",
      "NEXUS+ class (0 void, 1 wall, 2 filament, 3 node)", false, false},
+    // 'lamina tng-fields' (analysis/tool_tngfields.cc): the values of TNG's own snapshot files; 3D only
+    {"tng_potential", kAux, "tngPhi", 1, 1, false, -1, "mean", false, "", "lamina tng-fields", "(km/s)²",
+     "TNG's potential φ", true, false},
+    {"tng_dispersion", kAux, "tngVelDisp", 1, 1, false, -1, "mean", false, "", "lamina tng-fields", "(km/s)²",
+     "TNG's velocity dispersion", false, true},
+    {"gas_density", kAux, "gasDen", 1, 1, false, -1, "mean", false, "", "lamina tng-fields", "", "gas density ρ/ρ̄",
+     false, true},
+    {"gas_temperature", kAux, "gasTemp", 1, 1, false, -1, "gas-mass", false, "", "lamina tng-fields", "K", "gas temperature",
+     false, true},
+    {"gas_metallicity", kAux, "gasMetal", 1, 1, false, -1, "gas-mass", false, "", "lamina tng-fields", "solar",
+     "gas metallicity", false, true},
+    {"gas_magnetic", kAux, "gasB", 1, 1, false, -1, "mean", false, "", "lamina tng-fields", "µG", "magnetic field", false,
+     true},
     // 'lamina meanfield': the mean field ∇⟨v⟩ of the '_a' velocity, after a PS-DTFE run (MEAN_FIELD_GRIDS)
     {"divergence", kMean, "velDivMean", 1, 1, false, 0.5, "mean", false, "", "lamina meanfield", "km/s/Mpc",
      "velocity divergence (mean field ∇⟨v⟩)", true, false},

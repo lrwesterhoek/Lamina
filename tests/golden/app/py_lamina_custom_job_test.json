@@ -346,9 +346,20 @@
  "a file of your own: what the exported script says": [
   "# exported by Lamina on 2026-01-02 03:04: 3 commands, run in order from the repository root   (384x)",
   "# (on another computer: fix REPO and the data paths first)   (403x)",
+  "    echo 'skipped: snap_noic.hdf5: extra grids and copies: '\\''snap_noic.hdf5: grids'\\'' failed' >&2; failed=$((failed + 1))   (17x)",
   "[ \"$failed\" -eq 0 ] || echo \"$failed step(s) failed\" >&2   (403x)",
   "exit \"$failed\"   (403x)",
-  "# exported by Lamina on 2026-01-02 03:04: 1 command, run in order from the repository root   (19x)"
+  "    echo 'skipped: text6.txt: extra grids and copies: '\\''text6.txt: grids'\\'' failed' >&2; failed=$((failed + 1))   (71x)",
+  "    echo 'skipped: weird.hdf5: extra grids and copies: '\\''weird.hdf5: grids'\\'' failed' >&2; failed=$((failed + 1))   (19x)",
+  "    echo 'skipped: snap3d.hdf5: extra grids and copies: '\\''snap3d.hdf5: grids'\\'' failed' >&2; failed=$((failed + 1))   (50x)",
+  "    echo 'skipped: ?: extra grids and copies: '\\''?: grids'\\'' failed' >&2; failed=$((failed + 1))   (43x)",
+  "# exported by Lamina on 2026-01-02 03:04: 1 command, run in order from the repository root   (19x)",
+  "    echo 'skipped: garbage.hdf5: extra grids and copies: '\\''garbage.hdf5: grids'\\'' failed' >&2; failed=$((failed + 1))   (27x)",
+  "    echo 'skipped: crossed_waves_32.hdf5: extra grids and copies: '\\''crossed_waves_32.hdf5: grids'\\'' failed' >&2; failed=$((failed + 1))   (48x)",
+  "    echo 'skipped: snap_zero_box.hdf5: extra grids and copies: '\\''snap_zero_box.hdf5: grids'\\'' failed' >&2; failed=$((failed + 1))   (27x)",
+  "    echo 'skipped: missing.hdf5: extra grids and copies: '\\''missing.hdf5: grids'\\'' failed' >&2; failed=$((failed + 1))   (15x)",
+  "    echo 'skipped: snap_noheader.hdf5: extra grids and copies: '\\''snap_noheader.hdf5: grids'\\'' failed' >&2; failed=$((failed + 1))   (18x)",
+  "    echo 'skipped: w.hdf5: extra grids and copies: '\\''w.hdf5: grids'\\'' failed' >&2; failed=$((failed + 1))   (1x)"
  ],
  "a file of your own: Advanced settings": [
   "Device: CPU   (11x)",

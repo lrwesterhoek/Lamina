@@ -106,6 +106,7 @@
  "pipeline: what the exported script says": [
   "# exported by Lamina on 2026-01-02 03:04: 3 commands, run in order from the repository root   (132x)",
   "# (on another computer: fix REPO and the data paths first)   (300x)",
+  "    echo 'skipped: TNG100-3-Dark: maps of the 4096² slice: '\\''TNG100-3-Dark, TNG50-3-Dark: slice of 4096² and grids'\\'' failed' >&2; failed=$((failed + 1))   (242x)",
   "[ \"$failed\" -eq 0 ] || echo \"$failed step(s) failed\" >&2   (300x)",
   "exit \"$failed\"   (300x)",
   "# exported by Lamina on 2026-01-02 03:04: 1 command, run in order from the repository root   (168x)"

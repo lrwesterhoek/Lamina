@@ -221,6 +221,20 @@
   "  | ps_output.runlog",
   "  | ps_output.runlog.failed"
  ],
+ "the Runs tab: TNG's own fields among the missing files": [
+  "text 2 runs",
+  "group TNG's own fields",
+  "  [ ] potential φ",
+  "  text < 0.1 GB",
+  "  [ ] gas density ρ/ρ̄",
+  "  text < 0.1 GB",
+  "group Copies for Explore",
+  "  [ ] Fast-read",
+  "  text < 0.1 GB",
+  "text 2,000 GB free",
+  "button Add to queue  (grey)",
+  "button Cancel"
+ ],
  "the Runs tab: its Voids column": [
   "no catalogue: none",
   "a grid that cannot be read: —",

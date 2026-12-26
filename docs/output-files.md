@@ -59,6 +59,7 @@ deletes it.
 | `.a_annihilation`, `.a_annihilationSame` | With `--ps-annihilation`, in place of the fields: the mean of the density squared in each cell, <rho^2>/rho_bar^2, and the part of it within single streams (docs/running.md#the-annihilation-signal) |
 | `.a_foldClass` | From `./lamina fold-class`: 0 void, 1 wall, 2 filament, 3 halo, by the axes along which the matter has crossed other matter (docs/running.md#void-wall-filament-or-halo-from-the-folds) |
 | `.a_nexusClass` | From `./lamina nexus`, for either program's density: 0 void, 1 wall, 2 filament, 3 node, by the density's shape over several smoothing lengths (docs/running.md#node-filament-wall-or-void-from-the-density-nexus) |
+| `.a_tngPhi`, `.a_tngVelDisp`, `.a_gasDen`, `.a_gasTemp`, `.a_gasMetal`, `.a_gasB` | From `./lamina tng-fields`: TNG's own potential, velocity dispersion and gas (docs/tng.md#tngs-own-fields) |
 
 How much of the volume is multi-stream: an averaged count (`.a_streams`) is the cell's volume-weighted mean, 1 + 2f
 where a fold of three streams fills a share f of the cell. Count the cells with 2 or more: at least about half of such a
@@ -144,6 +145,7 @@ Each output keeps one record of how its parts were made, `<output root>.manifest
   are still the ones that run wrote (`./lamina manifest check-run -- <command>`), and the drivers do not run a
   snapshot again while it holds for the command they would run ([tng.md](tng.md#run-logs)).
 - `meanfield`: the mean-field grids and the velocity (and density) grid they were made from.
+- `tng_fields`: per field of [TNG's own](tng.md#tngs-own-fields), its grid, the files its columns came from and the gas's samples.
 - `coarse`: per level, the coarse copies and the full grids they were made from.
 - `bricks`: the fast-read copies and the grids they copy (size and time of each).
 
@@ -189,6 +191,16 @@ folder), and a later run measures a snapshot again only where the table does not
 --reuse`): its attribute `made_from` has the size and date of every grid file read and of the program, the box, the redshift
 and cosmology, and the settings, `catalogue_stamp` those of the void catalogue, and all of it must be as it is now.
 `--measure` measures all of them again, `--replot` draws from the tables without a look at the grids.
+
+`./lamina profiles <output> -o <table> --fields gas_temperature,dispersion` (`plot_void_profiles.py --fields` for the figures)
+measures other grids of the output around the same voids, on the same points as the density; the numbers of the density, the
+velocity and the streams stay as they are. `profile_<field>` and `profile_<field>_median` are each shell's mean and median, one row
+a void. Per bin of radius `<field>_mean` is the mean over the voids of the means and `<field>_median` the median over the voids of
+the medians, both with the 16% and 84% of the bootstrap (`_lo`, `_hi`), in the units of the attribute `<field>_unit`: the
+dispersion in (km/s)², times the scale factor from the file's units. The median is for fields that span decades, where a few
+hot or dense points carry the mean. It is the same on a logarithmic scale, and a void whose shell is 0 counts in it as any
+other: no logarithm is taken, so none is left out. `<field>_box` is the mean of the whole grid, and `fields` names the grids that
+were there; one the output lacks is left out with a line that says so.
 
 Where the grids' folder is not writable, and for every catalogue the app builds (Explore's outlines, the Runs tab's
 *Make missing files…*), the file goes in lamina's cache instead

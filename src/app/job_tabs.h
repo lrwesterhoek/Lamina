@@ -90,9 +90,10 @@ struct RunTabWidgets {
     QLayout* grid_row = nullptr;
     QFormLayout* quality_form = nullptr;
     Collapsible* more = nullptr;
-    QWidget *extra_box = nullptr, *twins_box = nullptr, *rho_box = nullptr;      // the rows of the three lists of ticks below
+    QWidget *extra_box = nullptr, *tng_box = nullptr, *twins_box = nullptr, *rho_box = nullptr;      // the rows of the four lists of ticks below
     std::vector<std::pair<std::string, AutoRow*>> machine;      // More's number rows, per key of jobs::kAdvancedKeys
     std::vector<std::pair<std::string, QCheckBox*>> mf_extra;   // the extra mean-field grids (MEAN_FIELD_EXTRA)
+    std::vector<std::pair<std::string, QCheckBox*>> tng;        // TNG's own fields (TNG_FIELDS)
     std::vector<std::pair<std::string, QCheckBox*>> twins;      // the stream-averaged derivatives (PS_STREAM_TWINS)
     std::vector<std::pair<std::string, QCheckBox*>> rho;        // the density-weighted fields (PS_DENSITY_WEIGHTED)
 };
@@ -239,6 +240,7 @@ private:
     void sync_grids_page();            // the rows that the page's settings use
     void sync_own_page();
     void sync_more(const std::string& tab);
+    std::pair<bool, bool> tng_has(const std::string& tab) const;      // of the page's simulations: is one TNG's, and has one of these gas
     void fill_presets(const std::string& target);
     void show_preset(const std::string& target);
     void apply_preset(const std::string& target);
@@ -364,9 +366,9 @@ private:
     QLabel* d_target_;
     QTableWidget* d_table_;
     QLineEdit* d_other_;
-    QCheckBox *d_snap_, *d_gc_, *d_tree_, *d_ics_, *d_delete_;             // what to get, and
+    QCheckBox *d_snap_, *d_fields_, *d_gc_, *d_tree_, *d_ics_, *d_delete_;   // what to get, and
     QStringList no_ics_;               // the simulations their tick was taken off for by hand
-    QLabel *d_snap_state_, *d_gc_state_, *d_tree_state_, *d_ics_state_;   // ... what there is of it
+    QLabel *d_snap_state_, *d_fields_state_, *d_gc_state_, *d_tree_state_, *d_ics_state_;   // ... what there is of it
     // the run tabs' shared widgets
     std::map<std::string, RunTabWidgets> shared_;
     // presets: (combo, delete, about) per target

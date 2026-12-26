@@ -41,6 +41,7 @@
 #include <zlib.h>
 
 #include "explore_save.h"
+#include "quiver.h"
 #include "stroke_fill.h"
 #include "../analysis/explore_view.h"
 #include "../analysis/jobs.h"
@@ -858,46 +859,6 @@ struct DMap {                     // data x0..x1 (right), y0..y1 (up) onto recta
     QTransform t() const { return QTransform(sx(), 0, 0, -sy(), r.left() - x0 * sx(), r.bottom() + y0 * sy()); }
 };
 
-// quiver's arrow (matplotlib Quiver._h_arrows) for 'len' shaft widths: polygon in shaft widths, x along the arrow
-QPolygonF arrow_poly(double len, double hw, double hl, double hal, const std::string& pivot, double minshaft = 1.0,
-                     double minlength = 1.0) {
-    QPolygonF p;
-    if (len < minlength) {                                           // a dot (heptagon) for an arrow too short
-        for (int i = 0; i < 8; i++) {
-            const double th = i * M_PI / 3.0;
-            p << QPointF(std::cos(th) * minlength * 0.5, std::sin(th) * minlength * 0.5);
-        }
-        return p;
-    }
-    len = std::min(len, 65536.0);
-    const double minsh = minshaft * hl;
-    const std::array<double, 4> x{0, -hal + len, -hl + len, len}, y{0.5, 0.5, 0.5 * hw, 0};
-    const std::array<double, 4> x0{0, minsh - hal, minsh - hl, minsh};
-    const int ii[] = {0, 1, 2, 3, 2, 1, 0, 0};
-    const bool shrt = len < minsh;
-    const double shrink = minsh != 0 ? len / minsh : 0;
-    for (int k = 0; k < 8; k++) {
-        double X = shrt ? shrink * x0[size_t(ii[k])] : x[size_t(ii[k])];
-        double Y = (shrt ? shrink : 1.0) * y[size_t(ii[k])];
-        if (k >= 3 && k < 7) Y = -Y;
-        p << QPointF(X, Y);
-    }
-    const double tip = p[3].x();
-    if (pivot == "middle")
-        for (auto& q : p) q.rx() -= 0.5 * tip;
-    else if (pivot == "tip")
-        for (auto& q : p) q.rx() -= tip;
-    return p;
-}
-// an arrow polygon placed: at 'at' (points), direction (dx, dy) in points (y down), shaft 'shaft' points wide
-QPolygonF placed(const QPolygonF& poly, const QPointF& at, double dx, double dy, double shaft) {
-    QTransform tr;
-    tr.translate(at.x(), at.y());
-    tr.rotateRadians(std::atan2(dy, dx));
-    tr.scale(shaft, shaft);
-    return tr.map(poly);
-}
-
 // plot_explore_figure's style piece: an ellipse in axes of unequal scale (explore_style.scale_ellipse)
 std::array<double, 3> scale_ellipse(double rx, double ry, double angle, double k0, double k1) {
     if (std::abs(k0 - k1) <= 1e-12 * std::max({std::abs(k0), std::abs(k1), 1e-300})) return {rx * k0, ry * k0, angle};
@@ -934,6 +895,7 @@ struct Scene {
     std::vector<Layer> layers;
     std::vector<Layer> flow_lines;            // (the flow lines' edges and colours: a picture in a PDF)
     size_t flow_at = 0;                       // where the flow lines go among 'layers'
+    size_t vectors = 0;                       // how many of the first ones are a map of vectors
     bool see_through = false;                 // flow lines among them (else only the arrows: opaque, vectors in a PDF)
     void draw(QPainter& g, const QRectF& clip, bool with_flow = true) const {
         for (size_t i = 0; i <= layers.size(); i++) {
@@ -941,6 +903,12 @@ struct Scene {
                 for (const auto& l : flow_lines) l(g, clip);
             if (i < layers.size()) layers[i](g, clip);
         }
+    }
+    // a map of vectors is a map: 'l' (its axes' frame) goes over it
+    void over_vectors(Layer l) {
+        if (!vectors) return;
+        layers.insert(layers.begin() + std::ptrdiff_t(vectors), std::move(l));
+        flow_at++;
     }
     // the layers in the order 'draw' paints them
     std::vector<const Layer*> order(bool with_flow) const {
@@ -1226,6 +1194,8 @@ public:
     Scene build() {
         Scene s;
         if (!ov_) return s;
+        vectors(s);
+        s.vectors = s.layers.size();
         contours(s);
         labels(s);
         if (o_.arrows) {
@@ -1245,6 +1215,46 @@ public:
 
 private:
     QPointF P(double x, double y) const { return m_.p(um_.x(x), um_.y(y)); }
+
+    // a map of vectors: filled arrows in their own colours
+    void vectors(Scene& s) {
+        const json::array* vs = arr(*ov_, "vectors");
+        if (!vs) return;
+        struct V {
+            std::vector<Poly> shapes;
+            std::vector<QColor> colours;
+            std::optional<QRectF> clip;
+        };
+        for (const auto& value : *vs) {
+            if (!value.is_object()) continue;
+            const auto& a = value.as_object();
+            const auto X = nums(a.at("x")), Y = nums(a.at("y")), U = nums(a.at("u")), V_ = nums(a.at("v")), C = nums(a.at("colours"));
+            const double shaft = std::max(1e-9, num(a, "shaft") * std::abs(um_.k0 * m_.sx()));
+            auto all = std::make_shared<V>();
+            for (size_t i = 0; i < std::min({X.size(), Y.size(), U.size(), V_.size(), C.size()}); i++) {
+                const double dx = U[i] * um_.k0 * m_.sx(), dy = -V_[i] * um_.k1 * m_.sy();
+                all->shapes.push_back(poly_of(placed(arrow_poly(std::hypot(dx, dy) / shaft, 3, 5, 4.5, "middle"), P(X[i], Y[i]), dx, dy, shaft)));
+                all->colours.push_back(QColor(QRgb(int64_t(C[i]))));
+            }
+            if (const json::array* c = arr(a, "clip"))
+                if (const auto e = nums(*c); e.size() >= 4) all->clip = QRectF(P(e[0], e[3]), P(e[1], e[2])).normalized();
+            s.layers.push_back([all](QPainter& g, const QRectF& clip) {
+                g.save();
+                if (all->clip) g.setClipRect(*all->clip, Qt::IntersectClip);
+                g.setPen(Qt::NoPen);
+                // (Qt writes no clipping in an SVG: the arrows themselves cut there)
+                const bool cut = g.paintEngine() && g.paintEngine()->type() == QPaintEngine::SVG;
+                const QRectF in = all->clip ? clip.intersected(*all->clip) : clip;
+                for (size_t i = 0; i < all->shapes.size(); i++) {
+                    const Poly& arrow = all->shapes[i];
+                    if (!near(arrow.bb, in, cut ? 0 : 1)) continue;
+                    g.setBrush(all->colours[i]);
+                    g.drawPolygon(cut && !in.contains(arrow.bb) ? arrow.pts.intersected(QPolygonF(in)) : arrow.pts);
+                }
+                g.restore();
+            });
+        }
+    }
 
     void contours(Scene& s) {
         const json::array* cs = arr(*ov_, "contours");
@@ -1742,6 +1752,7 @@ QImage overlay_picture(const Scene& sc, const QRectF& axes, double ppt, const QP
 
 // ------------------------------------------------------------------------------------------------ the map's colours
 QImage colour_map(const std::string& folder, const json::object& p, double lo, double hi) {
+    if (const json::object* ov = obj(p, "overlay"); ov && any(ov, "vectors")) return {};         // (arrows on the page)
     const Npy v = read_npy((fs::path(folder) / str(p, "values")).string());
     if (v.descr != "<f8" || v.shape.size() != 2) throw Unsupported("values of another kind");
     const int H = int(v.shape[0]), W = int(v.shape[1]);
@@ -2336,7 +2347,9 @@ private:
         return oo;
     }
     Scene scene() const {
-        return Overlays(ov_, um_, dmap(), ax_, overlay_opts()).build();
+        Scene s = Overlays(ov_, um_, dmap(), ax_, overlay_opts()).build();
+        s.over_vectors([this](QPainter& g, const QRectF&) { draw_frame(g); });
+        return s;
     }
 
     // everything but the overlays, in points; 'map_drawn' = the map already in place
@@ -2537,7 +2550,10 @@ void full_pixels(const std::string& folder, const json::object& b, const json::o
     auto e = nums(p.at("ext"));
     if (e.size() < 4) throw std::runtime_error("the map has no extent");
     std::array<double, 4> ext{e[0], e[1], e[2], e[3]};
-    if (const json::array* v = arr(b, "view"); v && v->size() >= 4) {
+    if (const json::array* a = arr(p, "rgb_ext"); a && a->size() >= 4) {      // (a picture of the part shown alone)
+        const auto f = nums(*a);
+        ext = {f[0], f[1], f[2], f[3]};
+    } else if (const json::array* v = arr(b, "view"); v && v->size() >= 4) {
         const auto f = nums(*v);
         if (!(f[0] == 0 && f[1] == 0 && f[2] == 1 && f[3] == 1)) {
             const int c0 = int(std::floor(f[0] * iw + 1e-9)), r0 = int(std::floor(f[1] * ih + 1e-9));
@@ -2555,7 +2571,7 @@ void full_pixels(const std::string& folder, const json::object& b, const json::o
     const json::object* ov = obj(p, "overlay");
     const bool arrows = flag(opts, "arrows", true), voids = flag(opts, "voids", true),
                crit = raw ? flag(*raw, "critical", true) : true;
-    const bool need = ov && (any(ov, "contours") || (arrows && (any(ov, "arrows") || any(ov, "flow"))) ||
+    const bool need = ov && (any(ov, "vectors") || any(ov, "contours") || (arrows && (any(ov, "arrows") || any(ov, "flow"))) ||
                              (voids && any(ov, "voids")) || (crit && any(ov, "critical")));
     if (need) {
         const double ppt = kFullDpi / 72;
@@ -3235,7 +3251,9 @@ private:
         return oo;
     }
     Scene scene(const Panel& P) const {
-        return Overlays(obj(*P.p, "overlay"), P.um, DMap{P.e[0], P.e[1], P.e[2], P.e[3], P.ax}, P.ax, overlay_opts()).build();
+        Scene s = Overlays(obj(*P.p, "overlay"), P.um, DMap{P.e[0], P.e[1], P.e[2], P.e[3], P.ax}, P.ax, overlay_opts()).build();
+        s.over_vectors([this, &P](QPainter& g, const QRectF&) { draw_frame(g, P); });
+        return s;
     }
     // the nested zoom's squares (on their panel, clipped to it) and the lines between the panels, with a white halo
     struct Link {
@@ -3474,8 +3492,10 @@ void grid_pixels(const std::string& folder, const json::object& b, const json::o
     if (rgb.descr == "<f8" || rgb.shape.size() != 3 || rgb.shape[2] != 3) throw Unsupported("colours of another kind");
     const int ih = int(rgb.shape[0]), iw = int(rgb.shape[1]);
     QImage img = QImage(reinterpret_cast<const uchar*>(rgb.data.data()), iw, ih, iw * 3, QImage::Format_RGB888).copy();
-    const json::value* pc = b.if_contains("pixel_contours");
-    const bool lines = pc && pc->is_array() && !pc->as_array().empty();
+    json::object ov;                                 // the panels' vectors and contour lines
+    if (any(&b, "pixel_vectors")) ov["vectors"] = b.at("pixel_vectors");
+    if (any(&b, "pixel_contours")) ov["contours"] = b.at("pixel_contours");
+    const bool lines = !ov.empty();
     const json::object* pv = flag(opts, "voids", true) ? obj(b, "pixel_voids") : nullptr;
     const json::object* links = obj(b, "pixel_links");
     if (!lines && !(pv && !pv->empty()) && !(links && !links->empty())) {
@@ -3487,7 +3507,6 @@ void grid_pixels(const std::string& folder, const json::object& b, const json::o
     const QRectF axes(0, 0, iw / ppt, ih / ppt);
     std::optional<Scene> contours;
     if (lines) {
-        json::object ov{{"contours", *pc}};
         OverlayOpts oo;
         oo.arrows = oo.voids = oo.critical = false;
         contours = Overlays(&ov, UnitMap{}, DMap{0, double(iw), double(ih), 0, axes}, axes, oo).build();

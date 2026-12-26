@@ -15,6 +15,7 @@
 #include "explore_zoom.h"
 #include "proc.h"
 #include "tess_cache.h"
+#include "tng_columns.h"
 #include "tools.h"
 #include "util.h"
 
@@ -187,7 +188,15 @@ DiskPlan disk_plan(const std::vector<std::string>& run_cmd, const AfterSteps& af
         }
     }
 
-    // 'lamina coarse' (tool_coarse.cc write_output) on the run's and the mean-field step's grids: each grid file of
+    // 'lamina tng-fields' (tool_tngfields.cc): a value a cell, in the density's precision
+    if (const BinaryFile* like = den ? den : find(".den"); like && !after.tng_fields.empty()) {
+        const std::vector<std::string> there = tng_fields_in(fs::path(root).parent_path().generic_string(), {run_cmd[1]});
+        for (const std::string& f : after.tng_fields)
+            if (std::find(there.begin(), there.end(), f) != there.end())
+                plan.files.push_back({root + ".a_" + fieldtable::find(f.c_str(), fieldtable::kAux)->suffix, like->bytes, like->sure, "meanfield-extra", ""});
+    }
+
+    // 'lamina coarse' (tool_coarse.cc write_output) on the grids of the run and of the steps above: each grid file of
     // coarse_grid_suffixes that holds whole n^3 cubes, at every level below n that divides it
     if (after.coarse && den && den->cells > 0) {
         const int64_t n = std::llround(std::cbrt(double(den->cells)));
@@ -285,6 +294,7 @@ int run_diskplan(int argc, char** argv) {
         "Options\n"
         "  --meanfield 0|1|WORDS  the default four mean-field grids of a PS-DTFE output, or those named (default 0)\n"
         "  --extra WORDS     the optional mean-field fields (MEAN_FIELD_EXTRA)\n"
+        "  --tng-fields WORDS  TNG's own fields (TNG_FIELDS), those whose columns are there\n"
         "  --coarse 0|1      the coarse copies (COARSE_GRIDS for a grid of 512 and up; default 0)\n"
         "  --coarse-levels L the coarse copies' cells a side, space- or comma-separated (default: 512 256, as lamina coarse)\n"
         "  --bricks 0|1|all  the fast-read copies (BRICK_GRIDS for a grid of 512 and up; default 0)\n"
@@ -316,6 +326,8 @@ int run_diskplan(int argc, char** argv) {
                 after.meanfield = v == "1" ? mean_field_wanted() : mean_field_wanted(names);
             } else if (a == "--extra") {
                 after.meanfield_extra = value();
+            } else if (a == "--tng-fields") {
+                after.tng_fields = tng_fields_of(value());
             } else if (a == "--coarse") {
                 after.coarse = value() == "1";
             } else if (a == "--coarse-levels") {

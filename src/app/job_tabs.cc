@@ -46,6 +46,7 @@
 #include "../analysis/jobs_detail.h"
 #include "../analysis/launcher_text.h"
 #include "../analysis/run_layout.h"
+#include "../analysis/tng_columns.h"
 #include "../analysis/util.h"
 #include "folders.h"
 #include "run_panel.h"
@@ -414,7 +415,7 @@ void JobTabs::fill_data_table() {
     const std::set<int64_t> wanted(data.snapshots.begin(), data.snapshots.end());
     d_table_->setRowCount(0);
     d_target_->setText("");
-    for (QLabel* state : {d_snap_state_, d_gc_state_, d_tree_state_, d_ics_state_}) state->setText("—");
+    for (QLabel* state : {d_snap_state_, d_fields_state_, d_gc_state_, d_tree_state_, d_ics_state_}) state->setText("—");
     if (!sim.empty() && jobs::root_ok(root)) {
         const std::string sp = jobs::sim_dir(sim, root);
         const auto n_part = jobs::dm_particles(sim);
@@ -437,12 +438,12 @@ void JobTabs::fill_data_table() {
                                   : qs(sp));
         std::set<int64_t> ns(wanted);
         for (int64_t n : jobs::data_snapshots(sp)) ns.insert(n);
-        int64_t merged = 0, gc_merged = 0;
+        int64_t merged = 0, gc_merged = 0, fields = 0;
         const bool tng = sim.rfind("TNG", 0) == 0;           // (the ladder of snapshots and redshifts is TNG's)
         for (int64_t n : ns) {
             const jobs::SnapshotState st = jobs::snapshot_state(sp, n);
             if (!tng && !wanted.count(n) && !st.merged && !st.chunks && !st.gc_merged && !st.gc_chunks) continue;
-            merged += st.merged, gc_merged += st.gc_merged;
+            merged += st.merged, gc_merged += st.gc_merged, fields += tng && jobs::all_tng_fields_there(sp, sim, n);
             std::optional<double> z;
             for (const auto& [k, v] : jobs::snapshot_ladder())
                 if (tng && k == n) z = v;
@@ -474,6 +475,7 @@ void JobTabs::fill_data_table() {
         const jobs::SimState w = jobs::sim_state(sp);
         const auto count = [](int64_t n) { return n ? qs(std::to_string(n) + " merged") : QString("—"); };
         d_snap_state_->setText(count(merged));
+        if (fields) d_fields_state_->setText(qs(std::to_string(fields) + " there"));
         d_gc_state_->setText(count(gc_merged));
         d_tree_state_->setText(qs(state_text(w.tree_chunks, w.tree_merged)));
         d_ics_state_->setText(w.ics_converted ? "merged" : w.ics_raw ? "not merged"
@@ -745,10 +747,11 @@ void JobTabs::open_place(const std::string& to, const std::string& line) {
         choose_sim(name);
         if (what.empty()) return;
         data.download_snapshots = data.merge_snapshots = what == "particles";
+        data.tng_fields = what == "tng_fields";
         data.download_groupcats = data.merge_groupcats = what == "groups";
         data.download_trees = data.merge_trees = what == "trees";
         data.download_ics = data.convert_ics = what == "ics";
-        if (what == "particles" || what == "groups") data.snapshots = named;
+        if (what == "particles" || what == "tng_fields" || what == "groups") data.snapshots = named;
         load_into_widgets();
         fill_data_table();
         changed();
@@ -850,6 +853,7 @@ json::object JobTabs::preset_dict(const std::string& target) const {
         return d;
     }
     d["quality"] = grids_quality;
+    d["tng_fields"] = s.tng_fields;
     if (pipe.slice) d["slice_plane"] = kNewSlice;
     d["slice_nu"] = pipe.nu;
     d["slice_adaptive"] = pipe.adaptive;
@@ -1057,6 +1061,14 @@ void JobTabs::sync_own_page() {
     for (QCheckBox* w : {o_pstream_, o_pids_}) o_points_form_->setRowVisible(w, ps && points);
 }
 
+std::pair<bool, bool> JobTabs::tng_has(const std::string& tab) const {
+    if (tab == "custom") return {true, true};            // (a file of one's own: anything)
+    std::pair<bool, bool> has{false, false};
+    for (const std::string& sim : pipelined() ? pipe.sims : std::vector<std::string>{spec.sim})
+        if (sim.rfind("TNG", 0) == 0) has.first = true, has.second |= !ends_with(sim, "-Dark");
+    return has;
+}
+
 // More's rows, of the page's job as it stands
 void JobTabs::sync_more(const std::string& tab) {
     const bool own = tab == "custom";
@@ -1073,6 +1085,15 @@ void JobTabs::sync_more(const std::string& tab) {
     f->setRowVisible(w.keep_tess, grids && three);
     f->setRowVisible(w.brick_grids, grids && three && !cut);
     f->setRowVisible(w.extra_box, grids && three && whole);
+    if (w.tng_box) {
+        const auto [tng, gas] = tng_has(tab);
+        f->setRowVisible(w.tng_box, grids && three && tng);
+        for (size_t i = 0; i < w.tng.size(); i++) {
+            const bool none = !gas && tng_fields()[i].type == 0;
+            w.tng[i].second->setEnabled(!none);
+            w.tng[i].second->setProperty("tip", none ? "A -Dark run has no gas" : "");      // (sync_sizes writes it)
+        }
+    }
     for (QWidget* box : {w.twins_box, w.rho_box}) f->setRowVisible(box, grids && ps && three && !lattice && !s.smooth());
     const bool built = jobs::binary_built(s.estimator(), "double", s.dim()), twice = w.precision->currentData().toString() == "double";
     f->setRowVisible(w.precision, grids && (built || twice));
@@ -1101,7 +1122,7 @@ std::string JobTabs::more_summary(const std::string& tab) const {
         if (s.keep_tess) parts.push_back(s.smooth() ? "keep the smooth sheet" : "keep a tessellation");
         if (!s.brick_grids) parts.push_back("no fast-read copies");
         const bool ps = s.estimator() == "ps";
-        if (const size_t n = jobs::words(s.mean_field_extra + (ps ? " " + s.stream_twins + " " + s.density_weighted : "")).size(); n)
+        if (const size_t n = jobs::words(s.mean_field_extra + " " + s.tng_fields + (ps ? " " + s.stream_twins + " " + s.density_weighted : "")).size(); n)
             parts.push_back(std::to_string(n) + " extra grid" + plural(int64_t(n)));
         if (s.own_precision() == std::optional<std::string>("double")) parts.push_back("Precision: double");
     }
@@ -1293,7 +1314,7 @@ std::string JobTabs::estimate(int job, const std::vector<jobs::Step>& steps) {
             free = "   ·   " + gb::disk(b) + " free";
         const auto np = jobs::dm_particles(data.sim);
         std::string size;
-        if (np && *np && raw) size = "   ·   ≈ " + gb::disk(double(raw)) + " to download, " + gb::disk(double(merged)) + " merged";
+        if (np && *np && raw) size = "   ·   ≈ " + gb::disk(double(raw)) + " to download" + (merged ? ", " + gb::disk(double(merged)) + " merged" : "");
         else if (np && *np && merged) size = "   ·   ≈ " + gb::disk(double(merged)) + " merged";
         return std::to_string(steps.size()) + " step" + plural(int64_t(steps.size())) + size + free;
     }

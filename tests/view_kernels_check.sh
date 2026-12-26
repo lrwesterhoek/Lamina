@@ -14,7 +14,7 @@ if [ "$(uname -s)" = Darwin ]; then   # the compiler and OpenMP of the Makefile:
     CXX="${CXX:-$( [ -x "$brew/opt/llvm/bin/clang++" ] && echo "$brew/opt/llvm/bin/clang++" || command -v clang++ )}"
     [ "$(uname -m)" = arm64 ] && native=-mcpu=native
     sdk="$(xcrun --show-sdk-path 2>/dev/null)"; [ -d "$sdk" ] && FLAGS+=( -isysroot "$sdk" )
-    FLAGS+=( -fopenmp=libomp -I"$brew/opt/libomp/include" -L"$brew/opt/libomp/lib" )
+    FLAGS+=( -fopenmp=libomp -isystem "$brew/opt/boost/include" -I"$brew/opt/libomp/include" -L"$brew/opt/libomp/lib" )     # (Boost: explore_data.h)
 else
     CXX="${CXX:-$(command -v g++ || command -v clang++)}"
     FLAGS+=( -fopenmp )

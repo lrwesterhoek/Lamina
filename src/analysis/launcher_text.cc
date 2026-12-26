@@ -50,6 +50,11 @@ std::string extra_label(const std::string& option) {
     return option;
 }
 
+std::string tng_label(const std::string& field) {
+    const std::string label = field_label(field, field), whose = "TNG's ";
+    return label.rfind(whose, 0) == 0 ? label.substr(whose.size()) : label;
+}
+
 const std::vector<std::pair<std::string, std::string>>& ps_fields() {
     static const std::vector<std::pair<std::string, std::string>> f = {
         {"density_a", "density"},       {"velocity_a", "velocity"}, {"gradient_a", "velocity gradient"},
@@ -109,7 +114,7 @@ const std::vector<std::string>& preset_keys() {
         // a new hi-res slice (jobs::PipelineSpec, as JobTabs::preset_dict names them)
         "slice_nu", "slice_adaptive", "slice_axis", "slice_center", "slice_planes", "slice_thickness", "slice_supersample", "slice_window", "slice_render",
         "stack_fields", "stack_columns", "stack_method",
-        "keep_tess", "brick_grids", "mean_field_extra", "stream_twins", "density_weighted", "precision", "nsub", "smooth_sites",
+        "keep_tess", "brick_grids", "mean_field_extra", "tng_fields", "stream_twins", "density_weighted", "precision", "nsub", "smooth_sites",
         // a file of one's own
         "window", "halo_release", "elements", "subdivide", "lattice_sites", "cell_streams", "flat_tets", "pts_vel_grad", "per_stream",
         "per_stream_ids", "extra_args"};
@@ -157,7 +162,7 @@ std::string preset_text(const json::object& p) {
         if (const std::string plane = text("slice_plane"); plane == "largest") parts.push_back("the largest hi-res slice");
         else if (plane == "new") parts.push_back("a new hi-res slice" + (number("slice_nu") > 0 ? " of " + std::to_string(int64_t(number("slice_nu"))) + "²" : std::string()));
         else if (!plane.empty()) parts.push_back("a hi-res slice");
-        const size_t extra = jobs::words(text("mean_field_extra") + (dtfe ? "" : " " + text("stream_twins") + " " + text("density_weighted"))).size();
+        const size_t extra = jobs::words(text("mean_field_extra") + " " + text("tng_fields") + (dtfe ? "" : " " + text("stream_twins") + " " + text("density_weighted"))).size();
         if (extra) parts.push_back(std::to_string(extra) + " extra grid" + (extra > 1 ? "s" : ""));
         if (text("precision") == "double") parts.push_back("double precision");
         if (on("keep_tess")) parts.push_back("a tessellation for zooms");

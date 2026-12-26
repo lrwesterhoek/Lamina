@@ -91,7 +91,7 @@ def apply_own_file():
             return out
         ps = self.estimator == "ps"
         part = ps and bool(self.window)
-        env = {} if self.periodic and not part else {"MEAN_FIELD_GRIDS": "0", "MEAN_FIELD_EXTRA": ""}
+        env = {} if self.periodic and not part else {"MEAN_FIELD_GRIDS": "0", "MEAN_FIELD_EXTRA": "", "TNG_FIELDS": ""}
         env["GRID_SIZE"] = "0" if part else str(self.grid)
         env.update({"VOIDS": "0"} if part else {})
         env["FIELDS"] = " ".join(self.fields if ps else rs.dtfe_fields(self.fields))
@@ -111,7 +111,7 @@ def apply_split_log():
             return run + "tee " + rs._q(log)
         return "LAMINA_SPLIT_LOG=1 " + run + rs.shell([str(rs.LAMINA), "split-log", log], {})
     rs.Step.line = lambda st: piped(st, st.tee) if st.tee else rs.shell(st.argv, st.env)
-    rs._export_line = lambda st: export_line(st).replace(rs.shell(st.argv, st.env) + " 2>&1 | tee " + rs._q(st.tee + ".partial"), piped(st, st.tee + ".partial"))
+    rs._export_line = lambda st, mark="": export_line(st, mark).replace(rs.shell(st.argv, st.env) + " 2>&1 | tee " + rs._q(st.tee + ".partial"), piped(st, st.tee + ".partial"))
 
 
 def apply_quality():

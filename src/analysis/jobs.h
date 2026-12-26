@@ -138,6 +138,8 @@ public:
     // the optional mean-field fields written after each snapshot, space-separated lamina meanfield --extra options
     // (MEAN_FIELD_EXTRA; none by default)
     std::string mean_field_extra;
+    // TNG's own fields written after each snapshot, space-separated lamina tng-fields names (TNG_FIELDS; none by default)
+    std::string tng_fields;
     // the face gradient's stream-average twins, space-separated PS_STREAM_TWINS words (divergence gradient shear
     // vorticity; none by default)
     std::string stream_twins;
@@ -181,6 +183,8 @@ Problems ps_option_problems(const JobSpec& s);
 Problems smooth_problems(const JobSpec& s, bool slice);     // what Smooth does not go with; 'slice': the job samples a hi-res slice
 Env smooth_env(const JobSpec& s);                 // ... and the drivers' knobs for it
 Problems run_option_problems(const JobSpec& s);
+// Snapshots without the columns of a TNG field that is ticked; 'several': the simulation is named too
+Problems tng_problems(const JobSpec& s, const std::string& sim_path, const std::vector<int64_t>& snapshots, bool several = false);
 Env after_run_env(const JobSpec& s);              // the knobs of the steps after a run
 Env run_option_env(const JobSpec& s);
 Env gpu_pin_env(std::optional<bool> gpu);
@@ -518,10 +522,12 @@ inline constexpr int64_t kCellStreamsDefault = 16;      // the run panel's cap w
 // default quality, Exact, with no download (output_dir '' = custom_out_default()/demo)
 CustomSpec demo_spec(const std::string& output_dir = "");
 
-// ---- the Data job: download_snapshots.sh (snapshots, group catalogues, merger trees, initial conditions), then
+// ---- the Data job: download_snapshots.sh (snapshots, TNG's own fields, group catalogues, merger trees, initial conditions), then
 // 'lamina merge' (h-free combined files); only what is not merged yet
 inline constexpr int64_t kRawBytesPerParticle = 64, kMergedBytesPerParticle = 52;
 inline constexpr int64_t kIcsBytesPerParticle = 32;     // the initial conditions, and their converted copy again as much
+// the columns behind TNG's own fields, at most: of a gas cell (as many as dark matter particles), and what a full snapshot adds
+inline constexpr int64_t kGasColumnBytes = 48, kMagneticColumnBytes = 12, kDmColumnBytes = 8;
 std::string api_key_file();                       // ~/.tng_api_key
 
 // ---- the first-run setup (setup_wizard.py; jobs_setup.cc)
@@ -562,6 +568,11 @@ struct SimState {
 };
 SnapshotState snapshot_state(const std::string& sim_path, int64_t n);
 SimState sim_state(const std::string& sim_path);
+// TNG's own fields ('lamina tng-fields') whose columns a snapshot has on the disk; raw_gas: the gas in its own chunks counts;
+// glance: by the first chunk of a folder
+std::set<std::string> tng_fields_there(const std::string& sim_path, int64_t n, bool raw_gas = true, bool glance = false);
+std::vector<std::string> tng_columns_beside(const std::string& snapdir);      // the fields whose columns are there, at a glance
+bool all_tng_fields_there(const std::string& sim_path, const std::string& sim, int64_t n);   // ... all it can have (false: none)
 std::vector<int64_t> data_snapshots(const std::string& sim_path);   // the ladder + every snapshot on disk
 
 class DataSpec {
@@ -574,8 +585,9 @@ public:
         std::vector<int64_t> snaps, gcs;           // not merged yet
         bool trees = false, ics = false;
         std::vector<int64_t> fetch_snaps, fetch_gcs;       // to be downloaded first: chunks are missing
+        std::vector<int64_t> fetch_fields;                 // columns of TNG's own fields are missing
         bool fetch_trees = false, fetch_ics = false;
-        bool fetches() const { return !fetch_snaps.empty() || !fetch_gcs.empty() || fetch_trees || fetch_ics; }
+        bool fetches() const { return !fetch_snaps.empty() || !fetch_gcs.empty() || !fetch_fields.empty() || fetch_trees || fetch_ics; }
         std::vector<std::pair<int64_t, SnapshotState>> states;
         SimState whole;
     };
@@ -591,6 +603,7 @@ public:
     bool download_snapshots = true, download_groupcats = false, download_trees = false, download_ics = false;
     bool merge_snapshots = true, merge_groupcats = false, merge_trees = false, convert_ics = false;
     bool delete_chunks = false;
+    bool tng_fields = false;                              // the columns of TNG's own fields: downloaded, not merged
 };
 
 // ---- the Plots job: the figure scripts in python/plot (and analyze.py), one step per script call. The figure sets

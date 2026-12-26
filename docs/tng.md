@@ -48,7 +48,8 @@ The app offers these folders by default; `lamina twin` and `lamina box-set` take
 `scripts/download_snapshots.sh` fetches the raw chunks with a TNG API key (the file `~/.tng_api_key`, which the app's
 Settings write, `TNG_API_KEY` or `-k KEY`); without snapshot numbers it fetches a ladder of 19 snapshots, and `-c`
 (`--groupcats`), `-t` (`--trees`) and `-i` (`--ics`) fetch the group catalogues, the merger trees and the initial
-conditions. `./lamina merge` merges the chunks into one h-free file per snapshot (`--ics` writes `combined_ics.hdf5`,
+conditions. `-f` (`--tng-fields`) fetches the columns behind [TNG's own fields](#tngs-own-fields) of the snapshots named, which
+need no merge. `./lamina merge` merges the chunks into one h-free file per snapshot (`--ics` writes `combined_ics.hdf5`,
 the initial positions PS-DTFE reads; `--add-fields` adds the per-particle datasets to an older file; `--verify`
 compares a file with its chunks; `--delete-chunks` removes chunks only after they verify, and keeps those of a snapshot
 with gas, stars or black holes, which the merged file does not carry, unless `--drop-other-types` is given; `--trees`
@@ -60,6 +61,53 @@ LAMINA_SIM=TNG100-3-Dark scripts/download_snapshots.sh 50 99
 
 ```bash
 ./lamina merge --sim-dir /path/to/data/TNG100/TNG100-3-Dark --snaps 50 99
+```
+
+## TNG's own fields
+
+`./lamina tng-fields <output>` writes what TNG itself gives for each particle and gas cell as grids beside an output's own,
+which Explore lists like any other field:
+
+| File | Field | Holds |
+|---|---|---|
+| `.a_tngPhi` | TNG's potential φ | (km/s)², of all the matter in the run (of a -Dark run the dark matter alone); the box's mean is taken off, as in Lamina's own potential |
+| `.a_tngVelDisp` | TNG's velocity dispersion | (km/s)², the square of `SubfindVelDisp`: the spread, over three axes, of the 64 dark matter particles nearest to each |
+| `.a_gasDen` | gas density | over the gas's mean density |
+| `.a_gasTemp` | gas temperature | K, by mass; star-forming gas counts as 10^4 K, a convention: its energy is that of TNG's equation of state (TNG's own maps take 10^3 K) |
+| `.a_gasMetal` | gas metallicity | the metals' share of the mass over the Sun's (0.0127), by mass |
+| `.a_gasB` | magnetic field | µG, physical, the root of the mean square over the cell's volume |
+
+- Gas: TNG's gas cells are the Voronoi cells of their points. Each cell of the grid is sampled at `--samples` points a side
+  (four between two gas cells on average, unless given), each sample belongs to the nearest gas cell, and a gas cell's mass is
+  shared among its samples. A gas cell without a sample goes whole into the grid cell it is in, so the mass is exact.
+- A thick slice, the coarse copies and the 3D view average the temperature and the metallicity by the gas's mass (with `.a_gasDen`
+  beside them, else over the volume), the other fields over the volume.
+- Potential and dispersion are known at the dark matter particles: they are linear in the Delaunay tetrahedra between these
+  and averaged exactly over each cell, as standard DTFE's velocity.
+- TNG measures its dispersion over 64 particles, however far apart these are. At a fifth of the mean density their sphere has a
+  radius of 1 Mpc in TNG100-3 and a quarter of that in TNG100-1, and the void's own outflow across it counts as dispersion.
+  PS-DTFE's `dispersion` is that of the streams in one cell of the grid: near 0 where there is one, as only the flow across the
+  cell is left.
+- The columns come from the merged file (a -Dark run's full snapshots hold the potential and the dispersion already: nothing
+  to download), from the whole chunks while they are there, or from `snapdir_NNN/columns/`, which
+  `scripts/download_snapshots.sh --tng-fields` fills with only the columns needed: the gas, and in a full snapshot the
+  potential and the dispersion, whose particles' positions come from the merged file. A snapshot whose columns are there is
+  skipped, and a stopped download goes on with what is missing.
+- `./lamina merge --delete-chunks --drop-other-types` deletes the gas with the chunks: its columns are then fetched apart. In
+  the app, tick *TNG's own fields* on the Data tab, which downloads them only where they are missing.
+- The potential, the dispersion and the magnetic field exist in TNG's 20 full snapshots
+  (2 3 4 6 8 11 13 17 21 25 33 40 50 59 67 72 78 84 91 99). A mini snapshot in between has the other gas fields, that of a
+  -Dark run none.
+- Their profiles around the voids, beside the output's own `dispersion` or `potential`: `python3
+  python/plot/plot_void_profiles.py --fields tng_dispersion dispersion gas_temperature`
+  ([what it measures](output-files.md#the-void-catalogue)), or *Fields* of *Void profiles* in the app.
+- Grids made of the same files with the same samples are kept (`--force` writes them again); `--fields gas_density,gas_temperature` picks.
+  `TNG_FIELDS=all` (or the names; *TNG's own fields* under *More* on the Grids tab) has the run scripts write them after a run,
+  and *Make missing files…* on the Runs tab those whose columns are there.
+
+```bash
+LAMINA_SIM=TNG100-3 scripts/download_snapshots.sh --tng-fields 99
+./lamina tng-fields /path/to/data/TNG100/TNG100-3/snapdir_099/ps_output
 ```
 
 ## Run an estimator
@@ -163,6 +211,7 @@ The drivers read these environment variables; the command-line options win where
 | `PS_STREAM_AVERAGE`, `PS_MASS_FLUX` | PS-DTFE: `0` is `PS_STREAM_TWINS=none` (the older switch); `0` passes `--ps-no-mass-flux` | 1, 1 |
 | `MEAN_FIELD_GRIDS` | PS-DTFE: after a run, write the [mean-field derivatives](output-files.md#mean-field-grids) of the velocity that `FIELDS` names and the run did not write itself; `0` = not | 1 |
 | `MEAN_FIELD_EXTRA` | both drivers: the [optional fields](output-files.md#mean-field-grids) written after a run, space- or comma-separated, or `all`. `FIELDS` gains `momentum_a` and `densityGradient_a` where the run can write them itself; a snapshot that is up to date without them is not run again | (none) |
+| `TNG_FIELDS` | both drivers: those of [TNG's own fields](#tngs-own-fields) written after a run, space- or comma-separated, or `all` for those whose columns are there; beside a snapshot that is up to date too. A -Dark simulation is not asked for gas | (none) |
 | `COARSE_GRIDS` | PS-DTFE: after a run of 512³ or more, the [coarse copies](output-files.md#copies-for-explore); `0` = not | 1 |
 | `BRICK_GRIDS` | both drivers: after a run of 512³ or more, the [fast-read copies](output-files.md#copies-for-explore) of the density and velocity grids, not where they would leave less than 100 GB of their disk free; `all` = every grid file, `0` = not | 1 |
 | `VOIDS` | after a run that wrote the density, its [void catalogue](output-files.md#the-void-catalogue); `0` = not | 1 |

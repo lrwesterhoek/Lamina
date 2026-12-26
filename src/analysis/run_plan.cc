@@ -3,14 +3,18 @@
 #include <algorithm>
 #include <cmath>
 #include <filesystem>
+#include <map>
+#include <mutex>
 #include <sstream>
 
 #include "../env_knobs.h"
+#include "../field_table.h"
 #include "../memory_budget.h"
 #include "bricks.h"
 #include "fieldset.h"
 #include "h5util.h"
 #include "jobs_detail.h"
+#include "tng_columns.h"
 #include "util.h"
 
 namespace lamina::jobs {
@@ -26,6 +30,21 @@ double value(const json::object& o, const char* key) {
     return v && v->is_number() ? v->to_number<double>() : 0.0;
 }
 }  // namespace
+
+// tng_fields_in, asked again once the merged file or one of the folders has changed
+std::vector<std::string> tng_columns_beside(const std::string& snapdir) {
+    static std::mutex m;
+    static std::map<std::string, std::pair<std::string, std::vector<std::string>>> kept;
+    const std::string merged = first_combined_in(snapdir);
+    std::vector<std::string> files;
+    if (!merged.empty()) files.push_back(merged);
+    std::string stamp;
+    for (const std::string& p : tng_column_places(snapdir, files)) stamp += detail::file_stamp(p) + "|";
+    const std::lock_guard<std::mutex> lock(m);
+    auto& [of, fields] = kept[snapdir];
+    if (of != stamp) of = stamp, fields = tng_fields_in(snapdir, files);
+    return fields;
+}
 
 std::vector<Step> plan_steps(const JobSpec& s, Step check) {
     if (!s.is_custom()) {
@@ -186,6 +205,18 @@ NewFiles mean_field_to_make(const runlog::RunRecord& r, bool defaults, const std
     const auto w = mean_field_work(defaults ? mean_field_wanted() : std::vector<std::string>{}, run_wrote, extra_fields_of(extra), mean_field_files(velocity, 0));
     out.files = int(w.names().size());
     out.bytes = cube * w.comps;
+    return out;
+}
+
+std::vector<std::pair<std::string, NewFiles>> tng_fields_to_make(const runlog::RunRecord& r) {
+    std::vector<std::pair<std::string, NewFiles>> out;
+    if (!runlog::copies_candidate(r) || !r.has("--periodic") || r.has("--grid-window")) return out;
+    const std::string root = runlog::output_root(r);
+    double cube = double(file_bytes(root + ".a_den"));
+    if (!(cube > 0)) cube = double(file_bytes(root + ".den"));
+    if (!(cube > 0)) return out;
+    for (const std::string& f : tng_columns_beside(std::filesystem::path(root).parent_path().generic_string()))
+        if (file_bytes(root + ".a_" + fieldtable::find(f.c_str(), fieldtable::kAux)->suffix) <= 0) out.push_back({f, {1, cube}});
     return out;
 }
 

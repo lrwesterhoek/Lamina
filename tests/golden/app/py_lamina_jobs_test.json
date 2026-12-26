@@ -81,7 +81,9 @@
   "# (on another computer: fix REPO and the data paths first)   (300x)",
   "[ \"$failed\" -eq 0 ] || echo \"$failed step(s) failed\" >&2   (300x)",
   "exit \"$failed\"   (300x)",
-  "# exported by Lamina on 2026-01-02 03:04: 4 commands, run in order from the repository root   (26x)"
+  "# exported by Lamina on 2026-01-02 03:04: 4 commands, run in order from the repository root   (26x)",
+  "    echo 'skipped: TNG50-3-Dark: column copy, snapshot 033: '\\''TNG50-3-Dark: slice stack, snapshot 033'\\'' failed' >&2; failed=$((failed + 1))   (13x)",
+  "    echo 'skipped: : column copy, snapshot 017: '\\'': slice stack, snapshot 017'\\'' failed' >&2; failed=$((failed + 1))   (3x)"
  ],
  "grids: Advanced settings": [
   "Samples: 6   (27x)",
@@ -180,7 +182,11 @@
   "# (on another computer: fix REPO and the data paths first)   (150x)",
   "[ \"$failed\" -eq 0 ] || echo \"$failed step(s) failed\" >&2   (150x)",
   "exit \"$failed\"   (150x)",
-  "# exported by Lamina on 2026-01-02 03:04: 1 command, run in order from the repository root   (23x)"
+  "# exported by Lamina on 2026-01-02 03:04: 1 command, run in order from the repository root   (23x)",
+  "    echo 'skipped: : column copy, snapshot 004: '\\'': slice stack, snapshot 004'\\'' failed' >&2; failed=$((failed + 1))   (14x)",
+  "    echo 'skipped: TNG50-3-Dark: column copy, snapshot 004: '\\''TNG50-3-Dark: slice stack of point values, snapshot 004'\\'' failed' >&2; failed=$((failed + 1))   (17x)",
+  "    echo 'skipped: TNG50-3-Dark: column copy, snapshot 017: '\\''TNG50-3-Dark: slice stack, snapshot 017'\\'' failed' >&2; failed=$((failed + 1))   (45x)",
+  "    echo 'skipped: : column copy, snapshot 004: '\\'': slice stack of point values, snapshot 004'\\'' failed' >&2; failed=$((failed + 1))   (9x)"
  ],
  "slice stacks: Advanced settings": [
   "Partitions: 3   (8x)",
