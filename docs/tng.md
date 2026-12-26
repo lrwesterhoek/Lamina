@@ -271,9 +271,9 @@ or `swift/params.yml`), `run_twin.sh` and `twin.json`, and prints the run's memo
   seed + 1 gave about 0.
 - `--check` compares the twin's initial density with TNG's own IC file and stops (exit 1) when they do not match on
   the largest scales. `--ics-only` stops after the initial conditions; a later run with the same
-  settings starts from them, and with `--reuse-ics` from any that are there.
+  settings starts from them, and with `--reuse-ics` from any that are there with the same matter density and start.
 - A folder that holds a twin's snapshots is refused, except with `--continue` (a run that stopped), with `--reuse-ics`
-  (the same twin once more, with the same dark energy; its snapshots are kept as `snapshot_NNN.hdf5.earlier` until the
+  (the same twin once more, in the same cosmology; its snapshots are kept as `snapshot_NNN.hdf5.earlier` until the
   new run is done) and with `--ics-only` (its own initial conditions again, for example for a zoom after they were
   deleted; its settings and snapshots stay). So is a folder in which a twin, a zoom or a box set is running at that
   moment, also one that `run_twin.sh` started: two programs would write the same files.
@@ -358,7 +358,9 @@ particles and more against `high`'s; the power at the smallest scales against `h
 80 steps from the start to the last output (`--pm-steps`), with FastPM's step factors (Feng et al. 2016), which keep
 the linear growth exact however few the steps. There is no tree, so forces below a few mesh cells are softened: halos
 come out less dense in their centres (the power at the smallest scales 23 to 63% low), while voids, walls, filaments
-and the multi-stream volume follow Gadget-4 closely. It needs no other program.
+and at z = 0 the multi-stream volume follow Gadget-4 closely. At high redshift, and counted at one spacing in both, it has
+more of that volume than the tree, nearer to what many more particles give ([running.md](running.md#the-multi-stream-volume)):
+compare it between twins of one solver. It needs no other program.
 
 Measured against Gadget-4's high-accuracy runs of the same 64^3 and 128^3 twins (the TNG300 twin's spacing, z = 0;
 density: PS-DTFE curved cells, rms relative difference smoothed over 1 Mpc/h; FoF halos of 20 particles and more;
@@ -591,6 +593,10 @@ errors from the scatter between the boxes:
   `--keep`; a smaller one, given later, also removes the files of the boxes that are done. The set stops before a box
   that would leave less than `--min-free-gb` (20) free. `--restart-minutes 0` leaves the solver's restart files out, so
   a box needs less room while it runs.
+- Each box's multi-stream volume is counted with [`lamina multistream`](running.md), from particles that started
+  `--multistream` Mpc apart (3 times their distance; 0 leaves it out, as in a box of 24^3 particles or fewer). A set
+  from before this was measured takes `--multistream` once: boxes without their snapshot or initial conditions are then
+  made again for it.
 - Every step that is done is skipped: the same command goes on after a stop, and a larger `--boxes` adds boxes. A
   set's settings are fixed by its first run (`set.json`), and its mesh by the first box; others are refused, with the
   ones that differ, and so is a `box-<seed>` folder that holds another simulation.
@@ -598,6 +604,27 @@ errors from the scatter between the boxes:
   ([output-files.md](output-files.md#box-sets)); `--combine` makes them again from the boxes that are done. The Plots
   tab's *Voids of a box set* draws them, or `python/plot/plot_box_set.py --set /path/to/set`.
 - The app has the same as a window: *New simulation…* in its Simulations menu.
+
+#### The same boxes in another universe: `--pair`
+
+```
+./lamina box-set /path/to/set-no-dark-energy --pair /path/to/set --no-dark-energy
+```
+
+makes the boxes of `/path/to/set` once more without dark energy, and compares the two sets box by box. Both boxes of a
+seed start from the same field, so their difference is the universe's: the scatter between the pairs gives its error, far
+below the scatter between the boxes.
+
+- `--no-dark-energy`, `--w0`, `--wa`, `--omega-m` and `--sigma-8` are `lamina twin`'s ([below](#other-dark-energy---w0---wa---no-dark-energy));
+  a set without a partner takes them too. The first set's own files are only read, and its tables are enough.
+- Size, particles, mesh, steps, grid and smoothing lengths come from the first set, and `--boxes` counts its boxes that
+  are done unless given. Outputs are at the redshifts where the new universe has the first one's linear growth (no dark
+  energy: z = 0.28 for z = 0); `--match redshift` takes the same redshifts, `--match both` both.
+- `pairs/zZ_with_zZ_sS.h5` holds the changes ([output-files.md](output-files.md#box-sets)): multi-stream volume, number,
+  radius, depth and shape of the voids, and the profiles around them. It is written after every box; `--combine` writes it
+  again, after the first set grew too. The figures of the new set show them.
+- More pairs: a larger `--boxes` for the first set, then for the second.
+- In the app: *Also without dark energy* in the window of a box set, which puts the second set beside the first.
 
 ### Other dark energy: `--w0`, `--wa`, `--no-dark-energy`
 
@@ -621,6 +648,29 @@ km/s/Mpc.
 - The snapshot headers carry `DarkEnergyW0`, `DarkEnergyWa`, `Sigma8` and, without dark energy, `OmegaCurvature` = 0; the
   void profiles, `population`, `spectrum`, `veldiv`, the mean-field tools and Explore's flow lines take H(z), the growth
   and sigma_8 from them. `tidal-torque` refuses such a snapshot; Halofit stays the w = -1 fit.
+
+### Another matter density or clumpiness: `--omega-m`, `--sigma-8`
+
+Voids also change with how much matter there is and how strongly it clusters. `--omega-m` (default 0.3089) and `--sigma-8`
+(default 0.8159) make the same box, with the same random phases, in such a universe, with every `--code`; space stays flat,
+and h, Omega_b and n_s stay as they are.
+
+```bash
+./lamina twin /path/to/twin300-om025 --sim TNG300 --redshifts 0 --code pm --omega-m 0.25
+./lamina twin /path/to/twin300-s104 --sim TNG300 --redshifts 0 --code pm --sigma-8 1.04033
+```
+
+- The second has the clumpiness that a run without dark energy reaches today: what still differs between those two is dark
+  energy's own.
+- `--sigma-8` is today's, as a cosmological constant would have it. With `--w0`, `--wa` or `--no-dark-energy` beside it the
+  matter starts the same and ends at another one (`sigma_8_run` in `twin.json`).
+- The run starts where its matter has grown as far as the usual twin's has at z = 127 (Omega_m = 0.25: z = 133.5;
+  sigma_8 = 0.9: z = 140.2), and with `--code pm` its first steps change over as far grown too. From z = 127 whatever the
+  cosmology, the multi-stream volume at z = 0 came out up to 1.2% off, where leaving out dark energy changes it by 3.8% at
+  equal growth. `--zstart` sets another start.
+- With `--plan` or `--verbose` it prints for each output the redshift at which the usual twin has the same sigma_8.
+- The initial conditions are its own: those of a twin with another matter density or start are refused.
+- `twin.json` and the snapshot headers carry the matter density and sigma_8, and every tool takes them from there.
 
 ### A mirror universe: `--invert` and `lamina anti-halos`
 

@@ -30,12 +30,13 @@
 #include "grid_input.h"
 #include "h5util.h"
 #include "nearest_grid.h"
+#include "npstats.h"
 #include "spectral.h"
 #include "table_io.h"
 #include "tools.h"
 #include "util.h"
+#include "void_shares.h"
 #include "void_source.h"
-#include "void_stats.h"
 
 namespace lamina {
 
@@ -447,58 +448,12 @@ int run_fold_class(int argc, char** argv) {
             t.u8("class_slice", slice, {hsize_t(g), hsize_t(g)});
         }
         if (voids) {
-            const CatalogueResult cr = catalogue_for(in, o, "lamina fold-class", say);
-            const VoidCatalogue& cat = cr.cat;
-            const std::vector<double> r_all = r_v_mpc_of(cat, "crossing");
-            std::vector<uint8_t> sel(cat.size());
-            for (size_t i = 0; i < cat.size(); i++) sel[i] = cat.well_resolved[i] && std::isfinite(r_all[i]);
-            if (!keep_overlaps) sel = distinct_mask(cat, sel);
-            std::vector<int64_t> index;
-            std::vector<Cell> cells;
-            std::vector<std::array<double, 3>> centres;
-            std::vector<double> r_mpc, r_cells;
-            for (size_t i = 0; i < cat.size(); i++) {
-                if (!sel[i]) continue;
-                index.push_back(int64_t(i));
-                std::array<double, 3> f{};
-                Cell c{};
-                for (size_t a = 0; a < 3; a++) {
-                    f[a] = (double(cat.coords[i][a]) + 0.5) / double(cat.frame.n);
-                    c[a] = std::min<int64_t>(g - 1, int64_t(f[a] * double(g)));
-                }
-                centres.push_back(f), cells.push_back(c);
-                r_mpc.push_back(r_all[i]);
-                r_cells.push_back(r_all[i] / cat.frame.cell_mpc * double(g) / double(cat.frame.n));
-            }
-            const std::vector<double> xs = {0.25, 0.5, 0.75, 1.0}, bins = default_shell_bins(), edges = {0., std::numeric_limits<double>::max()};
-            const size_t V = index.size(), X = xs.size(), B = bins.size();
-            std::vector<double> inner(V * X * 4), mean(4 * B, kNan), lo(4 * B, kNan), hi(4 * B, kNan);
-            Grid<float> in_class(3, g, g, g);
-            for (size_t k = 0; k < 4; k++) {
+            const VoidShares v = void_shares(t, in, o, "lamina fold-class", say, g, 4, [&](size_t k, Grid<float>& in_class) {
 #pragma omp parallel for schedule(static)
                 for (int64_t i = 0; i < int64_t(grid.size()); i++) in_class.v[size_t(i)] = grid[size_t(i)] == int32_t(k) ? 1.f : 0.f;
-                const std::vector<double> f = interior_single_fraction(in_class, cells, r_cells, xs);
-                for (size_t i = 0; i < V * X; i++) inner[4 * i + k] = f[i];
-                ProfileGrids pg;
-                pg.density = &in_class;
-                const Profiles p = profile_grids(pg, centres, r_cells, bins, 200);
-                std::vector<double> r;
-                for (int64_t i : p.index) r.push_back(r_mpc[size_t(i)]);
-                const Stack s = stack_profiles(p, r, edges, n_boot, seed, 2);
-                if (k == 0) t.attr("voids_stacked", int64_t(p.rows()));
-                if (s.density.mean.size() == B)
-                    for (size_t b = 0; b < B; b++) mean[k * B + b] = s.density.mean[b], lo[k * B + b] = s.density.lo[b], hi[k * B + b] = s.density.hi[b];
-            }
-            t.i64("void_index", index);
-            t.f64("void_r_v_mpc", r_mpc);
-            t.f64("void_x", xs);
-            t.f64("void_inside", inner, {V, X, 4});
-            t.f64("profile_x", bins);
-            t.f64("profile_mean", mean, {4, B});
-            t.f64("profile_lo", lo, {4, B});
-            t.f64("profile_hi", hi, {4, B});
-            t.attr("catalogue", cr.file);
-            t.attr("distinct", !keep_overlaps);
+            }, keep_overlaps, n_boot, seed);
+            const size_t V = v.voids, X = v.x.size();
+            const std::vector<double>& inner = v.inside;
             std::vector<double> whole;
             for (size_t v = 0; v < V; v++) whole.push_back(inner[(v * X + X - 1) * 4]);
             std::cout << V << " voids: inside R_v " << (V ? fmt_g(100. * np_median(whole), 3) : "-") << "% of the volume has not folded (median)" << std::endl;

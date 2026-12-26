@@ -179,6 +179,7 @@ PmRestart read_pm_restart(const fs::path& file) {
     r.a_start = h5::attr_doubles(g, "StepTimes").at(0), r.a_ics = r.a_start;
     if (version >= 2) {
         r.a_ics = d("ICTime"), r.first_output = i("FirstOutput");
+        if (h5::has_attr(g, "OmegaMatter")) r.omega_m = d("OmegaMatter");   // (files of before 27 Dec 2026: always 0.3089)
         r.omega_l = d("OmegaLambda"), r.de.w0 = d("DarkEnergyW0"), r.de.wa = d("DarkEnergyWa");
     }
     return r;
@@ -331,7 +332,7 @@ bool run_pm(const PmRun& r, const RunLines& say) {
         h5::Id g = h5::open_group(rf, "Run");
         const std::vector<double> rb = h5::attr_doubles(g, "StepTimes");
         bool ok = at.n == n && same(at.box, box) && at.mesh == r.mesh && same(at.offset, r.offset) &&
-                  same(at.a_filter, r.a_filter) && at.first_output == r.first_output && same(at.omega_l, ol) &&
+                  same(at.a_filter, r.a_filter) && at.first_output == r.first_output && same(at.omega_m, om) && same(at.omega_l, ol) &&
                   at.de.w0 == r.de.w0 && at.de.wa == r.de.wa && rb.size() == b.size() && at.done > 0 && at.done < nsteps;
         for (size_t i = 0; ok && i < b.size(); ++i) ok = same(rb[i], b[i]);
         if (!ok) throw std::runtime_error(file + " is of a run with other settings (particles, box, mesh, steps or outputs)");
@@ -494,7 +495,7 @@ bool run_pm(const PmRun& r, const RunLines& say) {
             for (const auto& [k, v] : ints) h5::set_attr_i64(g, k, v);
             const std::pair<const char*, double> reals[] = {{"BoxSize", box}, {"Time", b[done]}, {"LogStepsUntil", r.a_lin},
                 {"FilterUntil", r.a_filter}, {"MeshOffset", r.offset}, {"ICTime", from_snapshot ? r.a_ics : a0},
-                {"OmegaLambda", ol}, {"DarkEnergyW0", r.de.w0}, {"DarkEnergyWa", r.de.wa}};
+                {"OmegaMatter", om}, {"OmegaLambda", ol}, {"DarkEnergyW0", r.de.w0}, {"DarkEnergyWa", r.de.wa}};
             for (const auto& [k, v] : reals) h5::set_attr_f64(g, k, v);
             h5::set_attr_f64(g, "OutputTimes", r.out_a, {hsize_t(r.out_a.size())});
             h5::set_attr_f64(g, "StepTimes", b, {hsize_t(b.size())});

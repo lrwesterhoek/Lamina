@@ -98,7 +98,7 @@ void drop_earlier(const fs::path& output) {
 }
 
 bool same_dark_energy(const DarkEnergy& a, const DarkEnergy& b) { return std::abs(a.w0 - b.w0) < 1e-5 && std::abs(a.wa - b.wa) < 1e-5; }
-constexpr double kOm = 0.3089, kOb = 0.0486, kOl = 0.6911, kH = 0.6774, kS8 = 0.8159, kNs = 0.9667;
+constexpr double kOm = kTwinOmegaM, kOb = 0.0486, kOl = 0.6911, kH = 0.6774, kS8 = kTwinSigma8, kNs = 0.9667;
 
 std::vector<double> parse_list(const std::string& s) {
     std::vector<double> v;
@@ -223,11 +223,24 @@ std::optional<bool> ics_inverted(const std::string& file) {
     return v->at(0) != 0.;
 }
 
+// What decides a twin's initial field beside its box and particles, where its twin.json differs from this run: the option
+// that it was made with; '' where all is the same
+std::string other_field(const json::value* twin, long seed, double om, double s8) {
+    const json::object* t = twin ? twin->if_object() : nullptr;
+    if (!t) return "";
+    if (const json::value* v = t->if_contains("seed"); v && v->to_number<int64_t>() != seed) return "--seed " + std::to_string(v->to_number<int64_t>());
+    const json::value* c = t->if_contains("cosmology");
+    for (const auto& [option, key, asked] : {std::tuple{"--omega-m ", "Omega_m", om}, std::tuple{"--sigma-8 ", "sigma_8", s8}})
+        if (const json::value* v = c && c->is_object() ? c->as_object().if_contains(key) : nullptr; v && std::abs(v->to_number<double>() - asked) > 1e-6)
+            return option + fmt_g(v->to_number<double>(), 9);
+    return "";
+}
+
 // What `lamina twin` starts from unless told otherwise, and why (measured on 64^3 and 128^3 twins at the TNG300
 // twin's spacing: docs/tng.md "A lattice twin for curved cells")
 // z = 127 stays: later starts (z = 49 or 24 with 3LPT) ran 13-22% faster but grew the multi-stream volume at z = 0
 // by 1.1 and 2.1 points and the 20-40 particle FoF haloes by 7%, so the twin would differ from TNG's own z = 127 start
-constexpr double kZstartDefault = 127.;
+constexpr double kZstartDefault = kTwinStart;
 constexpr const char* kZstartHelp = "the starting redshift (default 127, as TNG)";
 constexpr const char* kPmFactorDefault = "auto";
 constexpr const char* kPmFactorHelp =
@@ -484,6 +497,7 @@ int run_twin(int argc, char** argv) {
     long seed = 0;
     int particles = 0, lpt = 0, ranks = 0, ng = 64, threads = 0, pm_steps = 80;
     double pm_a_lin = 0.1, pm_filter_a = 0.1, pm_offset = -1.;
+    double om = kOm, s8 = kS8;
     DarkEnergy de;
     bool no_dark_energy = false;
     bool write_only = false, ics_only = false, reuse_ics = false, invert = false, plan = false;
@@ -509,6 +523,8 @@ int run_twin(int argc, char** argv) {
         ("softening", po::value(&soft), "comoving softening in mean particle spacings (default 1/40; 1/20 with --accuracy loose)")
         ("code", po::value(&code), "gadget4 (default), swift, tree (built in) or pm (built in, a particle-mesh run; the Gpc "
                                    "box's default)")
+        ("omega-m", po::value(&om), "Omega_m today, in a flat universe (default 0.3089)")
+        ("sigma-8", po::value(&s8), "sigma_8 today, as with a cosmological constant (default 0.8159)")
         ("w0", po::value(&de.w0), "w(a) = w0 + wa (1 - a) (default -1); with pm, tree or swift, from the same initial conditions")
         ("wa", po::value(&de.wa), "how the equation of state changes with the scale factor (default 0)")
         ("no-dark-energy", po::bool_switch(&no_dark_energy), "pm or tree: matter alone, an Einstein-de Sitter universe")
@@ -592,7 +608,18 @@ int run_twin(int argc, char** argv) {
             if (!p->empty()) *p = fs::absolute(*p).generic_string();
         if (particles < 8 || particles % 2)
             throw std::runtime_error("--particles must be even (monofonIC's NGENIC field matches TNG's only at even sizes)");
-        if (!lpt) lpt = zstart <= 100. ? 3 : 2;
+        if (!(om >= 0.1 && om <= 1.)) throw std::runtime_error("--omega-m takes 0.1 to 1");
+        if (!(s8 >= 0.3 && s8 <= 1.5)) throw std::runtime_error("--sigma-8 takes 0.3 to 1.5");
+        om = std::stod(fmt_g(om, 9)), s8 = std::stod(fmt_g(s8, 9));   // (as twin.json has them, for --continue)
+        if (!lpt) lpt = vm.count("zstart") && zstart <= 100. ? 3 : 2;
+        const bool own_universe = om != kOm || s8 != kS8;
+        const double ol = om == kOm ? kOl : 1. - om;
+        if (own_universe) {   // (and the scale factors at which the first steps change over)
+            const double z = twin_start(om, s8), sooner = (1. + kZstartDefault) / (1. + z);
+            if (!vm.count("zstart")) zstart = z;
+            if (!vm.count("pm-a-lin")) pm_a_lin = std::min(1., pm_a_lin * sooner);
+            if (!vm.count("pm-filter-a")) pm_filter_a *= sooner;
+        }
         if (lpt < 1 || lpt > 3) throw std::runtime_error("--lpt takes 1, 2 or 3");
         if (code != "gadget4" && code != "swift" && code != "pm" && code != "tree") throw std::runtime_error("--code takes gadget4, swift, tree or pm");
         const bool built_in = code == "pm" || code == "tree";
@@ -621,7 +648,7 @@ int run_twin(int argc, char** argv) {
         if (!(de.w0 >= -3. && de.w0 <= -1. / 3) || !(de.w0 + de.wa >= -5. && de.w0 + de.wa <= -0.4))
             throw std::runtime_error("--w0 takes -3 to -1/3, and w0 + wa -5 to -0.4 (above it the dark energy would already "
                                      "slow the growth before the start, which the initial conditions leave out)");
-        const double omega_de = no_dark_energy ? 0. : kOl;
+        const double omega_de = no_dark_energy ? 0. : ol;
         if (timesplit != "on" && timesplit != "off") throw std::runtime_error("--timesplit takes on or off");
         if (pm_arg != "auto") {
             try {
@@ -657,13 +684,11 @@ int run_twin(int argc, char** argv) {
         std::optional<runs::FolderHold> hold;
         if (std::error_code ec; plan) runs::refuse_running(folder);
         else if (fs::is_directory(folder, ec)) hold.emplace(folder, "lamina twin");
-        // (the restart files do not hold the seed: twin.json has it)
-        const auto same_seed = [&](const fs::path& restart) {
+        // (the restart files do not hold the seed and sigma_8: twin.json has them)
+        const auto same_field = [&](const fs::path& restart) {
             const auto t = read_json_file((restart.parent_path().parent_path() / "twin.json").string());
-            const json::object* o = t ? t->if_object() : nullptr;
-            if (const json::value* v = o ? o->if_contains("seed") : nullptr; v && v->to_number<int64_t>() != seed)
-                throw std::runtime_error(restart.string() + " is of a run with other settings: --seed " + std::to_string(v->to_number<int64_t>()) +
-                                         " (delete it to start over)");
+            if (const std::string other = other_field(t ? &*t : nullptr, seed, om, s8); !other.empty())
+                throw std::runtime_error(restart.string() + " is of a run with other settings: " + other + " (delete it to start over)");
         };
         // the particle-mesh run's restart file: --continue takes its settings, and refuses other ones given with it
         const fs::path pm_restart = fs::absolute(folder) / "pm" / "restart.hdf5";
@@ -677,7 +702,7 @@ int run_twin(int argc, char** argv) {
             };
             if (at.n != particles || std::abs(at.box - box) > 1e-5 * box)   // (the initial conditions hold the box to 6 digits)
                 throw other(std::to_string(at.n) + "^3 particles in " + std::to_string(at.box) + " Mpc/h (--sim, --particles, --box)");
-            same_seed(pm_restart);
+            same_field(pm_restart);
             if (vm.count("pm-steps") && pm_steps != at.steps) throw other("--pm-steps " + std::to_string(at.steps));
             if (pm_arg != "auto" && pm_mesh_size(pm_factor, particles) != at.mesh)
                 throw other("--pm-factor " + std::to_string(at.mesh / particles));
@@ -685,6 +710,7 @@ int run_twin(int argc, char** argv) {
                                                    std::tuple{"pm-filter-a", pm_filter_a, at.a_filter},
                                                    std::tuple{"pm-offset", pm_offset, at.offset}})
                 if (vm.count(name) && std::abs(given - had) > 1e-9) throw other(std::string("--") + name + " " + std::to_string(had));
+            if (std::abs(at.omega_m - om) > 1e-9) throw other("--omega-m " + fmt_g(at.omega_m, 9));
             if (std::abs(at.omega_l - omega_de) > 1e-9 || !same_dark_energy(at.de, de))
                 throw other("the dark energy (--w0 " + std::to_string(at.de.w0) + " --wa " + std::to_string(at.de.wa) +
                             (at.omega_l > 0 ? ")" : " --no-dark-energy)"));
@@ -704,9 +730,11 @@ int run_twin(int argc, char** argv) {
             if (tree_at.particles != int64_t(particles) * particles * particles || std::abs(tree_at.box - box) > 1e-5 * box ||
                 (vm.count("softening") && std::abs(tree_at.softening - soft) > 1e-9) || (pm_arg != "auto" && pm_mesh(pm_factor, particles) != tree_at.mesh))
                 throw std::runtime_error(tree_restart.string() + " is of a run with other settings (delete it to start over)");
-            same_seed(tree_restart);
+            same_field(tree_restart);
             if (vm.count("accuracy") && (tree_at.alpha != tol->force_acc || tree_at.eta != tol->int_acc || tree_at.max_step != tol->max_step))
                 throw std::runtime_error(tree_restart.string() + " is of a run with another --accuracy (delete it to start over)");
+            if (std::abs(tree_at.omega_m - om) > 1e-9)
+                throw std::runtime_error(tree_restart.string() + " is of a run with other settings: --omega-m " + fmt_g(tree_at.omega_m, 9) + " (delete it to start over)");
             if (std::abs(tree_at.omega_l - omega_de) > 1e-9 || !same_dark_energy(tree_at.de, de))
                 throw std::runtime_error(tree_restart.string() + " is of a run with other dark energy (--w0 " + std::to_string(tree_at.de.w0) + " --wa " +
                                          std::to_string(tree_at.de.wa) + (tree_at.omega_l > 0. ? ")" : " --no-dark-energy)"));
@@ -803,11 +831,10 @@ int run_twin(int argc, char** argv) {
                 if (const json::value* v = t->if_contains("pm_steps"); v && !vm.count("pm-steps")) pm_steps = v->to_number<int>();
                 if (const json::value* v = t->if_contains("pm_factor"); v && !vm.count("pm-factor") && t->contains("pm_steps"))
                     pm_factor = v->to_number<double>(), pm_arg = "the twin's";
-                if (const json::value* v = t->if_contains("seed"); v && v->to_number<int64_t>() != seed)
-                    throw std::runtime_error("the twin in " + root.string() + " has seed " + std::to_string(v->to_number<int64_t>()) +
-                                             ": give the options it was made with");
+                if (const std::string other = other_field(&*twin_json, seed, om, s8); !other.empty())
+                    throw std::runtime_error("the twin in " + root.string() + " was made with " + other + ": give the options it was made with");
             }
-            last = last_snapshot(root / "output", box, double(particles) * particles * particles, kOm, omega_de, de);
+            last = last_snapshot(root / "output", box, double(particles) * particles * particles, om, omega_de, de);
             zs.erase(std::remove_if(zs.begin(), zs.end(), [&](double z) { return 1. / (1. + z) <= last.a * (1. + kSameOutput); }), zs.end());
             if (zs.empty())
                 throw std::runtime_error("no output redshift after the last snapshot, " + last.file.string() + " (z = " +
@@ -851,18 +878,18 @@ int run_twin(int argc, char** argv) {
             };
             const json::value* tr = t ? t->if_contains("transfer") : nullptr;
             // (twin.json has w0 and wa only where they are not the cosmological constant's; the initial conditions are the same
-            // for any dark energy)
+            // for any dark energy, but not for another matter density or sigma_8)
             const json::value* c = t ? t->if_contains("cosmology") : nullptr;
             auto had = [&](const char* k, double none) {
                 const json::value* v = c && c->is_object() ? c->as_object().if_contains(k) : nullptr;
                 return v && v->is_number() ? v->to_number<double>() : none;
             };
-            const bool same_de = ics_only || (same_dark_energy({had("w0", -1.), had("wa", 0.)}, de) &&
-                                              std::abs(had("Omega_L", kOl) - omega_de) < 1e-5);
+            const bool same_universe = std::abs(had("Omega_m", kOm) - om) < 1e-6 && std::abs(had("sigma_8", kS8) - s8) < 1e-6 &&
+                                       (ics_only || (same_dark_energy({had("w0", -1.), had("wa", 0.)}, de) && std::abs(had("Omega_L", kOl) - omega_de) < 1e-5));
             if ((t || ics_only) && !(same("box_mpc_h", box, 1e-5) && same("seed", double(seed)) && same("particles", particles) && same("zstart", zstart, 1e-5) && same("lpt_order", lpt) &&
-                                     same_de && (!tr || *tr == json::string(transfer))))
+                                     same_universe && (!tr || *tr == json::string(transfer))))
                 throw std::runtime_error(root.string() + " holds a run of another twin (twin.json): give the options it was made with (--sim, --box, --seed, "
-                                         "--particles, --zstart, --lpt, --transfer, --w0, --wa, --no-dark-energy), or another folder");
+                                         "--particles, --zstart, --lpt, --transfer, --omega-m, --sigma-8, --w0, --wa, --no-dark-energy), or another folder");
             keep_settings = ics_only;          // (its own initial conditions once more: its settings stay as they are)
         }
         if (!plan && !hold) fs::create_directories(root), hold.emplace(root.string(), "lamina twin");
@@ -906,8 +933,8 @@ int run_twin(int argc, char** argv) {
         conf << "# written by lamina twin: " << sim << " on a " << particles << "^3 lattice"
              << (invert ? ", the initial field's sign flipped (--invert)" : "") << "\n[setup]\nGridRes = " << particles << "\nBoxLength = " << f6(box) << "\nzstart = " << f6(zstart)
              << "\nLPTorder = " << lpt << "\nDoBaryons = no\nDoBaryonVrel = no\nDoFixing = no\nDoInversion = " << (invert ? "yes" : "no") << "\nParticleLoad = sc\n\n"
-             << "[cosmology]\nParameterSet = none\nOmega_m = " << kOm << "\nOmega_b = " << kOb << "\nOmega_L = " << kOl
-             << "\nH0 = " << 100 * kH << "\nn_s = " << kNs << "\nsigma_8 = " << kS8
+             << "[cosmology]\nParameterSet = none\nOmega_m = " << f9(om) << "\nOmega_b = " << kOb << "\nOmega_L = " << f9(ol)
+             << "\nH0 = " << 100 * kH << "\nn_s = " << kNs << "\nsigma_8 = " << f9(s8)
              << "\nTcmb = 2.7255\nm_nu1 = 0.0\nN_ur = 3.046\nZeroRadiation = true\ntransfer = " << transfer << "\n"
              // CLASS's z = 0 transfer function scaled back to zstart with the linear growth (the N-body convention);
              // monofonIC's HDF5 output also stops without it when the transfer is CLASS
@@ -944,7 +971,7 @@ int run_twin(int argc, char** argv) {
                 << "\nSnapshotFileBase snapshot\nOutputListFilename gadget4/outputs.txt"
                 << "\nICFormat 3\nSnapFormat 3\nTimeLimitCPU 1e9\nCpuTimeBetRestartFile 7200\nMaxMemSize " << maxmem << "\n"
                 << "TimeBegin " << f6(1. / (1. + zstart)) << "\nTimeMax " << (zs.back() < 0 ? f6(1. / (1. + zs.back())) : "1.0") << "\nComovingIntegrationOn 1\n"
-                << "Omega0 " << kOm << "\nOmegaLambda " << kOl << "\nOmegaBaryon " << kOb << "\nHubbleParam " << kH << "\nHubble 100.0\n"
+                << "Omega0 " << f9(om) << "\nOmegaLambda " << f9(ol) << "\nOmegaBaryon " << kOb << "\nHubbleParam " << kH << "\nHubble 100.0\n"
                 << "BoxSize " << f6(box) << "\nOutputListOn 1\nTimeBetSnapshot 0\nTimeOfFirstSnapshot 0\nTimeBetStatistics 0.05\n"
                 << "NumFilesPerSnapshot 1\nMaxFilesWithConcurrentIO 1\nErrTolIntAccuracy " << tol->int_acc << "\nCourantFac 0.3\n"
                 << "MaxSizeTimestep " << tol->max_step << "\nMinSizeTimestep 0.0\nTypeOfOpeningCriterion 1\nErrTolTheta 0.75\nErrTolThetaMax 1.0\n"
@@ -1014,7 +1041,7 @@ int run_twin(int argc, char** argv) {
             y << "# written by lamina twin: SWIFT, dark matter only; run with --cosmology --self-gravity\n"
               << "InternalUnitSystem:\n  UnitMass_in_cgs: 1.98841e43\n  UnitLength_in_cgs: 3.08567758e24\n"
               << "  UnitVelocity_in_cgs: 1e5\n  UnitCurrent_in_cgs: 1\n  UnitTemp_in_cgs: 1\n"
-              << "Cosmology:\n  Omega_cdm: " << kOm - kOb << "\n  Omega_b: " << kOb << "\n  Omega_lambda: " << kOl
+              << "Cosmology:\n  Omega_cdm: " << f9(om - kOb) << "\n  Omega_b: " << kOb << "\n  Omega_lambda: " << f9(ol)
               << (de.lambda() ? std::string() : "\n  w_0: " + f6(de.w0) + "\n  w_a: " + f6(de.wa))
               << "\n  h: " << kH << "\n  a_begin: " << f6(1. / (1. + zstart)) << "\n  a_end: " << (zs.back() < 0 ? f6(1. / (1. + zs.back())) : "1.0") << "\n"
               << "TimeIntegration:\n  dt_min: 1e-10\n  dt_max: " << tol->max_step << "\n"
@@ -1039,8 +1066,8 @@ int run_twin(int argc, char** argv) {
         // the twin with other dark energy starts from the Lambda twin's initial conditions (its 'sigma_8' is theirs):
         // the clustering it reaches
         const bool lambda_twin = de.lambda() && !no_dark_energy;
-        const double d_lambda = growth_d(1., kOm, kOl);
-        const double s8_today = kS8 * growth_d(1., kOm, omega_de, de) / d_lambda;
+        const double d_lambda = growth_d(1., om, ol);
+        const double s8_today = s8 * growth_d(1., om, omega_de, de) / d_lambda;
 
         std::ostringstream js;
         js << "{\n  \"made_by\": \"lamina twin\",\n  \"sim\": \"" << sim << "\",\n  \"box_mpc_h\": " << f6(box)
@@ -1052,8 +1079,8 @@ int run_twin(int argc, char** argv) {
                                   ",\n  \"pm_filter_a\": " + f6(pm_filter_a) +
                                   ",\n  \"pm_offset\": " + f6(pm_offset) + ",\n  \"compact_snapshots\": " +
                                   (full_snapshots ? "false" : "true") + ",\n" : std::string())
-           << "  \"cosmology\": {\"Omega_m\": " << kOm << ", \"Omega_b\": " << kOb << ", \"Omega_L\": " << omega_de
-           << ", \"h\": " << kH << ", \"sigma_8\": " << kS8 << ", \"n_s\": " << kNs
+           << "  \"cosmology\": {\"Omega_m\": " << f9(om) << ", \"Omega_b\": " << kOb << ", \"Omega_L\": " << f9(omega_de)
+           << ", \"h\": " << kH << ", \"sigma_8\": " << f9(s8) << ", \"n_s\": " << kNs
            << (lambda_twin ? std::string() : ", \"w0\": " + f9(de.w0) + ", \"wa\": " + f9(de.wa) +
                                                  ", \"sigma_8_run\": " + f6(s8_today)) << "},\n"
            << "  \"lattice\": {\"ids\": \"(i n + j) n + k\", \"tiles\": 1},\n  \"length_unit\": \"Mpc/h\",\n"
@@ -1117,14 +1144,27 @@ int run_twin(int argc, char** argv) {
             if (const auto t = times::expect(work)) say("  time: " + times::about(*t));
         if (!ics_only) say(plan_lines::mesh(pm, pm_factor));
         if (!ics_there.empty()) say("  initial conditions: made earlier");
+        if (own_universe) {
+            auto universe = [&](const auto& digits) {
+                return "  Omega_m = " + f6(om) + ", sigma_8 = " + f6(s8) + (vm.count("zstart") ? "" : "; starts at z = " + digits(zstart) + ", as far grown as usual at z = 127");
+            };
+            say(universe(g3), universe(f6));
+            for (double z : zs) {   // the usual twin's epoch with the same sigma_8
+                const double al = lambda_a_of_growth(s8 * growth_d(1. / (1. + z), om, omega_de, de) / d_lambda / kS8 * growth_d(1., kOm, kOl), kOm);
+                auto line = [&](const auto& digits) {
+                    return "  z = " + f6(z) + (al > 0 ? ": sigma_8 as in the usual twin at z = " + digits(std::round(1e8 * (1. / al - 1.)) / 1e8) : std::string(": a larger sigma_8 than the usual twin ever reaches"));
+                };
+                say(plan ? line(g3) : "", line(f6));
+            }
+        }
         if (!lambda_twin) {
             auto dark = [&](const auto& digits) {
-                return "  dark energy: " + (no_dark_energy ? "none (H today " + digits(100 * kH * std::sqrt(kOm)) + " km/s/Mpc)" : "w0 = " + f6(de.w0) + ", wa = " + f6(de.wa)) +
-                       "; sigma_8 today " + digits(s8_today) + " (" + digits(kS8) + " in LCDM)";
+                return "  dark energy: " + (no_dark_energy ? "none (H today " + digits(100 * kH * std::sqrt(om)) + " km/s/Mpc)" : "w0 = " + f6(de.w0) + ", wa = " + f6(de.wa)) +
+                       "; sigma_8 today " + digits(s8_today) + " (" + digits(s8) + " in LCDM)";
             };
             say(dark(g3), dark(f6));
             for (double z : zs) {   // the Lambda twin's epoch with the same linear growth, to compare at equal clustering
-                const double al = lambda_a_of_growth(growth_d(1. / (1. + z), kOm, omega_de, de), kOm);
+                const double al = lambda_a_of_growth(growth_d(1. / (1. + z), om, omega_de, de), om);
                 auto line = [&](const auto& digits) {
                     return "  z = " + f6(z) + (al > 0 ? ": growth as in LCDM at z = " + digits(1. / al - 1.) : std::string(": more growth than LCDM ever reaches"));
                 };
@@ -1228,6 +1268,10 @@ int run_twin(int argc, char** argv) {
         if (const auto inv = ics_inverted(ics.string()); !resume && inv && *inv != invert)
             throw std::runtime_error(ics.string() + " holds the " + (*inv ? "inverted" : "uninverted") + " field: run without --reuse-ics" +
                                      (*inv ? ", or with --invert" : ""));
+        if (const auto m = h5_attr(ics.string(), "Header", "Omega0"); !resume && m && !m->empty() && m->at(0) > 0. && std::abs(m->at(0) - om) > 1e-5)
+            throw std::runtime_error(ics.string() + " is of Omega_m = " + f6(m->at(0)) + ": run without --reuse-ics, or with --omega-m " + f6(m->at(0)));
+        if (const auto z = h5_attr(ics.string(), "Header", "Redshift"); !resume && z && !z->empty() && std::abs((1. + z->at(0)) / (1. + zstart) - 1.) > 1e-4)
+            throw std::runtime_error(ics.string() + " starts at z = " + f6(z->at(0)) + ", not " + f6(zstart) + ": run without --reuse-ics, or with --zstart " + f6(z->at(0)));
         const bool own_ics = fresh_ics || !ics_there.empty();
         if (code == "pm" && !full_snapshots && (fresh_ics || ics_there == twin_ics::kPlain)) compact_ics(ics, say);
         if (own_ics) twin_ics::mark(root, asked, code == "swift" ? twin_ics::kPlain : ics_form);
@@ -1279,9 +1323,9 @@ int run_twin(int argc, char** argv) {
             pr.ics = ics;
             pr.outdir = root / "output";
             pr.compact = !full_snapshots;
-            pr.omega_m = kOm, pr.omega_l = omega_de;
+            pr.omega_m = om, pr.omega_l = omega_de;
             pr.de = de;
-            if (!lambda_twin) pr.sigma8 = s8_today;
+            if (!lambda_twin || own_universe) pr.sigma8 = s8_today;
             pr.mesh = pm;
             pr.steps = pm_steps;
             pr.a_lin = pm_a_lin;
@@ -1329,9 +1373,9 @@ int run_twin(int argc, char** argv) {
             TreeRun tr;
             tr.ics = ics;
             tr.outdir = root / "output";
-            tr.omega_m = kOm, tr.omega_l = omega_de;
+            tr.omega_m = om, tr.omega_l = omega_de;
             tr.de = de;
-            if (!lambda_twin) tr.sigma8 = s8_today;
+            if (!lambda_twin || own_universe) tr.sigma8 = s8_today;
             tr.force.mesh = pm;
             tr.force.alpha = tol->force_acc;
             tr.softening = soft, tr.eta = tol->int_acc, tr.max_step = tol->max_step;

@@ -91,7 +91,7 @@ run(twin, Z)
 grids(twin / "snapdir_099/ps_output512")                                     # the new place
 grids(twin / "lamina/ps_output")                                             # beside the run, no snapshot named: listed as it is
 grids(twin / "grids/snapshot_003")                                           # the cluster script's place until now
-run(ROOT / "TNG300/TNG300-twin-624-mirror", [0.0], inverted=True)
+run(ROOT / "TNG300/TNG300-twin-624-mirror", [0.0], inverted=True, cosmology={"h": H, "Omega_m": 0.25, "Omega_L": 0.75, "sigma_8": 0.9})
 grids(ROOT / "TNG300/TNG300-twin-624-mirror/snapdir_099/ps_output")
 run(ROOT / "Gpc/Gpc-910", [0.0], box=680.0, n=910, sim="Gpc")
 grids(ROOT / "Gpc/Gpc-910/lamina/snapdir_000/ps_output")                     # the 1 Gpc box as it was run
@@ -131,6 +131,8 @@ for r in rows:
 g = by["Gpc-910"][0]
 check("  the 1 Gpc box's snapshot 000 is TNG's 099: today", g["snapshot"] == 99 and g["redshift"] == 0 and g["particles"] == 910
       and abs(g["box_mpc"] - 680 / H) < 1e-6, str(g))
+check("  what a run differs in from the box it is a twin of", by["TNG300-twin-624"][0]["variant"] == ""
+      and by["TNG300-twin-624-mirror"][0]["variant"] == "inverted, Omega_m = 0.25, sigma_8 = 0.9", by["TNG300-twin-624-mirror"][0]["variant"])
 t = {Path(r["root"]).name: r for r in by["TNG300-twin-624"]}
 check("  a grid named after the run's own snapshot gets its moment (003: past today, 100)", t["snapshot_003"]["snapshot"] == 100
       and abs(t["snapshot_003"]["redshift"] + 0.333333) < 1e-5, str(t["snapshot_003"]))

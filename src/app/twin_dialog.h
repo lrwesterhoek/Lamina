@@ -63,21 +63,23 @@ private:
     QComboBox *sim_, *grid_, *code_, *keep_;
     QSpinBox *particles_, *boxes_;
     QLineEdit *redshifts_, *folder_, *check_, *monofonic_, *gadget_;
-    QCheckBox* ics_only_;
+    QCheckBox *ics_only_, *no_dark_energy_;
     QPushButton *use_, *zoom_, *plots_;
     Ask* ask_;
     QTimer* ask_soon_;
     struct {
-        int box = 0, boxes = 0, grid = 0, keep = 0, code = 0, redshifts = 0, check = 0, monofonic = 0, gadget = 0, ics_only = 0, needs = 0;
+        int box = 0, boxes = 0, no_dark_energy = 0, grid = 0, keep = 0, code = 0, redshifts = 0, check = 0, monofonic = 0, gadget = 0, ics_only = 0, needs = 0;
     } rows_;
     bool folder_edited_ = false, filling_ = false, refused_ = false;
     bool monofonic_missing_ = false, gadget_missing_ = false;      // when the window opened, or since
     std::string check_guess_;                  // the check file box_changed filled in
     std::string asked_;                        // the settings the needs shown are of
+    std::string universe_;                     // the folder's set is in another universe than TNG's: how
     std::string kind_;                         // what the folder held when its settings were last looked at (simjobs::folder_kind)
     struct Own {                               // what the user chose, for a folder with no run in it
         std::string sim = "TNG300", code = "pm", keep = "snapshots", redshifts = "0";
         int particles = 624, boxes = 8, grid = 0;      // (grid 0: as the particles need)
+        bool no_dark_energy = false;
     } own_;
 };
 

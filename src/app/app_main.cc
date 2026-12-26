@@ -904,7 +904,7 @@ private:
         const auto* twin = kind == "twin" ? static_cast<const sj::TwinSettings*>(job.get()) : nullptr;
         if (twin && twin->set())
             return panel_->show_next("<b>" + name + " is done</b>",
-                                     Steps{{"Open on the Plots tab", [this, folder] { tabs_->use_box_set(folder); }}});
+                                     Steps{{"Open on the Plots tab", [this, set = twin->figures_folder()] { tabs_->use_box_set(set); }}});
         const auto snaps = sj::run_snapshots(folder);
         if (snaps.empty() || (twin && twin->ics_only)) return;
         Steps steps;
@@ -1968,13 +1968,14 @@ int dump_twin(MainWindow& w, const std::string& path) {
     stand_in_panel(dlg, req, out);
     dlg.use_snapshot = [&](const std::string& snap, const std::string& to) { w.job_tabs()->use_twin_snapshot(snap, to); };
     dlg.open_zoom = [](const std::string&) {};
+    dlg.open_plots = [&](const std::string& set) { out["plots"] = set; };
     if (const json::value* c = req.if_contains("custom"); c && c->is_object())      // (the own-file job before Use)
         w.job_tabs()->custom = lamina::jobs::CustomSpec::from_dict(c->as_object());
     if (str("make", s)) dlg.choose(s);
     const json::value* many = req.if_contains("boxes");
     if (many) dlg.choose(many->to_number<int64_t>() > 1 ? "set" : "twin");
     if (str("sim", s)) dlg.choose(s);
-    for (const char* k : {"boxes", "code", "keep", "grid", "particles", "redshifts", "folder", "check", "monofonic", "gadget", "ics_only"})
+    for (const char* k : {"boxes", "code", "keep", "grid", "particles", "redshifts", "folder", "check", "monofonic", "gadget", "ics_only", "no_dark_energy"})
         if (const json::value* v = req.if_contains(k); v && !(v == many && many->to_number<int64_t>() < 2)) fill(dlg, k, *v);
     later(dlg, req, out);
     drive_window(dlg, req, out);

@@ -231,7 +231,8 @@ The *Simulations* menu has three windows. *Needs* gives the memory and the disk 
 one that stopped.
 
 - *New simulation…*: a *Twin of a TNG box* (the same box from its own seed, started on a lattice), a *1 Gpc box*, or a
-  *Box set* of many boxes with different seeds. *Particle mesh* is the faster code; *Tree* resolves the halos.
+  *Box set* of many boxes with different seeds, *Also without dark energy* if wanted. *Particle mesh* is the faster
+  code; *Tree* resolves the halos.
 - *Zoom in on a cluster…*: *Find clusters* in a finished simulation, choose one, and run it again with more particles.
 - *Quijote box…*: choose a set, a box and its snapshots, and download them with *Open on Globus*. *Memory* says what
   PS-DTFE needs for such a box. *Run* then sets them up as a simulation. See [quijote.md](quijote.md).

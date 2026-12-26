@@ -63,11 +63,14 @@ deletes it.
 
 How much of the volume is multi-stream: an averaged count (`.a_streams`) is the cell's volume-weighted mean, 1 + 2f
 where a fold of three streams fills a share f of the cell. Count the cells with 2 or more: at least about half of such a
-cell lies in a fold, and the share hardly moves with the cell size. The cells above 1 are those a fold reaches at all,
+cell lies in a fold, and the share moves little with the cell size while the cells are small. The cells above 1 are those a fold reaches at all,
 which is a statement about the grid as much as about the sheet. On a 64^3-particle box at z = 0, with cells of 1, 1/2
 and 1/4 particle spacing, 41%, 28% and 20% of the cells were above 1 but 10.8%, 10.6% and 10.6% at 2 or more. At
-z = 2, where the folds are thinner than a cell, that share still grew from 2.0% to 2.5%. The mean of the count over the
-box does not depend on the cells at all (1.084 there with all three), so use it to compare grids or redshifts.
+z = 2, where the folds are thinner than a cell, that share still grew from 2.0% to 2.5%, and cells of 2, 4 and 8 particle
+spacings of a 128^3 box at z = 0 gave 13.3%, 14.8% and 17.7% where the volume itself is 11.8%. The mean of the count over the
+box does not depend on the cells at all (1.084 there with all three). `./lamina multistream <output>` counts the volume at
+points instead, whatever the cells, and can take the same detail in boxes of different particle numbers: use it to compare
+boxes, grids or redshifts ([running.md](running.md#the-multi-stream-volume)).
 `./lamina convergence <output> --pair <other output>` writes both shares for the box and inside each void, for two
 PS-DTFE outputs of one snapshot (such as Delaunay against curved cells), beside the matched voids' sizes and shapes, and
 `./lamina slices <output> --fields streams` for the box and its middle slices (`streams_multi`, 2 or more, and
@@ -242,7 +245,8 @@ the critical points' height pdf, fit and cdf, eigenvalue percentiles, tidal alig
 KDEs, contour levels, Gaussian fits, the GRF theory curves), `./lamina slices` (`plot_DTFE`, `plot_PS_DTFE`: the
 middle slices, arrows and their statistics), `./lamina skeleton` (`plot_caustic_skeleton`),
 `./lamina basins`, `./lamina void-tree`, `./lamina convergence --pair`, `./lamina anti-halos`, `./lamina fold-class`,
-`./lamina nexus` and `./lamina stream-velocities` (`plot_void_basins`, `plot_void_tree`, `plot_void_pairs`, `plot_fold_class`,
+`./lamina multistream`, `./lamina nexus` and `./lamina stream-velocities` (`plot_void_basins`, `plot_void_tree`,
+`plot_void_pairs`, `plot_fold_class`, `plot_multistream`,
 `plot_nexus`, `plot_stream_velocities`, `plot_anti_halos`: these keep their table beside the figures), `./lamina zoom --report` (`plot_zoom`: `cluster.json` in
 the zoom's folder),
 `./lamina pointmaps plane|stack` (`plot_pointeval*`: point-evaluated planes, a stack's slices and slab means), and
@@ -277,8 +281,9 @@ The app keeps these files in `$LAMINA_CACHE_DIR/skeleton` (else `~/Library/Cache
 | --- | --- |
 | `set.json` | The set's settings, seeds and `--keep` |
 | `box-<seed>/` | A twin folder (`twin.json`, `output/`, and `ics/`, `snapdir_NNN/ps_output.*` with `--keep`), and `logs/` with every step's log |
-| `box-<seed>/tables/zZ_sS_population.h5`, `..._profiles.h5`, `..._voids.h5` | The box's void size functions, stacked profiles and catalogue at redshift Z, smoothed over S Mpc |
+| `box-<seed>/tables/zZ_sS_population.h5`, `..._profiles.h5`, `..._multistream.h5`, `..._voids.h5` | The box's void size functions, stacked profiles, multi-stream volume (`lamina multistream`'s) and catalogue at redshift Z, smoothed over S Mpc |
 | `combined/zZ_sS.h5` | The set together, such as `z0.00_s5.91.h5` |
+| `pairs/zZ_with_zY_sS.h5` | With `--pair`: what changes from the other set's output at redshift Y to this one's at Z |
 
 In a combined table the size functions are means over the boxes and come with `<name>_err`, the error of that mean from
 the scatter between the boxes, and `<name>_scatter`, the scatter of a single box. The profiles are means over all voids of
@@ -291,7 +296,21 @@ the set; their `<name>_err` comes from leaving out one box at a time (NaN where 
 | `<name>_boxes`, `<name>_count`, `<name>_poisson` | Every box's own numbers, the voids counted in all boxes, and the Poisson error of the mean |
 | `bins`, `density`, `v_r`, `v_r_linear`, `single` | The profiles stacked in `profile_edges` of R_v, against the distance in R_v: density, radial velocity, linear theory's velocity, single-stream share |
 | `r_v`, `r_v_box`, `e`, `p`, `e_box`, `e_median`, `p_median` | The voids one by one with their box, and the shapes of the well-resolved ones |
-| `seeds`, `voids_per_box`, `single_stream_per_box` | Per box |
+| `seeds`, `voids_per_box`, `multi_stream_per_box`, `single_stream_per_box` | Per box; the multi-stream volume has three streams or more, the single-stream one counts the grid's cells without any fold |
+
+A table of pairs compares the boxes of one seed. Its changes are fractions (0.04: 4% more than in the other set) of the
+numbers of all boxes together, each with `..._err` from leaving out one pair at a time; a `_with` in a name is the other set:
+
+| Dataset | Holds |
+| --- | --- |
+| `names`, `labels`; `change`, `change_err`, `change_scatter` | The numbers compared: the multi-stream volume (three streams or more) of the box and of the voids, the number of voids, their median radius R_v, central depth and axis ratio c/a, and the share of the grid's cells that a fold reaches, in the box and in the voids; the scatter is that of one pair |
+| `boxes`, `boxes_with`, `change_boxes` | Every box's own numbers, a row for each name, and each pair's change |
+| `dn_dlnr_change`, `n_cum_change` | The change in the number of voids per bin of `edges_mpc` and above `radii_mpc`; `..._count`, `..._count_with` the voids counted |
+| `density`, `v_r`, `single`, each with `_with` and `_difference` | The stacked profiles as in a combined table, and one more row for all voids |
+| `multi_stream`, `multi_stream_change` | The multi-stream volume around all voids at the distances `multi_stream_bins` (of the boxes with two such voids or more), and its change |
+
+Attributes `model` and `model_with` name the universes, `match` says what the two outputs have in common (`growth` or
+`redshift`), `growth` and `growth_with` are sigma_8 at the outputs.
 
 ## Point outputs
 

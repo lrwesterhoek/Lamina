@@ -825,15 +825,16 @@ def t_sets():
     have = stand_in_programs()
     lines, note = notes()
 
-    def a_set(name, done, **more):
+    def a_set(name, done, streams=(), **more):
         d = TMP / "sets" / name
+        z = more.get("redshifts", [0])
         for seed in SET["seeds"][:done]:
             box = d / f"box-{seed}"
             (box / "tables").mkdir(parents=True)
             (box / "twin.json").write_text(json.dumps({"sim": "custom", "code": "pm", "seed": seed, "box_mpc_h": 205.0, "particles": 64, "pm_steps": 80, "pm_mesh": 192,
-                                                       "zstart": 127, "redshifts": [0]}))
-            for w in ("population", "profiles", "voids"):
-                with h5py.File(box / f"tables/z0.00_s5.91_{w}.h5", "w") as f:
+                                                       "zstart": 127, "redshifts": z, **{k: v for k, v in more.items() if k == "cosmology"}}))
+            for w in ("population", "profiles", "voids", *streams):
+                with h5py.File(box / f"tables/z{z[0]:.2f}_s5.91_{w}.h5", "w") as f:
                     f.attrs["n_grid"], f.attrs["catalogue_coarsen"] = np.int64(128), np.int64(2)
         d.mkdir(parents=True, exist_ok=True)
         (d / "set.json").write_text(json.dumps({**SET, **more}))
@@ -880,6 +881,60 @@ def t_sets():
     assert note("... another density grid", d) and button(d, "run") == "off", d["window"]
     d = dump_twin({"make": "set", "folder": own, "later": [{"sim": "TNG100"}]}, env=have)
     assert note("... another box chosen", d) and button(d, "run") == "off", d["window"]
+    # the same boxes without dark energy too: what is left to do, both parts of the job, their figures, and what stands in the way
+    lone, second = a_set("lone", 3), "lone-no-dark-energy"
+    nothing = {"cosmology": {"Omega_L": 0.0, "w0": -1.0, "wa": 0.0}, "redshifts": [0.275072], "pair": "../lone"}       # (as far grown as the first set today)
+    d = dump_twin({"make": "set", "folder": lone, "later": [{"no_dark_energy": True}], "queue": True}, env=have)
+    assert note("also without dark energy", d) and button(d, "run") == "on" and shown(d, "no_dark_energy"), d["window"]
+    lines.append("queued: " + d["queued"]["summary"])
+    pair = ["box-set", lone + "-no-dark-energy", "--pair", lone, "--no-dark-energy", "--boxes", "3", "--keep", "grids"]
+    steps = [s["argv"] for s in d["queued"]["steps"]]              # (nothing to do in the first set: it is left alone)
+    assert steps[0] == ["mkdir", "-p", lone + "-no-dark-energy"] and steps[1][1:] == pair and len(steps) == 2, steps
+    new, fewer = str(TMP / "sets/none yet"), str(TMP / "sets/part")
+    d = dump_twin({"make": "set", "folder": new, "no_dark_energy": True, "boxes": 4, "later": [{"wait": True}], "queue": True}, env={**have, "LAMINA_RAM_GB": "64"})
+    assert button(d, "run") == "on" and note("a new set with and without dark energy", d, of="needs"), d["window"]
+    steps = [s["argv"] for s in d["queued"]["steps"]]
+    assert steps[0] == ["mkdir", "-p", new, new + "-no-dark-energy"] and steps[1][1:3] == ["box-set", new] and steps[2][2:5] == [new + "-no-dark-energy", "--pair", new], steps
+    d = dump_twin({"make": "set", "folder": fewer, "later": [{"no_dark_energy": True}, {"boxes": 2}], "queue": True}, env=have)
+    steps = [s["argv"] for s in d["queued"]["steps"]]              # (a smaller number removes no box: the first set has three, and so does the second)
+    assert note("... fewer boxes than the set has", d) and flag_value(steps[2], "--boxes") == "3", steps
+    d = dump_twin({"make": "set", "folder": str(TMP / "sets/near"), "no_dark_energy": True, "boxes": 4, "redshifts": "-0.98,-0.97"}, env=have)
+    assert note("two redshifts that nearly meet without dark energy", d) and button(d, "run") == "off", d["window"]
+    a_set(second, 1, **nothing)
+    d = dump_twin({"make": "set", "folder": lone}, env=have)             # (ticked: the second set is there)
+    assert note("... one of them made", d) and button(d, "run") == "on" and d["would"]["spec"]["no_dark_energy"], d["window"]
+    shutil.rmtree(TMP / "sets" / second)
+    there = a_set(second, 3, **nothing)
+    d = dump_twin({"make": "set", "folder": lone, "press": "plots"}, env=have)
+    assert note("... all of them", d) and button(d, "run") == "off" and button(d, "plots") == "on" and d["plots"] == there, d
+    assert dump_twin({"make": "set", "folder": full, "press": "plots"}, env=have)["plots"] == full
+    d = dump_twin({"make": "set", "folder": lone, "later": [{"keep": "tables"}]}, env=have)
+    assert note("... less to be kept of both", d) and button(d, "run") == "on", d["window"]
+    d = dump_twin({"make": "set", "folder": there}, env=have)
+    assert note("the second set by itself", d) and not shown(d, "no_dark_energy") and button(d, "run") == "off", d["window"]
+    d = dump_twin({"make": "set", "later": [{"no_dark_energy": True}, {"folder": there}, {"boxes": 4}]}, env=have)         # (ticked before: it means nothing there)
+    assert not shown(d, "no_dark_energy") and button(d, "run") == "on" and "--pair" not in str(d["would"]["steps"]), d["would"]
+    if sys.platform != "win32":
+        import fcntl
+        with open(Path(there) / ".running", "w") as f:
+            f.write("lamina box-set, process 4321\n")
+            f.flush()
+            fcntl.flock(f, fcntl.LOCK_EX)
+            d = dump_twin({"make": "set", "folder": lone}, env=have)
+            assert "4321" in note("the second set is being made elsewhere", d) and button(d, "run") == "off", d["window"]
+    shutil.rmtree(there)
+    a_set(second, 1, **{**nothing, "grid": 512})
+    d = dump_twin({"make": "set", "folder": lone}, env=have)
+    assert note("a second set on another grid", d) and button(d, "run") == "off", d["window"]
+    shutil.rmtree(there)
+    # a set that counts its streams is done once every box has done so
+    for name, streams in (("uncounted", ()), ("counted", ("multistream",))):
+        d = dump_twin({"make": "set", "folder": a_set(name, 3, streams, multistream_mpc=14.19)}, env=have)
+        assert note(f"a set whose streams are {name}", d) and button(d, "run") == ("off" if streams else "on"), d["window"]
+    (TMP / "sets" / second).mkdir()
+    (TMP / "sets" / second / "twin.json").write_text(json.dumps({"sim": "TNG300", "redshifts": [0]}))
+    d = dump_twin({"make": "set", "folder": lone, "later": [{"no_dark_energy": True}]}, env=have)
+    assert note("another simulation in the second set's place", d) and button(d, "run") == "off", d["window"]
     words.say("New simulation window, a set that is there", lines)
 
 

@@ -48,7 +48,7 @@ struct PmRestart {
     double box = 0., a = 0., a_lin = 0., a_filter = 0., offset = 0.;   // a: the scale factor reached
     double a_start = 0., a_ics = 0.;  // the run's own start (its ICs, or the snapshot it went on from), and the ICs'
     int first_output = 0;             // > 0: it went on from output/snapshot_NNN, NNN one less
-    double omega_l = 0.6911;
+    double omega_m = 0.3089, omega_l = 0.6911;
     DarkEnergy de;
     std::vector<double> out_a;
 };

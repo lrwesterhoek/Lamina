@@ -314,12 +314,12 @@ def bin_name(k: int, n: int, kind: str) -> str:
 
 
 # ---------------------------------------------------------------- how much things change
-def changes(rows, label: str, path: str | Path, *heading) -> str:
+def changes(rows, label: str, path: str | Path, *heading, errors: bool = False) -> str:
     """A figure with a dot per row on one scale from no change, its value beside it. rows = [(name, value, low, high), ...],
-    fractions."""
+    fractions; 'errors': half of low .. high beside the value too, and the whole range inside the frame."""
     fig, ax = plt.subplots(figsize=(LINES[0], 0.5 * len(rows) + 1))
-    v = np.array([r[1] for r in rows], dtype=float)
-    least, most = min(0.0, np.nanmin(v, initial=0.0)), max(0.0, np.nanmax(v, initial=0.0))
+    ends = [np.array([r[k] for r in rows], dtype=float) for k in ((1, 2, 3) if errors else (1,))]
+    least, most = min(np.nanmin(e, initial=0.0) for e in ends), max(np.nanmax(e, initial=0.0) for e in ends)
     big, span = max(most, -least), max(most - least, 1e-6)
     digits = 0 if big >= 0.1 else 1
     level(ax, x=0)
@@ -330,13 +330,27 @@ def changes(rows, label: str, path: str | Path, *heading) -> str:
         if np.isfinite(lo) and np.isfinite(hi):
             ax.plot([lo, hi], [i, i], color=COLORS[0], lw=1.2, zorder=2)
         ax.plot(x, i, "o", ms=7, color=COLORS[0], zorder=3)
-        s = f"{100 * x:+.{digits}f}"
-        text = ("0" if float(s) == 0 else s.replace("-", "\N{MINUS SIGN}")) + "%"
+        wide = 50 * (hi - lo) if errors and np.isfinite(hi - lo) else None
+        of = digits if wide is None else 0 if wide >= 9.5 else 1 if wide >= 0.095 else 2
+        s = f"{100 * x:+.{of}f}"
+        text = "0" if float(s) == 0 and wide is None else s.replace("-", "\N{MINUS SIGN}")
+        if wide is not None:
+            text += f" ± {wide:.{of}f}"
+        text += "%"
         right = x >= 0 or -x < 0.1 * span            # (a small loss: to the right of the zero line, clear of the frame)
         end = max(x, 0.0, np.nan_to_num(hi, nan=x)) if right else min(x, np.nan_to_num(lo, nan=x))
         ax.annotate(text, (end, i), (8 if right else -8, 0), textcoords="offset points", ha="left" if right else "right", va="center")
     ax.set(ylim=(len(rows) - 0.4, -0.6), xlim=(least - (0.08 if -least < 0.1 * span else 0.2) * span, most + 0.16 * span),
            yticks=range(len(rows)), yticklabels=[r[0] for r in rows], xlabel=label)
+    for _ in range(12 if errors else 0):              # room for the texts, which grow with their errors
+        fig.draw_without_rendering()
+        frame = ax.get_window_extent()
+        at = [t.get_window_extent() for t in ax.texts]
+        (x0, x1), a_pixel = ax.get_xlim(), np.diff(ax.get_xlim())[0] / frame.width
+        out = [max([0.0, *(frame.x0 + 6 - b.x0 for b in at)]), max([0.0, *(b.x1 + 6 - frame.x1 for b in at)])]
+        if max(out) < 0.5:
+            break
+        ax.set_xlim(x0 - 1.1 * out[0] * a_pixel, x1 + 1.1 * out[1] * a_pixel)
     ax.tick_params(length=0, axis="y")
     few_ticks(ax.xaxis)
     percent(ax.xaxis)

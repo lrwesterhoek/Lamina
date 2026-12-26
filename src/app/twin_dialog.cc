@@ -92,6 +92,16 @@ TwinDialog::TwinDialog(QWidget* parent, const std::string& data_root) : SimWindo
     });
     form_->addRow("Boxes", button_row({boxes_}));
     rows_.boxes = form_->rowCount() - 1;
+    no_dark_energy_ = new QCheckBox("Also without dark energy");
+    no_dark_energy_->setObjectName("no_dark_energy");
+    no_dark_energy_->setToolTip("The same boxes from the same starts, compared at equal growth");
+    connect(no_dark_energy_, &QCheckBox::toggled, this, [this](bool on) {
+        if (filling_) return;
+        own_.no_dark_energy = on;
+        changed();
+    });
+    form_->addRow("", no_dark_energy_);
+    rows_.no_dark_energy = form_->rowCount() - 1;
     grid_ = new QComboBox;
     grid_->setObjectName("grid");
     for (int n : kSetGrids) grid_->addItem(QString::number(n) + "³", n);
@@ -195,7 +205,7 @@ TwinDialog::TwinDialog(QWidget* parent, const std::string& data_root) : SimWindo
     });
     plots_ = make_button("plots", "Open on the Plots tab", "", [this] {
         if (!open_plots) return;
-        open_plots(runlog::expand_user(trimmed(folder_)));
+        open_plots(settings().figures_folder());
         accept();
     });
     add_footer({use_, zoom_, plots_}, {use_, zoom_, plots_});
@@ -318,6 +328,8 @@ void TwinDialog::folder_changed() {
     if (make() != "gpc") show_box(here ? had->sim : own_.sim, here ? had->box_mpc : 0);
     particles_->setValue(here ? had->particles : own_.particles);
     boxes_->setValue(here && had->set() ? had->boxes : own_.boxes);
+    universe_ = here ? had->universe : "";
+    no_dark_energy_->setChecked(universe_.empty() && (own_.no_dark_energy || (here && had->set() && simjobs::set_state(had->pair_folder()).boxes)));
     show_grid(here && had->grid ? had->grid : own_.grid ? own_.grid : lamina::set_grid(particles_->value()));
     show_code(here && !had->set() ? had->code : own_.code);
     pick(keep_, here && had->set() ? had->keep : own_.keep);
@@ -344,6 +356,7 @@ TwinSettings TwinDialog::settings() const {
     t.folder = trimmed(folder_);
     t.redshifts = simjobs::redshift_arg(trimmed(redshifts_));
     t.grid = t.set() ? grid_->currentData().toInt() : 0;
+    t.no_dark_energy = t.set() && no_dark_energy_->isChecked();
     t.keep = ss(keep_->currentData().toString());
     if (t.set())                       // (a set that is there keeps to its own choice: said only when it is to change)
         if (const auto had = simjobs::settings_in(t.folder); had && had->set() && had->keep == t.keep) t.keep.clear();
@@ -373,22 +386,34 @@ SimWindow::Found TwinDialog::found(const simjobs::SimJob& job) const {
         if (!st.boxes || !t.folder_problem().empty()) return {};
         const auto had = simjobs::settings_in(t.folder);
         const QString n = QString::number(st.boxes);
-        const bool all = st.done >= st.boxes, more = t.boxes > st.boxes;
-        const bool less = st.done && !t.keep.empty() && simjobs::keep_level(t.keep) < simjobs::keep_level(had->keep);
+        const bool all = st.done >= st.boxes, adds = t.boxes > st.boxes;
+        const simjobs::ToDo left = simjobs::to_do(t);
+        const int pairs = t.paired() ? std::max(t.boxes, st.boxes) - left.pair : 0;
+        const bool pairs_too = left.pair > 0, more = adds || pairs_too;
+        // what a smaller choice removes, from the boxes of both sets
+        int from = 0, cut = 0;
+        const int to = simjobs::keep_level(t.keep);
+        for (const std::string& f : {t.folder, t.paired() ? t.pair_folder() : std::string()}) {
+            const auto of = f.empty() || t.keep.empty() ? std::nullopt : simjobs::settings_in(f);
+            const int done = of && of->set() ? simjobs::set_state(f).done : 0;
+            if (done && to < simjobs::keep_level(of->keep)) from = std::max(from, simjobs::keep_level(of->keep)), cut += done;
+        }
+        const bool less = cut > 0;
         const bool one = st.boxes == 1;
-        QString text = all ? "Finished: " + n + (one ? " box." : " boxes.")
+        QString text = all ? "Finished: " + n + (one ? " box" : " boxes") + (t.paired() && pairs ? " (" + (pairs < st.boxes ? QString::number(pairs) + " also " : QString("also ")) + "without dark energy)"
+                                                 : had->universe.empty() ? QString() : " (" + qs(had->universe) + ")") + "."
                      : one ? QString("This set has 1 box, not done yet.")
                            : "This set has " + n + " boxes, " + (st.done ? QString::number(st.done) : QString("none")) + " done.";
-        if (more) text += " Run adds " + QString::number(t.boxes - st.boxes) + (all ? "." : st.done ? " and makes the rest." : " and makes them all.");
+        if (adds) text += " Run adds " + QString::number(t.boxes - st.boxes) + (all ? "." : st.done ? " and makes the rest." : " and makes them all.");
+        else if (all && pairs_too) text += " Run makes " + QString(pairs ? "the rest" : one ? "it" : "them") + " without dark energy.";
         else text += all ? " A larger number adds boxes." : st.done ? " Run makes the rest." : one ? " Run makes it." : " Run makes them.";
         QStringList gone;
-        const int from = simjobs::keep_level(had->keep), to = simjobs::keep_level(t.keep);
         if (from > 2 && to < 3) gone << "the initial conditions";
         if (from > 0 && to < 1) gone << "the particles";
         if (from > 1 && to < 2) gone << "the grids";
         const QString last = gone.isEmpty() ? QString() : gone.takeLast();
         if (less) text += qs("\n" + std::string(jobqueue::check_icon("warn"))) + "Run also deletes " + gone.join(", ") + (gone.isEmpty() ? "" : " and ") + last + " of the " +
-                          (st.done == 1 ? "finished box" : QString::number(st.done) + " finished boxes");
+                          (cut == 1 ? "finished box" : QString::number(cut) + " finished boxes");
         return {text, all, false, more || less, {plots_}};
     }
     if (const std::string kind = simjobs::folder_kind(t.folder); kind != "twin") return {};
@@ -422,6 +447,7 @@ void TwinDialog::update_rows() {
     const Found f = found(t);
     form_->setRowVisible(rows_.box, m != "gpc");
     form_->setRowVisible(rows_.boxes, m == "set");
+    form_->setRowVisible(rows_.no_dark_energy, m == "set" && universe_.empty());
     form_->setRowVisible(rows_.grid, m == "set");
     form_->setRowVisible(rows_.keep, m == "set");
     form_->setRowVisible(rows_.code, m != "set");
@@ -450,9 +476,13 @@ void TwinDialog::update_rows() {
 // 'lamina twin ... --plan' in the background: the memory and the disk that this run takes
 void TwinDialog::ask_needs() {
     const TwinSettings t = settings();
-    std::vector<std::string> a = t.argv("lamina");
+    // (of a set and the one without dark energy: the boxes still to be made in both)
+    const simjobs::ToDo left = t.paired() ? simjobs::to_do(t) : simjobs::ToDo{};
+    const bool second = t.paired() && !left.own;
+    std::vector<std::string> a = second ? t.pair_argv("lamina") : t.argv("lamina");
     a.erase(a.begin());
     a.push_back("--plan");
+    if (!second && left.pair) a.insert(a.end(), {"--and-boxes", std::to_string(left.pair)});
     std::string key;
     for (const auto& w : a) key += w + "\n";
     if (key == asked_) return;                               // (answered, or being answered)

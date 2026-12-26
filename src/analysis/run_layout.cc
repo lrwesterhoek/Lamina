@@ -19,6 +19,7 @@
 #include "jobs.h"
 #include "quijote.h"
 #include "runlog.h"
+#include "twin_presets.h"
 #include "util.h"
 
 namespace lamina::runs {
@@ -94,11 +95,14 @@ std::string variant_of(const json::object& o) {
     std::string out;
     if (const json::value* v = o.if_contains("inverted"); v && v->is_bool() && v->as_bool()) out = "inverted";
     if (const json::object* c = sub(o, "cosmology")) {
+        auto add = [&](const std::string& w) { out += (out.empty() ? "" : ", ") + w; };
+        if (const double om = num(*c, "Omega_m", kTwinOmegaM); om != kTwinOmegaM) add("Omega_m = " + short_num(om));
+        if (const double s8 = num(*c, "sigma_8", kTwinSigma8); s8 != kTwinSigma8) add("sigma_8 = " + short_num(s8));
         const double w0 = num(*c, "w0", -1), wa = num(*c, "wa");
         std::string de;
         if (num(*c, "Omega_L", 1) == 0) de = "no dark energy";
         else if (w0 != -1 || wa != 0) de = "w0 = " + short_num(w0) + (wa != 0 ? ", wa = " + short_num(wa) : "");
-        if (!de.empty()) out += (out.empty() ? "" : ", ") + de;
+        if (!de.empty()) add(de);
     }
     return out;
 }
@@ -516,11 +520,11 @@ std::string box_table(const std::string& dir, double z, double sigma, const std:
     return dir + b + fmt_g(sigma, 4) + "_" + what + ".h5";
 }
 
-bool box_done(const std::string& dir, const std::vector<double>& redshifts, const std::vector<double>& smooth_mpc) {
+bool box_done(const std::string& dir, const std::vector<double>& redshifts, const std::vector<double>& smooth_mpc, bool streams) {
     for (double z : redshifts)
         for (double sg : smooth_mpc)
-            for (const char* w : {"population", "profiles", "voids"})
-                if (!is_file(box_table(dir, z, sg, w))) return false;
+            for (const char* w : {"population", "profiles", "voids", "multistream"})
+                if ((streams || std::string(w) != "multistream") && !is_file(box_table(dir, z, sg, w))) return false;
     return true;
 }
 

@@ -61,10 +61,17 @@ struct TwinSettings : SimJob {
     int boxes = 1;                             // more: a box set, each box with its own seed
     std::string keep = "snapshots";            // of a set: what stays of each box ("": the set's own choice)
     int grid = 0;                              // of a set: its density grid, cells per axis (0: the set's own, or set_grid's)
+    bool no_dark_energy = false;               // of a set: its boxes also without dark energy, in a set beside it, and the two compared
     bool ics_only = false;
     bool set() const { return boxes > 1; }
     double box_mpc = 0;                        // a run with a size of its own (sim 'custom'), from its folder; not kept
+    std::string universe;                      // of a set in another universe than TNG's ("no dark energy"), from its folder; not kept
     std::vector<std::string> argv(const std::string& lamina) const;    // without --continue
+    bool paired() const { return set() && no_dark_energy; }
+    std::string pair_folder() const;           // the set without dark energy: <folder>-no-dark-energy
+    std::string pair_problem() const;          // why that cannot be made from this one, or not there; '' it can
+    std::vector<std::string> pair_argv(const std::string& lamina) const;       // its command
+    std::string figures_folder() const;        // of a set: whose figures show the most, the comparison's once there is one
     std::string folder_problem() const;        // why this run cannot use the folder; '' it can
     bool goes_on() const;                      // a run that stopped is in the folder, and this goes on with it
     double start() const;                      // the redshift that it starts at
@@ -88,6 +95,11 @@ struct SetState {
     int boxes = 0, done = 0;
 };
 SetState set_state(const std::string& folder);
+// of the boxes that a job asks for, how many are still to be made: in its own set and in the one without dark energy
+struct ToDo {
+    int own = 0, pair = 0;
+};
+ToDo to_do(const TwinSettings& t);
 // what 'keep' leaves of a box, from the least (tables) to all; box-set removes the rest of the boxes that are done too
 int keep_level(const std::string& keep);
 

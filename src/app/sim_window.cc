@@ -93,6 +93,7 @@ QString needs_text(const QString& said) {
              {"a smaller --refine or --trace", "choose a smaller refinement"},
              {" (--mem)", ""}, {"; disk: ", "\ndisk: "}, {" Msun", " M⊙"}, {"^3", "³"}, {"sigma_8", "σ8"}, {"LCDM", "ΛCDM"}})
         t.replace(QString::fromUtf8(a), QString::fromUtf8(b));
+    t.remove(QRegularExpression(R"( \(a --boxes \d+ --multistream [^)]*\))"));         // (a terminal's way out)
     static const QRegularExpression memory(R"((memory: [\d.e+-]+) GB of this (?:computer|job)'s )");
     t.replace(memory, "\\1 of ");
     l = t.split('\n');

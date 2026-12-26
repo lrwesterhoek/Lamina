@@ -11,6 +11,7 @@
 #include "proc.h"
 #include "run_layout.h"
 #include "runlog.h"
+#include "set_model.h"
 #include "twin_ics.h"
 #include "twin_presets.h"
 #include "util.h"
@@ -61,7 +62,7 @@ std::string join(const std::vector<double>& v, const char* with = ",") {
     for (double x : v) out += (out.empty() ? "" : with) + short_number(x);
     return out;
 }
-std::string running_words(const RunState& st) { return "A simulation is running in this folder (" + st.by + "): wait, or choose another folder"; }
+std::string running_words(const RunState& st, const std::string& where = "this folder") { return "A simulation is running in " + where + " (" + st.by + "): wait, or choose another folder"; }
 // the window and the run panel start programs in folders of their own: "myrun" would be another place for each
 bool whole_path(const std::string& p) { return p.empty() || fs::path(p).is_absolute(); }
 const std::string kWholePath = "Give the folder's full path: ";
@@ -94,7 +95,7 @@ const char* code_name(const std::string& code) {
     return code == "tree" ? "the tree code" : code == "gadget4" ? "Gadget-4" : "the particle mesh";
 }
 
-// 'lamina twin <folder>' for the universe of its twin.json: the box, the seed, the particles, the dark energy; empty
+// 'lamina twin <folder>' for the universe of its twin.json: the box, the seed, the particles, the cosmology; empty
 // without one. More than kPlainArgv words: not a usual box with its own seed.
 constexpr size_t kPlainArgv = 7;
 std::vector<std::string> own_argv(const std::string& lamina, const std::string& folder, const std::optional<json::object>& o) {
@@ -108,6 +109,9 @@ std::vector<std::string> own_argv(const std::string& lamina, const std::string& 
     if (const json::value* v = o->if_contains("inverted"); v && v->is_bool() && v->as_bool()) a.push_back("--invert");
     if (const json::value* v = o->if_contains("cosmology"); v && v->is_object()) {
         const json::object& c = v->as_object();
+        const double om = number_in(c, "Omega_m", kTwinOmegaM), s8 = number_in(c, "sigma_8", kTwinSigma8);
+        if (om != kTwinOmegaM) a.insert(a.end(), {"--omega-m", short_number(om)});
+        if (s8 != kTwinSigma8) a.insert(a.end(), {"--sigma-8", short_number(s8)});
         const double w0 = number_in(c, "w0", -1), wa = number_in(c, "wa", 0);
         if (number_in(c, "Omega_L", 1) == 0) a.push_back("--no-dark-energy");
         else if (w0 != -1 || wa != 0) a.insert(a.end(), {"--w0", short_number(w0), "--wa", short_number(wa)});
@@ -302,6 +306,50 @@ std::vector<std::string> TwinSettings::argv(const std::string& lamina) const {
     return a;
 }
 
+std::string TwinSettings::pair_folder() const { return folder_path(folder) + "-no-dark-energy"; }
+
+std::vector<std::string> TwinSettings::pair_argv(const std::string& lamina) const {
+    std::vector<std::string> a = {lamina, "box-set", pair_folder(), "--pair", folder_path(folder), "--no-dark-energy", "--boxes",
+                                  std::to_string(std::max(boxes, set_state(folder).boxes))};
+    std::string left = keep;                                       // ("": its own choice, else as the first set has it)
+    if (const auto had = settings_in(folder); left.empty() && had && had->set() && !set_state(pair_folder()).boxes) left = had->keep;
+    if (!left.empty()) a.insert(a.end(), {"--keep", left});
+    if (!monofonic.empty() && monofonic != "monofonIC") a.insert(a.end(), {"--monofonic", runlog::expand_user(monofonic)});
+    return a;
+}
+
+std::string TwinSettings::figures_folder() const { return paired() && set_state(pair_folder()).done ? pair_folder() : run_folder(); }
+
+std::string TwinSettings::pair_problem() const {
+    SetModel without;
+    without.dark_energy = false;
+    const std::string at = pair_folder(), kind = folder_kind(at);
+    if (const RunState st = run_state(at); st.what == RunState::running) return running_words(st, at);
+    if (!kind.empty() && kind != "set") return "Another simulation is in " + at + ": choose another folder";
+    if (const auto pair = settings_file(fs::path(at) / "set.json"); pair && kind == "set") {
+        const auto had = settings_in(at), first = settings_in(folder);
+        bool same = had && had->universe == without.words() && had->sim == sim && had->particles == particles && (!grid || had->grid == grid);
+        if (const auto own = settings_file(fs::path(folder_path(folder)) / "set.json"); own && first && first->set())
+            for (const char* k : {"box_mpc_h", "pm_steps", "grid", "smooth_mpc"}) {
+                const json::value *a = own->if_contains(k), *b = pair->if_contains(k);
+                same = same && (!a || !b || *a == *b);
+            }
+        if (!same) return "The set in " + at + " is not of these boxes: choose another folder";
+    }
+    // the redshifts at which it has grown as far: its tables are named by them
+    try {
+        std::vector<long> names;
+        for (double z : redshift_list(redshift_arg(redshifts)))
+            if (const auto there = without.redshift_of_growth(SetModel().growth(z)); there) {
+                const long name = std::lround(100 * *there);
+                if (std::find(names.begin(), names.end(), name) != names.end()) return "Without dark energy two of these redshifts are less than 0.01 apart: choose others";
+                names.push_back(name);
+            }
+    } catch (const std::invalid_argument&) {          // (a mistake of its own)
+    }
+    return "";
+}
+
 void TwinSettings::add_gadget(std::vector<std::string>& a) const {
     if (!gadget.empty() && gadget != "Gadget4") a.insert(a.end(), {"--gadget4", runlog::expand_user(gadget)});
 }
@@ -355,6 +403,8 @@ std::string own_words(const std::string& folder, const std::string& code) {
         if (a[i] == "--box") add("a box of " + a[++i] + " Mpc/h");
         else if (a[i] == "--seed") add("seed " + a[++i]);
         else if (a[i] == "--invert") add("the initial field's sign flipped");
+        else if (a[i] == "--omega-m") add("Omega_m = " + a[++i]);
+        else if (a[i] == "--sigma-8") add("sigma_8 = " + a[++i]);
         else if (a[i] == "--no-dark-energy") add("no dark energy");
         else if (a[i] == "--w0" || a[i] == "--wa") add(a[i].substr(2) + " = " + a[i + 1]), ++i;
     }
@@ -364,7 +414,7 @@ std::string own_words(const std::string& folder, const std::string& code) {
 
 json::object TwinSettings::to_dict() const {
     return {{"sim", sim}, {"particles", particles}, {"folder", folder}, {"redshifts", redshifts}, {"code", set() ? "pm" : code}, {"boxes", boxes},
-            {"keep", keep}, {"grid", grid}, {"check", check}, {"ics_only", ics_only}, {"monofonic", monofonic}, {"gadget", gadget}};
+            {"keep", keep}, {"grid", grid}, {"no_dark_energy", paired()}, {"check", check}, {"ics_only", ics_only}, {"monofonic", monofonic}, {"gadget", gadget}};
 }
 
 TwinSettings TwinSettings::from_dict(const json::object& d) {
@@ -373,7 +423,7 @@ TwinSettings TwinSettings::from_dict(const json::object& d) {
     get("sim", t.sim), get("folder", t.folder), get("redshifts", t.redshifts), get("code", t.code), get("keep", t.keep);
     get("check", t.check), get("monofonic", t.monofonic), get("gadget", t.gadget);
     get("particles", t.particles), get("boxes", t.boxes), get("grid", t.grid);
-    get("ics_only", t.ics_only);
+    get("ics_only", t.ics_only), get("no_dark_energy", t.no_dark_energy);
     return t;
 }
 
@@ -395,7 +445,8 @@ const std::string kCubed = "\xC2\xB3 particles";
 
 std::string TwinSettings::summary() const {
     const std::string n = std::to_string(particles) + kCubed;
-    if (set()) return "Box set: " + std::to_string(std::max(boxes, set_state(folder).boxes)) + " " + set_boxes(*this) + ", " + n + " each";
+    if (set()) return "Box set: " + std::to_string(std::max(boxes, set_state(folder).boxes)) + " " + set_boxes(*this) + ", " + n + " each" +
+                      (paired() ? ", with and without dark energy" : "");
     return run_words(*this) + ", " + n + (ics_only ? " (initial conditions only)" : "");
 }
 
@@ -411,8 +462,14 @@ std::vector<jobs::Step> TwinSettings::steps() const {
             a.push_back("--continue");
         }
     }
-    return {jobs::Step{set() ? "create the set's folder" : "create the run's folder", {"mkdir", "-p", to}, jobs::Env{}, "", ""},
-            jobs::Step{summary() + (on ? ", continued" : ""), a, jobs::Env{}, to + (set() ? "/set.runlog" : "/twin.runlog"), ""}};
+    std::vector<jobs::Step> s = {jobs::Step{set() ? "create the set's folder" : "create the run's folder", {"mkdir", "-p", to}, jobs::Env{}, "", ""},
+                                 jobs::Step{summary() + (on ? ", continued" : ""), a, jobs::Env{}, to + (set() ? "/set.runlog" : "/twin.runlog"), ""}};
+    if (paired()) {
+        s[0].argv.push_back(pair_folder());
+        if (keep.empty() && !to_do(*this).own) s[0].argv.erase(s[0].argv.begin() + 2), s.pop_back();       // (the first set is left as it is)
+        s.push_back(jobs::Step{"the same boxes without dark energy", pair_argv(lamina), jobs::Env{}, pair_folder() + "/set.runlog", ""});
+    }
+    return s;
 }
 
 std::optional<TwinSettings> settings_in(const std::string& folder) {
@@ -429,6 +486,7 @@ std::optional<TwinSettings> settings_in(const std::string& folder) {
     t.box_mpc = number_in(*o, "box_mpc_h", 0) / (c && c->is_object() ? number_in(c->as_object(), "h", 0.6774) : 0.6774);
     t.redshifts = join(numbers_in(*o, "redshifts"), ", ");
     if (set) {
+        t.universe = SetModel::from(c ? c->if_object() : nullptr).words();
         if (const std::string k = text_in(*o, "keep"); !k.empty()) t.keep = k;
         t.grid = int(number_in(*o, "grid", 0));
         const json::value* v = o->if_contains("seeds");
@@ -447,9 +505,15 @@ SetState set_state(const std::string& folder) {
     const auto z = numbers_in(*o, "redshifts"), smooth = numbers_in(*o, "smooth_mpc");
     for (double seed : numbers_in(*o, "seeds")) {
         s.boxes++;
-        s.done += !z.empty() && !smooth.empty() && runs::box_done((root / ("box-" + std::to_string(long(seed)))).generic_string(), z, smooth);
+        s.done += !z.empty() && !smooth.empty() && runs::box_done((root / ("box-" + std::to_string(long(seed)))).generic_string(), z, smooth, number_in(*o, "multistream_mpc", 0) > 0);
     }
     return s;
+}
+
+ToDo to_do(const TwinSettings& t) {
+    const SetState own = set_state(t.folder);
+    const int wanted = std::max(t.boxes, own.boxes);
+    return {wanted - own.done, t.paired() ? std::max(0, wanted - set_state(t.pair_folder()).done) : 0};
 }
 
 int keep_level(const std::string& keep) { return keep == "tables" ? 0 : keep == "snapshots" ? 1 : keep == "grids" ? 2 : 3; }
@@ -462,6 +526,10 @@ std::string TwinSettings::folder_problem() const {
     if (st.what == RunState::running) return running_words(st);
     if (set()) {
         if (kind == "twin" || kind == "zoom" || kind == "quijote") return "This folder holds another simulation: choose another folder";
+        if (paired()) {
+            if (had && !had->universe.empty()) return "This set is in another universe already (" + had->universe + "): choose another folder";
+            if (const std::string s = pair_problem(); !s.empty()) return s;
+        }
         if (!had || !had->set()) return "";
         std::string other;
         auto differs = [&](const std::string& what) { other += (other.empty() ? "" : ", ") + what; };

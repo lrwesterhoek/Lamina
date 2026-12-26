@@ -283,6 +283,52 @@ shows as fields, in the run's precision and cell order:
   from the files (`--cap K` checks it instead) and its precision from `.a_den` (`--precision` to choose).
 - The output plan (`--list-outputs`) lists the records and the maps.
 
+## The multi-stream volume
+
+`./lamina multistream <output>` says how much of the box holds three streams of dark matter or more. It counts the streams at
+points, so there is no cell size in the answer: more points (`--grid`, 512 along each axis by default) only make it less noisy.
+
+```bash
+./lamina multistream grids/ps_output                                     # every particle; of a glass (TNG) those 3 spacings apart
+./lamina multistream grids/ps_output --spacing 1.45 -o tng300.h5 --voids   # particles that started 1.45 Mpc apart
+python3 python/plot/plot_multistream.py --table tng300.h5 tng100.h5      # tables drawn; --output measures first
+```
+
+- **Boxes with different particle numbers**: more particles show smaller folds, so the share grows with them and never settles.
+  `--spacing` takes the same detail in every box: the matter's sheet through the particles that started nearest to the sites of
+  a lattice of that spacing. Give all boxes one spacing, at least twice the distance between the particles in each and three
+  times where the start is a glass (the TNG boxes). One set of waves in a 42 Mpc/h box at z = 0 gave 9.3%, 11.8% and 14.2%
+  with 64^3, 128^3 and 256^3 particles, and 7.5% with each of them at twice the spacing of the first (at its own spacing
+  9.3%, 9.9% and 10.0%: the coarser force of a run with fewer particles still shows there). At high redshift take three times
+  for a lattice too: at z = 2 the first box gave 6 to 7% less than the others at twice its spacing, and within 3% at three times.
+  At 1.45 Mpc the dark matter runs of TNG50-3, TNG100-2, TNG100-3, TNG300-2 and TNG300-3 all give 8.0 to 8.2% at z = 0.
+- **Two runs of one matter**: few particles hold its smallest folds back, and tree gravity more than the particle mesh of
+  `--code pm`. With one set of waves (a 21 Mpc/h box, particles 0.33 Mpc/h apart, counted at three times that) and 256^3
+  particles with `--code pm` as the measure, 64^3 with `--code pm` had 97 to 98% of the share at z = 2 and 1, the tree 78 to
+  84% from a lattice and 81 to 87% from a glass, and 91 to 93% with eight times the particles. So TNG300-3 has less than its
+  `--code pm` twin from an equally strong start: 5% less at z = 0, 10% at z = 1, 17% at z = 2 (at 1.45 Mpc; TNG300-2 has 2%
+  more than TNG300-3 at z = 0). Compare runs of one solver and one number of particles. What such a pair says does not hang
+  on the solver: in a 42 Mpc/h box the share without dark energy was 4.8 to 5.2% larger with the tree and 4.5 to 4.8% with
+  `--code pm`, that at a = 1.5, 3 and 5 larger than today's by 18, 25 and 24% and by 17, 24 and 23%.
+- **A glass or a lattice**: a glass's particles lie off the sites, which folds the sheet a little sooner. With the same matter and
+  sites 1 to 2 Mpc apart it gave 4 to 6% more of the share than a lattice at twice its spacing and 1 to 4% at three times (z = 0);
+  7 to 16% and 1 to 9% at z = 2; more with sites further apart. The program warns below three times. It knows a lattice by its
+  particles' IDs, which run row by row or tile by tile (2LPTic, N-GenIC); in any other order it takes one for a glass.
+- The sheet has six straight tetrahedra to a cube of the lattice. PS-DTFE's cells lie otherwise between the particles: Delaunay
+  cells give 4% less of the share and curved cells 5% more (128^3 particles, z = 0). The count uses the output's snapshot and
+  initial positions (`--snapshot`, `--ics` for others), not its grids; only the voids come from those.
+- **Its errors**: from the points, by the scatter of eight interleaved sets of them, and from the size of the box, by the scatter
+  of its 8 x 8 x 8 parts. The second is good to about a factor of two: 34 boxes of 42 Mpc/h scattered by 0.21% where it says
+  0.39% (whole boxes have one mean density, their parts do not), 24 boxes of 21 Mpc/h with 32^3 particles by 0.65% where it
+  says 0.49%. For two runs from the same initial conditions compare the parts one by one (`block_fraction` in the table): most
+  of that scatter is common to both.
+- *Folded at the start already*: a glass with too fine a spacing, where two particles have changed places on the lattice.
+- The table (`-o`) has the shares with 3, 5, ... 15 streams or more, the errors, a slice, and with `--voids` the share inside each
+  void and against the distance from their centres. That curve stacks the voids of which three radii fit in half the box, so a
+  smaller box shows smaller voids: compare it between boxes of one size.
+- It reads the snapshot in parts and keeps the chosen particles: about 30 bytes for each of these, a fifth of a byte for each
+  other one and 4 a point (8 with `--voids`). 256^3 particles at twice their spacing take 7 s on 4 cloud cores.
+
 ## Void, wall, filament or halo from the folds
 
 `./lamina fold-class <output>` sorts the matter by how it has folded, after ORIGAMI (Falck, Neyrinck & Szalay 2012):

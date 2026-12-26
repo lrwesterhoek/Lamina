@@ -9,7 +9,10 @@ boxes whose initial conditions come from a stand-in for monofonIC (a Gaussian fi
   * a box-<seed> folder that holds another simulation is refused and left as it is; so is a damaged set.json; every
     box runs on the first one's mesh, whatever the memory; a profile bin with the voids of one box alone has no error,
     and a first box without profiles does not hide the others'.
-  * plot_box_set.py draws the set, one idea a figure, PNG and PDF.
+  * --pair: the same boxes without dark energy, at the redshifts of equal growth; every change and its error against
+    numbers from the two sets' own tables; the settings that make no pair are refused; a partner that moved is said and
+    found again. Another matter density and sigma_8 reach lamina twin.
+  * plot_box_set.py draws the set and the comparison, one idea a figure, PNG and PDF.
 Usage:  python3 tests/py_lamina_box_set_test.py      (exit 0 = pass; needs ./lamina, ./PS-DTFE, h5py, numpy)"""
 import json
 import os
@@ -147,6 +150,10 @@ if rc == 0:
           and np.allclose(t["dn_dlnr"], (hist[0] + hist[1]) / 2 / v / lnr, rtol=1e-6)
           and np.allclose(t["dn_dlnr_poisson"], np.sqrt(hist[0] + hist[1]) / 2 / v / lnr, rtol=1e-6))
     cat = [h5(SET / f"box-{s}/tables/z0.00_s4_population.h5") for s in seeds]
+    ms = [h5(SET / f"box-{s}/tables/z0.00_s4_multistream.h5") for s in seeds]
+    check("the multi-stream volume of each box, from particles three times as far apart", abs(js["multistream_mpc"] / (3 * 70 / 0.6774 / 48) - 1) < 1e-3
+          and all(a["spacing_mpc"] == at["multi_stream_spacing_mpc"] and abs(a["spacing_mpc"] / js["multistream_mpc"] - 1) < 1e-3 for _, a in ms) and np.allclose(t["multi_stream_per_box"], [m["volume_fraction"][0] for m, _ in ms])
+          and abs(at["multi_stream_mean"] - t["multi_stream_per_box"].mean()) < 1e-12 and 0.01 < at["multi_stream_mean"] < 0.3, str(at) + str(js))
     check("the voids are those of the boxes' own tables", all(len(t["r_v"][t["r_v_box"] == b]) == n[b] for b in (0, 1)), str(n))
     pr = [h5(SET / f"box-{s}/tables/z0.00_s4_profiles.h5") for s in seeds]
     ok = np.isfinite(t["density"]) & (t["density_err"] > 0)
@@ -211,7 +218,139 @@ if rc == 0:
     else:
         check("--combine on the changed tables", False, log[-400:])
 
+    # ---- the same boxes without dark energy ----
+    PAIR = TMP / "a set-no-dark-energy"
+    RUN = ("--min-free-gb", "0.1", "--monofonic", str(MOCK), "--ps-dtfe", str(PS))
+    NODE = ("--pair", str(SET), "--no-dark-energy", *RUN)
+    rc, log = box_set("--plan", folder=PAIR, base=NODE)
+    check("--pair --plan: the universe, the partner and the outputs that belong together, and runs nothing", rc == 0 and not PAIR.exists()
+          and "3 boxes of 70 Mpc/h" in log and "universe: no dark energy; compared with a set (3 boxes done): its z = 1.00 with z = 1.09 here (the same growth), "
+          "its z = 0.00 with z = 0.28 here (the same growth)" in log, log[-700:])
+    for args, why, word in ((("--pair", str(SET)), "a pair in the same universe", "has the same universe"),
+                            (("--pair", str(TMP / "nowhere"), "--no-dark-energy"), "no set at --pair", "no box set in"),
+                            (("--pair", str(SET), "--no-dark-energy", "--grid", "64"), "another grid than the partner's", "differ in more than their universe: a set has grid 96, not 64"),
+                            (("--pair", str(SET), "--no-dark-energy", "--redshifts", "0.5"), "outputs that match none of the partner's", "no output of this set"),
+                            (("--pair", str(SET), "--no-dark-energy", "--match", "age"), "--match age", "--match takes"),
+                            (("--pair", str(SET), "--no-dark-energy", "--w0", "-0.9"), "no dark energy and w0", "goes without"),
+                            (("--pair", str(SET), "--no-dark-energy", "--pm-factor", "3"), "forces from another mesh than the partner's", "the forces of a set are from a 96^3 mesh, not 144^3"),
+                            (("--pair", str(SET), "--no-dark-energy", "--multistream", "8"), "streams counted from other particles", "a set has multistream_mpc 6.459, not 8"),
+                            (("--pair", str(SET), "--no-dark-energy", "--multistream", "1"), "streams counted from more particles than there are", "--multistream takes a length in Mpc from the particles' distance (2.15)"),
+                            (("--pair", str(SET), "--w0", "-0.2"), "a universe that lamina twin refuses, in its words", "--w0 takes"),
+                            (("--pair", str(SET), "--sigma-8", "0.4"), "a growth that is never reached", "is never reached")):
+        rc, log = box_set(*args, folder=TMP / "bad", base=RUN)
+        check(f"refused: {why}", rc != 0 and word in log and not (TMP / "bad").exists(), log[-300:])
+    rc, log = box_set("--pair", str(SET), "--no-dark-energy", "--match", "both", "--plan", folder=TMP / "bad", base=RUN)
+    check("--match both: the outputs of equal redshift too", rc == 0 and log.count("(the same growth)") == 2 and "its z = 0.00 with z = 0.00 here (the same redshift)" in log, log[-500:])
+    rc, log = box_set("--pair", str(SET), "--w0", "-0.999", "--match", "both", "--plan", folder=TMP / "bad", base=RUN)
+    check("  one output for a growth and a redshift that would share a table", rc == 0 and log.count("(the same redshift)") == 2 and "(the same growth)" not in log, log[-500:])
+    before = {p: p.stat().st_mtime_ns for p in SET.rglob("*") if p.is_file()}
+    rc, log = box_set("--keep", "tables", folder=PAIR, base=NODE)
+    check("the pairs run through, and leave the partner as it was", rc == 0 and "3 pairs: multi-stream volume " in log
+          and before == {p: p.stat().st_mtime_ns for p in SET.rglob("*") if p.is_file()}, log[-900:])
+    names = [f"z{a}_with_z{b}_s4.h5" for a, b in (("0.28", "0.00"), ("1.09", "1.00"))]
+    if rc == 0:
+        js, tw = json.loads((PAIR / "set.json").read_text()), json.loads((PAIR / "box-1002/twin.json").read_text())
+        check("the partner's boxes, in a universe of its own", js["seeds"] == [1001, 1002, 1003] and js["pair"] == "../a set" and js["particles"] == 48
+              and js["cosmology"]["Omega_L"] == 0 and tw["cosmology"]["Omega_L"] == 0 and tw["seed"] == 1002 and tw["pm_mesh"] == 96, str(js) + str(tw["cosmology"]))
+        # without dark energy the growth is the scale factor itself; with it 2.5 Om E int da / (a E)^3
+        a = np.linspace(1e-6, 1, 200001)
+        e = np.sqrt(0.3089 / a ** 3 + 0.6911)
+        grown = 2.5 * 0.3089 * e * np.concatenate([[0], np.cumsum((lambda f: (f[1:] + f[:-1]) / 2)((a * e) ** -3.0) * np.diff(a))])
+        want = [1 / np.interp(1 / (1 + z), a, grown) - 1 for z in (1, 0)]
+        check("its outputs are where its matter has grown as far", np.allclose(js["redshifts"], want, atol=2e-5), str(js["redshifts"]) + str(want))
+        check("a table for each two outputs", sorted(p.name for p in (PAIR / "pairs").iterdir()) == names)
+
+        def of_box(folder, z, seed):
+            """The compared numbers of one box, its voids by size, (sum, voids) of the multi-stream share around them and their single-stream profiles, from its own tables."""
+            po, pa = h5(folder / f"box-{seed}/tables/z{z}_s4_population.h5")
+            pr, ra = h5(folder / f"box-{seed}/tables/z{z}_s4_profiles.h5")
+            ms, ma = h5(folder / f"box-{seed}/tables/z{z}_s4_multistream.h5")
+            with h5py.File(folder / f"box-{seed}/tables/z{z}_s4_voids.h5") as f:
+                v = {k: f["voids"][k][:] for k in ("distinct", "r_v_cells", "axis_ratios")}
+            took = (v["distinct"] > 0) & np.isfinite(v["r_v_cells"]) & (v["axis_ratios"][:, 1] > 0)
+            inside = 1 - pr["single_interior"][:, np.isclose(pr["interior_x"], 1)]
+            return ([ms["volume_fraction"][0], np.nanmean(ms["void_inside"][:, np.isclose(ms["void_x"], 1)]), pa["n_counted"], np.median(po["r_v"]), -np.median(po["delta_counted"]),
+                     np.median(v["axis_ratios"][took, 1]), 1 - ra["single_box"], np.nanmean(inside)],
+                    np.histogram(po["r_v"], po["edges_mpc"])[0], (ms["profile_mean"].ravel() * ma["voids_stacked"], ma["voids_stacked"]), pr["profile_single"])
+
+        def ratio(x, y):
+            """y / x - 1 of the totals, and its jackknife error."""
+            left = np.array([(y.sum() - q) / (x.sum() - p) - 1 for p, q in zip(x, y)])
+            return y.sum() / x.sum() - 1, np.sqrt((len(x) - 1) / len(x) * ((left - left.mean()) ** 2).sum())
+
+        t, at = h5(PAIR / "pairs" / names[0])
+        A, B = ([of_box(f, z, s) for s in js["seeds"]] for f, z in ((SET, "0.00"), (PAIR, "0.28")))
+        x, y = (np.array([b[0] for b in k]).T for k in (A, B))
+        both = np.array([ratio(p, q) for p, q in zip(x, y)])
+        check("the pairs' table: what is compared", at["n_pairs"] == 3 and at["match"] == "growth" and at["model"] == "no dark energy" and at["model_with"] == "dark energy"
+              and abs(at["redshift"] - want[1]) < 2e-5 and at["redshift_with"] == 0 and abs(at["growth"] / at["growth_with"] - 1) < 1e-5 and abs(at["growth_with"] - 0.8159) < 1e-6, str(at))
+        check("every number is the boxes' own, its change that of the totals, its error from leaving out one pair",
+              np.allclose(t["boxes_with"], x) and np.allclose(t["boxes"], y) and np.allclose(t["change_boxes"], y / x - 1) and np.allclose(t["change"], both[:, 0])
+              and np.allclose(t["change_err"], both[:, 1]) and np.allclose(t["change_scatter"], (y / x - 1).std(axis=1, ddof=1)), str(both) + str(t["change"]) + str(t["change_err"]))
+        check("more of the volume is multi-stream without dark energy, and the voids are as large", 0.005 < t["change"][0] < 0.15 and abs(t["change"][3]) < 0.02, str(t["change"]))
+        n = [np.array([b[1] for b in k]).sum(axis=0) for k in (A, B)]
+        check("the voids of each size", np.array_equal(t["dn_dlnr_count_with"], n[0]) and np.array_equal(t["dn_dlnr_count"], n[1]))
+        P, Q = ([np.array([b[2][i] for b in k], dtype=float) for i in (0, 1)] for k in (A, B))         # (sums and voids, a row for each box)
+        multi = [k[0].sum(axis=0) / k[1].sum() for k in (P, Q)]
+        ok = np.isfinite(t["multi_stream_change_err"])       # (no fold at all in the innermost shells)
+        P[0][:, ~ok] = multi[0][~ok] = 1
+        left = np.array([(Q[0].sum(axis=0) - Q[0][i]) / (Q[1].sum() - Q[1][i]) / ((P[0].sum(axis=0) - P[0][i]) / (P[1].sum() - P[1][i])) - 1 for i in range(3)])
+        check("the multi-stream share around the voids, its change and the errors", ok.sum() > 20 and np.allclose(t["multi_stream_with"][ok], multi[0][ok])
+              and np.allclose(t["multi_stream"][ok], multi[1][ok]) and np.allclose(t["multi_stream_change"][ok], (multi[1] / multi[0] - 1)[ok])
+              and np.allclose(t["multi_stream_change_err"][ok], np.sqrt(2 / 3 * ((left - left.mean(axis=0)) ** 2).sum(axis=0))[ok])
+              and abs(at["multi_stream_spacing_mpc"] / js["multistream_mpc"] - 1) < 1e-3, str(t["multi_stream_change"]))
+        cells = [np.nanmean(np.concatenate([b[3] for b in k]), axis=0) for k in (A, B)]
+        check("the stacks over all voids", np.allclose(t["single_with"][-1], cells[0]) and np.allclose(t["single"][-1], cells[1])
+              and np.allclose(t["single_difference"][-1], cells[1] - cells[0]), str(t["single_difference"][-1]))
+        # going on, the partner somewhere else, and its --combine
+        rc, log = box_set("--boxes", "3", folder=PAIR, base=("--ps-dtfe", str(PS)))
+        check("the settings are kept: the same set again runs nothing", rc == 0 and "0 to do" in log and "the density on" not in log and "3 pairs: " in log, log[-400:])
+        rc, log = box_set("--boxes", "3", "--match", "both", folder=PAIR, base=("--ps-dtfe", str(PS)))
+        check("  --match with outputs that it does not have is refused", rc != 0 and "has no output at z = 1 for --match both" in log, log[-300:])
+        # through a link in another folder, where "../a set" is not there
+        (TMP / "elsewhere/deep").mkdir(parents=True)
+        (TMP / "elsewhere/deep/link").symlink_to(PAIR)
+        rc, log = box_set("--combine", folder=TMP / "elsewhere/deep/link", base=())
+        check("  and the partner is found through a link to the set", rc == 0 and log.count("against a set at z = ") == 2, log[-400:])
+        SET.rename(TMP / "moved")
+        rc, log = box_set("--combine", folder=PAIR, base=())
+        check("a partner that is not there: said, and the comparison stays", rc == 0 and "not compared with" in log and sorted(p.name for p in (PAIR / "pairs").iterdir()) == names, log[-400:])
+        rc, log = box_set("--boxes", "3", "--pair", str(TMP / "moved"), folder=PAIR, base=("--ps-dtfe", str(PS)))
+        check("  --pair with its new place", rc == 0 and "against moved at z = 0.00" in log and json.loads((PAIR / "set.json").read_text())["pair"] == "../moved", log[-400:])
+        (TMP / "moved").rename(SET)
+        # a partner from before the streams were counted
+        old = TMP / "old"
+        shutil.copytree(SET, old)
+        for f in old.glob("box-*/tables/*_multistream.h5"):
+            f.unlink()
+        (old / "set.json").write_text(json.dumps({k: v for k, v in json.loads((old / "set.json").read_text()).items() if k != "multistream_mpc"}))
+        shutil.copytree(PAIR, TMP / "old pair")
+        rc, log = box_set("--combine", "--pair", str(old), folder=TMP / "old pair", base=())
+        o = h5(TMP / "old pair/pairs" / names[0])[0] if rc == 0 else {}
+        check("a partner without a count of its streams: the cells that a fold reaches, and all the rest", rc == 0 and "3 pairs: cells that a fold reaches " in log
+              and np.isnan(o["change"][:2]).all() and np.allclose(o["change"][2:], t["change"][2:]) and "multi_stream" not in o, log[-400:])
+        # a partner whose settings changed since: this set goes on, only the comparison waits
+        kept = json.loads((old / "set.json").read_text())
+        box_set("--boxes", "3", "--pair", str(old), folder=TMP / "old pair", base=("--ps-dtfe", str(PS)))
+        for change, why in (({"pm_steps": 20}, "the two sets differ in more than their universe: old has pm_steps 20, not 12"), ({"grid": None}, "the settings of the set in ")):
+            (old / "set.json").write_text(json.dumps({k: v for k, v in {**kept, **change}.items() if v is not None}))
+            rc, log = box_set("--boxes", "3", folder=TMP / "old pair", base=("--ps-dtfe", str(PS)))
+            check(f"a partner that changed later ({next(iter(change))}): said, and the set goes on", rc == 0 and "not compared with old: " + why in log and "3 pairs" not in log, log[-400:])
+            rc, log = box_set("--boxes", "3", "--pair", str(old), folder=TMP / "old pair", base=("--ps-dtfe", str(PS)))
+            check("  refused when it is given with --pair", rc != 0 and why in log, log[-400:])
+        (old / "set.json").write_text(json.dumps(kept))
+        rc, log = box_set("--plan", folder=TMP / "bad", base=("--pair", str(old), *NODE[2:]))
+        check("  the plan says so, and what adds it", rc == 0 and "multi-stream volume: not counted in old, " in log and "--boxes 3 --multistream 6.459" in log, log[-600:])
+    else:
+        check("the pairs' tables", False, log[-400:])
+
     # ---- the figures ----
+    p = subprocess.run([sys.executable, str(REPO / "python/plot/plot_box_set.py"), "--set", str(PAIR), "--out", str(TMP / "fig-pair")],
+                       capture_output=True, text=True, env={**os.environ, "LAMINA_BIN": str(LAMINA)})
+    png = {f.stem for f in (TMP / "fig-pair").glob("*.png")}
+    check("plot_box_set.py: what changes between the two sets, as PNG and PDF", p.returncode == 0 and png == {f.stem for f in (TMP / "fig-pair").glob("*.pdf")}
+          and {"box_set_z0.28_with_z0.00_s4_" + k for k in ("what_changes", "each_pair", "multistream_by_distance", "change_by_distance")} <= png,
+          str(sorted(png)) + p.stderr[-500:])
     p = subprocess.run([sys.executable, str(REPO / "python/plot/plot_box_set.py"), "--set", str(SET), "--out", str(TMP / "fig")],
                        capture_output=True, text=True, env={**os.environ, "LAMINA_BIN": str(LAMINA)})
     png = {f.stem for f in (TMP / "fig").glob("*.png")}
@@ -242,7 +381,7 @@ check("the settings lost and given again the same: the boxes are taken as they a
 js = json.loads((S2 / "box-1002/twin.json").read_text())
 (S2 / "box-1002/twin.json").write_text(json.dumps({**js, "cosmology": {**js["cosmology"], "w0": -0.7, "wa": 0.0}}))
 rc, log = box_set("--boxes", "2", folder=S2, base=SMALL)
-check("refused: a twin with other dark energy in a box's folder", rc != 0 and "other dark energy" in log, log[-300:])
+check("refused: a twin with other dark energy in a box's folder", rc != 0 and "another universe: w0 = -0.7, not w0 = -1" in log, log[-300:])
 (S2 / "box-1002/twin.json").write_text(json.dumps(js))
 state = {p: p.stat().st_mtime_ns for p in S2.glob("box-*/**/*") if p.is_file()}
 for text, what, args, word in (
@@ -261,5 +400,66 @@ for text, what, args, word in (
 rc, log = box_set("--boxes", "3", "--keep", "tables", folder=S2, base=SMALL)
 check("refused: a folder of someone's own with a box's name", rc != 0 and "holds other files" in log
       and (S2 / "box-1003/output/snapshot_000.hdf5").read_bytes() == b"mine", log[-300:])
+
+# ---- another matter density and sigma_8, without a partner ----
+OTHER = TMP / "other"
+for again in (False, True):
+    rc, log = box_set("--boxes", "1", *(() if again else ("--omega-m", "0.25", "--sigma-8", "0.7")), folder=OTHER, base=SMALL)
+    tw = json.loads((OTHER / "box-1001/twin.json").read_text()) if rc == 0 else {}
+    check("--omega-m, --sigma-8: " + ("kept for the next call" if again else "the boxes are lamina twin's in that universe"), rc == 0 and "universe: Omega_m = 0.25, sigma_8 = 0.7" in log
+          and tw["cosmology"]["Omega_m"] == 0.25 and tw["cosmology"]["sigma_8"] == 0.7 and tw["zstart"] != 127, log[-500:])
+
+rc, log = box_set("--pair", str(OTHER), "--no-dark-energy", "--plan", folder=TMP / "bad", base=SMALL[-6:])
+check("  a partner in that universe: only what is given differs", rc == 0 and "universe: Omega_m = 0.25, sigma_8 = 0.7, no dark energy" in log, log[-500:])
+for args, word in ((("--omega-m", "0.25"), "0 to do"), (("--omega-m", "0.26"), "other settings")):
+    rc, log = box_set("--boxes", "1", *args, folder=OTHER, base=SMALL)
+    check(f"  one of its options given again, {args[1]}: {word}", (rc == 0) == (word == "0 to do") and word in log, log[-300:])
+
+# ---- a set from before the streams were counted: the count is added, all else stays ----
+js = json.loads((OTHER / "set.json").read_text())
+(OTHER / "set.json").write_text(json.dumps({k: v for k, v in js.items() if k != "multistream_mpc"}))
+streams = OTHER / "box-1001/tables/z0.00_s5_multistream.h5"
+first = h5(streams)[0]["volume_fraction"]
+streams.unlink()
+state = {p: p.stat().st_mtime_ns for p in OTHER.glob("box-*/tables/*") if p.is_file()}
+rc, log = box_set("--boxes", "1", folder=OTHER, base=SMALL)
+check("a set without a count of its streams stays so", rc == 0 and "0 to do" in log and not streams.exists() and "multistream_mpc" not in json.loads((OTHER / "set.json").read_text()), log[-400:])
+rc, log = box_set("--boxes", "1", "--multistream", "1", folder=OTHER, base=SMALL)
+check("refused: --multistream finer than the particles, before the box is made again", rc != 0 and "--multistream takes" in log and "pm: step" not in log
+      and "multistream_mpc" not in json.loads((OTHER / "set.json").read_text()), log[-400:])
+rc, log = box_set("--boxes", "1", "--multistream", str(js["multistream_mpc"]), folder=OTHER, base=SMALL)
+check("--multistream adds it: the box is made once more, its other tables are left alone", rc == 0 and streams.exists() and np.array_equal(h5(streams)[0]["volume_fraction"], first)
+      and state.items() <= {p: p.stat().st_mtime_ns for p in OTHER.glob("box-*/tables/*")}.items() and json.loads((OTHER / "set.json").read_text())["multistream_mpc"] == js["multistream_mpc"], log[-600:])
+rc, log = box_set("--boxes", "1", "--multistream", "0", folder=OTHER, base=SMALL)
+check("  and is one of the set's settings from then on", rc != 0 and "other settings" in log and "multistream" in log, log[-400:])
+rc, log = box_set("--boxes", "1", "--multistream", "50", folder=TMP / "bad", base=SMALL)
+check("refused: --multistream too large for the box", rc != 0 and "--multistream takes" in log and not (TMP / "bad").exists(), log[-300:])
+rc, log = box_set("--boxes", "1", "--box", "-3", folder=TMP / "bad", base=[a for o, v in zip(SMALL[::2], SMALL[1::2]) if o != "--box" for a in (o, v)])
+check("  a box without a size is named as such", rc != 0 and "--box takes a size" in log, log[-300:])
+(S2 / "box-1001/tables/z0.00_s5_multistream.h5").unlink()
+state = {p: p.stat().st_mtime_ns for p in S2.glob("box-*/**/*") if p.is_file() and p.suffix != ".log"}
+rc, log = box_set("--boxes", "2", folder=S2, base=SMALL)
+check("a box that kept its files: only the count is made", rc == 0 and (S2 / "box-1001/tables/z0.00_s5_multistream.h5").exists() and "pm: step" not in log
+      and state.items() <= {p: p.stat().st_mtime_ns for p in S2.glob("box-*/**/*")}.items(), log[-500:])
+
+# ---- the set in another folder, and boxes that lack one thing ----
+MOVED = TMP / "small moved"
+S2.rename(MOVED)
+one = MOVED / "box-1001"
+want = {n: h5(one / f"tables/z0.00_s5_{n}.h5")[0] for n in ("multistream", "population")}
+for gone, why in ((["tables/z0.00_s5_multistream.h5"], "the count, in a set that moved with its grids"),
+                  (["tables/z0.00_s5_multistream.h5", "ics/complete"], "the count, with initial conditions that were stopped half way"),
+                  (["tables/z0.00_s5_voids.h5"], "the copy of the catalogue, its first place gone")):
+    if "ics/complete" in gone:
+        (one / "ics/ics.hdf5").write_bytes(b"half")
+    for f in gone:
+        (one / f).unlink()
+    if "voids" in gone[0]:
+        for f in one.glob("snapdir_099/*voids*.h5"):
+            f.unlink()
+    rc, log = box_set("--boxes", "2", folder=MOVED, base=SMALL)
+    now = {n: h5(one / f"tables/z0.00_s5_{n}.h5")[0] for n in want}
+    check("made again, and the same: " + why, rc == 0 and all((one / f).exists() for f in gone) and np.array_equal(now["multistream"]["volume_fraction"], want["multistream"]["volume_fraction"])
+          and np.array_equal(now["population"]["r_v"], want["population"]["r_v"]), log[-600:])
 
 sys.exit(summary())

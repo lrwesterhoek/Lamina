@@ -159,7 +159,7 @@ def t_smooth_mpc_env():
 # every figure script imported afresh and '--sim SIM' parsed, with what else it must be given: config's constants of the box
 # then, or why there is none
 BOX_MORE = {"plot_void_crossbox.py": ["--worker", "/x", "--smooth-mpc", "2"]}
-NO_SIM = {f"plot_{k}.py" for k in ("box_set", "explore_figure", "fold_class", "pointeval", "pointeval_panels", "pointeval_stack",
+NO_SIM = {f"plot_{k}.py" for k in ("box_set", "explore_figure", "fold_class", "multistream", "pointeval", "pointeval_panels", "pointeval_stack",
                                    "stream_velocities", "zoom")}
 BOX_DRIVER = r'''
 import argparse, contextlib, glob, io, json, os, runpy, sys

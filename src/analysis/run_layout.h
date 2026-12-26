@@ -56,10 +56,10 @@ std::string snapshot_file(const Run& r, int own);            // <folder>/output/
 std::vector<int> snapshots_there(const Run& r);              // the own numbers of the snapshot files on disk
 std::string snapdir(const Run& r, int own);                  // <folder>/snapdir_NNN
 
-// A set of boxes (lamina box-set): one box's table of a kind (population, profiles, voids) at redshift z and smoothing
-// 'sigma' (Mpc), and whether the box in 'dir' has them all
+// A set of boxes (lamina box-set): one box's table of a kind (population, profiles, voids, multistream) at redshift z and
+// smoothing 'sigma' (Mpc), and whether the box in 'dir' has them all (multistream only where the set counts streams)
 std::string box_table(const std::string& dir, double z, double sigma, const std::string& what);
-bool box_done(const std::string& dir, const std::vector<double>& redshifts, const std::vector<double>& smooth_mpc);
+bool box_done(const std::string& dir, const std::vector<double>& redshifts, const std::vector<double>& smooth_mpc, bool streams);
 
 // A run's folder while a program writes the run into it: lamina twin, zoom and box-set hold a lock on '<folder>/.running',
 // which the system lets go of however they end. Where the file system has no locks the run goes ahead without one.
