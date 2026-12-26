@@ -413,9 +413,14 @@ def fresh():
     shutil.rmtree(build() / ".lamina-tessellation-cache", ignore_errors=True)
 
 
+def nested(kind):
+    """The nested zoom of two panels, its square evaluated so with 64 per side: the steps."""
+    return [{"set": {"nested_layout": "1x2", "zoom_res": 64, f"zoom_kind_{kind}": True}}, {"set": {"view": "nested"}}, {"press": "zoom_run", "dump": True}]
+
+
 def says(**dumps):
     """What the Zoom tab's lines say of the tessellation in these dumps, and the button beside them."""
-    return [f"{name.replace('_', ' ')}: {d['server']['state']}  [{d['server']['button']}]" + (f"  answer: {d['server']['answer']}" if d["server"]["answer"] else "")
+    return [f"{name.replace('_', ' ')}: {d['server']['state']}  [{d['server']['button']}]" + (f"  answer: {d['server']['answer']}" + (f"  [{d['server']['answer_button']}]" if d["server"]["answer_button"] else "") if d["server"]["answer"] else "")
             for name, d in dumps.items()]
 
 
@@ -454,8 +459,8 @@ def t_qt_group():
     kind = lambda k, **more: {"set": {f"zoom_kind_{k}": True}, "dump": True, **more}
     drag = {"drag": [6.0, 5.0, 14.0, 13.0], "dump": True}
     a, b, c, e, out = app({"set": {"field": "density", "axis": 2, "index": 12, "zoom_res": 64}, "dump": True}, kind("point"), drag, kind("view"),
-                          {"press": "zoom_out", "dump": True})
-    assert [x["zoom"]["rows"] for x in (a, b, c, e, out)] == [False, True, True, True, False], [x["zoom"]["rows"] for x in (a, b, c, e, out)]
+                          {"press": "step_0", "dump": True})
+    assert [x["zoom"]["rows"] for x in (a, b, c, e, out)] == [False, True, True, False, False], [x["zoom"]["rows"] for x in (a, b, c, e, out)]
     assert [(x["server"]["open"], x["server"]["button"]) for x in (a, b, c)] == [(False, ""), (False, ""), (False, "Unload")], \
         [x["server"] for x in (a, b, c)]
     fresh()
@@ -465,8 +470,113 @@ def t_qt_group():
         [x["server"] for x in (a, b, c)]
     a, b = app({"dump": True}, {"click": [10, 9], "dump": True}, env=small)
     assert (a["server"]["open"], b["server"]["open"]) == (False, True), b["server"]
-    n = app({"set": {"grid_layout": "1x2", "grid_zoom": True}}, {"set": {"grid_zoom_kind": "point"}, "dump": True}, env=small)[-1]
-    words.say("a tessellation to build first", [*says(clicked=b), c["zoom"]["state"], n["grid"]["zoom_time"]])
+    n = app(*nested("point"), env=small)[-1]
+    words.say("a tessellation to build first", [*says(clicked=b), c["zoom"]["state"], n["grid"]["zoom_text"]])
+
+
+def t_qt_answer():
+    """A click or a drag that needs a tessellation to build: the line under the map has the button, the same question before
+    it, and the answer when it is ready, if the output and the slice are still those shown. With the snapshot and the
+    initial conditions not found, their own buttons."""
+    import h5py
+    d = build()
+    small = {"LAMINA_RAM_GB": "0.01"}                    # (a computer that must split it)
+    at = {"set": {"field": "density", "axis": 2, "index": 12}}
+    click, press, look = {"click": [10, 9], "dump": True}, {"press": "answer_button"}, {"sleep": 200, "dump": True}
+    build_it = ({"press": "answer_button", "no_wait": True}, {"wait_server": True, "dump": True})
+    fresh()
+    # (a window wide enough for the answer on one line in any font: its heights are compared)
+    asked, no, waits, done, closed, again, other = app(
+        {"window": [1800, 900]}, at, click, {"heavy": False}, {**press, "dump": True}, {"heavy": True}, {"press": "answer_button", "no_wait": True},
+        {"sleep": 50, "no_wait": True, "dump": True}, {"wait_server": True, "dump": True}, {"press": "streams_close", "dump": True}, click,
+        {"press": "streams_show"}, {"set": {"index": 13}, "dump": True}, env=small)
+    assert asked["server"]["answer_button"] == no["server"]["answer_button"] == "Build" and "running" not in no["server"]["phase"], no["server"]
+    assert "Build the tessellation?" in no["asked_heavy"], no.get("asked_heavy")
+    w = waits["server"]
+    assert w["phase"] == "starting" and w["answer_button"] == "Cancel" and re.search(": \\S+ Tessellation: (building|loading)", w["answer"]), w
+    a = done["server"]
+    assert a["phase"] == "running" and a["streams"] and a["streams_visible"] and not a["answer_button"], a
+    # the table: closed by its cross it stays closed, its line there; opened again it stays, empty, on another slice
+    for x in (closed, again):
+        assert x["server"]["answer"] == a["answer"] and x["server"]["streams"] == a["streams"] and not x["server"]["streams_visible"], x["server"]
+    o = other["server"]
+    assert not o["answer"] and not o["streams"] and o["streams_visible"], o
+    high = [x["void_chosen"]["canvas_height"] for x in (asked, done, closed, other)]
+    assert high[0] == high[2] > high[1] == high[3], high
+    # another slice meanwhile: the click is not answered; a region for point values is evaluated
+    fresh()
+    bad = TMP / "a file"
+    bad.write_text("")
+    _, nowhere, first, gone = app(at, {"folders": {"tessellation": str(bad / "in it")}}, click, {**press, "dump": True}, {"folders": {}}, click,
+                                  {"press": "answer_button", "no_wait": True}, {"set": {"index": 13}, "no_wait": True},
+                                  {"wait_server": True, "dump": True}, env=small)
+    fresh()
+    drag, zoomed = app(at, {"set": {"zoom_kind_point": True, "zoom_res": 64}}, {"drag": [6.0, 5.0, 14.0, 13.0], "dump": True}, *build_it, env=small)
+    assert first["server"]["answer_button"] == "Build", first["server"]
+    assert gone["server"]["phase"] == "running" and not gone["server"]["answer"] and not gone["server"]["streams"], gone["server"]
+    assert drag["server"]["answer_button"] == "Build" and not drag["map"]["zoomed"], drag["server"]
+    assert not drag["zoom"]["state"], drag["zoom"]["state"]             # (said once: under the map)
+    assert zoomed["map"]["zoomed"] and not zoomed["server"]["answer"], zoomed["server"]
+    # a click while the region waits: both are answered
+    fresh()
+    both = app(at, {"set": {"zoom_kind_point": True, "zoom_res": 64}}, {"drag": [6.0, 5.0, 14.0, 13.0]}, build_it[0], {**click, "no_wait": True},
+               build_it[1], env={**small, "LAMINA_TEST_START_DELAY_MS": "500"})[-1]
+    assert both["map"]["zoomed"] and both["server"]["answer"] == a["answer"] and both["server"]["streams"], (both["zoom"], both["server"])
+    # no snapshot, no initial conditions: chosen from the line, then answered
+    lost = TMP / "lost"
+    lost.mkdir()
+    for f in ("a_den", "a_vel", "a_streams"):
+        (lost / f"ps_output.{f}").write_bytes((d / f"ps_output.{f}").read_bytes())
+    (lost / "ps_output.gui.json").write_text(json.dumps({"estimator": "ps", "input_file": str(TMP / "nowhere.hdf5"),
+                                                         "mpc_unit": 1000.0, "box_mpc": [0, 40, 0, 40, 0, 40]}))
+    snap, ics = TMP / "line.hdf5", TMP / "line_ics.hdf5"
+    for f in (snap, ics):
+        f.write_bytes((d / f"combined_{SNAP}.hdf5").read_bytes())
+        with h5py.File(f, "r+") as h:
+            if f is ics:
+                h["PartType1/Coordinates"][...] = h["PartType1/InitialCoordinates"][...]
+            del h["PartType1/InitialCoordinates"]
+    n1, n2, n3 = app({"open": str(lost / "ps_output.a_den")}, at, click, {"snapshot": str(snap)}, look, {"ics": str(ics)},
+                     {"wait_server": True, "dump": True})
+    assert n3["server"]["streams"] == a["streams"] and n3["server"]["answer"] == a["answer"], n3["server"]
+    words.say("the line under the map and its button", says(to_build=asked, a_region=drag, no_folder=nowhere, no_snapshot=n1, no_initial_conditions=n2))
+
+
+def t_qt_void():
+    """A click inside a void's outline: the void, and the streams there when a tessellation is loaded; without one, the
+    void alone. A click outside: the streams alone."""
+    own, d = build() / f"combined_{SNAP}.hdf5", TMP / "with voids"
+    d.mkdir()
+    k2 = sum(q ** 2 for q in np.meshgrid(*[np.fft.fftfreq(N, 1 / N)] * 3, indexing="ij"))    # (a smooth density: voids of several cells)
+    k2[0, 0, 0] = 1
+    f = np.fft.ifftn(np.fft.fftn(np.random.default_rng(5).normal(size=(N,) * 3)) * k2 ** -0.6 * np.exp(-k2 / 60)).real
+    rho = np.exp(1.3 * f / f.std())
+    (rho / rho.mean()).astype(np.float32).tofile(d / "ps_output.a_den")
+    (d / "ps_output.gui.json").write_text(json.dumps({"estimator": "ps", "input_file": str(own), "mpc_unit": 1000.0, "box_mpc": [0, 40] * 3}))
+    at = ({"open": str(d / "ps_output.a_den")}, {"set": {"field": "density", "axis": 2, "index": 12}}, {"set": {"voids": True}})
+    v = app(*at, {"dump": True})[0]["voids"]["overlay"]
+    ell = [[*e[:2], e[2] + 0.5, e[3] + 0.5, np.radians(e[4]), e[5]] for e in v["ellipses"]]
+
+    def inside(x, y):
+        return [k for cx, cy, rx, ry, a, k in ell if (((x - cx) * np.cos(a) + (y - cy) * np.sin(a)) / rx) ** 2
+                + (((y - cy) * np.cos(a) - (x - cx) * np.sin(a)) / ry) ** 2 < 1]
+    cells = [(i + 0.5, j + 0.5) for i in range(2, N - 2) for j in range(2, N - 2)]
+    hit = next(c for c in cells if any(np.hypot(c[0] - e[0], c[1] - e[1]) < 0.8 and min(e[2], e[3]) > 2 for e in ell))
+    free = next(c for c in cells if not inside(*c) and all(np.hypot(c[0] - m[0], c[1] - m[1]) > 3 for m in v["marks"]))
+    alone, out, both, table = app(*at, {"click": hit, "dump": True}, {"click": free, "dump": True}, {"click": hit, "dump": True},
+                                  {"press": "streams_close", "dump": True})
+    assert alone["void_chosen"]["line"] and alone["server"]["phase"] == "stopped" and not alone["server"]["answer"], alone["server"]
+    assert not out["void_chosen"]["line"] and out["server"]["streams"], out["void_chosen"]
+    for x in (both, table):
+        assert x["void_chosen"]["line"] == alone["void_chosen"]["line"] and x["server"]["streams"], (x["void_chosen"], x["server"])
+    # Close up while a region for point values waits: the region is evaluated, and the void's step comes after it, once
+    fresh()
+    near = app(*at, {"set": {"zoom_kind_point": True, "zoom_res": 64}}, {"drag": [6.0, 5.0, 14.0, 13.0], "no_wait": True}, {"click": hit, "no_wait": True},
+               {"press": "void_close_up", "no_wait": True}, {"wait_server": True, "dump": True}, {"press": "void_close_up", "dump": True},
+               env={"LAMINA_TEST_START_DELAY_MS": "500"})
+    for x in near:
+        assert [z["values"] for z in x["zoom"]["steps"]] == ["point", None] and x["zoom"]["at"] == 2, x["zoom"]
+    return re.sub("<[^>]*>", "", both["void_chosen"]["line"])
 
 
 def t_qt_window():
@@ -493,6 +603,9 @@ def t_qt_place():
     asked = [bool(x["server"]["answer"]) for x in d]
     assert asked == [True, False, True, False, False, True, False, False], asked
     assert [bool(x["server"]["streams"]) for x in d] == asked, [x["server"] for x in d]
+    # the table opens with the first answer and stays on another slice; the grid and Unload close it
+    table = [x["server"]["streams_visible"] for x in d]
+    assert table == [True, True, True, False, False, True, True, False], table
     return d[0]["server"]["answer"]
 
 
@@ -554,7 +667,7 @@ def t_qt_killed():
     drag = [6.0, 5.0, 14.0, 13.0]
     try:
         d = app({"set": {"field": "density", "axis": 2, "index": 12, "zoom_kind_point": True, "zoom_res": 64}}, {"drag": drag, "dump": True},
-                {"save": {"path": str(mark)}}, {"sleep": 3000}, {"press": "zoom_out"}, {"drag": [2.0, 2.0, 20.0, 20.0], "dump": True})
+                {"save": {"path": str(mark)}}, {"sleep": 3000}, {"press": "step_0"}, {"drag": [2.0, 2.0, 20.0, 20.0], "dump": True})
     finally:
         t.join()
     assert kills == [0] and d[0]["map"]["zoomed"] and not d[1]["map"]["zoomed"], (kills, d[1]["zoom"])
@@ -573,13 +686,32 @@ def t_qt_cancel():
     st = gone["server"]
     assert st["phase"] == "stopped" and (first["server"]["button"], st["button"]) == ("", "Build"), st
     words.say("a tessellation cancelled by its button", says(cancelled=gone))
-    # the Zoom tab's own Cancel, while a region waits for that load
-    waits, gone = app({"set": {**sl, "zoom_kind_point": True, "zoom_res": 64}},
-                      {"drag": [6.0, 5.0, 14.0, 13.0], "no_wait": True, "dump": True}, {"press": "zoom_cancel"},
+    # the Cancel over the map, while a region waits for that load
+    waits, says_so, gone = app({"set": {**sl, "zoom_kind_point": True, "zoom_res": 64}},
+                      {"drag": [6.0, 5.0, 14.0, 13.0], "no_wait": True, "dump": True}, {"sleep": 500, "no_wait": True, "dump": True}, {"press": "zoom_cancel"},
                       {"sleep": 500, "dump": True}, env={"LAMINA_TEST_START_DELAY_MS": "20000"})
-    assert waits["server"]["phase"] == "starting" and waits["zoom"]["cancel"], (waits["server"], waits["zoom"])
-    assert gone["server"]["phase"] == "stopped" and not gone["zoom"]["cancel"], (gone["server"], gone["zoom"])
-    words.say("... by the zoom that waits for it", [*says(waits=waits, cancelled=gone), *(f"Zoom tab: {x['zoom']['state']}" for x in (waits, gone))])
+    assert waits["server"]["phase"] == "starting" and says_so["line"]["run"] and says_so["line"]["steps"] == [], (waits["server"], says_so["line"])
+    assert gone["server"]["phase"] == "stopped" and gone["line"]["run"] is None, (gone["server"], gone["line"])
+    words.say("... by the zoom that waits for it", [*says(waits=waits, cancelled=gone), f"over the map: {says_so['line']['run']}", f"Zoom tab: {gone['zoom']['state']}"])
+
+
+def t_qt_last_asked():
+    """Only the zoom asked for last: of two dragged while the tessellation loads, and where the load ends under the question
+    before an exact zoom, on the map and in the nested zoom (asked about once)."""
+    build()
+    sl, now = {"field": "density", "axis": 2, "index": 12, "zoom_kind_point": True, "zoom_res": 64}, {"no_wait": True}
+    slow = {"LAMINA_TEST_START_DELAY_MS": "1500"}
+    first, last = ({"drag": d, **now} for d in ([6.0, 5.0, 14.0, 13.0], [2.0, 2.0, 14.0, 14.0]))
+    two = app({"set": sl}, first, last, {"wait_server": True}, {"dump": True}, env=slow)[-1]
+    assert two["line"]["steps"] == ["Whole slice", "points ×2.0"], two["line"]
+    ask = ({"heavy": True, "open": 3000, **now}, {"set": {"zoom_kind_exact": True, "zoom_res": 32}, **now})
+    slow["LAMINA_FREE_GB"] = "0.001"
+    under = app({"set": sl}, first, *ask, last, {"sleep": 200, **now}, {"wait_server": True}, {"dump": True}, env=slow)[-1]
+    assert under["server"]["phase"] == "running" and under["line"]["steps"] == ["Whole slice", "exact ×2.0"], under["line"]
+    run = {"press": "zoom_run", **now}
+    squares = app({"set": {**sl, "nested_layout": "1x3"}}, {"set": {"view": "nested"}}, run, *ask, run, {"dump": True}, env=slow, every=True)
+    asked = "\n".join(x.get("asked_heavy", "") for x in squares)
+    assert asked.count("Start the zoom?") == 1 and squares[-1]["grid"]["zoom_kept"] == 2, (asked, squares[-1]["grid"])
 
 
 def t_qt_chosen():
@@ -604,20 +736,17 @@ def t_qt_chosen():
     whole = app({"dump": True})[0]
     drag = {"drag": [6.0, 5.0, 14.0, 13.0], "dump": True}
     a, b, c, e, f, g = app({"select": str(lost / "ps_output")}, {"set": {"field": "density", "axis": 2, "index": 12, "zoom_res": 32,
-                                                                       "zoom_kind_exact": True, "grid_layout": "1x2"}},
+                                                                       "zoom_kind_exact": True}},
                            drag, {"snapshot": str(snap), "dump": True}, {"ics": str(ics), "dump": True}, drag,
-                           {"set": {"grid_zoom_res": 64, "grid_zoom": True}},
-                           {"set": {"grid_zoom_kind": "exact"}, "dump": True},
-                           {"set": {"grid_zoom_kind": "view", "grid_zoom": False}, "dump": True})
+                           {"press": "step_0"}, {"set": {"index": 13}}, *nested("exact"), {"set": {"view": "map"}, "dump": True})
     assert c["server"]["ics"] == ics.name, c["server"]
     words.say("the initial conditions' row and the lines under it", [
         f"{name}: {d['server']['ics']} / {d['server']['state']} / {d['zoom']['state']}" for name, d in
         (("in the snapshot", whole), ("no snapshot known", a), ("a snapshot chosen that has none", b), ("both chosen", c))])
     assert "shown" in e["zoom"] and e["zoom"]["shown"]["exact"], e["zoom"]
     assert f["grid"]["panels"][1]["zoom_shown"] == "exact", (f["grid"]["panels"], f["grid"]["zoom_text"])
-    n = app({"select": str(lost / "ps_output")}, {"set": {"grid_layout": "1x2", "grid_zoom": True}},
-            {"set": {"grid_zoom_kind": "point"}, "dump": True})[0]
-    words.say("the figure grid's zoom by point values without a snapshot", [n["grid"]["zoom_text"], n["grid"]["zoom_time"]])
+    n = app({"select": str(lost / "ps_output")}, *nested("point"))[0]
+    words.say("the nested zoom by point values without a snapshot", n["grid"]["zoom_text"])
     # the next session has both again: another output of that snapshot too, and until the file goes
     *_, kept = app({"select": str(lost / "ps_output")}, {"snapshot": str(snap)}, {"ics": str(ics)}, {"state": True}, every=True)
     again = app({"restore": kept["state"], "dump": True})[-1]
@@ -640,22 +769,21 @@ def t_qt_rechosen():
         h["PartType1/Velocities"][...] *= 2
     sl = {"field": "velocity", "axis": 2, "index": 12, "zoom_kind_point": True, "zoom_res": 64}
     click, drag, look = {"click": [10, 9], "dump": True}, {"drag": [6.0, 5.0, 14.0, 13.0], "dump": True}, {"sleep": 300, "dump": True}
-    c1, z1, gone, z2, out, c2, z3, back = app({"set": sl}, click, drag, {"snapshot": str(fast)}, look, drag, {"press": "zoom_out", "dump": True},
-                                              click, {"snapshot": str(own)}, drag, {"ics": str(ics)}, look)
+    c1, z1, gone, z2, out, c2, whole, z3, back = app({"set": sl}, click, drag, {"snapshot": str(fast)}, look, drag, {"press": "step_0", "dump": True},
+                                                     click, {"snapshot": str(own), "dump": True}, drag, {"ics": str(ics)}, look)
     speed = [float(re.search(r"([\d.]+) km/s", c["server"]["answer"]).group(1)) for c in (c1, c2)]
     assert np.isclose(speed[1], 2 * speed[0], rtol=1e-3), (c1["server"]["answer"], c2["server"]["answer"])
     for x in (gone, back):
         s = x["server"]
         assert s["phase"] == "stopped" and not s["answer"] and not s["streams"], s
         assert "shown" not in x["zoom"] and not x["map"]["zoomed"], x["zoom"]
+    assert [x["line"]["steps"][-1] for x in (out, whole)] == ["points ×3.0", "×3.0"], (out["line"], whole["line"])
     words.say("another file chosen while a tessellation is loaded", says(another_snapshot=gone, other_initial_conditions=back))
     p1, p2, p3 = (np.array([np.nan if v is None else v for v in z["map"]["plane"]], float) for z in (z1, z2, z3))
     np.testing.assert_allclose(p2, 2 * p1, rtol=1e-4)
     np.testing.assert_array_equal(p3, p1)
-    grid = [{"set": {"grid_layout": "1x2", "grid_zoom": True, "grid_zoom_res": 64}}, {"set": {"grid_zoom_kind": "point"}, "dump": True},
-            {"snapshot": str(fast)}, {"sleep": 3000, "dump": True}]
-    a, b = app({"set": sl}, *grid)
-    assert (a["grid"]["zoom_kept"], b["grid"]["zoom_kept"]) == (1, 2), (a["grid"]["zoom_text"], b["grid"]["zoom_text"])
+    a, b, c = app({"set": sl}, *nested("point"), {"snapshot": str(fast)}, {"sleep": 300, "dump": True}, {"press": "zoom_run", "dump": True})
+    assert [x["grid"]["panels"][1]["zoom_shown"] for x in (a, b, c)] == ["point", "magnified", "point"], [x["grid"]["panels"] for x in (a, b, c)]
     return f"|v| = {speed[0]:.0f}, then {speed[1]:.0f} km/s"
 
 
@@ -686,7 +814,7 @@ def t_qt_zoom_steps():
     drag = {"drag": [4.0, 4.0, 20.0, 20.0], "dump": True}
     first, on, fast, back, slab, left, stays = app(
         {"set": sl}, drag, {"set": {"index": 13}, "dump": True}, *({"set": {"index": k}, "no_wait": True} for k in (14, 15, 16)), {"dump": True},
-        {"set": {"index": 12}, "dump": True}, {"set": {"thickness": 3}, "dump": True}, {"press": "zoom_out", "dump": True},
+        {"set": {"index": 12}, "dump": True}, {"set": {"thickness": 3}, "dump": True}, {"press": "step_0", "dump": True},
         {"set": {"index": 13}, "dump": True})
     there = app({"set": {**sl, "index": 13}}, drag)[-1]
     s0, s1, s2 = (x["zoom"]["shown"] for x in (first, on, fast))
@@ -698,35 +826,38 @@ def t_qt_zoom_steps():
     assert slab["zoom"]["shown"]["thickness"] == 3 and slab["map"]["zoomed"], slab["zoom"]
     for x in (left, stays):
         assert "shown" not in x["zoom"] and x["view"] == [0, 0, 1, 1], (x["zoom"], x["view"])
-    for button in ("zoom_back", "zoom_out"):        # left while its values are on their way
-        d = app({"set": {**sl, "zoom_res": 1000}}, {"drag": [4.0, 4.0, 20.0, 20.0]}, {"set": {"index": 13}, "no_wait": True},
-                {"sleep": 1000, "no_wait": True}, {"press": button, "no_wait": True}, {"set": {"index": 14}, "no_wait": True},
-                {"sleep": 1000}, {"dump": True})[-1]
-        assert "shown" not in d["zoom"] and d["view"] == [0, 0, 1, 1] and not d["zoom"]["state"], (d["zoom"], d["view"])
+    # left while its values are on their way
+    d = app({"set": {**sl, "zoom_res": 1000}}, {"drag": [4.0, 4.0, 20.0, 20.0]}, {"set": {"index": 13}, "no_wait": True},
+            {"sleep": 1000, "no_wait": True}, {"press": "step_0", "no_wait": True}, {"set": {"index": 14}, "no_wait": True},
+            {"sleep": 1000}, {"dump": True})[-1]
+    assert "shown" not in d["zoom"] and d["view"] == [0, 0, 1, 1] and not d["zoom"]["state"], (d["zoom"], d["view"])
 
 
 def t_qt_zoom_memory():
-    """The zooms kept for Back and for a second look stay under the memory allowed: the first levels go, the last stay."""
+    """The zooms kept for their steps and for a second look stay under the memory allowed: the values of the first steps go
+    (these are then magnified), the last ones' stay."""
     build()
     drag = {"drag": [8.0, 8.0, 56.0, 56.0]}
     deep = [{"set": {"field": "density", "axis": 2, "index": 12, "zoom_kind_point": True, "zoom_res": 64}},
-            {"drag": [4.0, 4.0, 20.0, 20.0]}, drag, drag, {**drag, "dump": True}, {"press": "zoom_back", "dump": True},
-            {"press": "zoom_back", "dump": True}]
+            {"drag": [4.0, 4.0, 20.0, 20.0]}, drag, drag, {**drag, "dump": True}, {"press": "step_3", "dump": True},
+            {"press": "step_2", "dump": True}]
     one = 64 * 64 * 22 * 8 / 1e9                   # (a zoom of 64 x 64: at most 22 values a pixel)
-    for gb, levels in (("1", [3, 2, 1]), (str(2.5 * one), [1, 0, 0])):
+    for gb, gone in (("1", 0), (str(2.5 * one), 2)):
         d = app(*deep, env={"LAMINA_ZOOM_KEEP_GB": gb})
-        assert [x["zoom"]["back_levels"] for x in d] == levels, (gb, [x["zoom"] for x in d])
-    assert d[1]["zoom"]["shown"]["depth"] == 3 and "shown" not in d[2]["zoom"], (d[1]["zoom"], d[2]["zoom"])
+        kept = [None] * gone + ["point"] * (4 - gone)
+        assert [[s["values"] for s in x["zoom"]["steps"]] for x in d] == [kept] * 3, (gb, [x["zoom"] for x in d])
+        assert [x["zoom"]["at"] for x in d] == [4, 3, 2] and ["shown" in x["zoom"] for x in d] == [True, True, not gone], (gb, [x["zoom"] for x in d])
+    assert d[2]["line"]["steps"][3].startswith("points ×") and d[2]["line"]["steps"][2].startswith("×") and d[2]["view"] != [0, 0, 1, 1] and not d[2]["map"]["zoomed"], (d[2]["line"], d[2]["view"])
 
 
 def t_qt_zoom_let_go():
     """A heavy job, or macOS short of memory, takes the zooms kept for a second look and the nested zoom's squares not shown;
-    critical, the levels of Back but the last too. The map's zooms and the squares have one limit together."""
+    critical, the steps' but the last two too. The map's zooms and the squares have one limit together."""
     build()
     drag = {"drag": [8.0, 8.0, 56.0, 56.0]}
     first = [{"set": {"field": "density", "axis": 2, "index": 12, "zoom_kind_point": True, "zoom_res": 64}},
              {"drag": [4.0, 4.0, 20.0, 20.0]}]
-    square = [{"set": {"grid_layout": "1x2", "grid_zoom": True, "grid_zoom_res": 64}}, {"set": {"grid_zoom_kind": "point"}, "dump": True}]
+    square = [{"set": {"index": 13}}, *nested("point")]
 
     def freed(*st, env=None):
         need()
@@ -738,40 +869,37 @@ def t_qt_zoom_let_go():
         out = json.loads(p.stdout)
         return [e["freed"] for e in out if "freed" in e], [e for e in out if "outputs" in e]
 
-    # the grids' own caches first (a second 'warn' frees nothing of them), then one zoom kept and left
+    # the grids' own caches first (a second 'warn' frees nothing of them), then one zoom kept that is no step any more
     calm = [{"memory": "critical"}, {"memory": "warn"}]
     for kind in ("job:grids", "warn", "critical"):
-        f, _ = freed({"press": "zoom_out"}, *calm[:1], {"set": {"zoom_res": 128}}, {"drag": [4.0, 4.0, 20.0, 20.0]}, {"press": "zoom_out"},
+        f, _ = freed({"press": "step_0"}, *calm[:1], {"set": {"zoom_res": 128}}, {"drag": [4.0, 4.0, 20.0, 20.0]}, {"press": "step_0"},
                      {"memory": kind}, {"memory": kind})
         assert f[1] - f[2] >= 128 * 128 * 8 * 4, (kind, f)
-    f, d = freed(drag, drag, drag, {"memory": "critical", "dump": True})
-    assert d[0]["zoom"]["back_levels"] == 1 and d[0]["zoom"]["shown"]["depth"] == 4, d[0]["zoom"]
-    f, d = freed(drag, {"memory": "job:grids", "dump": True})
-    assert d[0]["zoom"]["back_levels"] == 1 and d[0]["zoom"]["shown"]["depth"] == 2, d[0]["zoom"]
-    _, d = freed({"press": "zoom_out"}, *square, {"memory": "job:grids", "dump": True}, {"set": {"grid_toggle": False}}, {"memory": "job:grids", "dump": True})
+    for st, kept in (((drag, drag, drag, {"memory": "critical", "dump": True}), [None, None, "point", "point"]),
+                     ((drag, {"memory": "job:grids", "dump": True}), ["point", "point"])):
+        f, d = freed(*st)
+        assert [s["values"] for s in d[0]["zoom"]["steps"]] == kept and d[0]["zoom"]["at"] == len(kept) and "shown" in d[0]["zoom"], d[0]["zoom"]
+    _, d = freed({"press": "step_0"}, *square, {"memory": "job:grids", "dump": True}, {"set": {"view": "map"}}, {"memory": "job:grids", "dump": True})
     assert [x["grid"]["zoom_kept"] for x in d] == [1, 1, 0], [x["grid"] for x in d]
     one = 64 * 64 * 22 * 8 / 1e9
-    _, d = freed({"press": "zoom_out"}, *square, {"set": {"grid_toggle": False}}, drag, {"drag": [4.0, 4.0, 20.0, 20.0], "dump": True},
+    _, d = freed({"press": "step_0"}, *square, {"set": {"view": "map"}}, drag, {"drag": [4.0, 4.0, 20.0, 20.0], "dump": True},
                  env={"LAMINA_ZOOM_KEEP_GB": str(1.5 * one)})
     assert [x["grid"]["zoom_kept"] for x in d] == [1, 0], [x["grid"] for x in d]
 
 
 def t_qt_grid_point():
-    """The figure grid's nested zoom with point values: the squares load the tessellation as a drag does, the second
+    """The nested zoom with point values: Evaluate loads the tessellation as a drag on the map does, the second
     panel of 1 x 2 the middle third at one point per pixel on the panel's plane: the plane of lamina explore server."""
     build()
     bundle = TMP / "gbundle"
     shutil.rmtree(bundle, ignore_errors=True)
     bundle.mkdir()
-    d = app({"set": {"field": "density", "axis": 2, "index": 12}}, {"set": {"grid_layout": "1x2"}},
-            {"set": {"grid_zoom": True}}, {"set": {"grid_zoom_res": 64}}, {"set": {"grid_zoom_kind": "point"}},
-            {"dump": True}, {"save_bundle": {"dir": str(bundle)}})
+    d = app({"set": {"field": "density", "axis": 2, "index": 12}}, *nested("point"), {"save_bundle": {"dir": str(bundle)}})
     g = d[-1]["grid"]
     p1 = g["panels"][1]
     assert p1["zoom_shown"] == "point" and (p1["n0"], p1["n1"]) == (64, 64), (p1, g["zoom_text"])
     assert d[-1]["server"]["phase"] == "running", g["zoom_text"]
-    words.say("the figure grid's zoom by point values", g["zoom_text"])
-    assert g["zoom_time"] == "", g["zoom_time"]
+    words.say("the nested zoom by point values", [g["zoom_text"], d[-1]["zoom"]["evaluate"]])
     o = outputs()["ps_output"]
     lo, ln = [float(v) for v in o.lo], [float(v) for v in o.length]
     u0, u1, v0, v1 = p1["region"]
@@ -970,18 +1098,22 @@ check("point zoom: a slab across the face of a periodic box", t_point_slab_face)
 words.check("the Qt tab: Point values load the tessellation, the same plane, a click's streams, Unload", t_qt, windows=None)
 words.check("the Qt tab: the Tessellation group opens where it must be built first; the zoom's rows", t_qt_group, windows=None)
 check("the Qt tab: the streams under the map go with their slice and output", t_qt_place)
+words.check("the Qt tab: a click or a region that needs a tessellation: the button under the map, then the answer; the table of streams", t_qt_answer,
+            windows=None)
+check("the Qt tab: a click in a void: the void and the streams", t_qt_void)
 words.check("the Qt tab: one tessellation in memory at a time, none after a failed load", t_qt_swap, windows=None)
 words.check("the Qt tab: a zoom after the tessellation's program was ended from outside says so", t_qt_killed, windows=None)
 words.check("the Qt tab: Cancel while the tessellation builds says cancelled, not failed", t_qt_cancel, windows=None)
+check("the Qt tab: the zoom asked for last is the one that runs: after a load, under the question before a long one", t_qt_last_asked)
 check("the Qt tab: a point zoom's window on another slice: evaluated there once the stepping has stopped", t_qt_zoom_steps)
 words.check("the Qt tab: a snapshot and initial conditions chosen by hand, in the exact zoom and the nested zoom too", t_qt_chosen, windows=None)
 words.check("the Qt tab: another file chosen while a tessellation is loaded: nothing answers from the first", t_qt_rechosen, windows=None)
 words.check("the Qt tab: the cells and the smoothing of a point zoom, a click and a run on curved cells", t_qt_other_cells)
 check("the Qt tab: the voids' smoothed density shown from a zoom, magnified on its window", t_qt_smoothed_density)
 check("the Qt tab: a click right after Unload gets its answer", t_qt_unload_click)
-check("the Qt tab: deep zooms stay under the memory allowed, Back through those kept", t_qt_zoom_memory)
+check("the Qt tab: deep zooms stay under the memory allowed, a step whose values went magnified", t_qt_zoom_memory)
 check("the Qt tab: a job or short memory takes the zooms not shown, one limit with the nested zoom's", t_qt_zoom_let_go)
-words.check("the Qt tab: the figure grid's nested zoom by point values (the tessellation loaded for it)", t_qt_grid_point, windows=None)
+words.check("the Qt tab: the nested zoom by point values (the tessellation loaded for it)", t_qt_grid_point, windows=None)
 words.check("a run keeps its tessellation where the app's server looks (disk guard, kept already)", t_keep_tessellation, windows=None)
 words.check("lamina run ps: the run keeps its partitions itself, the keep step only checks them", t_run_keeps_it, windows=None)
 raise SystemExit(summary())

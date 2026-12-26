@@ -15,6 +15,7 @@
 
 #include "../analysis/jobqueue.h"
 #include "../analysis/jobrun.h"
+#include "check_list.h"
 
 class QCheckBox;
 class QFrame;
@@ -57,18 +58,18 @@ public:
 
     bool start(JobToRun job, QueuedPtr qjob = nullptr);   // false when a job is running or it has no steps
     void stop();
+    void stop_shown();                                    // the Stop button and its key: a memory check first, else the job
     void stop_now();                                      // stop, and wait until every process of the job has ended
     const std::string& job_title() const { return title_; }
     bool stopping() const { return run_ && run_->stopping(); }
     std::string time_left() const { return run_ ? run_->time_left() : ""; }
     JobToRun job_to_run(const jobqueue::Built& b) const;  // a job's steps and what the panel shows of it
-    const std::string& job_kind() const { return last_job_.kind; }   // the last job started (the banner's actions)
     const JobToRun& last_job() const { return last_job_; }            // ... its kind and settings (no steps)
     // 'running' or 'waiting' (in the queue): a simulation job (sim_jobs.h) on this run's folder; '' neither
     std::string going(const std::string& run_folder) const;
-    // what to do with a finished run, in the banner's place until it is dismissed or another job starts
-    void show_next(const QString& text, const std::vector<std::pair<QString, std::function<void()>>>& steps);
-    void show_failure(const QString& text);               // what went wrong, there too
+    using Buttons = std::vector<std::pair<QString, std::function<void()>>>;
+    void show_next(const QString& text, const Buttons& steps);     // what to do with a finished job, until it is dismissed or another starts
+    void show_failure(const QString& text);               // what went wrong, in the box of the failed jobs, until it is closed
 
     // ---- the queue (the Queue tab): jobs frozen as queued, run one after the other, at once unless it is paused
     void enqueue(const jobqueue::Built& b);
@@ -97,14 +98,16 @@ public:
     QTabWidget* results() const { return results_; }
     QPlainTextEdit* log() const { return log_; }
     void show_log();
+    void copy_log();
     QLabel* status() const { return status_; }
     QString status_text() const;                                      // (without its link)
     QLabel* snap_label() const { return snap_label_; }
     QProgressBar* bar() const { return bar_; }
     QLabel* clock() const { return clock_; }
-    QFrame* banner() const { return banner_; }
-    QLabel* banner_text() const { return banner_text_; }
-    QListWidget* checks() const { return checks_; }
+    // the text of the red box of the failed jobs, and of the green one with what to do next ('' while it is not there)
+    QString failure_text() const { return text_of(failure_); }
+    QString next_text() const { return text_of(next_); }
+    CheckList* checks() const { return checks_; }
     QLabel* estimate() const { return estimate_; }
     QPushButton* run_button() const { return run_btn_; }
     QPushButton* queue_button() const { return queue_btn_; }
@@ -119,10 +122,11 @@ public:
     std::function<void()> on_run;                                    // the Run button
     std::function<void()> on_enqueue;                                // Add to queue
     std::function<void()> on_check_memory;                           // Check memory
+    std::function<bool()> on_stop_check;                             // Stop, first: true when a memory check was ended
     std::function<void()> on_copy_commands, on_export;               // the command box's Copy and Export...
     std::function<void(bool)> on_show_commands;                      // ... and Hide
     std::function<void(const jobrun::Finish&)> on_finished;          // after a job's last step
-    std::function<void(const std::string&)> on_banner_action;        // a banner button: its action key
+    std::function<void(const std::string& kind, const std::string& action)> on_banner_action;    // the red box's button: of a job of that kind
     std::function<void(const std::string&)> on_message;              // for the status bar
     std::function<void()> on_state;                                  // a job started or ended (the buttons)
     std::function<void()> on_progress;                               // the running job's texts changed
@@ -137,7 +141,14 @@ private:
     void finish_job();
     void apply();
     void show_banner(const std::vector<runlog::Diagnosis>& ds);
-    void fill_banner(const QString& text, const std::vector<std::pair<QString, std::function<void()>>>& buttons, bool failure);
+    struct Banner {
+        QFrame* frame;
+        QLabel* text;
+        QHBoxLayout* buttons;
+    };
+    void fill_banner(const Banner& b, const QString& text, const Buttons& buttons, const std::function<void()>& on_close = {});
+    void fill_failures();
+    QString text_of(const Banner& b) const;
     void notify(const std::string& title, const std::string& text);
     QLayout* build_log_buttons();
     QWidget* build_queue_tab();
@@ -162,17 +173,23 @@ private:
     QTextCursor job_log_;                  // where the last job's part of the log starts
     QProcess* proc_ = nullptr;
     std::string last_log_path_;
-    QListWidget* checks_;
+    CheckList* checks_;
     QWidget* cmd_box_;
     QLabel* cmd_title_;
     QPlainTextEdit* cmd_view_;
     QPushButton* export_btn_;
     QToolButton* open_log_;
-    QLabel *estimate_, *status_, *snap_label_, *clock_, *banner_text_, *find_count_;
+    QLabel *estimate_, *status_, *snap_label_, *clock_, *find_count_;
     QPushButton *run_btn_, *queue_btn_, *mem_btn_, *stop_btn_;
     QProgressBar* bar_;
-    QFrame* banner_;
-    QHBoxLayout* banner_buttons_;
+    Banner failure_, next_;
+    struct Failure {
+        std::string title, kind;
+        QString text;
+        std::vector<std::string> actions;
+        bool earlier = false;              // another job has started since
+    };
+    std::vector<Failure> failed_;          // what the red box says, the newest first
     QTabWidget* results_;
     QWidget* log_page_;
     QPlainTextEdit* log_;

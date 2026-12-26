@@ -15,6 +15,7 @@
 #include <utility>
 #include <vector>
 
+#include "../split_log.h"
 #include "jobs.h"
 #include "runlog.h"
 
@@ -120,6 +121,7 @@ private:
     void simulation_progress(const std::string& line);
     void sum_counts();
     void close_tee(std::optional<int64_t> code);
+    void find_driver_log();
     std::optional<double> job_left(double t) const;
     std::string left_text(double t) const;       // '~13 min left (done ~15:20)', 'this snapshot ~2 min left', '' while unknown
     void set_step_left(std::optional<double> seconds = std::nullopt);
@@ -138,7 +140,8 @@ private:
     int64_t box_ = 0, boxes_ = 0;                // of a set of boxes
     int64_t snaps_started_ = 0, snaps_ok_ = 0, dl_files_ = 0, dl_bytes_ = 0, problems_ = 0;
     std::FILE* tee_ = nullptr;
-    std::string tee_path_, last_log_path_;
+    splitLog::Reader logs_;
+    std::string tee_path_, last_log_path_, driver_root_;     // driver_root_: the output that the step's own driver makes
     std::optional<double> job_t0_;
     std::optional<std::pair<double, double>> step_eta_;      // the step's own time left, and when it said so
     std::vector<double> snap_t0s_;

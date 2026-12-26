@@ -620,6 +620,9 @@ void run_exact(const ExactPlan& plan, ExactRun& run, const std::function<void(co
     if (run.cancel) throw std::runtime_error(kCancelled);
     if (rc == -SIGKILL) throw std::runtime_error(fs::path(plan.cmd[0]).filename().generic_string() + " was " + kKilled);
     if (rc != 0) {
+        for (const auto& line : tail)
+            if (line.find("std::bad_alloc") != std::string::npos || line.find("annot allocate memory") != std::string::npos)
+                throw std::runtime_error("Out of memory: zoom a smaller region");
         std::string last;
         for (size_t i = tail.size() > 3 ? tail.size() - 3 : 0; i < tail.size(); i++) last += (last.empty() ? "" : " | ") + tail[i];
         throw std::runtime_error(fs::path(plan.cmd[0]).filename().generic_string() + " failed (exit code " + std::to_string(rc) + "): " + last);

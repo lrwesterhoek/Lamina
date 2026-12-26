@@ -232,7 +232,10 @@ struct PSFxState
         if ( massScale > 0.f ) line << "2^" << std::ilogb( massScale ); else line << "float";
         for (int g = 0; g < PS_FX_N; ++g)
             if ( g != PS_FX_DW && scale[g] > 0.f ) line << ", [" << g << "] 2^" << std::ilogb( scale[g] );
-        std::fprintf( stderr, "%s\n", line.str().c_str() );
+        if ( userOptions.verboseLevel == MESSAGE::bothLogs )
+            MESSAGE::Message( userOptions.verboseLevel ) << line.str() + "\n" << MESSAGE::Flush;
+        else
+            std::fprintf( stderr, "%s\n", line.str().c_str() );
     }
 };
 

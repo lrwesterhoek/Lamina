@@ -9,6 +9,7 @@
 #include "../memory_budget.h"
 #include "bricks.h"
 #include "fieldset.h"
+#include "h5util.h"
 #include "jobs_detail.h"
 #include "util.h"
 
@@ -52,6 +53,26 @@ std::vector<Step> plan_steps(const JobSpec& s, Step check) {
     files.argv.insert(files.argv.end(), run.begin(), run.end());
     check.argv.push_back("--auto-tune-plan");
     return {check, files};
+}
+
+std::vector<Step> plan_box_steps(RunSpec like, int64_t n, double box_mpc, const std::string& folder) {
+    like.data_root = folder, like.sim = "box", like.snapshots = {kBoxSnap};
+    const std::string snap = "snapdir_" + detail::snap3(kBoxSnap);
+    std::filesystem::create_directories(std::filesystem::path(like.sim_path()) / snap);
+    const uint64_t count = uint64_t(n) * uint64_t(n) * uint64_t(n);
+    const std::vector<uint32_t> low = {0, uint32_t(count), 0, 0, 0, 0}, high = {0, uint32_t(count >> 32), 0, 0, 0, 0};
+    for (const std::string& name : {snap + "/combined_" + detail::snap3(kBoxSnap) + ".hdf5", std::string("combined_ics.hdf5")}) {
+        const h5::Id f = h5::create_file(like.sim_path() + "/" + name), head = h5::create_group(f, "Header");
+        h5::set_attr_u32(head, "NumPart_ThisFile", low, {6});
+        h5::set_attr_u32(head, "NumPart_Total", low, {6});
+        h5::set_attr_u32(head, "NumPart_Total_HighWord", high, {6});
+        h5::set_attr_f64(head, "MassTable", {0, 1, 0, 0, 0, 0}, {6});
+        h5::set_attr_i64(head, "NumFilesPerSnapshot", 1);
+        for (const auto& [key, v] : std::initializer_list<std::pair<const char*, double>>{{"BoxSize", box_mpc * 1000}, {"Time", 1}, {"Redshift", 0},
+                                                                                         {"Omega0", 0.3}, {"OmegaLambda", 0.7}, {"HubbleParam", 0.7}})
+            h5::set_attr_f64(head, key, v);
+    }
+    return plan_steps(like, like.check_step());
 }
 
 json::object plan_answer(const std::string& output, int64_t snap) {

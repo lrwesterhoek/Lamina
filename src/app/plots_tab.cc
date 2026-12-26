@@ -1,7 +1,11 @@
 // The Plots tab: the figure sets with their options, the rows they share, and the job they make (jobs::PlotSpec).
 #include <cmath>
 #include <cstdlib>
+#include <functional>
+#include <optional>
 #include <set>
+#include <tuple>
+#include <utility>
 
 #include <QCheckBox>
 #include <QComboBox>
@@ -10,6 +14,7 @@
 #include <QFileDialog>
 #include <QFont>
 #include <QGroupBox>
+#include <QKeyEvent>
 #include <QLabel>
 #include <QLineEdit>
 #include <QListWidget>
@@ -20,12 +25,14 @@
 #include <QVBoxLayout>
 
 #include "../analysis/explore_data.h"
+#include "../analysis/jobqueue.h"
 #include "../analysis/jobs_detail.h"
 #include "../analysis/machine.h"
 #include "../analysis/run_layout.h"
 #include "../analysis/util.h"
 #include "folders.h"
 #include "job_tabs.h"
+#include "run_panel.h"
 #include "widgets.h"
 #include "wrap_row.h"
 
@@ -49,6 +56,56 @@ std::string text_of(const QLineEdit* e) { return ss(e->text().trimmed()); }
 class LengthBox : public QDoubleSpinBox {
 public:
     QString textFromValue(double v) const override { return QString::number(v, 'g', 6); }
+};
+
+// an output prefix: the usual grids (nothing in the box), one of those there are, or one typed in
+QComboBox* prefix_box(const QString& usual, QObject* of, const std::function<void()>& changed) {
+    auto* c = new QComboBox;
+    c->setEditable(true);
+    c->setInsertPolicy(QComboBox::NoInsert);
+    c->setCompleter(nullptr);
+    c->addItem(usual, QString(""));
+    c->lineEdit()->setPlaceholderText(usual);
+    c->clearEditText();
+    QObject::connect(c, &QComboBox::activated, of, [c, changed](int i) {
+        if (i == 0) c->clearEditText();
+        changed();
+    });
+    QObject::connect(c->lineEdit(), &QLineEdit::editingFinished, of, changed);
+    return c;
+}
+std::string prefix_of(const QComboBox* c) {
+    const QString text = c->currentText().trimmed();
+    return text == c->itemText(0) ? "" : ss(text);
+}
+void set_prefix(QComboBox* c, const std::string& prefix) {
+    const QSignalBlocker quiet(c);
+    c->setCurrentIndex(prefix.empty() ? 0 : c->findText(qs(prefix)));
+    c->setEditText(qs(prefix));
+}
+void fill_prefixes(QComboBox* c, const std::vector<std::string>& there) {
+    const std::string now = prefix_of(c);
+    const QSignalBlocker quiet(c);
+    while (c->count() > 1) c->removeItem(1);
+    for (const auto& p : there) c->addItem(qs(p), qs(p));
+    set_prefix(c, now);
+}
+
+constexpr int kGroupRole = Qt::UserRole + 1;      // a heading's group
+
+// a list whose headings the keys fold too: Left and Right, and the ones that tick a set
+class FoldList : public QListWidget {
+public:
+    std::function<void(QListWidgetItem*, std::optional<bool>)> fold;      // (open, shut or the other way)
+
+protected:
+    void keyPressEvent(QKeyEvent* e) override {
+        QListWidgetItem* it = currentItem();
+        const bool head = it && !it->data(kGroupRole).toString().isEmpty();
+        if (const int k = e->key(); head && (k == Qt::Key_Left || k == Qt::Key_Right)) fold(it, k == Qt::Key_Right);
+        else if (head && (k == Qt::Key_Space || k == Qt::Key_Return || k == Qt::Key_Enter)) fold(it, std::nullopt);
+        else QListWidget::keyPressEvent(e);
+    }
 };
 
 // the folders of a data folder's runs: itself a level or two below it
@@ -80,8 +137,10 @@ QWidget* JobTabs::build_plots_tab() {
     auto* col = new QVBoxLayout;
     auto* g = new QGroupBox("Figure sets");
     auto* v = new QVBoxLayout(g);
-    fig_list_ = new QListWidget;
+    auto* list = new FoldList;
+    fig_list_ = list;
     fig_list_->setObjectName("figure_sets");
+    fig_list_->setTextElideMode(Qt::ElideRight);
     const auto& table = jobs::figure_table();
     std::string group;
     for (const auto& fs : table.sets) {
@@ -89,6 +148,7 @@ QWidget* JobTabs::build_plots_tab() {
         if (fs.group != group) {
             auto* head = new QListWidgetItem(qs(group = fs.group));
             head->setFlags(Qt::ItemIsEnabled);
+            head->setData(kGroupRole, head->text());
             QFont bold = head->font();
             bold.setBold(true);
             head->setFont(bold);
@@ -100,18 +160,29 @@ QWidget* JobTabs::build_plots_tab() {
         it->setCheckState(Qt::Unchecked);
         fig_list_->addItem(it);
     }
-    fit_rows(fig_list_, 3, 40);              // (every set at once: no list scrolling inside the page)
-    connect(fig_list_, &QListWidget::itemChanged, this, [this](QListWidgetItem*) { changed(); });
+    connect(fig_list_, &QListWidget::itemChanged, this, [this](QListWidgetItem* it) {
+        if (!loading_ && it->checkState() == Qt::Checked) fig_list_->setCurrentItem(it);
+        changed();
+    });
+    list->fold = [this](QListWidgetItem* it, std::optional<bool> open) {
+        if (const std::string of = ss(it->data(kGroupRole).toString()); !of.empty()) open_figure_group(of, open.value_or(!fig_open_[of]), true);
+    };
+    connect(fig_list_, &QListWidget::itemClicked, this, [list](QListWidgetItem* it) { list->fold(it, std::nullopt); });
     v->addWidget(fig_list_);
+    col->addWidget(g);
+    auto* of_set = new QGroupBox;            // (its title: the chosen set's)
+    of_set->setObjectName("figure_options");
+    v = new QVBoxLayout(of_set);
+    flush(v);
     fig_stack_ = new PageStack;            // (the chosen set's options only: no empty room under a short page)
     for (const auto& fs : table.sets) fig_stack_->addWidget(figure_page(fs));
-    connect(fig_list_, &QListWidget::currentItemChanged, fig_stack_, [this](QListWidgetItem* it) {
+    connect(fig_list_, &QListWidget::currentItemChanged, fig_stack_, [this, of_set](QListWidgetItem* it) {
         const auto& sets = jobs::figure_table().sets;
         for (size_t k = 0; it && k < sets.size(); k++)
-            if (it->data(Qt::UserRole).toString() == qs(sets[k].key)) fig_stack_->setCurrentIndex(int(k));
+            if (it->data(Qt::UserRole).toString() == qs(sets[k].key)) fig_stack_->setCurrentIndex(int(k)), of_set->setTitle(qs(sets[k].title));
     });
     v->addWidget(fig_stack_);
-    col->addWidget(g);
+    col->addWidget(of_set);
 
     pl_box_ = new QGroupBox("Shared options");
     auto* f = new FormLayout(pl_box_);
@@ -121,26 +192,28 @@ QWidget* JobTabs::build_plots_tab() {
         pl_method_->addItem(label, QString(key));
     connect(pl_method_, &QComboBox::currentIndexChanged, this, [this](int) { changed(); });
     f->addRow("Estimator", pl_method_);
-    pl_prefix_ = new QLineEdit;
-    pl_prefix_->setPlaceholderText("the usual grids");
-    connect(pl_prefix_, &QLineEdit::editingFinished, this, [this] { changed(); });
+    pl_prefix_ = prefix_box("the usual grids", this, [this] { changed(); });
+    pl_prefix_->lineEdit()->setObjectName("plots_prefix");
     f->addRow("Output prefix", pl_prefix_);
-    pl_smooth_ = new LengthBox;
-    pl_smooth_->setDecimals(4);
-    pl_smooth_->setRange(0.0, 1000.0);
-    pl_smooth_->setSingleStep(0.5);
-    pl_smooth_->setSuffix(" Mpc");
-    pl_smooth_->setSpecialValueText("automatic");
-    pl_smooth_->setToolTip("Automatic: none for maps, 10 cells of a 512³ grid for voids");
-    connect(pl_smooth_, &QDoubleSpinBox::valueChanged, this, [this](double) { changed(); });
-    pl_cells_ = note();
     pl_smooth_row_ = new WrapRow;
-    pl_smooth_row_->addWidget(pl_smooth_);
-    pl_smooth_row_->addWidget(pl_cells_);
+    auto length = [this](const char* name, const char* zero) {
+        SmoothBox s{new QLabel(name), new LengthBox, note()};
+        s.box->setDecimals(4);
+        s.box->setRange(0.0, 1000.0);
+        s.box->setSingleStep(0.5);
+        s.box->setSuffix(" Mpc");
+        s.box->setSpecialValueText(zero);
+        connect(s.box, &QDoubleSpinBox::valueChanged, this, [this](double) { changed(); });
+        for (QWidget* w : std::initializer_list<QWidget*>{s.label, s.box}) pl_smooth_row_->addWidget(w), pl_smooth_row_->join();
+        pl_smooth_row_->addWidget(s.cells);
+        return s;
+    };
+    pl_smooth_maps_ = length("maps", "none");
+    pl_smooth_ = length("voids", "automatic");
     f->addRow("Smoothing", pl_smooth_row_);
-    auto number = [this](const char* name, QSpinBox*& box, QLabel*& lab, int top) {
+    auto number = [this](const char* name, QSpinBox*& box, QLabel*& lab, int least) {
         box = new QSpinBox;
-        box->setRange(0, top);
+        box->setRange(least, 1000000);
         connect(box, &QSpinBox::valueChanged, this, [this](int) { changed(); });
         lab = new QLabel(name);
         pl_stats_row_->addWidget(lab);
@@ -148,17 +221,16 @@ QWidget* JobTabs::build_plots_tab() {
         pl_stats_row_->addWidget(box);
     };
     pl_stats_row_ = new WrapRow;
-    number("bootstrap", pl_boot_, pl_boot_label_, 1000000);
-    number("least per bin", pl_least_, pl_least_label_, 1000000);
-    number("seed", pl_seed_, pl_seed_label_, 1000000);
+    number("bootstrap", pl_boot_, pl_boot_label_, 1);
+    number("least per bin", pl_least_, pl_least_label_, 0);
+    number("seed", pl_seed_, pl_seed_label_, 0);
     pl_least_->setSpecialValueText("automatic");
     f->addRow("Statistics", pl_stats_row_);
     pl_redraw_ = new WrapCheck("Redraw all");
     connect(pl_redraw_, &QCheckBox::toggled, this, [this](bool) { changed(); });
     f->addRow("", pl_redraw_);
     for (const auto& [w, name] : std::vector<std::pair<QWidget*, const char*>>{{pl_method_, "plots_estimator"}, {pl_prefix_, "plots_prefix"},
-             {pl_smooth_, "plots_smoothing"}, {pl_boot_, "plots_bootstrap"}, {pl_least_, "plots_least"}, {pl_seed_, "plots_seed"}, {pl_redraw_, "plots_redraw"}})
-
+             {pl_smooth_maps_.box, "plots_smoothing_maps"}, {pl_smooth_.box, "plots_smoothing"}, {pl_boot_, "plots_bootstrap"}, {pl_least_, "plots_least"}, {pl_seed_, "plots_seed"}, {pl_redraw_, "plots_redraw"}})
         w->setObjectName(name);
     col->addWidget(pl_box_);
     col->addStretch(1);
@@ -170,7 +242,11 @@ QWidget* JobTabs::build_plots_tab() {
 QWidget* JobTabs::figure_control(const jobs::FigureSet& fs, const jobs::FigureOpt& o) {
     const auto shown = [&o](const std::string& value) { return qs(o.names.count(value) ? o.names.at(value) : value); };
     QWidget* w;
-    if (o.kind == "bool") {
+    if (o.kind == "bool" && !o.names.empty()) {
+        auto* two = new ChoiceRadios({{"false", shown("false"), ""}, {"true", shown("true"), ""}});
+        two->on_changed.push_back([this] { changed(); });
+        w = two;
+    } else if (o.kind == "bool") {
         auto* cb = new WrapCheck(qs(o.label));
         connect(cb, &QCheckBox::toggled, this, [this](bool) { changed(); });
         w = cb;
@@ -178,6 +254,7 @@ QWidget* JobTabs::figure_control(const jobs::FigureSet& fs, const jobs::FigureOp
         auto* sb = new QSpinBox;
         if (o.limits.size() == 2) sb->setRange(int(o.limits[0]), int(o.limits[1]));
         else sb->setRange(0, 1000000);
+        sb->setSpecialValueText(qs(o.zero));
         connect(sb, &QSpinBox::valueChanged, this, [this](int) { changed(); });
         w = sb;
     } else if (o.kind == "float") {
@@ -187,11 +264,15 @@ QWidget* JobTabs::figure_control(const jobs::FigureSet& fs, const jobs::FigureOp
         sb->setDecimals(dec);
         sb->setSingleStep(0.5);
         sb->setRange(lo, hi);
+        sb->setSpecialValueText(qs(o.zero));
         connect(sb, &QDoubleSpinBox::valueChanged, this, [this](double) { changed(); });
         w = sb;
     } else if (o.kind == "choice" || o.kind == "plane" || o.kind == "snapshot" || o.kind == "simulation") {
         auto* c = new QComboBox;
-        for (const auto& ch : o.choices) c->addItem(shown(ch), qs(ch));
+        for (const auto& ch : o.choices) {
+            c->addItem(shown(ch), qs(ch));
+            if (o.tips.count(ch)) c->setItemData(c->count() - 1, qs(o.tips.at(ch)), Qt::ToolTipRole);
+        }
         if (o.kind == "plane") {               // (a long name does not widen the page)
             c->setSizeAdjustPolicy(QComboBox::AdjustToMinimumContentsLengthWithIcon);
             c->setMinimumContentsLength(10);
@@ -228,6 +309,8 @@ QWidget* JobTabs::figure_control(const jobs::FigureSet& fs, const jobs::FigureOp
         connect(lw, &QListWidget::itemChanged, this, [this](QListWidgetItem*) { changed(); });
         checkable(lw);
         w = lw;
+    } else if (o.outputs) {
+        w = prefix_box(qs(o.help), this, [this] { changed(); });
     } else {
         auto* e = new QLineEdit;
         connect(e, &QLineEdit::editingFinished, this, [this] { changed(); });
@@ -244,7 +327,7 @@ QWidget* JobTabs::figure_page(const jobs::FigureSet& fs) {
     auto* about = new QLabel(qs(fs.about));
     about->setWordWrap(true);
     f->addRow(about);
-    fig_abouts_.emplace_back(about, fs.output);
+    fig_abouts_.emplace_back(about, &fs);
     Collapsible* more = nullptr;
     if (std::any_of(fs.opts.begin(), fs.opts.end(), [](const jobs::FigureOpt& o) { return o.more && !o.old; })) {
         more = new Collapsible("More", "plots." + fs.key + ".more", remember ? settings_ : nullptr, [this, key = fs.key] { return figure_summary(key); });
@@ -261,7 +344,7 @@ QWidget* JobTabs::figure_page(const jobs::FigureSet& fs) {
         const bool starts_empty = o.dflt.is_string() && o.dflt.as_string().empty();
         auto* edit = qobject_cast<QLineEdit*>(w);
         if (edit && o.row.empty() && starts_empty) edit->setPlaceholderText(qs(o.help));
-        else if (o.kind != "simulation" && o.kind != "run" && o.kind != "box_set") w->setToolTip(qs(o.help));    // (theirs: the first entry)
+        else if (o.kind != "simulation" && o.kind != "run" && o.kind != "box_set" && !o.outputs) w->setToolTip(qs(o.help));    // (theirs: the first entry)
         OptWidget ow{fs.key, o, w, in, w, nullptr, {w}};
         ow.tip = w->toolTip();
         for (const auto& [key, value] : o.when)
@@ -271,7 +354,27 @@ QWidget* JobTabs::figure_page(const jobs::FigureSet& fs) {
                     if (other.key == key) ow.why = "Not with " + qs(other.label);
             }
         if (o.row.empty()) {
-            if (o.kind == "bool") in->addRow(w);
+            if (o.kind == "bool" && o.names.empty()) in->addRow(w);
+            else if (auto* list = qobject_cast<QListWidget*>(w); list && o.kind == "multi" && o.choices.size() > 3) {
+                auto* both = new QWidget;
+                auto* v = new QVBoxLayout(both);
+                flush(v);
+                v->addWidget(list);
+                std::vector<QWidget*> buttons;
+                for (const Qt::CheckState to : {Qt::Checked, Qt::Unchecked}) {
+                    buttons.push_back(new QPushButton(to == Qt::Checked ? "All" : "None"));
+                    buttons.back()->setObjectName(w->objectName() + (to == Qt::Checked ? "_all" : "_none"));
+                    connect(static_cast<QPushButton*>(buttons.back()), &QPushButton::clicked, this, [this, list, to] {
+                        const bool was = std::exchange(loading_, true);
+                        for (int i = 0; i < list->count(); i++) list->item(i)->setCheckState(to);
+                        loading_ = was;
+                        changed();
+                    });
+                }
+                v->addLayout(wrap_row(buttons));
+                in->addRow(qs(o.label), both);
+                ow.field = both;
+            }
             else if (o.kind == "file") {
                 QHBoxLayout* line = dir_row(edit, [this, edit, title = qs(o.label)] { browse_file(edit, title); });
                 in->addRow(qs(o.label), line);
@@ -316,14 +419,17 @@ std::string JobTabs::figure_summary(const std::string& set_key) const {
         const json::value v = plots.opt(set_key, ow.opt.key);
         if (py_str(v) == py_str(ow.opt.dflt) || (v.is_number() && number_of(v) == number_of(ow.opt.dflt))) continue;
         const std::string name = ow.opt.label.empty() ? ow.opt.row : ow.opt.label;
-        const std::string value = v.is_bool() ? (v.as_bool() ? "" : " off") : " " + (ow.opt.names.count(py_str(v)) ? ow.opt.names.at(py_str(v)) : py_str(v));
+        const std::string value = v.is_bool() ? (v.as_bool() ? "" : " off")
+                                  : v.is_number() && number_of(v) == 0 && !ow.opt.zero.empty() ? " " + ow.opt.zero : " " + (ow.opt.names.count(py_str(v)) ? ow.opt.names.at(py_str(v)) : py_str(v));
         out += (out.empty() ? "" : " · ") + name + value;
     }
     return out;
 }
 
 void JobTabs::set_opt(const jobs::FigureOpt& o, QWidget* w, const json::value& v) {
-    if (o.kind == "bool") qobject_cast<QCheckBox*>(w)->setChecked(jobs::detail::truthy(v));
+    if (auto* two = dynamic_cast<ChoiceRadios*>(w)) two->set_value(jobs::detail::truthy(v) ? "true" : "false");
+    else if (o.outputs) set_prefix(static_cast<QComboBox*>(w), py_str(v));
+    else if (o.kind == "bool") qobject_cast<QCheckBox*>(w)->setChecked(jobs::detail::truthy(v));
     else if (o.kind == "int") qobject_cast<QSpinBox*>(w)->setValue(int(std::trunc(number_of(v))));
     else if (o.kind == "float") qobject_cast<QDoubleSpinBox*>(w)->setValue(number_of(v));
     else if (o.kind == "choice") {
@@ -348,9 +454,10 @@ void JobTabs::set_opt(const jobs::FigureOpt& o, QWidget* w, const json::value& v
         auto* lw = qobject_cast<QListWidget*>(w);
         std::set<QString> want;
         for (const std::string& p : jobs::words(py_str(v))) want.insert(qs(p));
+        const bool all = o.kind == "multi" && want.empty();
         bool any = false;
         for (int i = 0; i < lw->count(); i++) {
-            const bool on = want.erase(lw->item(i)->data(Qt::UserRole).toString()) + want.erase(lw->item(i)->text()) > 0;
+            const bool on = all || want.erase(lw->item(i)->data(Qt::UserRole).toString()) + want.erase(lw->item(i)->text()) > 0;
             lw->item(i)->setCheckState(on ? Qt::Checked : Qt::Unchecked);
             any = any || on;
         }
@@ -375,6 +482,8 @@ void JobTabs::set_opt(const jobs::FigureOpt& o, QWidget* w, const json::value& v
 }
 
 json::value JobTabs::get_opt(const jobs::FigureOpt& o, QWidget* w) const {
+    if (const auto* two = dynamic_cast<const ChoiceRadios*>(w)) return two->value() == "true";
+    if (o.outputs) return json::value(prefix_of(static_cast<const QComboBox*>(w)));
     if (o.kind == "bool") return qobject_cast<QCheckBox*>(w)->isChecked();
     if (o.kind == "int") return int64_t(qobject_cast<QSpinBox*>(w)->value());
     if (o.kind == "float") return qobject_cast<QDoubleSpinBox*>(w)->value();
@@ -389,17 +498,53 @@ json::value JobTabs::get_opt(const jobs::FigureOpt& o, QWidget* w) const {
     if (o.kind == "multi" || o.kind == "sims" || o.kind == "snapshots") {
         auto* lw = qobject_cast<QListWidget*>(w);
         std::string out;
+        int ticked = 0;
         for (int i = 0; i < lw->count(); i++)
             if (lw->item(i)->checkState() == Qt::Checked)
-                out += (out.empty() ? "" : o.kind == "multi" ? "," : " ") + ss(lw->item(i)->data(Qt::UserRole).toString());
+                ticked++, out += (out.empty() ? "" : o.kind == "multi" ? "," : " ") + ss(lw->item(i)->data(Qt::UserRole).toString());
+        if (o.kind == "multi" && !ticked) return json::value(jobs::kNoneTicked);
+        if (o.kind == "multi" && ticked == lw->count() && o.dflt == "") return o.dflt;
         return lw->count() || o.kind != "sims" ? json::value(out) : o.dflt;
     }
     return json::value(text_of(qobject_cast<QLineEdit*>(w)));
 }
 
 void JobTabs::show_figure_set(const std::string& key) {
+    if (const jobs::FigureSet* fs = jobs::figure_table().find(key); fs && !fig_open_[fs->group]) open_figure_group(fs->group, true, false);
+    choose_figure_set(key);
+}
+
+void JobTabs::choose_figure_set(const std::string& key) {
     for (int i = 0; i < fig_list_->count(); i++)
         if (fig_list_->item(i)->data(Qt::UserRole).toString() == qs(key)) fig_list_->setCurrentRow(i);
+}
+
+void JobTabs::open_figure_group(const std::string& group, bool open, bool keep) {
+    fig_open_[group] = open;
+    if (keep) keep_section(remember ? settings_ : nullptr, "plots.sets." + group, open);
+    fold_figure_sets();
+}
+
+// the headings, each with an arrow (a folded one: how many of its sets are ticked), and the rows of the open ones
+void JobTabs::fold_figure_sets() {
+    const QSignalBlocker quiet(fig_list_);
+    QListWidgetItem* head = nullptr;
+    bool open = true;
+    int ticked = 0;
+    for (int i = 0; i <= fig_list_->count(); i++) {
+        QListWidgetItem* it = fig_list_->item(i);
+        if (const QString of = it ? it->data(kGroupRole).toString() : QString(); !it || !of.isEmpty()) {
+            if (head) {
+                const QString name = head->data(kGroupRole).toString();
+                head->setText((open ? "▾ " : "▸ ") + name + (open || !ticked ? QString() : QString("   %1 ticked").arg(ticked)));
+            }
+            head = it, ticked = 0, open = fig_open_[ss(of)];
+            continue;
+        }
+        ticked += it->checkState() == Qt::Checked;
+        it->setHidden(!open);
+    }
+    fit_rows(fig_list_, 3, 40);              // (every set at once: no list scrolling inside the page)
 }
 
 // the snapshot of the list nearest in redshift to the one that is usual in TNG
@@ -453,11 +598,20 @@ void JobTabs::load_plots() {
         if (const std::string key = ss(it->data(Qt::UserRole).toString()); !key.empty())
             it->setCheckState(jobs::detail::contains(plots.sets, key) ? Qt::Checked : Qt::Unchecked);
     }
-    if (const auto& all = jobs::figure_table().sets; !all.empty()) show_figure_set(plots.sets.empty() ? all.front().key : plots.sets.front());
+    if (const auto& all = jobs::figure_table().sets; !all.empty()) {
+        const std::string first = plots.sets.empty() ? all.front().key : plots.sets.front();
+        std::set<std::string> in_use;
+        for (const auto& fs : all)
+            if (fs.key == first || jobs::detail::contains(plots.sets, fs.key)) in_use.insert(fs.group);
+        for (const auto& fs : all) fig_open_[fs.group] = section_open(remember ? settings_ : nullptr, "plots.sets." + fs.group, in_use.count(fs.group) > 0);
+        choose_figure_set(first);
+        fold_figure_sets();
+    }
     pl_method_->setCurrentIndex(std::max(pl_method_->findData(qs(plots.method)), 0));
-    pl_prefix_->setText(qs(plots.prefix));
-    pl_smooth_->setValue(plots.smooth_mpc);
-    pl_boot_->setValue(int(plots.n_boot));
+    set_prefix(pl_prefix_, plots.prefix);
+    pl_smooth_maps_.box->setValue(plots.smooth_maps_mpc);
+    pl_smooth_.box->setValue(plots.smooth_mpc);
+    pl_boot_->setValue(plots.n_boot > 0 ? int(plots.n_boot) : 200);
     pl_least_->setValue(int(plots.min_count));
     pl_seed_->setValue(int(plots.seed));
     pl_redraw_->setChecked(plots.redraw);
@@ -470,8 +624,9 @@ void JobTabs::read_plots() {
         if (const QListWidgetItem* it = fig_list_->item(i); !it->data(Qt::UserRole).toString().isEmpty() && it->checkState() == Qt::Checked)
             plots.sets.push_back(ss(it->data(Qt::UserRole).toString()));
     plots.method = pl_method_->currentData().toString().isEmpty() ? "auto" : ss(pl_method_->currentData().toString());
-    plots.prefix = text_of(pl_prefix_);
-    plots.smooth_mpc = pl_smooth_->value();
+    plots.prefix = prefix_of(pl_prefix_);
+    plots.smooth_maps_mpc = pl_smooth_maps_.box->value();
+    plots.smooth_mpc = pl_smooth_.box->value();
     plots.n_boot = pl_boot_->value();
     plots.min_count = pl_least_->value();
     plots.seed = pl_seed_->value();
@@ -482,12 +637,15 @@ void JobTabs::read_plots() {
         if (!grp.is_object()) grp = json::object();
         grp.as_object()[ow.opt.key] = get_opt(ow.opt, ow.w);
     }
+    if (json::value* v = opts.if_contains("panels"))                      // (only the panel whose tick is grey)
+        if (json::object& p = v->as_object(); p["panels"] == "sheet" && p["image"] == false) p["panels"] = jobs::kNoneTicked;
     plots.options = opts;
     if (plots.smooth > 0) {                 // an older job's cells, until the size of one is known or a length is given
         const auto [cell, cell_512] = plot_cells();
         plots.renew(cell, cell_512);
-        const QSignalBlocker quiet(pl_smooth_);
-        pl_smooth_->setValue(plots.smooth_mpc);
+        const QSignalBlocker quiet(pl_smooth_.box), too(pl_smooth_maps_.box);
+        pl_smooth_.box->setValue(plots.smooth_mpc);
+        pl_smooth_maps_.box->setValue(plots.smooth_maps_mpc);
     }
 }
 
@@ -499,6 +657,7 @@ void JobTabs::fill_plot_choices() {
     const std::vector<jobs::SnapInfo> snaps = path.empty() ? std::vector<jobs::SnapInfo>{} : jobs::snapshots(path);
     std::vector<std::string> sims = jobs::simulations(root);
     std::sort(sims.begin(), sims.end(), jobs::sim_less);
+    fill_prefixes(pl_prefix_, path.empty() ? std::vector<std::string>{} : jobs::output_prefixes(path));
     std::optional<std::vector<std::string>> run_dirs, set_dirs;
     const bool moved = !choices_root_.empty() && choices_root_ != root && !sims.empty();      // another data folder: its own simulations
     if (!root.empty()) choices_root_ = root;
@@ -559,13 +718,17 @@ void JobTabs::fill_plot_choices() {
     other_sim_ = "\x1f";
 }
 
-// the snapshots of a set's second simulation ("other")
+// the snapshots and output prefixes of a set's second simulation ("other")
 void JobTabs::fill_other_snaps() {
     for (auto& ow : opt_widgets_) {
-        if (ow.opt.kind != "snapshots") continue;
+        if (ow.opt.kind != "snapshots" && !ow.opt.outputs) continue;
         const std::string other = py_str(plots.opt(ow.set_key, "other")), sim = other.empty() ? plots.sim : other;
         const std::string path = sim.empty() || !jobs::root_ok(plots.data_root) ? "" : jobs::sim_dir(sim, plots.data_root);
         if (path == other_sim_) return;
+        if (ow.opt.outputs) {
+            fill_prefixes(static_cast<QComboBox*>(ow.w), path.empty() ? std::vector<std::string>{} : jobs::output_prefixes(path));
+            continue;
+        }
         auto* lw = qobject_cast<QListWidget*>(ow.w);
         const QSignalBlocker quiet(lw);
         json::value now = plots.opt(ow.set_key, ow.opt.key);
@@ -588,15 +751,34 @@ void JobTabs::fill_other_snaps() {
     }
 }
 
+std::vector<jobs::Coming> JobTabs::coming() const {
+    std::vector<jobs::Coming> out;
+    if (!panel_) return out;
+    const auto add = [&out](const std::string& kind, const json::value& of) {
+        for (auto& c : jobqueue::will_make(kind, of)) out.push_back(std::move(c));
+    };
+    if (panel_->running()) add(panel_->last_job().kind, panel_->last_job().spec);
+    for (const auto& j : panel_->queue())
+        if (j->state == "waiting") add(j->kind, j->spec);
+    return out;
+}
+
 // what the tab's own rows say of the job as it is now, and which of them it takes
 void JobTabs::sync_plots() {
-    for (const auto& [about, output] : fig_abouts_)
-        if (output.front() != '(') about->setToolTip(qs("→  " + join(plots.figures_folder(), output)));       // ('(no figures)')
+    plots.coming = tabs_->currentIndex() == PLOTS ? coming() : std::vector<jobs::Coming>{};
+    for (const auto& [about, fs] : fig_abouts_) {
+        about->setText(qs(plots.about(*fs)));
+        if (fs->output.front() != '(') about->setToolTip(qs("→  " + join(plots.figures_folder(), fs->output)));       // ('(no figures)')
+    }
     fill_other_snaps();
     // the options without an effect: gone, or grey above what rules them out
     std::map<QLayout*, bool> lines;
     for (auto& ow : opt_widgets_) {
         const bool on = plots.holds(ow.set_key, ow.opt.when);
+        if (const auto* c = qobject_cast<const QComboBox*>(ow.w); c && !ow.opt.tips.empty()) {      // (the chosen entry's)
+            const QString tip = c->currentData(Qt::ToolTipRole).toString();
+            ow.w->setToolTip(tip.isEmpty() ? ow.tip : tip);
+        }
         if (!ow.hides) {
             (ow.field ? ow.field : ow.w)->setEnabled(on);
             if (ow.opt.kind != "file") ow.w->setToolTip(on ? ow.tip : ow.why);
@@ -606,7 +788,7 @@ void JobTabs::sync_plots() {
         if (on == ow.shown) continue;
         ow.shown = on;
         if (ow.field) ow.form->setRowVisible(ow.field, on);
-        else
+        if (ow.field != ow.w)
             for (QWidget* p : ow.parts) p->setVisible(on);
     }
     for (auto& ow : opt_widgets_)
@@ -632,9 +814,10 @@ void JobTabs::sync_plots() {
     if (tabs_->currentIndex() == PLOTS) plot_cells();
     if (auto* list = findChild<QListWidget*>("fields_maps")) {           // the fields these grids hold
         const QSignalBlocker quiet(list);
+        const bool any = map_fields_.empty() || plots.grids_coming();
         for (int i = 0; i < list->count(); i++) {
             QListWidgetItem* it = list->item(i);
-            const bool there = map_fields_.empty() || map_fields_.count(ss(it->data(Qt::UserRole).toString())) > 0;
+            const bool there = any || map_fields_.count(ss(it->data(Qt::UserRole).toString())) > 0;
             it->setFlags(it->flags().setFlag(Qt::ItemIsEnabled, there));
             it->setToolTip(there ? list->toolTip() : "Not in these grids");
         }
@@ -647,18 +830,27 @@ void JobTabs::sync_plots() {
     };
     row(pl_method_, plots.uses("estimator"));
     row(pl_prefix_, plots.uses("prefix"));
-    row(pl_smooth_row_, plots.uses("smoothing"));
+    const bool of_maps = plots.smooths(true), of_voids = plots.smooths(false);
+    row(pl_smooth_row_, of_maps || of_voids);
+    const double cell = (of_maps && plots.smooth_maps_mpc > 0) || (of_voids && plots.smooth_mpc > 0) ? plot_cells().first : 0;
+    for (const auto& [s, on, mpc] : {std::tuple{&pl_smooth_maps_, of_maps, plots.smooth_maps_mpc}, std::tuple{&pl_smooth_, of_voids, plots.smooth_mpc}}) {
+        for (QWidget* w : std::initializer_list<QWidget*>{s->label, s->box, s->cells}) w->setVisible(on);
+        s->cells->setText(plots.smooth > 0      ? qs("= " + jobs::g_text(plots.smooth) + " cells")
+                          : cell > 0 && mpc > 0 ? qs(jobs::detail::fmt("= %.3g cells", mpc / cell))
+                                                : QString());
+    }
+    std::string tip = "Automatic: 10 cells of a 512³ grid";
+    if (const auto* boxes = jobs::figure_table().find("crossbox"); boxes && jobs::detail::contains(plots.sets, boxes->key))
+        for (const auto& o : boxes->opts)
+            if (o.key == "smooth_mpc") tip += ", " + jobs::g_text(number_of(o.dflt)) + " Mpc for several simulations";
+    pl_smooth_.box->setToolTip(qs(tip));
     const bool boot = plots.uses("bootstrap"), least = plots.uses("least"), seed = plots.uses("seed");
     row(pl_stats_row_, boot || least || seed);
     for (QWidget* w : std::initializer_list<QWidget*>{pl_least_, pl_least_label_}) w->setVisible(least);
     for (QWidget* w : std::initializer_list<QWidget*>{pl_seed_, pl_seed_label_}) w->setVisible(seed);
     row(pl_redraw_, plots.uses("redraw"));
     pl_box_->setVisible(plots.uses("estimator") || plots.uses("prefix") || plots.uses("smoothing") || boot || least || seed || plots.uses("redraw"));
-    const double cell = plots.smooth_mpc > 0 && plots.uses("smoothing") ? plot_cells().first : 0;
-    pl_cells_->setText(plots.smooth > 0 ? qs("= " + jobs::g_text(plots.smooth) + " cells")
-                       : cell > 0       ? qs(jobs::detail::fmt("= %.3g cells", plots.smooth_mpc / cell))
-                                        : QString());
-    // the sets this simulation has no data for: grey, their options still there to look at
+    // the sets this simulation has no data for yet: grey, with what is missing
     const std::string key = plots.data_root + "\x1f" + plots.sim + "\x1f" + plots.method + "\x1f" + plots.prefix;
     if (tabs_->currentIndex() == PLOTS && key != on_disk_key_) on_disk_key_ = key, on_disk_ = plots.on_disk();
     const QSignalBlocker quiet(fig_list_);
@@ -667,11 +859,10 @@ void JobTabs::sync_plots() {
         const jobs::FigureSet* fs = jobs::figure_table().find(ss(it->data(Qt::UserRole).toString()));
         if (!fs) continue;
         const std::string why = plots.sim.empty() || on_disk_key_ != key ? "" : plots.cannot(*fs, on_disk_);
-        it->setToolTip(qs(why));
-        const bool can = why.empty() || it->checkState() == Qt::Checked;       // (a ticked one can be unticked)
-        it->setFlags(it->flags().setFlag(Qt::ItemIsUserCheckable, can));
+        it->setText(qs(fs->title + (why.empty() ? "" : "   (" + why + ")")));
         it->setData(Qt::ForegroundRole, why.empty() ? QVariant() : QVariant(QColor("gray")));
     }
+    fold_figure_sets();
 }
 
 }  // namespace lamina::app

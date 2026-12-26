@@ -12,7 +12,7 @@ import subprocess
 import sys
 from pathlib import Path
 
-from _app_golden import AppGolden, plain_env
+from _app_golden import AppGolden, outline, plain_env
 from _harness import REPO, Skip, check, setup, summary
 
 TMP = Path(setup("lamina_setup_", paths=("python", "tests/reference/gui", "tests"), mpl_agg=True))
@@ -193,6 +193,10 @@ def t_settings():
         words.say(f"Settings: {name}", page, beside=None if name == "Folders" else "Settings: Folders")
     first = ask(data_root="", pages=[0], env=plain_env(TMP))
     words.say("Settings: Folders with nothing chosen", first["pages"][0], beside="Settings: Folders")
+    many = ["TNG100-1-Dark", "TNG300-3-Dark", "TNG50-4-Dark"]
+    for name, sims, count in (("root3", many, "3 simulations"), ("root none", [], "no simulations")):
+        page = "\n".join(outline(ask(data_root=make_root(name, sims), pages=[0], env=plain_env(TMP))["pages"][0]))
+        assert f"text {count} · " in page and all(s in page.split(count)[1].split("Scratch folder")[0] for s in sims), page[:600]
 
     new = {"scratch_folder": str(there / "s"), "tessellation_folder": str(there / "t"), "figures_folder": str(there / "f"),
            "monofonic": "/opt/monofonIC", "notify": True}

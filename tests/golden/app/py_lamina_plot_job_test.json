@@ -26,7 +26,7 @@
   "hint: Tick the snapshots (for Build void catalogues; Halo assembly and environment; Halos in phase space; Satellite orbits)   (1x)",
   "warning: Halo assembly and environment; Halos in phase space; Satellite orbits; Halo tracking: merger trees missing, see the Data tab   (1x)",
   "warning: No grids for 004 050 067: run these first or untick them   (19x)",
-  "warning: Caustic skeleton: run 004 050 067 099 with Caustics ticked first   (13x)",
+  "warning: Caustic skeleton: run 004 050 067 099 with caustics first   (13x)",
   "later: Voids of a box set: missing.h5 not found   (6x)",
   "warning: Hi-res slice maps: several slices fit, choose one   (12x)",
   "warning: Halos in phase space: no PS-DTFE grids for 033 050 067   (11x)",

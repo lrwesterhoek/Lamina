@@ -30,7 +30,7 @@ const std::vector<std::pair<int64_t, std::string>>& input_types();
 
 // ---- presets
 struct Preset {
-    std::string about;                            // '' for one's own
+    std::string about;                            // what it sets, in a line
     json::object settings;
 };
 const std::vector<std::pair<std::string, Preset>>& builtin_presets();
@@ -38,7 +38,7 @@ bool is_builtin(const std::string& name);
 bool preset_fits(const std::string& name, bool own_file);       // (a file of one's own has no hi-res slices to choose from)
 std::vector<std::string> preset_names(const json::object& user);
 std::optional<Preset> preset(const std::string& name, const json::object& user);
-extern const char* const kPresetKeys[8];
+const std::vector<std::string>& preset_keys();
 json::object capture(const json::object& spec_dict);
 // the keys a preset changes in 'spec_dict' (a RunSpec / CustomSpec to_dict), the dict changed in place; the 'largest'
 // slice: the biggest of 'planes' (by size)

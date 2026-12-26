@@ -6,7 +6,7 @@
   "error: Quality: choose Exact, Smooth or Sampled   (32x)",
   "error: Machine use: unknown value turbo   (33x)",
   "warning: Velocity derivatives: ignored (PS-DTFE only)   (2x)",
-  "error: Cusps need caustics: tick them too   (11x)",
+  "error: Cusps need caustics: choose them under Caustics   (11x)",
   "error: Data folder not found: ~/no such root. Is its disk connected?   (26x)",
   "error: Scratch folder not found: <TMP>/no scratch. Choose another in Settings   (16x)",
   "info: Sampled: the velocity derivatives are stream averages   (23x)",

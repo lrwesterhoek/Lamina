@@ -119,10 +119,7 @@ void MapCanvas::set_image(std::vector<uint8_t> rgb, int w, int h, const Axes& ax
     contour_layer_ = QImage();
     axes_ = axes;
     message_.clear();
-    if (!keep_view || (!same_size && !any_size)) {
-        view_ = {0, 0, 1, 1};
-        view_back_.clear();
-    }
+    if (!keep_view || (!same_size && !any_size)) view_ = {0, 0, 1, 1};
     update();
 }
 
@@ -151,6 +148,7 @@ void MapCanvas::clear(const QString& message) {
     arrows_.reset();
     arrow_pic_ = QImage();
     voids_.reset();
+    void_mark_.reset();
     crit_.reset();
     flow_.reset();
     panel_labels_.clear();
@@ -158,7 +156,6 @@ void MapCanvas::clear(const QString& message) {
     overlay_frame_.reset();
     message_ = message;
     view_ = {0, 0, 1, 1};
-    view_back_.clear();
     band_from_.reset();
     update();
 }
@@ -173,9 +170,9 @@ void MapCanvas::set_contours(std::vector<ContourLayer> layers, std::vector<Conto
     update();
 }
 
-void MapCanvas::set_arrows(std::optional<ArrowLayer> arrows) {
+void MapCanvas::set_arrows(std::optional<ArrowLayer> arrows, const CanvasPrep& prep) {
     arrows_ = std::move(arrows);
-    arrow_pic_ = QImage();
+    arrow_pic_ = prep.arrows, arrow_key_ = prep.arrows_key;
     update();
 }
 
@@ -318,6 +315,8 @@ void MapCanvas::paintEvent(QPaintEvent*) {
     lap("voids");
     draw_critical(p, t);
     lap("critical");
+    draw_arrow_key(p, t);                         // (over the flow lines and the voids)
+    draw_void_mark(p, t);
     draw_links(p, t);
     draw_panel_labels(p, t);
     p.restore();
@@ -621,7 +620,76 @@ std::optional<QRectF> MapCanvas::band_rect(const QPointF& pos) const {
     return QRectF(a, end).normalized();
 }
 
-// explore_canvas: a panel's label, white on a dark box at its tile's corner (several lines: what differs)
+void MapCanvas::set_void_mark(std::optional<VoidMark> mark) {
+    if (mark == void_mark_) return;                          // (thousands of outlines take a while to draw)
+    void_mark_ = std::move(mark);
+    update();
+}
+
+QImage MapCanvas::picture() {
+    no_mark_ = true;
+    const QImage img = grab().toImage();
+    no_mark_ = false;
+    return img;
+}
+
+// the chosen void's outlines once more, thicker, and its number: in the middle, above or below a small outline, and always
+// in view
+void MapCanvas::draw_void_mark(QPainter& p, const QRectF& t) {
+    if (!void_mark_ || !voids_ || no_mark_) return;
+    const QRectF f = ofull(t);
+    const double s = f.width() / ow();
+    auto at = [&](double x, double y) { return QPointF(f.left() + x * s, f.top() + y * s); };
+    p.save();
+    p.setRenderHint(QPainter::Antialiasing, true);
+    QFont font = p.font();
+    font.setBold(true);
+    if (font.pointSizeF() > 0) font.setPointSizeF(font.pointSizeF() * 1.25);
+    const QFontMetricsF fm(font);
+    const double tw = fm.horizontalAdvance(void_mark_->text), th = fm.capHeight();
+    const QColor edge(0, 0, 0, 190);
+    auto number = [&](QPointF c) {
+        const double dx = tw / 2 + 5, dy = th / 2 + 5;
+        c.setX(std::clamp(c.x(), t.left() + dx, std::max(t.left() + dx, t.right() - dx)));
+        c.setY(std::clamp(c.y(), t.top() + dy, std::max(t.top() + dy, t.bottom() - dy)));
+        QPainterPath path;
+        path.addText(c.x() - tw / 2, c.y() + th / 2, font, void_mark_->text);
+        p.strokePath(path, QPen(edge, 3.5, Qt::SolidLine, Qt::RoundCap, Qt::RoundJoin));
+        p.fillPath(path, Qt::white);
+    };
+    const bool solid = std::any_of(void_mark_->outlines.begin(), void_mark_->outlines.end(), [](const auto& o) { return !o.dashed; });
+    for (const auto& o : void_mark_->outlines) {
+        const Qt::PenStyle st = o.dashed ? Qt::DashLine : Qt::SolidLine;
+        const QPointF c = at(o.x, o.y);
+        p.save();
+        p.translate(c);
+        p.rotate(o.angle);
+        p.setBrush(Qt::NoBrush);
+        for (const QPen& pen : {QPen(edge, o.dashed ? 3.6 : 5.4, st), QPen(QColor(Qt::white), o.dashed ? 2.0 : 3.4, st)}) {
+            p.setPen(pen);
+            p.drawEllipse(QPointF(0, 0), o.rx * s, o.ry * s);
+        }
+        p.restore();
+        if (o.dashed && solid) continue;                     // (its number stands in the other outline)
+        const double a = o.angle * M_PI / 180.0, rx = o.rx * s, ry = o.ry * s;
+        const double hx = std::hypot(rx * std::cos(a), ry * std::sin(a)), hy = std::hypot(rx * std::sin(a), ry * std::cos(a));
+        if (!QRectF(c.x() - hx, c.y() - hy, 2 * hx, 2 * hy).intersects(t)) continue;
+        const bool small = std::min(rx, ry) < std::max(tw, 2 * th);
+        const bool dot = std::any_of(void_mark_->marks.begin(), void_mark_->marks.end(),
+                                     [&](const auto& m) { return QLineF(at(m.x, m.y), c).length() < th + 6; });
+        const double beside = hy + th / 2 + 6, room = c.y() - beside - th / 2 - 5 - t.top();
+        number(small ? QPointF(c.x(), c.y() + (room < 0 ? beside : -beside)) : dot ? QPointF(c.x(), c.y() - th / 2 - 8) : c);
+    }
+    if (void_mark_->outlines.empty())
+        for (const auto& m : void_mark_->marks) {
+            const QPointF c = at(m.x, m.y);
+            if (t.contains(c)) number(QPointF(c.x(), c.y() - th / 2 - 8));
+        }
+    p.restore();
+}
+
+// explore_canvas: a panel's label, white on a dark box at its tile's corner (several lines: what differs), no wider than
+// the tile
 void MapCanvas::draw_panel_labels(QPainter& p, const QRectF& t) {
     if (panel_labels_.empty()) return;
     const QRectF f = full(t);
@@ -629,15 +697,76 @@ void MapCanvas::draw_panel_labels(QPainter& p, const QRectF& t) {
     p.save();
     const QFontMetricsF fm(p.font());
     for (const auto& l : panel_labels_) {
-        const QStringList lines = l.text.split('\n');
+        const QRectF tile(f.left() + l.x * s, f.top() + l.y * s, l.w * s, l.h * s);
+        QStringList lines = l.text.split('\n');
         double w = 0;
-        for (const auto& ln : lines) w = std::max(w, fm.horizontalAdvance(ln));
-        const QRectF box(f.left() + l.x * s + 6, f.top() + l.y * s + 6, w + 10, fm.height() * lines.size() + 6);
+        for (auto& ln : lines) {
+            if (l.w > 0) ln = fm.elidedText(ln, Qt::ElideRight, std::max(0.0, tile.width() - 22));
+            w = std::max(w, fm.horizontalAdvance(ln));
+        }
+        const QRectF box(tile.left() + 6, tile.top() + 6, w + 10, fm.height() * lines.size() + 6);
         p.setPen(Qt::NoPen);
-        p.setBrush(QColor(0, 0, 0, 140));
+        p.setBrush(QColor(0, 0, 0, 165));
         p.drawRoundedRect(box, 3, 3);
         p.setPen(Qt::white);
-        p.drawText(box.adjusted(5, 3, -5, -3), Qt::AlignLeft | Qt::AlignTop, l.text);
+        p.drawText(box.adjusted(5, 3, -5, -3), Qt::AlignLeft | Qt::AlignTop, lines.join('\n'));
+        if (!l.cmap.empty()) draw_panel_bar(p, l, tile, box.bottom());
+    }
+    p.restore();
+}
+
+// a panel's own colour bar with its numbers, on a dark box as its label is ('under': the label's lower edge; none in a
+// tile without the room)
+void MapCanvas::draw_panel_bar(QPainter& p, const PanelLabel& l, const QRectF& tile, double under) const {
+    p.save();
+    QFont small = p.font();
+    if (small.pointSizeF() > 0) small.setPointSizeF(0.85 * small.pointSizeF());
+    p.setFont(small);
+    const QFontMetricsF fm(small);
+    std::vector<std::pair<double, std::string>> ticks;
+    double names = 0;
+    if (const ex::NamedColours* named = ex::named_colours(l.cmap)) {
+        for (size_t k = 0; k < named->names.size(); k++) {
+            if (double(k) < l.lo || double(k) > l.hi) continue;
+            ticks.emplace_back(double(k), named->names[k]);
+            names = std::max(names, fm.horizontalAdvance(QString::fromStdString(named->names[k])) + 8);
+        }
+        names *= double(ticks.size());
+    } else {
+        ticks = ex::colorbar_ticks(l.lo, l.hi, l.log, 3);
+    }
+    const double room = tile.width() - 12 - 16, bw = std::min(room, std::max(names, std::clamp(0.45 * tile.width(), 90.0, 180.0)));
+    const double unit = l.unit.isEmpty() ? 0 : fm.horizontalAdvance(l.unit) + 6;
+    const bool say = bw + unit <= room;
+    const double height = 5 + 8 + 4 + fm.height() + 2;
+    const QRectF box(tile.left() + 6, tile.bottom() - 6 - height, bw + (say ? unit : 0) + 16, height);
+    if (bw < 60 || box.top() < under + 4) {
+        p.restore();
+        return;
+    }
+    p.setPen(Qt::NoPen);
+    p.setBrush(QColor(0, 0, 0, 165));
+    p.drawRoundedRect(box, 3, 3);
+    const QRectF bar(box.left() + 8, box.top() + 5, bw, 8);
+    const auto lut = ex::lut_over(l.cmap, l.lo, l.hi);
+    QImage strip(256, 1, QImage::Format_RGB888);
+    for (int i = 0; i < 256; i++) strip.setPixelColor(i, 0, QColor(lut[size_t(3 * i)], lut[size_t(3 * i + 1)], lut[size_t(3 * i + 2)]));
+    p.setRenderHint(QPainter::SmoothPixmapTransform, names == 0);
+    p.drawImage(bar, strip);
+    p.setPen(Qt::white);
+    p.setBrush(Qt::NoBrush);
+    p.drawRect(bar);
+    if (say) p.drawText(QPointF(bar.right() + 6, bar.center().y() + 0.5 * fm.ascent() - 1), l.unit);
+    double last_right = -1e9;
+    for (const auto& [v, text] : ticks) {
+        if (!(l.hi > l.lo)) break;
+        const double x = bar.left() + (v - l.lo) / (l.hi - l.lo) * bar.width();
+        p.drawLine(QPointF(x, bar.bottom()), QPointF(x, bar.bottom() + 3));
+        const QString t = QString::fromStdString(text);
+        const double tw = fm.horizontalAdvance(t), left = std::clamp(x - tw / 2, box.left() + 3, box.right() - 3 - tw);
+        if (left < last_right + 6) continue;
+        p.drawText(QPointF(left, bar.bottom() + 4 + fm.ascent()), t);
+        last_right = left + tw;
     }
     p.restore();
 }
@@ -757,77 +886,82 @@ void MapCanvas::draw_contours(QPainter& p, const QRectF& t) {
     }
 }
 
+namespace {
+void add_arrow(std::vector<QLineF>& lines, double x0, double y0, double ex, double ey) {
+    const double n = std::hypot(ex, ey);
+    if (n < 0.5) return;
+    const double x1 = x0 + ex, y1 = y0 + ey, head = std::min(0.35 * n, 6.0), ux = ex / n, uy = ey / n;
+    lines.emplace_back(x0, y0, x1, y1);
+    lines.emplace_back(x1, y1, x1 - head * (0.87 * ux - 0.5 * uy), y1 - head * (0.87 * uy + 0.5 * ux));
+    lines.emplace_back(x1, y1, x1 - head * (0.87 * ux + 0.5 * uy), y1 - head * (0.87 * uy - 0.5 * ux));
+}
+std::array<QPen, 2> arrow_pens() {               // the dark edges first
+    return {QPen(QColor(0, 0, 0, 170), 2.6, Qt::SolidLine, Qt::RoundCap), QPen(QColor("white"), 1.2, Qt::SolidLine, Qt::RoundCap)};
+}
+double arrow_unit(const ArrowLayer& a, const QRectF& f, int w, int h) {      // one unit of dx, dy on screen
+    return kArrowLength * a.spacing * std::min(f.width() / w, f.height() / h);
+}
+}  // namespace
+
+QImage stroke_arrows(const ArrowLayer& a, const ContourKey& key) {
+    const double sx = key.f.width() / key.w, sy = key.f.height() / key.h, unit = arrow_unit(a, key.f, key.w, key.h);
+    std::vector<QLineF> lines;
+    for (size_t k = 0; k < a.x.size(); k++) {
+        const double ex = a.dx[k] * unit, ey = a.dy[k] * unit;
+        add_arrow(lines, key.f.left() + a.x[k] * sx - ex / 2, key.f.top() + a.y[k] * sy - ey / 2, ex, ey);     // centred on the block
+    }
+    QImage pic = clear_layer(key.dev);
+    QTransform to_device;
+    to_device.scale(key.dpr, key.dpr);
+    // (as QPainter::drawLines strokes them: 16 lines to an outline)
+    std::vector<StrokeSet> sets;
+    for (const QPen& pen : arrow_pens())
+        for (size_t k = 0; k < lines.size(); k++) {
+            if (k % 16 == 0) sets.emplace_back().pen = pen;
+            sets.back().pts.push_back(lines[k].p1());
+            sets.back().pts.push_back(lines[k].p2());
+            sets.back().end_line();
+        }
+    if (std::all_of(sets.begin(), sets.end(), [&](const StrokeSet& q) { return fills_strokes(pic, to_device, q.pen); })) {
+        fill_strokes(pic, to_device, painter_clip(to_device, key.t), sets);
+        pic.setDevicePixelRatio(key.dpr);
+    } else {
+        pic.setDevicePixelRatio(key.dpr);
+        QPainter q(&pic);
+        q.setClipRect(key.t);
+        q.setRenderHint(QPainter::Antialiasing, true);
+        for (const QPen& pen : arrow_pens()) q.setPen(pen), q.drawLines(lines.data(), int(lines.size()));
+    }
+    return pic;
+}
+
 void MapCanvas::draw_arrows(QPainter& p, const QRectF& t) {
     if (!arrows_ || arrows_->x.empty()) return;
     const ArrowLayer& a = *arrows_;
-    const QRectF f = full(t);
-    const double sx = f.width() / w_, sy = f.height() / h_;
-    const double unit = kArrowLength * a.spacing * std::min(sx, sy);            // one unit of dx, dy on screen
-    std::vector<QLineF> lines;
-    auto arrow = [&](double x0, double y0, double ex, double ey) {
-        const double n = std::hypot(ex, ey);
-        if (n < 0.5) return;
-        const double x1 = x0 + ex, y1 = y0 + ey, head = std::min(0.35 * n, 6.0), ux = ex / n, uy = ey / n;
-        lines.emplace_back(x0, y0, x1, y1);
-        lines.emplace_back(x1, y1, x1 - head * (0.87 * ux - 0.5 * uy), y1 - head * (0.87 * uy + 0.5 * ux));
-        lines.emplace_back(x1, y1, x1 - head * (0.87 * ux + 0.5 * uy), y1 - head * (0.87 * uy - 0.5 * ux));
-    };
-    for (size_t k = 0; k < a.x.size(); k++) {
-        const double ex = a.dx[k] * unit, ey = a.dy[k] * unit;
-        arrow(f.left() + a.x[k] * sx - ex / 2, f.top() + a.y[k] * sy - ey / 2, ex, ey);     // centred on the block
-    }
     p.setRenderHint(QPainter::Antialiasing, true);
-    auto stroke = [](QPainter& q, const std::vector<QLineF>& ls) {
-        q.setPen(QPen(QColor(0, 0, 0, 170), 2.6, Qt::SolidLine, Qt::RoundCap));
-        q.drawLines(ls.data(), int(ls.size()));
-        q.setPen(QPen(QColor("white"), 1.2, Qt::SolidLine, Qt::RoundCap));
-        q.drawLines(ls.data(), int(ls.size()));
-    };
     // on a layer of their own, kept until the map or its place changes: a repaint does not stroke them again
-    const qreal dpr = devicePixelRatioF();
-    const QSize px(int(std::ceil(width() * dpr)), int(std::ceil(height() * dpr)));
-    if (arrow_pic_.isNull() || arrow_pic_t_ != t || arrow_pic_f_ != f || arrow_pic_.size() != px ||
-        arrow_pic_.devicePixelRatio() != dpr) {
-        arrow_pic_ = QImage(px, QImage::Format_ARGB32_Premultiplied);
-        arrow_pic_.fill(Qt::transparent);
-        QTransform to_device;
-        to_device.scale(dpr, dpr);
-        // (as QPainter::drawLines strokes them: 16 lines to an outline, the dark edges first)
-        std::vector<StrokeSet> sets;
-        for (const QPen& pen : {QPen(QColor(0, 0, 0, 170), 2.6, Qt::SolidLine, Qt::RoundCap),
-                                QPen(QColor("white"), 1.2, Qt::SolidLine, Qt::RoundCap)})
-            for (size_t k = 0; k < lines.size(); k++) {
-                if (k % 16 == 0) sets.emplace_back().pen = pen;
-                sets.back().pts.push_back(lines[k].p1());
-                sets.back().pts.push_back(lines[k].p2());
-                sets.back().end_line();
-            }
-        if (std::all_of(sets.begin(), sets.end(), [&](const StrokeSet& q) { return fills_strokes(arrow_pic_, to_device, q.pen); })) {
-            fill_strokes(arrow_pic_, to_device, painter_clip(to_device, t), sets);
-            arrow_pic_.setDevicePixelRatio(dpr);
-        } else {
-            arrow_pic_.setDevicePixelRatio(dpr);
-            QPainter q(&arrow_pic_);
-            q.setClipRect(t);
-            q.setRenderHint(QPainter::Antialiasing, true);
-            stroke(q, lines);
-        }
-        arrow_pic_t_ = t, arrow_pic_f_ = f;
-    }
+    const ContourKey key = stroke_key();
+    if (arrow_pic_.isNull() || !(arrow_key_ == key)) arrow_pic_ = stroke_arrows(a, key), arrow_key_ = key;
     p.drawImage(QPointF(0, 0), arrow_pic_);
+}
+
+// the arrows' key: a round speed's arrow and its value, in the lower-right corner
+void MapCanvas::draw_arrow_key(QPainter& p, const QRectF& t) {
+    if (!arrows_ || arrows_->x.empty()) return;
+    const ArrowLayer& a = *arrows_;
     if (!(a.key_speed > 0 && a.key_length > 0)) return;
-    // the key: a round speed's arrow and its value, in the lower-right corner
-    const double len = a.key_length * unit;
-    const QString text = QString::number(a.key_speed, 'g', 3) + " " + a.unit;
+    p.setRenderHint(QPainter::Antialiasing, true);
+    const double len = a.key_length * arrow_unit(a, full(t), w_, h_);
+    const QString text = QString::number(a.key_speed, 'g', 6) + " " + a.unit;
     const QFontMetricsF fm(p.font());
     const double bw = std::max(len, fm.horizontalAdvance(text)) + 16, bh = fm.height() + 18;
     const QRectF box(t.right() - bw - 6, t.bottom() - bh - 6, bw, bh);
     p.setPen(Qt::NoPen);
     p.setBrush(QColor(0, 0, 0, 120));
     p.drawRoundedRect(box, 4, 4);
-    lines.clear();
-    arrow(box.center().x() - len / 2, box.top() + 8, len, 0);
-    stroke(p, lines);
+    std::vector<QLineF> lines;
+    add_arrow(lines, box.center().x() - len / 2, box.top() + 8, len, 0);
+    for (const QPen& pen : arrow_pens()) p.setPen(pen), p.drawLines(lines.data(), int(lines.size()));
     p.setPen(Qt::white);
     p.drawText(QRectF(box.left(), box.top() + 12, box.width(), fm.height() + 4), Qt::AlignCenter, text);
 }
@@ -905,7 +1039,7 @@ void MapCanvas::set_view(std::array<double, 4> v) {
     const double x0 = std::clamp(v[0] - (w - (v[2] - v[0])) / 2, 0.0, 1.0 - w);
     const double y0 = std::clamp(v[1] - (h - (v[3] - v[1])) / 2, 0.0, 1.0 - h);
     view_ = {x0, y0, x0 + w, y0 + h};
-    if (w >= 1.0 && h >= 1.0) view_ = {0, 0, 1, 1};
+    if (std::min(w, h) > 1.0 - 1e-6) view_ = {0, 0, 1, 1};     // (zoomed in and out again: all but 1)
     scaled_ = QImage();
     update();
     if (on_view_changed) on_view_changed();
@@ -924,30 +1058,23 @@ void MapCanvas::zoom_by(double factor, std::optional<QPointF> about) {
     set_view({ox, oy, ox + w, oy + h});
 }
 
-void MapCanvas::reset_view() {
-    view_back_.clear();
-    set_view({0, 0, 1, 1});
-}
+void MapCanvas::reset_view() { set_view({0, 0, 1, 1}); }
 
 void MapCanvas::zoom_to(double x0, double y0, double x1, double y1) {
     if (w_ <= 0) return;
-    view_back_.push_back(view_);
     const double ax = std::min(x0, x1) / w_, bx = std::max(x0, x1) / w_;
     const double ay = std::min(y0, y1) / h_, by = std::max(y0, y1) / h_;
     set_view({ax, ay, bx, by});
 }
 
-bool MapCanvas::view_back() {
-    if (view_back_.empty()) return false;
-    const auto v = view_back_.back();
-    view_back_.pop_back();
-    set_view(v);
-    return true;
+bool two_finger_scroll(const QWheelEvent& e) {      // (macOS gives a mouse's wheel pixels too, but no phase)
+    return !e.pixelDelta().isNull() && !(e.modifiers() & Qt::ControlModifier) &&
+           (e.phase() != Qt::NoScrollPhase || e.deviceType() == QInputDevice::DeviceType::TouchPad);
 }
 
 void MapCanvas::wheelEvent(QWheelEvent* e) {
     const QPoint px = e->pixelDelta(), ang = e->angleDelta();
-    if (!px.isNull() && !(e->modifiers() & Qt::ControlModifier)) {      // a trackpad's two-finger scroll pans
+    if (two_finger_scroll(*e)) {
         const QRectF f = full(target());
         const double dx = -px.x() / f.width(), dy = -px.y() / f.height();
         set_view({view_[0] + dx, view_[1] + dy, view_[2] + dx, view_[3] + dy});
@@ -1034,7 +1161,10 @@ void MapCanvas::mouseReleaseEvent(QMouseEvent* e) {
     drag_from_.reset();
 }
 
-void MapCanvas::mouseDoubleClickEvent(QMouseEvent*) { reset_view(); }
+void MapCanvas::mouseDoubleClickEvent(QMouseEvent*) {
+    if (on_double) on_double();
+    else reset_view();
+}
 
 void MapCanvas::leaveEvent(QEvent*) {
     if (on_hover) on_hover(-1, -1);
@@ -1112,8 +1242,8 @@ void ColorBar::paintEvent(QPaintEvent*) {
                 last_right = x + tw / 2;
             }
         }
-    p.drawText(QRectF(bar.left(), bar.bottom() + 5 + fm.height(), bar.width(), fm.height() + 2), Qt::AlignHCenter,
-               label_);
+    if (label_on_)
+        p.drawText(QRectF(bar.left(), bar.bottom() + 5 + fm.height(), bar.width(), fm.height() + 2), Qt::AlignHCenter, label_);
     if (nodata_ > 0) {             // the "no value" grey: NaN, or a log map's cells <= 0
         const QRectF sw(bar.right() + 12, bar.top(), 14, bar.height());
         const auto g = ex::kNoDataRgb;

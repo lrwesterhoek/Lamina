@@ -367,7 +367,8 @@ void psPointEvalInit(User_options &userOptions)
             << "\n" << MESSAGE::cBold() << PTS_MSG_BINARY << MESSAGE::cReset()
             << " point evaluation at " << MESSAGE::cMagenta() << g_pe.ctx.nPoints << MESSAGE::cReset()
             << " sample points from '" << MESSAGE::cBlue() << userOptions.psSamplePointsFile
-            << MESSAGE::cReset() << "'" << ( userOptions.verboseLevel==1 ? "\n" : "" ) << MESSAGE::Flush;
+            << MESSAGE::cReset() << "'" << MESSAGE::Flush;
+    MESSAGE::Message( MESSAGE::shortOnly( userOptions.verboseLevel ) ) << "\n" << MESSAGE::Flush;
     message << " (per-stream density: "
             << MESSAGE::cMagenta() << "dtfe" << MESSAGE::cReset()
             << (g_pe.ctx.vertexMass ? " with the grids' vertex-share masses" : "")

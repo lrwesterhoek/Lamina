@@ -606,8 +606,20 @@ std::string unread(const std::string& path) { return fs::path(path).filename().g
 std::string cut_short(const std::string& path) {
     return fs::path(path).filename().generic_string() + " is incomplete: make this grid again";
 }
+// a grid file larger than its output was listed with (made again with more cells since) is not read: what is read of it
+// by the old size would be kept as the new file's
+void as_listed(const std::string& path, int64_t size, int64_t listed) {
+    if (size > listed)
+        throw std::runtime_error(fs::path(path).filename().generic_string() + " was made again: press Refresh");
+}
 std::string disk_gone(const std::string& path) {
     return "the disk with " + fs::path(path).filename().generic_string() + " stopped answering: is it unplugged?";
+}
+
+// ... and not cut short either, before its cells are kept
+void check_size(const std::string& path, const CubeKey& now, int64_t nbytes) {
+    as_listed(path, now.size, nbytes);
+    if (now.size < nbytes) throw std::runtime_error(cut_short(path));
 }
 
 std::vector<char> read_bytes(const std::string& path, int64_t offset, int64_t count) {
@@ -801,6 +813,7 @@ Bytes cached_cube(const std::string& path, int64_t nbytes, std::optional<int> ax
     if (nbytes > budget) return nullptr;
     const auto key = cube_key(path);
     if (!key) return nullptr;
+    check_size(path, *key, nbytes);
     {
         std::lock_guard<std::mutex> l(g_lock);
         if (Bytes b = find_cube_locked(*key)) return b;
@@ -1454,6 +1467,7 @@ constexpr int64_t kGatherBytes = int64_t(64e6);
 std::optional<Window> quick_window(const OutputSet& o, const FieldFile& ff, int64_t nbytes, int64_t index) {
     const auto key = cube_key(ff.path);
     if (!key) return std::nullopt;
+    check_size(ff.path, *key, nbytes);
     const int64_t n = o.n, cell = int64_t(ff.ncomp) * o.bytes;
     int64_t w = 32;
     while (w > 1 && n * n * cell * w > budget_now() / 16) w /= 2;
@@ -1543,6 +1557,8 @@ std::vector<double> raw_plane(const OutputSet& o, const FieldFile& ff, int axis,
         check_lost(ff.path, cube);
         return out;
     }
+    const auto key = cube_key(ff.path);
+    if (key) check_size(ff.path, *key, nbytes);
     const int64_t row = n * ff.ncomp, layer = n * row;
     std::vector<double> out(static_cast<size_t>(n * n * ff.ncomp));
     const ReadFd in(ff.path);
@@ -1568,7 +1584,6 @@ std::vector<double> raw_plane(const OutputSet& o, const FieldFile& ff, int axis,
     }
     // axis 2: a pass over the file in slabs of whole x-layers, keeping a window of planes centred on this one (the
     // arrow keys go either way; grids._read_plane)
-    const auto key = cube_key(ff.path);
     if (key)
         if (const auto w = kept_window(*key, index)) return plane_of_window(*w, n, ff.ncomp, bytes, index);
     const int64_t w = std::max<int64_t>(1, std::min<int64_t>(n, (budget_now() / 16) / (n * row * bytes)));
@@ -1712,7 +1727,7 @@ std::vector<double> fold_plane(const OutputSet& o, int axis, int64_t index) {
         return raw_plane(o, *f, axis, index);
     };
     const auto mask = get("caustic_class"), streams = get("streams"), hidden = get("hidden_streams");
-    const size_t cells = size_t(o.dim == 3 ? o.n * o.n : o.n * o.n);
+    const size_t cells = size_t(o.n * o.n);
     std::vector<double> out(cells, 0.0);
     const float tol = 1e-3f;                    // dtfelib.io.STREAM_TOL, compared in float32
 #pragma omp parallel for schedule(static) if (cells >= 65536)
@@ -2040,6 +2055,7 @@ std::vector<Gradient> gradient_planes(const OutputSet& o, const std::vector<Plan
     if (!vf) throw std::runtime_error("no velocity grid");
     const auto key = cube_key(vf->path);
     if (!key) throw std::runtime_error(unread(vf->path));
+    as_listed(vf->path, key->size, o.n * o.n * o.n * vf->ncomp * o.bytes);
     std::vector<Gradient> out(at.size());
     std::vector<PlaneAt> missing;
     std::vector<std::pair<size_t, std::shared_ptr<MfPass>>> waits;     // (plane asked for, the pass finding it)
@@ -2526,7 +2542,10 @@ Plane slice(const OutputSet& o, const std::string& name, int axis, std::optional
     const FieldFile* f =
         o.dim == 3 && name != "caustic" && !o.from_velocity(name, gradient) ? o.file(name) : nullptr;
     const auto key = f ? cube_key(f->path) : std::nullopt;
-    if (!key || index < 0 || index >= o.n) return make_slice(o, name, axis, index_in, component, gradient);
+    const int64_t listed = f ? o.n * o.n * o.n * f->ncomp * o.bytes : 0;
+    if (key) as_listed(f->path, key->size, listed);
+    if (!key || key->size != listed || index < 0 || index >= o.n)
+        return make_slice(o, name, axis, index_in, component, gradient);
     {
         std::lock_guard<std::mutex> l(g_lock);
         for (auto it = g_recent.begin(); it != g_recent.end(); ++it)
@@ -2870,7 +2889,7 @@ std::optional<Arrows> arrow_field(const OutputSet& o, const std::string& name, i
                                   int per_side, double smooth_sigma, const std::string& gradient,
                                   const ArrowOptions& opt) {
     const FieldFile* ff = o.file(name);
-    if (!ff || ff->ncomp != o.dim) return std::nullopt;
+    if (o.from_velocity(name, gradient) ? o.ncomp(name) != o.dim : !ff || ff->ncomp != o.dim) return std::nullopt;
     int rest[2] = {0, 1};
     if (o.dim == 3) {
         int r = 0;
@@ -3048,6 +3067,10 @@ int64_t file_bytes(const OutputSet& o, const std::string& name) {
     int64_t cells = 1;
     for (int d = 0; d < o.dim; d++) cells *= o.n;
     return f ? cells * f->ncomp * o.bytes : 0;
+}
+void as_listed(const OutputSet& o, const std::string& name) {
+    const FieldFile* f = o.file(name);
+    if (const auto key = f ? cube_key(f->path) : std::nullopt) as_listed(f->path, key->size, file_bytes(o, name));
 }
 }  // namespace
 
@@ -3523,6 +3546,7 @@ std::optional<FullLoadPlan> velocity_load_plan(const std::shared_ptr<const Outpu
     if (!vf) return std::nullopt;
     const int64_t read = file_bytes(*o, "velocity");
     if (read <= kEagerBytes || read > budget_now() * 3 / 4 || cube_kept(vf->path)) return std::nullopt;
+    as_listed(*o, "velocity");
     const auto id = file_identity(vf->path);
     if (!id) return std::nullopt;
     if (auto g = o->bytes == 4 ? gradient_sums() : nullptr; g && g->holds(vf->path + "|" + *id, o->n))
@@ -3559,6 +3583,7 @@ std::optional<FullLoadPlan> full_load_plan(const std::shared_ptr<const OutputSet
     int64_t read = 0;
     for (const auto& nm : names) read += file_bytes(*o, nm);
     if (read <= kEagerBytes) return std::nullopt;       // a z-plane reads it whole anyway
+    for (const auto& nm : names) as_listed(*o, nm);
     FullLoadPlan p;
     p.names = names;
     p.bytes = read;
@@ -3705,12 +3730,14 @@ void load_full(const FullLoadPlan& plan, LoadProgress& progress) {
     } end{plan};
     const OutputSet& o = *plan.output;
     progress.total.store(plan.bytes);
+    for (const auto& nm : plan.names) as_listed(o, nm);
     if (plan.kind == "cube") {
         for (const auto& nm : plan.names) {
             const FieldFile* f = o.file(nm);
             const int64_t nb = file_bytes(o, nm);
             const auto key = cube_key(f->path);
             if (!key) throw std::runtime_error(unread(f->path));
+            check_size(f->path, *key, nb);
             {
                 std::lock_guard<std::mutex> l(g_lock);
                 if (find_cube_locked(*key)) {
@@ -3730,6 +3757,7 @@ void load_full(const FullLoadPlan& plan, LoadProgress& progress) {
     if (!f) throw std::runtime_error("this output has no " + name + " grid");
     const int64_t n = o.n, nc = f->ncomp, item = o.bytes, cells = n * n * n;
     const int64_t out_bytes = cells * int64_t(sizeof(float));
+    if (const auto key = cube_key(f->path)) check_size(f->path, *key, cells * nc * item);
     uint64_t gen;
     {
         std::lock_guard<std::mutex> l(g_lock);      // room first: the cache and this cube never over the budget together

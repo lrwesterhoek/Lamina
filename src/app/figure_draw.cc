@@ -811,6 +811,35 @@ TM measure(const QString& s, double pt, bool serif, bool multi = false) {
     t.h = asc + desc + gap;
     return t;
 }
+
+// Text._get_wrapped_text for the title, centred: its words in lines no wider than 'width' points (whole pixels)
+QString wrapped(const QString& text, double pt, bool serif, double width) {
+    const double k = g_text_k > 0 ? g_text_k : 1.0, room = width * k;
+    QStringList out;
+    for (const QString& line : text.split('\n')) {
+        QStringList words = line.split(' ');
+        while (!words.isEmpty()) {
+            if (words.size() == 1) {
+                out << words.takeFirst();
+                continue;
+            }
+            for (int i = 2; i <= words.size(); i++) {
+                const QString l = words.mid(0, i).join(' ');
+                if (std::ceil(measure(l, pt, serif).w * k) > room) {
+                    out << words.mid(0, i - 1).join(' ');
+                    words = words.mid(i - 1);
+                    break;
+                }
+                if (i == words.size()) {
+                    out << l;
+                    words.clear();
+                    break;
+                }
+            }
+        }
+    }
+    return out.join('\n');
+}
 // the box of a text drawn from 'base' (its baseline's start) at 'angle' degrees counter-clockwise
 QRectF text_box(const QPointF& base, const TM& t, double angle) {
     QTransform tr;
@@ -2121,6 +2150,13 @@ private:
         // the title: its last line's baseline 6 points over the axes, lines broken at ' · ' to fit (fit_title)
         if (!title_.empty()) {
             std::vector<QString> lines = fit_title(qs(title_));
+            if (num(o_, "width", 0) > 0 || s_ != 1.0 || flag(o_, "match_data", false)) {       // (and to the figure's own width)
+                const double mid = ax_.center().x();
+                std::vector<QString> all;
+                for (const QString& l : lines)
+                    for (const QString& w : wrapped(l, fs_, serif_, 2 * std::min(mid, W_ - mid)).split('\n')) all.push_back(w);
+                lines = all;
+            }
             // (matplotlib 3.11: a line's baseline sits its own ascent below the descent of the line above)
             double base = ax_.top() - kTitlePad;
             const bool multi = lines.size() > 1;
@@ -2266,7 +2302,8 @@ private:
         const double px = std::max(1.0, double(std::llround(across)));
         auto need = [&] { return ax_.width() > 0 ? px / (ax_.width() / 72) : 0.0; };
         double best = need();
-        if (best >= kDpiMinF || best <= 0) return std::min(std::max(best > 0 ? best : kDpiMinF, kDpiMinF), kDpiMaxF);
+        // (a hair more: a borderless picture must not lose its last pixel to a rounding)
+        if (best >= kDpiMinF || best <= 0) return std::clamp(best * (1.0 + 1e-6), kDpiMinF, kDpiMaxF);
         auto exact = [&](double b) { return b > 0 && std::abs(px * (1.0 - kDpiMinF / b)) < 0.02; };
         for (int r = 0; r < 2; r++) {
             const double f = best / kDpiMinF;
@@ -2715,12 +2752,12 @@ public:
                 }
         }
         // the tiles' size (inches) and margins
+        const auto e0 = live[0]->at("ext");
+        const auto e = nums(e0);
+        const double aspect = std::clamp((e.size() >= 4 && e[1] > e[0] && e[3] > e[2]) ? (e[3] - e[2]) / (e[1] - e[0]) : 1.0, 0.25, 4.0);
         if (tile_) {
-            const auto e0 = live[0]->at("ext");
-            const auto e = nums(e0);
-            const double aspect = (e.size() >= 4 && e[1] > e[0] && e[3] > e[2]) ? (e[3] - e[2]) / (e[1] - e[0]) : 1.0;
             pw_ = 4.2;
-            ph_ = 4.2 * std::clamp(aspect, 0.25, 4.0);
+            ph_ = 4.2 * aspect;
             if (bare_) {
                 ml_ = mr_ = mb_ = mt_ = zoom_ ? 0.03 : 0.0;
             } else {
@@ -2735,7 +2772,7 @@ public:
             barsgap_ = bars_.size() > 1 ? 0.25 / Hi : 0.0;
             sup_y_ = 1.0 - 0.17 / Hi;            // (the title's place, a fraction of the figure's first size)
         } else {
-            W_ = 4.8 * cols_ * 72, H_ = 4.2 * rows_ * 72;
+            W_ = 4.8 * cols_ * 72, H_ = 4.2 * (std::abs(aspect - 1) > 1e-6 ? 0.2 + 0.8 * aspect : 1.0) * rows_ * 72;
         }
     }
 
@@ -2987,7 +3024,7 @@ private:
         sup_.reset();
         if (!title_.empty()) {
             const double y = tile_ ? sup_y_ : 0.995;
-            sup_ = lay_out(wrap_ ? wrapped(qs(title_), 9 * s_) : qs(title_), 9 * s_, serif_, fig(0.5, y), 'c', 't');
+            sup_ = lay_out(wrap_ ? wrapped(qs(title_), 9 * s_, serif_, W_) : qs(title_), 9 * s_, serif_, fig(0.5, y), 'c', 't');
         }
     }
 
@@ -3148,34 +3185,6 @@ private:
         check_pixels(W_ / 72, H_ / 72, dpi_);
         if (!tile_) tight_layout();
     }
-    // Text._get_wrapped_text for the title, centred: its words in lines no wider than the figure (whole pixels)
-    QString wrapped(const QString& text, double pt) const {
-        const double k = g_text_k > 0 ? g_text_k : 1.0, room = W_ * k;
-        QStringList out;
-        for (const QString& line : text.split('\n')) {
-            QStringList words = line.split(' ');
-            while (!words.isEmpty()) {
-                if (words.size() == 1) {
-                    out << words.takeFirst();
-                    continue;
-                }
-                for (int i = 2; i <= words.size(); i++) {
-                    const QString l = words.mid(0, i).join(' ');
-                    if (std::ceil(measure(l, pt, serif_).w * k) > room) {
-                        out << words.mid(0, i - 1).join(' ');
-                        words = words.mid(i - 1);
-                        break;
-                    }
-                    if (i == words.size()) {
-                        out << l;
-                        words.clear();
-                        break;
-                    }
-                }
-            }
-        }
-        return out.join('\n');
-    }
     // figsave.match_dpi
     double match_dpi() {
         std::vector<double> px(panels_.size(), 0.0);
@@ -3195,7 +3204,8 @@ private:
         };
         auto exact = [](double b, double p) { return b > 0 && std::abs(p * (1.0 - kDpiMinF / b)) < 0.02; };
         double p = 0, best = need(p);
-        if (best >= kDpiMinF || best <= 0) return std::min(std::max(best > 0 ? best : kDpiMinF, kDpiMinF), kDpiMaxF);
+        // (a hair more: a borderless picture must not lose its last pixel to a rounding)
+        if (best >= kDpiMinF || best <= 0) return std::clamp(best * (1.0 + 1e-6), kDpiMinF, kDpiMaxF);
         for (int r = 0; r < 8; r++) {
             const double f = best / kDpiMinF;
             set_size(W_ * f, H_ * f);

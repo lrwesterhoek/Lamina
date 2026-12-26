@@ -1,10 +1,15 @@
-// The Runs tab's Load settings (a run's options back into the Grids tab), and the Grids tab set up for a simulation
-// that the app has made (a lattice twin, a zoom)
+// The Runs tab's Load settings (a run's options back into the Grids tab), the Grids tab set up for a simulation
+// that the app has made (a lattice twin, a zoom), and its new hi-res slice as Explore's map shows it
 #include <algorithm>
 #include <cstdio>
 #include <filesystem>
 #include <map>
 
+#include <QComboBox>
+#include <QDoubleSpinBox>
+#include <QLineEdit>
+#include <QPushButton>
+#include <QSpinBox>
 #include <QTabWidget>
 
 #include "job_tabs.h"
@@ -99,6 +104,7 @@ void JobTabs::load_run_settings(const runlog::RunRecord& rec) {
     }
     // a run log does not say which of its flags were chosen: the loaded job is the run's on Automatic, but for double
     // precision and a sampled PS-DTFE run's count (keep_run_count)
+    kept_ticks_[0][spec.sim] = spec.snapshots;
     json::object d = spec.to_dict();
     for (const auto& kv : rec.settings())      // (its 'quality': the log's cell average)
         if (d.contains(kv.key())) d[kv.key()] = kv.value();
@@ -216,6 +222,46 @@ bool JobTabs::use_zoom(const std::string& folder) {
     changed();
     if (status_message) status_message("Grids is set up for the zoom's cluster");
     return true;
+}
+
+// ================================================================ From Explore
+// that map's slice, or why it is none of this simulation
+static ShownSlice slice_of(const std::function<ShownSlice()>& explore, const std::string& sim) {
+    ShownSlice s;
+    s.why = "Explore shows no map";
+    if (explore) s = explore();
+    if (s.why.empty() && s.sim != sim) s.why = "Explore shows " + (s.sim.empty() ? std::string("another file") : s.sim);
+    return s;
+}
+
+void JobTabs::sync_from_explore() {
+    from_explore_->setVisible(plane_combo_->findData(kNewSlice) >= 0);
+    const std::string why = slice_of(explore_slice, sim).why;
+    from_explore_->setEnabled(why.empty());
+    from_explore_->setToolTip(why.empty() ? QString("Its map's axis, position, thickness and window") : qs(why));
+}
+
+void JobTabs::from_explore() {
+    const ShownSlice s = slice_of(explore_slice, sim);
+    if (!s.why.empty() || plane_combo_->findData(kNewSlice) < 0) return sync_from_explore();
+    const auto mpc = [](double x) {               // (four decimals: a thousandth of a cell and finer)
+        QString t = QString::number(x, 'f', 4);
+        while (t.endsWith('0')) t.chop(1);
+        return t.endsWith('.') ? t.chopped(1) : t;
+    };
+    loading_ = true;
+    plane_combo_->setCurrentIndex(plane_combo_->findData(kNewSlice));
+    p_axis_->setCurrentIndex(s.axis);
+    p_center_->setText(mpc(s.position));
+    p_planes_->setValue(s.thickness > 0 ? std::max<int>(p_planes_->value(), jobs::kPlaneGhostingMin) : 1);
+    if (s.thickness > 0) p_thick_->setValue(s.thickness);
+    const std::string uv = jobs::slice_axes(std::string(1, "xyz"[s.axis]));
+    QStringList window;
+    for (const char a : uv)
+        for (const double x : s.part[size_t(a - 'x')]) window << mpc(x);
+    p_window_->setText(s.whole ? QString() : window.join(' '));
+    loading_ = false;
+    changed();
 }
 
 }  // namespace lamina::app

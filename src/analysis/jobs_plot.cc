@@ -77,7 +77,11 @@ FigureOpt read_opt(const json::object& o) {
     for (const auto& c : o.at("choices").as_array()) f.choices.push_back(machine::py_str(c));
     if (const json::value* n = o.if_contains("names"))
         for (const auto& [value, name] : n->as_object()) f.names[std::string(value)] = std::string(name.as_string());
+    if (const json::value* n = o.if_contains("tips"))
+        for (const auto& [value, tip] : n->as_object()) f.tips[std::string(value)] = std::string(tip.as_string());
     f.help = std::string(o.at("help").as_string());
+    if (const json::value* z = o.if_contains("zero")) f.zero = std::string(z->as_string());
+    f.outputs = o.contains("outputs") && o.at("outputs").as_bool();
     for (const auto& x : o.at("limits").as_array()) f.limits.push_back(runlog::py_float(x).value_or(0.0));
     f.row = std::string(o.at("row").as_string());
     f.more = o.contains("more") && o.at("more").as_bool();
@@ -204,6 +208,19 @@ bool has_grids(const std::string& snapdir, const std::string& method, const std:
     return method == "dtfe" ? dtfe : (ps || dtfe);
 }
 
+std::vector<std::string> output_prefixes(const std::string& sim_path) {
+    std::set<std::string> out;
+    for (const auto n : snapdirs(sim_path))
+        for (const auto& e : list_dir(join(sim_path, "snapdir_" + snap3(n))))
+            for (const std::string end : {".a_den", ".den"})
+                if (e[0] != '.' && e.size() > end.size() && e.compare(e.size() - end.size(), end.size(), end) == 0) {
+                    out.insert(e.substr(0, e.size() - end.size()));
+                    break;
+                }
+    out.erase("ps_output"), out.erase("output");
+    return {out.begin(), out.end()};
+}
+
 std::vector<std::string> plane_sidecars(const std::string& sim_path) {
     std::vector<std::string> a, b;
     for (const auto& e : list_dir(sim_path)) {
@@ -246,6 +263,8 @@ PlotSpec PlotSpec::from_dict(const json::object& d) {
     if (const json::value* v = d.if_contains("smooth"))
         if (const auto f = runlog::py_float(*v)) s.smooth = *f;
     if (const json::value* v = d.if_contains("smooth_mpc")) s.smooth_mpc = std::max(as_float(*v), 0.0);
+    s.smooth_maps_mpc = s.smooth_mpc;                    // (one length for both, before)
+    if (const json::value* v = d.if_contains("smooth_maps_mpc")) s.smooth_maps_mpc = std::max(as_float(*v), 0.0);
     if (const json::value* v = d.if_contains("n_boot")) s.n_boot = as_int(*v);
     if (const json::value* v = d.if_contains("min_count")) s.min_count = as_int(*v);
     if (const json::value* v = d.if_contains("seed")) s.seed = as_int(*v);
@@ -263,6 +282,7 @@ json::object PlotSpec::to_dict() const {
     for (const auto& k : sets) st.emplace_back(k);
     return {{"data_root", data_root}, {"sim", sim},         {"snapshots", sn},         {"sets", st},
             {"method", method},       {"prefix", prefix},   {"smooth", smooth},       {"smooth_mpc", smooth_mpc},
+            {"smooth_maps_mpc", smooth_maps_mpc},
             {"n_boot", n_boot},       {"min_count", min_count}, {"seed", seed},           {"redraw", redraw},
             {"options", options},     {"figures_root", figures_root_}};
 }
@@ -309,6 +329,20 @@ bool PlotSpec::holds(const std::string& set_key, const FigureWhen& when) const {
     return true;
 }
 
+bool PlotSpec::none_ticked(const std::string& set_key, const FigureOpt& o) const {
+    return o.kind == "multi" && holds(set_key, o.when) && text(set_key, o.key) == kNoneTicked;
+}
+
+std::string PlotSpec::about(const FigureSet& fs) const {
+    std::string out = fs.about;
+    for (const auto& o : fs.opts)
+        if (const auto at = out.find("{" + o.key + "}"); at != std::string::npos) {
+            const json::value v = opt(fs.key, o.key);
+            out.replace(at, o.key.size() + 2, v.is_number() ? g_text(as_float(v)) : str(v));
+        }
+    return out;
+}
+
 bool PlotSpec::uses(const std::string& what) const {
     if (sets.empty()) return true;
     for (const auto& k : sets)
@@ -316,6 +350,15 @@ bool PlotSpec::uses(const std::string& what) const {
             for (const auto& u : fs->uses)
                 if (u.what == what && holds(k, u.when)) return true;
     return false;
+}
+
+bool PlotSpec::smooths(bool maps) const {
+    PlotSpec of = *this;
+    std::erase_if(of.sets, [&](const std::string& k) {
+        const FigureSet* fs = figure_table().find(k);
+        return !fs || (fs->group == "Maps") != maps;
+    });
+    return sets.empty() || (!of.sets.empty() && of.uses("smoothing"));
 }
 
 std::vector<std::string> slice_map_args(const json::object& options) {
@@ -342,9 +385,10 @@ std::vector<std::string> PlotSpec::common_args(const std::string& key) const {
     if (!prefix.empty()) a.insert(a.end(), {"--prefix", prefix});
     if (smooth > 0) a.insert(a.end(), {"--smooth", g_text(smooth)});
     const FigureSet* fs = figure_table().find(key);
-    if (smooth_mpc > 0 && fs && !fs->has_opt("smooth_mpc") &&
+    const double length = fs && fs->group == "Maps" ? smooth_maps_mpc : smooth_mpc;
+    if (length > 0 && fs && !fs->has_opt("smooth_mpc") &&
         std::any_of(fs->uses.begin(), fs->uses.end(), [&](const FigureUse& u) { return u.what == "smoothing" && holds(key, u.when); }))
-        a.insert(a.end(), {"--smooth-mpc", g_text(smooth_mpc)});
+        a.insert(a.end(), {"--smooth-mpc", g_text(length)});
     return a;
 }
 
@@ -629,6 +673,7 @@ std::vector<Step> PlotSpec::steps() const {
     for (const auto& fs : t.sets) {
         const std::string& key = fs.key;
         if (std::find(sets.begin(), sets.end(), key) == sets.end()) continue;
+        if (std::any_of(fs.opts.begin(), fs.opts.end(), [&](const FigureOpt& o) { return none_ticked(key, o); })) continue;
         const std::string script = script_file(fs);
         const std::vector<std::string> base = {py, script};
         const std::string& name = fs.title;
@@ -813,6 +858,18 @@ bool PlotSpec::met(const std::string& need, std::optional<int64_t> snap) const {
     return groups || (need == "halos" && trees());
 }
 
+bool PlotSpec::will(const std::string& need, std::optional<int64_t> snap) const {
+    const std::string sp = sim_path(), root = prefix.empty() ? "ps_output" : prefix;
+    for (const auto& c : coming) {
+        if (c.sim_path != sp || !c.what.count(need) || (snap && !c.has(*snap))) continue;
+        const bool either = need == "grids" || need == "hires";                    // (of PS-DTFE or standard DTFE)
+        if (either && c.method != "ps" ? method != "ps" && prefix.empty()
+            : either || need == "ps" || need == "caustics" ? c.prefix == root && !(either && method == "dtfe") : true)
+            return true;
+    }
+    return met(need, snap);
+}
+
 std::set<std::string> PlotSpec::on_disk() const {
     std::set<std::string> out;
     if (!sim.empty() && root_ok(data_root))
@@ -841,6 +898,13 @@ std::set<std::string> PlotSpec::map_fields() const {
         if (ps && have("velDispTensor")) out.insert("dispersion_tensor");
     }
     return out;
+}
+
+bool PlotSpec::grids_coming() const {
+    const std::string sp = sim_path();
+    return std::any_of(snapshots.begin(), snapshots.end(), [&](int64_t n) {
+        return std::any_of(coming.begin(), coming.end(), [&](const Coming& c) { return c.sim_path == sp && c.what.count("grids") && c.has(n); });
+    });
 }
 
 std::string PlotSpec::cannot(const FigureSet& fs, const std::set<std::string>& there) const {
@@ -878,14 +942,14 @@ void PlotSpec::needs_problems(Problems& out) const {
         }
         if (what == "trees" || what == "ics") {
             ticked.insert(ticked.end(), whole.begin(), whole.end());
-            if (!ticked.empty() && !met(what, std::nullopt))
+            if (!ticked.empty() && !will(what, std::nullopt))
                 out.emplace_back("warning", joined(ticked, "; ") + (what == "trees" ? ": merger trees" : ": initial conditions") + " missing, see the Data tab");
             continue;
         }
         std::vector<int64_t> missing;
         if (!ticked.empty())
             for (const auto n : snaps)
-                if (!met(what, n)) missing.push_back(n);
+                if (!will(what, n)) missing.push_back(n);
         if (!missing.empty()) {
             const std::string these = list(missing), sets_ = joined(ticked, "; ");
             if (what == "grids")
@@ -893,17 +957,17 @@ void PlotSpec::needs_problems(Problems& out) const {
                                                 " first or untick " + (many(missing) ? "them" : "it"));
             else if (what == "ps") out.emplace_back("warning", sets_ + ": no PS-DTFE grids for " + these);
             else if (what == "hires") out.emplace_back("warning", sets_ + ": make a hi-res slice of " + these + " first");
-            else if (what == "caustics") out.emplace_back("warning", sets_ + ": run " + these + " with Caustics ticked first");
+            else if (what == "caustics") out.emplace_back("warning", sets_ + ": run " + these + " with caustics first");
             else out.emplace_back("warning", sets_ + (what == "particles" ? ": no particles for " : ": no group catalogue for ") + these + ", see the Data tab");
         }
-        if (!whole.empty() && !met(what, std::nullopt)) {
+        if (!whole.empty() && !will(what, std::nullopt)) {
             const std::string sets_ = joined(whole, "; ");
             if (what == "grids") out.emplace_back("warning", sets_ + ": no " + kind + "grids yet");
             else out.emplace_back("warning", sets_ + (what == "particles" ? ": particles" : ": group catalogues") + " missing, see the Data tab");
         }
     }
     if (std::find(sets.begin(), sets.end(), "fields") != sets.end() && own("fields", "maps")) {
-        const auto there = map_fields();
+        const auto there = grids_coming() || none_ticked("fields", t.find("fields")->opts.at(0)) ? std::set<std::string>() : map_fields();
         const auto maps = words(str(opt("fields", "maps")));
         if (!there.empty() && !maps.empty() && std::none_of(maps.begin(), maps.end(), [&](const std::string& m) { return there.count(m) > 0; }))
             out.emplace_back("later", t.find("fields")->title + ": no grid of the ticked fields");
@@ -913,7 +977,7 @@ void PlotSpec::needs_problems(Problems& out) const {
         for (const auto& name : words(str(opt("crossbox", "sims")))) {
             PlotSpec there = *this;
             there.sim = name;
-            if (is_dir(there.sim_path()) && !there.met("grids", std::nullopt)) without.push_back(name);
+            if (is_dir(there.sim_path()) && !there.will("grids", std::nullopt)) without.push_back(name);
         }
         if (!without.empty()) out.emplace_back("warning", t.find("crossbox")->title + ": no " + kind + "grids for " + joined(without, ", "));
     }
@@ -991,14 +1055,19 @@ void PlotSpec::renew(double cell, double cell_512) {
     for (auto& [k, g] : all)
         if (g.is_object())
             for (const char* o : {"smooth_mpc", "n_boot", "min_count", "seed", "force", "raw", "pointeval_only"}) g.as_object().erase(o);
-    if (smooth > 0) {
+    if (smooth > 0) {                                     // (kept in cells until those of the ticked sets have a size, or a length is given)
         const bool voids = std::any_of(sets.begin(), sets.end(), [](const std::string& k) {
             const auto& u = figure_table().find(k)->uses;
             return k != "fields" && std::any_of(u.begin(), u.end(), [](const FigureUse& x) { return x.what == "smoothing"; });
         });
-        const double size = has("fields") || !voids ? cell : cell_512;
-        if (smooth_mpc > 0) smooth = 0;
-        else if (size > 0) smooth_mpc = std::round(smooth * size * 1e4) / 1e4, smooth = 0;
+        const bool given = smooth_mpc > 0 || smooth_maps_mpc > 0;
+        const auto length = [&](double now, double size) { return now > 0 ? now : std::round(smooth * size * 1e4) / 1e4; };
+        const double of_maps = length(smooth_maps_mpc, cell), of_voids = length(smooth_mpc, cell_512);
+        if (given || ((of_voids > 0 || !voids) && (of_maps > 0 || (voids && !has("fields"))))) {
+            smooth_maps_mpc = of_maps > 0 || given ? of_maps : of_voids;
+            smooth_mpc = of_voids > 0 || given ? of_voids : of_maps;
+            smooth = 0;
+        }
     }
 }
 
@@ -1025,6 +1094,11 @@ Problems PlotSpec::problems() const {
     if (!absent.empty()) out.emplace_back("error", joined(absent, "; ") + ": not installed, untick " + (absent.size() > 1 ? "them" : "it"));
     needs_problems(out);
     choice_problems(out);
+    for (const auto& fs : t.sets)
+        if (has(fs.key.c_str()))
+            for (const auto& o : fs.opts)
+                if (none_ticked(fs.key, o))
+                    out.emplace_back("hint", fs.title + ": tick a " + (o.key == "only" ? "figure" : o.key == "panels" ? "panel" : "field"));
     for (const char* k : {"pointeval", "panels"}) {
         if (!has(k)) continue;
         const FigureSet* fs = t.find(k);

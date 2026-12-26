@@ -104,7 +104,9 @@ def t_table():
     have = json.loads(FT.TABLE.read_text("utf-8"))
     _job_reports.same(FT.structure(have), json.loads(json.dumps(FT.structure(FT.table(rs)))))
     for o in [o for s in have["sets"] for o in s["opts"]] + have["void_halo_opts"]:
-        assert set(o.get("names", {})) <= set(o["choices"]), (o["key"], o["names"], o["choices"])
+        values = {"false", "true"} if o["kind"] == "bool" else set(o["choices"])
+        assert set(o.get("names", {})) <= values and set(o.get("tips", {})) <= values, (o["key"], o.get("names"), o.get("tips"), values)
+        assert "zero" not in o or o["kind"] in ("int", "float") and (o["limits"] or [0])[0] == 0, o
     if not LAMINA.is_file():
         raise Skip(f"{LAMINA} is not built")
     pr = subprocess.run([str(LAMINA), "job", "figure-sets"], capture_output=True, text=True, timeout=60,

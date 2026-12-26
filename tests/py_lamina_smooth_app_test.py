@@ -253,8 +253,8 @@ def t_tabs():
         assert d["jobs"]["spec"]["quality"] == q and d["jobs"]["custom"]["quality"] == q, (q, d["jobs"]["spec"], d["jobs"]["custom"])
         assert d["jobs"]["spec"]["output_prefix"] == ("ps_smooth" if q == "smooth" else "ps_output"), d["jobs"]["spec"]["output_prefix"]
         seen[q] = [set(shown(t["page"])) for t in d["tabs"]]
-    for page, gone in ((0, ("Cusps and swallowtails too (slower)", "Density-weighted", "Partitions per axis", "Tessellations at once")),
-                       (1, ("Cusps and swallowtails too (slower)", "Sample points file", "Partitions per axis"))):
+    for page, gone in ((0, ("cusps and swallowtails too (slower)", "Density-weighted", "Partitions per axis", "Tessellations at once")),
+                       (1, ("cusps and swallowtails too (slower)", "Sample points file", "Partitions per axis"))):
         for text in gone:
             assert text in seen["exact"][page], (page, text, "is not there with Exact", sorted(seen["exact"][page]))
             assert text not in seen["smooth"][page], (page, text, "is there with Smooth")

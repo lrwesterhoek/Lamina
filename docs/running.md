@@ -11,6 +11,7 @@ The input is Gadget HDF5 by default; `--input-format` selects binary Gadget or t
 also recognised by itself). A snapshot in several files is given with `%i` for the file's number
 (`snap_099.%i.hdf5`); one of its files by its own name is refused. Lengths are in kpc unless `--mpc-unit 1`. `-h`
 lists the common options, `--full-help` all of them. The log on the screen is short; `--verbose` prints every step.
+The log file that the drivers and the app keep beside the grids holds every step, unless `LAMINA_VERBOSE` is set.
 The output files are described in [output-files.md](output-files.md).
 
 ## Exact and Sampled cell averages

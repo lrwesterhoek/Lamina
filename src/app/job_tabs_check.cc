@@ -69,10 +69,7 @@ void JobTabs::MemCheckDelete::operator()(MemCheck* m) const { delete m; }
 bool JobTabs::checking() const { return mcheck_ != nullptr; }
 
 void JobTabs::check_memory() {
-    if (mcheck_) {                      // the button reads "Cancel check"
-        cancel_check();
-        return;
-    }
+    if (mcheck_) return;
     read_widgets();
     const int job = shown_job();
     MemCheckPtr mc(new MemCheck);
@@ -91,7 +88,7 @@ void JobTabs::check_memory() {
         mc->passes.push_back({jobs::detail::name_of(custom.input_file), std::nullopt, {0}});   // the bare line: 0
         mc->spec = custom.clone();
     } else if (job == PIPELINE) {
-        if (pipe.snapshots.empty()) return;
+        if (pipe.snapshots.empty() && !pipe.own_snapshots) return;
         mc->key = pipe.memory_key();
         const std::optional<int64_t> nu = pipe.slice ? std::optional<int64_t>(pipe.nu) : std::nullopt;
         for (const std::string& sim : pipe.sims) {

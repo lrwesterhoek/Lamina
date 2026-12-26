@@ -42,11 +42,10 @@ inline void report(int const verboseLevel)
 {
     auto const v = snapshot();
     if ( v.empty() ) return;
-    if ( verboseLevel == 1 )
-        for (auto const &p : v)
-            if ( p.first.find( "--tessellation-cache hit" ) != std::string::npos )
-                MESSAGE::Message( MESSAGE::brief( verboseLevel ) ) << "   tessellation      : " << p.second.count
-                        << " read from the cache (--tessellation-cache hit)\n" << MESSAGE::Flush;
+    for (auto const &p : v)
+        if ( p.first.find( "--tessellation-cache hit" ) != std::string::npos )
+            MESSAGE::Message( MESSAGE::shortOnly( verboseLevel ) ) << "   tessellation      : " << p.second.count
+                    << " read from the cache (--tessellation-cache hit)\n" << MESSAGE::Flush;
     MESSAGE::Message message( verboseLevel );
     message << "phase totals (wall seconds summed over all threads and sub-domains):\n";
     for (auto const &p : v)

@@ -40,7 +40,7 @@ public:
     void set_output(std::shared_ptr<const explore::OutputSet> o, const explore::flow::Outputs& outputs);
     // the map on screen (nullopt: none, or no flow lines over it): asks for its lines; the layer to draw now
     std::optional<FlowLayer> layer(const std::optional<SliceGeom>& g);
-    void set_3d(bool on);                                       // the 3D view in the map's place, which draws none
+    void set_away(const std::string& why);                      // another view in the map's place, which draws none ('': the map)
     bool busy() const { return job_ != nullptr; }
     bool shows_lines() const { return res_ != nullptr; }        // lines on screen (maybe the last ones, while busy)
     std::string mode() const;                                   // "" (off), "stream", "path", "streak", "particles"
@@ -66,7 +66,7 @@ private:
     std::optional<FlowLayer> build() const;                    // the canvas layer of the lines shown
 
     QFormLayout* form_;
-    bool in_3d_ = false;
+    std::string away_;
     QComboBox *mode_ = nullptr, *from_ = nullptr, *colour_ = nullptr, *spread_ = nullptr, *reso_ = nullptr;
     QHBoxLayout* reso_row_ = nullptr;
     QLayout *colour_row_ = nullptr, *spread_row_ = nullptr;

@@ -18,7 +18,7 @@ MOVED = {(job, "favor"): None for job in ("grids", "pipeline", "custom")}
 # (job, key) of the reference: {its value there: the app's value}
 VALUES = {}
 # (job, key) that the app alone saves
-APP_ONLY = {("pipeline", "plan_nu"), ("plots", "smooth_mpc"), ("plots", "n_boot"), ("plots", "min_count"), ("plots", "seed"), ("plots", "redraw"),
+APP_ONLY = {("pipeline", "plan_nu"), ("plots", "smooth_mpc"), ("plots", "smooth_maps_mpc"), ("plots", "n_boot"), ("plots", "min_count"), ("plots", "seed"), ("plots", "redraw"),
             ("grids", "tess_folder"), ("pipeline", "tess_folder"), ("grids", "keep_tess"), ("pipeline", "keep_tess"),
             ("custom", "after_steps"), ("custom", "stream_twins"),
             ("custom", "tess_folder"), ("custom", "keep_tess"), ("pipeline", "slice"), ("pipeline", "snapshots"), ("pipeline", "maps")}
@@ -62,12 +62,14 @@ def as_the_tabs(jobs):
     """Saved jobs {job: settings} as the app's tabs hold them, for the reference's window, and the folders of Settings that go
     with them: one simulation for Grids, Plots and Data, the reference's one list of snapshots for the first two; one scratch
     folder for all (the first job's that has one), no tessellation folder of a grid run's own; what Data gets is merged too;
-    no Advanced setting without a row (the samples of a cell: Sampled's)."""
+    no Advanced setting without a row (the samples of a cell: Sampled's); no dry run (the Run menu's, for one job)."""
     jobs = json.loads(json.dumps(jobs))
     runs = [jobs[k] for k in ("spec", "pipeline", "custom") if k in jobs]
     folders = {"scratch": next((d["scratch_dir"] for d in runs if d.get("scratch_dir")), "")}
     for d in runs:
         d.update(scratch_dir=folders["scratch"], tess_cache="")
+        if "plan_only" in d:
+            d["plan_only"] = False
         if d.get("advanced"):
             sampled = d.get("quality") == "fast" and d.get("estimator", "ps") == "ps"
             d["advanced"] = {k: v for k, v in d["advanced"].items() if k not in NO_ROW and (sampled or k != "nsub")}

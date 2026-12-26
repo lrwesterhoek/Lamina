@@ -543,7 +543,7 @@ std::string field_extrema_kind(const std::string& field) {
 
 std::string extrema_text(const std::string& kind) {
     if (kind == "velocity_divergence_maxima") return "maxima of the smoothed velocity divergence, as +";
-    if (kind == "single_stream_regions") return "single-stream regions, dotted";
+    if (kind == "single_stream_regions") return "single-stream regions, dotted: the largest ball in each";
     if (kind == "potential_maxima") return "maxima of the gravitational potential, as +";
     return "";
 }
@@ -586,7 +586,7 @@ std::string void_info(const VoidCatalogue& c, int64_t k, bool short_text) {
     const size_t i = size_t(k);
     auto mpc = [](double v) { return std::isnan(v) ? std::string("none") : f2(v) + " Mpc"; };
     char dbuf[64];
-    std::snprintf(dbuf, sizeof dbuf, "%.3f", c.delta[i]);
+    std::snprintf(dbuf, sizeof dbuf, "%s%.3f", c.delta[i] < 0 ? "−" : "", std::fabs(c.delta[i]));
     const std::string depth = std::string("δ_min ") + (std::isnan(c.delta[i]) ? "none" : dbuf);
     if (short_text)
         return "void " + std::to_string(k) + ": R_v " + mpc(c.r_v[i]) + ", " +
@@ -606,6 +606,22 @@ std::string void_info(const VoidCatalogue& c, int64_t k, bool short_text) {
     return "<b>void " + std::to_string(k) + "</b> · centre (" + centre + ") Mpc · " + depth + "<br>" + radii + "<br>" +
            (ell.empty() ? "no ellipsoid: only its centre is marked" : "ellipsoid a, b, c = " + ell) +
            (std::isnan(c.r_eff[i]) ? "" : "<br>R_eff " + mpc(c.r_eff[i]));
+}
+
+std::string depth_text(double delta) {
+    char b[64];
+    std::snprintf(b, sizeof b, "%.3f", std::fabs(delta));
+    return std::string("δ_min ") + (delta < 0 ? "−" : "") + b;
+}
+
+std::string void_line(const VoidCatalogue& c, int64_t k, bool ellipsoids, bool dashed) {
+    const size_t i = size_t(k);
+    auto radius = [](const char* name, double v) { return std::string(" · ") + name + " " + (std::isnan(v) ? "none" : f2(v) + " Mpc"); };
+    std::string t = "<b>void " + std::to_string(k) + "</b>";
+    if (ellipsoids) t += radius("R_ell", c.drawn.r[i]);
+    if (!ellipsoids || dashed) t += radius("R_v", c.r_v[i]);
+    if (!ellipsoids && dashed) t += radius("R_eff", c.r_eff[i]);
+    return std::isnan(c.delta[i]) ? t : t + " · " + depth_text(c.delta[i]);
 }
 
 std::string voids_applicable(const OutputSet* o) {

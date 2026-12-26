@@ -78,6 +78,7 @@ def apply_own_file():
     if getattr(Spec, "_lamina_own_file", False):
         return
     Spec._lamina_own_file = True
+    apply_split_log()
     start, steps = rs.RunSpec(), Spec.steps
     names = list(inspect.signature(Spec.__init__).parameters)[1:]
     values = dict(zip(names, Spec.__init__.__defaults__, strict=True))
@@ -97,6 +98,20 @@ def apply_own_file():
         return [*out, rs.Step("extra grids and copies", [str(rs.LAMINA), "run", "after", self.estimator, str(self.output_root())],
                               env, after=out[-1].label)]
     Spec.steps = app_steps
+
+
+def apply_split_log():
+    """... and its log: DTFE and PS-DTFE write two logs in one stream (LAMINA_SPLIT_LOG): 'lamina split-log' in the place of tee puts the whole one
+    in the file and shows the short one."""
+    export_line = rs._export_line
+
+    def piped(st, log):
+        run = rs.shell(st.argv, st.env) + " 2>&1 | "
+        if not re.match(r"(PS-)?DTFE", Path(st.argv[0]).name):
+            return run + "tee " + rs._q(log)
+        return "LAMINA_SPLIT_LOG=1 " + run + rs.shell([str(rs.LAMINA), "split-log", log], {})
+    rs.Step.line = lambda st: piped(st, st.tee) if st.tee else rs.shell(st.argv, st.env)
+    rs._export_line = lambda st: export_line(st).replace(rs.shell(st.argv, st.env) + " 2>&1 | tee " + rs._q(st.tee + ".partial"), piped(st, st.tee + ".partial"))
 
 
 def apply_quality():
@@ -337,7 +352,7 @@ def apply_data():
     size = rd.DataSpec.download_bytes
 
     def app_bytes(self):
-        """... and the chunks that are missing of a snapshot that has some."""
+        """... and the chunks that are missing of a snapshot that has some, and the initial conditions: 32 bytes a particle."""
         import h5py
         raw, merged = size(self)
         for n in set(self.snapshots) if self.download_snapshots else ():
@@ -346,6 +361,10 @@ def apply_data():
                 with h5py.File(files[0], "r") as h:
                     of = int(h["Header"].attrs["NumFilesPerSnapshot"])
                 raw += int((rs.dm_particles(self.sim) or 0) * rs.RAW_BYTES_PER_PARTICLE * max(of - len(files), 0) / of)
+        if (self.download_ics or self.convert_ics) and not rd.sim_state(self.sim_path())["ics_converted"]:
+            ics = (rs.dm_particles(self.sim) or 0) * 32
+            raw += ics * (self.download_ics and not any(_opens(self.sim_path() / f) for f in ("ics.hdf5", "snap_ics.hdf5")))
+            merged += ics * self.convert_ics
         return raw, merged
     rd.DataSpec.steps, rd.DataSpec.problems, rd.DataSpec.download_bytes = app_steps, app_problems, app_bytes
 

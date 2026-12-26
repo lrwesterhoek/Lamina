@@ -265,12 +265,12 @@ LONG = """echo 'Processing snapshot 4'; echo '[partitions 3/8 | 37%] elapsed 3s,
 sleep 60 & echo $! > "{pid}"; echo READY; wait $!"""       # (the step ends as its program does, whichever of the two Stop reaches first)
 
 
-def app_run(tmp, script, repo=None, **spec):
+def app_run(tmp, script, repo=None, more_env=None, tee="own.runlog", **spec):
     f = tmp / "spec.json"
     bash = (shutil.which("bash") or "bash") if sys.platform == "win32" else "bash"
-    steps = [{"label": "long", "argv": [bash, "-c", script], "tee": str(tmp / "own.runlog")}]
+    steps = [{"label": "long", "argv": [bash, "-c", script], "tee": tee and str(tmp / tee)}]
     f.write_text(json.dumps({"steps": steps, **spec}))
-    env = plain_env(tmp, LAMINA_GUI_NO_NOTIFY=1, **({"LAMINA_REPO": repo} if repo else {}))
+    env = plain_env(tmp, LAMINA_GUI_NO_NOTIFY=1, **({"LAMINA_REPO": repo} if repo else {}), **(more_env or {}))
     out = subprocess.run([str(APP), "--run-steps", str(f)], capture_output=True, text=True, env=env, timeout=120)
     assert out.returncode == 0, (spec, out.returncode, out.stderr[-500:])
     return json.loads(out.stdout.strip().splitlines()[-1])
@@ -300,6 +300,17 @@ def t_stop_anywhere(tmp):
             assert got["closed"] == [[False, True], [True, False]], got["closed"]
         said.append(by)
     return ", ".join(said)
+
+
+def t_driver_log(tmp):
+    """Open log after a job on a simulation, whose driver keeps the whole log beside the grids: that run's, and the failed one's
+    after a run that failed."""
+    folder = tmp / "driver's"
+    folder.mkdir(exist_ok=True)
+    root = (folder / "ps_output").as_posix()
+    run = f"""echo "   output            : {root}"; sleep 0.1; echo whole > "{root}.runlog.partial"; echo on; sleep 0.1; mv "{root}.runlog.partial" "{root}.runlog"""
+    got = [app_run(tmp, run + end, tee="")["last_log_path"] for end in ('"', '.failed"; exit 1', '"')]
+    assert got == [f"{root}.runlog", f"{root}.runlog.failed", f"{root}.runlog"], got
 
 
 def t_time_left(tmp):
@@ -340,6 +351,27 @@ def t_stack(tmp):
     verbose = subprocess.run([*argv[:-1], str(tmp / "another stack")], check=True, capture_output=True, text=True,
                              env={**env, "LAMINA_VERBOSE": "2"}).stdout.splitlines()
     assert [g["info"]["slices"] for g in lamina_progress(verbose) if "slices" in g["info"]][-1] == [16, 16], verbose
+
+
+def t_figures(tmp):
+    """The Figures tab while a job draws: its list grows by itself, the newest first; the chosen figures stay chosen and the list
+    stays where it was scrolled to. An older run's picture is not among them."""
+    figs = tmp / "drawn figures"
+    figs.mkdir(exist_ok=True)
+    pic = tmp / "one pixel.png"
+    pic.write_bytes(bytes.fromhex("89504e470d0a1a0a0000000d4948445200000001000000010800000000" "3a7e9b55" "0000000a49444154789c63600000000200" "01"
+                                  "48afa471" "0000000049454e44ae426082"))
+    shutil.copy(pic, figs / "older.png")
+    os.utime(figs / "older.png", (1e9, 1e9))
+    draw = "; ".join(f'sleep {1.2 if k == 3 else 0.6}; cp "{pic}" "{figs}/drawn {k}.png"' for k in range(6))
+    got = app_run(tmp, draw + "; sleep 1.5", title="Plots of A", tab=3, figures="", more_env={"LAMINA_FIGURES_ROOT": figs})["figures"]
+    seen = [g for g in got if g["running"] and g["names"]]
+    name = "drawn {}.png".format
+    lists = [g["names"] for i, g in enumerate(seen) if not i or g["names"] != seen[i - 1]["names"]]
+    assert lists == [[name(k) for k in range(len(l) - 1, -1, -1)] for l in lists] and len(lists) > 3 and len(lists[-1]) == 6, lists
+    after = [g for g in seen if len(g["names"]) > 3]
+    assert {tuple(g["chosen"]) for g in after} == {(name(1), name(0))} and {g["top"] for g in after} == {name(1)}, after
+    return f"{len(lists)} lists"
 
 
 def t_problems(tmp):
@@ -616,6 +648,13 @@ def t_queue_by_itself(tmp):
     assert go("a stopped job run again, a finished one not", [{"add": bad}, {"stop": True}, idle, first, again, idle, {"add": ok[0]},
                                                               idle, {"row": 1}, again]) == \
         [[R], [R], [S], [S], [R], [F], [F, R], [F, D], [F, D], [F, D]]
+    # the red box: a job's button answers for that job, the other's failure stays until the box is closed
+    (tmp / "out of memory.hdf5").write_bytes(b"no snapshot")       # (its name in the log is what the button is for)
+    own = {"kind": "custom", "spec": {"input_file": str(tmp / "out of memory.hdf5"), "estimator": "dtfe", "grid": 8, "output_dir": str(tmp)},
+           "title": "", "state": "waiting"}
+    red = [x["red"] for x in app_queue(tmp, [], {"start": False, "do": [{"run": bad}, idle, {"run": own}, idle, {"press": "Check memory"}, {"press": "Dismiss"}]},
+                                       plain_env(tmp, LAMINA_GUI_NO_NOTIFY=1))["done"]]
+    assert "Out of memory" in red[3] and "Field maps: " in red[3] and "Out of memory" not in red[4] and "Field maps: " in red[4] and not red[5], red
     # a pause that a job caused ends once no job waits, one the user chose stays; each says how many wait
     noted = tmp / "noted bin" / ("osascript" if sys.platform == "darwin" else "notify-send")
     noted.parent.mkdir(exist_ok=True)
@@ -728,7 +767,10 @@ def app_part():
           "closed: a question, then every program of the job ended first", lambda: t_stop_anywhere(tmp), required=True, windows=None)
     check("the time left in the status bar: the running snapshot's own, no mean over skipped ones, elapsed past the others' "
           "pace", lambda: t_time_left(tmp), required=True)
+    check("Open log: the whole log that a simulation's grids keep beside them, the failed run's after one that failed", lambda: t_driver_log(tmp),
+          required=True)
     check("a slice stack's progress, as the tool prints it", lambda: t_stack(tmp), required=True)
+    check("the Figures tab while a job draws: the list grows, the chosen figures and the list's place stay", lambda: t_figures(tmp), required=True)
     words.check("the log's next problem and the status text's link: the lines the status counts", lambda: t_problems(tmp),
                 required=True, windows=None)
     words.check("the demo refused: why, and it does not open after the next job", lambda: t_demo_refused(tmp), required=True, windows=None)

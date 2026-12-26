@@ -57,6 +57,7 @@ constexpr int kSigmaPauseMs = 700;          // the arrows of the smoothing box: 
 
 const char* const kVoidTip = "Click a void on the map for its details";
 const char* const kSizeTip = "R_ell = (a b c)^⅓ of ellipsoids, R_v of spheres";
+const char* const kReffTip = "R_eff, dashed: (a b c)^⅓ of the catalogue's fit";
 const char* const kDepthTip = "δ_min: the smoothed density contrast at the void's minimum";
 }  // namespace
 
@@ -112,7 +113,9 @@ VoidsPanel::VoidsPanel(QFormLayout* form, QWidget* owner, std::string lamina, st
     shape_->addItem("ellipsoids", "ellipsoid");
     shape_->addItem("spheres of R_v", "sphere");
     shape_->addItem("ellipsoids and R_v", "both");
-    row->addWidget(shape_);
+    shape_->addItem("spheres of R_v and R_eff", "radii");
+    shape_->setItemData(shape_->count() - 1, qs(kReffTip), Qt::ToolTipRole);
+    row->addWidget(shape_, 1);
     form->addRow(tick_, row);
     row = new WrapRow;
     row->addWidget(new QLabel("Smoothing"));
@@ -176,11 +179,6 @@ VoidsPanel::VoidsPanel(QFormLayout* form, QWidget* owner, std::string lamina, st
     info_->setTextFormat(Qt::RichText);
     info_->setStyleSheet("color: gray");
     form->addRow("", info_);
-    go_ = new QPushButton("Go to the void's centre");
-    row = new WrapRow;
-    row->addWidget(go_);
-    go_row_ = row;
-    form->addRow("", go_row_);
     form->setRowVisible(note_, false);
     show_picked();
 
@@ -193,6 +191,7 @@ VoidsPanel::VoidsPanel(QFormLayout* form, QWidget* owner, std::string lamina, st
     connect(pause_, &QTimer::timeout, this, [this] { sigma_commit(); });
 
     auto redraw = [this] {
+        drop_hidden();
         count_note();
         if (changed) changed();
     };
@@ -223,11 +222,6 @@ VoidsPanel::VoidsPanel(QFormLayout* form, QWidget* owner, std::string lamina, st
         const Entry* e = entry();
         if (e && e->cat && show_density) show_density(e->cat->sigma);
     });
-    connect(go_, &QPushButton::clicked, this, [this] {
-        const Entry* e = entry();
-        if (!e || !e->cat || !picked_ || !geom_ || !go_to) return;
-        go_to(geom_->axis, e->cat->centres[size_t(picked_->second)][size_t(geom_->axis)]);
-    });
     sync();
 }
 
@@ -240,7 +234,6 @@ QWidget* VoidsPanel::widget(const std::string& name) const {
     if (name == "void_rmin") return rmin_;
     if (name == "void_rmax") return rmax_;
     if (name == "void_depth") return depth_;
-    if (name == "void_go") return go_;
     if (name == "void_density") return density_;
     return nullptr;
 }
@@ -730,19 +723,54 @@ bool VoidsPanel::click(double x, double y) {
     const Entry* e = entry();
     if (!e || !e->cat) return false;
     auto k = pick(x, y);
-    if (!k) return false;
-    picked_ = {key_of(*out_, sigma_now_), *k};
-    show_picked();
-    return true;
+    if (k) pick_row(*k);
+    else if (picked_) unpick();
+    return k.has_value();
 }
 
-// the clicked void's details and the way to its centre
+std::string VoidsPanel::line() const {
+    const auto row = picked_row();
+    const Entry* e = row ? entry() : nullptr;
+    return e && e->cat ? ex::void_line(*e->cat, *row, ellipsoids(), dashed()) : "";
+}
+
+std::optional<std::array<double, 3>> VoidsPanel::picked_centre() const {
+    const auto row = picked_row();
+    const Entry* e = row ? entry() : nullptr;
+    return e && e->cat ? std::optional(e->cat->centres[size_t(*row)]) : std::nullopt;
+}
+
+std::optional<VoidMark> VoidsPanel::mark() const {
+    const auto row = picked_row();
+    if (!row) return std::nullopt;
+    VoidMark m;
+    m.text = QString::number(*row);
+    for (const auto& k : shown_.circles)
+        if (k.k == *row) m.outlines.push_back({k.x, k.y, k.rx, k.ry, 0.0, false});
+    for (const auto& k : shown_.ellipses)
+        if (k.k == *row) m.outlines.push_back({k.x, k.y, k.rx, k.ry, k.angle, false});
+    for (const auto& k : shown_.dashed)
+        if (k.k == *row) m.outlines.push_back({k.x, k.y, k.rx, k.ry, 0.0, true});
+    for (const auto& k : shown_.marks)
+        if (k.k == *row) m.marks.push_back({k.x, k.y, k.own});
+    return m;
+}
+
+void VoidsPanel::drop_hidden() {
+    const auto row = picked_row();
+    const Entry* e = row ? entry() : nullptr;
+    if (!e || !e->cat) return;
+    const std::vector<int64_t> r = rows(*e->cat);
+    if (std::find(r.begin(), r.end(), *row) == r.end()) unpick();
+}
+
+// the chosen void's details
 void VoidsPanel::show_picked() {
     const Entry* e = picked_ ? entry() : nullptr;
     const bool any = e && e->cat;
     info_->setText(any ? qs(ex::void_info(*e->cat, picked_->second)) : QString());
     form_->setRowVisible(info_, any);
-    form_->setRowVisible(go_row_, any);
+    if (picked) picked();
 }
 
 void VoidsPanel::density_button() {
@@ -764,13 +792,19 @@ std::vector<int64_t> VoidsPanel::shown_rows() const {
     return e && e->cat ? rows(*e->cat) : std::vector<int64_t>{};
 }
 
-bool VoidsPanel::ellipsoids() const { return shape_->currentData().toString() != "sphere"; }
+bool VoidsPanel::ellipsoids() const {
+    const QString s = shape_->currentData().toString();
+    return s != "sphere" && s != "radii";
+}
 
-bool VoidsPanel::dashed() const { return shape_->currentData().toString() == "both"; }
+bool VoidsPanel::dashed() const {
+    const QString s = shape_->currentData().toString();
+    return s == "both" || s == "radii";
+}
 
 void VoidsPanel::restore_old(const json::object& d) {
     const json::value* v = d.if_contains("void_dashed");
-    if (v && v->is_bool() && v->as_bool() && ellipsoids()) shape_->setCurrentIndex(shape_->findData("both"));
+    if (v && v->is_bool() && v->as_bool()) shape_->setCurrentIndex(shape_->findData(ellipsoids() ? "both" : "radii"));
 }
 
 std::optional<int64_t> VoidsPanel::picked_row() const {
@@ -863,7 +897,6 @@ json::object VoidsPanel::dump() const {
     d["note"] = ss(note_->text());
     d["count"] = ss(count_->text());
     d["info"] = ss(info_->text());
-    d["go_shown"] = form_->isRowVisible(go_row_);
     d["density_button"] = density_->isHidden() ? "" : ss(density_->text());
     d["density_why"] = density_->isEnabled() ? "" : ss(density_->toolTip());
     const Entry* e = entry();

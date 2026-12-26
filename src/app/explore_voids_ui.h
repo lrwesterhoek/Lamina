@@ -2,7 +2,7 @@
 // (lamina voids --json in a helper process, one at a time, cached per output, density file stamp and smoothing),
 // choose which are drawn (ellipsoids, spheres of R_v or both, a size range and -- Luuk's choice 28
 // -- a depth: only voids with delta_min at or below it) and give the map its outlines, the centres' marks and the shown
-// field's own extrema (the catalogue's), the void under a click and a jump to its centre.
+// field's own extrema (the catalogue's), and the void under a click.
 #pragma once
 #include <QObject>
 #include <QProcessEnvironment>
@@ -88,8 +88,11 @@ public:
     void set_compared(bool on);                                // the map shows a comparison: no voids on it
     // the overlay for this map (nullopt: off, not applicable, not found yet)
     std::optional<VoidLayer> layer(const SliceGeom& g);
-    // a click at image (x, y): the void there named under the rows (true when one was hit)
+    // a click at image (x, y): the void there is chosen, else none is (true when one was hit)
     bool click(double x, double y);
+    std::string line() const;                                  // the void chosen: its line ('': none is)
+    std::optional<VoidMark> mark() const;                      // ... and its outlines of the last layer()
+    std::optional<std::array<double, 3>> picked_centre() const;         // ... and its centre (Mpc)
     std::string hover_text(double x, double y) const;          // the void under image (x, y), short, or ''
     double sigma_now() const { return sigma_now_; }            // the committed smoothing (0: production)
     bool searching() const;                                    // (not a search ahead)
@@ -104,7 +107,7 @@ public:
 
     std::function<void()> changed;                             // the overlay changed: redraw
     std::function<void()> noted;                               // state_text() may have changed
-    std::function<void(int axis, double mpc)> go_to;           // show the slice through this point along 'axis'
+    std::function<void()> picked;                              // another void is chosen, or none
     // the density smoothed in 3D at sigma: nullopt when it is the field shown, '' when it can be shown, else why not
     std::function<std::optional<std::string>(double sigma)> density_state;
     std::function<void(double sigma)> show_density;
@@ -117,7 +120,7 @@ public:
     std::string write_csv(const std::string& path) const;
     bool outlines_shown() const;                               // outlines or marks on the map now
     boost::json::object dump() const;                          // tests
-    QWidget* widget(const std::string& name) const;            // voids, shape, sigma, rmin, rmax, depth, go, density
+    QWidget* widget(const std::string& name) const;            // voids, shape, sigma, rmin, rmax, depth, density
 
     // the 3D view (explore_3d_ui): the catalogue the rows draw (null: off, not found yet), its key, its rows in the
     // Sizes range, how they are drawn, the inspected row
@@ -127,8 +130,8 @@ public:
     std::string state_text() const;                            // why no void is drawn ('' where some are)
     std::vector<int64_t> shown_rows() const;
     bool ellipsoids() const;                                   // (else spheres of R_v)
-    bool dashed() const;                                       // R_v dashed beside the ellipsoids
-    void restore_old(const boost::json::object& d);            // settings saved with the tick 'R_v too (dashed)'
+    bool dashed() const;                                       // R_v dashed beside the ellipsoids, R_eff beside R_v
+    void restore_old(const boost::json::object& d);            // settings saved with the tick for the dashed radius
     std::optional<int64_t> picked_row() const;
     void pick_row(int64_t row);                                // inspect this row (as a click on its outline)
     std::string info(int64_t row, bool short_text) const;      // void_info of the shown catalogue's row
@@ -161,6 +164,7 @@ private:
     std::string why_not() const;                               // why this map can have no voids ('' when it can)
     void show_rows();                                          // the options' rows: shown, enabled
     void show_picked();
+    void drop_hidden();                                        // a void chosen that the rows leave out now: chosen no more
     void sync();                                               // the rows, the tick's tip, the sigma box's grid
     void note();
     void count_note();
@@ -175,8 +179,7 @@ private:
     VoidSigmaBox* sigma_ = nullptr;
     QDoubleSpinBox *rmin_ = nullptr, *rmax_ = nullptr;
     VoidDepthBox* depth_ = nullptr;
-    QPushButton *go_ = nullptr, *density_ = nullptr;
-    QLayout* go_row_ = nullptr;
+    QPushButton* density_ = nullptr;
     QLabel *note_ = nullptr, *count_ = nullptr, *info_ = nullptr;
     QTimer *tick_timer_ = nullptr, *pause_ = nullptr;
     QFormLayout* form_;

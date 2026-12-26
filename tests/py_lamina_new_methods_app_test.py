@@ -488,6 +488,12 @@ def t_twin():
     # the initial conditions alone: their memory, not that of a run
     d = dump_twin({"sim": "TNG300", "folder": str(TMP / "needs"), "ics_only": True}, env=have)
     assert "13.6" in note("... its initial conditions only", d, of="needs"), d["window"]
+    rows = [w.get("id") for w in widgets(d["dialog"])]
+    full = dump_twin({"sim": "TNG300", "folder": str(TMP / "needs"), "ics_only": True}, env={**have, "LAMINA_FREE_DISK_GB": "0.01"})
+    assert "choose fewer particles or another disk" in full["window"]["needs"], full["window"]
+    assert not shown(d, "redshifts") and shown(dump_twin({"sim": "TNG300"}, env=have), "redshifts") and rows.index("ics_only") < rows.index("code"), rows
+    d = dump_twin({"sim": "TNG300", "redshifts": "0; 1", "folder": str(TMP / "needs"), "ics_only": True}, env=have)
+    assert button(d, "run") == "on" and "0; 1" not in d["window"]["line"], "a mistake in a row that is hidden"
     d = dump_twin({"sim": "TNG300", "redshifts": "0; 1", "folder": str(TMP / "needs")}, env=have)
     assert note("redshifts '0; 1'", d) and button(d, "run") == "off", d["window"]
     # a redshift from before the start, for one box and for a set

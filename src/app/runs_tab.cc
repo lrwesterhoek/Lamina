@@ -19,6 +19,7 @@
 #include <QHBoxLayout>
 #include <QHeaderView>
 #include <QItemSelection>
+#include <QKeyEvent>
 #include <QLabel>
 #include <QLineEdit>
 #include <QMessageBox>
@@ -225,8 +226,9 @@ std::vector<RunRow> run_rows(std::vector<rl::RunRecord> logs, const std::vector<
         const double bytes = r ? double(r->size_bytes()) : double(ex::output_bytes(o));
         put(C_SIZE, bytes, gb::disk(bytes));
         if (r) row.state = run_state(*r);
-        row.text[C_STATUS] = row.state ? kStates[int(*row.state)].text : dash();
-        if (r && *row.state != RunState::ok)
+        row.then_failed = r && r->ok && (r->attempt == "failed" || r->attempt == "killed") && r->attempt_log && *r->attempt_log != r->path;
+        row.text[C_STATUS] = row.state ? std::string(kStates[int(*row.state)].text) + (row.then_failed ? ", then failed" : "") : dash();
+        if (r && (*row.state != RunState::ok || row.then_failed))
             for (const auto& note : rl::stale_reasons(*r)) row.notes += (row.notes.empty() ? "" : "\n") + note.second;
     }
     return rows;
@@ -382,6 +384,7 @@ RunsTab::RunsTab(std::function<std::string()> data_root, Folders extra_dirs, Fol
     filter_->setPlaceholderText("Filter, e.g. twin 1024 curved");
     filter_->setClearButtonEnabled(true);
     connect(filter_, &QLineEdit::textChanged, this, [this] { fill(); });
+    filter_->installEventFilter(this);
     top->addWidget(filter_, 1);
     v->addLayout(top);
 
@@ -396,7 +399,8 @@ RunsTab::RunsTab(std::function<std::string()> data_root, Folders extra_dirs, Fol
     table_->horizontalHeader()->setSectionResizeMode(QHeaderView::ResizeToContents);
     table_->horizontalHeader()->setStretchLastSection(true);
     connect(table_, &QTableWidget::itemSelectionChanged, this, [this] { show_detail(); });
-    connect(table_, &QTableWidget::cellDoubleClicked, this, [this] { b_explore_->isEnabled() ? open_in_explore() : open_log(); });
+    connect(table_, &QTableWidget::cellDoubleClicked, this, [this] { open_chosen(); });
+    table_->installEventFilter(this);
     table_->horizontalHeader()->setSortIndicator(C_FINISHED, Qt::DescendingOrder);
     table_->setWordWrap(false);
     detail_ = new QPlainTextEdit;
@@ -614,7 +618,7 @@ void RunsTab::fill() {
                 it->setToolTip(q(vwhy));
             }
             if (c == C_STATUS && r.state) {
-                it->setForeground(QColor(kStates[int(*r.state)].colour));
+                it->setForeground(QColor(kStates[int(r.then_failed ? RunState::out_of_date : *r.state)].colour));
                 it->setToolTip(q(r.notes));
             }
             table_->setItem(int(row), c, it);
@@ -705,6 +709,26 @@ void RunsTab::make_missing() {
         }
     }
 }
+
+// Enter in the table or the filter; the down arrow goes from the filter into the table
+bool RunsTab::eventFilter(QObject* o, QEvent* e) {
+    if ((o == table_ || o == filter_) && e->type() == QEvent::KeyPress) {
+        const auto* k = static_cast<QKeyEvent*>(e);
+        const bool plain = !(k->modifiers() & ~Qt::KeypadModifier);
+        if (plain && (k->key() == Qt::Key_Return || k->key() == Qt::Key_Enter)) {
+            open_chosen();
+            return true;
+        }
+        if (plain && o == filter_ && k->key() == Qt::Key_Down && table_->rowCount()) {
+            if (chosen().empty()) table_->selectRow(0);
+            table_->setFocus();
+            return true;
+        }
+    }
+    return QWidget::eventFilter(o, e);
+}
+
+void RunsTab::open_chosen() { b_explore_->isEnabled() ? open_in_explore() : open_log(); }
 
 void RunsTab::open_in_explore() {
     if (const auto* r = selected(); r && r->grids() && on_explore) on_explore(r->root);

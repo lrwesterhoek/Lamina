@@ -31,50 +31,49 @@
  "exact zoom ended by the system": [
   "PS-DTFE was stopped by the system: most likely out of memory"
  ],
+ "exact zoom without the memory it needs": [
+  "Out of memory: zoom a smaller region"
+ ],
  "exact zoom with a tessellation kept whole: the question": [
   ""
  ],
  "exact zoom": [
-  "map title: <b>density ρ/ρ̄</b> · exact cell averages, 64 × 64 on x 10.00–23.33, y 18.33–31.67 Mpc · z = 20.83 Mpc",
-  "Zoom tab, zoomed: Level 1 · <time>",
-  "Zoom tab, the zoom's own colours: Level 1 · <time>",
+  "map title: <b>density ρ/ρ̄</b> · exact cell averages, 64 × 64 · z = 20.83 Mpc",
+  "Zoom tab, zoomed: Evaluated in <time>",
+  "Zoom tab, the zoom's own colours: Evaluated in <time>",
   "Zoom tab, zoomed out: ",
-  "Zoom tab, the same again: Level 1",
+  "Zoom tab, the same again: ",
   "Zoom tab, another slice: Zoom window x 10.00–23.33, y 18.33–31.67 Mpc: magnified, not evaluated here",
   "Zoom tab, another axis: Zoom left: the output or slice changed"
- ],
- "Stretch the colours to the zoom: with the whole cube's range, with a fixed one": [
-  "  [ ] Stretch the colours to the zoom",
-  "  [ ] Stretch the colours to the zoom  (grey)"
  ],
  "a deep zoom's window on another slice": [
   "Zoom window x 14.14–18.31, y 23.32–27.49 Mpc: its surroundings magnified, not evaluated here"
  ],
  "magnified, then back; a zoom three cells thick": [
-  "Level 1 · <time>",
-  "Level 1 · <time>",
   "",
-  "Level 1 · <time>"
+  "",
+  "",
+  "Evaluated in <time>"
  ],
- "the figure grid's exact zoom: evaluated, another slice, back, evaluated there": [
-  "panel 2 in <time>",
-  "panel 2 in <time>; 1 panel magnified: press Evaluate",
-  "panel 2 in <time>",
-  "panel 2 in <time>"
+ "the nested zoom's exact zoom: evaluated, another slice, back, evaluated there": [
+  "",
+  "1 panel magnified: press Evaluate",
+  "",
+  ""
  ],
- "the figure grid's exact zoom of a smoothed map: the panels": [
+ "the nested zoom's exact zoom of a smoothed map: the panels": [
   "1 · z = 0.00",
   "2 · z = 0.00",
   "  | ×3 · exact · not smoothed"
  ],
  "a hi-res slice zoomed": [
-  "Level 1 · <time>"
+  "Evaluated in <time>"
  ],
  "a zoom carried to another output, back on the first, another slice, a view of one's own": [
   "Zoom window x 10.00–23.33, y 18.33–31.67 Mpc from ZOOM-1-Dark · 099 (z = 0.00) · ps_output: magnified, not evaluated here",
-  "Level 1",
+  "",
   "Zoom window x 10.00–23.33, y 18.33–31.67 Mpc from ZOOM-1-Dark · 099 (z = 0.00) · ps_output: magnified, not evaluated here",
-  "Magnified ×2.4"
+  ""
  ],
  "an exact zoom that does not fit in memory: the question, refused": [
   "Exact cell averages: Memory: 0.5 GB, 0.2 GB free",

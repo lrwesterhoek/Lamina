@@ -6,6 +6,7 @@
 #include "../posix_compat.h"
 
 #include "../field_table.h"
+#include "jobs_detail.h"
 
 namespace lamina::texts {
 
@@ -101,23 +102,69 @@ const std::vector<std::pair<int64_t, std::string>>& input_types() {
 }
 
 // ---------------------------------------------------------------- presets
-const char* const kPresetKeys[8] = {"grid",           "quality",        "fields",   "caustics", "caustic_cusps",
-                                    "slice_plane",    "slice_vel_grad", "estimator"};
+// every setting of a run but its snapshots, its names, its file's description and how much of the memory it may take
+const std::vector<std::string>& preset_keys() {
+    static const std::vector<std::string> keys = {
+        "estimator", "output", "quality", "grid", "run_mode", "fields", "caustics", "caustic_cusps", "slice_plane", "slice_vel_grad",
+        // a new hi-res slice (jobs::PipelineSpec, as JobTabs::preset_dict names them)
+        "slice_nu", "slice_adaptive", "slice_axis", "slice_center", "slice_planes", "slice_thickness", "slice_supersample", "slice_window", "slice_render",
+        "stack_fields", "stack_columns", "stack_method",
+        "keep_tess", "brick_grids", "mean_field_extra", "stream_twins", "density_weighted", "precision", "nsub", "smooth_sites",
+        // a file of one's own
+        "window", "halo_release", "elements", "subdivide", "lattice_sites", "cell_streams", "flat_tets", "pts_vel_grad", "per_stream",
+        "per_stream_ids", "extra_args"};
+    return keys;
+}
 
 namespace {
-// what a preset sets, in a line
+// what a preset sets, in a line (one of an older version names less)
 std::string preset_text(const json::object& p) {
-    std::string out = std::to_string(p.at("grid").as_int64()) + "³ " + jobs::quality_name(std::string(p.at("quality").as_string())) + ":";
-    const auto has = [&](const std::string& f) {
-        for (const auto& x : p.at("fields").as_array())
-            if (x.as_string() == f) return true;
+    const auto text = [&](const char* k) {
+        const json::value* v = p.if_contains(k);
+        return v && v->is_string() ? std::string(v->as_string()) : std::string();
+    };
+    const auto number = [&](const char* k) {
+        const json::value* v = p.if_contains(k);
+        return v && v->is_number() ? v->to_number<double>() : 0.0;
+    };
+    const auto on = [&](const char* k) {
+        const json::value* v = p.if_contains(k);
+        return v && v->is_bool() && v->as_bool();
+    };
+    const auto has = [&](const char* k, const std::string& f) {
+        const json::value* v = p.if_contains(k);
+        if (v && v->is_array())
+            for (const auto& x : v->as_array())
+                if (x.is_string() && x.as_string() == f) return true;
         return false;
     };
-    bool first = true;
-    for (const auto& [name, label] : ps_fields())
-        if (has(name)) out += (first ? " " : ", ") + field_label(name, label), first = false;
-    if (p.at("caustics").as_bool()) out += ", caustics";
-    if (!p.at("slice_plane").as_string().empty()) out += ", the largest hi-res slice";
+    std::vector<std::string> head, parts;
+    if (number("grid") > 0) head.push_back(std::to_string(int64_t(number("grid"))) + "³");
+    const bool dtfe = text("estimator") == "dtfe", stack = !dtfe && text("output") == "stack";
+    if (dtfe) head.push_back("standard DTFE");
+    if (stack) {
+        head.push_back("slice stack,");
+        for (const auto& m : stack_methods())
+            if (m.key == text("stack_method")) head.push_back(m.text);
+        for (const auto& f : jobs::kStackFields)
+            if (has("stack_fields", f.name)) parts.push_back(f.label);
+        if (on("stack_columns")) parts.push_back("column copy");
+    } else {
+        if (jobs::detail::one_of(jobs::kQualities, text("quality"))) head.push_back(jobs::quality_name(text("quality")));
+        for (const auto& [name, label] : ps_fields())
+            if (has("fields", name)) parts.push_back(field_label(name, label));
+        if (on("caustics") && !dtfe) parts.push_back(on("caustic_cusps") ? "caustics with cusps" : "caustics");
+        if (const std::string plane = text("slice_plane"); plane == "largest") parts.push_back("the largest hi-res slice");
+        else if (plane == "new") parts.push_back("a new hi-res slice" + (number("slice_nu") > 0 ? " of " + std::to_string(int64_t(number("slice_nu"))) + "²" : std::string()));
+        else if (!plane.empty()) parts.push_back("a hi-res slice");
+        const size_t extra = jobs::words(text("mean_field_extra") + (dtfe ? "" : " " + text("stream_twins") + " " + text("density_weighted"))).size();
+        if (extra) parts.push_back(std::to_string(extra) + " extra grid" + (extra > 1 ? "s" : ""));
+        if (text("precision") == "double") parts.push_back("double precision");
+        if (on("keep_tess")) parts.push_back("a tessellation for zooms");
+    }
+    std::string out;
+    for (const auto& h : head) out += (out.empty() ? "" : " ") + h;
+    for (size_t i = 0; i < parts.size(); i++) out += (i ? ", " : out.empty() ? "" : ": ") + parts[i];
     return out;
 }
 }  // namespace
@@ -167,13 +214,13 @@ std::vector<std::string> preset_names(const json::object& user) {
 std::optional<Preset> preset(const std::string& name, const json::object& user) {
     for (const auto& [n, p] : builtin_presets())
         if (n == name) return p;
-    if (const json::value* v = user.if_contains(name); v && v->is_object()) return Preset{"", v->as_object()};
+    if (const json::value* v = user.if_contains(name); v && v->is_object()) return Preset{preset_text(v->as_object()), v->as_object()};
     return std::nullopt;
 }
 
 json::object capture(const json::object& spec_dict) {
     json::object out;
-    for (const char* k : kPresetKeys)
+    for (const auto& k : preset_keys())
         if (const json::value* v = spec_dict.if_contains(k)) out[k] = *v;
     return out;
 }
@@ -204,10 +251,7 @@ std::vector<std::string> apply_preset(json::object& spec_dict, const json::objec
     const json::object known = spec_dict;
     for (const auto& kv : settings) {
         const std::string k(kv.key());
-        if (std::find_if(std::begin(kPresetKeys), std::end(kPresetKeys), [&](const char* p) { return k == p; }) ==
-                std::end(kPresetKeys) ||
-            !known.contains(k))
-            continue;
+        if (std::find(preset_keys().begin(), preset_keys().end(), k) == preset_keys().end() || !known.contains(k)) continue;
         json::value v = kv.value();
         if (k == "slice_plane" && v.is_string() && v.as_string() == "largest") {
             std::string best;

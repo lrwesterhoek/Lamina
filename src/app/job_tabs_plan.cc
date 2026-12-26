@@ -109,7 +109,7 @@ std::vector<JobTabs::Planned> JobTabs::to_plan(int job) {
     } else if (job == OWN) {
         if (custom_checkable()) out.push_back({plan_key(custom, "", std::nullopt), 0, jobs::plan_steps(custom, custom.check_step())});
     } else if (job == PIPELINE) {
-        if (!jobs::root_ok(pipe.data_root) || pipe.snapshots.empty()) return out;
+        if (!jobs::root_ok(pipe.data_root) || (pipe.snapshots.empty() && !pipe.own_snapshots)) return out;
         for (const auto& sim : pipe.sims) {
             if (!jobs::detail::is_dir(jobs::sim_dir(sim, pipe.data_root))) continue;
             std::map<int64_t, int64_t> sizes;        // a plane size, and a snapshot of it
@@ -320,7 +320,7 @@ std::vector<std::pair<std::string, std::string>> JobTabs::memory_lines(int job) 
         if (r && num_of(*r, "predicted_gb") > 0)
             put(fit(custom, *r, "", custom.grid, custom.sample_points), "This run", use_one_of(ways));
         else if (r) out.emplace_back("info", num_of(*r, "run_b") > 0 ? "No memory prediction for this run" : "Memory not checked");
-    } else if (job == PIPELINE && !pipe.snapshots.empty()) {
+    } else if (job == PIPELINE && (!pipe.snapshots.empty() || pipe.own_snapshots)) {
         for (const auto& sim : pipe.sims) {
             if (!jobs::detail::is_dir(jobs::sim_dir(sim, pipe.data_root))) continue;
             const std::string name = pipe.sims.size() > 1 ? sim + " " : "Snapshot ";
@@ -395,6 +395,7 @@ std::vector<std::pair<std::string, std::string>> JobTabs::memory_lines(int job) 
 void JobTabs::free_memory_changed() {
     const int tab = tabs_->currentIndex();
     if (!isVisible() || !(tab == GRIDS || tab == OWN)) return;
+    if (tab == GRIDS) sync_from_explore();           // (a map that was still being drawn)
     std::vector<std::string> levels;
     for (const auto& l : memory_lines(shown_job())) levels.push_back(l.first);
     if (levels != memory_levels_) refresh();
@@ -435,7 +436,7 @@ std::optional<JobTabs::DiskNeed> JobTabs::disk_need(int job) {
         add(spec, plan_key(spec, spec.sim, std::nullopt), int64_t(count.todo.size() - count.unsure.size()), spec.sim_path());
     } else if (job == OWN && !custom.input_file.empty())
         add(custom, plan_key(custom, "", std::nullopt), 1, std::filesystem::path(custom.output_root()).parent_path().generic_string());
-    else if (job == PIPELINE && !pipe.plan_only && !pipe.snapshots.empty())
+    else if (job == PIPELINE && !pipe.plan_only && (!pipe.snapshots.empty() || pipe.own_snapshots))
         for (const auto& sim : pipe.sims) {
             if (!jobs::detail::is_dir(jobs::sim_dir(sim, pipe.data_root))) continue;
             std::map<int64_t, int64_t> sizes;

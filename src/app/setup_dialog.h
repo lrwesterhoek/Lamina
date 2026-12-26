@@ -2,6 +2,7 @@
 // it goes through what a new user needs, step by step: the data folder (and the analysis caches out of iCloud Drive), the
 // programs, the key, the demo.
 #pragma once
+#include <optional>
 #include <string>
 
 #include <QDialog>
@@ -47,6 +48,7 @@ public:
     QString said() const;              // why OK did not close the window
     // tests: the programs page's status, now rather than in a thread
     void programs_now();
+    bool counting() const { return !sims_of_.empty() && !sims_; }     // (the data folder's simulations)
     QStackedWidget* pages() const { return pages_; }
     QTabWidget* tabs() const { return tabs_; }         // (null at the first start)
 
@@ -57,6 +59,7 @@ private:
     QWidget* build_root_page(const std::string& data_root);
     QWidget* build_folders_page(const std::string& data_root);
     void folder_notes();
+    void count_sims(const std::string& root);
     bool make_folders();
     QWidget* build_programs_page();
     QWidget* build_key_page();
@@ -94,6 +97,8 @@ private:
         QString name;
     };
     std::vector<FolderRow> rows_;
+    std::optional<std::vector<std::string>> sims_;     // the simulations of the data folder 'sims_of_' (nullopt: being counted)
+    std::string sims_of_;
     QPlainTextEdit* build_log_;
     QProcess *cache_proc_ = nullptr, *build_ = nullptr;
     std::vector<std::vector<std::string>> build_queue_;

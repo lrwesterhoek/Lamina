@@ -50,6 +50,15 @@ public:
     bool load_then(std::shared_ptr<const explore::OutputSet> o, std::function<void()> then);
     // why 'o' has no tessellation to answer from ('' when Build would make one)
     std::string why_not(const explore::OutputSet& o);
+    // the button that gets o's tessellation, where a click or a zoom waits for it (Snapshot…, ICs…, Build, Load, or
+    // Cancel while one is made), and the file that is not found ('' none); 'press' does what the button of the output
+    // shown says, with the group's own questions
+    struct Remedy {
+        std::string button, missing;
+    };
+    Remedy remedy(const explore::OutputSet& o) const;
+    void press();
+    bool has(const explore::OutputSet* o) const;         // o's tessellation is loaded, or on its way
     // what its button does first where nothing loads by itself: "build" or "load"
     std::string to_do(const explore::OutputSet& o) const;
     void open_group();                       // the group is needed: its files or its button
@@ -88,6 +97,7 @@ public:
     std::function<void()> stopped;           // unloaded (or its process ended)
     std::function<void()> files_changed;     // the output shown has another snapshot or other ICs, chosen by hand
     std::function<void()> on_load_start;     // a load starts (point zooms from an earlier load are dropped)
+    std::function<void()> progressed;        // state_text() says how far a load is
 
 private:
     explore::ServerPlan plan(const explore::OutputSet& o) const;

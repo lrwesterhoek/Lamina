@@ -29,11 +29,13 @@ public:
     explicit Ask(QObject* parent) : QObject(parent) {}
     ~Ask() override;
     void start(const std::vector<std::string>& args, Done done);
+    void start(const jobs::Step& step, Done done);
     void stop();
     bool going() const { return proc_ != nullptr; }
     void wait();                                     // tests: until it has answered
 
 private:
+    void launch(const std::string& program, const std::vector<std::string>& args, Done done, const jobs::Env* env = nullptr);
     void ended(int code);
     QProcess* proc_ = nullptr;
     Done done_;

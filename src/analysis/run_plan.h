@@ -14,6 +14,10 @@ namespace lamina::jobs {
 // values and '<step>_b' for the bytes of each step's files (disk_plan.h). Empty: none.
 std::vector<Step> plan_steps(const JobSpec& s, Step check);
 json::object plan_answer(const std::string& output, int64_t snap);
+// The same for a box that is still to be had: a Grids job with the settings 'like' on n^3 particles, whose files hold
+// their headers alone, written into 'folder' (kBoxSnap is the snapshot to read the answer of).
+inline constexpr int64_t kBoxSnap = 0;
+std::vector<Step> plan_box_steps(RunSpec like, int64_t n, double box_mpc, const std::string& folder);
 
 // The memory a run may take now, in GB: the job's budget, else the programs' own rule (memory_budget.h), and never more
 // than the other programs leave (not counted with 'alone': once they have ended).

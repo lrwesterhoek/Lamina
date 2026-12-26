@@ -23,8 +23,8 @@
 
 /*
     Runtime user messages, filtered by 'verboseLevel' (3 all, incl. percentages; 2 user messages, warnings, errors; 1 the
-    short log (the lines of a 'Message m( brief( level ) )'), warnings, errors; 0 errors only). Streamed with operator<<,
-    e.g. Message m(level); m << "x = " << 10 << "\n"; */
+    short log (the lines of a 'Message m( brief( level ) )'), warnings, errors; 0 errors only; bothLogs: 3 and 1 in one
+    stream, see split_log.h). Streamed with operator<<, e.g. Message m(level); m << "x = " << 10 << "\n"; */
 
 
 #ifndef MESSAGE_HEADER
@@ -38,6 +38,7 @@
 #include "posix_compat.h"
 
 #include "env_knobs.h"
+#include "split_log.h"
 
 
 #define OUT std::cout
@@ -198,8 +199,13 @@ struct Warning
 };
 
 
+// Level 4: the whole log and the short one in one stream, what only one of them has between that one's marks.
+int const bothLogs = 4, onlyShort = 5;
+
 // The level of a message that belongs in the short log: 'Message m( brief( level ) )' prints at every level but 0.
-inline int brief(int const verboseLevel) { return verboseLevel == 1 ? 2 : verboseLevel; }
+inline int brief(int const verboseLevel) { return verboseLevel == 1 or verboseLevel == bothLogs ? 2 : verboseLevel; }
+// ... and of one that the short log has instead of the whole one's own words.
+inline int shortOnly(int const verboseLevel) { return verboseLevel == 1 ? 2 : verboseLevel == bothLogs ? onlyShort : 0; }
 
 
 // Sends a message to the user; printed only if verbose level >= 2.
@@ -223,14 +229,30 @@ struct Message
     template <typename T>
     inline Message& operator << (T right)
     {
-        if ( _verboseLevel>=2 )
+        if ( _verboseLevel>=bothLogs )
+        {
+            // (marks and text in one write: another thread may be writing too)
+            std::ostringstream text;
+            text.copyfmt( OUT );
+            text << right;
+            OUT.copyfmt( text );
+            std::string const s = splitLog::marked( text.str(), _verboseLevel==onlyShort );
+            OUT.write( s.data(), std::streamsize( s.size() ) );
+        }
+        else if ( _verboseLevel>=2 )
             OUT << right;
         return *this;
     }
-    
-    inline void updateProgress(int const percentageDone)
+    inline Message& operator << (FlushMessage)
     {
-        if ( _verboseLevel<3 or _percentangeDone==percentageDone )
+        if ( _verboseLevel>=2 )
+            OUT << std::flush;
+        return *this;
+    }
+    
+    inline void updateProgress(int const percentageDone)      // (drawn over: for a screen only)
+    {
+        if ( _verboseLevel!=3 or _percentangeDone==percentageDone )
             return;
         _percentangeDone = percentageDone;
         char const del[4] = "\b\b\b";

@@ -15,6 +15,8 @@
 #include <cstdio>
 #include <limits>
 #include <list>
+#include <memory>
+#include <mutex>
 #include <numeric>
 #include <sstream>
 #include <thread>
@@ -988,6 +990,85 @@ private:
     std::array<Bits, kLevels + 1> begins_{};     // the first value (its bits) of each level
     std::vector<uint8_t> table_;                 // the level at the start of each run of 2^kShift values
 };
+
+// Levels of any spacing in one look-up: each begins half way from the one before it
+class SpacedLevels {
+public:
+    explicit SpacedLevels(const std::vector<double>& levels) {
+        for (size_t l = 2; l < size_t(kLevels); l++) begins_[l] = float(0.5 * (levels[l - 1] + levels[l]));
+        int l = 1;
+        for (uint32_t k = 0; k < table_.size(); k++) {
+            const uint32_t at = k << 16;                                  // (the floats in their order, 2^16 to a piece)
+            const float x = std::bit_cast<float>(at >> 31 ? at & 0x7fffffffu : ~at);
+            while (l < kLevels - 1 && x >= begins_[size_t(l + 1)]) l++;
+            table_[k] = uint8_t(l);
+        }
+    }
+    uint8_t level(float x) const {
+        if (!std::isfinite(x)) return 0;
+        const uint32_t b = std::bit_cast<uint32_t>(x);
+        int l = table_[(b >> 31 ? ~b : b | 0x80000000u) >> 16];
+        while (l < kLevels - 1 && x >= begins_[size_t(l + 1)]) l++;
+        return uint8_t(l);
+    }
+
+private:
+    std::array<float, kLevels> begins_{};
+    std::array<uint8_t, 65536> table_{};
+};
+
+// the cells by the first 16 bits of their value (sign, power of two, seven bits more), two counts for each: those at the
+// very start of that piece (every whole number up to 256 is one), and the rest of it
+constexpr size_t kPieces = 65536, kSign = 32768, kPiecesFinite = 0x7f80;
+
+std::vector<int64_t> spread_of(const Average& avg, Progress* progress) {
+    std::vector<int64_t> all(2 * kPieces, 0);
+    std::mutex add;
+    const int64_t size = avg.size(), per = std::max(kChunkCells, (size + 63) / 64), chunks = (size + per - 1) / per;
+    parallel_for(chunks, [&](int64_t k) {
+        std::vector<uint32_t> c(2 * kPieces, 0);
+        for (int64_t i = k * per; i < std::min(size, (k + 1) * per); i++) {
+            const uint32_t b = std::bit_cast<uint32_t>(avg.values[i]);
+            c[2 * (b >> 16) + ((b & 0xffffu) != 0)]++;
+        }
+        std::lock_guard<std::mutex> l(add);
+        for (size_t j = 0; j < c.size(); j++) all[j] += c[j];
+    }, progress);
+    return all;
+}
+
+double cells_in(const std::vector<int64_t>& spread) {                     // (infinities and cells without a value aside)
+    double n = 0;
+    for (size_t sign : {size_t(0), kSign})
+        for (size_t j = 2 * sign; j < 2 * (sign + kPiecesFinite); j++) n += double(spread[j]);
+    return n;
+}
+
+// the value below which this share of the cells lies, to the piece
+double value_at(const std::vector<int64_t>& spread, double share) {
+    const double want = share * cells_in(spread);
+    double n = 0;
+    auto take = [&](size_t j) { return (n += double(spread[2 * j] + spread[2 * j + 1])) >= want; };
+    for (size_t j = kSign + kPiecesFinite; j-- > kSign;)
+        if (take(j)) return std::bit_cast<float>(uint32_t(j) << 16);
+    for (size_t j = 0; j < kPiecesFinite; j++)
+        if (take(j)) return std::bit_cast<float>(uint32_t(j) << 16);
+    return 0.0;
+}
+
+// a linear scale's levels where evenly spaced ones would leave the middle 98 % of the cells fewer than kFewLevels: about
+// even across those, further out each a constant factor further (none: they are well as they are)
+constexpr double kFewLevels = 64;
+std::optional<std::vector<double>> fitted_levels(const std::vector<int64_t>& spread, std::pair<double, double> q) {
+    const double least = value_at(spread, 0.01), most = value_at(spread, 0.99), all = q.second - q.first;
+    if ((most - least) / all * double(kLevels - 2) >= kFewLevels) return std::nullopt;
+    const double middle = value_at(spread, 0.5), unit = std::max(0.25 * (most - least), 1e-4 * all);
+    const double from = std::asinh((q.first - middle) / unit), to = std::asinh((q.second - middle) / unit);
+    std::vector<double> v = level_values({from, to});
+    for (int l = 1; l < kLevels; l++) v[size_t(l)] = middle + unit * std::sinh(v[size_t(l)]);
+    v[1] = q.first, v.back() = q.second;
+    return v;
+}
 }  // namespace
 
 std::vector<double> level_values(std::pair<double, double> q) {
@@ -1012,13 +1093,13 @@ int64_t Prepared::bytes() const {
 }
 
 namespace {
-std::string prep_key(const std::string& k, bool log) { return k.empty() ? "" : k + (log ? "|log" : "|lin"); }
+std::string prep_key(const std::string& k, bool log, bool fitted) { return k.empty() ? "" : k + (log ? "|log" : fitted ? "|fitted" : "|lin"); }
 }  // namespace
 
 std::shared_ptr<const Prepared> prepared_hit(const OutputSet& o, const std::string& name, const std::string& component,
                                              const V3& lo, const V3& hi, int detail, bool log,
-                                             const std::string& gradient) {
-    const std::string key = prep_key(volume_key(o, name, component, window_of(o, lo, hi), detail, gradient), log);
+                                             const std::string& gradient, bool fitted) {
+    const std::string key = prep_key(volume_key(o, name, component, window_of(o, lo, hi), detail, gradient), log, fitted);
     if (key.empty()) return nullptr;
     std::lock_guard<std::mutex> l(g_cache);
     for (auto it = g_prepared.begin(); it != g_prepared.end(); ++it)
@@ -1029,8 +1110,8 @@ std::shared_ptr<const Prepared> prepared_hit(const OutputSet& o, const std::stri
     return nullptr;
 }
 
-std::shared_ptr<const Prepared> prepare(const Average& avg, bool log, Progress* progress) {
-    const std::string key = prep_key(avg.key, log);
+std::shared_ptr<const Prepared> prepare(const Average& avg, bool log, Progress* progress, bool fitted) {
+    const std::string key = prep_key(avg.key, log, fitted);
     if (!key.empty()) {
         std::lock_guard<std::mutex> l(g_cache);
         for (auto it = g_prepared.begin(); it != g_prepared.end(); ++it)
@@ -1044,6 +1125,10 @@ std::shared_ptr<const Prepared> prepare(const Average& avg, bool log, Progress* 
     const auto range = value_range(avg.values, avg.shape, log, progress);
     auto qrange = range.first;
     const auto floor = range.second;
+    p->spread = spread_of(avg, progress);
+    std::optional<std::vector<double>> levels;
+    if (fitted && !log && qrange.second > qrange.first) levels = fitted_levels(p->spread, qrange);
+    const auto spaced = levels ? std::make_unique<SpacedLevels>(*levels) : nullptr;
     if (!(qrange.second > qrange.first)) qrange.second = qrange.first + 1.0;
     const int64_t per = avg.shape[1] * avg.shape[2];
     auto q = std::make_shared<std::vector<uint8_t>>(static_cast<size_t>(avg.size()));
@@ -1064,6 +1149,8 @@ std::shared_ptr<const Prepared> prepare(const Average& avg, bool log, Progress* 
         const int64_t i0 = k * rows * per, i1 = std::min(avg.shape[0], (k + 1) * rows) * per;
         if (look) {
             for (int64_t i = i0; i < i1; i++) (*q)[size_t(i)] = look->level(avg.values[i]);
+        } else if (spaced) {
+            for (int64_t i = i0; i < i1; i++) (*q)[size_t(i)] = spaced->level(avg.values[i]);
         } else {
             std::vector<float> s(static_cast<size_t>(i1 - i0));
             scaled_into(avg.values + i0, i1 - i0, log, float(floor), s.data());
@@ -1086,14 +1173,17 @@ std::shared_ptr<const Prepared> prepare(const Average& avg, bool log, Progress* 
         std::vector<float> s(small->size());
         scaled_into(small->data(), int64_t(s.size()), log, float(floor), s.data());
         auto qc = std::make_shared<std::vector<uint8_t>>(s.size());
-        quantize_into(s.data(), int64_t(s.size()), qrange, qc->data());
+        if (spaced)
+            for (size_t i = 0; i < s.size(); i++) (*qc)[i] = spaced->level(s[i]);
+        else quantize_into(s.data(), int64_t(s.size()), qrange, qc->data());
         p->coarse = qc;
         p->coarse_shape = cs;
     }
     p->q = q;
     p->shape = avg.shape;
     p->qrange = qrange;
-    p->levels = level_values(qrange);
+    p->fitted = bool(levels);
+    p->levels = levels ? *levels : level_values(qrange);
     p->lo = avg.lo, p->hi = avg.hi, p->cells = avg.cells, p->log = log, p->key = key;
     if (!key.empty() && !g_capped && !(progress && progress->cancel)) {
         std::lock_guard<std::mutex> l(g_cache);
@@ -1475,6 +1565,26 @@ double visible_fraction(const Prepared& p, double lo, bool symmetric) {
     return total > 0 ? shown / total : 0.0;
 }
 
+double share_above(const Prepared& p, double lo, bool symmetric) {
+    if (p.spread.empty()) return 0.0;
+    const double all = cells_in(p.spread), at = p.log ? std::pow(10.0, lo) : lo;
+    // the cells of one sign that lie further from 0 than 'size' ('with': or at it), evenly spread within a piece
+    auto beyond = [&](size_t sign, double size, bool with) {
+        const float f = float(size);
+        if (!std::isfinite(f)) return 0.0;
+        const uint32_t b = std::bit_cast<uint32_t>(f) & 0x7fffffffu;
+        const size_t j = sign + (b >> 16);
+        const double into = double(b & 0xffffu) / 65536.0;
+        double n = double(p.spread[2 * j + 1]) * (1.0 - into) + (with && into == 0 ? double(p.spread[2 * j]) : 0.0);
+        for (size_t k = 2 * (j + 1); k < 2 * (sign + kPiecesFinite); k++) n += double(p.spread[k]);
+        return n;
+    };
+    const double n = symmetric ? beyond(0, at, false) + beyond(kSign, at, false)
+                     : at < 0  ? all - beyond(kSign, -at, true)
+                               : beyond(0, at, false);
+    return all > 0 ? n / all : 0.0;
+}
+
 std::pair<int, int> clear_levels(const std::vector<std::array<uint16_t, 4>>& lut) {
     std::pair<int, int> best{256, 256};
     int start = -1;
@@ -1554,6 +1664,7 @@ std::vector<uint8_t> mip_levels(const Prepared& p, Progress* progress) {
             return l;
         });
     if (look && !look->ok()) look.reset();
+    const auto spaced = p.fitted ? std::make_unique<SpacedLevels>(p.levels) : nullptr;
     parallel_for(hs[0], [&](int64_t j) {
         std::vector<double> row(static_cast<size_t>(m[2])), sums(static_cast<size_t>(hs[1] * hs[2])), acc(sums.size());
         LineBlocks blocks(e[1], e[2]);
@@ -1575,10 +1686,14 @@ std::vector<uint8_t> mip_levels(const Prepared& p, Progress* progress) {
                     out[size_t((j * hs[1] + a) * hs[2] + b)] = look->level(mean);
                     continue;
                 }
+                if (spaced) {
+                    out[size_t((j * hs[1] + a) * hs[2] + b)] = spaced->level(float(mean));
+                    continue;
+                }
                 s[size_t(a * hs[2] + b)] = p.log ? std::log10(mean) : mean;
                 if (look) quantize_t<double>(&s[size_t(a * hs[2] + b)], 1, p.qrange, &out[size_t((j * hs[1] + a) * hs[2] + b)]);
             }
-        if (!look) quantize_t<double>(s.data(), int64_t(s.size()), p.qrange, out.data() + j * hs[1] * hs[2]);
+        if (!look && !spaced) quantize_t<double>(s.data(), int64_t(s.size()), p.qrange, out.data() + j * hs[1] * hs[2]);
     }, progress);
     return out;
 }

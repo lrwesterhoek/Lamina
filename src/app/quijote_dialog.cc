@@ -20,11 +20,16 @@
 #include <QPushButton>
 #include <QRegularExpression>
 #include <QRegularExpressionValidator>
+#include <QTemporaryDir>
 #include <QUrl>
 #include <QVBoxLayout>
 
+#include "../analysis/jobqueue.h"
 #include "../analysis/jobs.h"
+#include "../analysis/run_plan.h"
 #include "../analysis/runlog.h"
+#include "../analysis/util.h"
+#include "folders.h"
 #include "widgets.h"
 
 namespace lamina::app {
@@ -102,6 +107,10 @@ QuijoteDialog::QuijoteDialog(QWidget* parent, const std::string& data_root) : Si
     }
     zs->addStretch(1);
     f->addRow("Snapshots", zs);
+    memory_text_ = new QLabel;
+    memory_text_->setObjectName("memory");
+    f->addRow("Memory", memory_text_);
+    ask_ = new Ask(this);
 
     f = add_form("2. Download it with Globus");
     auto* how = note("Needs a free Globus account and <a href=\"https://www.globus.org/globus-connect-personal\">Globus Connect Personal</a>; "
@@ -158,6 +167,36 @@ QuijoteDialog::QuijoteDialog(QWidget* parent, const std::string& data_root) : Si
     fit(true);
 }
 
+QuijoteDialog::~QuijoteDialog() = default;
+void QuijoteDialog::wait() { ask_->wait(); }
+
+// the Grids tab's own planner, on a box of n^3 particles that is not here yet
+void QuijoteDialog::ask_memory(int n) {
+    if (memory_.count(n) || asked_ == n) return;
+    asked_ = n;
+    std::vector<jobs::Step> steps;
+    try {
+        plan_files_ = std::make_unique<QTemporaryDir>();
+        jobs::RunSpec like;
+        like.scratch_dir = folders().scratch;
+        steps = jobs::plan_box_steps(like, n, 1000 / quijote::find_set("fiducial")->p.h, ss(plan_files_->path()));
+    } catch (const std::exception&) {
+        memory_[n] = asked_ = 0;
+        return;
+    }
+    // (the memory of this computer with nothing else running; and the disk the box will be on, where its particles may go)
+    steps[0].env.set("LAMINA_FREE_GB", std::to_string(physical_memory_bytes() / gb::kMemory));
+    if (const std::string root = runlog::expand_user(data_root_); jobs::root_ok(root)) steps[0].env.set("TMPDIR", root);
+    ask_->start(steps[0], [this, n](int, const std::string& out, const QString&) {
+        const json::object plan = jobs::plan_answer(out, jobs::kBoxSnap);
+        const json::value* gb = plan.if_contains("predicted_gb");
+        memory_[n] = gb && gb->is_number() ? gb->to_number<double>() : 0;
+        asked_ = 0;
+        plan_files_.reset();
+        refresh();
+    });
+}
+
 void QuijoteDialog::set_data_root(const std::string& root) {
     if (root == data_root_) return;
     data_root_ = root;
@@ -197,6 +236,12 @@ void QuijoteDialog::update_rows() {
     const bool standard = quijote::standard_snapshots(q.cosmology), named = !q.realization.empty();
     runs_->setText(set ? runs_text(*set) : QString());
     for (auto* cb : snaps_) cb->setEnabled(standard);
+    if (set) ask_memory(set->n);
+    const auto known = set ? memory_.find(set->n) : memory_.end();
+    const double need = known == memory_.end() ? 0 : known->second, room = jobs::memory_room_gb(jobs::RunSpec(), true);
+    memory_text_->setText(need > 0 ? qs((need > room ? jobqueue::check_icon("warn") : "") + "~" + gb::memory(need * gb::kMemory) + " of " +
+                                        gb::memory(room * gb::kMemory) + " for PS-DTFE on a " + std::to_string(jobs::RunSpec().grid) + "³ grid")
+                          : known == memory_.end() && set ? QString("…") : QString("—"));
     const quijote::Download d = q.download();
     const std::string into = q.into.empty() ? ". Choose the folder to download into first." : ", into " + quijote::globus_path(d.into);
     std::string what;

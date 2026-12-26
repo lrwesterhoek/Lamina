@@ -32,11 +32,12 @@
  ],
  "greyed on a hi-res slice": [
   "component: A hi-res slice holds the magnitude",
-  "vectors: Vector fields only",
+  "vectors: Not on a hi-res slice",
   "axis: Set by the hi-res slice",
   "index: Set by the hi-res slice",
   "thickness: Not on a hi-res slice",
   "smooth3d: Not in 3D: hi-res slice",
-  "compare: Not on a hi-res slice"
+  "compare: Not on a hi-res slice",
+  "position: Set by the hi-res slice"
  ]
 }

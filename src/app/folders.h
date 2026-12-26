@@ -5,6 +5,7 @@
 #include <string>
 #include <vector>
 
+#include <QDir>
 #include <QSettings>
 #include <QString>
 #include <boost/json.hpp>
@@ -87,5 +88,24 @@ inline Folders kept_folders(QSettings* settings) {
     out.figures = get("folders/figures", {"plots", "pipeline"}, "figures_root");
     return out;
 }
+
+// where one kind of save or export went last, and the next one starts: the home folder while there is none, or it is gone
+class LastFolder {
+public:
+    LastFolder(QSettings* settings, const char* key) : settings_(settings), key_(key) {}
+    QString get() const {
+        const QString f = settings_ ? settings_->value(key_).toString() : now_;
+        return !f.isEmpty() && QDir(f).exists() ? f : QDir::homePath();
+    }
+    void set(const QString& folder) {
+        now_ = folder;
+        if (settings_) settings_->setValue(key_, folder);
+    }
+
+private:
+    QSettings* settings_;                // (null: for this session only)
+    const char* key_;
+    QString now_;
+};
 
 }  // namespace lamina::app

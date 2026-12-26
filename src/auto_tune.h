@@ -40,6 +40,7 @@
 #include "particle_data.h"
 #include "env_knobs.h"
 #include "memory_budget.h"
+#include "message.h"
 #include "machine_limits.h"
 #include "run_mode.h"
 
@@ -330,6 +331,14 @@ struct PartitionMemoryGate
         return int( std::distance( flying.begin(), flying.lower_bound( partition ) ) );
     }
 
+    // (for the whole log alone)
+    template <typename... T>
+    static void say(int const verbose, char const *const format, T const... of)
+    {
+        char line[256];
+        std::snprintf( line, sizeof line, format, of... );
+        MESSAGE::Message( verbose ) << line << MESSAGE::Flush;
+    }
     void enter(int partition, int verbose)
     {
         std::unique_lock<std::mutex> lock( m );
@@ -352,8 +361,8 @@ struct PartitionMemoryGate
                 if ( not waited and *waiting.begin() == partition )
                 {
                     ++held;
-                    if ( verbose > 1 and not ( dynamic and inFlight >= floor ) )
-                        std::fprintf( stderr, "PS-DTFE memory gate: partition %d waits (%.1f GB free, minus %.0f GB "
+                    if ( not ( dynamic and inFlight >= floor ) )
+                        say( verbose, "PS-DTFE memory gate: partition %d waits (%.1f GB free, minus %.0f GB "
                                       "headroom, < the %.1f GB it adds; %d in flight)\n", partition, free/gb::kMemory,
                                       headroom/gb::kMemory, need/gb::kMemory, inFlight );
                     waited = true;
@@ -365,10 +374,9 @@ struct PartitionMemoryGate
             if ( free >= 0. and free - headroom < need and blockers( partition ) == 0 and not saidAlone )
             {
                 saidAlone = true;
-                if ( verbose > 1 )
-                    std::fprintf( stderr, "PS-DTFE memory gate: %.1f GB free, minus %.0f GB headroom, is below the "
-                                  "%.1f GB a partition adds -- running one partition at a time from now on\n",
-                                  free/gb::kMemory, headroom/gb::kMemory, need/gb::kMemory );
+                say( verbose, "PS-DTFE memory gate: %.1f GB free, minus %.0f GB headroom, is below the "
+                              "%.1f GB a partition adds -- running one partition at a time from now on\n",
+                              free/gb::kMemory, headroom/gb::kMemory, need/gb::kMemory );
             }
         }
         ++inFlight;

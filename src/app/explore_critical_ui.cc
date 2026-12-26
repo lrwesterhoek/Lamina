@@ -414,8 +414,8 @@ std::string CritPanel::why_not() const {
 // the options of points that are not drawn: none; where they cannot be drawn: greyed
 void CritPanel::show_rows() {
     const bool on = tick_->isChecked();
-    const std::string why = in_3d_ ? "not in 3D" : out_ && geom_ ? why_not() : "";
-    set_use(tick_, true, why.empty() || in_3d_ ? why : "No critical points: " + why);
+    const std::string why = !away_.empty() ? away_ : out_ && geom_ ? why_not() : "";
+    set_use(tick_, true, why.empty() || !away_.empty() ? why : "No critical points: " + why);
     for (auto* b : kind_) set_use(b, on, on ? why : "");
     for (QWidget* w : {static_cast<QWidget*>(persist_), static_cast<QWidget*>(box_), static_cast<QWidget*>(dist_btn_),
                        static_cast<QWidget*>(smooth_)})
@@ -423,9 +423,9 @@ void CritPanel::show_rows() {
     for (QLayout* r : rows_) form_->setRowVisible(r, on);
 }
 
-void CritPanel::set_3d(bool on) {
-    if (on == in_3d_) return;
-    in_3d_ = on;
+void CritPanel::set_away(const std::string& why) {
+    if (why == away_) return;
+    away_ = why;
     show_rows();
 }
 

@@ -136,6 +136,9 @@ std::optional<ExtremaItems> extrema_items(const VoidCatalogue& c, const std::str
 // ---- texts
 std::string ellipsoid_text(const VoidCatalogue& c, int64_t k);
 std::string void_info(const VoidCatalogue& c, int64_t k, bool short_text = false);
+std::string depth_text(double delta);                          // 'δ_min −0.761'
+// the line of a chosen void (rich text): its number, the radii it is drawn with ('ellipsoids', 'dashed': as void_set) and its depth
+std::string void_line(const VoidCatalogue& c, int64_t k, bool ellipsoids, bool dashed);
 std::string voids_applicable(const OutputSet* o);              // '' when lamina voids can find this output's voids
 // the standard smoothing in Mpc: 10 cells of a 512^3 grid of the simulation's box (void_source.cc)
 double standard_sigma(const OutputSet& o);

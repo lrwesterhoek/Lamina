@@ -299,7 +299,8 @@ const std::vector<CommandGroup>& command_groups() {
           {"satellites", "the orbits of satellites", run_satellites}}},
         {"The app and this computer",
          {{"explore", "what the app's Explore tab reads", run_explore},
-          {"resources", "the CPUs, memory and time this computer or batch job gives", run_resources}}}};
+          {"resources", "the CPUs, memory and time this computer or batch job gives", run_resources},
+          {"split-log", "a run's short log on screen, the whole one in a file", run_split_log}}}};
     return groups;
 }
 
@@ -320,6 +321,7 @@ std::string usage() {
 }  // namespace
 
 int main(int argc, char** argv) {
+    if (argc > 1 && std::string(argv[1]) == "split-log") return run_split_log(argc - 1, argv + 1);
     if (argc > 1 && std::string(argv[1]) == "nexus") restartWithoutAllocatorCache(argv);     // (its arrays come and go, each GBs large)
     lamina::background_process_qos();      // (the app's searches ahead: before OpenMP starts its threads)
     // OpenMP's default is the CPUs this process may run on, which misses a container's CPU quota: take the smaller

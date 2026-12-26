@@ -9,19 +9,25 @@
 
 #include <QWidget>
 
+#include "folders.h"
+
 class QComboBox;
 class QLabel;
 class QLineEdit;
 class QListWidget;
 class QListWidgetItem;
 class QPushButton;
+class QTimer;
 
 namespace lamina::app {
 
 class FiguresTab : public QWidget {
 public:
-    explicit FiguresTab(QWidget* parent = nullptr);
-    // list what a run started at 'since' (seconds since the epoch) wrote; returns how many figures that is
+    explicit FiguresTab(QSettings* settings = nullptr, QWidget* parent = nullptr);
+    // a job started at 'since' (seconds since the epoch): what it has drawn so far, every few seconds while the tab is shown
+    void follow_run(double since, const std::vector<std::string>& extra_roots = {});
+    void look_every(int ms);                         // (tests)
+    // its end: list what it wrote; returns how many figures that is
     int show_run(double since, const std::vector<std::string>& extra_roots = {});
     int reload();
     void open_current();
@@ -47,12 +53,34 @@ protected:
     void showEvent(QShowEvent* e) override;         // lists the figures there are
 
 private:
+    struct Figure {
+        std::string path, name;                     // name: below its folder of figures
+        double time = 0;
+        bool operator==(const Figure& o) const { return path == o.path && time == o.time; }
+    };
+    static std::vector<Figure> find(const std::vector<std::string>& roots, std::optional<double> since);     // the newest first
+    std::vector<std::string> roots(const std::vector<std::string>& extra) const;
+    int fill(std::vector<Figure> figures);          // the chosen ones and the list's place stay
+    void look();                                    // for a running job's figures, off this thread
+    void found(std::vector<Figure> figures);
     void show_item(QListWidgetItem* item);
+    void show_chosen_count();                       // on the export button
     void render_preview();
 
+    LastFolder export_folder_;
     std::vector<std::string> extra_roots_;
     std::optional<double> since_;
+    struct Run {
+        double since;
+        std::vector<std::string> extra_roots;
+    };
+    std::optional<Run> running_;
+    std::vector<Figure> figures_;                   // the list's, before the filter
+    int generation_ = 0;                            // (a search that is no longer the newest is dropped)
+    bool looking_ = false;
+    QTimer* timer_;
     std::string current_;
+    double current_time_ = 0;
     QComboBox* mode_;
     QLineEdit* filter_;
     QPushButton *open_btn_, *reveal_btn_, *export_btn_, *export_all_btn_;

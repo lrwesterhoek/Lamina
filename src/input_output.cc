@@ -548,8 +548,8 @@ void readInputData(std::vector<Particle_data> *p,
                           userOptions->lagrangianInputFilename.empty() ? filename : userOptions->lagrangianInputFilename );
 #endif
 
-    if ( userOptions->verboseLevel==1 and userOptions->inputFileType!=101 and userOptions->inputFileType!=105 )   // (those say it as they start)
-        MESSAGE::Message( MESSAGE::brief( userOptions->verboseLevel ) )
+    if ( userOptions->inputFileType!=101 and userOptions->inputFileType!=105 )   // (those say it as they start)
+        MESSAGE::Message( MESSAGE::shortOnly( userOptions->verboseLevel ) )
                 << "Read " << readData.noParticles() << " particles from '" << filename << "'\n" << MESSAGE::Flush;
 
     // store particles (and any user-given sampling coordinates) in the output lists

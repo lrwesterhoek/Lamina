@@ -1,63 +1,63 @@
 {
  "void 0": [
-  "void 0: R_v 14.65 Mpc, R_ell 2.10 Mpc, δ_min -0.614",
-  "<b>void 0</b> · centre (87.02, 28.68, 60.31) Mpc · δ_min -0.614",
+  "void 0: R_v 14.65 Mpc, R_ell 2.10 Mpc, δ_min −0.614",
+  "<b>void 0</b> · centre (87.02, 28.68, 60.31) Mpc · δ_min −0.614",
   "R_v 14.65 Mpc (mean) · 3.16 Mpc (δ = −0.8) · 13.01 Mpc (ridge)",
   "ellipsoid a, b, c = 1.70, 2.47, 2.20 Mpc · R_ell 2.10 Mpc",
   "R_eff 1.97 Mpc",
   "ellipsoid: 1.70, 2.47, 2.20 Mpc · R_ell 2.10 Mpc"
  ],
  "void 1": [
-  "void 1: R_v 13.24 Mpc, R_ell 2.28 Mpc, δ_min -0.869",
-  "<b>void 1</b> · centre (77.75, 71.61, 91.54) Mpc · δ_min -0.869",
+  "void 1: R_v 13.24 Mpc, R_ell 2.28 Mpc, δ_min −0.869",
+  "<b>void 1</b> · centre (77.75, 71.61, 91.54) Mpc · δ_min −0.869",
   "R_v 13.24 Mpc (mean) · 8.53 Mpc (δ = −0.8) · 7.83 Mpc (ridge)",
   "ellipsoid a, b, c = 2.76, 2.12, 2.01 Mpc · R_ell 2.28 Mpc",
   "R_eff 4.27 Mpc",
   "ellipsoid: 2.76, 2.12, 2.01 Mpc · R_ell 2.28 Mpc"
  ],
  "void 2": [
-  "void 2: R_v 14.31 Mpc, R_ell 1.69 Mpc, δ_min -0.459",
-  "<b>void 2</b> · centre (86.04, 91.82, 2.66) Mpc · δ_min -0.459",
+  "void 2: R_v 14.31 Mpc, R_ell 1.69 Mpc, δ_min −0.459",
+  "<b>void 2</b> · centre (86.04, 91.82, 2.66) Mpc · δ_min −0.459",
   "R_v 14.31 Mpc (mean) · 3.80 Mpc (δ = −0.8)",
   "ellipsoid a, b, c = 1.80, 1.72, 1.57 Mpc · R_ell 1.69 Mpc",
   "R_eff 6.24 Mpc",
   "ellipsoid: 1.80, 1.72, 1.57 Mpc · R_ell 1.69 Mpc"
  ],
  "void 3": [
-  "void 3: R_v 10.63 Mpc, R_ell 2.31 Mpc, δ_min -0.657",
-  "<b>void 3</b> · centre (43.72, 48.49, 6.52) Mpc · δ_min -0.657",
+  "void 3: R_v 10.63 Mpc, R_ell 2.31 Mpc, δ_min −0.657",
+  "<b>void 3</b> · centre (43.72, 48.49, 6.52) Mpc · δ_min −0.657",
   "R_v 10.63 Mpc (mean) · 7.00 Mpc (δ = −0.8) · 19.05 Mpc (ridge)",
   "ellipsoid a, b, c = 2.86, 2.33, 1.85 Mpc · R_ell 2.31 Mpc",
   "R_eff 9.96 Mpc",
   "ellipsoid: 2.86, 2.33, 1.85 Mpc · R_ell 2.31 Mpc"
  ],
  "void 4": [
-  "void 4: R_v 8.15 Mpc, R_ell 5.88 Mpc, δ_min -0.990",
-  "<b>void 4</b> · centre (0.56, 83.06, 98.33) Mpc · δ_min -0.990",
+  "void 4: R_v 8.15 Mpc, R_ell 5.88 Mpc, δ_min −0.990",
+  "<b>void 4</b> · centre (0.56, 83.06, 98.33) Mpc · δ_min −0.990",
   "R_v 8.15 Mpc (mean) · 3.69 Mpc (δ = −0.8) · 18.65 Mpc (ridge)",
   "ellipsoid a, b, c = 7.20, 7.96, 3.54 Mpc · R_ell 5.88 Mpc",
   "R_eff 5.73 Mpc",
   "ellipsoid: 7.20, 7.96, 3.54 Mpc · R_ell 5.88 Mpc"
  ],
  "void 5": [
-  "void 5: R_v 14.25 Mpc, R_ell 2.94 Mpc, δ_min -0.377",
-  "<b>void 5</b> · centre (1.06, 83.56, 98.83) Mpc · δ_min -0.377",
+  "void 5: R_v 14.25 Mpc, R_ell 2.94 Mpc, δ_min −0.377",
+  "<b>void 5</b> · centre (1.06, 83.56, 98.83) Mpc · δ_min −0.377",
   "R_v 14.25 Mpc (mean) · 2.16 Mpc (δ = −0.8) · 7.91 Mpc (ridge)",
   "ellipsoid a, b, c = 1.95, 3.13, 4.16 Mpc · R_ell 2.94 Mpc",
   "R_eff 6.35 Mpc",
   "ellipsoid: 1.95, 3.13, 4.16 Mpc · R_ell 2.94 Mpc"
  ],
  "void 6": [
-  "void 6: R_v 12.90 Mpc, R_ell 3.17 Mpc, δ_min -0.862",
-  "<b>void 6</b> · centre (29.92, 74.07, 27.97) Mpc · δ_min -0.862",
+  "void 6: R_v 12.90 Mpc, R_ell 3.17 Mpc, δ_min −0.862",
+  "<b>void 6</b> · centre (29.92, 74.07, 27.97) Mpc · δ_min −0.862",
   "R_v 12.90 Mpc (mean) · 4.09 Mpc (δ = −0.8) · 6.08 Mpc (ridge)",
   "ellipsoid a, b, c = 3.40, 2.29, 4.07 Mpc · R_ell 3.17 Mpc",
   "R_eff 6.93 Mpc",
   "ellipsoid: 3.40, 2.29, 4.07 Mpc · R_ell 3.17 Mpc"
  ],
  "void 7": [
-  "void 7: R_v 8.15 Mpc, R_ell 7.08 Mpc, δ_min -0.920",
-  "<b>void 7</b> · centre (78.26, 98.77, 98.62) Mpc · δ_min -0.920",
+  "void 7: R_v 8.15 Mpc, R_ell 7.08 Mpc, δ_min −0.920",
+  "<b>void 7</b> · centre (78.26, 98.77, 98.62) Mpc · δ_min −0.920",
   "R_v 8.15 Mpc (mean) · 6.24 Mpc (δ = −0.8) · 6.36 Mpc (ridge)",
   "ellipsoid a, b, c = 47.38, 2.74, 2.74 Mpc · R_ell 7.08 Mpc",
   "R_eff 2.21 Mpc",
@@ -72,16 +72,16 @@
   "ellipsoid: "
  ],
  "void 9": [
-  "void 9: R_v none, R_ell 1.78 Mpc, δ_min -0.425",
-  "<b>void 9</b> · centre (55.45, 92.32, 8.97) Mpc · δ_min -0.425",
+  "void 9: R_v none, R_ell 1.78 Mpc, δ_min −0.425",
+  "<b>void 9</b> · centre (55.45, 92.32, 8.97) Mpc · δ_min −0.425",
   "R_v none · 8.27 Mpc (δ = −0.8) · 9.32 Mpc (ridge)",
   "ellipsoid a, b, c = 2.79, 1.37, 1.48 Mpc · R_ell 1.78 Mpc",
   "R_eff 4.80 Mpc",
   "ellipsoid: 2.79, 1.37, 1.48 Mpc · R_ell 1.78 Mpc"
  ],
  "void 10": [
-  "void 10: R_v 14.99 Mpc, δ_min -0.277",
-  "<b>void 10</b> · centre (37.01, 60.59, 47.77) Mpc · δ_min -0.277",
+  "void 10: R_v 14.99 Mpc, δ_min −0.277",
+  "<b>void 10</b> · centre (37.01, 60.59, 47.77) Mpc · δ_min −0.277",
   "R_v 14.99 Mpc (mean) · 4.16 Mpc (δ = −0.8) · 5.14 Mpc (ridge)",
   "no ellipsoid: only its centre is marked",
   "R_eff 1.94 Mpc",
@@ -96,16 +96,16 @@
   "ellipsoid: "
  ],
  "void 12": [
-  "void 12: R_v 5.95 Mpc, δ_min -0.403",
-  "<b>void 12</b> · centre (12.65, 96.28, 13.28) Mpc · δ_min -0.403",
+  "void 12: R_v 5.95 Mpc, δ_min −0.403",
+  "<b>void 12</b> · centre (12.65, 96.28, 13.28) Mpc · δ_min −0.403",
   "R_v 5.95 Mpc (mean) · 8.03 Mpc (δ = −0.8) · 7.42 Mpc (ridge)",
   "no ellipsoid: only its centre is marked",
   "R_eff 7.43 Mpc",
   "ellipsoid: "
  ],
  "void 13": [
-  "void 13: R_v 5.24 Mpc, R_ell 2.17 Mpc, δ_min -0.470",
-  "<b>void 13</b> · centre (22.61, 37.71, 62.34) Mpc · δ_min -0.470",
+  "void 13: R_v 5.24 Mpc, R_ell 2.17 Mpc, δ_min −0.470",
+  "<b>void 13</b> · centre (22.61, 37.71, 62.34) Mpc · δ_min −0.470",
   "R_v 5.24 Mpc (mean) · 4.60 Mpc (δ = −0.8) · 19.45 Mpc (ridge)",
   "ellipsoid a, b, c = 2.12, 2.40, 1.99 Mpc · R_ell 2.17 Mpc",
   "R_eff 2.66 Mpc",

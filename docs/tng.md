@@ -91,7 +91,8 @@ SIMS=all scripts/run_ps_pipeline.sh
 
 ## Run logs
 
-A driver writes `<prefix>.runlog.partial` while the program runs and renames it to `<prefix>.runlog` on success or
+The run log holds everything the program says; the screen shows a short version of it. `LAMINA_VERBOSE` sets both. A
+driver writes `<prefix>.runlog.partial` while the program runs and renames it to `<prefix>.runlog` on success or
 `<prefix>.runlog.failed` on a failure, so `.runlog` always belongs to the grids on disk. After a successful rerun, the
 earlier run's files that this one did not write move to `<prefix>.superseded/<date_time>/`; nothing is deleted. The
 same goes for a rerun of a file of your own in the app, and for the point values of the snapshots that do not run when
@@ -104,8 +105,8 @@ its input files unchanged, every file as the run left them, the velocity gradien
 that this run would make, such as those a GPU run leaves to the CPU) is not run again: the driver says *Up to date* and
 runs only the steps after it, each of which makes only what is missing (the mean-field grids, the coarse copies, the void
 catalogue, the kept tessellation; a smooth sheet that is not there is left to Explore's first exact zoom). `FORCE=1`
-runs it again (the app's *Start over* tick sets it, with `LAMINA_RESUME=0`); a killed run's checkpoint is always taken
-up; a dry run counts such snapshots as up to date.
+runs it again (the app's *Make everything again* tick sets it, with `LAMINA_RESUME=0`); a killed run's checkpoint is
+always taken up; a dry run counts such snapshots as up to date.
 
 Before a snapshot starts, a driver checks that its files fit. The program lists every file the run will write, at
 its size (`--list-outputs`); `./lamina diskplan` adds what the steps after the run write: the mean-field grids, the

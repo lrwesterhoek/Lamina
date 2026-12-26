@@ -93,6 +93,10 @@ inline int verboseLevel()
     return level == 2 or level == 3 ? int( level ) : 1;
 }
 
+// LAMINA_SPLIT_LOG, set by lamina for the programs it runs: the whole log and the short one in one stream (split_log.h),
+// unless LAMINA_VERBOSE or '--verbose' asks for a level
+inline bool splitLog() { return flag( "LAMINA_SPLIT_LOG" ) and not isSet( "LAMINA_VERBOSE" ); }
+
 }   // namespace Env
 
 #endif

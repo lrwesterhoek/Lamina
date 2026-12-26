@@ -1,11 +1,10 @@
 // The Explore tab (tests/reference/gui/explore.py, reviewed; the first part of the port, E4a): look at any run's grids. The
-// left pane (ExploreControls): the output (simulation, redshift, prefix), the field and its slice (component, arrows,
-// slab thickness), Map (colours, log, the colour range of the whole cube, the slice or a fixed one, smoothing
+// left pane (ExploreControls): the output (simulation, redshift, prefix), the field and its slice (component,
+// slab thickness), Map (colours, log, the colour range of the whole cube, the slice, the zoom or a fixed one, smoothing
 // in Mpc, in 2D or 3D, a phase-space output's velocity derivatives), Overlays (contour lines and their level slider)
 // and Compare (a difference map with another output, also of another resolution). The right pane (ExploreView): the
 // map, its colour bar and the readout under the mouse. Maps are read and coloured on a worker thread that serves only
-// the latest request. Still in the launcher: the figure grid, zooms, hi-res slices and stacks, voids, critical
-// points, flow lines, Save, the 3D view.
+// the latest request.
 #pragma once
 
 #include <chrono>
@@ -25,6 +24,8 @@
 #include <boost/json.hpp>
 
 #include "explore_save.h"
+#include "shown_slice.h"
+#include "view_line.h"
 
 class QCheckBox;
 class QComboBox;
@@ -33,11 +34,11 @@ class QFormLayout;
 class QLabel;
 class QLineEdit;
 class QPushButton;
+class QRadioButton;
 class QSettings;
 class QSlider;
 class QSpinBox;
 class QTabWidget;
-class QTableWidget;
 class QToolButton;
 
 namespace lamina {
@@ -49,6 +50,7 @@ class OutputSet;
 
 namespace lamina::app {
 
+class AnswerStrip;
 class MapCanvas;
 class ColorBar;
 struct MapRequest;
@@ -56,6 +58,7 @@ struct MapResult;
 class MapWorker;
 class StackAhead;
 class RangeAhead;
+class ArrowWorker;
 class CritPanel;
 class FlowPanel;
 class GridPanel;
@@ -75,13 +78,13 @@ std::string screen_bar_label(const std::string& bar, bool log);
 class ExploreView : public QWidget {
 public:
     explicit ExploreView(QWidget* parent = nullptr);
-    QLabel* title = nullptr;
+    ViewLine* line = nullptr;          // the four views, the title, the zoom's steps
+    QLabel* title = nullptr;           // ... its title
     MapCanvas* canvas = nullptr;
-    View3D* view3d = nullptr;          // the 3D view (explore_3d_ui), hidden until Show in 3D puts it in the map's place
+    View3D* view3d = nullptr;          // the 3D view (explore_3d_ui), hidden until 3D puts it in the map's place
     ColorBar* colorbar = nullptr;
     QLabel* readout = nullptr;
-    QLabel* answer = nullptr;          // the click's answer (the streams at a point) or why there is none
-    QTableWidget* streams = nullptr;   // ... its streams, while a tessellation is loaded
+    AnswerStrip* under = nullptr;      // what a click is answered with: the void chosen, the streams at the point
     QLabel* busy = nullptr;            // the busy line over the map
 };
 
@@ -94,6 +97,10 @@ public:
 
     // look for outputs again; show 'select' (a root) when it is listed, else the one shown, else the latest snapshot
     void refresh_outputs(const std::string& select = "");
+    // a job that started at 'since' (seconds since the epoch) has ended: its outputs into the menus, off this thread; what
+    // is on screen stays
+    void list_outputs(double since, bool headers_read = false);
+    bool listing() const { return listed_ != listing_; }       // still searching
     // the outputs looked for again when one listed has lost its grids (explore.refresh_if_vanished: the Runs tab's
     // Move to Trash, the Finder); true when it did. The outputs opened by hand too (a rescan drops one that has gone)
     bool refresh_if_vanished();
@@ -130,6 +137,7 @@ public:
     // drawn. Bytes freed
     int64_t memory_pressure(bool critical);
     bool grid_on() const;                         // the figure grid is on screen in place of the map
+    ShownSlice shown_slice() const;               // the slice of the map and the part of it on screen (Grids: From Explore)
     std::function<void(const std::string&)> status;
 
     // what the window remembers of Explore across restarts (explore.py state): the output, its field, slice and range,
@@ -163,7 +171,6 @@ public:
     void save_image();                            // Save image…: what is on screen (map, figure grid, 3D), the file dialog
     bool open_save_options();                     // Save options…; false when cancelled
     bool can_save() const;
-    bool can_save_options() const;                // (a 3D view is saved as it is)
     void set_save_options(const boost::json::object& o, bool remember = true);
     const boost::json::object& save_options() const { return save_options_; }
     save::Context save_context() const;
@@ -182,10 +189,16 @@ public:
     // ---- Zoom (explore_zoom_ui.h)
     // a rectangle dragged on the picture (image pixels from the top-left): Magnify, or the zoom's evaluation
     void dragged(double x0, double y0, double x1, double y1);
-    void hires_dragged(const MapResult& r, double x0, double y0, double x1, double y1);   // ... on a hi-res slice
-    void zoom_back();                             // Back: the view zoom before, else a zoom level up, else the slice
+    void hires_dragged(const MapResult& r, double x0, double y0, double x1, double y1, int step = 0);   // ... on a hi-res slice
     bool zoomed_in() const;                       // whole_slice does something: magnified, or a zoom is on screen
     void whole_slice();                           // Whole slice
+    // ---- what stands in the map's place, and the steps of its zoom (explore_steps.cc)
+    Picture picture() const;
+    std::string picture_why(Picture p) const;     // why it cannot be shown now ('': it can)
+    void show_picture(Picture p);
+    void go_step(int k);                          // a step of the zoom on the map (0: the whole slice)
+    bool can_step_zoom(int delta) const;
+    void step_zoom(int delta);                    // the step before (-1) or after the one shown
     ZoomPanel* zoom_panel() const { return zoom_; }
     VoidsPanel* voids_panel() const { return voids_; }
     ServerPanel* server_panel() const { return server_; }
@@ -206,7 +219,8 @@ private:
     void fill_component();                        // the components of what is shown (a hi-res slice's shear: its magnitude)
     void component_changed();
     void sync_controls();
-    void grey_in_3d();                            // the controls that do not act on the 3D view shown
+    std::string away() const;                     // why what only the map has does nothing ('': the map is shown)
+    void grey_away();                             // the controls that do not act on the view shown
     std::vector<QWidget*> greyed_;                // ... those greyed now
     void fill_compare();
     std::string compared_as() const;
@@ -217,12 +231,20 @@ private:
     struct FixedRange {
         bool on = false;
         QString lo, hi;
+        bool zoom = false;            // on, but a zoom shows its own range
         std::optional<std::pair<double, double>> use(bool log) const;     // in the colour bar's units; none: not usable
     };
     FixedRange fixed_range(const std::string& of) const;
+    FixedRange fixed_now() const;                 // ... of what the boxes are of
     void show_fixed(const std::string& of);       // ... in the boxes
     void range_first();                           // a fixed range without numbers: from what is on screen
     void range_boxes();                           // the boxes of the Range chosen; a number that is none in red
+    bool map_zoomed() const;                      // the map is magnified, or an evaluated zoom is shown
+    std::string range_mode() const { return range_mode(map_zoomed()); }     // the Range in use: cube, slice, zoom, fixed
+    std::string range_mode(bool zoomed) const;
+    using RangeOf = std::pair<std::string, std::array<double, 4>>;          // ... and the part of the picture it is of
+    RangeOf range_now(bool new_picture = false) const;
+    void range_follow();                          // the map was zoomed or moved: its Range and colours go along
     void range_from(double lo, double hi, bool log);      // the two numbers: a range in the colour bar's units
     void render();
     void schedule_render(int ms = 0);
@@ -232,7 +254,13 @@ private:
     void show_lines(const MapResult& r);
     void failed(const std::string& why, bool no_columns, uint64_t serial);   // no_columns: the stack has no column copy
     void hover(int x, int y);
-    void server_click(int x, int y);              // the streams at the clicked point (ServerMixin._click)
+    void server_click(int x, int y, bool in_void);        // the streams at the clicked point (ServerMixin._click)
+    void meet_need();                             // the tessellation waited for: loaded where it can be without asking
+    void say_need();                              // ... its line, and the button that gets it
+    void show_void();                             // the void chosen: marked on the map, its line under it
+    int slices_axis();
+    void void_centre();                           // the slice through its centre, along the map's axis
+    void void_close_up();                         // ... and the map magnified around it
     void answered(std::vector<double> x, std::shared_ptr<PointFields> f);
     void answer_at(const std::string& place);
     void drop_answer();
@@ -240,6 +268,13 @@ private:
     std::shared_ptr<explore::OutputSet> current_output() const;
     std::vector<std::shared_ptr<const explore::OutputSet>> output_list() const;
     double cell_mpc(const explore::OutputSet& o) const;     // the cell's side (Mpc; 1 without a box: cells)
+    void show_arrows(const MapResult& r);
+    int64_t grid_index() const;
+    int64_t slab_grid_shown() const;                        // the cells a side the thickness counts
+    int64_t slab_on(int64_t n) const;                       // the thickness in cells of a grid of n a side
+    void thickness_follow();                                // ... as thick in Mpc on another grid
+    void place_sync();                                      // the slice's place in Mpc, beside its cell
+    void smooth_in_3d(bool on);
     double smoothing() const;                               // the smoothing's width (none in a box with unequal sides)
     std::shared_ptr<const explore::OutputSet> compared_output() const;      // the one compared with (null: none)
     int64_t map_cells() const;                              // the map's cells a side: beside a coarser output, that one's
@@ -251,6 +286,11 @@ private:
     QSettings* settings_;
     std::vector<std::pair<std::string, std::shared_ptr<explore::OutputSet>>> outputs_;
     std::shared_ptr<explore::OutputSet> current_;
+    using OutputList = decltype(outputs_);
+    void take_list(OutputList found, double since);
+    void list_opened();                           // the outputs opened by hand, after a search
+    int listing_ = 0, listed_ = 0;                // the newest search for outputs, and the last one done
+    bool menus_only_ = false;                     // the output menus are filled again: the one shown stays
     std::string pref_prefix_ = "ps_output", pref_root_;
     int keep_axis_ = 0;
     int hover_x_ = -1, hover_y_ = -1;             // the image pixel under the mouse (-1: off the map)
@@ -274,19 +314,28 @@ private:
     QLabel *info_ = nullptr, *slab_note_ = nullptr, *smooth_note_ = nullptr;
     QComboBox *field_ = nullptr, *component_ = nullptr, *axis_ = nullptr;
     QString component_kept_;                      // the component picked, while a hi-res slice shows the magnitude
-    QCheckBox* vectors_ = nullptr;
+    QCheckBox* vectors_ = nullptr;                // Arrows, on the Overlays tab
     QSpinBox *index_ = nullptr, *thickness_ = nullptr;
+    QDoubleSpinBox* position_ = nullptr;          // the slice's place in Mpc
+    std::optional<std::pair<int, double>> plane_at_;     // a hi-res slice's own axis and place
+    std::optional<double> slab_mpc_;              // the thickness chosen, in Mpc (none: one cell, or no box size)
     QSlider* slider_ = nullptr;
     QComboBox *cmap_ = nullptr, *range_mode_ = nullptr, *ps_gradient_ = nullptr;
-    QCheckBox *log_ = nullptr, *smooth3d_ = nullptr, *contours_ = nullptr;
+    QCheckBox *log_ = nullptr, *contours_ = nullptr;
+    QRadioButton *smooth2d_ = nullptr, *smooth3d_ = nullptr;
+    bool smooth3d_chosen_ = false;                // ... also while 3D is not possible
     QDoubleSpinBox *clip_ = nullptr, *smooth_ = nullptr;
     QLineEdit *vmin_ = nullptr, *vmax_ = nullptr;
     QToolButton* take_range_ = nullptr;           // the map's range into the two
     std::string auto_range_ = "cube";             // the Range of the fields without a fixed one
+    bool zoom_range_ = false;                     // ... while zoomed the zoom's own
+    bool fixed_on_ = false, fixed_zoom_ = false;  // the fixed range in the boxes (FixedRange)
+    RangeOf range_asked_{"cube", {0, 0, 1, 1}};   // of the map asked for last
+    QTimer* range_timer_ = nullptr;               // the colours of a map being moved, once it stands still
     std::string fixed_of_;                        // what the fixed range in the boxes is of (fixed_key)
     std::map<std::string, FixedRange> fixed_kept_;    // ... those of the others
     std::string fixed_key(const std::string& of) const { return look_key() + (of.empty() ? "" : "|" + of); }
-    bool range_fixed() const;
+    bool range_fixed() const { return range_mode() == "fixed"; }
     QSlider* detail_ = nullptr;
     QLabel* contour_count_ = nullptr;
     std::vector<QWidget*> detail_row_;            // the slider and its labels
@@ -299,15 +348,35 @@ private:
     FlowPanel* flow_ = nullptr;                   // the Compare tab's flow lines (explore_flow_ui)
     GridPanel* grid_ = nullptr;                   // the Compare tab's figure grid (explore_grid_ui)
     GridContext grid_context() const;             // what the map shows, for the grid's request
+    int panels_axis() const;                      // ... the axis its slice is cut along (a hi-res slice's own)
     std::string asked_title() const;              // of a map that could not be made: its field and slice
-    struct GridFollow {                           // the map the nested zoom's panels follow (output, field, component)
+    struct GridFollow {                           // the map its panels follow (output, field, component)
         std::shared_ptr<const explore::OutputSet> out;
         std::string field, component;
     };
+    GridFollow map_now() const;
     std::optional<GridFollow> grid_follow_;
+    // the figure grid's part of the slice: the steps of the map's zoom when it was opened, the one shown (0: the whole
+    // slice), the axis they lie across
+    struct GridStep {
+        std::array<double, 4> part;               // fractions of the box
+        std::string text, tip;
+    };
+    std::vector<GridStep> grid_steps_;
+    int grid_at_ = 0, grid_axis_ = -1;
+    void take_grid_steps();
+    bool on_grid_steps() const;                   // the figure grid is shown, on their axis
+    bool carry_later_ = false;                    // another output chosen behind the figure grid: its window waits for the map
     std::string answer_place_;                    // where the click's answer under the map was asked
     uint64_t asked_ = 0;                          // the last click: an answer to an earlier one is dropped
     bool answering_ = false;
+    struct Need {                                 // what waits for the tessellation, on this output and slice
+        std::shared_ptr<const explore::OutputSet> out;
+        std::string at;                           // the point clicked and its value ('': a region of point values)
+        std::function<void()> then;               // ... once it is loaded
+        std::function<void()> region;             // ... and the region asked for before that click
+    };
+    std::optional<Need> need_;
     std::set<std::string> opened_;                // outputs opened by hand (Open Output…): kept across rescans
     boost::json::object unshown_;                 // while no output is listed (a disk not mounted): the state to come back to
     // a zoom window carried to the next output (explore.py _keep['zoom'], _carry_zoom) and to the next slice
@@ -320,15 +389,36 @@ private:
     };
     std::optional<KeptZoom> kept_zoom_;
     std::optional<std::array<double, 4>> carry_view_;   // the window as fractions of the next map, magnified once drawn
-    std::array<double, 4> carried_frac_{};       // ... as magnified, with its line
-    std::optional<std::array<double, 4>> grid_from_;    // the magnified map the figure grid took the place of
-    std::string carried_note_;
+    std::string carried_note_;                    // ... its line
     void keep_zoom(const ZoomShot& z, const std::string& from);
     void carry_zoom(bool evaluate_only = false);
-    void magnify_carried(int w, int h);           // the picture just drawn (w x h) shows the carried window
+    void magnify_carried();                       // the picture on screen shows the carried window
     void slice_moved();                           // another slice or thickness: the carried window goes along
     void zoom_follow();                           // ... evaluated there, once the stepping has stopped
     void drop_kept_zoom();
+    void leave_carried();                         // the view has moved on from the carried window
+    // the steps of the zoom (explore_steps.cc)
+    void show_step();                             // the map shows the step the zoom is at
+    void view_moved();                            // the view zoomed or moved by hand: the step shown follows
+    void sync_line();                             // the line over the picture, and Evaluate
+    void evaluate();                              // Evaluate: the region on screen, or the nested zoom's squares
+    void evaluate_region(double x0, double y0, double x1, double y1, int step);      // of the picture (pixels)
+    std::vector<std::array<double, 4>> zoomed_squares(bool cells = false) const;    // the steps' regions, as fractions of the
+                                                  // box ('cells': a magnified one's in the whole cells it shows)
+    std::string step_place(const std::array<double, 4>& at) const;    // 'x 3.00–9.00, y 1.00–7.00 Mpc'
+    std::shared_ptr<const ZoomShot> drawn_zoom() const;               // the zoom on screen (null: the slice)
+    std::array<double, 4> to_slice(const std::array<double, 4>& v) const;     // a part of the picture on screen, of the
+                                                                              // slice's picture (fractions)
+    struct SliceFrame {                           // the slice's picture: its axes, their ends (a hi-res plane: its own), its cells
+        std::array<int, 2> rest{0, 1};
+        std::array<double, 2> e0{0, 1}, e1{0, 1};
+        std::array<int64_t, 2> n{0, 0};
+    };
+    std::optional<SliceFrame> slice_frame() const;
+    bool stepping_ = false;                       // the view is being set here, not moved by hand
+    std::array<bool, 4> page_opened_{};           // the pages of the views opened in this session
+    QTimer* run_wait_ = nullptr;                  // a zoom's progress takes the place of the steps after a moment
+    bool run_shown_ = false;
     std::weak_ptr<const ZoomShot> zoom_drawn_;    // the zoom last on the map
     QTimer* zoom_follow_ = nullptr;
     // the map's whole grid loaded in the background (explore.py FullLoadWorker / _maybe_load_full)
@@ -338,21 +428,19 @@ private:
     void maybe_load_full(const MapRequest& q);
     void load_note();
     void grid_shown(std::shared_ptr<GridResult> r);
-    static std::string fmt_title(int rows, int cols, const std::string& pos);
+    static std::string fmt_title(int rows, int cols, const std::string& pos, bool nested);
     void voids_redraw();                          // the overlays of the map on screen: voids, critical points, flow
-    ZoomPanel* zoom_ = nullptr;                   // the Zoom tab (explore_zoom_ui)
-    View3DPanel* v3d_ = nullptr;                  // the 3D tab (explore_3d_ui): Show in 3D
+    ZoomPanel* zoom_ = nullptr;                   // the Zoom page (explore_zoom_ui)
+    View3DPanel* v3d_ = nullptr;                  // the 3D tab (explore_3d_ui)
     ServerPanel* server_ = nullptr;               // ... its Tessellation group (explore_server_ui)
     bool zoom_matches(const ZoomShot& z) const;   // the zoom belongs to the slice the controls show
-    void view_note();                             // the magnified picture's line and the zoom's buttons
-    void zoom_buttons();
     // a shown zoom: where the slice map's picture (o.n x o.n pixels) lies in the zoom's picture (image pixels)
     std::optional<std::array<double, 4>> map_frame(const MapResult& r) const;
     std::array<double, 2> to_map_px(double x, double y) const;   // the zoom's image pixel -> the map's
 
     // ---- Hi-res slices and slice stacks (explore_hires.h)
     QComboBox* hires_ = nullptr;                  // off, the output's point-evaluated planes, its snapshot's stacks
-    QCheckBox* hires_central_ = nullptr;          // a slab file's middle plane only (else the planes' mean: choice 41)
+    QRadioButton *hires_mean_ = nullptr, *hires_central_ = nullptr;    // a slab file's planes: their mean, the middle one (choice 41)
     QLabel* hires_label_ = nullptr;
     QPushButton* columns_btn_ = nullptr;          // queue the stack's column copy (choice 43)
     std::string stack_shown_;                     // the stack the slice controls step through ('': the grid's cells)
@@ -389,6 +477,8 @@ private:
     void write_grid_bundle(const std::string& folder, const boost::json::object& opts, boost::json::object* figure) const;
     std::string plain_title() const;              // the map's own title (no markup)
 
+    std::unique_ptr<ArrowWorker> arrow_worker_;
+    int64_t arrows_late_ = 0;
     std::unique_ptr<MapWorker> worker_;
     // a stack's quick preview (explore.py _stack_preview): a plane not made ahead yet is drawn at once from a
     // block-averaged copy (kStackPreviewSide a side, the last map's colours) by a worker of its own, while the full one
@@ -420,7 +510,6 @@ private:
     bool lines_stale_ = false;
     bool render_pending_ = false;
     bool building_ = false;                       // several controls set at once: one map for the end result
-    std::vector<double> view_last_;               // the canvas view the contours were traced for
 };
 
 }  // namespace lamina::app

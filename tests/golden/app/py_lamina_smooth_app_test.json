@@ -7,7 +7,7 @@
   "with a slice: Grids · TNG50/TNG50-3-Dark · 099 · PS-DTFE 64³, Smooth",
   "  error: Smooth takes no hi-res slice: choose Exact, or no slice",
   "cusps: Grids · TNG50/TNG50-3-Dark · 099 · PS-DTFE 64³, Smooth",
-  "  error: Smooth marks no cusps: untick them",
+  "  error: Smooth marks no cusps: choose folds",
   "density-weighted: Grids · TNG50/TNG50-3-Dark · 099 · PS-DTFE 64³, Smooth",
   "  error: Smooth writes no density-weighted fields: untick them",
   "standard DTFE: Grids · TNG50/TNG50-3-Dark · 099 · standard DTFE 64³, Smooth",
@@ -35,7 +35,7 @@
   "a sample points file: Own file · crossed.hdf5 · PS-DTFE 24³, Smooth -> <TMP>/out/smooth",
   "  error: Smooth cells take no sample points: clear them",
   "cusps: Own file · crossed.hdf5 · PS-DTFE 24³, Smooth -> <TMP>/out/smooth",
-  "  error: Smooth cells mark no cusps: untick them",
+  "  error: Smooth cells mark no cusps: choose folds",
   "halo release: Own file · crossed.hdf5 · PS-DTFE 24³, Smooth -> <TMP>/out/smooth",
   "  error: Smooth cells take no halo release: turn it off",
   "  info: Halo release or 2D: the velocity derivatives are stream averages",
@@ -63,36 +63,33 @@
   "PS-DTFE Smooth, volume-weighted, caustics"
  ],
  "Grids tab, what Smooth shows and Exact does not": [
-  "Automatic",
   "Automatic: 2",
   "Keep the smooth sheet for zooms",
   "Sites per spacing",
-  "prefix ps_smooth",
+  "automatic",
   "ps_smooth"
  ],
  "Grids tab, what Smooth hides": [
-  "Cusps and swallowtails too (slower)",
   "Density-weighted",
+  "From Explore",
   "Hi-res slice",
   "Keep a tessellation for zooms",
   "Partitions per axis",
   "Slice",
   "Stream-averaged derivatives",
   "Tessellations at once",
-  "none",
-  "prefix ps_output",
+  "cusps and swallowtails too (slower)",
   "ps_output"
  ],
  "own file, what Smooth shows and Exact does not": [
-  "Automatic",
   "Automatic: 2",
   "Keep the smooth sheet for zooms",
   "Sites per spacing",
-  "prefix smooth"
+  "automatic"
  ],
  "own file, what Smooth hides": [
+  "4 extra grids",
   "Cells",
-  "Cusps and swallowtails too (slower)",
   "Delaunay tetrahedra",
   "Density-weighted",
   "Halo release (ρ/ρ̄)",
@@ -105,8 +102,8 @@
   "Tessellations at once",
   "Tetrahedron mass",
   "Thicken flat tetrahedra instead of dropping them",
+  "cusps and swallowtails too (slower)",
   "from the particles' masses",
-  "from the volumes",
-  "prefix smooth · 4 extra grids"
+  "from the volumes"
  ]
 }

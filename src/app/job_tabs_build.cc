@@ -39,6 +39,16 @@ namespace tx = texts;
 namespace {
 QString L(const char* key) { return qs(tx::ui(key)); }
 constexpr const char* kVelGradText = "Velocity gradient (for divergence, shear and vorticity)";
+
+// two decimals, or up to four where the value has them
+class ThicknessBox : public QDoubleSpinBox {
+public:
+    QString textFromValue(double v) const override {
+        QString t = QDoubleSpinBox::textFromValue(v);
+        for (int k = 2; k < decimals() && t.endsWith('0'); k++) t.chop(1);
+        return t;
+    }
+};
 }  // namespace
 
 // ================================================================ shared data panel
@@ -83,6 +93,7 @@ QWidget* JobTabs::build_data_panel() {
     all_btn_ = new QPushButton(L("select_all"));
     none_btn_ = new QPushButton(L("select_none"));
     mark_btn_ = new QPushButton;
+    mark_btn_->setObjectName("mark");
     connect(all_btn_, &QPushButton::clicked, this, [this] { select_snaps("all"); });
     connect(none_btn_, &QPushButton::clicked, this, [this] { select_snaps("none"); });
     connect(mark_btn_, &QPushButton::clicked, this, [this] { select_snaps("mark"); });
@@ -116,26 +127,8 @@ QWidget* JobTabs::build_data_panel() {
 // ================================================================ Data tab
 QWidget* JobTabs::build_data_tab() {
     auto* col = new QVBoxLayout;
-    auto* g = new QGroupBox("Other simulations");
+    auto* g = new QGroupBox("Snapshots");
     auto* v = new QVBoxLayout(g);
-    auto* quijote = new QPushButton(qs(kQuijoteText));
-    connect(quijote, &QPushButton::clicked, this, [this](bool) {
-        if (run_quijote) run_quijote();
-    });
-    auto* fresh = new QPushButton(qs(kNewSimText));
-    connect(fresh, &QPushButton::clicked, this, [this](bool) {
-        if (run_twin) run_twin();
-    });
-    auto* zoom = new QPushButton("Zoom in on a cluster…");
-    connect(zoom, &QPushButton::clicked, this, [this](bool) {
-        if (run_zoom) run_zoom();
-    });
-    fresh->setObjectName("new_simulation"), zoom->setObjectName("zoom_simulation"), quijote->setObjectName("quijote_box");
-    v->addLayout(wrap_row({fresh, zoom, quijote}));
-    col->addWidget(g);
-
-    g = new QGroupBox("Snapshots");
-    v = new QVBoxLayout(g);
     d_table_ = new QTableWidget(0, 4);
     d_table_->setHorizontalHeaderLabels({"Snapshot", "z", "Particles", "Group catalogue"});
     d_table_->verticalHeader()->setVisible(false);
@@ -181,10 +174,29 @@ QWidget* JobTabs::build_data_tab() {
     std::tie(d_gc_, d_gc_state_) = item("get_groupcats", "Group catalogues");
     std::tie(d_tree_, d_tree_state_) = item("get_trees", "Merger trees (whole simulation)");
     std::tie(d_ics_, d_ics_state_) = item("get_ics", "Initial conditions (whole simulation)");
+    connect(d_ics_, &QCheckBox::toggled, this, [this](bool on) { ics_ticked(on); });
     d_delete_ = new WrapCheck("Delete the chunks after the merge");
     d_delete_->setToolTip("The merged files keep no gas, stars or double-precision positions");
     connect(d_delete_, &QCheckBox::toggled, this, [this](bool) { changed(); });
     items->addWidget(d_delete_, items->rowCount(), 0, 1, 2);
+    col->addWidget(g);
+
+    g = new QGroupBox("Other simulations");
+    v = new QVBoxLayout(g);
+    auto* quijote = new QPushButton(qs(kQuijoteText));
+    connect(quijote, &QPushButton::clicked, this, [this](bool) {
+        if (run_quijote) run_quijote();
+    });
+    auto* fresh = new QPushButton(qs(kNewSimText));
+    connect(fresh, &QPushButton::clicked, this, [this](bool) {
+        if (run_twin) run_twin();
+    });
+    auto* zoom = new QPushButton("Zoom in on a cluster…");
+    connect(zoom, &QPushButton::clicked, this, [this](bool) {
+        if (run_zoom) run_zoom();
+    });
+    fresh->setObjectName("new_simulation"), zoom->setObjectName("zoom_simulation"), quijote->setObjectName("quijote_box");
+    v->addLayout(wrap_row({fresh, zoom, quijote}));
     col->addWidget(g);
     col->addStretch(1);
     auto* w = new QWidget;
@@ -225,6 +237,7 @@ QGroupBox* JobTabs::quality_group(const std::string& tab, const QString& title, 
     std::vector<ChoiceRadios::Choice> qc;
     for (const char* q : jobs::kQualities) qc.push_back({q, qs(jobs::quality_name(q)), qs(tx::quality_tip(q))});
     auto* pair = new ChoiceRadios(qc);
+    pair->setObjectName(qs(tab + "_quality"));
     pair->on_changed.push_back([this] { changed(); });
     GridRow gr = grid_row(this, [this] { changed(); });
     auto* mode = new QComboBox;
@@ -233,6 +246,10 @@ QGroupBox* JobTabs::quality_group(const std::string& tab, const QString& title, 
         mode->setItemData(mode->count() - 1, qs(m.tip), Qt::ToolTipRole);
     }
     connect(mode, &QComboBox::currentIndexChanged, this, [this](int) { changed(); });
+    gr.size->setObjectName(qs(tab + "_grid"));
+    sh.prefix = new QLineEdit;                                 // (its row: each page's own)
+    sh.prefix->setObjectName(qs(tab + "_prefix"));
+    connect(sh.prefix, &QLineEdit::editingFinished, this, [this] { changed(); });
     form->addRow(L("quality"), pair);
     form->addRow("Grid", gr.row);
     form->addRow("Machine use", mode);
@@ -249,13 +266,12 @@ QGroupBox* JobTabs::ps_options_group(const std::string& tab, const QString& labe
     auto* g = new QGroupBox(L("ps_options"));
     auto* f = new FormLayout(g);
     RunTabWidgets& sh = shared_[tab];
-    sh.caustics = new WrapCheck("Caustics");
-    sh.caustics->setToolTip("Marks folds and how many axes collapsed");
-    sh.cusps = new WrapCheck("Cusps and swallowtails too (slower)");
-    for (QCheckBox* cb : {sh.caustics, sh.cusps}) {
-        connect(cb, &QCheckBox::toggled, this, [this](bool) { changed(); });
-        f->addRow(cb);
-    }
+    sh.caustics = new ChoiceRadios({{"none", "none", ""},
+                                    {"folds", "folds", "Marks folds and how many axes collapsed"},
+                                    {"cusps", "cusps and swallowtails too (slower)", ""}});
+    sh.caustics->setObjectName(qs(tab + "_caustics"));
+    sh.caustics->on_changed.push_back([this] { changed(); });
+    f->addRow("Caustics", sh.caustics);
     if (row) f->addRow(label, row);
     sh.ps_group = g;
     return g;
@@ -283,16 +299,9 @@ Collapsible* JobTabs::more_group(const std::string& tab, QLineEdit* extra) {
         connect(cb, &QCheckBox::toggled, this, [this](bool) { changed(); });
         return cb;
     };
-    sh.prefix = new QLineEdit;
-    connect(sh.prefix, &QLineEdit::editingFinished, this, [this] { changed(); });
-    f->addRow("Output prefix", sh.prefix);
-    if (tab == "custom") sh.prefix->setPlaceholderText("the snapshot's file name");
-    sh.start_over = tick("Start over", "Discards a stopped run's progress and remakes finished grids");
+    sh.start_over = tick("Make everything again");             // (its tip: sync_more)
+    sh.start_over->setObjectName(qs(tab + "_again"));
     f->addRow("", sh.start_over);
-    if (tab != "custom") {
-        sh.plan_only = tick("Show only, run nothing");
-        f->addRow("", sh.plan_only);
-    }
     sh.keep_tess = tick("Keep a tessellation for zooms");
     f->addRow("", sh.keep_tess);
     sh.brick_grids = tick("Keep fast-read copies for Explore");          // (sync_sizes writes the two ticks' sizes and tips)
@@ -375,11 +384,19 @@ QWidget* JobTabs::build_grids_tab() {
     std::vector<ChoiceRadios::Choice> oc;
     for (const auto& o : tx::outputs()) oc.push_back({o.key, qs(o.text), qs(o.tip)});
     output_pair_ = new ChoiceRadios(oc);
+    output_pair_->setObjectName("output");
     output_pair_->on_changed.push_back([this] { changed(); });
+    std::vector<ChoiceRadios::Choice> mc;
+    for (const auto& m : tx::stack_methods()) mc.push_back({m.key, qs(m.text), qs(m.tip)});
+    stack_method_ = new ChoiceRadios(mc);
+    stack_method_->setObjectName("stack_method");
+    stack_method_->on_changed.push_back([this] { changed(); });
     RunTabWidgets& sh = shared_["grids"];
     int r = -1;
-    sh.quality_form->getLayoutPosition(sh.grid_row, &r, nullptr);
-    sh.quality_form->insertRow(r + 1, "Output", output_pair_);
+    sh.quality_form->getWidgetPosition(sh.quality, &r, nullptr);
+    sh.quality_form->insertRow(r, "Output", output_pair_);
+    sh.quality_form->insertRow(r + 1, "Output prefix", sh.prefix);
+    sh.quality_form->insertRow(r + 3, L("quality"), stack_method_);      // (a slice stack's, in the place of the other)
     col->addWidget(qg);
     connect(ps_radio_, &QRadioButton::toggled, this, [this](bool) { changed(); });
 
@@ -405,14 +422,27 @@ QGroupBox* JobTabs::slice_group() {
     auto* g = new QGroupBox(L("slice"));
     auto* f = new FormLayout(g);
     plane_combo_ = new QComboBox;
+    plane_combo_->setObjectName("slice");
     connect(plane_combo_, &QComboBox::currentIndexChanged, this, [this](int) { changed(); });
-    f->addRow("Slice", plane_combo_);
+    from_explore_ = new QPushButton("From Explore");
+    from_explore_->setObjectName("from_explore");
+    connect(from_explore_, &QPushButton::clicked, this, [this] { from_explore(); });
+    auto* which = new WrapRow;
+    which->addWidget(plane_combo_, 1);
+    which->addWidget(from_explore_);
+    f->addRow("Slice", which);
     p_nu_ = new QComboBox;
     p_nu_->setEditable(true);
     p_nu_->addItems({"2048", "4096", "8192", "16384"});
     p_nu_->setValidator(new QIntValidator(16, 65536, this));
     connect(p_nu_, &QComboBox::currentTextChanged, this, [this](const QString&) { changed(); });
-    f->addRow("Pixels per side", p_nu_);
+    p_adaptive_ = new WrapCheck("Largest size that fits");
+    p_adaptive_->setToolTip("Per snapshot");
+    connect(p_adaptive_, &QCheckBox::toggled, this, [this](bool) { changed(); });
+    auto* pixels = new WrapRow;
+    pixels->addWidget(p_nu_);
+    pixels->addWidget(p_adaptive_);
+    f->addRow("Pixels per side", pixels);
     auto* sub = new WrapRow;
     p_super_ = new QSpinBox;
     p_super_->setMinimum(1);
@@ -422,11 +452,9 @@ QGroupBox* JobTabs::slice_group() {
     sub->addWidget(p_super_);
     sub->addWidget(p_super_note_);
     f->addRow("Sub-samples per axis", sub);
-    p_adaptive_ = new WrapCheck("Largest size that fits, per snapshot");
-    connect(p_adaptive_, &QCheckBox::toggled, this, [this](bool) { changed(); });
-    f->addRow("", p_adaptive_);
     p_axis_ = new QComboBox;
     for (const char* a : {"x", "y", "z"}) p_axis_->addItem(a, a);
+    p_axis_->setObjectName("normal_axis");
     connect(p_axis_, &QComboBox::currentIndexChanged, this, [this](int) { changed(); });
     f->addRow("Normal axis", p_axis_);
     p_center_ = new QLineEdit;
@@ -440,8 +468,8 @@ QGroupBox* JobTabs::slice_group() {
     p_planes_->setToolTip(qs("1: a cross-section; a smooth projection needs " + std::to_string(jobs::kPlaneGhostingMin) +
                              " or more"));
     connect(p_planes_, &QSpinBox::valueChanged, this, [this](int) { changed(); });
-    p_thick_ = new QDoubleSpinBox;
-    p_thick_->setDecimals(2);
+    p_thick_ = new ThicknessBox;
+    p_thick_->setDecimals(4);
     p_thick_->setMinimum(0.01);
     p_thick_->setMaximum(1000.0);
     p_thick_->setSingleStep(0.5);
@@ -453,7 +481,6 @@ QGroupBox* JobTabs::slice_group() {
     slab->addWidget(p_thick_);
     f->addRow("Slab", slab);
     p_window_ = new QLineEdit;
-    p_window_->setPlaceholderText("whole box: u0 u1 v0 v1");
     connect(p_window_, &QLineEdit::editingFinished, this, [this] { changed(); });
     f->addRow("Plane window (Mpc)", p_window_);
     vg_check_ = new WrapCheck(kVelGradText);
@@ -463,7 +490,16 @@ QGroupBox* JobTabs::slice_group() {
     const jobs::FigureSet* maps = jobs::figure_table().find(kSliceMaps);
     if (maps) p_render_->setToolTip(qs("As '" + maps->title + "' is set on the Plots tab"));
     connect(p_render_, &QCheckBox::toggled, this, [this](bool) { changed(); });
-    f->addRow("", p_render_);
+    map_options_ = new QPushButton("Map options…");
+    map_options_->setObjectName("map_options");
+    connect(map_options_, &QPushButton::clicked, this, [this] {
+        show_figure_set(kSliceMaps);
+        set_current_tab(PLOTS);
+    });
+    auto* maps_row = new WrapRow;
+    maps_row->addWidget(p_render_);
+    maps_row->addWidget(map_options_);
+    f->addRow("", maps_row);
     return g;
 }
 
@@ -471,12 +507,21 @@ QGroupBox* JobTabs::more_sims_group() {
     auto* g = new QGroupBox("More simulations");
     auto* v = new QVBoxLayout(g);
     p_sims_ = new QListWidget;
+    p_sims_->setObjectName("more_simulations");
     p_sims_->setFixedHeight(60);                  // (fill_more_sims fits it to its rows)
     connect(p_sims_, &QListWidget::itemChanged, this, [this](QListWidgetItem*) { changed(); });
     p_sims_->setDragDropMode(QAbstractItemView::InternalMove);
     p_sims_->setToolTip("Run from the top down; drag to reorder");
     connect(p_sims_->model(), &QAbstractItemModel::rowsMoved, this, [this] { changed(); });
     v->addWidget(p_sims_);
+    p_run_ = new ChoiceRadios({{"ticked", "the ticked snapshots", ""},
+                               {"own", "each one's own missing snapshots", "Also those that are out of date"}},
+                              true);
+    p_run_->setObjectName("which_snapshots");
+    p_run_->on_changed.push_back([this] { changed(); });
+    p_run_form_ = new FormLayout;
+    p_run_form_->addRow("Run", p_run_);
+    v->addLayout(p_run_form_);
     return g;
 }
 
@@ -486,12 +531,7 @@ QGroupBox* JobTabs::stack_group() {
     for (const auto& sf : jobs::kStackFields) nl.emplace_back(sf.name, sf.label);
     FieldGrid grid = field_grid(nl, 3, [this] { changed(); });
     stack_checks_ = grid.checks;
-    std::vector<ChoiceRadios::Choice> mc;
-    for (const auto& m : tx::stack_methods()) mc.push_back({m.key, qs(m.text), qs(m.tip)});
-    stack_method_ = new ChoiceRadios(mc);
-    stack_method_->on_changed.push_back([this] { changed(); });
     const int n = int(jobs::kStackFields.size());
-    grid.grid->addWidget(stack_method_, (n + 2) / 3 + 1, 0, 1, 3);
     stack_cols_ = new WrapCheck("Column copy for fast x- and y-planes (doubles the size)");
     connect(stack_cols_, &QCheckBox::toggled, this, [this](bool) { changed(); });
     grid.grid->addWidget(stack_cols_, (n + 2) / 3, 0, 1, 3);
@@ -650,6 +690,8 @@ QWidget* JobTabs::build_own_tab() {
     o_outdir_ = new QLineEdit;
     connect(o_outdir_, &QLineEdit::editingFinished, this, [this] { changed(); });
     f->addRow("Folder", dir_row(o_outdir_, [this] { browse_dir(o_outdir_, "Output folder"); }));
+    sh.prefix->setPlaceholderText("the snapshot's file name");
+    f->addRow("Output prefix", sh.prefix);
     col->addWidget(g);
     o_extra_ = new QLineEdit;
     o_extra_->setPlaceholderText("as on the program's command line");

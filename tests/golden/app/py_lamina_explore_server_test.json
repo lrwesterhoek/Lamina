@@ -29,8 +29,8 @@
   "refused: Not built: < 0.1 GB on disk  [Build]"
  ],
  "a zoom of point values": [
-  "map title: <b>density ρ/ρ̄</b> · point values, 64 × 64 on x 10.00–23.33, y 18.33–31.67 Mpc · z = 20.83 Mpc",
-  "Zoom tab: Level 1 · <time>"
+  "map title: <b>density ρ/ρ̄</b> · point values, 64 × 64 · z = 20.83 Mpc",
+  "Zoom tab: Evaluated in <time>"
  ],
  "the tessellation: before, loaded by a zoom, unloaded": [
   "before: Made in memory when needed  []",
@@ -38,13 +38,20 @@
   "unloaded: Ready, < 0.1 GB  []"
  ],
  "a tessellation to build first": [
-  "clicked: Not built: < 0.1 GB on disk  [Build]  answer: <b>cell (12, 10, 14)</b>: 0.92622. Streams at a point need the tessellation: build it on the Zoom tab",
+  "clicked: Not built: < 0.1 GB on disk  [Build]  answer: <b>cell (12, 10, 14)</b>: 0.92622. The streams here need the tessellation  [Build]",
   "",
-  "Build the tessellation on the Zoom tab"
+  "Point values need the tessellation: build it first"
+ ],
+ "the line under the map and its button": [
+  "to build: Not built: < 0.1 GB on disk  [Build]  answer: <b>cell (10, 14, 12)</b>: 1.0183. The streams here need the tessellation  [Build]",
+  "a region: Not built: < 0.1 GB on disk, about <time>  [Build]  answer: Point values need the tessellation  [Build]",
+  "no folder: Cannot make the tessellation folder: Not a directory  [Build]  answer: ⚠ Cannot make the tessellation folder: Not a directory  [Build]",
+  "no snapshot: Snapshot not found: choose it with Snapshot…  []  answer: <b>cell (10, 14, 12)</b>: 1.0183. No streams here: snapshot not found  [Snapshot…]",
+  "no initial conditions: Initial conditions not found: choose them with ICs…  []  answer: <b>cell (10, 14, 12)</b>: 1.0183. No streams here: initial conditions not found  [ICs…]"
  ],
  "a tessellation that did not load": [
-  "at once: Failed: told to fail  [Load]  answer: ⚠ Tessellation not loaded: see the Zoom tab",
-  "again: Failed: told to fail  [Load]  answer: ⚠ Tessellation not loaded: see the Zoom tab"
+  "at once: Failed: told to fail  [Load]  answer: ⚠ Tessellation not loaded: told to fail  [Load]",
+  "again: Failed: told to fail  [Load]  answer: ⚠ Tessellation not loaded: told to fail  [Load]"
  ],
  "the tessellation's program ended from outside: the next zoom": [
   "⚠ Zoom failed: load the tessellation again",
@@ -56,7 +63,7 @@
  "... by the zoom that waits for it": [
   "waits: Building…  [Cancel]",
   "cancelled: Building cancelled  [Build]",
-  "Zoom tab: Loading the tessellation…",
+  "over the map: Loading the tessellation…",
   "Zoom tab: Tessellation not loaded"
  ],
  "the initial conditions' row and the lines under it": [
@@ -65,9 +72,8 @@
   "a snapshot chosen that has none: not found / Initial conditions not found: choose them with ICs… / ⚠ Snapshot not found: choose it with Snapshot…",
   "both chosen: its_ics.hdf5 / Made in memory when needed / ⚠ Snapshot not found: choose it with Snapshot…"
  ],
- "the figure grid's zoom by point values without a snapshot": [
-  "1 panel magnified: no tessellation, see the Zoom tab",
-  "No tessellation: see the Zoom tab"
+ "the nested zoom by point values without a snapshot": [
+  "Point values need the tessellation"
  ],
  "another file chosen while a tessellation is loaded": [
   "another snapshot: Made in memory when needed  []",
@@ -75,12 +81,13 @@
  ],
  "an output made with curved cells: a click's answer, a point zoom's title, the same smoothed, after a run": [
   "<b>(17.50, 24.17, 20.83) Mpc</b>: 9 streams · ρ/ρ̄ = 6.782 · |v̄| = 1135035.1 km/s (mass-weighted) · dispersion σ = 1060336.5 km/s · on a fold caustic · from Delaunay cells",
-  "<b>density ρ/ρ̄</b> · point values from Delaunay cells, 64 × 64 on x 10.00–23.33, y 18.33–31.67 Mpc · z = 20.83 Mpc",
-  "<b>density ρ/ρ̄</b> · point values from Delaunay cells, 64 × 64 on x 10.00–23.33, y 18.33–31.67 Mpc · z = 20.83 Mpc · <span style='color:gray'>not smoothed</span>",
+  "<b>density ρ/ρ̄</b> · point values from Delaunay cells, 64 × 64 · z = 20.83 Mpc",
+  "<b>density ρ/ρ̄</b> · point values from Delaunay cells, 64 × 64 · z = 20.83 Mpc · <span style='color:gray'>not smoothed</span>",
   "Tessellation not kept: made with curved cells"
  ],
- "the figure grid's zoom by point values": [
-  "panel 2 in <time>"
+ "the nested zoom by point values": [
+  "",
+  "All squares are evaluated"
  ],
  "a run keeps its tessellation: too little disk, kept, kept already, its line in the app": [
   "  Tessellation not kept: about < # GB in <TMP>/root/SERVE-1-Dark/snapdir_099/.lamina-tessellation-cache would leave less than # GB free (# GB free)",

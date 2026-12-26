@@ -1631,7 +1631,7 @@ std::optional<Note> attempt_note(const RunRecord& rec) {
     const bool self = rec.path == *rec.attempt_log;
     const std::string n = std::to_string(rec.attempt_rewrote);
     if (rec.attempt == "failed" && rec.attempt_resume_refused)
-        return Note{"warning", "Could not be continued" + on + ": run it with Start over" +
+        return Note{"warning", "Could not be continued" + on + ": run it with Make everything again ticked" +
                                    (self ? "" : rec.attempt_rewrote ? "; " + n + " of the outputs rewritten"
                                                                     : "; the outputs are still this run's")};
     if (self) {
@@ -1802,7 +1802,7 @@ std::vector<Diagnosis> diagnose(std::string_view log, const std::vector<int64_t>
             refused = true;
     }
     if (refused)
-        out.push_back({"The stopped run cannot be continued with these settings", "Start over replaces it.", "start_over"});
+        out.push_back({"The stopped run cannot be continued with these settings", "Make everything again replaces it.", "start_over"});
     if ((has("OVER BUDGET") || has("over the memory budget") || has("exceed the memory budget")) && out.empty())
         out.push_back({"This run does not fit in memory", "Use a smaller grid, fewer fields or a scratch folder.", "check_memory"});
     if (out.empty() && any_code)

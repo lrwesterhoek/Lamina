@@ -364,6 +364,10 @@ std::pair<int64_t, int64_t> DataSpec::download_bytes() const {
         else if (download_snapshots && !st.merged && st.of > st.chunks) raw += int64_t(double(n_part) * kRawBytesPerParticle * double(st.of - st.chunks) / double(st.of));
         if (merge_snapshots && !st.merged) merged += n_part * kMergedBytesPerParticle;
     }
+    if (const SimState st = download_ics || convert_ics ? sim_state(sim_path()) : SimState{}; !st.ics_converted) {
+        if (download_ics && !st.ics_whole) raw += n_part * kIcsBytesPerParticle;
+        if (convert_ics) merged += n_part * kIcsBytesPerParticle;
+    }
     return {raw, merged};
 }
 
@@ -381,10 +385,16 @@ Problems DataSpec::problems() const {
     if (per_snap && snapshots.empty() && !whole) return {{"hint", "Tick the snapshots to get"}};
     const Todo t = todo();
     if (steps().empty()) return {{"error", "Everything ticked is there already"}};
+    if (per_snap && snapshots.empty()) {
+        std::vector<std::string> once;
+        if ((download_trees || merge_trees) && t.trees) once.push_back("merger trees");
+        if ((download_ics || convert_ics) && t.ics) once.push_back("initial conditions");
+        out.emplace_back("warning", "No snapshot ticked: only the " + joined(once, " and "));
+    }
     const auto sims = tng_simulations();
     const bool dark = dark_run(sim);
     if (t.fetches() && sim.rfind("Quijote-", 0) == 0) {
-        out.emplace_back("error", "Quijote boxes come through Globus: use Quijote box… above");
+        out.emplace_back("error", "Quijote boxes come through Globus: use Quijote box… under Other simulations");
     } else if (t.fetches()) {
         if (std::find(sims.begin(), sims.end(), sim) == sims.end())
             out.emplace_back("warning", sim + " is not a TNG run: the download may fail");

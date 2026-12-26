@@ -18,6 +18,7 @@
 #include <QJsonObject>
 #include <QLineEdit>
 #include <QListWidget>
+#include <QMouseEvent>
 #include <QPainter>
 #include <QRadioButton>
 #include <QResizeEvent>
@@ -209,7 +210,9 @@ void PageStack::setCurrentIndex(int i) {
 
 void fit_rows(QListWidget* list, int least, int most) {
     const int row = list->count() ? list->sizeHintForRow(0) : list->fontMetrics().height() + 4;
-    list->setFixedHeight(std::clamp(list->count(), least, most) * row + 2 * list->frameWidth() + 4);
+    int shown = 0;
+    for (int i = 0; i < list->count(); i++) shown += !list->item(i)->isHidden();
+    list->setFixedHeight(std::clamp(shown, least, most) * row + 2 * list->frameWidth() + 4);
 }
 
 void fit_forms(QWidget* root) {
@@ -292,7 +295,9 @@ ChoiceRadios::ChoiceRadios(const std::vector<Choice>& choices, bool vertical) {
     }
     radios_[0]->setChecked(true);
     QObject::connect(group_, &QButtonGroup::buttonToggled, this, [this](QAbstractButton*, bool on) {
-        if (on) emit_all(on_changed);
+        if (!on) return;
+        withdrawn_.clear();
+        emit_all(on_changed);
     });
 }
 
@@ -310,15 +315,20 @@ void ChoiceRadios::set_value(const std::string& key) {
             break;
         }
     radios_[i]->setChecked(true);
+    withdrawn_.clear();
 }
 
-void ChoiceRadios::offer(const std::string& key, bool on) {
+void ChoiceRadios::offer(const std::string& key, bool on, const std::string& instead) {
     QRadioButton* b = button(key);
     if (!b) return;
     b->setVisible(on);
-    if (on || !b->isChecked()) return;
+    QRadioButton* other = button(instead);
+    const bool back = on && other && withdrawn_ == key && other->isChecked();
+    if (on) withdrawn_.clear();
+    if (!back && (on || !b->isChecked())) return;
     QSignalBlocker block(group_);
-    radios_[0]->setChecked(true);
+    if (!on && other) withdrawn_ = key;
+    (back ? b : other ? other : radios_[0])->setChecked(true);
 }
 
 QRadioButton* ChoiceRadios::button(const std::string& key) const {
@@ -345,11 +355,6 @@ void ElidedLabel::resizeEvent(QResizeEvent* e) {
     elide();
 }
 
-void ElidedLabel::mousePressEvent(QMouseEvent* e) {
-    QLabel::mousePressEvent(e);
-    emit_all(on_clicked);
-}
-
 // the whole text is the tooltip where it is cut, unless a tooltip was set since
 void ElidedLabel::elide() {
     const bool ours = toolTip().isEmpty() || toolTip() == full_;
@@ -364,28 +369,37 @@ Collapsible::Collapsible(const QString& title, const std::string& key, QSettings
     arrow_ = new QToolButton;
     arrow_->setAutoRaise(true);
     arrow_->setCheckable(true);
+    arrow_->setText(title);
+    arrow_->setToolButtonStyle(Qt::ToolButtonTextBesideIcon);
+    arrow_->setStyleSheet("QToolButton { border: none; }");
     summary_label_ = new ElidedLabel;
-    summary_label_->on_clicked.push_back([this] { arrow_->toggle(); });
     auto* head = new QHBoxLayout;
     flush(head);
     head->addWidget(arrow_);
     head->addWidget(summary_label_, 1);
-    body_ = new QWidget;
+    body_ = new QGroupBox;
     form_ = new FormLayout(body_);
-    flush(form_);
     auto* v = new QVBoxLayout(this);
+    flush(v);
+    v->setSpacing(kGap);
     v->addLayout(head);
     v->addWidget(body_);
-    arrow_->setChecked(remembered(start_open));
+    setContentsMargins(0, 0, 0, 0);
+    arrow_->setChecked(section_open(settings_, key_, start_open));
     show_body(arrow_->isChecked());
     QObject::connect(arrow_, &QToolButton::toggled, this, [this](bool on) { toggled(on); });
 }
 
-bool Collapsible::remembered(bool dflt) const {
-    if (!settings_) return dflt;
-    const QJsonDocument d = QJsonDocument::fromJson(settings_->value(kOpenKey, "").toString().toUtf8());
-    if (!d.isObject() || !d.object().contains(qs(key_))) return dflt;
-    const QJsonValue v = d.object().value(qs(key_));
+// (beside the arrow's button: the summary lets the click through)
+void Collapsible::mousePressEvent(QMouseEvent* e) {
+    if (e->button() == Qt::LeftButton && e->position().y() <= arrow_->geometry().bottom()) arrow_->toggle();
+}
+
+bool section_open(QSettings* settings, const std::string& key, bool dflt) {
+    if (!settings) return dflt;
+    const QJsonDocument d = QJsonDocument::fromJson(settings->value(kOpenKey, "").toString().toUtf8());
+    if (!d.isObject() || !d.object().contains(qs(key))) return dflt;
+    const QJsonValue v = d.object().value(qs(key));
     // bool(json value): Python's truthiness of what was saved
     if (v.isBool()) return v.toBool();
     if (v.isDouble()) return v.toDouble() != 0;
@@ -393,6 +407,14 @@ bool Collapsible::remembered(bool dflt) const {
     if (v.isArray()) return !v.toArray().isEmpty();
     if (v.isObject()) return !v.toObject().isEmpty();
     return false;
+}
+
+void keep_section(QSettings* settings, const std::string& key, bool open) {
+    if (!settings) return;
+    const QJsonDocument d = QJsonDocument::fromJson(settings->value(kOpenKey, "").toString().toUtf8());
+    QJsonObject state = d.isObject() ? d.object() : QJsonObject();
+    state[qs(key)] = open;
+    settings->setValue(kOpenKey, QString::fromUtf8(QJsonDocument(state).toJson(QJsonDocument::Compact)));
 }
 
 void Collapsible::show_body(bool on) {
@@ -403,12 +425,7 @@ void Collapsible::show_body(bool on) {
 
 void Collapsible::toggled(bool on) {
     show_body(on);
-    if (settings_) {
-        QJsonDocument d = QJsonDocument::fromJson(settings_->value(kOpenKey, "").toString().toUtf8());
-        QJsonObject state = d.isObject() ? d.object() : QJsonObject();
-        state[qs(key_)] = on;
-        settings_->setValue(kOpenKey, QString::fromUtf8(QJsonDocument(state).toJson(QJsonDocument::Compact)));
-    }
+    keep_section(settings_, key_, on);
     for (const auto& f : on_opened)
         if (f) f(on);
 }
@@ -443,6 +460,13 @@ void FormNote::resizeEvent(QResizeEvent* e) {
 }
 
 // ---------------------------------------------------------------- CheckDelegate
+// (a greyed list: its coloured rows grey too)
+void CheckDelegate::initStyleOption(QStyleOptionViewItem* option, const QModelIndex& index) const {
+    QStyledItemDelegate::initStyleOption(option, index);
+    if (option->widget && !option->widget->isEnabled())
+        option->palette.setBrush(QPalette::Text, option->widget->palette().brush(QPalette::Disabled, QPalette::Text));
+}
+
 void CheckDelegate::paint(QPainter* painter, const QStyleOptionViewItem& option, const QModelIndex& index) const {
     QStyledItemDelegate::paint(painter, option, index);
     const QVariant state = index.data(Qt::CheckStateRole);
@@ -479,7 +503,7 @@ AutoRow::AutoRow(int least, int most) : spin_(new QSpinBox), note_(new FormNote)
     auto* row = new QHBoxLayout(this);
     flush(row);
     spin_->setRange(least - 1, most);
-    spin_->setSpecialValueText("Automatic");
+    spin_->setSpecialValueText("automatic");
     spin_->setMinimumWidth(spin_->sizeHint().width() + 8);    // (macOS draws the word against the left edge)
     QObject::connect(spin_, qOverload<int>(&QSpinBox::valueChanged), this, [this](int) { emit_all(on_changed); });
     row->addWidget(spin_);
@@ -489,7 +513,7 @@ AutoRow::AutoRow(int least, int most) : spin_(new QSpinBox), note_(new FormNote)
 AutoRow::AutoRow() : combo_(new QComboBox), note_(new FormNote) {
     auto* row = new QHBoxLayout(this);
     flush(row);
-    combo_->addItem("Automatic");
+    combo_->addItem("automatic");
     QObject::connect(combo_, qOverload<int>(&QComboBox::currentIndexChanged), this, [this](int) { emit_all(on_changed); });
     row->addWidget(combo_);
     row->addWidget(note_, 1);

@@ -932,7 +932,8 @@ void User_options::printOptions()
     else if ( this->outputFileType==110 ) outFileType = "text file";
 
 
-    if ( verboseLevel==1 ) { this->printShortOptions(); return; }
+    if ( MESSAGE::shortOnly( verboseLevel ) ) this->printShortOptions();
+    if ( verboseLevel==1 ) return;
     MESSAGE::Message message( verboseLevel );
     message << MESSAGE::banner("RUN CONFIGURATION");
     message << MESSAGE::cBold() << "RUNNING: " << this->programOptions << MESSAGE::cReset() << "\n\n";
@@ -1227,10 +1228,11 @@ void User_options::sayInitialPositions(bool const inSnapshot) const
     std::string const &file = this->lagrangianInputFilename;
     if ( file.empty() or said ) return;
     said = true;
-    MESSAGE::Message message( MESSAGE::brief( verboseLevel ) );
-    if ( verboseLevel == 1 ) shortLine( message, "initial positions", inSnapshot ? "the snapshot's own ('" + file + "' is not read)" : file );
-    else if ( inSnapshot )                      // (the full header names the file)
+    MESSAGE::Message shorter( MESSAGE::shortOnly( verboseLevel ) ), message( verboseLevel );
+    shortLine( shorter, "initial positions", inSnapshot ? "the snapshot's own ('" + file + "' is not read)" : file );
+    if ( inSnapshot )                           // (the full header names the file)
         message << "\t Lagrangian positions: the snapshot's 'InitialCoordinates'; '" << file << "' (--ps-lagrangian-input) was not read\n";
+    shorter << MESSAGE::Flush;
     message << MESSAGE::Flush;
 }
 #endif
@@ -1241,7 +1243,7 @@ void User_options::sayInitialPositions(bool const inSnapshot) const
 // header's do.
 void User_options::printShortOptions()
 {
-    MESSAGE::Message message( MESSAGE::brief( verboseLevel ) );
+    MESSAGE::Message message( MESSAGE::shortOnly( verboseLevel ) );
     auto line = [&](std::string const &label, std::string const &text) { shortLine( message, label, text ); };
     message << "\n" << MESSAGE::cBold() << "RUNNING: " << this->programOptions << MESSAGE::cReset() << "\n\n";
     line( "input", poisson>0 ? "no snapshot, " + std::to_string( NO_DIM==2? poisson*poisson : poisson*poisson*poisson ) + " random particles"
@@ -1301,7 +1303,7 @@ void User_options::printShortOptions()
               this->coreBudgetNote.rfind( "kept:", 0 ) == 0 ? runModeState().ompDefault : this->coreBudget ) + " threads" +
               ( this->coreBudgetNote.rfind( "limited:", 0 ) == 0 ? " (" + this->coreBudgetNote + ")" : std::string() ) );
     message << "\n" << MESSAGE::Flush;
-    if ( this->gridSize.empty() )
+    if ( this->gridSize.empty() and verboseLevel==1 )      // (else the whole header says it)
     {
         MESSAGE::Warning warning( verboseLevel );
         warning << noGridText << MESSAGE::EndWarning;
@@ -2757,6 +2759,8 @@ void User_options::readAdditionalOptions(po::variables_map &vm)
 #endif
     if ( vm.count("verbose") )
         intervalCheck( verboseLevel, 0, 3, "value of option '--verbose'" );
+    if ( vm["verbose"].defaulted() and Env::splitLog() )
+        verboseLevel = MESSAGE::bothLogs;
     if ( vm.count("particle-fraction") )
         intervalCheck( randomSample, Real(0.), Real(1.), "value of option '--particle-fraction'" );
     if ( vm.count("poisson") )

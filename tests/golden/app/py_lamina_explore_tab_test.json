@@ -10,11 +10,9 @@
   "Coarse and fast-read copies: TNG50-3-Dark 004 (ps_output)"
  ],
  "greyed, and why": [
-  "density · vectors: Vector fields only",
   "a comparison · vectors: Not in a comparison",
   "a comparison · smooth3d: Not in 3D: a comparison",
   "3 cells · smooth3d: Not in 3D: thicker than 1 cell",
-  "a 2D run · vectors: Vector fields only",
   "a 2D run · axis: Not in a 2D output",
   "a 2D run · index: Not in a 2D output",
   "a 2D run · thickness: Not in a 2D output",
@@ -49,12 +47,13 @@
   "A − B of caustic class (B: own file · ps_output (b)) · x = 21.88 Mpc · colours: this slice's range"
  ],
  "a caustic class, greyed": [
-  "vectors: Vector fields only",
+  "vectors: No velocity grid",
   "cmap: Classes have their own colours",
   "log: Classes have their own colours",
   "range_mode: Classes have their own colours",
   "smooth: Not for flags",
   "thickness: Not for flags",
+  "smooth2d: Not for flags",
   "smooth3d: Not in 3D: flags",
   "take_range: Classes have their own colours"
  ],
@@ -105,18 +104,17 @@
   "  row Component  (hidden)",
   "    list —  (hidden)",
   "      - —  = value",
-  "    [ ] arrows  (hidden)  (grey)",
-  "      tip: Vector fields only",
   "  row Hi-res slice",
   "    list off  (hidden)",
   "      - off",
-  "    [ ] central plane  (hidden)",
-  "      tip: Off: the mean of the slab's planes",
+  "    (o) mean of the slab  (hidden)",
+  "    ( ) central plane  (hidden)",
   "  row Slice",
   "    list x (normal)",
   "      - x (normal)",
   "      - y (normal)",
   "      - z (normal)",
+  "    number 18.59 Mpc  (0 to 35)",
   "    number 8  (0 to 15)",
   "  row",
   "    slider",
@@ -128,14 +126,14 @@
   "  row Thickness",
   "    number 1 cell  (1 to 256)",
   "      tip: Mean along the axis, velocity weighted by mass",
-  "    text ",
+  "    text 2.19 Mpc",
   "    text   (hidden)",
   "  row",
   "    button Save image…",
   "      tip: Standard: PNG, 200 dpi",
   "    button Save options…"
  ],
- "Explore: Map": [
+ "Explore: Display": [
   "row Colours",
   "  list magma",
   "    - viridis",
@@ -152,6 +150,8 @@
   "  list whole cube",
   "    - whole cube  = cube",
   "    - this slice  = slice",
+  "    - this zoom  = zoom",
+  "        tip: Zoom in first",
   "    - fixed",
   "  number 0 % clipped each end  (0 to 20)",
   "  field  (hidden)",
@@ -162,8 +162,8 @@
   "row Smoothing",
   "  number 0 Mpc  (0 to 100)",
   "    tip: Gaussian σ",
-  "  [ ] 3D",
-  "    tip: Smooth the cube, not the slice",
+  "  (o) in 2D",
+  "  ( ) in 3D",
   "  text ",
   "row PS derivatives  (hidden)",
   "  list mean field ∇⟨v⟩  (hidden)  (grey)",
@@ -185,6 +185,8 @@
   "    - ellipsoids  = ellipsoid",
   "    - spheres of R_v  = sphere",
   "    - ellipsoids and R_v  = both",
+  "    - spheres of R_v and R_eff  = radii",
+  "        tip: R_eff, dashed: (a b c)^⅓ of the catalogue's fit",
   "row  (hidden)",
   "  text Smoothing  (hidden)",
   "  number standard (1.01 Mpc)  (0 to 50)  (hidden)",
@@ -207,8 +209,6 @@
   "  text   (hidden)",
   "row  (hidden)",
   "  text   (hidden)",
-  "row  (hidden)",
-  "  button Go to the void's centre  (hidden)",
   "row",
   "  tip: Filled on this slice, thin within one smoothing length of it",
   "  [ ] Critical points",
@@ -240,6 +240,7 @@
   "    - path lines  = path",
   "    - streaklines  = streak",
   "    - particle paths  = particles",
+  "        tip: Of the simulation's particles within half a cell of the slice",
   "  list from z = 2.00  (grey)",
   "    - from z = 2.00  = <TMP>/data/TNG50-3-Dark/snapdir_003/ps_output",
   "  number 32/side  (1 to 128)  (grey)",
@@ -255,7 +256,10 @@
   "  list 16³, the grid's own · < 0.1 GB per snapshot  (hidden)  (grey)",
   "    - 16³, the grid's own · < 0.1 GB per snapshot  = 256",
   "row  (hidden)",
-  "  text   (hidden)"
+  "  text   (hidden)",
+  "row",
+  "  [ ] Arrows",
+  "    tip: Of the vector field shown, otherwise of the velocity"
  ],
  "Explore: Compare": [
   "row Compare with",
@@ -287,22 +291,12 @@
   "    button This field across redshifts",
   "    button This snapshot across fields",
   "    button This snapshot across outputs",
-  "    button Show the grid",
-  "    [x] One colour range per field",
+  "    text Colour range",
+  "    (o) per field",
+  "      tip: Panels of one field and component share a range",
+  "    ( ) per panel",
   "    [ ] Merge the axes  (grey)",
   "      tip: Needs panels of one box size",
-  "    [ ] Nested zoom",
-  "      tip: Drag a square on a panel: the next one shows it",
-  "    button Reset the squares  (hidden)",
-  "    text Squares  (hidden)",
-  "    list Magnify  (hidden)",
-  "      - Magnify  = view",
-  "      - Point values  = point",
-  "      - Exact cell averages  = exact",
-  "    number 4096 per side  (64 to 4096)  (hidden)",
-  "    button Evaluate  (hidden)  (grey)",
-  "    button Cancel  (hidden)  (grey)",
-  "    text   (hidden)",
   "    text "
  ],
  "Explore: Zoom": [
@@ -313,14 +307,24 @@
   "  tip: Runs the program again on the region",
   "number 4096 per side  (64 to 4096)  (hidden)",
   "  tip: Along the longer side",
-  "button Cancel  (grey)",
-  "button Back  (grey)",
-  "button Whole slice  (grey)",
-  "[ ] Stretch the colours to the zoom  (hidden)",
+  "button Evaluate  (hidden)  (grey)",
+  "  tip: Zoom in first",
+  "box  (hidden)",
+  "  text Layout",
+  "  list 2 × 2",
+  "    - 1 × 2  = 1x2",
+  "    - 2 × 1  = 2x1",
+  "    - 2 × 2  = 2x2",
+  "    - 1 × 3  = 1x3",
+  "    - 3 × 1  = 3x1",
+  "    - 2 × 3  = 2x3",
+  "    - 3 × 2  = 3x2",
+  "    - 3 × 3  = 3x3",
+  "  button Reset the squares",
   "text   (hidden)",
-  "text ",
+  "text   (hidden)",
   "group Tessellation",
-  "  button (arrow)",
+  "  button Tessellation",
   "  text Initial conditions not found: choose them with ICs…",
   "  box  (hidden)",
   "    row Snapshot",
@@ -335,8 +339,6 @@
   "      button Build  (hidden)  (grey)"
  ],
  "Explore: 3D": [
-  "button Show in 3D",
-  "  tip: Drag turns, right-drag moves, scroll zooms; double-click approaches a void",
   "button Reset view  (grey)",
   "list volume",
   "  tip: Planes: the map's slice and two planes across it",
@@ -370,21 +372,24 @@
   "  - 256³  = 256",
   "  - 512³  = 512",
   "  - 1024³  = 1024",
-  "text Range",
-  "slider",
-  "  tip: Transparent below the low end",
-  "text ",
+  "text Range from",
+  "slider  (grey)",
+  "  tip: Once the volume is drawn",
+  "field  (grey)",
+  "  tip: Once the volume is drawn",
   "text to",
-  "slider",
-  "  tip: Transparent below the low end",
-  "text ",
+  "slider  (grey)",
+  "  tip: Once the volume is drawn",
+  "field  (grey)",
+  "  tip: Once the volume is drawn",
   "text Opacity",
   "slider",
   "  tip: Opacity at the high end of the range",
   "text 30%",
   "[ ] Shading",
-  "button Reset range",
-  "  tip: Also resets the opacity",
+  "button Reset range  (grey)",
+  "  tip: Once the volume is drawn",
+  "text   (hidden)",
   "text Void",
   "list no voids: tick Voids under Overlays",
   "  - no voids: tick Voids under Overlays",
@@ -414,6 +419,8 @@
   "text ",
   "text ",
   "box  (hidden)",
+  "  text ",
+  "box  (hidden)",
   "  text "
  ],
  "run panel: Log": [
@@ -423,8 +430,7 @@
   "  tip: Previous match",
   "button ▼",
   "  tip: Next match (Enter)",
-  "button !",
-  "  tip: Next problem",
+  "button Next problem",
   "text ",
   "button Copy log",
   "button Open log  (grey)",
@@ -484,9 +490,16 @@
   "text Nothing is running"
  ],
  "Explore: beside the map": [
-  "text <b>density ρ/ρ̄</b> · x = 18.59 Mpc",
   "text  ",
+  "box  (hidden)",
+  "  text ",
+  "  button Go to its centre",
+  "  button Close up",
   "text ",
+  "button   (hidden)",
+  "button Show table  (hidden)",
+  "button ✕  (hidden)",
+  "  tip: Close the table",
   "table stream | ρ/ρ̄ | v (km/s) | |v| | came from q (Mpc)  (hidden)"
  ],
  "Overlays: every overlay on": [
@@ -666,7 +679,12 @@
   "- row",
   "-   text 26 minima, 48 1-saddles, 40 2-saddles, 11 maxima in the box · smoothed at 0.684 Mpc",
   "+ row  (hidden)",
-  "+   text   (hidden)"
+  "+   text   (hidden)",
+  "@ row",
+  "-   [ ] Arrows",
+  "-     tip: Of the vector field shown, otherwise of the velocity",
+  "+   [ ] Arrows  (grey)",
+  "+     tip: Not in a comparison"
  ],
  "Overlays: ... on the stream count": [
   "as Overlays: every overlay on, but:",
@@ -676,7 +694,7 @@
   "- row  (hidden)",
   "-   text   (hidden)",
   "+ row",
-  "+   text 5 single-stream regions, dotted",
+  "+   text 5 single-stream regions, dotted: the largest ball in each",
   "@ row",
   "-   tip: Filled on this slice, thin within one smoothing length of it",
   "-   [x] Critical points",
@@ -739,10 +757,15 @@
   "- row  (hidden)",
   "-   text   (hidden)",
   "+ row",
-  "+   text 2 snapshots · median move 0.0 Mpc in the plane"
+  "+   text 2 snapshots · median move 0.0 Mpc in the plane, 0.0 Mpc across it"
  ],
  "beside Smoothing": [
   "2.00 cells"
+ ],
+ "Smoothing on a thick slice, in 3D before": [
+  "(o) in 2D",
+  "( ) in 3D  (grey)",
+  "tip: Not in 3D: thicker than 1 cell"
  ],
  "map titles, slabs and maps smoothed in 3D": [
   "<b>density ρ/ρ̄</b> · x = 4.38–10.94 Mpc (3 cells)",
@@ -773,17 +796,19 @@
   "A − B of velocity divergence (A: ∇⟨v⟩, B: ⟨∇v⟩) [km/s/Mpc]"
  ],
  "a field of classes, greyed": [
-  "vectors: Vector fields only",
+  "vectors: No velocity grid",
   "smooth: Not for classes",
   "thickness: Not for classes",
+  "smooth2d: Not for classes",
   "smooth3d: Not in 3D: class map"
  ],
  "a box with unequal sides": [
   "32³ grid · box 40.0 × 20.0 × 10.0 Mpc",
   "<b>density ρ/ρ̄</b> · z = 4.69–5.94 Mpc (4 cells)",
   "x = 39.375, y = 19.688 Mpc   ·   cell (31, 31, 16)   ·   1.5802",
-  "vectors: Vector fields only",
+  "vectors: No velocity grid",
   "smooth: Not in a box with unequal sides",
+  "smooth2d: Not in a box with unequal sides",
   "smooth3d: Not in 3D: the box is not a cube"
  ],
  "the readout under the mouse, density and velocity": [
@@ -792,6 +817,13 @@
  ],
  "a 2D output, its line": [
   "32² grid · box 10.0 Mpc · z = 0.50"
+ ],
+ "the box after a job": [
+  "Grids of MINI 004 are done",
+  "The run failed. See the end of the log.",
+  "Own file · none.hdf5 · PS-DTFE 16³, Exact -&gt; <TMP>/own outputs/bad: The run failed. See its last lines in the log.",
+  "Grids of mine are done",
+  "MINI 005 merged"
  ],
  "Voids: the smoothing's box, set and standard": [
   "3.200 Mpc",
@@ -803,7 +835,12 @@
   "-1.00: 0 of 11 voids"
  ],
  "Voids: a void clicked": [
-  "<b>void 0</b> · centre (10.16, 24.22, 17.97) Mpc · δ_min -0.273<br>R_v none<br>ellipsoid a, b, c = 7.16, 4.09, 3.96 Mpc · R_ell 4.88 Mpc<br>R_eff 4.88 Mpc"
+  "<b>void 0</b> · centre (10.16, 24.22, 17.97) Mpc · δ_min −0.273<br>R_v none<br>ellipsoid a, b, c = 7.16, 4.09, 3.96 Mpc · R_ell 4.88 Mpc<br>R_eff 4.88 Mpc"
+ ],
+ "Voids: under the map, inside an outline, outside, with R_v": [
+  "<b>void 0</b> · R_ell 4.88 Mpc · δ_min −0.273",
+  "<b>cell (6, 4, 21)</b>: 0.88407. No streams here: snapshot not found  [Snapshot…]",
+  "<b>void 0</b> · R_ell 4.88 Mpc · R_v none · δ_min −0.273"
  ],
  "Voids: the button of the density they are found in, why not": [
   "Show the smoothed density",
@@ -841,7 +878,7 @@
   "from z = 2.00",
   "streamlines:  (key: velocity across the slice (+: along x))",
   "by speed:  (key: speed)",
-  "path lines: 2 snapshots · median move 0.0 Mpc in the plane (key: distance from the slice (+: along x))",
+  "path lines: 2 snapshots · median move 0.0 Mpc in the plane, 0.0 Mpc across it (key: distance from the slice (+: along x))",
   "streaklines: Released at the dots · 2 snapshots (key: distance from the slice (+: along x))"
  ],
  "flow lines: the number of particle paths, after it": [
@@ -899,7 +936,7 @@
  "particle paths: no particles, none in the earlier snapshot, drawn": [
   "No particle paths: combined_004.hdf5 has no dark-matter positions and IDs",
   "No flow lines: combined_003.hdf5 has no dark-matter positions and IDs at z = 2.00",
-  "2 snapshots · median move 0.2 Mpc in the plane",
+  "2 snapshots · median move 0.2 Mpc in the plane, 0.1 Mpc across it",
   "distance from the slice (+: along x)"
  ],
  "figure grid: the panels' labels, what it shows": [
@@ -911,6 +948,27 @@
   "2 panels at x = 15.31–24.06 Mpc",
   "<b>Figure grid</b> 1 × 2 · x = 15.31–24.06 Mpc"
  ],
+ "the four views": [
+  "Map",
+  "Nested zoom",
+  "Figure grid",
+  "3D: Drag turns, wheel or pinch zooms, two fingers move; double-click approaches a void"
+ ],
+ "views that cannot be shown": [
+  "a 2D run · 3d: Needs a 3D output",
+  "no grids · nested: No grids yet",
+  "no grids · grid: No grids yet",
+  "no grids · 3d: No grids yet"
+ ],
+ "the title of each view": [
+  "density ρ/ρ̄ · x = 18.59 Mpc",
+  "Nested zoom · x = 18.59 Mpc",
+  "Figure grid 1 × 2 · x = 18.59 Mpc",
+  "density ρ/ρ̄ · 3D"
+ ],
+ "where a step lies": [
+  "y 16.00–48.00, z 16.00–48.00 Mpc"
+ ],
  "nested zoom: labels, a drag on the last panel, why no exact cells and no point values": [
   "1 · z = 1.50",
   "2 · z = 1.50",
@@ -920,8 +978,71 @@
   "3 · z = 1.50",
   "  | ×4",
   "No panel after this one: choose a larger layout",
-  "⚠ Initial conditions not found: choose them with ICs… on the Zoom tab; 3 panels magnified: press Evaluate",
-  "3 panels magnified: no tessellation, see the Zoom tab"
+  "⚠ Initial conditions not found: choose them with ICs…",
+  "Point values need the tessellation"
+ ],
+ "figure grid: under the mouse": [
+  "y = 1.094, z = 33.906 Mpc   ·   cell (5, 0, 15)   ·   3.4354",
+  "y = 5.469, z = 29.531 Mpc   ·   cell (5, 2, 13)   ·   4.0267",
+  "y = 16.406, z = 22.969 Mpc   ·   cell (5, 7, 10)   ·   2.6406"
+ ],
+ "figure grid: the panels' colour bars": [
+  "",
+  "",
+  "km/s",
+  "km/s/Mpc"
+ ],
+ "greyed in the figure grid": [
+  "- this zoom  = zoom · tip: Not in the figure grid",
+  "( ) in 3D  (grey) · tip: Not in 3D: thicker than 1 cell",
+  "[x] Critical points  (grey) · tip: Not in the figure grid",
+  "button ○ minima  (down)  (grey) · tip: Not in the figure grid",
+  "button × 1-saddles  (down)  (grey) · tip: Not in the figure grid",
+  "button △ 2-saddles  (down)  (grey) · tip: Not in the figure grid",
+  "button + maxima  (down)  (grey) · tip: Not in the figure grid",
+  "number any  (0 to 20)  (grey) · tip: Not in the figure grid",
+  "[ ] The voids' rule only  (grey) · tip: Not in the figure grid",
+  "button Distributions…  (grey) · tip: Not in the figure grid",
+  "list the map  (grey) · tip: Not in the figure grid",
+  "list streamlines  (grey) · tip: Not in the figure grid",
+  "list from z = 2.00  (grey) · tip: Not in the figure grid",
+  "number 32/side  (1 to 128)  (grey) · tip: Not in the figure grid",
+  "list velocity across the slice  (grey) · tip: Not in the figure grid",
+  "list uniform  (grey) · tip: Not in the figure grid",
+  "[x] Arrows  (grey) · tip: Not in the figure grid",
+  "list ps_coarse · TNG50-3-Dark · z = 1.50 · 8³  (grey) · tip: Not in the figure grid",
+  "list A − B  (grey) · tip: Not in the figure grid",
+  "(o) Magnify  (grey) · tip: Not in the figure grid",
+  "( ) Point values  (grey) · tip: Not in the figure grid",
+  "( ) Exact cell averages  (grey) · tip: Not in the figure grid"
+ ],
+ "greyed in its panels merged": [
+  "(o) per field  (grey) · tip: Merged panels share the range of their field",
+  "( ) per panel  (grey) · tip: Merged panels share the range of their field"
+ ],
+ "greyed in the nested zoom": [
+  "- this zoom  = zoom · tip: Not in the nested zoom",
+  "( ) in 3D  (grey) · tip: Not in 3D: thicker than 1 cell",
+  "[x] Critical points  (grey) · tip: Not in the nested zoom",
+  "button ○ minima  (down)  (grey) · tip: Not in the nested zoom",
+  "button × 1-saddles  (down)  (grey) · tip: Not in the nested zoom",
+  "button △ 2-saddles  (down)  (grey) · tip: Not in the nested zoom",
+  "button + maxima  (down)  (grey) · tip: Not in the nested zoom",
+  "number any  (0 to 20)  (grey) · tip: Not in the nested zoom",
+  "[ ] The voids' rule only  (grey) · tip: Not in the nested zoom",
+  "button Distributions…  (grey) · tip: Not in the nested zoom",
+  "list the map  (grey) · tip: Not in the nested zoom",
+  "list streamlines  (grey) · tip: Not in the nested zoom",
+  "list from z = 2.00  (grey) · tip: Not in the nested zoom",
+  "number 32/side  (1 to 128)  (grey) · tip: Not in the nested zoom",
+  "list velocity across the slice  (grey) · tip: Not in the nested zoom",
+  "list uniform  (grey) · tip: Not in the nested zoom",
+  "[x] Arrows  (grey) · tip: Not in the nested zoom",
+  "list ps_coarse · TNG50-3-Dark · z = 1.50 · 8³  (grey) · tip: Not in the nested zoom",
+  "list A − B  (grey) · tip: Not in the nested zoom"
+ ],
+ "greyed in the nested zoom's point values": [
+  "number 2 cells  (1 to 256)  (grey) · tip: Evaluated squares are of one plane"
  ],
  "an output opened: the groups, its title": [
   "TNG50-3-Dark",

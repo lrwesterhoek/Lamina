@@ -85,7 +85,7 @@
       "dispersion": "velocity dispersion",
       "dispersion_tensor": "dispersion tensor"
      },
-     "help": "None ticked: all; arrows, divergence and shear are never smoothed",
+     "help": "Arrows, divergence and shear are never smoothed",
      "limits": [],
      "row": ""
     },
@@ -179,7 +179,7 @@
       "velVort",
       "denGradMag"
      ],
-     "help": "None ticked: all",
+     "help": "",
      "limits": [],
      "row": "",
      "names": {
@@ -216,6 +216,7 @@
      "default": 0.0,
      "choices": [],
      "help": "",
+     "zero": "none",
      "limits": [],
      "row": ""
     },
@@ -225,7 +226,8 @@
      "kind": "float",
      "default": 10.0,
      "choices": [],
-     "help": "0: none",
+     "help": "",
+     "zero": "none",
      "limits": [],
      "row": ""
     },
@@ -294,7 +296,7 @@
       "sheet": "density, dark on white",
       "streams": "stream count"
      },
-     "help": "None ticked: all; dark on white needs one PNG per panel",
+     "help": "Dark on white needs one PNG per panel",
      "limits": [],
      "row": ""
     },
@@ -317,11 +319,12 @@
     },
     {
      "key": "vmin",
-     "label": "Lowest ρ/ρ̄ (0: automatic)",
+     "label": "Lowest ρ/ρ̄",
      "kind": "float",
      "default": 0.0,
      "choices": [],
      "help": "Automatic: the 0.1th percentile of each snapshot",
+     "zero": "automatic",
      "limits": [
       0.0,
       10000000.0,
@@ -332,11 +335,12 @@
     },
     {
      "key": "vmax",
-     "label": "Highest ρ/ρ̄ (0: automatic)",
+     "label": "Highest ρ/ρ̄",
      "kind": "float",
      "default": 0.0,
      "choices": [],
      "help": "Automatic: the 99.99th percentile of each snapshot",
+     "zero": "automatic",
      "limits": [
       0.0,
       10000000.0,
@@ -347,11 +351,12 @@
     },
     {
      "key": "dpi",
-     "label": "Resolution (dpi, 0: native)",
+     "label": "Resolution (dpi)",
      "kind": "int",
      "default": 0,
      "choices": [],
      "help": "",
+     "zero": "native",
      "limits": [],
      "row": "",
      "more": true
@@ -394,11 +399,15 @@
    "opts": [
     {
      "key": "panel_selected",
-     "label": "Distributions at the ticked snapshots",
+     "label": "Distributions at",
      "kind": "bool",
      "default": false,
      "choices": [],
-     "help": "Otherwise at snapshots spread over redshift",
+     "help": "",
+     "names": {
+      "false": "spread over redshift",
+      "true": "the ticked snapshots"
+     },
      "limits": [],
      "row": ""
     },
@@ -444,6 +453,9 @@
       "delta08raw": "δ = −0.8, unsmoothed"
      },
      "help": "",
+     "tips": {
+      "ridge": "First peak of the smoothed density beyond the mean-density radius"
+     },
      "limits": [],
      "row": "Size function"
     },
@@ -453,7 +465,8 @@
      "kind": "float",
      "default": 5.0,
      "choices": [],
-     "help": "0: the same voids as the other figures",
+     "help": "",
+     "zero": "as other figures",
      "limits": [
       0.0,
       100.0,
@@ -612,6 +625,9 @@
       "delta08": "δ = −0.8"
      },
      "help": "",
+     "tips": {
+      "ridge": "First peak of the smoothed density beyond the mean-density radius"
+     },
      "limits": [],
      "row": ""
     }
@@ -765,6 +781,10 @@
       "density-raw": "unsmoothed density"
      },
      "help": "",
+     "tips": {
+      "velocity": "Net inflow through the shell from 2 to 3 R_v",
+      "density-smoothed": "Smoothed density above the mean within 3 R_v"
+     },
      "limits": [],
      "row": "Void type"
     },
@@ -800,6 +820,9 @@
       "delta08": "δ = −0.8"
      },
      "help": "",
+     "tips": {
+      "ridge": "First peak of the smoothed density beyond the mean-density radius"
+     },
      "limits": [],
      "row": "Void type"
     }
@@ -1021,6 +1044,7 @@
      "default": "",
      "choices": [],
      "help": "the usual grids",
+     "outputs": true,
      "limits": [],
      "row": ""
     },
@@ -1151,7 +1175,7 @@
    "title": "Voids of several simulations",
    "script": "plot/plot_void_crossbox.py",
    "per": "sim",
-   "about": "Void numbers, radii and stacked profiles of several simulations at one smoothing",
+   "about": "Void numbers, radii and stacked profiles of several simulations at one smoothing ({smooth_mpc} Mpc)",
    "output": "void_crossbox",
    "common": false,
    "uses": [
@@ -1494,6 +1518,9 @@
       "r_eff": "ellipsoid"
      },
      "help": "",
+     "tips": {
+      "ridge": "First peak of the smoothed density beyond the mean-density radius"
+     },
      "limits": [],
      "row": "Shells",
      "more": true
@@ -1504,7 +1531,8 @@
      "kind": "float",
      "default": 0.0,
      "choices": [],
-     "help": "0: all shells",
+     "help": "",
+     "zero": "all shells",
      "limits": [
       0.0,
       20.0,
@@ -1545,7 +1573,8 @@
      "kind": "int",
      "default": 10,
      "choices": [],
-     "help": "Per void; 0: none",
+     "help": "Per void",
+     "zero": "none",
      "limits": [],
      "row": "Census",
      "more": true
@@ -1780,7 +1809,8 @@
      "kind": "float",
      "default": 3.0,
      "choices": [],
-     "help": "0: none",
+     "help": "",
+     "zero": "none",
      "limits": [
       0.0,
       50.0,
@@ -1868,7 +1898,8 @@
      "kind": "int",
      "default": 128,
      "choices": [],
-     "help": "Per side; 0: none",
+     "help": "Per side",
+     "zero": "none",
      "limits": [],
      "row": "Evolution"
     },
@@ -2162,6 +2193,7 @@
      "default": 3.0,
      "choices": [],
      "help": "",
+     "zero": "none",
      "limits": [
       0.0,
       50.0,
@@ -2657,7 +2689,10 @@
       "fixed": "slopes fixed",
       "free": "all free"
      },
-     "help": "Fixed: β and γ held, α from the peak height",
+     "help": "Splashback radius: where the fit is steepest (O'Neil et al. 2021)",
+     "tips": {
+      "fixed": "β and γ held, α from the peak height"
+     },
      "limits": [],
      "row": "Splashback",
      "more": true
@@ -2671,7 +2706,7 @@
       "keep",
       "remove"
      ],
-     "help": "",
+     "help": "Removed: the smooth matter alone, as Mansfield et al. (2017)",
      "limits": [],
      "row": "Splashback",
      "more": true
@@ -2845,7 +2880,8 @@
      "kind": "int",
      "default": 0,
      "choices": [],
-     "help": "0: automatic, at most 512",
+     "help": "Automatic: at most 512",
+     "zero": "automatic",
      "limits": [],
      "row": "Initial conditions",
      "more": true
@@ -3055,6 +3091,7 @@
      "default": 3.0,
      "choices": [],
      "help": "",
+     "zero": "none",
      "limits": [
       0.0,
       50.0,
@@ -3183,11 +3220,12 @@
    "opts": [
     {
      "key": "nbins",
-     "label": "k bins (0: one per fundamental mode)",
+     "label": "k bins",
      "kind": "int",
      "default": 40,
      "choices": [],
      "help": "",
+     "zero": "every mode",
      "limits": [],
      "row": ""
     },
@@ -3296,7 +3334,8 @@
      "kind": "int",
      "default": 50,
      "choices": [],
-     "help": "0: none",
+     "help": "",
+     "zero": "none",
      "limits": [],
      "row": "Per void",
      "when": {
@@ -3310,7 +3349,8 @@
      "kind": "float",
      "default": 0.0,
      "choices": [],
-     "help": "Times the mean density; 0: all walls",
+     "help": "Times the mean density",
+     "zero": "all",
      "limits": [
       0.0,
       10000000.0,
@@ -3329,6 +3369,7 @@
      "default": 0,
      "choices": [],
      "help": "Smaller pieces of wall are left out",
+     "zero": "none",
      "limits": [],
      "row": "Wall pieces",
      "more": true
@@ -3340,6 +3381,7 @@
      "default": 0.0,
      "choices": [],
      "help": "Of the box's mass",
+     "zero": "none",
      "limits": [
       0.0,
       1.0,
@@ -3482,7 +3524,7 @@
       "plot_phi_delta.py": "Potential maxima and voids",
       "plot_tidal_correlation.py": "Voids against the tidal field"
      },
-     "help": "None ticked: all",
+     "help": "",
      "limits": [],
      "row": "",
      "when": {

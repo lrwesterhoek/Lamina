@@ -115,7 +115,7 @@ json::object dump_widget(const QWidget* w) {
         if (s->widget()) o["inner"] = dump_widget(s->widget());
         return o;
     }
-    if (auto* g = qobject_cast<const QGroupBox*>(w)) {
+    if (auto* g = qobject_cast<const QGroupBox*>(w); g && !dynamic_cast<const Collapsible*>(w->parentWidget())) {
         o["kind"] = "group";
         o["title"] = str(g->title());
         if (g->isCheckable()) o["checked"] = g->isChecked();
@@ -183,6 +183,7 @@ json::object dump_widget(const QWidget* w) {
                             {"color", color_of(it->data(Qt::ForegroundRole))}};
             if (it->flags() & Qt::ItemIsUserCheckable) io["check"] = int(it->checkState());
             if (!(it->flags() & Qt::ItemIsEnabled)) io["enabled"] = false;
+            if (it->isHidden()) io["hidden"] = true;
             if (!it->toolTip().isEmpty()) io["tip"] = str(it->toolTip());
             items.push_back(io);
         }

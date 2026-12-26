@@ -185,6 +185,10 @@ def build_root():
     write(s5 / "a[1].runlog", "RUNNING: ./DTFE x a[1] --grid 32\n  run mode : balanced\n  total wall time: 3s\n",
           now - 8000)
     write(s5 / "a[1].den", "q", now - 8000)
+    # a finished run, and a later attempt at it that failed before it wrote any output
+    write(s5 / "later.runlog", "RUNNING: ./DTFE x later --grid 64\n  run mode : balanced\n  total wall time: 5s\n", now - 6000)
+    write(s5 / "later.den", "l", now - 6000)
+    write(s5 / "later.runlog.failed", "RUNNING: ./DTFE x later --grid 64\nstd::bad_alloc\n", now - 5000)
     # a custom-snapshot output folder with its settings sidecar
     cust = TMP / "custom"
     write(cust / "box.hdf5", "s")
@@ -208,7 +212,7 @@ def t_scan():
     for a, b in zip(py, cc):
         same(a, b, a["path"])
     states = sorted(r["attempt"] for r in py)
-    assert states == sorted(["", "", "", "killed", "killed", "resumable", "running", "failed"]), states
+    assert states == sorted(["", "", "", "killed", "killed", "resumable", "running", "failed", "failed"]), states
     by = {(r["sim"], r["prefix"], r["snap"]): r for r in cc}
     old = by[("TNG50-3-Dark", "dtfe_output", 50)]
     assert old["older"] and "\ufffd" in old["command"], old
@@ -340,14 +344,15 @@ def t_app_runs_tab():
             rows.append(cells[5])
             said += [" | ".join(cells), *(f"    {ln}".rstrip() for ln in detail.rstrip().splitlines())]
     records = lamina_json("scan", "--root", str(ROOT), "--dir", str(CUSTOM), env=env)
-    assert rows == [r["prefix"] for r in records] and len(rows) == 8, (rows, [r["prefix"] for r in records])
+    assert rows == [r["prefix"] for r in records] and len(rows) == 9, (rows, [r["prefix"] for r in records])
     words.say("the Runs tab: its rows, and each one's details", said)
     pr = subprocess.run([str(LAMINA), "runs", "--root", str(ROOT)], capture_output=True, text=True, timeout=60, env=env)
     words.say("lamina runs: the table", [re.sub("  +", "  ", ln) for ln in pr.stdout.splitlines()])
 
 
 def t_app_windows():
-    """The windows that the Runs tab opens for a run, closed again without a yes."""
+    """The windows that the Runs tab opens for a run, closed again without a yes; the reason of a later attempt's failure over
+    the run's Status."""
     need_lamina()
     if not APP.is_file():
         raise Skip(f"{APP} is not built (make lamina-app)")
@@ -357,8 +362,25 @@ def t_app_windows():
     pr = subprocess.run([str(APP), "--root", str(ROOT), "--explore-steps", str(steps)], capture_output=True, text=True, timeout=120,
                         env=plain_env(TMP, [LIVE.pid], HOME=TMP / "home"))
     assert pr.returncode == 0, pr.stderr[-500:]
+    tips = [tip for text, tip in json.loads(pr.stdout)[1]["status"] if text.endswith("ok, then failed")]
+    assert len(tips) == 1 and re.match(r"A later run failed on .* \(Out of memory\)", tips[0]), tips
     words.say("the Runs tab: the windows of its buttons",      # (a question's icon and Yes / No are the system's)
               [x for d in json.loads(pr.stdout)[1:] for x in outline(d["dialog"]) if not re.match(r"text $|button &?(Yes|No)$", x)])
+
+
+def t_app_quits():
+    """The app left while it still looks through a big folder of runs, in a thread of its own."""
+    need_lamina()
+    if not APP.is_file():
+        raise Skip(f"{APP} is not built (make lamina-app)")
+    log = (ROOT / "TNG" / "TNG100-3-Dark" / "snapdir_099" / "ps_output.runlog").read_text()
+    for k in range(1500):
+        write(TMP / "many" / f"SIM{k}" / "snapdir_099" / "ps_output.runlog", log)
+    steps = TMP / "quits.json"
+    steps.write_text(json.dumps({"steps": [{"results": "Runs"}]}))
+    codes = [subprocess.run([str(APP), "--root", str(TMP / "many"), "--explore-steps", str(steps)], capture_output=True, timeout=120,
+                            env=plain_env(TMP, [], HOME=TMP / "home")).returncode for _ in range(12)]
+    assert codes == [0] * 12, codes
 
 
 def t_app_voids_column():
@@ -464,6 +486,7 @@ try:
     check("lamina runs: the table", t_table)
     words.check("lamina-app's Runs tab: the runs of lamina runs scan, and what the tab and the table say of them", t_app_runs_tab)
     words.check("lamina-app's Runs tab: the windows it asks in", t_app_windows)
+    check("lamina-app quits while it looks for runs", t_app_quits)
     words.check("lamina-app's Voids column: lamina's catalogue absent, cached, stale after a rewrite, an unreadable grid",
                 t_app_voids_column, windows=None)
 finally:

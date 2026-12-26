@@ -17,6 +17,7 @@
 #include "util.h"
 #include "../env_knobs.h"
 #include "../gb_units.h"
+#include "../split_log.h"
 
 namespace lamina {
 
@@ -381,11 +382,15 @@ int run_runs_grids(int argc, char** argv) {
                 spec.argv = cmd;
                 spec.pipe_stdout = true;
                 spec.stderr_to_stdout = true;
+                setenv("LAMINA_SPLIT_LOG", "1", 1);
                 Child c(spec);
+                unsetenv("LAMINA_SPLIT_LOG");
+                splitLog::Reader logs;
                 std::string line;
                 while (c.read_line(line)) {
-                    lf << line << std::endl;
-                    std::cout << line << std::endl;
+                    logs.read(line);
+                    lf << logs.whole << std::flush;
+                    std::cout << logs.brief << std::flush;
                 }
                 rc = c.wait();
             }

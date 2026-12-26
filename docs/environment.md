@@ -19,7 +19,7 @@ exist.
 |---|---|---|
 | `LAMINA_GPU` | the device: `1` as `--gpu`, `0` the CPU, `auto` as unset; `lamina zoom` and `lamina twin --code tree` read it too | the program's pick |
 | `LAMINA_RUN_MODE` | the run mode, as `--run-mode` | `balanced` |
-| `LAMINA_VERBOSE` | the log, as `--verbose`: `1` short, `2` every step, `3` everything; `lamina stack`, `twin`, `zoom` and `box-set` show every step from `2` on | `1` |
+| `LAMINA_VERBOSE` | the log, as `--verbose`: `1` short, `2` every step, `3` everything; `lamina stack`, `twin`, `zoom` and `box-set` show every step from `2` on | short on the screen, everything in a run's log file |
 | `LAMINA_EXACT_AVERAGE` | `1` as `--exact`, `0` as `--sampled` | Exact |
 | `LAMINA_FACE_GRADIENT` | `1` as `--face-gradient`, `0` as `--per-tet-gradient` | the mode's |
 | `LAMINA_RAM_GB` | the RAM the auto-tuner plans with, in GB (it then skips the free-memory cap) | the computer's |
@@ -62,5 +62,5 @@ exist.
 | `LAMINA_PY_RAM_GB`, `LAMINA_PY_LOAD_FRAC` | the RAM `FieldSet.load` sees, in GB; the share of it one grid may take before it is memory-mapped | detected, 0.5 |
 | `LAMINA_FATE_CHUNK` | the particles a read of `plot_void_fate.py` and `plot_void_tracking.py --link particles` | 8000000 |
 | `LAMINA_GUI_CUBE_GB` | the memory in GB for the grids Explore keeps | half the memory, at least 1.5 |
-| `LAMINA_ZOOM_KEEP_GB` | the memory in GB for the zooms that *Back* returns to and the nested zoom's squares | an eighth of the memory |
+| `LAMINA_ZOOM_KEEP_GB` | the memory in GB for the zooms you can go back to and the nested zoom's squares | an eighth of the memory |
 | `LAMINA_FLOW_CACHE_GB` | the disk space in GB for the flow lines' velocity grids; `0`: none | 5 |

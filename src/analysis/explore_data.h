@@ -185,6 +185,7 @@ std::string output_moment(const OutputSet& o);
 // the custom output folders and the runs in them
 std::vector<std::pair<std::string, std::shared_ptr<OutputSet>>> find_outputs(const std::string& data_root,
                                                                              const std::vector<std::string>& extra_dirs);
+void remember_headers(const std::string& snapdir);         // what it takes from the headers in this folder, read now (remembered_value)
 bool sim_less(const std::string& a, const std::string& b);                  // sim_sort_key order
 
 }  // namespace lamina::explore

@@ -14,10 +14,12 @@
 #include <tuple>
 #include <vector>
 
+#include <QStringList>
 #include <QWidget>
 
 #include "../analysis/jobs.h"
 #include "../analysis/runlog.h"
+#include "shown_slice.h"
 
 class QCheckBox;
 class QComboBox;
@@ -60,6 +62,7 @@ inline constexpr int PIPELINE = 100;
 inline constexpr const char* kNewSlice = "new";            // the Slice menu's value of a new one
 inline constexpr const char* kSliceMaps = "pointeval";     // the figure set of hi-res slice maps
 bool machine_row(const jobs::JobSpec& s, const std::string& key);      // do the job's runs read More's number row 'key'
+std::string precision_of(const jobs::JobSpec& s);                      // "single" or "double", as chosen
 
 // A run tab's Fields group: its ticks.
 struct FieldsBox {
@@ -78,8 +81,8 @@ struct RunTabWidgets {
     QLineEdit* grid = nullptr;
     QComboBox* run_mode = nullptr;
     QLabel* grid_cells = nullptr;
-    QCheckBox *caustics = nullptr, *cusps = nullptr, *start_over = nullptr, *keep_tess = nullptr;
-    QCheckBox *brick_grids = nullptr, *plan_only = nullptr;
+    ChoiceRadios* caustics = nullptr;          // "none", "folds", "cusps"
+    QCheckBox *start_over = nullptr, *keep_tess = nullptr, *brick_grids = nullptr;
     QComboBox* precision = nullptr;
     QGroupBox* ps_group = nullptr;
     FieldsBox fields;
@@ -107,6 +110,8 @@ public:
     int current_tab() const;           // the page (Tab): GRIDS or OWN for the Grids tab, by its input
     int shown_job() const;             // ... or PIPELINE, for the Grids page's Pipeline job
     std::pair<std::vector<jobs::Step>, jobs::Problems> shown_steps() const;      // its commands and checks
+    bool dry_run = false;              // read_widgets: a Grids job only says what it would do
+    bool can_dry_run(bool queue) const { return dry_ready_[queue]; }     // the shown job, now or in the queue
     bool load_pipeline(const json::object& d);             // its saved settings; true for those of a version that had a Pipeline tab
     void job_taken();                  // ... it runs or is queued: what is for one run only is unticked
     void set_current_tab(int tab);
@@ -119,6 +124,7 @@ public:
     jobs::DataSpec data;
     jobs::CustomSpec custom;
     json::object user_presets;
+    std::string grids_quality;         // Quality of the Grids tab's grid files, also while Output is a slice stack
     json::object mem_results;          // memory checks: {memory key: {...}}
     std::vector<std::string> custom_dirs;
     bool remember = false;
@@ -131,11 +137,14 @@ public:
     void show_figure_set(const std::string& key);      // that set's options on the Plots tab
     bool use_zoom(const std::string& folder);          // ... a zoom's last snapshot, around its cluster (zoom_dialog.cc)
     std::function<void()> run_zoom;                    // the Data tab's Zoom in on a cluster... (zoom_dialog.cc)
+    std::function<void()> open_zoom;                   // Explore's Zoom page
     std::function<void()> run_quijote;                 // the Data tab's Quijote box... (quijote_dialog.cc)
     void use_simulation(const std::string& sim);       // the Grids page on a simulation of the data folder, its last snapshot
     void use_box_set(const std::string& folder);       // the Plots tab on the voids of a set of boxes
     std::function<std::vector<std::string>()> custom_output_dirs;
     std::function<void()> on_refreshed;                // after each refresh (the Run menu follows the buttons)
+    std::function<ShownSlice()> explore_slice;         // what the Explore tab's map shows (From Explore)
+    std::function<bool(const QString& title, const QString& text, const QString& yes)> ask;       // a question before a preset goes
     // Export's note: earlier CPU runs of the Grids job's settings, (median seconds per snapshot, runs); nothing on
     // another tab
     std::optional<times::Expected> cpu_time_estimate();
@@ -149,6 +158,10 @@ public:
     void load_run_settings(const runlog::RunRecord& rec);
     // a failure banner's button (app_run._banner_action): job_kind is the kind of the job that failed
     void banner_action(const std::string& job_kind, const std::string& action);
+    // a check line's link (check_list.h): the place it leads to, with the row or the tick the line is about; nothing starts
+    void open_place(const std::string& to, const std::string& line);
+    // that simulation and those of its snapshots, ticked on the Grids tab
+    void use_snapshots(const std::string& name, const std::vector<int64_t>& snaps);
     // the data folder chosen in Settings
     void set_data_root(const std::string& root);
     std::string data_root_text() const;
@@ -156,7 +169,11 @@ public:
     void load_demo(const jobs::CustomSpec& demo);
     // a job ended: a merged simulation appears everywhere (Data), new outputs, slices and planes
     void after_job(const std::string& job_kind);
-    // the memory check (job_tabs_check.cc): Check memory / Cancel check
+    // presets: the page's settings under a name (asked for where one is there), the chosen one deleted (asked for)
+    void save_preset_as(const std::string& target, const std::string& name);
+    void delete_preset(const std::string& target);
+    void choose_preset(const std::string& target, const std::string& name);
+    // the memory check (job_tabs_check.cc); the run panel's Stop ends it
     void check_memory();
     bool checking() const;
     void cancel_check();
@@ -210,6 +227,8 @@ private:
     void choose_sim(const std::string& name);
     void share_sim();                  // the simulation into the three jobs; ticks made for another one go
     void show_sim();                   // ... and into both lists
+    void tick_ics();
+    void ics_ticked(bool on);          // ... by hand: kept for this simulation
     void tab_changed(int i);
     void tab_view(int tab);
     int page_of_bar(int bar) const;
@@ -221,16 +240,21 @@ private:
     void sync_own_page();
     void sync_more(const std::string& tab);
     void fill_presets(const std::string& target);
+    void show_preset(const std::string& target);
     void apply_preset(const std::string& target);
     void leave_preset(const std::string& target);      // a setting differs from the chosen one's: none is chosen
     json::object preset_dict(const std::string& target) const;
+    void take_preset_dict(const std::string& target, json::object d);
     void save_preset(const std::string& target);
-    void delete_preset(const std::string& target);
     void browse_dir(QLineEdit* edit, const QString& title);
     void browse_file(QLineEdit* edit, const QString& title);
     void settings_at(int page, const std::string& row = "");
     void show_root_row();
-    std::tuple<std::function<bool(const std::string&)>, std::string, std::string> marks() const;
+    std::pair<std::function<jobs::OnDisk(const std::string&)>, std::string> marks() const;
+    bool each_its_own() const;         // the simulations of the shown job run what each one lacks, not the ticked snapshots
+    void sync_from_explore();
+    void from_explore();               // the new hi-res slice: that of Explore's map (job_tabs_advanced.cc)
+    void show_row(QWidget* row);       // a row of a run page, in view and with the focus
     std::string marks_key() const;
     std::string estimate(int tab, const std::vector<jobs::Step>& steps);
     const std::vector<runlog::RunRecord>& runs();
@@ -298,12 +322,17 @@ private:
     int usual_snapshot(const QComboBox* c, const jobs::FigureOpt& o) const;
     std::string figure_summary(const std::string& set_key) const;
     void sync_plots();
+    void choose_figure_set(const std::string& key);    // its options, its group left as it is
+    void open_figure_group(const std::string& group, bool open, bool keep);    // keep: in the settings
+    void fold_figure_sets();
+    std::vector<jobs::Coming> coming() const;          // what the running and waiting jobs will put on the disk
     void set_opt(const jobs::FigureOpt& o, QWidget* w, const json::value& v);
     json::value get_opt(const jobs::FigureOpt& o, QWidget* w) const;
 
     RunPanel* panel_;
     QSettings* settings_;
     bool loading_ = false;
+    bool dry_ready_[2] = {false, false};               // (now, in the queue)
     int panel_tab_ = GRIDS;
     std::string own_last_file_;
     std::vector<runlog::RunRecord> runs_cache_;
@@ -324,16 +353,19 @@ private:
     std::string own_tng_key_ = "\x1e";    // (the file and data folder detect_tng_file looked at)
     std::string root_;                 // the data folder
     bool no_sims_ = true;              // ... has no simulation
+    std::map<std::string, std::vector<int64_t>> kept_ticks_[3];      // the snapshots ticked for the other simulations: Grids, Plots, Data
     ElidedLabel* root_name_;
     QPushButton *all_btn_, *none_btn_, *mark_btn_;
     QComboBox *sim_combo_, *d_sim_;    // the simulation: those of the data folder, on the Data tab every one that can be had
     QListWidget* snap_list_;
     int snaps_page_ = GRIDS;           // whose ticks it shows: GRIDS or PLOTS
+    bool listed_ = true;               // ... and whether the simulation's folder was there for it
     // Data tab
     QLabel* d_target_;
     QTableWidget* d_table_;
     QLineEdit* d_other_;
     QCheckBox *d_snap_, *d_gc_, *d_tree_, *d_ics_, *d_delete_;             // what to get, and
+    QStringList no_ics_;               // the simulations their tick was taken off for by hand
     QLabel *d_snap_state_, *d_gc_state_, *d_tree_state_, *d_ics_state_;   // ... what there is of it
     // the run tabs' shared widgets
     std::map<std::string, RunTabWidgets> shared_;
@@ -353,6 +385,9 @@ private:
     QComboBox* plane_combo_;           // none, a new one (kNewSlice) or one of the simulation's
     // ... its new hi-res slice, and the other simulations
     QListWidget* p_sims_;
+    ChoiceRadios* p_run_;              // "ticked" snapshots of each simulation, or each one's "own" missing ones
+    QFormLayout* p_run_form_;
+    QPushButton *from_explore_, *map_options_;
     QComboBox *p_nu_, *p_axis_;
     QSpinBox *p_super_, *p_planes_;
     QLabel* p_super_note_;
@@ -379,10 +414,15 @@ private:
     QListWidget* fig_list_;
     PageStack* fig_stack_;
     QComboBox* pl_method_;
-    QLineEdit* pl_prefix_;
+    QComboBox* pl_prefix_;             // one there is, or one typed in
     QGroupBox* pl_box_;                // the rows the sets share
-    QDoubleSpinBox* pl_smooth_;
-    QLabel *pl_cells_, *pl_boot_label_, *pl_least_label_, *pl_seed_label_;
+    struct SmoothBox {
+        QLabel* label;
+        QDoubleSpinBox* box;           // Mpc
+        QLabel* cells;                 // ... in cells of the grids
+    };
+    SmoothBox pl_smooth_maps_, pl_smooth_;             // of the maps, of the voids
+    QLabel *pl_boot_label_, *pl_least_label_, *pl_seed_label_;
     QSpinBox *pl_boot_, *pl_least_, *pl_seed_;
     QCheckBox* pl_redraw_;
     WrapRow *pl_smooth_row_, *pl_stats_row_;
@@ -398,7 +438,8 @@ private:
         QString tip, why;
     };
     std::vector<OptWidget> opt_widgets_;
-    std::vector<std::pair<QLabel*, std::string>> fig_abouts_;          // a set's first line, and its folder (the tooltip)
+    std::vector<std::pair<QLabel*, const jobs::FigureSet*>> fig_abouts_;      // a set's first line (its folder: the tooltip)
+    std::map<std::string, bool> fig_open_;             // the groups of the list: unfolded
     std::vector<Collapsible*> fig_more_;
     std::string choices_root_, other_sim_ = "\x1f";
     std::string cells_key_ = "\x1f", on_disk_key_ = "\x1f";             // (what the two below were looked up for)

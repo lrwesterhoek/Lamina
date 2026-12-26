@@ -554,7 +554,7 @@ std::string automatic_text(const JobSpec& s, const std::string& key, const json:
         if (k != key) rest[k] = v;
     other->advanced = rest;
     const QualityMode m = other->mode();
-    const std::string a = std::string(kAutomatic) + ": ";
+    const std::string a = "Automatic: ";
     if (key == "nsub") return m.deposit == "exact" ? "Exact uses no samples" : a + std::to_string(m.nsub);
     if (key == "smooth_sites") return a + "2";
     if (key == "max_concurrent" && one_run_stack(*other)) return refusal(*other, key, nullptr, m.deposit);
@@ -639,7 +639,7 @@ Problems quality_problems(const JobSpec& s, bool derivatives) {
 Problems ps_option_problems(const JobSpec& s) {
     Problems out;
     if (s.fields.empty()) out.emplace_back("error", "Tick at least one field");
-    if (s.caustic_cusps && !s.caustics) out.emplace_back("error", "Cusps need caustics: tick them too");
+    if (s.caustic_cusps && !s.caustics) out.emplace_back("error", "Cusps need caustics: choose them under Caustics");
     const auto q = quality_problems(s);
     out.insert(out.end(), q.begin(), q.end());
     return out;
@@ -650,7 +650,7 @@ Problems smooth_problems(const JobSpec& s, bool slice) {
     if (s.quality != "smooth") return out;
     if (s.estimator() != "ps") return {{"error", "Smooth needs PS-DTFE"}};
     if (slice) out.emplace_back("error", "Smooth takes no hi-res slice: choose Exact, or no slice");
-    if (s.caustic_cusps) out.emplace_back("error", "Smooth marks no cusps: untick them");
+    if (s.caustic_cusps) out.emplace_back("error", "Smooth marks no cusps: choose folds");
     if (!s.density_weighted.empty()) out.emplace_back("error", "Smooth writes no density-weighted fields: untick them");
     return out;
 }
@@ -768,7 +768,7 @@ Problems busy_problems(double need_gb, double room_gb) {
         const bool enough = !procs.busy() && need_gb <= room_gb + held;
         out.emplace_back(enough ? "warning" : "info",
                          "Explore's tessellation holds " + gb::memory(held * gb::kMemory) +
-                             (enough ? ", this run needs ~" + gb::memory(need_gb * gb::kMemory) : std::string()) + ": unload it on the Zoom tab");
+                             (enough ? ", this run needs ~" + gb::memory(need_gb * gb::kMemory) : std::string()) + ": unload it on Explore's Zoom page");
     }
     return out;
 }
@@ -879,7 +879,18 @@ std::string shell(const std::vector<std::string>& argv, const Env& env) {
     return out;
 }
 
-std::string Step::line() const { return shell(argv, env) + (tee.empty() ? "" : " 2>&1 | tee " + q(tee)); }
+bool Step::splits_log() const {
+    const std::string name = argv.empty() ? "" : argv[0].substr(argv[0].rfind('/') + 1);
+    return !tee.empty() && (name.rfind("DTFE", 0) == 0 || name.rfind("PS-DTFE", 0) == 0);
+}
+
+// the step with its output into 'log' too
+static std::string piped(const Step& st, const std::string& log) {
+    if (!st.splits_log()) return shell(st.argv, st.env) + " 2>&1 | tee " + q(log);
+    return "LAMINA_SPLIT_LOG=1 " + shell(st.argv, st.env) + " 2>&1 | " + shell({places().repo + "/lamina", "split-log", log}, {});
+}
+
+std::string Step::line() const { return tee.empty() ? shell(argv, env) : piped(*this, tee); }
 
 json::object Step::to_json() const {
     return {{"label", label}, {"argv", str_array(argv)}, {"env", env.to_json()}, {"tee", tee}, {"after", after},
@@ -903,7 +914,7 @@ Step cluster_step(const Step& st) {
 std::string export_line(const Step& st) {
     if (st.tee.empty()) return st.line() + " || failed=$((failed + 1))";
     const std::string log = q(st.tee), part = q(st.tee + ".partial"), failed = q(st.tee + ".failed");
-    return "if " + shell(st.argv, st.env) + " 2>&1 | tee " + part + "; then\n    mv -f " + part + " " + log +
+    return "if " + piped(st, st.tee + ".partial") + "; then\n    mv -f " + part + " " + log +
            " && rm -f " + failed + "\nelse\n    mv -f " + part + " " + failed + "; failed=$((failed + 1))\nfi";
 }
 }  // namespace
@@ -1896,7 +1907,7 @@ std::string RunSpec::summary() const {
     const std::string est = estimator_ == "ps" ? "PS-DTFE" : "standard DTFE";
     const std::string sep = " \xC2\xB7 ";
     return "Grids" + sep + sim + sep + snaps_text(snapshots) + sep + est + (is_stack() ? " slice stack" : "") + " " +
-           std::to_string(grid) + kCube + quality_text + mode_text + (plan_only && !is_stack() ? sep + "show only" : "");
+           std::to_string(grid) + kCube + quality_text + mode_text + (plan_only && !is_stack() ? sep + "dry run" : "");
 }
 
 }  // namespace lamina::jobs

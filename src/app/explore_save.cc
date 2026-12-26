@@ -198,15 +198,6 @@ bool writes_pixels(const json::object& opts) {
            (o.at("margins").as_string() == "none" && o.at("match_data").as_bool() && !(o.at("width").as_double() > 0));
 }
 
-json::object for_map(const json::object& opts) {
-    json::object o = options(opts);
-    if (o.at("kind").as_string() != "full" && o.at("margins").as_string() == "none") {
-        if (writes_pixels(o)) o["kind"] = "full";
-        else o["margins"] = "tight";
-    }
-    return o;
-}
-
 std::string describe(const json::object& opts) {
     const json::object o = options(opts);
     const std::string p = which_preset(o);
@@ -430,8 +421,8 @@ std::string grid_stem(const GridName& g) {
     const std::string fam = shared(fams);
     if (!field.empty() && !fam.empty() && any_ps) field += "-" + family_piece(fam);
     std::vector<std::string> place;
+    std::array<int, 2> rest{0, 1};
     if (all3) {
-        std::array<int, 2> rest{};
         for (int a = 0, k = 0; a < 3; a++)
             if (a != g.axis) rest[size_t(k++)] = a;
         place.push_back(std::string(1, kAxes[rest[0]]) + kAxes[rest[1]] + "-plane");
@@ -440,6 +431,15 @@ std::string grid_stem(const GridName& g) {
     }
     const ex::OutputSet& first = *ps[0]->out;
     const double cell = first.box ? first.length()[0] / double(first.n) : 1.0;
+    if (g.part) {                                 // (in Mpc in boxes of one size, else in hundredths of the box)
+        const bool one = boxed && std::all_of(ps.begin(), ps.end(), [&](const MapName* p) { return p->out->length() == first.length(); });
+        std::string at = "zoom";
+        for (size_t j = 0; j < 2; j++) {
+            const double from = one ? first.lo()[size_t(rest[j])] : 0, size = one ? first.length()[size_t(rest[j])] : 100;
+            at += "-" + std::string(1, kAxes[rest[j]]) + num(from + (*g.part)[2 * j] * size) + "to" + num(from + (*g.part)[2 * j + 1] * size);
+        }
+        place.push_back(at + (one ? "Mpc" : "pct"));
+    }
     for (const MapName* p : ps)
         if (p->thickness > 1) {                   // (as thick in Mpc in every panel, not in cells)
             place.push_back("slab" + (p->out->box ? num(double(p->thickness) * p->out->cell(g.axis)) + "Mpc"
@@ -544,7 +544,7 @@ json::object arrows_json(const ArrowLayer& a, const Frame& f) {
     json::object o{{"x", x}, {"y", y}, {"u", u}, {"v", v}, {"key", nullptr}};
     if (a.key_speed > 0 && a.key_length > 0)
         o["key"] = json::object{{"length", a.key_length * kArrowLength * a.spacing * side},
-                                {"text", ss(QString::number(a.key_speed, 'g', 3) + " " + a.unit)}};
+                                {"text", ss(QString::number(a.key_speed, 'g', 6) + " " + a.unit)}};
     return o;
 }
 
@@ -635,17 +635,19 @@ std::string save_values(const std::string& path, const std::vector<double>& plan
 
 // ------------------------------------------------------------------------------------------------- the dialog
 OptionsDialog::OptionsDialog(QWidget* parent, const json::object& opts, const Context& ctx, bool can_save)
-    : QDialog(parent), ctx_(ctx), opened_(ctx.grid ? save::options(opts) : for_map(opts)) {
+    : QDialog(parent), ctx_(ctx), opened_(save::options(opts)) {
     setLocale(QLocale::c());
     setWindowTitle("Save options");
     auto* v = new QVBoxLayout(this);
     // the preset row
-    auto* top = new QHBoxLayout;
+    auto* first = new QWidget;
+    auto* top = new QHBoxLayout(first);
+    top->setContentsMargins(0, 0, 0, 0);
     top->addWidget(new QLabel("Preset:"));
     preset_ = new QComboBox;
     for (const auto& [key, text] : kPresetNames) preset_->addItem(qs(text), qs(key));
     top->addWidget(preset_, 1);
-    v->addLayout(top);
+    v->addWidget(first);
     auto* cols = new QHBoxLayout;
     v->addLayout(cols);
     auto* left = new QVBoxLayout;
@@ -696,8 +698,7 @@ OptionsDialog::OptionsDialog(QWidget* parent, const json::object& opts, const Co
     form->addRow("Width", wrow);
     auto* mrow = new QHBoxLayout;
     margins_ = new QComboBox;
-    for (const auto& [m, t] : kMargins)
-        if (ctx_.grid || m != "none") margins_->addItem(qs(t), qs(m));
+    for (const auto& [m, t] : kMargins) margins_->addItem(qs(t), qs(m));
     mrow->addWidget(margins_, 1);
     pad_ = new QDoubleSpinBox;
     pad_->setRange(0.0, 2.0);
@@ -730,7 +731,9 @@ OptionsDialog::OptionsDialog(QWidget* parent, const json::object& opts, const Co
     voids_ = new QCheckBox("Void outlines");
     critical_ = new QCheckBox("Critical points");
     ol->addWidget(arrows_);
-    auto* fwrow = new QHBoxLayout;
+    auto* fw = new QWidget;
+    auto* fwrow = new QHBoxLayout(fw);
+    fwrow->setContentsMargins(0, 0, 0, 0);
     fwrow->addSpacing(20);
     fwrow->addWidget(new QLabel("Flow line width"));
     flow_width_ = new QSpinBox;
@@ -740,7 +743,7 @@ OptionsDialog::OptionsDialog(QWidget* parent, const json::object& opts, const Co
     flow_width_->setToolTip("Of the width on screen");
     fwrow->addWidget(flow_width_);
     fwrow->addStretch(1);
-    ol->addLayout(fwrow);
+    ol->addWidget(fw);
     ol->addWidget(voids_);
     ol->addWidget(critical_);
     left->addStretch(1);
@@ -752,7 +755,7 @@ OptionsDialog::OptionsDialog(QWidget* parent, const json::object& opts, const Co
     tl->addWidget(title_);
     title_edit_ = new QLineEdit;
     title_edit_->setPlaceholderText(ctx_.auto_title.empty() ? QString("the map's own title") : qs(ctx_.auto_title));
-    title_edit_->setToolTip("For this map only");
+    title_edit_->setToolTip("For this picture only");
     {
         const json::value* t = opened_.if_contains("title_text");
         const json::value* tf = opened_.if_contains("title_for");
@@ -799,6 +802,11 @@ OptionsDialog::OptionsDialog(QWidget* parent, const json::object& opts, const Co
     right->addWidget(ag);
     right->addWidget(ov);
     right->addStretch(1);
+    if (ctx_.view3d) {                           // (a picture of the screen: what does not act on it is not there)
+        for (QWidget* w : std::initializer_list<QWidget*>{first, pic, ag, panel_titles_, arrows_, fw, voids_, critical_}) w->hide();
+        ov->setTitle("Colour bar");
+        cols->setStretch(0, 0);
+    }
 
     note_ = new QLabel("");
     note_->setWordWrap(true);
@@ -872,12 +880,15 @@ void OptionsDialog::fill(const json::object& o) {
     filling_ = false;
 }
 
+// the data decide how many pixels wide the picture is: a number typed for it would do nothing
+bool OptionsDialog::data_width() const { return match_->isChecked() && width_unit_->currentData().toString() == "px"; }
+
 json::object OptionsDialog::options() const {
     json::object d{{"kind", kind_full_->isChecked() ? "full" : "figure"},
                    {"format", ss(format_->currentData().toString())},
                    {"dpi", dpi_->value()},
                    {"match_data", match_->isChecked()},
-                   {"width", width_->value()},
+                   {"width", data_width() ? 0.0 : width_->value()},
                    {"width_unit", ss(width_unit_->currentData().toString())},
                    {"margins", kind_full_->isChecked() ? "none" : ss(margins_->currentData().toString())},
                    {"pad", pad_->value()},
@@ -938,7 +949,7 @@ void OptionsDialog::edited() {
 void OptionsDialog::sync() {
     const bool full = kind_full_->isChecked();
     const bool borderless = margins_->currentData().toString() == "none";
-    const bool deco = !full && !borderless;
+    const bool deco = ctx_.view3d || (!full && !borderless);
     const bool grid = ctx_.grid;
     for (QWidget* w : {static_cast<QWidget*>(dpi_), static_cast<QWidget*>(match_), static_cast<QWidget*>(width_),
                        static_cast<QWidget*>(width_unit_), static_cast<QWidget*>(margins_),
@@ -946,14 +957,19 @@ void OptionsDialog::sync() {
                        static_cast<QWidget*>(serif_)})
         w->setEnabled(!full);
     dpi_->setEnabled(!full && !match_->isChecked());
+    width_->setEnabled(!full && !data_width());
+    width_->setToolTip(!full && data_width() ? "Match the data sets it" : "");
     pad_->setEnabled(!full && margins_->currentData().toString() == "pad");
     for (QWidget* w : {static_cast<QWidget*>(title_), static_cast<QWidget*>(frame_), static_cast<QWidget*>(ticks_),
                        static_cast<QWidget*>(tick_labels_), static_cast<QWidget*>(axis_names_),
-                       static_cast<QWidget*>(unit_), static_cast<QWidget*>(colorbar_)})
+                       static_cast<QWidget*>(unit_), static_cast<QWidget*>(colorbar_)}) {
         w->setEnabled(deco);
+        w->setToolTip(deco ? "" : full ? "Not at full resolution" : "Needs margins");
+    }
+    if (!ctx_.bar) colorbar_->setEnabled(false), colorbar_->setToolTip("This picture has none");
     title_edit_->setEnabled(deco && title_->isChecked());
     units_->setEnabled(deco && axis_names_->isChecked());
-    colorbar_label_->setEnabled(deco && colorbar_->isChecked());
+    colorbar_label_->setEnabled(deco && ctx_.bar && colorbar_->isChecked());
     panel_titles_->setEnabled(grid && !full);
     arrows_->setEnabled(!grid && ctx_.arrows);
     flow_width_->setEnabled(!grid && ctx_.arrows && arrows_->isChecked());

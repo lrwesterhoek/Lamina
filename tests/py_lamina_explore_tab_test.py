@@ -89,7 +89,7 @@ def need():
         raise Skip("./lamina is not built (make lamina)")
 
 
-def steps(*st, dirs=(CUSTOM,), env=None, root=ROOT):
+def steps(*st, dirs=(CUSTOM,), env=None, root=ROOT, log=None):
     need()
     f = TMP / "steps.json"
     f.write_text(json.dumps({"steps": list(st)}))
@@ -101,6 +101,8 @@ def steps(*st, dirs=(CUSTOM,), env=None, root=ROOT):
                        env=plain_env(TMP, HOME=TMP / "home", PYTHONUSERBASE=site.getuserbase(),
                                      LAMINA_ANALYSIS_CACHE=TMP / "cache", **(env or {})))
     assert p.returncode == 0, p.stderr[-2000:]
+    if log is not None:
+        log.append(p.stderr)
     return json.loads(p.stdout)
 
 
@@ -252,6 +254,10 @@ def t_keys():
     # the Explore menu's keys, its menu never opened: they do nothing on another tab
     views = [x["view"] for x in d[7:]]
     assert views[0] == views[1] == views[3] == [0, 0, 1, 1] and views[2][2] < 1 and d[9]["fired"], views
+    # as far out as in: the whole slice again, and no step for it
+    for n in (1, 2, 3, 5):
+        d = steps({"tab": 5}, {"focus": ""}, *[{"key": "Ctrl+="}] * n, *[{"key": "Ctrl+-"}] * (n - 1), {"key": "Ctrl+-", "dump": True})[-1]
+        assert d["view"] == [0, 0, 1, 1] and d["line"]["steps"] == [] and not d["can"]["zoom_out"], (n, d["view"], d["line"])
 
 
 def t_greyed():
@@ -265,6 +271,7 @@ def t_greyed():
     assert "component" in den["hidden_rows"] and "component" not in vel["hidden_rows"], (den["hidden_rows"], vel["hidden_rows"])
     assert not {"vectors", "smooth3d"} & set(vel["greyed"]) and "arrows" in vel["map"] and vel["map"]["smooth3d"], vel["greyed"]
     assert {"vectors", "smooth3d"} <= set(cmp["greyed"]) and "arrows" not in cmp["map"], cmp["greyed"]
+    assert not any("vectors" in x["greyed"] or "arrows" not in x["map"] for x in (streams, flat)), (streams["greyed"], flat["greyed"])
     assert "compare_mode" in vel["hidden_rows"] and "compare_mode" not in cmp["hidden_rows"], (vel["hidden_rows"], cmp["hidden_rows"])
     assert back["greyed"] == vel["greyed"] and "arrows" in back["map"] and back["map"]["smooth3d"], back["greyed"]
     assert "smooth3d" in thick["greyed"] and "arrows" in thick["map"], thick["greyed"]
@@ -340,20 +347,23 @@ def t_classes():
 
 def t_can():
     """What the Explore menu's items can do: steps end at the first and last slice and field, none in a 2D run; a zoom out
-    only of a zoomed map; the 3D view is saved without options, and a volume has no slice to step."""
+    only of a zoomed map, back a step from it and forward again; a volume has no slice to step."""
     last = steps({"tab": 5, "dump": True})[0]["fields"][-1]
     d = steps({"tab": 5, "dump": True}, {"set": {"index": 0}, "dump": True}, {"set": {"index": N - 1, "field": last}, "dump": True},
-              {"key": "Ctrl+=", "dump": True}, {"set": {"view3d_toggle": True}}, {"wait3d": 60000, "dump": True},
+              {"key": "Ctrl+=", "dump": True}, {"key": "Ctrl+[", "dump": True}, {"key": "Ctrl+]", "dump": True},
+              {"set": {"view": "3d"}}, {"wait3d": 60000, "dump": True},
               {"set": {"view3d_style": "planes"}}, {"wait3d": 60000, "dump": True},
-              {"set": {"view3d_toggle": False}}, {"select": str(CUSTOM / "plane"), "dump": True})
+              {"set": {"view": "map"}}, {"select": str(CUSTOM / "plane"), "dump": True})
     can = [{k for k, v in x["can"].items() if v} for x in d if "can" in x]
-    every = {"previous_slice", "next_slice", "previous_field", "next_field", "zoom_in", "zoom_out", "whole_slice", "save", "save_options"}
-    whole = {"zoom_out", "whole_slice"}
+    every = {"previous_slice", "next_slice", "previous_field", "next_field", "zoom_in", "zoom_out", "whole_slice", "save",
+             "step_back", "step_forward"}
+    whole = {"zoom_out", "whole_slice", "step_back", "step_forward"}
     assert can[0] == every - {"previous_field"} - whole, can[0]
     assert can[1] == can[0] - {"previous_slice"}, can[1]
-    assert can[2] == every - {"next_slice", "next_field"} - whole and can[3] == can[2] | whole, can[2:4]
-    assert can[5] == can[2] - {"zoom_in", "save_options"} and can[4] == can[5] - {"previous_slice"}, can[4:6]
-    assert not can[6] & {"previous_slice", "next_slice"} and "save" in can[6], can[6]
+    assert can[2] == every - {"next_slice", "next_field"} - whole and can[3] == can[5] == can[2] | whole - {"step_forward"}, can[2:4]
+    assert can[4] == can[2] | {"step_forward"}, can[4]
+    assert can[7] == can[2] - {"zoom_in"} and can[6] == can[7] - {"previous_slice"}, can[6:8]
+    assert not can[8] & {"previous_slice", "next_slice"} and "save" in can[8], can[8]
 
 
 def t_smooth_slab():
@@ -372,6 +382,88 @@ def t_smooth_slab():
     i = N // 2
     ref = a[i - 1:i + 2].mean(axis=0)
     np.testing.assert_allclose(plane_of(m), ref.ravel(), rtol=1e-6)
+    # in 3D where it can be: a thick slice is smoothed in 2D and shows so, one cell again in 3D
+    d = steps({"tab": 5}, {"set": {"smooth": 2 * cell, "smooth3d": True}, "dump": True}, {"set": {"thickness": 3}, "dump": True},
+              {"widgets": True}, {"state": True}, {"set": {"thickness": 1}, "dump": True}, {"set": {"smooth2d": True}, "dump": True})
+    assert [x["map"]["smooth3d"] for x in d if "map" in x] == [True, False, True, False], [x["map"]["smooth3d"] for x in d if "map" in x]
+    assert next(x for x in d if "state" in x)["state"]["smooth3d"]
+    page = outline(next(p for name, _tip, p in cut(next(x for x in d if "controls" in x)["controls"]) if name == "Display"))
+    words.say("Smoothing on a thick slice, in 3D before", [s.strip() for s in page if "in 2D" in s or "3D" in s])
+
+
+def t_place():
+    """The slice's place in Mpc beside its cell: a place typed goes to the cell that holds it, the arrows of both go cell
+    by cell; none in a 2D run. Another output shows the place chosen in its own cells, and the first one the same cell again."""
+    cell = BOX / N
+    d = steps({"tab": 5, "dump": True}, {"set": {"position": 20.0}, "dump": True}, {"step": {"position": 2}, "dump": True},
+              {"step": {"index": -1}, "dump": True}, {"step": {"position": -30}, "dump": True}, {"set": {"position": 35.0}, "dump": True},
+              {"key": "Left", "dump": True}, {"set": {"axis": 2, "index": 3}, "dump": True}, {"select": str(CUSTOM / "plane"), "dump": True})
+    d = [x for x in d if "outputs" in x]
+    at = [x["map"]["index"] for x in d]
+    assert at[:8] == [N // 2, int(20 / cell), int(20 / cell) + 2, int(20 / cell) + 1, 0, N - 1, N - 2, 3], at
+    assert [x["position"] for x in d] == [f"{(i + 0.5) * cell:.2f} Mpc" for i in at[:8]] + [None], [x["position"] for x in d]
+    d = steps({"tab": 5}, {"set": {"index": 6}, "dump": True}, {"select": COARSE, "dump": True}, {"select": FINE, "dump": True},
+              {"select": str(CUSTOM / "plane")}, {"select": FINE, "dump": True})
+    at = [x["map"]["index"] for x in d if "outputs" in x]
+    assert at == [6, 6 * NC // N, 6, 6], at
+
+
+def t_thickness():
+    """The thickness as thick in Mpc on another grid, in its whole cells (one at least), and as it was on the way back; a
+    state with cells only, of an older version."""
+    fine, coarse = BOX / N, BOX / NC
+    for k in (2, 3, 5):
+        d = [x for x in steps({"tab": 5}, {"set": {"thickness": k}, "dump": True}, {"select": COARSE, "dump": True},
+                              {"select": FINE, "dump": True}, {"set": {"compare": COARSE}, "dump": True}, {"state": True},
+                              {"set": {"compare": ""}, "dump": True}) if "outputs" in x or "state" in x]
+        st = d.pop(4)["state"]
+        there = max(1, int(k * fine / coarse + 0.5))
+        assert [x["thickness"] for x in d] == [x["map"]["thickness"] for x in d] == [k, there, k, there, k], (k, [x["thickness"] for x in d])
+        for x, mpc in zip(d, (k * fine, there * coarse, k * fine, there * coarse, k * fine)):
+            assert abs(numbers(x["slab_note"])[0] - mpc) < 0.006, (k, x["slab_note"], mpc)
+    # another session, the comparison left there
+    old = {a: b for a, b in st.items() if a != "thickness_mpc"}
+    for s, back in ((st, 5), (old, there * 2)):
+        d = steps({"tab": 5}, {"restore": s, "dump": True}, {"set": {"compare": ""}, "dump": True})
+        assert [x["thickness"] for x in d if "outputs" in x] == [there, back], (back, [x["thickness"] for x in d if "outputs" in x])
+
+
+def t_zoom_range():
+    """Range "this zoom": the colours of the part shown, found again once a moved map stands still; gone with the zoom and
+    back with the next one; the fixed numbers are those of what is on screen."""
+    a = G[(4, "ps_output", "a_den")].astype(float)
+    own = np.log10(np.where(a > 0, a, np.nan))
+
+    def part(x):
+        v, a = x["view"], own[x["map"]["index"]]
+        r0, r1, c0, c1 = v[0] * N, v[2] * N, (1 - v[3]) * N, (1 - v[1]) * N
+        a = a[int(r0 + 1e-9):int(np.ceil(r1 - 1e-9)), int(c0 + 1e-9):int(np.ceil(c1 - 1e-9))]
+        return np.nanmin(a), np.nanmax(a)
+
+    d = steps({"tab": 5, "dump": True}, {"zoom_view": 3.0}, {"dump": True}, {"set": {"range_mode": "zoom"}, "dump": True}, {"key": "Right", "dump": True},
+              {"hold": {"zoom": 0.95, "count": 8, "every_ms": 10}}, {"dump": True}, {"press": "step_0", "dump": True}, {"zoom_view": 2.0}, {"dump": True},
+              {"set": {"range_mode": "fixed"}, "dump": True}, {"press": "take_range", "dump": True},
+              {"set": {"range_mode": "zoom"}, "dump": True}, {"press": "step_0", "dump": True}, {"state": True},
+              {"set": {"range_mode": "slice"}, "dump": True}, {"zoom_view": 2.0}, {"set": {"range_mode": "slice"}, "dump": True},
+              {"press": "step_0"}, {"zoom_view": 2.0}, {"dump": True})
+    held = next(x["hold"] for x in d if "hold" in x)
+    st = next(x["state"] for x in d if "state" in x)
+    d = [x for x in d if "outputs" in x]
+    whole, magnified, zoomed, stepped, moved, out, again, fixed, taken, over, left, slice_, zoom_slice, last = d
+    span = lambda x: (x["map"]["lo"], x["map"]["hi"])
+    assert [x["range"]["mode"] for x in d] == ["cube", "cube", "zoom", "zoom", "zoom", "cube", "zoom", "fixed", "fixed", "zoom", "fixed",
+                                               "slice", "slice", "slice"], [x["range"]["mode"] for x in d]
+    assert span(whole) == span(magnified) == span(out), (span(whole), span(magnified), span(out))
+    for x in (zoomed, stepped, moved, again, over):
+        np.testing.assert_allclose(span(x), part(x), rtol=1e-9)
+    assert held["drawn"] <= 1 and span(moved) != span(stepped), held
+    np.testing.assert_allclose(span(taken), part(taken), rtol=1e-5)
+    assert span(left) == span(taken) and st["ranges"]["density"]["zoom"] and st["range_mode"] == "cube", (span(left), st["ranges"])
+    plane = own[last["map"]["index"]]
+    np.testing.assert_allclose(span(zoom_slice), (np.nanmin(plane), np.nanmax(plane)), rtol=1e-9)
+    # why it cannot be chosen
+    d = steps({"tab": 5, "dump": True}, {"zoom_view": 3.0}, {"dump": True}, {"set": {"grid_toggle": True}, "dump": True})
+    assert [x["zoom_range_why"] for x in d if "outputs" in x] == ["Zoom in first", "", "Not in the figure grid"], [x["zoom_range_why"] for x in d if "outputs" in x]
 
 
 def t_slab_range():
@@ -442,7 +534,7 @@ def t_compare():
     np.testing.assert_allclose(plane_of(m), (blocks[sel] - c[sel]).mean(axis=0).ravel(), rtol=1e-5, atol=1e-6)
     assert {round(i0 * BOX / NC, 2), round((i0 + k) * BOX / NC, 2)} <= set(numbers(d[2]["title"])), d[2]["title"]
     assert numbers(d[2]["slab_note"]) == [round(k * BOX / NC, 2)], d[2]["slab_note"]
-    assert numbers(d[3]["slab_note"]) == [round(k * BOX / N, 2)], d[3]["slab_note"]
+    assert numbers(d[3]["slab_note"]) == [round(k * BOX / NC, 2)] and d[3]["thickness"] == k * N // NC, (d[3]["slab_note"], d[3]["thickness"])
     words.say("map titles, a comparison: difference, ratio, a slab", [x["title"] for x in d[:3]])      # (Range says the whole cube)
     # every slice of the finer grid in one cell of the coarser shows that cell, and is at its place
     d = steps({"tab": 5}, {"set": {"compare": COARSE}}, *(x for i in (8, 9) for x in ({"set": {"index": i}, "dump": True}, {"save_info": True})))
@@ -533,7 +625,7 @@ def t_compare_derivatives():
 
 def t_files_changed():
     """A run made again under the same name while the app shows it: after Refresh its colour range, contour levels and flow
-    lines are the new grids', as in a session started then."""
+    lines are the new grids', as in a session started then. On a larger grid: nothing of it is read as the old one's."""
     d, new = TMP / "again", TMP / "again_new"
     rng = np.random.default_rng(6)
     root = d / "ps_output"
@@ -552,6 +644,15 @@ def t_files_changed():
     assert look(now) == look(fresh) != look(old), (look(old)[:2], look(now)[:2], look(fresh)[:2])
     assert now["flow"]["key_range"] == fresh["flow"]["key_range"] != old["flow"]["key_range"], (old["flow"]["key_range"], now["flow"]["key_range"])
     same_lines(now["flow"]["lines"], fresh["flow"]["lines"])
+    d, new = TMP / "larger", TMP / "larger_new"
+    grid(d / "ps_output.a_den", N, rng=rng)
+    b = grid(new / "ps_output.a_den", 24, rng=rng).copy()
+    shutil.copy(f"{root}.gui.json", d / "ps_output.gui.json")
+    x = steps({"tab": 5}, {"select": str(d / "ps_output")}, {"set": {"index": 5}}, {"copy": [[str(new / "ps_output.a_den"), str(d / "ps_output.a_den")]]},
+              {"set": {"index": 9}, "dump": True}, {"refresh": True}, {"set": {"index": 9}, "dump": True}, dirs=(d,))
+    between, after = (e for e in x if "outputs" in e)
+    assert between["map"] is None and "a_den was made again" in between["status_bar"], between["status_bar"]
+    np.testing.assert_array_equal(plane_of(after["map"]), b[9].astype(float).ravel())
     return f"density range {look(old)[0]:.2f} .. {look(old)[1]:.2f}, then {look(now)[0]:.2f} .. {look(now)[1]:.2f}"
 
 
@@ -567,8 +668,10 @@ def t_class_fields():
     (d / "ps_output.gui.json").write_text(json.dumps({"estimator": "ps", "box_mpc": [0, BOX] * 3, "redshift": 0.0}))
     x = steps({"tab": 5}, {"select": str(d / "ps_output")}, {"set": {"axis": 0, "index": 5, "thickness": 3, "smooth": 5.0, "contours": True}, "dump": True},
               *({"set": {"field": f}, "dump": True} for f in ("fold_class", "nexus_class")), {"set": {"thickness": 1, "smooth3d": True}, "dump": True},
-              {"set": {"field": "density", "smooth3d": False, "grid_layout": "2x2", "grid_shared": False}}, {"press": "grid_fill_f", "dump": True}, dirs=(d,))
-    den, *classes, figure = (e for e in x if "outputs" in e)
+              {"set": {"field": "density", "smooth2d": True, "grid_layout": "2x2", "grid_range_panel": True}}, {"press": "grid_fill_f", "dump": True},
+              {"set": {"grid_layout": "1x2", "thickness": 3, "contours": True}}, {"set": {"grid_1_3": "nexus_class", "field": "nexus_class"}, "dump": True},
+              {"set": {"grid_1_3": "density"}, "dump": True}, dirs=(d,))
+    den, *classes, figure, alone, beside = (e for e in x if "outputs" in e)
     assert den["map"]["thickness"] == 3 and den["map"]["smooth_mpc"] == 5 and "contours" in den["map"], den["map"]["thickness"]
     for e, sfx in zip(classes, ("foldClass", "nexusClass", "nexusClass")):
         m = e["map"]
@@ -577,6 +680,9 @@ def t_class_fields():
         assert {"thickness", "smooth", "smooth3d"} <= set(e["greyed"]), e["greyed"]
     span = {p["field"]: (p["lo"], p["hi"]) for p in figure["grid"]["panels"] if p}
     assert span["fold_class"] == span["nexus_class"] == (0, 3), span               # (the figure grid beside a smoothed density)
+    can = [(x["contours_enabled"], x["thickness_enabled"], "smooth" not in x["greyed"]) for x in (alone, beside)]
+    assert can == [(False,) * 3, (True,) * 3], can                                 # (what a panel beside it takes)
+    assert [p["thickness"] for p in beside["grid"]["panels"]] == [1, 3] and beside["grid"]["contour_layers"] > 0, beside["grid"]["panels"]
     words.say("a field of classes, greyed", [f"{k}: {t}" for k, t in classes[0]["greyed"].items()])
 
 
@@ -605,7 +711,7 @@ def t_unequal_arrows():
     from PIL import Image
     d, n = TMP / "unequal_arrows", 32
     vel = np.zeros((n,) * 3 + (3,), np.float32)
-    vel[:, n // 2:, :, :2] = 100                                     # (only in the upper half, at 45 degrees)
+    vel[:, n // 2:, :, :2] = 1000                                    # (only in the upper half, at 45 degrees)
     (d / "figure").mkdir(parents=True)
     (d / "output.vel").write_bytes(vel.tobytes())
     (d / "output.den").write_bytes(np.ones((n,) * 3, np.float32).tobytes())
@@ -616,6 +722,7 @@ def t_unequal_arrows():
     x, y, u, v = (np.array(ar[k]) for k in "xyuv")
     there = np.hypot(u, v) > 0
     assert there.any() and (y[there] > 10).all() and not (y[~there] > 10).any() and np.allclose(u, v), (u[there][:3], v[there][:3])
+    assert ar["key"]["text"] == "1000 km/s", ar["key"]
     pic = np.asarray(Image.open(d / "seen.png").convert("RGB")).astype(int)
     still, moving = ((np.abs(pic - c).max(-1) <= 2).nonzero() for c in ((68, 1, 84), (253, 231, 37)))       # (viridis: its ends)
     middle = int(still[0].min())                                     # the map's row where the velocity ends
@@ -625,11 +732,27 @@ def t_unequal_arrows():
     return f"{there.sum()} arrows in the upper half"
 
 
+def t_arrow_key():
+    """The arrows' key stays over flow lines drawn with them."""
+    from PIL import Image
+    shots = [str(TMP / f"arrow_key{k}.png") for k in range(3)]
+    steps({"tab": 5}, {"set": {"flow_mode": "off"}}, {"grab": shots[0]}, {"set": {"vectors": True}}, {"grab": shots[1]},
+          {"set": {"flow_mode": "stream", "flow_count": 128, "flow_spread": "area"}}, {"grab": shots[2]})
+    bare, arrows, both = (np.asarray(Image.open(f).convert("RGB")).astype(int) for f in shots)
+    new = (bare != arrows).any(-1)
+    right = int(np.flatnonzero(new.sum(0) > 60).max())               # (the dark box the key stands on)
+    rows = np.flatnonzero(new[:, right - 40:right].all(1))
+    key = np.s_[rows.min():rows.max(), right - 40:right]
+    text = arrows[key].min(-1) > 235
+    assert text.sum() > 30 and (both != arrows).any() and both[key][text].min() > 200, (text.sum(), both[key][text].min())
+
+
 def t_readout_arrows_contours():
     d = steps({"tab": 5}, {"hover": [3, 5], "dump": True},
               {"set": {"field": "velocity", "vectors": True}, "dump": True},
               {"set": {"field": "density", "contours": True}, "dump": True},
-              {"set": {"field": "velocity", "contours": False, "thickness": 5}, "dump": True})
+              {"set": {"field": "velocity", "contours": False, "thickness": 5}, "dump": True},
+              {"set": {"field": "streams"}, "dump": True}, {"set": {"field": "vorticity", "thickness": 1}, "dump": True})
     a = G[(4, "ps_output", "a_den")]
     cell = BOX / N
     i, j = 3, N - 1 - 5
@@ -644,6 +767,10 @@ def t_readout_arrows_contours():
     assert ar and ar["count"] > 0 and ar["weighting"] == "mass" and ar["ref"] > 0, ar
     slab = d[3]["map"]["arrows"]                # the mean over the map's slab, not its middle plane's
     assert slab["weighting"] == "mass" and abs(slab["ref"] / ar["ref"] - 1) > 1e-3, (slab, ar)
+    # over another field the velocity's, over a vector field its own
+    assert d[2]["map"]["arrows"] == ar and d[4]["map"]["arrows"] == slab and ar["of"] == "velocity", (d[2]["map"].get("arrows"), ar)
+    curl = d[5]["map"]["arrows"]
+    assert (curl["of"], curl["weighting"]) == ("vorticity", "volume") and curl["count"] == ar["count"], curl
     ct = d[2]["map"].get("contours")
     assert ct and ct["lines"] > 0 and len(ct["levels"]) >= 3, ct
 
@@ -658,6 +785,117 @@ def t_2d_and_runs():
     words.say("a 2D output, its line", d[0]["info"])
     assert d[1]["tab"] == 4 and d[1]["right"] == "explore" and d[1]["output"] == COARSE, (d[1]["tab"], d[1]["output"])
     assert d[1]["map"]["w"] == NC
+
+
+def t_enter():
+    """Enter on a run of the Runs tab, and in All runs after a filter and the down arrow: that run in Explore, as a double click."""
+    d = steps({"tab": 1}, {"runs": {}}, {"runs": {"filter": "ps_coarse 003", "enter": True}}, {"tab": 1}, {"results": "Runs"}, {"rescan": True},
+              {"results": "Runs", "row": 0, "enter": True},
+              {"tab": 1}, {"runs": {"filter": "nothing like it", "enter": True}})
+    every, found, tab, none = (x for x in d if "output" in x or "rows" in x)
+    assert [r[5] for r in found["rows"]] == ["ps_coarse"] and found["output"] == COARSE.replace("004", "003"), found
+    assert tab["tab"] == 4 and tab["output"] != found["output"] and tab["output"].endswith("/" + every["rows"][0][5]), (tab, every["rows"][0])
+    assert none["rows"] == [] and none["output"] == tab["output"], none
+
+
+def t_new_outputs():
+    """A job that made grids: Explore lists them at its end, and the map, the figure grid and the 3D view stay; the output on screen made
+    again is shown as it is now. The green box opens the job's output; a failed job's red box stays beside it."""
+    from PIL import Image
+    root, own = TMP / "new outputs", TMP / "own outputs"
+    folders = {n: root / "MINI" / f"snapdir_{n:03d}" for n in (3, 4, 5)}
+    for d in folders.values():
+        d.mkdir(parents=True, exist_ok=True)
+        file = d / ("snap_005.0.hdf5" if d == folders[5] else f"combined_{d.name[-3:]}.hdf5")
+        subprocess.run([str(LAMINA), "demo-snapshot", "--n", "16", "--out", str(file)], check=True, capture_output=True)
+    before = grid(folders[3] / "ps_output.a_den", 16, rng=np.random.default_rng(5)).copy()
+    grid(folders[3] / "ps_output.a_streams", 16, kind="streams", rng=np.random.default_rng(6))
+
+    def job(*snaps, **more):
+        return {"job": {"kind": "grids", "spec": {"data_root": str(root), "sim": "MINI", "snapshots": snaps, "grid": 16, **more}}}
+
+    def file(name, what):
+        return {"job": {"kind": "custom", "spec": {"input_file": str(what), "output_dir": str(own), "output_name": name, "grid": 16}}}
+    merge = {"job": {"kind": "data", "spec": {"data_root": str(root), "sim": "MINI", "snapshots": [5], "merge_snapshots": True, "download_snapshots": False}}}
+    flat, panels, solid = ({"set": {"axis": 1, "index": 5}}, {"set": {"grid_layout": "1x2", "grid_toggle": True}},
+                           {"set": {"grid_toggle": False, "view3d_style": "planes", "view3d_toggle": True}})
+    shots = {k: str(TMP / f"new-{k}.png") for k in ("map", "map after", "grid", "grid after", "3D", "3D after")}
+    d = steps({"tab": 5}, flat, {"dump": True}, {"grab": shots["map"]}, job(4), {"dump": True}, {"grab": shots["map after"]},
+              panels, {"dump": True}, {"grab": shots["grid"]}, file("bad", root / "none.hdf5"), file("mine", folders[3] / "combined_003.hdf5"),
+              {"dump": True}, {"grab": shots["grid after"]},
+              solid, {"wait3d": 60000}, {"grab": shots["3D"]}, file("mine too", folders[3] / "combined_003.hdf5"), {"wait3d": 60000}, {"grab": shots["3D after"]},
+              {"set": {"view3d_toggle": False}}, job(3, start_over=True), {"dump": True},
+              {"job": True, "next": "Open in Explore"}, merge, {"job": True, "next": "Use on the Grids tab"},
+              file("mine", folders[3] / "combined_003.hdf5"), {"job": True, "next": "Open in Explore"}, {"dump": True}, root=root, dirs=())
+    maps, jobs = [x for x in d if "map" in x], [x for x in d if "green" in x]
+    first, second, grid_on, grid_after, again, opened = maps
+    made, bad, mine, too, remade, _, merged, used, _, _ = jobs
+    np.testing.assert_array_equal(plane_of(first["map"]), before[:, 5, :].astype(float).ravel())
+    assert len(made["listed"]) == 2 and second["outputs"] == first["outputs"] + 1 and grid_after["outputs"] == grid_on["outputs"] + 1, (made, second["outputs"])
+    assert {x["output"] for x in maps[:-1]} == {str(folders[3] / "ps_output")}, [x["output"] for x in maps]
+    diff = {k: (v, grid_after["grid"].get(k)) for k, v in grid_on["grid"].items() if grid_after["grid"].get(k) != v}
+    assert grid_on["grid"]["panels"] and list(diff) == ["sims"], diff          # (the menu of its rows has the new one too)
+    for view in ("map", "grid", "3D"):
+        a, b = (np.asarray(Image.open(shots[k]).convert("RGB")).astype(int)[:-24, 470:] for k in (view, f"{view} after"))
+        assert a.shape == b.shape and np.abs(a - b).max() < 32 and len(np.unique(a)) > 20, (view, np.abs(a - b).max())   # (an outlined word: its edge)
+    now = np.fromfile(folders[3] / "ps_output.a_den", "f4").reshape((16,) * 3)
+    assert not np.array_equal(now, before)
+    np.testing.assert_array_equal(plane_of(again["map"]), now[:, 5, :].astype(float).ravel())
+    assert not made["red"] and bad["red"] and not bad["green"] and "bad" not in bad["red"], bad
+    assert mine["red_while_running"] == mine["red"] == used["red"] and "/bad: <b>The run failed" in mine["red"], mine
+    assert used["job_tab"] == 1 and used["job_snapshots"] == [5] and opened["output"] == str(own / "mine") and opened["tab"] == 4, (used, opened["output"])
+    # made again with other values or cells: each view that shows it reads the file of now
+    old = [grid(folders[k] / "ps_output.a_den", 16, rng=np.random.default_rng(k)).copy() for k in (3, 4)]
+    over, under = ({"hover": [x, 40], "dump": True} for x in (40, 400))
+    d = steps({"tab": 5}, {"select": str(folders[3] / "ps_output")}, {"set": {"index": 5, "grid_layout": "1x2"}}, {"press": "grid_fill_z", "dump": True},
+              under, job(4, start_over=True), under, over, job(3, start_over=True, grid=24), over, {"set": {"nested_layout": "1x2", "view": "nested"}}, over,
+              {"set": {"view": "map"}}, {"hover": [3, 3], "dump": True}, root=root, dirs=())
+    new = [np.fromfile(folders[k] / "ps_output.a_den", "f4").reshape((n,) * 3) for k, n in ((3, 24), (4, 16))]
+    d = [x for x in d if "outputs" in x][1:]
+    for x, cube, view in zip(d, (old[1], new[1], old[0], new[0], new[0], new[0]), ("grid", "grid", "grid", "grid", "nested", "map")):
+        *_, i, j, k, v = numbers(x["readout"])
+        assert x["line"]["view"] == view and abs(v - cube[int(i), int(j), int(k)]) < 1e-4 * abs(v), (view, x["readout"], cube[int(i), int(j), int(k)])
+        assert view == "map" or [p["n"] for p in x["grid"]["panels"]] == [len(cube), 24 if view == "nested" else 16], x["grid"]["panels"]
+    words.say("the box after a job", [re.sub("<[^>]*>", "", x) for x in (made["green"], bad["red"], mine["red"].replace("<br>", " / "), mine["green"], merged["green"])])
+
+
+def t_made_again():
+    """A job that makes outputs on screen again: the comparison's and the figure grid's other output are shown as they are now, a
+    zoomed region is, to be evaluated again, and on another grid the map itself, and the map after the 3D view and the figure grid."""
+    root = TMP / "made again"
+    a, b = (root / "MINI" / f"snapdir_{n:03d}" / "ps_output" for n in (3, 4))
+    for o, seed in ((a, 5), (b, 7)):
+        o.parent.mkdir(parents=True)
+        subprocess.run([str(LAMINA), "demo-snapshot", "--n", "16", "--out", str(o.parent / f"combined_{o.parent.name[-3:]}.hdf5")],
+                       check=True, capture_output=True)
+        grid(Path(f"{o}.a_den"), 16, rng=np.random.default_rng(seed))
+
+    def job(snap, n):
+        return {"job": {"kind": "grids", "spec": {"data_root": str(root), "sim": "MINI", "snapshots": [snap], "grid": n, "start_over": True}}}
+
+    def now(o, n, index):
+        return np.fromfile(f"{o}.a_den", "f4").reshape((n,) * 3)[:, index, :].astype(float).ravel()
+
+    def seen(*st):
+        return [x for x in steps({"tab": 5}, {"select": str(a)}, {"set": {"axis": 1, "index": 5}}, *st, root=root, dirs=()) if "map" in x]
+    dump, before = {"dump": True}, now(b, 16, 5)
+    first, second = seen({"set": {"compare": str(b)}}, {"set": {"compare_mode": "diff"}}, dump, job(4, 16), dump)
+    np.testing.assert_allclose(plane_of(first["map"]), now(a, 16, 5) - before, atol=1e-6)
+    np.testing.assert_allclose(plane_of(second["map"]), now(a, 16, 5) - now(b, 16, 5), atol=1e-6)
+    rows = [{"row": i, "root": str(o), "field": "density", "component": "value"} for i, o in enumerate((a, b))]
+    panels = [[p["n"] for p in x["grid"]["panels"]] for x in seen({"restore": {"grid_rows": rows}}, {"set": {"grid_layout": "1x2", "grid_toggle": True}},
+                                                                  dump, job(4, 24), dump)]
+    assert panels == [[16, 16], [16, 24]], panels
+    exact = {"zoom_kind_exact": True, "zoom_res": 32}
+    evaluated, zoomed = seen({"set": exact}, {"drag": [4.0, 4.0, 10.0, 10.0]}, dump, job(3, 16), dump)
+    was, z = evaluated["zoom"], zoomed["zoom"]
+    assert was["shown"] and "shown" not in z and (z["state"], z["evaluate"]) == ("The output has changed: evaluate the zoom again", "") and z["steps"][0]["at"] == was["steps"][0]["at"], (was, z)
+    np.testing.assert_array_equal(plane_of(zoomed["map"]), now(a, 16, 5))
+    for n, on, off in ((24, {"view3d_style": "planes", "view3d_toggle": True}, {"view3d_toggle": False}),
+                       (16, {"grid_layout": "1x2", "grid_toggle": True}, {"grid_toggle": False}), (24, {"axis": 1}, {"axis": 1})):
+        x = seen({"set": on}, *[{"wait3d": 60000}] * ("view3d_toggle" in on), dump, job(3, n), {"set": off}, dump)[-1]
+        assert x["info"].startswith(f"{n}³ grid") and x["map"]["w"] == n, (on, x["info"])
+        np.testing.assert_array_equal(plane_of(x["map"]), now(a, n, x["map"]["index"]), err_msg=str(on))
 
 
 def void_run():
@@ -732,6 +970,78 @@ def same_overlay(got, want):
             assert np.allclose(a, b, rtol=1e-9, atol=1e-9), (kind, a, b)
 
 
+def void_clicks(root, sig, at, ov, spheres, res):
+    """A click inside an outline chooses the void: marked on the map with its number, not on saved images, and a line under
+    the map with Go to its centre and Close up; a click outside every outline lets it go and asks for the streams."""
+    from PIL import Image
+    ell, n = ov["ellipses"], 32
+    assert ell, "no ellipse on the slice"
+    x, y, *_, k = ell[0]
+
+    def outside(px, py):
+        t = [(px - e[0], py - e[1], e[2] + 1, e[3] + 1, np.radians(e[4])) for e in ell]
+        return all(((u * np.cos(a) + v * np.sin(a)) / rx) ** 2 + ((v * np.cos(a) - u * np.sin(a)) / ry) ** 2 > 1 for u, v, rx, ry, a in t) and \
+            all(np.hypot(px - m[0], py - m[1]) > 3 for m in ov["marks"])
+    free = next([i + 0.5, j + 0.5] for i in range(4, 28) for j in range(4, 28) if outside(i + 0.5, j + 0.5))
+    marked, clean = TMP / "marked.png", TMP / "clean.png"
+    grab = {name: str(TMP / f"void {name}.png") for name in ("in", "out")}
+    shapes = [x for shape in ("ellipsoid", "sphere") for x in                        # (settings saved with the tick 'R_v too (dashed)')
+              ({"restore": {"root": str(root), "void_shape": shape, "void_dashed": True}}, {"state": True})]
+    d = steps({"tab": 5}, {"select": str(root)}, {"set": {"voids": True, "void_sigma": sig}}, {"set": {"index": at}},
+              {"click": [x, y], "dump": True}, {"grab": grab["in"]}, {"save": {"path": str(marked), "how": "screen"}},
+              {"click": free, "dump": True}, {"grab": grab["out"]}, {"save": {"path": str(clean), "how": "screen"}},
+              {"click": [x, y]}, {"set": {"index": (at + 7) % n}}, {"press": "void_go", "dump": True}, {"press": "void_close_up", "dump": True},
+              {"press": "step_0"}, {"set": {"void_shape": "both"}, "dump": True}, {"set": {"void_rmin": 999.0}, "dump": True},
+              {"set": {"void_rmin": 0.0}}, {"click": [x, y]}, {"set": {"grid_layout": "1x2", "grid_toggle": True}, "dump": True},
+              {"click": free, "dump": True}, {"set": {"grid_toggle": False}, "dump": True},
+              {"set": {"void_shape": "radii"}}, {"click": spheres["circles"][0][:2], "dump": True}, *shapes, dirs=(CUSTOM, root.parent))
+    assert [e["state"]["void_shape"] for e in d if "state" in e] == ["both", "radii"], [e.get("state") for e in d]
+    into, out, there, near, both, hidden, grid, grid_click, back, rings = (e for e in d if "outputs" in e)
+    c, v = into["void_chosen"], into["voids"]
+    assert v["info"].startswith(f"<b>void {k}</b>") and c["line"].startswith(f"<b>void {k}</b>"), (v["info"][:200], c["line"])
+    r_ell, delta = res["_r_ell"][k], res["delta"][k]
+    assert np.allclose(numbers(c["line"].split("</b>")[1]), [r_ell, delta], atol=0.0051), (c["line"], r_ell, delta)
+    assert c["mark"] == str(k) and c["outlines"] == sum(e[5] == k for e in ell), c
+    assert into["server"]["answer"] == "", into["server"]["answer"]          # (no snapshot here: the void alone)
+    o = out["void_chosen"]
+    assert not o["line"] and not o["mark"] and not out["voids"]["info"] and out["server"]["answer"], (o, out["server"])
+    assert o["canvas_height"] == c["canvas_height"], "the map's size changes with a click"
+    words.say("Voids: a void clicked", v["info"])
+    words.say("Voids: under the map, inside an outline, outside, with R_v", [c["line"], f"{out['server']['answer']}  [{out['server']['answer_button']}]",
+                                                                             both["void_chosen"]["line"]])
+    shot = {name: np.asarray(Image.open(f).convert("RGB")) for name, f in grab.items()}
+    area = np.s_[60:out["void_chosen"]["canvas_height"] * 3 // 4, shot["in"].shape[1] * 2 // 5:]
+    assert (shot["in"][area] != shot["out"][area]).any(), "the void chosen is not marked on the map"
+    saved = [np.asarray(Image.open(f).convert("RGB")).astype(int) for f in (marked, clean)]
+    assert np.abs(saved[0] - saved[1]).max() < 16, "the void chosen is marked on a saved image"     # (letters drawn again: a few levels)
+    centre, cell = res["_centres"][k], 50.0 / n
+    for e in (there, near):
+        assert e["map"]["index"] == int(np.floor(centre[0] / cell)) % n, (e["map"]["index"], centre)
+    x0, y0, x1, y1 = near["view"]
+    assert there["view"] == [0, 0, 1, 1] and np.isclose(x1 - x0, y1 - y0) and 2 * r_ell <= (x1 - x0) * 50.0 < 50.0, (near["view"], r_ell)
+    assert x0 < centre[1] / 50.0 < x1 and y0 < 1 - centre[2] / 50.0 < y1, (near["view"], centre)
+    assert not hidden["void_chosen"]["line"] and not hidden["void_chosen"]["mark"], hidden["void_chosen"]      # (left out by its size)
+    for e in (grid, grid_click):
+        assert not e["void_chosen"]["line"] and not e["void_chosen"]["mark"] and not e["server"]["answer"], (e["void_chosen"], e["server"])
+    assert back["void_chosen"]["mark"] == str(k), back["void_chosen"]
+    j = int(rings["void_chosen"]["mark"])                 # (R_v and, dashed, R_eff)
+    assert np.allclose(numbers(rings["void_chosen"]["line"].split("</b>")[1]), [res["_r_v"][j], res["_r_eff"][j], res["delta"][j]], atol=0.0051), rings["void_chosen"]
+    assert rings["void_chosen"]["outlines"] == sum(e[-1] == j for e in spheres["circles"] + spheres["dashed"]), (rings["void_chosen"], spheres)
+    # the same void clicked again: the map, with all its outlines, is not drawn again
+    log, again = [], [{"click": [x, y]}, {"sleep": 100}]
+    steps({"tab": 5}, {"select": str(root)}, {"set": {"voids": True, "void_sigma": sig, "index": at}}, *again, *again, *again, dirs=(CUSTOM, root.parent),
+          env={"LAMINA_PAINT_TIMES": "1", "LAMINA_STEP_LOG": "1"}, log=log)
+    drawn = [t.count("paint ms") for t in log[0].split("\nstep ")]
+    assert sum(drawn[-6:-4]) >= 1 and not any(drawn[-4:]), drawn
+    # Close up on a void about as large as its box: its centre, on the whole slice
+    big = ({"tab": 5}, {"select": str(root)}, {"set": {"voids": True, "void_sigma": 7.0, "void_shape": "sphere", "index": 10}, "dump": True})
+    ring = steps(*big, dirs=(CUSTOM, root.parent))[-1]["voids"]["overlay"]["circles"][0]
+    whole = steps(*big, {"click": ring[:2], "dump": True}, {"press": "void_close_up", "dump": True}, dirs=(CUSTOM, root.parent))[-2:]
+    assert whole[0]["map"]["index"] != whole[1]["map"]["index"] and whole[1]["void_chosen"]["mark"] == str(ring[-1]), whole[1]["void_chosen"]
+    assert not whole[1]["line"]["steps"] and whole[1]["view"] == [0, 0, 1, 1], (whole[1]["line"]["steps"], whole[1]["view"])
+    return f"void {k} chosen, close up {(x1 - x0) * 50:.1f} Mpc wide"
+
+
 def t_voids():
     """The voids on the map are lamina's, filtered by size and depth; the boxes say the standard smoothing in Mpc (10
     cells of a 512^3 grid of the box) and 'any' where nothing is left out."""
@@ -749,6 +1059,7 @@ def t_voids():
               {"set": {"void_shape": "sphere"}, "dump": True},
               {"set": {"void_shape": "ellipsoid", "void_depth": -0.3}, "dump": True},
               {"set": {"void_depth": -1.0}, "dump": True}, {"set": {"void_sigma": 0.0}, "dump": True},
+              {"set": {"void_shape": "radii", "void_depth": 0.0, "void_sigma": sig}, "dump": True},
               dirs=(CUSTOM, root.parent))
     d = [x for x in d if "outputs" in x]                    # the dumps (not the select step's note)
     v0 = d[0]["voids"]
@@ -758,43 +1069,25 @@ def t_voids():
     words.say("Voids: the depth's box and the count", [f"{x['voids']['depth_text']}: {x['voids']['count']}" for x in d[2:5]])
     assert v0["enabled"] and v0["error"] is None and v0["minima"] > 0, v0
     idx = d[0]["map"]["index"]
-    for dump, (shape, dashed, depth) in zip(d, (("ellipsoid", False, 0.0), ("ellipsoid", True, 0.0),
-                                                ("sphere", False, 0.0), ("ellipsoid", False, -0.3))):
+    for dump, (shape, dashed, depth) in zip([*d[:4], d[6]], (("ellipsoid", False, 0.0), ("ellipsoid", True, 0.0), ("sphere", False, 0.0),
+                                                             ("ellipsoid", False, -0.3), ("sphere", True, 0.0))):
         rows, ov, res = python_overlay(root, sig, shape, dashed, 0, idx, depth=depth)
         v = dump["voids"]
         assert v["rows"] == rows, (shape, dashed, depth, v["rows"], rows)
         same_overlay(v["overlay"], ov)
+        assert bool(v["overlay"]["dashed"]) == dashed, (shape, dashed)
     assert len(d[3]["voids"]["rows"]) < len(d[0]["voids"]["rows"]), "the depth filter kept every void"
-    # a click on a drawn ellipse names its void; Go to the void's centre shows the slice through it
-    ell = d[0]["voids"]["overlay"]["ellipses"]
-    assert ell, "no ellipse on the middle slice"
-    x, y, _rx, _ry, _a, k = ell[0]
-    d2 = steps({"tab": 5}, {"select": str(root)}, {"set": {"voids": True, "void_sigma": sig}},
-               {"set": {"index": at}}, {"click": [x, y], "dump": True}, {"set": {"index": (at + 7) % 32}},
-               {"press": "void_go", "dump": True},
-               # (settings saved with the tick 'R_v too (dashed)')
-               *(x for shape in ("ellipsoid", "sphere") for x in
-                 ({"restore": {"root": str(root), "void_shape": shape, "void_dashed": True}}, {"state": True})),
-               dirs=(CUSTOM, root.parent))
-    assert [x["state"]["void_shape"] for x in d2 if "state" in x] == ["both", "sphere"], [x.get("state") for x in d2]
-    d2 = [x for x in d2 if "outputs" in x]
-    v = d2[0]["voids"]
-    assert k in numbers(v["info"]) and v["go_shown"] and not v0["go_shown"], v["info"][:200]
-    words.say("Voids: a void clicked", v["info"])
-    assert d2[0]["server"]["answer"] == "", d2[0]["server"]["answer"]      # (the void, not the streams there)
-    cx = res["_centres"][k][0]
-    want = int(np.floor(cx / (50.0 / 32))) % 32
-    assert d2[1]["map"]["index"] == want, (d2[1]["map"]["index"], want)
+    said = void_clicks(root, sig, at, d[0]["voids"]["overlay"], d[6]["voids"]["overlay"], res)
     # the field the voids are found in, one press away; not possible (memory): greyed, the reason as its tooltip
     st = ({"tab": 5}, {"select": str(root)}, {"set": {"voids": True, "void_sigma": sig, "thickness": 3, "smooth": 1.0}, "dump": True},
-          {"press": "void_density", "dump": True}, {"set": {"smooth3d": False}, "dump": True})
+          {"press": "void_density", "dump": True}, {"set": {"smooth2d": True}, "dump": True})
     a, b, c = (x for x in steps(*st, dirs=(CUSTOM, root.parent)) if "outputs" in x)
     assert a["voids"]["density_button"] == c["voids"]["density_button"] and not b["voids"]["density_button"], b["voids"]
     m = b["map"]
     assert (m["field"], m["thickness"]) == ("density", 1) and abs(m["smooth_mpc"] - sig) < 1e-9, m
     low = [x for x in steps(*st, dirs=(CUSTOM, root.parent), env={"LAMINA_FREE_GB": "4"}) if "outputs" in x][0]["voids"]
     words.say("Voids: the button of the density they are found in, why not", [low["density_button"], low["density_why"]])
-    return f"{v0['minima']} minima, {len(d[0]['voids']['rows'])} drawn, {len(d[3]['voids']['rows'])} at δ ≤ -0.3"
+    return f"{v0['minima']} minima, {len(d[0]['voids']['rows'])} drawn, {len(d[3]['voids']['rows'])} at δ ≤ -0.3; {said}"
 
 
 def python_critical(root, sigma, axis, index, persist=0.0, box_only=False, kinds=(0, 1, 2, 3), n=32, box=50.0,
@@ -1362,6 +1655,7 @@ def t_flow_particles():
     assert "error" not in want and want["lines"], want.get("error")
     assert not f2["busy"] and f2["lines"], f2["note"]
     same_lines(f2["lines"], want["lines"])
+    assert numbers(f2["note"]) == [2, round(want["moved"], 1), round(want["out_of_plane"], 1)], (f2["note"], want["moved"], want["out_of_plane"])
     words.say("particle paths: no particles, none in the earlier snapshot, drawn", [f0["note"], f1["note"], f2["note"], f2["key_label"]])
     assert f2["from_enabled"], f2
     alphas = sorted({round(g[0], 3) for g in f2["groups"]})
@@ -1372,7 +1666,7 @@ def t_flow_particles():
 def t_grid():
     d = steps({"tab": 5}, {"set": {"range_mode": "slice"}}, {"press": "grid_fill_z", "dump": True},
               {"set": {"index": 3}, "dump": True},
-              {"set": {"grid_shared": False}, "dump": True},
+              {"set": {"grid_range_panel": True}, "dump": True},
               {"set": {"grid_layout": "2x2"}}, {"press": "grid_fill_f", "dump": True},
               {"set": {"grid_layout": "1x2"}}, {"press": "grid_fill_t", "dump": True},
               {"set": {"grid_merge": True}, "dump": True},
@@ -1414,9 +1708,37 @@ def t_grid():
     pos = (3 + 0.5) * cell
     assert [p["index"] for p in g4["panels"]] == [3, int(pos // (BOX / NC))], g4["panels"]
     assert g4["merge_enabled"] and d[5]["grid"]["size"][3] == 0 and g4["size"][3] == 6, (g4["size"], d[5]["grid"])
-    # another field on the map: the map comes back
-    assert not d[6]["grid"]["shown"] and d[6]["map"]["field"] == "velocity", d[6]["grid"]
+    # another field on the map: the panels that showed the old one take it
+    assert d[6]["grid"]["shown"] and [p["field"] for p in d[6]["grid"]["panels"]] == ["velocity"] * 2, d[6]["grid"]
     return f"panels {[p['index'] for p in g4['panels']]} at {pos:.2f} Mpc"
+
+
+def t_from_explore():
+    """The Grids tab's From Explore: the shown map's axis, middle, thickness and window for a new hi-res slice; grey with the
+    reason where Explore shows no single map of this simulation."""
+    press = {"job_tabs": [{"tab": 1}, {"click": "from_explore"}]}
+    sim = {"fields": [{"simulation": "TNG50-3-Dark"}]}
+    d = steps({"tab": 5}, sim, {"set": {"axis": 1, "index": 10}}, press, {"tab": 5}, {"set": {"thickness": 3}}, {"dump": True}, press,
+              {"tab": 5}, {"zoom_view": 2.0}, press, {"tab": 5}, {"set": {"axis": 0, "index": 2}}, press,
+              {"tab": 5}, {"set": {"grid_layout": "1x2"}}, {"press": "grid_fill_t", "dump": True}, press,
+              {"tab": 5}, {"set": {"field": "velocity"}}, {"set": {"view3d_toggle": True}}, {"wait3d": 60000}, press,
+              {"tab": 5}, {"set": {"view3d_toggle": False}}, {"select": str(CUSTOM / "plane"), "dump": True}, press)
+    did = [x["job_tabs"][1] for x in d if "job_tabs" in x]
+    assert all(x["button"]["enabled"] for x in did[:4]) and not any(x["button"]["enabled"] for x in did[4:]), [x["button"] for x in did]
+    assert [x["button"]["tip"] for x in did[4:]] == ["Explore shows several maps", "Explore is in 3D", "This map has no box in Mpc"], did[4:]
+    got = [{k: x["jobs"]["pipeline"].get(k) for k in ("axis", "center", "planes", "thickness", "window")} for x in did]
+    assert all(x["jobs"]["pipeline"].get("slice", True) for x in did)       # (New slice; written only when it is not)
+    cell = BOX / N
+    one, thick, near, corner = got[:4]
+    assert (one["axis"], float(one["center"]), one["planes"], one["window"]) == ("y", round(10.5 * cell, 4), 1, ""), one
+    # three cells about slice 10: a slab of 16 planes at least
+    assert (thick["axis"], float(thick["center"]), thick["planes"], thick["window"]) == ("y", round(10.5 * cell, 4), 16, ""), thick
+    assert abs(thick["thickness"] - 3 * cell) < 1e-4, thick
+    # the middle half on screen: the box from a quarter to three quarters along both axes, z first for a slice along y
+    assert (near["axis"], near["thickness"]) == ("y", thick["thickness"]) and \
+        np.allclose(numbers(near["window"]), [BOX / 4, 3 * BOX / 4] * 2, atol=0.05 * BOX), near
+    assert corner["axis"] == "x" and abs(float(corner["center"]) - 2.5 * cell) < 1e-3 and corner["window"] == "", corner
+    assert got[4:] == [corner] * 3, got[4:]
 
 
 def t_grid_map_settings():
@@ -1427,11 +1749,11 @@ def t_grid_map_settings():
         return {r: [x["map"] for x in steps({"tab": 5}, {"select": r}, {"set": dict(sets, thickness=k)}, {"dump": True}) if "map" in x][-1]
                 for r, k in ((FINE, sets.get("thickness", 1)), (COARSE, max(1, sets.get("thickness", 1) // 2)))}
 
-    d = [x for x in steps({"tab": 5}, {"press": "grid_fill_z", "dump": True}, {"set": {"grid_shared": False}, "dump": True},
+    d = [x for x in steps({"tab": 5}, {"press": "grid_fill_z", "dump": True}, {"set": {"grid_range_panel": True}, "dump": True},
                           {"press": "grid_fill_t", "dump": True}, {"set": {"thickness": 4}, "dump": True},
                           {"set": {"thickness": 1, "vmin": "0.5", "vmax": "4", "range_mode": "fixed"}, "dump": True},
-                          {"press": "grid_fill_f", "dump": True}, {"set": {"range_mode": "cube", "grid_shared": True}, "dump": True},
-                          {"set": {"grid_zoom": True}, "dump": True}) if "outputs" in x]
+                          {"press": "grid_fill_f", "dump": True}, {"set": {"range_mode": "cube", "grid_range_field": True}, "dump": True},
+                          {"set": {"nested_layout": "1x2", "view": "nested"}, "dump": True}) if "outputs" in x]
     g = [x["grid"] for x in d]
     span = [[(p["lo"], p["hi"]) for p in x["panels"]] for x in g]
     own = [cube_range(G[(k, "ps_output", "a_den")]) for k in (3, 4)]
@@ -1459,6 +1781,78 @@ def t_grid_map_settings():
     assert p["field"] == "velocity" and p["log"] and (p["lo"], p["hi"]) == (m["lo"], m["hi"]) == (1, np.log10(300)), (p, m["lo"], m["hi"])
     at = 3 * (p["n0"] // 2 * p["n0"] + p["n0"] // 2)
     assert d[1]["grid"]["centres"][2] == m["rgb"][at:at + 3], d[1]["grid"]["centres"]
+    # "fixed" beside panels of other fields: from the panels of the map's own field; the table no higher than its rows
+    d = [x for x in steps({"tab": 5}, {"subtab": "compare"}, {"set": {"grid_layout": "2x2"}}, {"press": "grid_fill_f"}, {"set": {"field": "velocity"}, "dump": True},
+                          {"set": {"range_mode": "fixed"}, "dump": True}, {"set": {"view": "nested"}, "dump": True},
+                          {"set": {"range_mode": "cube"}, "dump": True}, {"set": {"range_mode": "fixed"}, "dump": True}) if "outputs" in x]
+    first = [x["grid"]["panels"][0] for x in d]
+    assert {p["field"] for p in first} == {"velocity"} and np.ptp([(p["lo"], p["hi"]) for p in first], axis=0).max() < 1e-4 * first[0]["hi"], first
+    assert all(0 <= x["grid"]["table_spare"] < 4 for x in d), [x["grid"]["table_spare"] for x in d]
+
+
+def t_views():
+    """The four views over the picture: exactly one shown, whatever switched it (its button, the menu and its keys, Ctrl+G,
+    the figure grid's Fill), the map as it was behind the others; its page opened the first time only; one that cannot be
+    shown greyed with the reason; in a narrow window the title below, the four buttons whole."""
+    look = {"dump": True}
+    d = steps({"tab": 5}, {"window": [1500, 900]}, {"drag": [2, 2, 12, 12], **look}, {"menu": True}, {"press": "view_grid", **look},
+              {"subtab": "overlays"}, {"key": "Ctrl+G", **look}, {"key": "Ctrl+G", **look}, {"press": "view_nested", **look},
+              {"key": "Ctrl+4"}, {"wait3d": 60000, **look}, {"menu": True}, {"press": "view_map", **look}, {"subtab": "display"},
+              {"key": "Ctrl+2", **look}, {"key": "Ctrl+1"}, {"press": "grid_fill_f", **look}, {"key": "Ctrl+1", **look},
+              {"window": [900, 700]}, look, {"select": str(CUSTOM / "plane")}, {"press": "view_3d", **look}, {"menu": True})
+    seen, menus = [x for x in d if "outputs" in x], [x for x in d if "menu" in x]
+    assert [(x["line"]["view"], x["page"]) for x in seen] == [
+        ("map", "display"), ("grid", "compare"), ("map", "overlays"), ("grid", "overlays"), ("nested", "zoom"), ("3d", "3d"), ("map", "3d"),
+        ("nested", "display"), ("grid", "display"), ("map", "display"), ("map", "display"), ("map", "display")], [(x["line"]["view"], x["page"]) for x in seen]
+    assert [(x.get("grid", {}).get("shown", False), x["view3d"]["shown"]) for x in seen[:6]] == [
+        (False, False), (True, False), (False, False), (True, False), (True, False), (False, True)]
+    maps = [x for x in seen[:10] if x["line"]["view"] == "map"]
+    assert len({json.dumps([x["view"], x["line"]["steps"], x["line"]["at"]]) for x in maps}) == 1 and maps[0]["line"]["at"] == 1, [x["line"] for x in maps]
+    assert all(x["line"]["steps"] == (maps[0]["line"]["steps"] if x["line"]["view"] in ("map", "grid") else []) for x in seen[:9]), [x["line"] for x in seen]
+    assert [m["marked"] for m in menus] == [["Map"], ["3D"], ["Map"]] and "3D" in menus[0]["menu"] and "3D" not in menus[2]["menu"], menus
+    wide, narrow, flat = (x["line"] for x in seen[-3:])
+    assert wide["one_row"] and not narrow["one_row"] and narrow["height"] > wide["height"] and narrow["least"] < 480, (wide, narrow)
+    assert wide["greyed"] == {} and list(flat["greyed"]) == ["3d"], flat["greyed"]
+    bare = TMP / "bare"
+    bare.mkdir(exist_ok=True)
+    none = steps({"tab": 5}, {"press": "view_grid", **look}, dirs=(), root=bare)[-1]["line"]
+    assert none["view"] == "map" and list(none["greyed"]) == ["nested", "grid", "3d"] and not none["steps"], none
+    words.say("the four views", [": ".join(filter(None, v)) for v in wide["views"]])
+    words.say("views that cannot be shown", [f"a 2D run · {k}: {t}" for k, t in flat["greyed"].items()] + [f"no grids · {k}: {t}" for k, t in none["greyed"].items()])
+    words.say("the title of each view", [re.sub("<[^>]*>", "", x["title"]) for x in (seen[0], seen[4], seen[1], seen[5])])
+
+
+def t_steps():
+    """A magnified zoom's steps over the map: a drag adds one after the step shown, whose followers go, the wheel changes the
+    last, a double click goes back one, a step is gone to by its button; more than fit behind "…"; another slice axis
+    clears them. The Zoom page: Evaluate only of a part of the slice, a size of any number, its arrows halving and doubling."""
+    d, look = TMP / "wide", {"dump": True}
+    grid(d / "output.den", 64, rng=np.random.default_rng(4))
+    (d / "output.gui.json").write_text(json.dumps({"estimator": "dtfe", "box_mpc": [0, 64] * 3, "periodic": True}))
+    deeper = [{"drag": [32 - w, 32 - w, 32 + w, 32 + w], **look} for w in (16, 10, 8, 6, 4)]
+    x = [y for y in steps({"tab": 5}, {"window": [1500, 900]}, {"select": str(d / "output"), **look}, *deeper, {"press": "step_2", **look},
+                          {"double_click": True, **look}, {"press": "step_5", **look}, {"zoom_view": 0.8, **look}, {"press": "step_3", **look},
+                          {"drag": [4, 4, 24, 24], **look}, {"press": "step_0", **look}, {"drag": [20, 20, 60, 60], **look},
+                          {"drag": [30, 30, 50, 50]}, {"zoom_view": 0.001, **look}, {"zoom_view": 2, **look}, {"set": {"index": 3}, **look}, {"set": {"axis": 1}, **look}, dirs=(d,))
+         if "outputs" in y]
+    at = [(y["line"]["steps"][1:], y["line"]["at"]) for y in x]
+    five = ["×2.0", "×3.2", "×4.0", "×5.3", "×8.0"]
+    assert at[:6] == [(five[:k], k) for k in range(6)], at[:6]
+    assert at[6:9] == [(five, 2), (five, 1), (five, 5)], at[6:9]
+    assert at[9] == (five[:4] + ["×6.4"], 5) and at[10] == (at[9][0], 3), at[9:11]
+    assert at[11:14] == [(five[:3] + ["×3.2"], 4), (five[:3] + ["×3.2"], 0), (["×1.6"], 1)], at[11:14]
+    assert at[14:] == [(["×1.6"], 0), (["×2.0"], 1), (["×2.0"], 1), ([], 0)], at[14:]
+    size = [y["view"][2] - y["view"][0] for y in x]
+    assert np.allclose(size[:6], [1, 1 / 2, 20 / 64, 1 / 4, 12 / 64, 1 / 8]) and size[6] == size[2] and size[7] == size[1] and size[8] == size[5], size
+    assert x[4]["line"]["line"] == ["Whole slice", "…", "×4.0", "×5.3"] and x[4]["line"]["menu"] == ["×2.0", "×3.2"], x[4]["line"]
+    assert x[3]["line"]["line"] == ["Whole slice", *five[:3]] and x[3]["line"]["menu"] == [], x[3]["line"]
+    assert x[0]["line"]["line"] == [] and x[0]["zoom"]["evaluate"] == "Zoom in first" and x[1]["zoom"]["evaluate"] == "", (x[0]["zoom"], x[1]["zoom"])
+    words.say("where a step lies", x[1]["line"]["tips"][1])
+    press = lambda k: {"step": {"zoom_res": k}, **look}
+    box = steps({"tab": 5, **look}, press(1), press(-1), press(-1), {"set": {"zoom_res": 1000}, **look}, press(1), press(-1), {"set": {"zoom_res": 1000}},
+                press(-1), press(-9))
+    size = [y["zoom"]["res"] for y in box if "outputs" in y]
+    assert size == [4096, 4096, 2048, 1024, 1000, 1024, 512, 512, 64], size
 
 
 def t_grid_nested():
@@ -1469,7 +1863,7 @@ def t_grid_nested():
 
     import explore  # noqa: F401  (explore_grid imports explore back)
     import explore_grid as EG
-    first = steps({"tab": 5}, {"set": {"grid_layout": "2x2"}}, {"set": {"grid_zoom": True}, "dump": True})[-1]["grid"]
+    first = steps({"tab": 5}, {"set": {"nested_layout": "2x2"}}, {"set": {"view": "nested"}, "dump": True})[-1]["grid"]
     assert first["shown"] and first["zoom"] and not first["merge_enabled"], first["state"]
     T, gap = first["size"][2], first["size"][3]
     order = EG.zoom_order(2, 2)
@@ -1497,16 +1891,16 @@ def t_grid_nested():
     bundle = TMP / "nested_bundle"
     shutil.rmtree(bundle, ignore_errors=True)
     bundle.mkdir()
-    d = steps({"tab": 5}, {"set": {"grid_layout": "2x2"}}, {"set": {"grid_zoom": True}},
+    d = steps({"tab": 5}, {"set": {"nested_layout": "2x2"}}, {"set": {"view": "nested"}},
               {"drag": [0, 0, T / 2, T / 2], "dump": True},                     # step 0's top-left quarter: step 1
               {"drag": [5, T + gap + 5, 30, T + gap + 30], "dump": True},       # on the last panel: nothing after it
               {"set": {"field": "velocity"}, "dump": True},                     # the panels of the map follow it
               {"set": {"index": 3}, "dump": True},
               {"save_bundle": {"dir": str(bundle)}}, {"save": {"path": str(TMP / "nested.png")}},
               {"press": "grid_zoom_reset", "dump": True},
-              {"set": {"grid_zoom_kind": "exact"}, "dump": True},
-              {"set": {"grid_zoom_kind": "point"}, "dump": True},
-              {"set": {"grid_zoom": False}, "dump": True})
+              {"set": {"zoom_kind_exact": True}}, {"press": "zoom_run", "dump": True},
+              {"set": {"zoom_kind_point": True}}, {"press": "zoom_run", "dump": True},
+              {"set": {"view": "grid"}, "dump": True})
     dumps = [x for x in d if "outputs" in x]
     drag, last, vel, idx, reset, exact, point, off = dumps
     rel = EG.zoom_square(0.0, 0.5, 0.5, 1.0)
@@ -1521,6 +1915,8 @@ def t_grid_nested():
     pairs = fig["zoom"]["pairs"]
     assert [(a, b, side) for a, b, _sq, side in pairs] == [(0, 1, "right"), (1, 3, "below"), (3, 2, "left")], pairs
     assert np.allclose(pairs[0][2], rel), pairs[0]
+    # (axes in cells count the whole slice's: 0 at its edge)
+    assert all((p["n"], p["corner"], p["length"]) == (N, [0, 0], [BOX, BOX]) for p in fig["panels"]), fig["panels"]
     saved = next(e for e in d if "saved" in e)
     assert saved["saved"] and (TMP / "nested.png").stat().st_size > 1000, saved
     assert reset["grid"]["zoom_rel"] == {}, reset["grid"]["zoom_rel"]
@@ -1532,22 +1928,237 @@ def t_grid_nested():
     assert ge["zoom_queue"] == 0 and ge["zoom_running"] is None, ge
     gp = point["grid"]
     words.say("nested zoom: labels, a drag on the last panel, why no exact cells and no point values", [
-        *drag["grid"]["labels"], last["grid"]["state"], ge["zoom_text"], gp["zoom_text"]])
+        *drag["grid"]["labels"], last["grid"]["zoom_text"], ge["zoom_text"], gp["zoom_text"]])
     assert [gp["panels"][c]["n0"] for c in order[1:]] == [1024] * 3, [p["n0"] for p in gp["panels"]]   # sampled
     assert off["grid"]["shown"] and not off["grid"]["zoom"] and "links" not in off["grid"], off["grid"].keys()
-    # its panels share one range, that of the bar, whatever 'One colour range per field' says, which comes back after
-    d = steps({"tab": 5}, {"set": {"range_mode": "slice", "grid_layout": "2x2", "grid_shared": False}}, {"set": {"grid_zoom": True}, "dump": True},
-              {"set": {"grid_zoom": False}, "dump": True})
+    # its panels share one range, that of the bar, whatever 'Colour range' says, which comes back after
+    d = steps({"tab": 5}, {"set": {"range_mode": "slice", "nested_layout": "2x2", "grid_range_panel": True}}, {"set": {"view": "nested"}, "dump": True},
+              {"set": {"view": "grid"}, "dump": True})
     zoomed, off = (x["grid"] for x in d if "outputs" in x)
     assert {(p["lo"], p["hi"]) for p in zoomed["panels"]} == {tuple(zoomed["bar"][:2])}, (zoomed["bar"], [(p["lo"], p["hi"]) for p in zoomed["panels"]])
     assert zoomed["shared"] and not off["shared"], (zoomed["shared"], off["shared"])
-    # unticked: the panels chosen before it was ticked come back
-    d = steps({"tab": 5}, {"set": {"grid_layout": "2x2"}}, {"press": "grid_fill_f"}, {"set": {"grid_toggle": True}, "dump": True},
-              {"set": {"grid_zoom": True}, "dump": True}, {"set": {"grid_zoom": False}, "dump": True})
+    # the figure grid keeps its own layout and panels beside it
+    d = steps({"tab": 5}, {"set": {"grid_layout": "2x2", "nested_layout": "1x3"}}, {"press": "grid_fill_f"}, {"set": {"view": "grid"}, "dump": True},
+              {"set": {"view": "nested"}, "dump": True}, {"set": {"view": "grid"}, "dump": True})
     mine, zoomed, back = (x["grid"] for x in d if "outputs" in x)
     assert len({r[3] for r in mine["rows"]}) == 4 and len({r[3] for r in zoomed["rows"]}) == 1, (mine["rows"], zoomed["rows"])
+    assert (len(mine["panels"]), len(zoomed["panels"]), mine["layout"], zoomed["nested_layout"]) == (4, 3, "2x2", "1x3"), (mine, zoomed)
     assert back["rows"] == mine["rows"] and [p["field"] for p in back["panels"]] == [p["field"] for p in mine["panels"]], back
     return f"tile {T}, gap {gap}; steps {want({1: rel})[1]}"
+
+
+def runs_of_three():
+    """Three simulations: two of one box, the second on a finer grid at redshifts of its own, the third of a larger box."""
+    root, g = TMP / "three", {}
+    rng = np.random.default_rng(23)
+    for sim, box, n, snaps, prefixes in (("TNG50-3-Dark", BOX, N, ((3, 2.0), (4, 1.0)), ("ps_output", "ps_coarse")),
+                                         ("TNG50-4-Dark", BOX, 24, ((7, 2.2), (9, 0.9)), ("ps_output",)),
+                                         ("TNG100-3-Dark", 50.0, N, ((4, 1.0),), ("ps_output",))):
+        for snap, z in snaps:
+            d = root / sim / f"snapdir_{snap:03d}"
+            if not d.exists():
+                snapshot(d / f"combined_{snap:03d}.hdf5", box * 1000, z=z)
+            for prefix in prefixes:
+                m = NC if prefix == "ps_coarse" else n
+                for sfx, nc in (("a_den", 1), ("a_vel", 3), ("a_streams", 1)):
+                    g[(sim, snap, prefix, sfx)] = grid(d / f"{prefix}.{sfx}", m, nc, rng=rng, kind="streams" if "streams" in sfx else "smooth")
+    return root, g
+
+
+def panel_values(folder, k):
+    """Panel k of a grid's saved bundle: its values, rows along the first axis, its entry in figure.json."""
+    p = json.loads((folder / "figure.json").read_text())["panels"][k]
+    return np.load(folder / p["values"]).T, p
+
+
+def t_grid_part():
+    """A figure grid opened from a magnified map shows that part of the slice in every panel: the same place in Mpc on
+    another grid and in another simulation of the box, the same fractions of another box, in the colours of the whole
+    slice, with its contour lines; the steps over the picture; a saved figure's data and axes; the map as it was."""
+    root, g = runs_of_three()
+    at = lambda sim, snap, prefix="ps_output": str(root / sim / f"snapdir_{snap:03d}" / prefix)
+    a, look = "TNG50-3-Dark", {"dump": True}
+    out = {k: TMP / f"part_{k}" for k in ("grid", "whole", "map")}
+    for f in out.values():
+        shutil.rmtree(f, ignore_errors=True)
+        f.mkdir()
+    bundle = lambda k: {"save_bundle": {"dir": str(out[k]), "options": {}}}
+    said = steps({"tab": 5}, {"select": at(a, 4)}, {"set": {"range_mode": "slice", "index": 5, "contours": True, "detail": 3}},
+                          {"drag": [3, 2, 11, 8], **look}, bundle("map"), {"set": {"grid_layout": "2x2"}}, {"press": "grid_fill_z"},
+                          {"set": {"grid_range_panel": True, "grid_0_0": "TNG50-4-Dark", "grid_2_0": "TNG100-3-Dark"}},
+                          {"set": {"grid_3_0": a}}, {"set": {"grid_3_1": 1, "grid_3_2": 1}, **look}, bundle("grid"), {"save_info": True},
+                          {"press": "step_0", **look}, bundle("whole"), {"save_info": True}, {"key": "Ctrl+[", **look}, {"key": "Ctrl+]", **look},
+                          {"key": "Ctrl+Shift+O", **look}, {"press": "step_1"}, {"set": {"axis": 1}, **look}, {"set": {"axis": 0}, **look},
+                          {"set": {"view": "map"}, **look}, dirs=(), root=root)
+    d = [x for x in said if "outputs" in x]
+    mine, part, whole, back, forth, out_of, axis, again, last = d
+    stems = [x["stem"] for x in said if "stem" in x]                   # (hundredths of the box: panels of two boxes)
+    assert "_zoom-y18.75to68.75-z43.75to93.75pct" in stems[0] and stems[0].replace("_zoom-y18.75to68.75-z43.75to93.75pct", "") == stems[1], stems
+    step = [x["line"]["steps"] for x in d]
+    assert step[:6] == [["Whole slice", "×2.0"]] * 6 and step[6:] == [[]] * 3, step
+    assert [x["line"]["at"] for x in d[:6]] == [1, 1, 0, 0, 1, 0], [x["line"]["at"] for x in d]
+    p = part["grid"]["panels"]
+    assert [q["root"] for q in p] == [at("TNG50-4-Dark", 9), at(a, 4), at("TNG100-3-Dark", 4), at(a, 4, "ps_coarse")], [q["root"] for q in p]
+    f = np.array([3, 11, 7, 15]) / 16                                  # (its columns, and its rows counted from the bottom)
+    assert all(np.allclose(q["region"], f, rtol=0, atol=1e-12) for q in p), [q["region"] for q in p]
+    size, high = part["grid"]["size"], part["grid"]["tile_h"]
+    assert high == size[2] and size[1] == 2 * high + size[3], (size, high)
+    for k, (sim, snap, prefix, box) in enumerate(((("TNG50-4-Dark", 9, "ps_output", BOX)), (a, 4, "ps_output", BOX),
+                                                  ("TNG100-3-Dark", 4, "ps_output", 50.0), (a, 4, "ps_coarse", BOX))):
+        cube = g[(sim, snap, prefix, "a_den")]
+        n = cube.shape[0]
+        plane = cube[int(5.5 / 16 * BOX / box * n)].astype(float)
+        v, saved = panel_values(out["grid"], k)
+        # each value the cell's of the panel's own grid there
+        i, j = (np.floor((lo + (np.arange(m) + 0.5) / m * (hi - lo)) * n).astype(int) for m, lo, hi in ((v.shape[0], *f[:2]), (v.shape[1], *f[2:])))
+        np.testing.assert_array_equal(v, plane[np.ix_(i, j)])
+        assert v.shape[0] == v.shape[1] >= 8 * n / 16 and v.shape == (p[k]["n0"], p[k]["n1"]), v.shape
+        assert np.allclose(saved["ext"], f * box), saved["ext"]
+        assert (saved["n"], saved["corner"], saved["length"]) == (n, [0, 0], [box, box]), saved["length"]
+        lo, hi = np.log10(plane[plane > 0].min()), np.log10(plane.max())   # (its own range: the whole slice's)
+        assert np.allclose((p[k]["lo"], p[k]["hi"]), (lo, hi), rtol=0, atol=1e-6), (p[k], lo, hi)
+        assert whole["grid"]["panels"][k]["lo"] == p[k]["lo"] and whole["grid"]["panels"][k]["n0"] == n, whole["grid"]["panels"][k]
+        assert "region" not in whole["grid"]["panels"][k]
+    assert p[1]["cells"] == [3, 11, 7, 15] and "cells" not in p[0], (p[1], p[0])
+    m = mine["map"]
+    assert part["grid"]["centres"][1] == m["rgb"][3 * (5 * 16 + 7):][:3], part["grid"]["centres"]
+    # the contour lines: the magnified map's inside the part, cut at its edge
+    def points(folder, k):
+        ext = f * BOX
+        c = json.loads((folder / "figure.json").read_text())["panels"][k]["overlay"]["contours"]
+        xy = np.array([q for lv in c for ln in lv["lines"] for q in ln])
+        assert k == 0 or ((xy >= ext[[0, 2]] - 1e-9) & (xy <= ext[[1, 3]] + 1e-9)).all(), (xy.min(0), xy.max(0), ext)
+        inside = ((xy > ext[[0, 2]] + 1e-6) & (xy < ext[[1, 3]] - 1e-6)).all(1)
+        return {tuple(q) for q in np.round(xy[inside], 6)}
+    on_map, on_grid = points(out["map"], 0), points(out["grid"], 1)
+    assert len(on_map) > 20 and on_map == on_grid, (len(on_map), len(on_grid), len(on_map & on_grid))
+    keys = ("size", "tile_h", "panels", "centres")
+    assert [forth["grid"][k] for k in keys] == [part["grid"][k] for k in keys] and all(back["grid"][k] == out_of["grid"][k] == whole["grid"][k] for k in keys)
+    assert axis["grid"]["shown"] and all("region" not in q for q in axis["grid"]["panels"] + again["grid"]["panels"])      # (another slice)
+    assert last["view"] == [0, 0, 1, 1]
+    # opened by a fill, closed by its button: the map at the step it was, whichever the grid showed
+    d = [x for x in steps({"tab": 5}, {"select": at(a, 4)}, {"drag": [3, 2, 11, 8]}, {"drag": [4, 3, 9, 7], **look}, {"press": "step_1", **look},
+                          {"press": "grid_fill_z", **look}, {"press": "step_2", **look}, {"press": "view_map", **look}, {"set": {"view": "grid"}}, {"refresh": True, **look},
+                          {"set": {"view": "nested"}, **look}, {"refresh": True, **look}, dirs=(), root=root) if "outputs" in x]
+    assert [x["line"]["at"] for x in d[:6]] == [2, 1, 1, 2, 1, 1] and d[4]["view"] == d[1]["view"], [x["line"] for x in d]
+    assert [x["line"]["view"] for x in d[5:]] == ["grid", "nested", "nested"], [x["line"] for x in d[5:]]      # (the list read again: still there)
+    for a_, b_ in ((d[2], d[5]), (d[6], d[7])):
+        assert [a_["grid"][k] for k in keys] == [b_["grid"][k] for k in keys], (a_["grid"], b_["grid"])
+    u0, v0, u1, v1 = np.array(d[0]["view"]) * 16                       # (whole cells round the part magnified further)
+    want = [np.floor(u0), np.ceil(u1), 16 - np.ceil(v1), 16 - np.floor(v0)]
+    assert d[2]["grid"]["panels"][0]["cells"] == [3, 11, 7, 15] and d[3]["grid"]["panels"][0]["cells"] == want != [3, 11, 7, 15], (d[3]["grid"]["panels"], want)
+    return f"{size[2]} × {high} pixels each, {len(on_map)} points of the lines equal"
+
+
+def t_grid_follow():
+    """The map's field, component, output or slice changed while the figure grid is shown: the panels that showed the old
+    one show the new one, each with what else it showed; none did: the first one; the others stay. Two panels made alike
+    by it do not stay together."""
+    root, _g = runs_of_three()
+    a, b, c = "TNG50-3-Dark", "TNG50-4-Dark", "TNG100-3-Dark"
+    at = lambda sim, snap, prefix="ps_output": str(root / sim / f"snapdir_{snap:03d}" / prefix)
+
+    def shown(*st, layout="1x2"):
+        d = steps({"tab": 5}, {"select": at(a, 4)}, {"set": {"grid_layout": layout}}, *(dict(x, dump=True) for x in st), dirs=(), root=root)
+        d = [x for x in d if "outputs" in x]
+        assert all(x["grid"]["shown"] and x["line"]["view"] == "grid" for x in d), [x["line"]["view"] for x in d]
+        name = {at(s, k, p): (s, k, p) for s, k, p in ((a, 3, "ps_output"), (a, 4, "ps_output"), (a, 3, "ps_coarse"), (a, 4, "ps_coarse"),
+                                                       (b, 7, "ps_output"), (b, 9, "ps_output"), (c, 4, "ps_output"))}
+        return [[(*name[q["root"]], q["field"] + ("" if q["component"] == "value" else "." + q["component"])) for q in x["grid"]["panels"]] for x in d]
+    out = "ps_output"
+    # across redshifts: a field goes to both, a redshift to the map's own, which goes on alone; another simulation to
+    # both, each at the nearest redshift there
+    fill, vel, comp, z3, z4, sim, box = shown({"press": "grid_fill_z"}, {"set": {"field": "velocity"}}, {"set": {"component": "y"}},
+                                              {"set": {"snap": 0}}, {"set": {"snap": 1}}, {"set": {"sim": b}}, {"set": {"sim": c}})
+    assert fill == [(a, 3, out, "density"), (a, 4, out, "density")], fill
+    assert vel == [(a, 3, out, "velocity.norm"), (a, 4, out, "velocity.norm")] and comp == [(a, 3, out, "velocity.y"), (a, 4, out, "velocity.y")], (vel, comp)
+    assert z3 == [comp[0], comp[0]] and z4 == comp, (z3, z4)
+    assert sim == [(b, 7, out, "velocity.y"), (b, 9, out, "velocity.y")] and box == [(c, 4, out, "velocity.y")] * 2, (sim, box)
+    # across fields: the map's field to its panel alone, a redshift to all
+    fill, vel, back, z3 = shown({"press": "grid_fill_f"}, {"set": {"field": "velocity"}}, {"set": {"field": "density"}}, {"set": {"snap": 0}}, layout="1x3")
+    fields = [q[3] for q in fill]
+    assert len(set(fields)) == 3 and "velocity.norm" in fields[1:] and [q[3] for q in vel] == ["velocity.norm", *fields[1:]] and back == fill, (fill, vel, back)
+    assert z3 == [(a, 3, *q[2:]) for q in fill], z3
+    # across outputs: another type to the panel of the old one; a redshift to both, each of its own type
+    fill, z3, kind = shown({"press": "grid_fill_t"}, {"set": {"snap": 0}}, {"set": {"prefix": "ps_coarse"}})
+    assert fill == [(a, 4, out, "density"), (a, 4, "ps_coarse", "density")] and z3 == [(a, 3, *q[2:]) for q in fill], (fill, z3)
+    assert kind == [z3[1], z3[1]], kind
+    # no panel of the map's: the first takes it; a panel chosen in the table stays
+    none, more = shown({"press": "grid_fill_z"}, {"set": {"grid_0_3": "velocity", "grid_1_3": "velocity"}}, {"set": {"field": "streams"}},
+                       {"set": {"field": "density"}})[2:]
+    assert none == [(a, 4, out, "streams"), (a, 4, out, "velocity.norm")] and more == [(a, 4, out, "density"), none[1]], (none, more)
+
+
+def t_grid_panels():
+    """The figure grid's panels: a small colour bar in each where their fields or ranges differ, one under them where they
+    are one; the place, cell and value under the mouse in the panel it points at, in the nested zoom too; the Colour range
+    row, whose choice is kept with the view."""
+    look, a = {"dump": True}, G[(4, "ps_output", "a_den")].astype(float)
+    cell, bars = BOX / N, lambda x: x["grid"]["bars"]
+    d = [x for x in steps({"tab": 5}, {"set": {"index": 5, "grid_layout": "2x2"}}, {"press": "grid_fill_f", **look}, {"hover": [1, 1], **look},
+                          {"set": {"grid_layout": "1x2"}}, {"press": "grid_fill_z", **look}, {"set": {"grid_range_panel": True}, **look},
+                          {"hover": [300, 40], **look}, {"set": {"field": "velocity"}, **look}, {"set": {"field": "density", "grid_merge": True}, **look},
+                          {"set": {"grid_merge": False}, **look}, {"hover": [258, 40], **look}, {"set": {"nested_layout": "1x2", "view": "nested"}, **look},
+                          {"hover": [400, 40], **look}, {"set": {"grid_1_3": "velocity"}, **look}, {"set": {"view": "map"}, **look}) if "outputs" in x]
+    fields, over, one, own, right, vel, merged, apart, between, nested, in_nested, mixed, after = d
+    assert fields["grid"]["bar"] is None and [b[:3] for b in bars(fields)] == [[p["lo"], p["hi"], p["log"]] for p in fields["grid"]["panels"]], bars(fields)
+    assert one["grid"]["bar"] and bars(one) == [None, None] and one["grid"]["shared"], bars(one)
+    assert own["grid"]["bar"] is None and None not in bars(own) and bars(own)[0][:2] != bars(own)[1][:2] and not own["grid"]["shared"], bars(own)
+    assert merged["grid"]["bar"] and merged["grid"]["shared"] and bars(merged) == [None, None], merged["grid"]
+    assert not apart["grid"]["shared"] and None not in bars(apart) and nested["grid"]["bar"] and None not in bars(mixed), (apart["grid"], bars(mixed))
+
+    # under the mouse, also once the panel shows another field
+    def said(text, want_cell, value):
+        x, y, *ijk, v = numbers(text)
+        assert ijk == want_cell and abs(v - value) < 1e-4 * abs(value), (text, want_cell, value)
+        assert np.allclose((x, y), ((ijk[1] + 0.5) * cell, (ijk[2] + 0.5) * cell), rtol=0, atol=1e-3), text
+    said(over["readout"], [5, 0, N - 1], a[5, 0, N - 1])
+    T, gap = right["grid"]["size"][2:]
+    i, j = (300 - T - gap) * N // T, N - 1 - 40 * N // T
+    said(right["readout"], [5, i, j], a[5, i, j])
+    said(vel["readout"], [5, i, j], np.linalg.norm(G[(4, "ps_output", "a_vel")][5, i, j].astype(float)) * np.sqrt(1 / 2.5))   # (km/s)
+    assert between["readout"].strip() == "", between["readout"]                 # (between two panels)
+    T, gap = in_nested["grid"]["size"][2:]
+    r = in_nested["grid"]["panels"][1]["cells"]
+    i, j = r[0] + (400 - T - gap) * (r[1] - r[0]) // T, r[3] - 1 - 40 * (r[3] - r[2]) // T
+    said(in_nested["readout"], [5, i, j], a[5, i, j])
+    words.say("figure grid: under the mouse", [over["readout"], right["readout"], in_nested["readout"]])
+    words.say("figure grid: the panels' colour bars", [str(b[3]) for b in bars(fields)])
+    # kept with the view
+    st = steps({"tab": 5}, {"set": {"grid_range_panel": True}}, {"state": True})[-1]["state"]
+    assert st["grid"]["shared"] is False, st["grid"]
+    again = steps({"tab": 5}, {"restore": st, "dump": True}, {"restore": {**st, "grid": {**st["grid"], "shared": True}}, "dump": True})
+    assert [x["grid"]["shared"] for x in again if "outputs" in x] == [False, True], again
+
+
+def t_grid_greyed():
+    """What the figure grid and the nested zoom do not draw is greyed with the reason while they are shown, its rows where
+    they were; back on the map all as before."""
+    everything = {"contours": True, "voids": True, "void_sigma": 3.2, "crit": True, "flow_mode": "stream", "field": "velocity", "vectors": True,
+                  "thickness": 2, "grid_range_panel": True, "grid_layout": "1x2", "nested_layout": "1x2"}
+    look = {"widgets": True}
+    d = [outline(x["controls"]) for x in steps(
+        {"tab": 5}, {"set": everything}, {"press": "grid_fill_z"}, {"set": {"view": "map"}}, look, {"set": {"view": "grid"}}, look,
+        {"set": {"view": "map", "compare": COARSE}}, look, {"set": {"view": "grid"}}, look, {"set": {"view": "nested"}}, look,
+        {"set": {"zoom_kind_point": True}}, look, {"set": {"zoom_kind_view": True}}, {"set": {"view": "grid", "grid_merge": True}}, look,
+        {"set": {"view": "map", "grid_merge": False}}, look, {"set": {"compare": ""}}, look) if "controls" in x]
+    rows = [{} for _ in d]
+    for x, r in zip(d, rows):
+        for k, line in enumerate(x):
+            if ("(grey)" in line or "- this zoom" in line) and "(hidden)" not in line:
+                tip = x[k + 1].strip() if k + 1 < len(x) else ""
+                r[line.strip()] = tip if tip.startswith("tip:") else ""
+    alone, only, before, grid_, nested, points, merged, after, last = rows
+    assert before == after and alone == last, (set(before.items()) ^ set(after.items()), set(alone.items()) ^ set(last.items()))
+    for what, r, there in (("the figure grid", grid_, before), ("its panels merged", merged, grid_), ("the nested zoom", nested, before),
+                           ("the nested zoom's point values", points, nested)):
+        words.say(f"greyed in {what}", [f"{k} · {t}" for k, t in r.items() if there.get(k) != t])
+    # (a row's name has no colon, on every page)
+    colons = {k.strip() for x in d for k in x if k.replace("(grey)", "").rstrip().endswith(":")}
+    assert not colons, colons
+    # nothing hidden or added by it
+    there = [[k.replace("(grey)", "").rstrip() for k in x if not k.strip().startswith(("tip:", "page "))] for x in d]
+    assert there[0] == there[1] and len(only) > len(alone), sorted(set(there[0]) ^ set(there[1]))
 
 
 def t_grid_voids():
@@ -1564,7 +2175,7 @@ def t_grid_voids():
     c = res["_centres"][k0]
     idx = int(np.floor(c[0] / (50.0 / 32))) % 32
     d = steps({"tab": 5}, {"select": str(root)}, {"set": {"voids": True, "void_sigma": sig, "index": idx}},
-              {"set": {"grid_layout": "1x2"}}, {"set": {"grid_zoom": True}, "dump": True},
+              {"set": {"nested_layout": "1x2"}}, {"set": {"view": "nested"}, "dump": True},
               dirs=(CUSTOM, root.parent))[-1]
     g = d["grid"]
     assert g["shown"] and g["void_outlines"] > 0, (g["state"], g.get("void_outlines"))
@@ -1868,7 +2479,7 @@ def t_state():
     old = dict({k: v for k, v in st.items() if k != "ranges"}, fixed=True, vmin="0.5", vmax="2")
     o = steps({"tab": 5}, {"restore": old, "dump": True})[-1]
     assert (o["map"]["lo"], o["map"]["hi"], o["range"]["mode"]) == (m["lo"], m["hi"], "fixed"), (o["map"], o["range"])
-    # the Map page's settings, a comparison with its output, colours and log for each field; the field's own look otherwise
+    # the Display page's settings, a comparison with its output, colours and log for each field; the field's own look otherwise
     st2 = steps({"tab": 5}, {"set": {"clip": 1.5, "smooth": 3.0, "smooth3d": True, "vectors": False, "range_mode": "slice", "cmap": "inferno"}},
                 {"set": {"field": "velocity", "vectors": True, "log": True}}, {"set": {"component": "x", "cmap": "cividis"}},
                 {"set": {"compare_mode": "ratio", "compare": COARSE}}, {"state": True})[-1]["state"]
@@ -1882,7 +2493,7 @@ def t_state():
     assert now[0]["compared"] and [(x["field"], x["component"], x["cmap"], x["log"]) for x in now[1:]] == \
         [("velocity", "x", "cividis", False), ("velocity", "norm", "viridis", True), ("density", "value", "inferno", True),
          ("streams", "value", "viridis", False)], [(x["field"], x["component"], x["cmap"], x["log"]) for x in now]
-    assert "arrows" in now[2] and "arrows" not in now[3] and not any(x["cube_range"] for x in now), [x.keys() for x in now]
+    assert "arrows" in now[2] and now[3]["arrows"]["of"] == "velocity" and not any(x["cube_range"] for x in now), [x.keys() for x in now]
     # another output remembered: it is shown; one no longer listed: the settings kept for every output only
     b = steps({"tab": 5}, {"restore": dict(st, root=COARSE), "dump": True})[-1]
     assert b["restored"] and b["output"] == COARSE and b["map"]["axis"] == 1, (b["output"], b["map"]["axis"])
@@ -1910,7 +2521,7 @@ def t_state():
     here = str(disk / Path(FINE).relative_to(ROOT))
     left = steps({"tab": 5}, {"select": here}, {"set": {"axis": 1, "index": 5, "thickness": 3, "contours": True, "void_sigma": 3.3}},
                  {"set": {"compare": str(disk / Path(COARSE).relative_to(ROOT))}}, {"state": True}, dirs=(), root=disk)[-1]["state"]
-    assert (left["root"], left["index"], left["thickness"]) == (here, 5, 3) and left["compare"], left
+    assert (left["root"], left["index"], left["thickness"]) == (here, 5, 2) and left["compare"], left     # (3 cells, in the coarser run's)
     files = [str(f) for f in disk.rglob("ps_*") if f.is_file()]
     disk.rename(off)
     flag = TMP / "disk_flag"
@@ -1923,9 +2534,13 @@ def t_state():
     t = threading.Thread(target=mount, daemon=True)
     t.start()
     d = steps({"tab": 5}, {"restore": left}, {"dump": True}, {"state": True}, {"remove": [str(flag)]}, {"sleep": 1500}, {"tab": 0}, {"tab": 5},
-              {"dump": True}, {"state": True}, *([] if sys.platform == "win32" else [{"remove": files}, {"rescan": True}, {"state": True}]),
+              {"dump": True}, {"state": True}, *([] if sys.platform == "win32" else [
+                  {"set": {"view": "3d"}}, {"wait3d": True}, {"subtab": "display"}, {"remove": files}, {"rescan": True, "dump": True}]),
               dirs=(), root=disk)
-    away, there = [x for x in d if "outputs" in x]
+    away, there, *gone = [x for x in d if "outputs" in x]
+    for x in gone:                         # (3D gives way to the empty map: none of the four can be pressed then)
+        assert (x["outputs"], x["line"]["view"], x["view3d"]["shown"], x["map"]) == (0, "map", False, None), (x["line"], x["map"])
+        assert x["snapshot_menu"] == x["output_menu"] == [] and not x["can"]["save"], (x["snapshot_menu"], x["output_menu"], x["can"])
     assert away["outputs"] == 0 and away["map"] is None and there["outputs"] > 0, (away["outputs"], there["outputs"])
     assert there["output"] == here and there["map"]["index"] == 5 and there["map"]["compared"], (there["output"], there["map"])
     for x in (x["state"] for x in d if "state" in x):
@@ -1959,15 +2574,19 @@ def t_ahead():
         assert (a["map"]["lo"], a["map"]["hi"]) == (b["map"]["lo"], b["map"]["hi"]), (a["map"]["field"], a["map"], b["map"])
     # a slab and the arrows switched on over a plane made ahead: not the thin map kept without them
     st = [{"tab": 5}, {"set": {"field": "velocity", "axis": 2, "index": 3}}, {"sleep": 1500}, {"set": {"index": 4}}]
-    for change in ({"thickness": 5}, {"index": 5}, {"thickness": 1}, {"vectors": True}, {"index": 6}):
+    for change in ({"thickness": 5}, {"index": 5}, {"thickness": 1}, {"vectors": True}, {"index": 6}, {"field": "density"}, {"index": 7}):
         st += [{"set": change, "dump": True}, {"sleep": 600}]
     slabs = [[x["map"] for x in steps(*st, env={**env, **e}) if "map" in x] for e in ({}, {"LAMINA_NO_GRID_AHEAD": "1"})]
-    assert [m["thickness"] for m in slabs[1]] == [5, 5, 1, 1, 1], [m["thickness"] for m in slabs[1]]
+    assert [m["thickness"] for m in slabs[1]] == [5, 5, 1, 1, 1, 1, 1], [m["thickness"] for m in slabs[1]]
     for a, b in zip(*slabs):
         np.testing.assert_array_equal(plane_of(a), plane_of(b))
         for k in ("index", "thickness", "lo", "hi", "arrows"):
             assert a.get(k) == b.get(k), (k, a.get(k), b.get(k))
-    assert slabs[0][3].get("arrows") and not slabs[0][2].get("arrows")
+    assert slabs[0][3].get("arrows") and slabs[0][6].get("arrows") and not slabs[0][2].get("arrows")
+    # over the density of a grid that takes a long read the map does not wait for the velocity's planes
+    late = steps({"tab": 5}, {"set": {"field": "density", "vectors": True, "axis": 2, "index": 7}, "dump": True},
+                 env={"LAMINA_GUI_CUBE_GB": "0.00004", "LAMINA_NO_PRELOAD": "1", "LAMINA_PREVIEW_MIN_BYTES": "1", "LAMINA_NO_GRID_AHEAD": "1"})[-1]
+    assert late["map"]["arrows"] == slabs[1][6]["arrows"] and late["arrows_late"] > 0, (late["arrows_late"], late["map"].get("arrows"))
     hits = on[2]["hires"]["ahead"]["hits"]
     assert hits >= 1, on[2]["hires"]["ahead"]
     assert on[0]["preload"] or on[0]["full_load"] is None, on[0]["preload"]
@@ -2061,10 +2680,10 @@ def t_grid_kept():
     picture is the one with all the panels made afresh; its lines are stroked per panel, also for another window size."""
     st = [{"tab": 5}, {"set": {"field": "density", "contours": True, "grid_layout": "2x2"}}, {"press": "grid_fill_f"},
           {"set": {"grid_toggle": True}, "dump": True}]
-    moves = [{"grid_shared": False}, {"cmap": "magma"}, {"contours": False}, {"contours": True}, {"index": 4},
+    moves = [{"grid_range_panel": True}, {"cmap": "magma"}, {"contours": False}, {"contours": True}, {"index": 4},
              {"index": 5}, {"index": 4}, {"clip": 2.0}, {"smooth": 2.0}, {"grid_merge": True}, {"grid_merge": False},
-             {"detail": 6}, {"grid_shared": True}, {"smooth": 0.0}, {"grid_zoom": True}, {"cmap": "viridis"},
-             {"grid_zoom": False}, {"grid_toggle": False}, {"grid_toggle": True}]
+             {"detail": 6}, {"grid_range_field": True}, {"smooth": 0.0}, {"view": "nested"}, {"cmap": "viridis"},
+             {"view": "grid"}, {"grid_toggle": False}, {"grid_toggle": True}]
     st += [{"set": m, "dump": True} for m in moves] + [{"window": [1180, 900]}, {"key": "Right", "dump": True}]
     quiet = {"LAMINA_NO_PRELOAD": "1", "LAMINA_NO_GRID_AHEAD": "1", "LAMINA_GPU_SUMS": "never"}
     got, a = grabbed(st, quiet, "grid_kept")
@@ -2098,6 +2717,9 @@ words.check("the caustic class map: named classes in their own colours, cusps, s
 words.check("every control of Explore's five pages and of the run panel's tabs", t_controls, required=True)
 words.check("an overlay's options: only where they have an effect", t_overlay_rows, required=True)
 words.check("smoothing in Mpc and a slab of 3 slices", t_smooth_slab, windows=None)
+check("the slice's place in Mpc and its cell follow each other", t_place)
+check("the thickness as thick in Mpc on another grid, as it was on the way back", t_thickness)
+check('the Range "this zoom": the colours of the part of the map shown', t_zoom_range)
 words.check("the whole cube's colour range of slab maps and of maps smoothed in 3D", t_slab_range, windows=None)
 words.check("a comparison with a coarser run on its cells (difference, log ratio)", t_compare, windows=None)
 words.check("a comparison of a velocity derivative: the mean field on both sides, or each side's named", t_compare_derivatives, windows=None)
@@ -2105,12 +2727,17 @@ check("a run made again under the same name: Refresh finds its colour range, con
 words.check("a field of classes: one plane, not smoothed, no contour lines", t_class_fields, windows=None)
 words.check("a box with unequal sides: positions and thickness by each axis's own side", t_unequal_sides, windows=None)
 check("the velocity's arrows in a box with unequal sides", t_unequal_arrows)
+check("the arrows' key over flow lines", t_arrow_key)
 words.check("readout under the mouse, mass-weighted arrows, contour lines", t_readout_arrows_contours, windows=None)
 check("contour lines switched on and off without making the map again: the same maps and lines", t_contour_switch)
 check("contour lines follow a turned wheel and the number of levels: those of the part shown in the end", t_lines_follow)
 words.check("a 2D run and the Runs tab's Explore button", t_2d_and_runs, windows=None)
+check("Enter on a run in the Runs table: that run in Explore", t_enter)
+words.check("a job that made grids: Explore lists them at once, what it shows stays; the green box leads to them, the red one stays",
+            t_new_outputs, windows=None)
+check("a job that makes outputs on screen again: the map, the comparison and the figure grid of the files as they are now", t_made_again, windows=None)
 words.check("voids: lamina's catalogue drawn as grids.py draws it (ellipsoids, spheres, dashed), the depth filter "
-            "(choice 28), a click names a void, Go to the void's centre", t_voids, windows=None)
+            "(choice 28), a click chooses a void: its mark, its line, its centre, its close-up", t_voids, windows=None)
 words.check("critical points: lamina critical's points drawn as explore_critical.py draws them, the persistence and box "
             "filters, the kinds' buttons, the readout names the point under the mouse", t_critical, windows=None)
 check("critical points of the grid the map shows: the mean field or stream average of a divergence, the potential's own; "
@@ -2126,10 +2753,17 @@ words.check("flow lines: the colours and the two spreads of every kind, white fo
 words.check("the Flow resolution menu: levels, sizes, lines at the level chosen", t_flow_resolution, windows=None)
 words.check("particle paths: the slice's own particles by ID, = lamina explore flow; why not, without particle files", t_flow_particles, windows=None)
 words.check("figure grid: across redshifts / fields / outputs, the same Mpc slice in every panel (choice 26), one range "
-            "from all panels' values (choice 27), merged axes, another field brings the map back", t_grid, windows=None)
+            "from all panels' values (choice 27), merged axes, the map's next field in its panels", t_grid, windows=None)
 words.check("figure grid: the map's thickness and colour range in every panel", t_grid_map_settings, windows=None)
+check("the Grids tab's From Explore: the axis, position, thickness and window of the map shown, why it is grey", t_from_explore)
+words.check("the four views over the picture: one shown, the map kept behind them, their pages, in a narrow window", t_views, windows=None)
+words.check("a zoom's steps over the map: dragged, by the wheel, back and forth; Evaluate and the size on the Zoom page", t_steps, windows=None)
 words.check("nested zoom: squares on whole cells as explore_grid.zoom_region, a drag, the map followed, Reset, the saved "
             "squares and lines, why squares are not evaluated", t_grid_nested, windows=None)
+check("figure grid: the part of the slice the map was magnified to, in every panel; the steps over it; saved", t_grid_part)
+check("figure grid: the map's next field, component, output and simulation in the panels that showed the last", t_grid_follow)
+words.check("figure grid: each panel's colour bar, the value under the mouse, the Colour range row", t_grid_panels, windows=None)
+words.check("what the figure grid and the nested zoom do not draw is greyed while they are shown", t_grid_greyed, windows=None)
 check("each grid panel's own voids, clipped to its tile", t_grid_voids)
 check("a run trashed from outside leaves Explore's menus after the Runs tab's rescan", t_rescan_vanished,
       windows="the app holds the grid files open (mapped), and Windows deletes no open file: they cannot vanish under it")

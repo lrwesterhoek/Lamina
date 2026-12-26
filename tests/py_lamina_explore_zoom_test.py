@@ -23,7 +23,7 @@ from pathlib import Path
 
 import numpy as np
 
-from _app_golden import AppGolden, outline, plain_env
+from _app_golden import AppGolden, plain_env, plain_repo
 from _harness import REPO, Skip, check, setup, summary
 
 TMP = Path(setup("lamina_explore_zoom_", paths=("python", "tests/reference/gui", "tests"), mpl_agg=True))
@@ -473,6 +473,11 @@ def t_unasked():
     p = subprocess.run([str(LAMINA), "explore", "zoom", "--root", str(ROOT)], input=json.dumps([req("ps_output", repo=str(repo))]),
                        capture_output=True, text=True, timeout=120, env={**os.environ, "HOME": str(TMP / "home")})
     words.say("exact zoom ended by the system", json.loads(p.stdout)[0]["error"])
+    (repo / "PS-DTFE").write_text("#!/bin/sh\necho \"terminate called after throwing an instance of 'std::bad_alloc'\"\n"
+                                  "echo '  what():  std::bad_alloc'\nexit 134\n")
+    p = subprocess.run([str(LAMINA), "explore", "zoom", "--root", str(ROOT)], input=json.dumps([req("ps_output", repo=str(repo))]),
+                       capture_output=True, text=True, timeout=120, env={**os.environ, "HOME": str(TMP / "home")})
+    words.say("exact zoom without the memory it needs", json.loads(p.stdout)[0]["error"])
 
 
 def t_whole():
@@ -604,7 +609,7 @@ def t_class():
 
 
 def t_qt_exact():
-    """The tab: a drag with exact cell averages, the map's colours (32), stretch, from memory, Back, Zoom out."""
+    """The tab: a drag with exact cell averages, the map's colours (32), the zoom's own, from memory, back to the whole slice."""
     bundle = TMP / "bundle"
     shutil.rmtree(bundle, ignore_errors=True)
     bundle.mkdir()
@@ -624,10 +629,10 @@ def t_qt_exact():
     half = 40 / 3 / 64 / 2
     assert head == "x_Mpc,y_Mpc,value" and len(rows) == 64 * 64, (head, len(rows))
     assert np.allclose(xy, [[10 + half, 55 / 3 + half], [70 / 3 - half, 95 / 3 - half]], atol=1e-5), xy
-    d = app({"set": SLICE, "dump": True}, {"drag": DRAG, "dump": True}, {"set": {"zoom_stretch": True}, "dump": True},
-            {"press": "zoom_out", "dump": True}, {"drag": DRAG, "dump": True}, {"set": {"index": 13}, "dump": True},
+    d = app({"set": SLICE, "dump": True}, {"drag": DRAG, "dump": True}, {"set": {"range_mode": "zoom"}, "dump": True},
+            {"press": "step_0", "dump": True}, {"drag": DRAG, "dump": True}, {"set": {"index": 13}, "dump": True},
             {"set": {"index": 14}, "dump": True}, {"set": {"index": 12}, "dump": True}, {"set": {"index": 13}},
-            {"press": "zoom_out", "dump": True}, {"set": {"index": 12}, "dump": True}, {"drag": DRAG},
+            {"press": "step_0", "dump": True}, {"set": {"index": 12}, "dump": True}, {"drag": DRAG},
             {"set": {"axis": 0}, "dump": True})
     before, z, st, out, memo, left, next_, again, whole, still, axis = d
     m = z["map"]
@@ -642,9 +647,15 @@ def t_qt_exact():
     # the same plane as 'lamina explore zoom' (and so as explore_zoom.py: t_python_parity) for the region gridded
     me = zoom(req("ps_output", a0=s["a0"], a1=s["a1"], res=64, fields=[["density", ""]]))[0]
     np.testing.assert_array_equal(mplane(m), plane(me, 0))
-    # choice 32: the map's colour range; ticked, the zoom's own
-    assert (m["lo"], m["hi"]) == (before["map"]["lo"], before["map"]["hi"]), (m["lo"], m["hi"], before["map"]["lo"])
-    assert (st["map"]["lo"], st["map"]["hi"]) != (m["lo"], m["hi"])
+    # choice 32: the map's colour range; Range "this zoom": the zoom's own, gone with it and back with the next one
+    span = lambda x: (x["map"]["lo"], x["map"]["hi"])
+    assert span(z) == span(before) == span(out), (span(z), span(before), span(out))
+    own = mplane(m)
+    own = np.log10(own[own > 0]) if m["log"] else own[np.isfinite(own)]
+    np.testing.assert_allclose(span(st), (own.min(), own.max()), rtol=1e-9)
+    assert span(memo) == span(st) == span(again) != span(z), (span(memo), span(st))
+    assert [x["range"]["mode"] for x in d] == ["cube", "cube", "zoom", "cube", "zoom", "zoom", "zoom", "zoom", "cube", "cube", "cube"], \
+        [x["range"]["mode"] for x in d]
     # the overlays' frame: the 24^3 map's picture placed where it lies in the zoom's
     f = m["map_frame"]
     assert abs(f[0] + 6 * 8) < 1e-6 and abs(f[2] - 24 * 8) < 1e-6 and abs(f[1] + 5 * 8) < 1e-6, f
@@ -667,8 +678,8 @@ def t_qt_exact():
 
 
 def t_qt_colours():
-    """Another Range, Clip or Smoothing chosen on a zoom: the colours the map has with it; the zoom's own range is greyed
-    under a fixed one."""
+    """Another Range, Clip or Smoothing chosen on a zoom: the colours the map has with it; its own range in place of a
+    fixed one, which is there again after it; that of the part shown where it is magnified."""
     choices = [{}, {"range_mode": "slice"}, {"clip": 10}, {"range_mode": "cube"}, {"smooth": 4}, {"smooth": 0}, {"range_mode": "fixed"},
                {"vmin": "0.8", "vmax": "1.3"}, {"range_mode": "slice"}]
     st = [{"set": c, "dump": True} for c in choices]
@@ -682,9 +693,15 @@ def t_qt_colours():
     st = [{"set": {"range_mode": "cube"}, "dump": True}, {"set": {"range_mode": "slice"}, "dump": True}]
     on_map, zoomed = app({"set": {**fixed, "thickness": 3}}, *st), app({"set": {**fixed, "thickness": 3}}, {"drag": DRAG}, *st)
     assert zoomed[0]["map"]["zoomed"] and ranges(zoomed) == ranges(on_map), (ranges(zoomed), ranges(on_map))
-    d = app({"set": SLICE}, {"widgets": True}, {"set": {"range_mode": "fixed", "vmin": "0.8", "vmax": "1.3"}}, {"widgets": True}, dumps=False)
-    line = [next(t for t in outline(x["controls"]) if "Stretch the colours" in t) for x in d if "controls" in x]
-    words.say("Stretch the colours to the zoom: with the whole cube's range, with a fixed one", line)
+    d = app({"set": fixed}, {"drag": DRAG, "dump": True}, {"set": {"range_mode": "zoom"}, "dump": True},
+            {"set": {"zoom_kind_view": True}}, {"drag": [0, 0, 32, 32], "dump": True}, {"press": "step_1", "dump": True},
+            {"press": "step_0", "dump": True})
+    assert [x["range"]["mode"] for x in d] == ["fixed", "zoom", "zoom", "zoom", "fixed"], [x["range"] for x in d]
+    by_hand, own, part, again, after = ranges(d)
+    v = np.log10(mplane(d[1]["map"])) if d[1]["map"]["log"] else mplane(d[1]["map"])
+    assert by_hand == after and own == again and np.allclose(own, (v.min(), v.max()), rtol=1e-9), (by_hand, own, again, after)
+    v = v[:32, 32:]                          # (its upper left quarter: the first rows, the last columns)
+    assert part != own and np.allclose(part, (v.min(), v.max()), rtol=1e-9), (part, own, (v.min(), v.max()))
 
 
 def t_qt_deep_window():
@@ -693,14 +710,15 @@ def t_qt_deep_window():
     s, v = d[0]["zoom"]["shown"], d[1]["view"]
     lo, ln = [float(x) for x in outputs()["ps_output"].lo], 40.0
     mid = [(sum(s["a0"]) / 2 - lo[0]) / ln, 1 - (sum(s["a1"]) / 2 - lo[1]) / ln]
-    assert s["depth"] == 2 and s["a0"][1] - s["a0"][0] < 8 * ln / N, s
+    assert d[0]["line"]["steps"] == ["Whole slice", "exact ×3.0", "exact ×9.6"] and s["a0"][1] - s["a0"][0] < 8 * ln / N, (d[0]["line"], s)
     assert np.allclose([(v[0] + v[2]) / 2, (v[1] + v[3]) / 2], mid, atol=1e-9) and abs(v[2] - v[0] - 8 / N) < 1e-9, (v, mid)
     words.say("a deep zoom's window on another slice", d[1]["zoom"]["state"])
 
 
 def t_qt_whole_slice():
-    """The menu's Whole slice (its keys) does what the Zoom tab's button does: a zoom goes, a magnified one too."""
-    d = app({"set": SLICE}, {"drag": DRAG, "dump": True}, {"key": "Ctrl+Shift+O"}, {"dump": True}, {"drag": DRAG}, {"press": "zoom_out", "dump": True},
+    """The menu's Whole slice (its keys) does what the first step over the map does: the slice whole, the zoom, a
+    magnified one too, still a step to go to."""
+    d = app({"set": SLICE}, {"drag": DRAG, "dump": True}, {"key": "Ctrl+Shift+O"}, {"dump": True}, {"drag": DRAG}, {"press": "step_0", "dump": True},
             {"set": {"zoom_kind_view": True}}, {"drag": DRAG, "dump": True}, {"press": "grid_fill_f", "dump": True},
             {"set": {"grid_toggle": False}, "dump": True}, {"key": "Ctrl+Shift+O"}, {"dump": True},
             {"drag": DRAG}, {"press": "grid_fill_f"}, {"set": {"axis": 0}}, {"set": {"grid_toggle": False}, "dump": True},
@@ -709,38 +727,47 @@ def t_qt_whole_slice():
         assert x["view"] == [0, 0, 1, 1] and x["zoom"]["state"] == "" and not x["can"]["whole_slice"], x["zoom"]
     grid, back = d.pop(4), d.pop(4)                # (the figure grid in between: the map magnified as it was)
     zoomed, key, button, seen, whole = d
-    assert grid["view"] == [0, 0, 1, 1] and not grid["can"]["whole_slice"], grid["view"]
+    assert grid["view"] == [0, 0, 1, 1] and grid["can"]["whole_slice"], grid["view"]      # (its panels show that part)
     assert back["view"] == seen["view"] and back["zoom"]["state"] == seen["zoom"]["state"] and back["can"]["whole_slice"], back["view"]
     assert zoomed["map"]["zoomed"] and "shown" in zoomed["zoom"], zoomed["zoom"]
     can = [(x["can"]["whole_slice"], x["can"]["zoom_out"]) for x in d]      # (Zoom out: of a magnified view alone)
     assert can == [(True, False), (False, False), (False, False), (True, True), (False, False)], can
+    lines = [(x["line"]["steps"], x["line"]["at"]) for x in d]
+    exact, seen_too = ["Whole slice", "exact ×3.0"], ["Whole slice", "×3.0"]
+    assert lines == [(exact, 1), (exact, 0), (exact, 0), (seen_too, 1), (seen_too, 0)], lines
+    assert (grid["line"]["steps"], grid["line"]["at"]) == (seen_too, 1) and back["line"] == seen["line"], (grid["line"], back["line"])
     for x in (key, button, whole):
         assert not x["map"]["zoomed"] and "shown" not in x["zoom"] and x["view"] == [0, 0, 1, 1], x["view"]
     assert seen["view"] != [0, 0, 1, 1], seen["view"]
-    # pressed (Back too) while a deeper zoom is evaluated: that one ends, the map stays as it is
+    # pressed while a deeper zoom is evaluated: that one ends
     deeper = {"drag": [8, 8, 56, 56], "no_wait": True}
-    for button in ("zoom_out", "zoom_back"):
-        left = app({"set": SLICE}, {"drag": DRAG}, deeper, {"press": button, "no_wait": True}, {"sleep": 4000}, {"dump": True})[-1]
-        assert not left["map"]["zoomed"] and "shown" not in left["zoom"] and not left["zoom"]["running"], (button, left["zoom"])
-        assert left["zoom"]["state"] == "Cancelled", (button, left["zoom"]["state"])
+    left = app({"set": SLICE}, {"drag": DRAG}, deeper, {"key": "Ctrl+Shift+O", "no_wait": True}, {"sleep": 4000}, {"dump": True})[-1]
+    assert not left["map"]["zoomed"] and "shown" not in left["zoom"] and not left["zoom"]["running"], left["zoom"]
+    assert left["zoom"]["state"] == "Cancelled" and left["line"]["steps"] == exact and left["line"]["at"] == 0, (left["zoom"], left["line"])
 
 
 def t_qt_remembered():
-    """The next session: the kind of zoom, its cells and colours, the figure grid's layout and nested zoom are as they
-    were left; neither the grid nor a run starts by itself; what an older version kept still loads."""
-    left = {"zoom_kind_exact": True, "zoom_res": 128, "zoom_stretch": True, "grid_layout": "2x3", "grid_shared": False,
-            "grid_merge": True, "grid_zoom_kind": "exact", "grid_zoom_res": 256}
-    st = app({"set": left}, {"state": True}, dumps=False)[-1]["state"]
+    """The next session: the kind of zoom, its cells and colours, the figure grid's layout and the nested zoom's are as
+    they were left; neither of them nor a run starts by itself; what an older version kept still loads."""
+    left = {"zoom_kind_exact": True, "zoom_res": 128, "grid_layout": "2x3", "grid_range_panel": True,
+            "grid_merge": True, "nested_layout": "1x3"}
+    st = app({"set": left}, {"zoom_view": 2.0}, {"set": {"range_mode": "zoom"}}, {"state": True}, dumps=False)[-1]["state"]
+    assert st["range_mode"] == "cube" and st["range_zoom"] and "stretch" not in st["zoom"], (st["range_mode"], st["zoom"])
+    # (an older version: a tick on the Zoom page)
+    ticked = {k: v for k, v in st.items() if k != "range_zoom"} | {"zoom": {**st["zoom"], "stretch": True}}
+    for s, mode in ((st, "zoom"), (ticked, "zoom"), ({**ticked, "zoom": st["zoom"]}, "cube")):
+        x = app({"restore": s, "dump": True}, {"zoom_view": 2.0}, {"dump": True})
+        assert [y["range"]["mode"] for y in x] == ["cube", mode], (mode, [y["range"] for y in x])
     d = app({"restore": st, "dump": True}, {"set": {"grid_toggle": True}, "dump": True})
     for x in d:
         z, g = x["zoom"], x["grid"]
-        assert (z["kind"], z["res"], z["stretch"], z["running"]) == ("exact", 128, True, False), z
-        assert (g["layout"], g["merge"], g["zoom_kind"], g["zoom_running"]) == ("2x3", True, "exact", None), g
+        assert (z["kind"], z["res"], z["running"]) == ("exact", 128, False), z
+        assert (g["layout"], g["merge"], g["nested_layout"], g["zoom_running"]) == ("2x3", True, "1x3", None), g
     assert not d[0]["grid"]["shown"] and d[1]["grid"]["shown"]
-    nested = app({"set": left}, {"set": {"grid_zoom": True}}, {"state": True}, dumps=False)[-1]["state"]
-    g = app({"restore": nested, "dump": True}, {"set": {"grid_toggle": True}, "dump": True})
-    assert [x["grid"]["zoom"] for x in g] == [True, True] and not g[0]["grid"]["shown"], g[0]["grid"]
-    assert g[1]["grid"]["zoom_running"] is None and len([p for p in g[1]["grid"]["panels"] if p]) == 6, g[1]["grid"]
+    nested = app({"set": left}, {"set": {"view": "nested"}}, {"state": True}, dumps=False)[-1]["state"]
+    g = app({"restore": nested, "dump": True}, {"set": {"view": "nested"}, "dump": True})
+    assert [x["line"]["view"] for x in g] == ["map", "nested"] and not g[0]["grid"]["shown"], g[0]["line"]
+    assert g[1]["grid"]["zoom_running"] is None and len([p for p in g[1]["grid"]["panels"] if p]) == 3, g[1]["grid"]
     # with the map's own per field (colours, a range by hand), the overlays and the grid's table beside them: all of it as it was
     both = app({"set": {"field": "velocity", "component": "y", "cmap": "cividis", "range_mode": "fixed"}}, {"set": {"vmin": "-300", "vmax": "500"}},
                {"set": {"field": "density", "axis": 1, "index": 7, "thickness": 3, "voids": True, "void_sigma": 2.5, "flow_mode": "stream", **left}},
@@ -749,6 +776,12 @@ def t_qt_remembered():
     assert again[-2]["state"] == both, {k: (both.get(k), v) for k, v in again[-2]["state"].items() if v != both.get(k)}
     m = again[-1]["map"]
     assert (m["cmap"], m["lo"], m["hi"], m["thickness"]) == ("cividis", -300, 500, 3) and len(both["grid_rows"]) > 1, m
+    # (the nested zoom was a tick of the figure grid, with its layout and panels, and a kind and size of its own)
+    of_grid = {**both, "grid": {"layout": "2x3", "shared": False, "merge": True, "nested": True, "nested_kind": "point", "nested_res": 256}}
+    n, g = app({"restore": of_grid}, {"set": {"view": "nested"}, "dump": True}, {"set": {"view": "grid"}, "dump": True})
+    panels = [[p["field"] for p in x["grid"]["panels"]] for x in (n, g)]
+    assert set(panels[0]) == {r["field"] for r in both["grid_rows"]} and len(set(panels[0])) == 6, panels
+    assert g["grid"]["layout"] == "2x3" and panels[1] == ["density"] * 6 and n["zoom"]["kind"] == "exact", (panels, n["zoom"])
     old = {k: v for k, v in st.items() if k not in ("zoom", "grid", "tessellation")}
     z = app({"restore": old, "dump": True})[-1]
     assert z["zoom"]["kind"] == "view" and z["grid"]["layout"] == "1x2", (z["zoom"], z["grid"]["layout"])
@@ -790,30 +823,93 @@ def t_qt_folders():
 
 
 def t_qt_magnify_back_slab():
-    """Magnify (the canvas only), Back through views and levels, and choice 33 in the tab: a 3-cell slab's zoom."""
+    """Magnify (the canvas only), the steps back and forward, and choice 33 in the tab: a 3-cell slab's zoom, also from
+    a comparison."""
     d = app({"set": SLICE, "dump": True}, {"drag": DRAG, "dump": True},
-            {"set": {"zoom_kind_view": True}}, {"drag": [0, 0, 32, 32], "dump": True}, {"press": "zoom_back", "dump": True},
-            {"press": "zoom_back", "dump": True}, {"set": {"thickness": 3, "zoom_kind_exact": True}},
-            {"drag": DRAG, "dump": True})
-    _b, z, mag, back1, back2, slab = d
+            {"set": {"zoom_kind_view": True}}, {"drag": [0, 0, 32, 32], "dump": True}, {"key": "Ctrl+[", "dump": True},
+            {"key": "Ctrl+[", "dump": True}, {"key": "Ctrl+]", "dump": True}, {"key": "Ctrl+]", "dump": True}, {"key": "Ctrl+[", "dump": True},
+            {"press": "step_0"}, {"set": {"thickness": 3, "zoom_kind_exact": True}}, {"drag": DRAG, "dump": True},
+            {"press": "step_0"}, {"set": {"compare": str(build() / "output")}, "dump": True}, {"drag": DRAG, "dump": True})
+    _b, z, mag, back1, back2, *again, slab, compared, of_it = d
     assert z["map"]["zoomed"] and z["zoom"]["view"] == [0, 0, 1, 1]
     v = mag["zoom"]["view"]
     assert mag["map"]["zoomed"] and abs(v[2] - 0.5) < 1e-9 and abs(v[3] - 0.5) < 1e-9, v
-    assert "shown" in mag["zoom"] and mag["zoom"]["shown"]["depth"] == 1
-    assert back1["zoom"]["view"] == [0, 0, 1, 1] and back1["map"]["zoomed"], back1["zoom"]
-    assert not back2["map"]["zoomed"] and back2["map"]["w"] == N, back2["zoom"]
+    trail = ["Whole slice", "exact ×3.0", "×6.0"]
+    assert "shown" in mag["zoom"] and mag["line"]["steps"] == trail and mag["line"]["at"] == 2, mag["line"]
+    assert back1["zoom"]["view"] == [0, 0, 1, 1] and back1["map"]["zoomed"] and back1["line"]["at"] == 1, back1["zoom"]
+    assert not back2["map"]["zoomed"] and back2["map"]["w"] == N and back2["line"]["at"] == 0, back2["zoom"]
+    assert not back2["can"]["step_back"] and back2["can"]["step_forward"] and not mag["can"]["step_forward"], back2["can"]
+    # an evaluated zoom left and gone back to: its values, no run
+    for x, was in zip(again, (back1, mag, back1)):
+        assert x["line"] == {**was["line"], "steps": trail} and x["zoom"]["view"] == was["zoom"]["view"], (x["line"], was["line"])
+        assert x["map"]["zoomed"] and not x["zoom"]["running"], x["zoom"]
+        np.testing.assert_array_equal(mplane(x["map"]), mplane(z["map"]))
     s = slab["zoom"]["shown"]
     assert s["thickness"] == 3 and s["i0"] == 11 and slab["map"]["zoomed"], s
     me = zoom(req("ps_output", a0=s["a0"], a1=s["a1"], res=64, thickness=3, fields=[["density", ""]]))[0]
     assert np.allclose(mplane(slab["map"]), plane(me, 0), rtol=1e-12, atol=0)
+    assert compared["map"]["compared"] and of_it["map"]["zoomed"] and of_it["zoom"]["shown"]["thickness"] == 3, of_it["zoom"]
+    np.testing.assert_array_equal(mplane(of_it["map"]), mplane(slab["map"]))
     words.say("magnified, then back; a zoom three cells thick", [x["zoom"]["state"] for x in (mag, back1, back2, slab)])
     return f"magnified x2 then back; slab zoom {s['n0']}x{s['n1']}"
+
+
+def t_qt_meanwhile():
+    """A zoom that ends after the step, the slice, the axis, the output or the list of outputs has changed: the line over the map
+    says what is on screen, and no step loses its values."""
+    ps, dtfe = str(build() / "ps_output"), str(build() / "output")
+    now, look, ended = {"no_wait": True}, {"dump": True}, [{"wait_server": True}, {"sleep": 300}, {"dump": True}]
+    run, magnify, exact = {"press": "zoom_run", **now}, {"set": {"zoom_kind_view": True}}, {"set": {"zoom_kind_exact": True}}
+    line = lambda x: (x["line"]["steps"][1:], x["line"]["at"], "shown" in x["zoom"])
+    three = ["exact ×3.0", "exact ×4.0", "exact ×8.0"]
+
+    # steps back while a magnified part is evaluated: every step keeps its values; the list read again meanwhile
+    deep, again, far, back = app({"set": SLICE}, {"drag": DRAG}, {"drag": [8, 8, 56, 56]}, magnify, {"drag": [8, 8, 40, 40]}, exact, run,
+                                 *[{"double_click": True, **now}] * 3, *ended, {"set": {"zoom_res": 80}}, run, {"refresh": True, **now}, *ended,
+                                 {"select": dtfe}, {"refresh": True, **look}, {"select": ps, **look})
+    assert line(deep) == (three, 3, True), line(deep)
+    assert line(again) == (three, 3, True) and again["zoom"]["shown"]["n0"] == 80, (line(again), again["zoom"])
+    assert line(far) == (["×3.0", "×4.0", "×8.0"], 3, False) and line(back) == (three, 3, True), (line(far), line(back))
+
+    # the slice of a magnified part, or of a rectangle, that is being evaluated changes: the map stays where it is
+    part, first, other, home = app({"set": SLICE}, magnify, {"drag": DRAG}, exact, run, {"set": {"index": 15}, **now}, *ended,
+                                   {"set": {"index": 12}, **look}, {"press": "step_0"}, {"set": {"zoom_res": 72}}, {"drag": DRAG, **now},
+                                   {"select": dtfe, **now}, *ended, {"set": {"axis": 1}}, {"set": {"zoom_res": 88}}, {"drag": DRAG, **now},
+                                   {"set": {"axis": 2}, **now}, *ended)
+    assert line(part) == (["×3.0"], 1, False) and part["zoom"]["view"][0] > 0.2 and not part["zoom"]["evaluate"], (line(part), part["zoom"])
+    assert line(first) == (["exact ×3.0"], 1, True) and first["zoom"]["shown"]["index"] == 12, first["zoom"]
+    assert line(other) == (["×3.0"], 0, False) and other["zoom"]["evaluate"] == "Zoom in first", (line(other), other["zoom"])
+    assert other["zoom"]["view"] == [0, 0, 1, 1] and line(home) == ([], 0, False), (other["zoom"], line(home))
+
+    # a thick comparison: the zoom of its slab stays on screen
+    thick = app({"set": {**SLICE, "thickness": 4}}, {"set": {"compare": dtfe}}, {"drag": DRAG, **look})[0]
+    assert line(thick) == (["exact ×3.0"], 1, True) and thick["zoom"]["shown"]["thickness"] == 4, (line(thick), thick["zoom"])
+
+
+def t_qt_gestures():
+    """The mouse's own events right after each other: a rectangle dragged adds a step, the wheel and a pinch change it, a
+    double click goes one step back."""
+    def mouse(*events):
+        return {"gesture": {"on": "map", "mouse": [[what, 250 + x, 200 + y] for what, x, y in events]}, "no_wait": True, "dump": True}
+
+    def drag(size):
+        return mouse(("press", 0, 0), ("move", size / 2, size / 2), ("move", size, size), ("release", size, size))
+    double = mouse(("press", 50, 50), ("release", 50, 50), ("double", 50, 50), ("release", 50, 50))
+    wheel, pinch = ({"gesture": {"on": "map", **x}, "no_wait": True, "dump": True} for x in ({"wheel": 1}, {"pinch": 0.05}))
+    one, two, nearer, pinched, *back, left, last = app({"set": {**SLICE, "zoom_kind_view": True}}, drag(400), drag(400), wheel, pinch,
+                                                       double, double, double, wheel, {"wait_server": True, "dump": True})
+    at = lambda x: (len(x["line"]["steps"]), x["line"]["at"])
+    times = lambda x: float(x["line"]["steps"][-1][1:])
+    assert at(one) == (2, 1) and at(two) == at(nearer) == at(pinched) == (3, 2), [at(x) for x in (one, two, nearer, pinched)]
+    assert 1 < times(one) < times(two) < times(nearer) <= times(pinched), [times(x) for x in (one, two, nearer, pinched)]
+    assert [at(x) for x in back] == [(3, 1), (3, 0), (3, 0)] and back[0]["zoom"]["view"] == one["zoom"]["view"], [at(x) for x in back]
+    assert at(left) == at(last) == (2, 1) and left["zoom"]["view"] == last["zoom"]["view"] != [0, 0, 1, 1], (at(left), left["zoom"], last["zoom"])
 
 
 def t_qt_slab_face():
     """The title of a thick slice across the face of a periodic box, and of its zoom: the cells both are made from."""
     face = {**SLICE, "index": 0, "thickness": 3}
-    d = app({"set": face, "dump": True}, {"drag": DRAG, "dump": True}, {"press": "zoom_out"}, {"set": {"zoom_kind_point": True}},
+    d = app({"set": face, "dump": True}, {"drag": DRAG, "dump": True}, {"press": "step_0"}, {"set": {"zoom_kind_point": True}},
             {"drag": DRAG, "dump": True})
     cell = 40.0 / N
     place = f"z = {-cell:.2f}–{2 * cell:.2f} Mpc (3 cells)"
@@ -843,9 +939,8 @@ def t_qt_window():
     try:
         room = app({"set": SLICE}, no, drag, pids=[run.pid])[-1]
         short = app({"set": SLICE}, drag, pids=[run.pid], LAMINA_FREE_GB="1")[-1]
-        nested = app({"set": {"field": "density", "axis": 2, "index": 12, "grid_layout": "1x3"}}, {"set": {"grid_zoom": True}},
-                     {"set": {"grid_zoom_res": 64}}, {"set": {"grid_zoom_kind": "exact"}}, {"dump": True}, dumps=False,
-                     pids=[run.pid], LAMINA_FREE_GB="1")
+        nested = app({"set": {**SLICE, "nested_layout": "1x3"}}, {"set": {"view": "nested"}}, {"press": "zoom_run"}, {"dump": True},
+                     dumps=False, pids=[run.pid], LAMINA_FREE_GB="1")
     finally:
         run.send_signal(signal.SIGTERM)
         run.wait()
@@ -859,19 +954,42 @@ def t_qt_window():
     assert short["drawn"] and short["map"]["zoomed"], short["zoom"]
     squares = "\n".join(e["asked_heavy"] for e in nested if "asked_heavy" in e)
     assert squares.count("Start the zoom?") == 1 and nested[-1]["grid"]["zoom_kept"] == 2, (squares, nested[-1]["grid"]["zoom_text"])
-    kept = Path(os.environ["LAMINA_CACHE_DIR"]) / "run-times.jsonl"
+    kept, slow = Path(os.environ["LAMINA_CACHE_DIR"]) / "run-times.jsonl", plain_repo(TMP) / "PS-DTFE"
     had = kept.read_text()
     last = [t for t in run_times() if t["kind"] == "exact zoom"][-1]
     try:
-        with open(kept, "a") as f:
-            for _ in range(3):
-                f.write(json.dumps({**last, "seconds": 600, "when": last["when"] + 9}) + "\n")
+        # (alone in the file: a run of the checks before, nearer in size to the larger zooms below, would be asked instead)
+        kept.write_text(3 * (json.dumps({**last, "seconds": 600, "when": last["when"] + 9}) + "\n"))
         refused, long = app({"set": SLICE}, no, drag, {"heavy": True}, drag)
+        # while one runs (here long enough to look at): its time left and Cancel in the place of the steps, whatever the
+        # page and the view
+        slow.unlink()
+        slow.write_text(f'#!/bin/sh\nsleep 2\nexec "{REPO / "PS-DTFE"}" "$@"\n')
+        slow.chmod(0o755)
+        now = {"dump": True, "no_wait": True}
+        one = app({"set": {**SLICE, "zoom_res": 512}}, {"subtab": "overlays"}, {"drag": DRAG, "no_wait": True}, {"sleep": 1000}, now,
+                  {"press": "zoom_cancel", "no_wait": True}, {"sleep": 1500}, {"dump": True})
+        all_ = app({"set": {**SLICE, "zoom_res": 512, "nested_layout": "1x3"}}, {"set": {"view": "nested"}}, {"press": "zoom_run", "no_wait": True},
+                   {"sleep": 1000, "no_wait": True}, now, {"set": {"zoom_kind_point": True}, "no_wait": True}, {"press": "zoom_run", "no_wait": True}, now,
+                   {"set": {"zoom_kind_exact": True}, "no_wait": True}, {"press": "zoom_run", "no_wait": True}, {"set": {"view": "map"}, "no_wait": True}, now, {"press": "zoom_cancel", "no_wait": True},
+                   {"sleep": 1500, "no_wait": True},
+                   {"set": {"view": "nested"}, "dump": True})
     finally:
         kept.write_text(had)
+        slow.unlink()
+        slow.symlink_to(REPO / "PS-DTFE")
     assert not refused["map"]["zoomed"] and long["map"]["zoomed"], (refused["zoom"], long["zoom"])
     assert refused["asked_heavy"] == long["asked_heavy"] and "Time: about 10 min" in long["asked_heavy"], long["asked_heavy"]
     assert "running" not in long["asked_heavy"], long["asked_heavy"]
+    assert re.search(r", about [\d.]+ h left$", one[0]["line"]["run"] or "") and one[0]["line"]["line"] == [], one[0]["line"]
+    assert one[1]["line"]["run"] is None and one[1]["zoom"]["state"] == "Cancelled" and one[1]["line"]["steps"] == [], (one[1]["line"], one[1]["zoom"])
+    first, mixed, other, last = all_
+    for x in (first, other):
+        m = re.fullmatch(r"Panel 2 of 3, about ([\d.]+) h left, ([\d.]+) h in all", x["line"]["run"] or "")
+        assert m and abs(float(m[2]) / float(m[1]) - 2) < 0.2, x["line"]
+    # (point values waiting behind an exact square: how long all take is not known)
+    assert mixed["grid"]["zoom_queue"] and re.fullmatch(r"Panel 2 of 3, about [\d.]+ h left", mixed["line"]["run"] or ""), mixed["line"]
+    assert last["line"]["run"] is None and last["grid"]["zoom_queue"] == 0 == last["grid"]["zoom_kept"], last["grid"]
     words.say("exact zoom beside a run: the question", re.sub(r"Time: .*\n", "", asked).splitlines())
     words.say("a long exact zoom: the question, refused", [*long["asked_heavy"].splitlines(), refused["zoom"]["state"]])
 
@@ -907,6 +1025,8 @@ def t_qt_carry():
             1 - (s["a1"][0] - lo[1]) / ln[1]]
     assert np.allclose(carried["view"], want, atol=1e-9), (carried["view"], want)
     assert carried["carried_note"] == carried["zoom"]["state"], carried
+    steps = [x["line"]["steps"] for x in (z, carried, back, moved)]
+    assert steps == [["Whole slice", f"{k}×3.0"] for k in ("exact ", "", "exact ", "")], steps
     assert back["zoom"]["shown"]["memo"] and back["map"]["zoomed"], back["zoom"]
     assert moved["view"] == carried["view"] and moved["carried_note"] == carried["carried_note"], moved["carried_note"]
     assert own["kept_zoom"] is None and not own["carried_note"], (own["kept_zoom"], own["carried_note"])
@@ -916,19 +1036,21 @@ def t_qt_carry():
 
 
 def t_qt_grid_exact():
-    """The figure grid's nested zoom with exact cell averages (explore_grid.py's squares evaluated again): the second
-    panel of 1 x 2 is the middle third run again, one slice cell thick, its cells those of lamina explore zoom; another
-    slice starts no run (magnified, 'press Evaluate'), the slice back shows it from the store, Evaluate runs it."""
+    """The nested zoom with exact cell averages (explore_grid.py's squares evaluated again): nothing runs before Evaluate;
+    the second panel of 1 x 2 is the middle third run again, one slice cell thick, its cells those of lamina explore
+    zoom; another slice starts no run (magnified, 'press Evaluate'), the slice back shows it from the store."""
     bundle = TMP / "gbundle"
     shutil.rmtree(bundle, ignore_errors=True)
     bundle.mkdir()
     shutil.rmtree(build() / ".lamina-tessellation-cache", ignore_errors=True)
-    raw = app({"set": {"field": "density", "axis": 2, "index": 12}}, {"set": {"grid_layout": "1x2"}},
-              {"set": {"grid_zoom": True}}, {"set": {"grid_zoom_res": 64}}, {"set": {"grid_zoom_kind": "exact"}},
-              {"dump": True}, {"save_bundle": {"dir": str(bundle)}},
+    raw = app({"set": {"field": "density", "axis": 2, "index": 12, "nested_layout": "1x2"}}, {"set": {"view": "nested"}},
+              {"set": {"zoom_kind_exact": True}}, {"set": {"zoom_res": 64}, "dump": True},
+              {"press": "zoom_run", "dump": True}, {"save_bundle": {"dir": str(bundle)}},
               {"set": {"index": 13}, "dump": True}, {"set": {"index": 12}, "dump": True},
-              {"set": {"index": 13}}, {"press": "grid_zoom_run", "dump": True}, {"set": {"smooth": 2.0}, "dump": True}, dumps=False)
-    ran, other, back, again, smooth = [e for e in raw if "outputs" in e]
+              {"set": {"index": 13}}, {"press": "zoom_run", "dump": True}, {"set": {"smooth": 2.0}, "dump": True}, dumps=False)
+    chosen, ran, other, back, again, smooth = [e for e in raw if "outputs" in e]
+    assert chosen["grid"]["panels"][1]["zoom_shown"] == "magnified" and chosen["grid"]["zoom_kept"] == 0, chosen["grid"]
+    assert [x["zoom"]["evaluate"] for x in (chosen, ran, other)] == ["", "All squares are evaluated", ""], ran["zoom"]
     assert ran["server"]["state"].startswith("Ready"), ran["server"]["state"]      # (its run has made the tessellation)
     g = ran["grid"]
     p1 = g["panels"][1]
@@ -945,20 +1067,74 @@ def t_qt_grid_exact():
     np.testing.assert_array_equal(saved.T, plane(me, 0))
     po = other["grid"]["panels"][1]
     assert po["zoom_shown"] == "magnified" and other["grid"]["zoom_running"] is None, po
-    words.say("the figure grid's exact zoom: evaluated, another slice, back, evaluated there",
+    words.say("the nested zoom's exact zoom: evaluated, another slice, back, evaluated there",
               [x["grid"]["zoom_text"] for x in (ran, other, back, again)])
-    assert [x["grid"]["zoom_time"] for x in (ran, other, back, again)] == ["", "1 panel magnified: press Evaluate", "", ""], other["grid"]["zoom_time"]
-    words.say("the figure grid's exact zoom of a smoothed map: the panels", smooth["grid"]["labels"])
+    words.say("the nested zoom's exact zoom of a smoothed map: the panels", smooth["grid"]["labels"])
     assert back["grid"]["panels"][1]["zoom_shown"] == "exact" and back["grid"]["zoom_kept"] == 1, back["grid"]["panels"][1]
     pa = again["grid"]["panels"][1]
     assert pa["zoom_shown"] == "exact" and pa["index"] == 13 and again["grid"]["zoom_kept"] == 2, (pa, again["grid"])
+
+
+def t_qt_nested_from_map():
+    """Evaluate takes the region on screen into the step shown. The nested zoom starts with the regions zoomed on the map, in
+    order, whose values it shows again without a run; it comes back as it was left, until other regions were zoomed."""
+    look, nested, to_map = {"dump": True}, {"set": {"view": "nested"}, "dump": True}, {"set": {"view": "map"}}
+    d = app({"set": {**SLICE, "zoom_kind_view": True}}, {"drag": [4, 4, 16, 16], **look}, {"set": {"zoom_kind_exact": True}, **look},
+            {"press": "zoom_run", **look}, {"drag": [16, 16, 48, 48], **look}, nested, {"drag": [2, 2, 20, 20], **look}, to_map, nested,
+            to_map, {"press": "step_0"}, {"set": {"zoom_kind_view": True}}, {"drag": [12, 12, 20, 20], **look}, nested)
+    seen, kind, ran, deeper, first, moved, left, other, again = d
+    assert [x["zoom"]["evaluate"] for x in (kind, ran, deeper, other)] == ["", *["This region is evaluated"] * 2, ""], ran["zoom"]
+    assert [x["line"]["steps"][1:] for x in (seen, kind, ran, deeper)] == [["×2.0"], ["×2.0"], ["exact ×2.0"], ["exact ×2.0", "exact ×4.0"]]
+    assert not kind["map"]["zoomed"] and ran["map"]["zoomed"] and np.allclose(ran["zoom"]["steps"][0]["at"], seen["view"], atol=1 / 128), ran["zoom"]    # (on whole cells of the zoom)
+    region = lambda x: [p["region"] for p in x["grid"]["panels"]]
+    how = lambda x: [p["zoom_shown"] for p in x["grid"]["panels"][1:]]
+    assert np.allclose(region(first), [[0, 1, 0, 1], [1 / 6, 2 / 3, 1 / 3, 5 / 6], [7 / 24, 13 / 24, 11 / 24, 17 / 24]], atol=1 / 128), region(first)
+    assert how(first) == ["exact"] * 2 and first["zoom"]["evaluate"] == "All squares are evaluated", (first["grid"], first["zoom"])
+    assert region(moved)[1] != region(first)[1] and how(moved) == ["magnified"] * 2 and region(left) == region(moved), (region(moved), region(left))
+    assert other["line"]["steps"] == ["Whole slice", "×3.0"] and np.allclose(region(again), [[0, 1, 0, 1], [1 / 2, 5 / 6, 1 / 6, 1 / 2]]), region(again)
+
+
+def t_qt_figure_grid():
+    """The figure grid opened from an evaluated zoom, a rectangle: its region of every panel's grid, magnified, in the
+    region's shape; saved by the app and by the script with the region's axes; the map again as it was evaluated."""
+    from PIL import Image
+    folder = TMP / "figure_grid"
+    shutil.rmtree(folder, ignore_errors=True)
+    folder.mkdir()
+    (folder / "matplotlibrc").write_text("")                           # (the app's font in the script too)
+    bare = {"margins": "none", "match_data": True}
+    st = ({"set": SLICE}, {"drag": [4.0, 7.0, 16.0, 12.0], "dump": True}, {"set": {"grid_layout": "1x2"}}, {"press": "grid_fill_f", "dump": True})
+    raw = app(*st, {"save_bundle": {"dir": str(folder)}}, {"save": {"path": str(folder / "app.png")}},
+              {"save": {"path": str(folder / "bare.png"), "options": bare}}, {"save_info": True}, {"set": {"view": "map"}, "dump": True}, dumps=False)
+    z, g, back = [e for e in raw if "outputs" in e]
+    assert (z["line"]["steps"], g["line"]["steps"]) == (["Whole slice", "exact ×2.0"], ["Whole slice", "×2.0"]) and g["line"]["at"] == 1, g["line"]
+    panels, size, high = (g["grid"][k] for k in ("panels", "size", "tile_h"))
+    o, ext = outputs()["ps_output"], [*z["zoom"]["shown"]["a0"], *z["zoom"]["shown"]["a1"]]
+    lo, length = [float(v) for v in o.lo], float(o.length[0])
+    part = (np.array(ext) - np.repeat(lo[:2], 2)) / length
+    assert all(np.allclose(p["region"], part, rtol=0, atol=1e-9) for p in panels) and np.ptp(ext[:2]) > 2 * np.ptp(ext[2:]), (panels, part)
+    assert abs(high - size[2] * np.ptp(ext[2:]) / np.ptp(ext[:2])) <= 1 and size[1] == high, (size, high)
+    fig = json.loads((folder / "figure.json").read_text())["panels"]
+    assert all(np.allclose(p["ext"], ext) for p in fig), (fig[0]["ext"], ext)
+    stem = next(e["stem"] for e in raw if "stem" in e)
+    assert "_zoom-x{:.2f}to{:.2f}-y{:.2f}to{:.2f}Mpc_".format(*ext) in stem, stem
+    v = np.load(folder / fig[0]["values"]).T                           # (its points in the cells of the output's own grid)
+    i, j = (np.floor((a + (np.arange(m) + 0.5) / m * (b - a)) * N).astype(int) for m, a, b in ((v.shape[0], *part[:2]), (v.shape[1], *part[2:])))
+    np.testing.assert_array_equal(v, np.fromfile(build() / "ps_output.a_den", np.float32).reshape(N, N, N)[np.ix_(i, j, [12])][..., 0])
+    app(*st, {"save": {"path": str(folder / "script.png")}}, LAMINA_NATIVE_FIGURES="0", PYTHON=sys.executable, MATPLOTLIBRC=folder)
+    a, b = (Image.open(folder / f"{k}.png").size for k in ("app", "script"))
+    # (matplotlib 3.10 lays the names and numbers beside the panels out up to 1% wider than 3.11, whose layout the app has)
+    assert abs(a[0] - b[0]) <= 0.02 * b[0] and abs(a[1] - b[1]) <= 8, (a, b)
+    assert Image.open(folder / "bare.png").size == (2 * v.shape[0], v.shape[1]), (Image.open(folder / "bare.png").size, v.shape)
+    assert back["line"]["steps"] == z["line"]["steps"] and back["map"]["zoomed"] and back["map"]["plane"] == z["map"]["plane"], back["line"]
+    return f"app {a[0]}x{a[1]}, script {b[0]}x{b[1]}"
 
 
 def t_qt_flow_zoom():
     """A zoom's streamlines are seeded over the zoomed region (explore._geometry: the zoom's own window), not the
     whole slice's few lines through it magnified; the map again: over the whole slice."""
     d = app({"set": dict(SLICE, flow_mode="stream"), "dump": True}, {"drag": DRAG, "dump": True},
-            {"press": "zoom_out", "dump": True})
+            {"press": "step_0", "dump": True})
     whole, z, out = d
     s = z["zoom"]["shown"]
     o = outputs()["ps_output"]
@@ -1016,16 +1192,20 @@ words.check("the estimate and question before a long exact zoom (nothing cached,
 words.check("the question before an exact zoom of a large tessellation, none like it measured; one ended by the system", t_unasked, windows=None)
 words.check("an exact zoom loads the tessellation kept whole, an earlier build's too, and the question says so", t_whole, windows=None)
 words.check("the Qt tab: an exact zoom of a dragged square (the same cells as lamina explore zoom), the map's colours kept "
-      "(32) or stretched, from memory, Zoom out, the window magnified on another slice", t_qt_exact, windows=None)
-check("the Qt tab: the menu's Whole slice is the Zoom tab's", t_qt_whole_slice)
-check("the Qt tab: the zoom's and the figure grid's settings after a restart", t_qt_remembered)
+      "(32) or stretched, from memory, the whole slice, the window magnified on another slice", t_qt_exact, windows=None)
+check("the Qt tab: the menu's Whole slice, the first step over the map, a zoom that runs then", t_qt_whole_slice)
+check("the Qt tab: the zoom's, the nested zoom's and the figure grid's settings after a restart, an older version's too", t_qt_remembered)
 check("the Qt tab: the folder of the tessellation: the settings', the scratch folder's, beside the data, or where it is kept", t_qt_folders)
 words.check("the Qt tab: a zoom takes the colours of another Range, Clip or Smoothing as the map does", t_qt_colours, windows=None)
 words.check("the Qt tab: a deep zoom's window on another slice, about its middle", t_qt_deep_window, windows=None)
-words.check("the Qt tab: Magnify, Back through the view and the zoom level, a 3-cell slab's zoom (33)", t_qt_magnify_back_slab, windows=None)
+words.check("the Qt tab: Magnify, a step back and forward without a run, a 3-cell slab's zoom (33)", t_qt_magnify_back_slab, windows=None)
+check("the Qt tab: a zoom that ends once the step, the slice, the axis or the output has changed; the parts it evaluates", t_qt_meanwhile)
+check("the Qt tab: a rectangle dragged, the wheel, a pinch and double clicks at once", t_qt_gestures)
 check("the Qt tab: a thick slice across the face of a periodic box and its zoom: the same cells, the same title", t_qt_slab_face)
-words.check("the Qt tab: the figure grid's nested zoom evaluated by exact runs (the cells of lamina explore zoom), none "
-      "started by a slice step, from the store, Evaluate", t_qt_grid_exact, windows=None)
+words.check("the Qt tab: the nested zoom evaluated by exact runs (the cells of lamina explore zoom), none before "
+      "Evaluate nor by a slice step, from the store", t_qt_grid_exact, windows=None)
+check("the nested zoom starts with the regions zoomed on the map, their values shown again; it comes back as left", t_qt_nested_from_map)
+check("the figure grid of an evaluated zoom's region: the same part in every panel, saved by the app and the script", t_qt_figure_grid)
 check("the Qt tab: a zoom's flow lines seeded over the zoomed region", t_qt_flow_zoom)
 words.check("the Qt tab: a rectangle dragged on a hi-res slice is zoomed with exact cell averages, at least the slice's own "
       "side per side, on the grid slice holding it", t_qt_hires_zoom, windows=None)

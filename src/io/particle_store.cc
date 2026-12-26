@@ -582,7 +582,8 @@ bool psOpenParticleStore(User_options *userOptions, double const planned, double
     }
     MESSAGE::Message( MESSAGE::brief( userOptions->verboseLevel ) )
             << MESSAGE::cBold() << "PS-DTFE:" << MESSAGE::cReset() << " particle store: the list of " << N << " particles ("
-            << particlestore::ram( listBytes ) << ") stays on disk, in '" << I.dir << "'" << ( userOptions->verboseLevel==1 ? ".\n" : "" ) << MESSAGE::Flush;
+            << particlestore::ram( listBytes ) << ") stays on disk, in '" << I.dir << "'" << MESSAGE::Flush;
+    MESSAGE::Message( MESSAGE::shortOnly( userOptions->verboseLevel ) ) << ".\n" << MESSAGE::Flush;
     if ( not named )
         message << ": with it in memory the run would peak at ~" << particlestore::ram( plan.predicted ) << ", above the budget of "
                 << particlestore::ram( plan.budget ) << " ('--particle-store off' reads it all the same)";

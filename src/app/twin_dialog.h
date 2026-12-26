@@ -68,7 +68,7 @@ private:
     Ask* ask_;
     QTimer* ask_soon_;
     struct {
-        int box = 0, boxes = 0, grid = 0, keep = 0, code = 0, check = 0, monofonic = 0, gadget = 0, ics_only = 0, needs = 0;
+        int box = 0, boxes = 0, grid = 0, keep = 0, code = 0, redshifts = 0, check = 0, monofonic = 0, gadget = 0, ics_only = 0, needs = 0;
     } rows_;
     bool folder_edited_ = false, filling_ = false, refused_ = false;
     bool monofonic_missing_ = false, gadget_missing_ = false;      // when the window opened, or since

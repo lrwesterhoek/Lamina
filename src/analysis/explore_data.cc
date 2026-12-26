@@ -1327,6 +1327,12 @@ private:
 };
 }  // namespace
 
+void remember_headers(const std::string& snapdir) {
+    (void)tng_box(snapdir);
+    if (const auto files = combined_files(snapdir); !files.empty())
+        (void)remembered_value(files[0], "particles", [&] { return header_particles(files[0]); });
+}
+
 std::vector<std::pair<std::string, std::shared_ptr<OutputSet>>> find_outputs(const std::string& data_root,
                                                                              const std::vector<std::string>& extra_dirs) {
     Finder f;

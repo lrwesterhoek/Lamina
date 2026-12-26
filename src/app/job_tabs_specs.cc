@@ -109,23 +109,21 @@ bool machine_row(const jobs::JobSpec& s, const std::string& key) {
     return true;
 }
 
-namespace {
 // as chosen, whether its programs are built or not
 std::string precision_of(const jobs::JobSpec& s) {
     if (const auto own = s.own_precision()) return *own;
     const json::object* set = s.advanced.if_object();
     return set && set->contains("precision") ? "double" : "single";
 }
-}  // namespace
 
 // ---- the rows that the Grids page and the own-file page share
 void JobTabs::load_shared(const std::string& tab) {
     const jobs::JobSpec& s = tab_spec(tab);
     RunTabWidgets& w = shared_[tab];
-    w.quality->set_value(known_quality(s.quality));
+    // (a slice stack's own is no choice of this row: that of the grid files stays)
+    w.quality->set_value(known_quality(s.output() == "stack" && !grids_quality.empty() ? grids_quality : s.quality));
     set_checks(w.fields.checks, s.fields);
-    w.caustics->setChecked(s.caustics);
-    w.cusps->setChecked(s.caustic_cusps);
+    w.caustics->set_value(!s.caustics ? "none" : s.caustic_cusps ? "cusps" : "folds");
     w.run_mode->setCurrentIndex(w.run_mode->findData(qs(known_mode(s.run_mode))));
     w.start_over->setChecked(s.start_over);
     w.keep_tess->setChecked(s.keep_tess);
@@ -146,11 +144,13 @@ void JobTabs::read_shared(const std::string& tab) {
     jobs::JobSpec& s = tab_spec(tab);
     RunTabWidgets& w = shared_[tab];
     w.quality->offer("smooth", s.estimator() == "ps" && s.dim() == 3);
+    if (tab == "grids") grids_quality = w.quality->value();
     s.quality = s.output() == "stack" ? "exact" : w.quality->value();      // (a stack: its two methods are that choice)
     s.fields = checked_names(w.fields.checks);
-    s.caustics = w.caustics->isChecked();
     const bool smooth = s.smooth();                                         // (the rows that Smooth hides count as off)
-    s.caustic_cusps = w.cusps->isChecked() && w.caustics->isChecked() && !smooth;
+    w.caustics->offer("cusps", !smooth, "folds");
+    s.caustics = w.caustics->value() != "none";
+    s.caustic_cusps = w.caustics->value() == "cusps";
     s.run_mode = w.run_mode->currentData().toString().isEmpty() ? "balanced" : ss(w.run_mode->currentData().toString());
     s.start_over = w.start_over->isChecked();
     s.keep_tess = w.keep_tess->isChecked();
@@ -195,7 +195,6 @@ void JobTabs::load_into_widgets() {
     g.grid->setText(QString::number(s.grid));
     vg_check_->setChecked(s.slice_vel_grad);
     g.prefix->setText(qs(s.output_prefix));
-    g.plan_only->setChecked(s.plan_only);
     output_pair_->set_value(s.output());
     for (auto& [name, cb] : stack_checks_) cb->setChecked(jobs::detail::contains(s.stack_fields, name));
     stack_cols_->setChecked(s.stack_columns);
@@ -210,6 +209,7 @@ void JobTabs::load_into_widgets() {
     p_super_->setValue(int(p.supersample));
     p_window_->setText(qs(p.window_));
     p_render_->setChecked(p.render);
+    p_run_->set_value(p.own_snapshots ? "own" : "ticked");
     // Custom snapshot
     jobs::CustomSpec& c = custom;
     RunTabWidgets& ow = shared_["custom"];
@@ -254,8 +254,9 @@ void JobTabs::load_into_widgets() {
 void JobTabs::read_widgets() {
     spec.data_root = plots.data_root = pipe.data_root = data.data_root = root_;
     share_sim();
-    const bool there = jobs::detail::is_dir(sim_path());
-    if (there) {      // (not there now, as on a disk that is unplugged: the ticks and the hi-res slice stay)
+    // (not there now, as on a disk that is unplugged, or not listed since it came back: the ticks and the hi-res slice stay)
+    const bool there = listed_ && jobs::detail::is_dir(sim_path());
+    if (there) {
         std::vector<int64_t>& ticks = snaps_page_ == PLOTS ? plots.snapshots : spec.snapshots;
         ticks.clear();
         for (const auto& v : checked_data(snap_list_)) ticks.push_back(v.to_number<int64_t>());
@@ -266,7 +267,7 @@ void JobTabs::read_widgets() {
     spec.tess_folder = pipe.tess_folder = custom.tess_folder = kept_tessellations();
     pipe.figures_root_ = plots.figures_root_ = figures_folder();
     // Data
-    data.snapshots.clear();
+    if (d_table_->rowCount()) data.snapshots.clear();     // (no rows: no data folder now)
     for (int r = 0; r < d_table_->rowCount(); r++)
         if (d_table_->item(r, 0)->checkState() == Qt::Checked)
             data.snapshots.push_back(d_table_->item(r, 0)->data(Qt::UserRole).toLongLong());
@@ -290,7 +291,7 @@ void JobTabs::read_widgets() {
     s.output_prefix = text_of(g.prefix);
     jobs::prefix_of_quality(s.output_prefix, s);
     if (ss(g.prefix->text()) != s.output_prefix) g.prefix->setText(qs(s.output_prefix));
-    s.plan_only = g.plan_only->isChecked();
+    s.plan_only = dry_run;
     const QString plane = plane_combo_->currentData().toString();
     if (s.smooth()) s.slice_plane.clear();
     else if (there || plane == kNewSlice) s.slice_plane = plane == kNewSlice ? "" : ss(plane);
@@ -304,7 +305,9 @@ void JobTabs::read_widgets() {
         for (const auto& v : checked_data(p_sims_)) p.sims.emplace_back(v.as_string());
     }
     if (!sim.empty()) p.sims.insert(p.sims.begin(), sim);
-    p.snapshots = s.snapshots;
+    p.own_snapshots = p_run_->value() == "own" && p.sims.size() > 1;
+    p.snapshots = p.own_snapshots ? std::vector<int64_t>{} : s.snapshots;
+    if (p.own_snapshots) p.start_over = false;            // (what is missing, not what is there)
     p.grid = s.grid;
     p.output_prefix = s.output_prefix;
     p.vel_grad = s.slice_vel_grad;

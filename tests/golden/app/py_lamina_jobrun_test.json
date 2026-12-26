@@ -213,7 +213,7 @@
   "log | Error: snapshot 004: <TMP>/app/q root/TNG50/TNG50-3-Dark/snapdir_004/combined_004.hdf5: unable to open the snapshot header (file signature not found: not an HDF5 file)",
   "log | !! Field maps, snapshot 004: exit 1",
   "status: Queue finished: 2 done, 2 failed",
-  "banner: <b>The run failed.</b> See the end of the log.",
+  "banner: fields again: <b>The run failed.</b> See the end of the log.<br>fields of 004: <b>The run failed.</b> See its last lines in the log.",
   "bar: failed"
  ],
  "queue, unreadable and running: before": [

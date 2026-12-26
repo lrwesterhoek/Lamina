@@ -2,6 +2,7 @@
 // kept per question.
 #include "../posix_compat.h"
 
+#include <algorithm>
 #include <chrono>
 #include <cmath>
 #include <deque>
@@ -12,10 +13,13 @@
 #include <set>
 #include <sstream>
 #include <thread>
+#include <tuple>
 
 #include "jobs.h"
 #include "jobs_detail.h"
+#include "manifest.h"
 #include "proc.h"
+#include "util.h"
 
 #ifndef _WIN32
 extern char** environ;
@@ -185,6 +189,76 @@ ToCompute RunSpec::to_compute() const {
     return out;
 }
 
+namespace {
+int64_t cube_side(uintmax_t bytes) {                  // of a scalar grid's file, in single or double precision; 0: no cube
+    int64_t side = 0;
+    for (const double value : {4., 8.})
+        if (const int64_t k = std::llround(std::cbrt(double(bytes) / value)); double(k) * double(k) * double(k) * value == double(bytes)) side = k;
+    return side;
+}
+
+// the snapshot file has changed since the run that the grids' manifest records
+bool made_of_another(const std::string& snapdir, const std::string& name) {
+    const auto run = manifest_section(join(snapdir, name), "run");
+    const json::value* in = run ? run->if_contains("inputs") : nullptr;
+    if (!in || !in->is_object()) return false;
+    for (const auto& kv : in->as_object()) {
+        const std::string file = name_of(std::string(kv.key()));
+        if (file.rfind("combined_", 0) != 0 || file == "combined_ics.hdf5" || !kv.value().is_object()) continue;
+        const FileStamp now = lamina::file_stamp(join(snapdir, file));
+        const auto& was = kv.value().as_object();
+        if (now.ok() && was.contains("size") && was.contains("mtime_ns") &&
+            (json_int(was.at("size")) != now.size || json_int(was.at("mtime_ns")) != now.mtime_ns))
+            return true;
+    }
+    return false;
+}
+
+std::string cubed(int64_t side) { return std::to_string(side) + kCube; }
+}  // namespace
+
+OnDisk grids_on_disk(const std::string& snapdir, const std::string& prefix, const std::string& estimator) {
+    OnDisk d;
+    if (!has_outputs(snapdir, prefix, estimator)) return d;
+    d.there = true;
+    const std::string name = estimator == "ps" ? prefix : "output";
+    for (const char* ext : {".a_den", ".den"}) {
+        std::error_code ec;
+        const auto bytes = std::filesystem::file_size(join(snapdir, name + ext), ec);
+        if (!ec && bytes) d.side = std::max(d.side, cube_side(bytes));
+    }
+    d.old = made_of_another(snapdir, name);
+    d.text = (d.side ? cubed(d.side) : "grids") + (d.old ? ", out of date" : "");
+    return d;
+}
+
+OnDisk plot_grids_on_disk(const std::string& snapdir, const std::string& method, const std::string& prefix) {
+    const OnDisk ps = method == "dtfe" && prefix.empty() ? OnDisk() : grids_on_disk(snapdir, prefix.empty() ? "ps_output" : prefix, "ps");
+    const OnDisk dtfe = method == "ps" || !prefix.empty() ? OnDisk() : grids_on_disk(snapdir, "", "dtfe");
+    return !dtfe.there || (ps.there && ps.side >= dtfe.side) ? ps : dtfe;
+}
+
+OnDisk stack_on_disk(const std::string& snapdir, const std::string& method, int64_t grid) {
+    OnDisk best;
+    int64_t written = 0, slices = 0;
+    const std::string kind = method == "exact" ? "exact_stack_z" : "pointeval_stack_z";
+    std::error_code ec;
+    for (const auto& e : std::filesystem::directory_iterator(snapdir, ec)) {
+        const std::string name = e.path().filename().generic_string();
+        if (name.rfind(kind, 0) != 0) continue;
+        const auto st = stack_state(join(snapdir, name));
+        if (!st || !st->readable || st->nu <= 0 || st->slices <= 0) continue;
+        const bool whole = st->written >= st->slices;
+        // the size asked for, else a finished one, else the largest
+        const auto rank = [&](bool there, int64_t side) { return std::tuple(side == grid, there, side); };
+        if (slices && rank(whole, st->nu) <= rank(best.there, best.side)) continue;
+        best.there = whole, best.side = st->nu, written = st->written, slices = st->slices;
+    }
+    if (slices)
+        best.text = best.there ? cubed(best.side) + " stack" : std::to_string(written) + " of " + std::to_string(slices) + " slices";
+    return best;
+}
+
 Problems overwrite_problems(const std::string& sim, const std::string& data_root, const std::string& root_name, const ToCompute& c,
                             bool named) {
     std::vector<int64_t> snaps;
@@ -194,10 +268,7 @@ Problems overwrite_problems(const std::string& sim, const std::string& data_root
         const auto bytes = std::filesystem::file_size(join(sim_dir(sim, data_root), "snapdir_" + snap3(n) + "/" + root_name + ".a_den"), ec);
         if (ec || !bytes || c.unsure.count(n)) continue;
         snaps.push_back(n);
-        int64_t side = 0;                               // (single or double values; 0: no cube)
-        for (const double value : {4., 8.})
-            if (const int64_t k = std::llround(std::cbrt(double(bytes) / value)); double(k) * double(k) * double(k) * value == double(bytes)) side = k;
-        sides.insert(side);
+        sides.insert(cube_side(bytes));
     }
     if (snaps.empty()) return {};
     const std::string size = sides.size() == 1 && *sides.begin() > 0 ? std::to_string(*sides.begin()) + kCube + " " : "";

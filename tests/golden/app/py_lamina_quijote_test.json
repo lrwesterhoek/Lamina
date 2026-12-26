@@ -58,6 +58,8 @@
   "    [ ] z = 1",
   "    [ ] z = 0.5",
   "    [x] z = 0",
+  "  row Memory",
+  "    text (of this computer)",
   "group 2. Download it with Globus",
   "  row",
   "    text Needs a free Globus account and <a href=\"https://www.globus.org/globus-connect-personal\">Globus Connect Personal</a>; allow external disks in its Preferences",
@@ -102,6 +104,6 @@
   "one that stopped half way: Quijote-h_p-2's set-up has not finished: Run starts it again (log: <TMP>/app/data/Quijote/Quijote-h_p-2/quijote.runlog)"
  ],
  "Data tab: a Quijote box's snapshot": [
-  "Quijote boxes come through Globus: use Quijote box… above"
+  "Quijote boxes come through Globus: use Quijote box… under Other simulations"
  ]
 }

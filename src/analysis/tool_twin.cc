@@ -1148,7 +1148,7 @@ int run_twin(int argc, char** argv) {
             const double free_gb = disk_free_bytes(nearest_folder(root.string())) / 1e9;
             if (free_gb > 0. && disk_gb > free_gb && !write_only)
                 say("  WARNING: only " + g3(free_gb) + " GB free on that disk: " +
-                    (going_on ? "make room" : "fewer --redshifts or another folder"));
+                    (going_on ? "make room" : ics_only ? "fewer --particles or another folder" : "fewer --redshifts or another folder"));
         }
         if (code == "gadget4" && ranks > cpus * nodes)
             say("  WARNING: " + std::to_string(ranks) + " ranks on " + std::to_string(cpus * nodes) +

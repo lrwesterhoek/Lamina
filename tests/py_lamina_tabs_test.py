@@ -15,6 +15,7 @@ import shutil
 import struct
 import subprocess
 import sys
+import time
 from pathlib import Path
 
 from _app_golden import AppGolden, outline, plain_env, plain_home, plain_repo
@@ -56,7 +57,7 @@ def t_presets():
         d = spec.to_dict() if rng.random() < 0.7 else rs.CustomSpec(grid=rng.choice([64, 128])).to_dict()
         name = rng.choice(list(P.BUILTIN_PRESETS) + ["mine"])
         settings = (P.BUILTIN_PRESETS[name][1] if name != "mine" else
-                    {"grid": rng.choice([128, 128.0, 256]), "quality": "fast", "run_mode": "gentle", "bogus": 1,
+                    {"grid": rng.choice([128, 128.0, 256]), "quality": "fast", "output_prefix": "other", "bogus": 1,
                      "caustics": rng.choice([0, 1, False]), "fields": ["density_a"], "estimator": "dtfe"})
         cases.append({"spec": d, "settings": dict(settings), "planes": rng.choice([[], planes, planes[:1]])})
     pr = subprocess.run([str(LAMINA), "job", "presets"], input=json.dumps(cases), capture_output=True, text=True,
@@ -72,6 +73,7 @@ def t_presets():
         want = {"changed": changed, "capture": P.capture((rs.RunSpec if is_run else rs.CustomSpec).from_dict(
                     json.loads(json.dumps(c["spec"])))), "names": P.preset_names(c["settings"])[mine:]}
         g["names"] = g["names"][mine:]
+        g["capture"] = {k: v for k, v in g["capture"].items() if k in want["capture"]}      # (the app keeps more: t_own_presets)
         after = spec.to_dict()
         gspec = g["spec"]
         diff = {k: (gspec.get(k), after.get(k)) for k in set(after) | set(gspec) if gspec.get(k) != after.get(k)
@@ -340,6 +342,50 @@ def t_add_snapshots(tmp):
         assert field == [left], (text, field)
 
 
+def t_data_page(tmp):
+    """The Data tab: the simulations on the disk before the others in its menu, the snapshots first on the page; the initial
+    conditions of a TNG simulation that lacks them ticked, counted and with their size, until they are unticked for it."""
+    import h5py
+    from PySide6.QtCore import QSettings
+    root, _ = tab_root(tmp / "data page")
+    here, there, away = "TNG50-3-Dark", "TNG100-3-Dark", "TNG300-3-Dark"
+    snap = root / "TNG100" / there / "snapdir_099"
+    snap.mkdir(parents=True, exist_ok=True)
+    with h5py.File(snap / "combined_099.hdf5", "w") as h:
+        h.create_group("Header").attrs["Redshift"] = 0.0
+    (root / "TNG50" / "TNG50-4-Dark").mkdir(exist_ok=True)                     # (its folder only)
+    ini = tmp / "data page.ini"
+    ini.unlink(missing_ok=True)
+    s = QSettings(str(ini), QSettings.IniFormat)
+    s.setValue("data_root", str(root)), s.setValue("sim", here)
+    s.sync()
+
+    def ask(*rows, disk=2000, choose=None):
+        got = app_tabs(None, [0], tmp, env=plain_env(TMP, LAMINA_FREE_DISK_GB=disk), app_args=["--settings", str(ini)], set=list(rows),
+                       typed=choose and {"tab": 0, "field": "data_simulation", "text": choose})
+        tab = got["tabs"][0]
+        return got, tab, next(w for w in _widgets(tab["page"]) if w.get("id") == "get_ics")["checked"], json.dumps(tab, ensure_ascii=False)
+    got, tab, ticked, text = ask()
+    menu = [i[0] for i in next(w for w in _widgets(tab["data_panel"]) if w["kind"] == "combo" and w["editable"])["items"]]
+    assert menu[:4] == ["TNG50-3-Dark", "TNG50-4-Dark", "TNG100-3-Dark", ""] and away in menu[4:] and here not in menu[4:], menu
+    groups = [w["title"] for w in _widgets(tab["page"]) if w["kind"] == "group"]
+    assert groups == ["Snapshots", "Get", "Other simulations"], groups
+    job = got["jobs"]["data"]
+    assert ticked and job["download_ics"] and job["convert_ics"] and "≈ 5.0 GB" in text, "540³ particles of 32 bytes"
+    assert "5.0 GB to download, 5.0 GB merged" in tab["panel"]["estimate"], tab["panel"]["estimate"]
+    lone = [t for t, _ in tab["panel"]["checks"]]
+    assert "No snapshot ticked: only the initial conditions" in " ".join(lone), lone
+    short = ask(disk=6)[1]["panel"]["checks"]
+    assert any("Not enough disk: ~10.1 GB needed" in t for t, _ in short), short
+    assert not ask({"get_ics": False})[2] and not ask()[2], "unticked by hand: kept"
+    assert ask(choose=there)[2] and not ask(choose=here)[2], "for that simulation"
+    assert ask({"get_ics": True})[2] and ask()[2]
+    with h5py.File(root / "TNG50" / here / "combined_ics.hdf5", "w") as h:
+        h.create_group("Header")
+    got, tab, ticked, text = ask()
+    assert not ticked and "to download" not in tab["panel"]["estimate"] and "≈ 5.0 GB" not in text, tab["panel"]["estimate"]
+
+
 def t_named_choices(tmp):
     """Choices of a figure script under names of their own ("names" in figure_sets.json): the page shows the names, the
     job and the saved settings hold the script's values, and a shown text an older version saved is read as its value."""
@@ -444,8 +490,8 @@ def check_cases(tmp):
 
 
 def t_one_simulation(tmp):
-    """Data, Grids and Plots have one simulation, Grids and Plots their own snapshots: choosing another simulation anywhere
-    drops every tick; the list an older version saved fills both; a simulation that is not in the data folder stays chosen,
+    """Data, Grids and Plots have one simulation, Grids and Plots their own snapshots: another simulation chosen anywhere has
+    no ticks, and the first one's are there again when it is chosen again; the list an older version saved fills both; a simulation that is not in the data folder stays chosen,
     and a data folder that is gone for once loses nothing."""
     import h5py
     from PySide6.QtCore import QSettings
@@ -472,6 +518,12 @@ def t_one_simulation(tmp):
         assert got == [(there, [])] * 3, (tab, got)
     for text in ("", here):                                         # nothing typed, or the one there was: the ticks stay
         assert chosen(ask(typed={"tab": 0, "field": "data_simulation", "text": text})["jobs"])[2] == (here, [50, 99]), text
+    for look, field in ((0, "data_simulation"), (1, "simulation"), (3, "simulation")):   # another one, one tick there, back, and there again
+        did = ask(do=[{"tab": look}, {"set": [{field: there}]}, {"tab": 1}, {"set": [{"snapshots": ["99"]}]}, {"tab": look}, {"set": [{field: here}]},
+                      {"set": [{field: there}]}])["did"]
+        got = [chosen(did[i]["jobs"]) for i in (1, 3, 5, 6)]
+        mine, theirs = [(here, [4, 33]), (here, [33]), (here, [50, 99])], [(there, [99]), (there, []), (there, [])]
+        assert got == [[(there, [])] * 3, theirs, mine, theirs], (look, got)
 
     ini = tmp / "one simulation.ini"
     old = json.loads(json.dumps(base))
@@ -499,6 +551,21 @@ def t_one_simulation(tmp):
         got = ask(None, ini=ini)["jobs"]
         assert chosen(got) == [(here, [4, 33]), (here, [99]), (here, [])], chosen(got)
         assert (got["spec"]["slice_plane"], got["pipeline"]["sims"]) == (slice_plane, sims), (slice_plane, sims, got["spec"], got["pipeline"])
+    # (the disk gone and back while the app is open: the ticks and the slice stay, and the list is there again)
+    away, ics = str(root.with_name("away")), root / "TNG50" / here / "combined_ics.hdf5"
+    did = ask({**base, "spec": {**base["spec"], "slice_plane": str(plane)}},
+              do=[{"tab": 0, "rename": [str(root), away]}, {"tab": 1}, {"rename": [away, str(root)], "set": [{"grids_grid": "64"}]}])["did"]
+    assert not did[1]["snapshots"] and [s[2] for s in did[2]["snapshots"]] == [True, True, False], did[2]["snapshots"]
+    assert (did[2]["jobs"]["spec"]["snapshots"], did[2]["jobs"]["spec"]["slice_plane"]) == ([4, 33], str(plane)), did[2]["jobs"]["spec"]
+    ics.write_bytes(b"there")                                       # ... and a session that starts without it
+    s = QSettings(str(ini), QSettings.IniFormat)
+    s.setValue("data", json.dumps(base["data"]))
+    s.sync()
+    root.rename(away)
+    did = ask(None, ini=ini, do=[{"tab": 1}, {"set": [{"grids_grid": "128"}]}, {"rename": [away, str(root)], "set": [{"grids_grid": "256"}]}, {"set": [{"simulation": there}]}])["did"]
+    ics.unlink()
+    assert [(d["jobs"]["data"]["convert_ics"], d["jobs"]["data"]["snapshots"]) for d in did[:3]] == [(True, [50, 99])] * 2 + [(False, [50, 99])], did
+    assert chosen(did[3]["jobs"])[0] == (there, []), did[3]["jobs"]["spec"]
     # (another simulation's: neither its hi-res slice nor, twice, the one chosen)
     root.rename(root.with_name("away"))
     got = ask(None, ini=ini, type={"tab": 0, "field": "data_simulation", "text": there})["jobs"]
@@ -555,10 +622,13 @@ def t_new_slice(tmp):
     # (another simulation chosen: the one before is not ticked beside it)
     now = ask(job(), type={"tab": 1, "field": "simulation", "text": there})[0]["jobs"]
     assert now["spec"]["sim"] == there and now["pipeline"]["sims"] == [there], now["pipeline"]["sims"]
-    for change in ({}, {"slice": True}):
+    for change in ({}, {"slice": True}):                   # (a dry run takes nothing: "Make everything again" stays for the run itself)
         d = job(spec={"plan_only": True, "start_over": True}, **change)
         _, lines, knobs = ask(d)
-        assert knobs[0]["DRY_RUN"] == "1" and "FORCE" in knobs[0] and len(lines) == 1, lines
+        assert "DRY_RUN" not in knobs[0] and "FORCE" in knobs[0], lines
+        dry = ask(d, do=[{"tab": 1}, {"menu": "Add dry run to queue"}])[0]["did"][1]
+        assert dry["enabled"] and len(dry["queue"]) == 1 and dry["queue"][0].endswith("dry run"), dry["queue"]
+        assert [dry["jobs"][k].get(x, False) for k in ("spec", "pipeline") for x in ("start_over", "plan_only")] == [True, False] * 2, dry["jobs"]
         now = ask(d, enqueue=[1])[0]["jobs"]
         assert not any(now[k].get(x) for k in ("spec", "pipeline") for x in ("start_over", "plan_only")), now["spec"]
     words.say("Grids: the estimate with a new hi-res slice, with more simulations", said)
@@ -581,6 +651,290 @@ def t_new_slice(tmp):
         assert rows == {k: old["pipeline"][k] for k in rows} and now["pipeline"]["sims"] == [here], (rows, now["pipeline"])
         combo = next(w for w in _widgets(got["tabs"][0]["page"]) if w["kind"] == "combo" and "Choose a preset" in str(w))
         assert "'mine'" in str(combo), combo
+
+
+def t_dry_run(tmp):
+    """The Run menu's Dry run says what the job would do and makes nothing; it is off where the job has none (a slice stack, a file of
+    one's own), and nothing of it stays: the next job is a real one."""
+    root = tmp / "dry run"
+    file = mini_root(root)
+    spec = {"data_root": str(root), "sim": "MINI", "snapshots": [99], "grid": 16, "fields": ["density_a"], "keep_tess": False}
+    before = sorted(x.name for x in file.parent.iterdir())
+    did = app_tabs({"spec": spec}, [1], tmp, root=root, env=plain_env(TMP), do=[{"tab": 1}, {"menu": "Dry run"}, {"wait": True}])["did"]
+    assert did[1]["enabled"] and "DRY RUN" in did[2]["log"].upper(), did[2]["log"][-1500:]
+    assert sorted(x.name for x in file.parent.iterdir()) == before, sorted(file.parent.iterdir())
+    assert "plan_only" not in did[2]["jobs"]["spec"], did[2]["jobs"]["spec"]
+    for change, tab in (({"output": "stack"}, 1), ({"snapshots": []}, 1), ({}, 2), ({}, 3)):
+        did = app_tabs({"spec": {**spec, **change}}, [1], tmp, root=root, env=plain_env(TMP), do=[
+            {"tab": tab}, {"menu": "Dry run"}, {"menu": "Add dry run to queue"}])["did"]
+        assert not (did[1]["enabled"] or did[2]["enabled"] or did[2]["queue"] or did[2]["running"]), (change, tab, did[2])
+
+
+def t_each_its_own(tmp):
+    """More simulations: the ticked snapshots, those that a simulation does not have named in the checks; or what each one lacks, which
+    needs no tick, and neither the list nor Make everything again; the choice is remembered."""
+    from PySide6.QtCore import QSettings
+    root = tmp / "each its own"
+    file = mini_root(root)
+    for sim, n in (("MINI", 50), ("MINJ", 99), ("MINK", 50), ("MINK", 99)):
+        to = root / sim / f"snapdir_{n:03d}" / f"combined_{n:03d}.hdf5"
+        to.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy(file, to)
+    spec = {"data_root": str(root), "sim": "MINI", "snapshots": [50, 99], "grid": 16, "fields": ["density_a"], "keep_tess": False}
+    run_job("grids", {**spec, "snapshots": [99]})
+    jobs = {"spec": spec, "pipeline": {"data_root": str(root), "sims": ["MINI", "MINJ", "MINK"], "slice": False}}
+    ini = tmp / "each its own.ini"
+    ini.unlink(missing_ok=True)
+
+    def ask(jobs, **more):
+        return app_tabs(jobs, [1], tmp, root=root, env=plain_env(TMP), app_args=["--settings", str(ini)], **more)
+    got = ask(jobs)["tabs"][0]["panel"]
+    assert "SNAPS='50 99'" in got["commands"] or "SNAPS=50 99" in got["commands"], got["commands"]
+    said = [f"ticked: {c}" for c, _ in got["checks"]] + [f"ticked: {got['estimate'].split('   ·   ')[-3:]}"]
+    assert any("MINJ" in c and "050" in c for c, _ in got["checks"]), got["checks"]
+    got = ask({**jobs, "spec": {**spec, "start_over": True}}, do=[{"tab": 1}, {"set": [{"which_snapshots": "own"}]}])
+    now, tab, pipe = got["did"][1], got["tabs"][0], got["did"][1]["jobs"]["pipeline"]
+    assert pipe["own_snapshots"] and not pipe.get("snapshots") and not pipe["start_over"] and now["run"]["enabled"], pipe
+    assert " SNAPS=" not in tab["panel"]["commands"] and "FORCE" not in tab["panel"]["commands"], tab["panel"]["commands"]
+    assert not next(w for w in _widgets(tab["data_panel"]) if w.get("id") == "snapshots")["enabled"]
+    # (greyed for one reason, said in the same words in the list of snapshots and at Make everything again)
+    why = [w["tip"] for part in tab.values() for w in _widgets(part) if str(w.get("tip") or "").startswith("Each simulation")]
+    assert len(why) > 1 and len(set(why)) == 1, why
+    assert now["jobs"]["spec"]["snapshots"] == [50, 99], now["jobs"]["spec"]              # (the ticks wait)
+    said += [f"each its own: {c}" for c, _ in tab["panel"]["checks"]] + [f"each its own: {tab['panel']['estimate'].split('   ·   ')[-3:]}"]
+    # (nothing ticked: the job stands; and it is remembered)
+    got = ask({**jobs, "spec": {**spec, "snapshots": []}, "pipeline": {**jobs["pipeline"], "own_snapshots": True}},
+              do=[{"tab": 1}, {"set": [{"which_snapshots": "own"}]}])
+    assert got["tabs"][0]["panel"]["run"]["enabled"], got["tabs"][0]["panel"]["checks"]
+    assert json.loads(QSettings(str(ini), QSettings.IniFormat).value("pipeline"))["own_snapshots"] is True
+    assert ask(None)["jobs"]["pipeline"]["own_snapshots"] is True
+    # (one simulation again: the ticked ones)
+    now = ask(None, do=[{"tab": 1}, {"set": [{"more_simulations": []}]}])["did"][1]["jobs"]["pipeline"]
+    assert "own_snapshots" not in now and now["sims"] == ["MINI"], now
+    words.say("Grids: more simulations, the ticked snapshots and each one's own", said)
+
+
+def t_marks(tmp):
+    """What the lists of snapshots say is there: the size of the grids, pale on Grids where nothing is left to run at the size asked for,
+    out of date where the snapshot file has changed; with Output on Slice stack the stack. Not yet run ticks what has none."""
+    import h5py
+    root = tmp / "marks"
+    sim = root / "TNG50" / "TNG50-3-Dark"
+    for n in (4, 17, 33, 50, 67, 99):
+        d = sim / f"snapdir_{n:03d}"
+        d.mkdir(parents=True, exist_ok=True)
+        with h5py.File(d / f"combined_{n:03d}.hdf5", "w") as h:
+            h.create_group("Header").attrs["Redshift"] = 0.0
+
+    def cube(n, name, side, value=4):
+        with open(sim / f"snapdir_{n:03d}" / name, "wb") as f:
+            f.truncate(side ** 3 * value)
+    for n, name, side, value in ((17, "ps_output", 64, 4), (33, "ps_output", 512, 4), (33, "other", 128, 4), (50, "ps_output", 256, 8), (67, "ps_output", 512, 4)):
+        for ext in ("a_den", "a_vel"):
+            cube(n, f"{name}.{ext}", side, value)
+    stamp = os.stat(sim / "snapdir_067/combined_067.hdf5")
+    for n, size in ((33, None), (67, stamp.st_size - 1)):
+        file = sim / f"snapdir_{n:03d}" / f"combined_{n:03d}.hdf5"
+        st = os.stat(file)
+        (file.parent / "ps_output.manifest.json").write_text(json.dumps({"manifest": 1, "run": {"inputs": {
+            str(file): {"size": size or st.st_size, "mtime_ns": st.st_mtime_ns}}}}))
+    cube(99, "output.a_den", 2)
+    for n, name, nu, written in ((4, "exact_stack_z512", 512, 40), (17, "exact_stack_z512", 512, 512), (33, "exact_stack_z256", 256, 256), (50, "pointeval_stack_z512", 512, 512)):
+        d = sim / f"snapdir_{n:03d}" / name
+        d.mkdir()
+        (d / "stack.json").write_text(json.dumps({"method": "exact", "fields": ["density"], "slices": nu, "nu": nu, "nv": nu}))
+        (d / "done.u8").write_bytes(b"\1" * written + b"\0" * (nu - written))
+    spec = {"data_root": str(root), "sim": "TNG50-3-Dark", "snapshots": [], "grid": 512}
+    did = app_tabs({"spec": spec, "plots": {"data_root": str(root), "sim": "TNG50-3-Dark"}}, [1], tmp, root=root, env=plain_env(TMP), do=[
+        {"tab": 1}, {"click": "mark"}, {"set": [{"grids_grid": "64"}]}, {"set": [{"grids_prefix": "other"}]}, {"set": [{"grids_prefix": "ps_output"}, {"grids_grid": "512"}]},
+        {"set": [{"output": "stack"}]}, {"click": "mark"}, {"set": [{"stack_method": "point"}]}, {"tab": 3}, {"click": "mark"}])["did"]
+
+    def marks(step):
+        return {int(text[:3]): (re.sub(r"^\d+ z = [\d.]+ ?", "", text), colour) for text, colour, _ in did[step]["snapshots"]}
+
+    def ticked(step):
+        return [int(text[:3]) for text, _, on in did[step]["snapshots"] if on]
+    pale, old, green, none = "#808080", "#b26a00", "#2e7d32", ("", "")
+    assert marks(0) == {4: none, 17: ("64³", ""), 33: ("512³", pale), 50: ("256³", ""), 67: ("512³, out of date", old), 99: none}, marks(0)
+    assert ticked(1) == [4, 99], ticked(1)
+    assert marks(2) == {**marks(0), 17: ("64³", pale), 50: ("256³", pale)}, marks(2)
+    assert marks(3) == {n: ("128³", pale) if n == 33 else none for n in marks(0)}, marks(3)
+    assert marks(5) == {4: ("40 of 512 slices", ""), 17: ("512³ stack", pale), 33: ("256³ stack", ""), 50: none, 67: none, 99: none}, marks(5)
+    assert ticked(6) == [4, 50, 67, 99], ticked(6)
+    assert marks(7) == {n: ("512³ stack", pale) if n == 50 else none for n in marks(0)}, marks(7)
+    assert marks(8) == {4: none, 17: ("64³", green), 33: ("512³", green), 50: ("256³", green), 67: ("512³, out of date", old),
+                        99: ("2³", green)}, marks(8)                                        # (standard DTFE's, where there is no other)
+    assert ticked(9) == [17, 33, 50, 67, 99], ticked(9)
+
+
+def t_ticks(tmp):
+    """A tick clicked while an output prefix or a grid size is being typed is set; a snapshot that has gone since it was ticked is not in the
+    job; the marks of a greyed list are grey too."""
+    import h5py
+    from PIL import Image
+    root, steps, kept = tmp / "ticks", tmp / "ticks.json", tmp / "ticks.ini"
+    kept.unlink(missing_ok=True)
+    for sim, there in (("AAA", (*range(20), 50, 99)), ("BBB", (50, 99))):
+        for n in there:
+            d = root / sim / f"snapdir_{n:03d}"
+            d.mkdir(parents=True, exist_ok=True)
+            with h5py.File(d / f"combined_{n:03d}.hdf5", "w") as h:
+                h.create_group("Header").attrs["Redshift"] = 0.0
+            (d / "ps_output.a_den").write_bytes(b"\0" * 64 ** 3 * 4)
+            (d / "ps_output.manifest.json").write_text(json.dumps({"manifest": 1, "run": {"inputs": {
+                str(d / f"combined_{n:03d}.hdf5"): {"size": 1, "mtime_ns": 1}}}}))
+    grabs = [tmp / f"ticks {x}.png" for x in ("ticked", "own")]
+    steps.write_text(json.dumps({"steps": [
+        {"window": [1300, 900]}, {"tab": 1}, {"job_tabs": [
+            {"set": [{"simulation": "AAA"}]}, {"tick": "099"}, {"tick": "050", "typing": {"grids_prefix": "other"}},
+            {"tick": "099", "typing": {"grids_prefix": "ps_output"}}, {"tick": "099", "typing": {"grids_grid": "64"}},
+            {"set": [{"more_simulations": ["BBB"]}]}]}, {"sleep": 300}, {"grab": str(grabs[0])},
+        {"job_tabs": [{"set": [{"which_snapshots": "own"}]}]}, {"sleep": 300}, {"grab": str(grabs[1])},
+        {"job_tabs": [{"tab": 3}, {"set": [{"simulation": "BBB"}]}]}, {"grab": str(tmp / "ticks gone.png")}, {"sleep": 3000},
+        {"job_tabs": [{"set": [{"simulation": "AAA"}]}]}, {"tab": 1}, {"widgets": True}]}))
+    pr = subprocess.Popen([str(APP), "--root", str(root), "--settings", str(kept), "--explore-steps", str(steps)], stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                          text=True, env=plain_env(TMP))
+    while pr.poll() is None and not (tmp / "ticks gone.png").exists():
+        time.sleep(0.02)
+    shutil.rmtree(root / "AAA/snapdir_050")
+    out, err = pr.communicate(timeout=300)
+    assert pr.returncode == 0, err[-800:]
+    did = next(x["job_tabs"] for x in json.loads(out) if "job_tabs" in x)
+    got = [(d["jobs"]["spec"]["output_prefix"], d["jobs"]["spec"]["grid"], d["jobs"]["spec"]["snapshots"],
+            [int(text[:3]) for text, _, on in d["snapshots"] if on]) for d in did[1:5]]
+    assert got == [("ps_output", 512, [99], [99]), ("other", 512, [50, 99], [50, 99]), ("ps_output", 512, [50], [50]), ("ps_output", 64, [50, 99], [50, 99])], got
+
+    def orange(file):
+        im = Image.open(file).convert("RGB")
+        return sum(n for n, (r, g, b) in im.crop((0, 0, im.width * 3 // 5, im.height // 2)).getcolors(1 << 24) if r > 150 and r - b > 110 and 40 < r - g < 110)
+    seen = [orange(x) for x in grabs]
+    assert seen[0] > 40 and not seen[1], seen
+
+    command = re.search(r"run_ps_dtfe\.sh -s AAA[^\"]*", json.dumps(json.loads(out)[-1]["panel"]))[0]
+    assert command.endswith(" -e 99"), command
+
+
+def t_own_presets(tmp):
+    """A preset of one's own keeps every setting of the run, not the snapshots, the names, the memory or what is for one run only; one
+    of an older version leaves what it does not name. It asks before it is replaced and before it is deleted."""
+    root, own = tab_root(tmp / "own presets")
+    base = json.loads(json.dumps(tab_cases(root, own)[1][1]))
+    base["spec"].update(slice_plane="", quality="fast", run_mode="gentle", caustics=True, caustic_cusps=True, keep_tess=True, brick_grids=False, mean_field_extra="potential",
+                        stream_twins="shear", density_weighted="velocity", advanced={"precision": "double", "nsub": 3, "partition": 4, "mem_budget_gb": 8},
+                        start_over=True, output_prefix="mine", stack_fields=["velocity"], stack_columns=True, stack_method="point")
+    base["pipeline"].update(slice=True, nu=4096, adaptive=True, axis="y", center="5", planes=20, thickness=1.5, supersample=3, window="1 2 3 4", render=False)
+    base["custom"].update(sample_points="", halo_release=300.0, cell_streams=8, extra_args="--foo 1", window=[1, 5, 1, 5, 1, 5])
+    fresh = [{"preset": ["choose", "grids", "plain"]}]
+    did = app_tabs(base, [1], tmp, env=plain_env(TMP), do=[
+        {"tab": 1}, {"preset": ["save", "grids", "mine"]}, {"set": [{"grids_quality": "exact"}, {"grids_caustics": "none"}, {"grids_grid": "64"}, {"slice": ""}]},
+        {"preset": ["save", "grids", "plain"]}, {"preset": ["choose", "grids", "mine"]}, *fresh,
+        {"set": [{"output": "stack"}]}, {"preset": ["save", "grids", "stack"]}, {"set": [{"output": "grids"}]}, *fresh, {"preset": ["choose", "grids", "stack"]},
+        {"preset": ["save", "grids", "mine"], "answer": False}, {"preset": ["save", "grids", "mine"], "answer": True},
+        {"preset": ["delete", "grids"], "answer": False}, {"preset": ["delete", "grids"], "answer": True},
+        {"tab": 2}, {"preset": ["save", "custom", "file"]}, {"preset": ["choose", "custom", "plain"]}, {"preset": ["choose", "custom", "file"]}])["did"]
+
+    def run(step):
+        s, p = did[step]["jobs"]["spec"], did[step]["jobs"]["pipeline"]
+        return {**{k: v for k, v in s.items() if k not in ("start_over",)}, "new": {k: p.get(k) for k in (
+            "slice", "nu", "adaptive", "axis", "center", "planes", "thickness", "supersample", "window", "render")}}
+    kept = did[1]["presets"]["mine"]
+    assert not {"snapshots", "sim", "output_prefix", "start_over", "advanced", "mem_budget_gb", "partition", "scratch_dir"} & set(kept), kept
+    assert (kept["precision"], kept["nsub"], kept["output"], kept["slice_nu"], kept["run_mode"], kept["keep_tess"]) == ("double", 3, "grids", 4096, "gentle", True), kept
+    assert run(4) == run(1) != run(3), {k: (v, run(4)[k]) for k, v in run(1).items() if v != run(4)[k]}
+    assert "slice_nu" not in did[3]["presets"]["plain"] and run(5) == run(3), run(5)
+    assert did[4]["jobs"]["spec"]["advanced"]["partition"] == 4 and did[4]["jobs"]["spec"]["start_over"], did[4]["jobs"]["spec"]
+    assert run(9)["output"] == "grids" and run(10) == run(7), run(10)              # (a stack, and the quality of its grid files)
+    assert run(10)["output"] == "stack" and did[7]["presets"]["stack"]["quality"] == "exact"
+    said = [" / ".join(did[i]["asked"][0]) if did[i]["asked"] else "" for i in range(len(did))]
+    assert [i for i, x in enumerate(said) if x] == [11, 12, 13, 14], said
+    assert did[11]["presets"]["mine"] == kept and did[12]["presets"]["mine"]["output"] == "stack", did[12]["presets"]["mine"]
+    assert "mine" in did[13]["presets"] and "mine" not in did[14]["presets"], did[14]["presets"].keys()
+    mine = [did[i]["jobs"]["custom"] for i in (16, 17, 18)]
+    assert mine[2] == mine[0] != mine[1] and mine[1]["quality"] == "exact" and mine[1]["halo_release"] == 300.0, mine[1]
+    # one with folds, chosen while Smooth has the cusps that Exact had
+    did = app_tabs(base, [], tmp, env=plain_env(TMP), do=[
+        {"tab": 1}, {"set": [{"grids_quality": "exact"}, {"grids_caustics": "folds"}]}, {"preset": ["save", "grids", "folds"]},
+        {"set": [{"grids_caustics": "cusps"}, {"grids_quality": "smooth"}]}, {"preset": ["choose", "grids", "folds"]}])["did"]
+    assert [(run(i)["quality"], run(i)["caustics"], run(i)["caustic_cusps"]) for i in (1, 3, 4)] == [
+        ("exact", True, False), ("smooth", True, False), ("exact", True, False)], run(4)
+    # one of an older version, and of the one before it (the largest slice)
+    ini = tmp / "own presets.ini"
+    from PySide6.QtCore import QSettings
+    s = QSettings(str(ini), QSettings.IniFormat)
+    for k, d in base.items():
+        s.setValue(k, json.dumps(d))
+    s.setValue("presets", json.dumps({"old": {"grid": 256, "quality": "exact", "fields": ["density_a"], "caustics": False, "caustic_cusps": False,
+                                              "slice_plane": "", "slice_vel_grad": True, "estimator": "ps"}}))
+    s.sync()
+    did = app_tabs(None, [1], tmp, env=plain_env(TMP), app_args=["--settings", str(ini)], do=[{"tab": 1}, {"preset": ["choose", "grids", "old"]}])
+    was, now = (d["jobs"]["spec"] for d in did["did"])
+    assert {k for k in now if now[k] != was.get(k)} == {"grid", "quality", "fields", "caustics", "caustic_cusps", "advanced"}, (was, now)     # (Exact has no nsub)
+    assert was["advanced"]["precision"] == now["advanced"]["precision"] == "double", now
+    page = json.dumps(did["tabs"][0]["page"], ensure_ascii=False)
+    assert "256³ Exact: density" in page, page[:2000]
+    words.say("presets: the questions, and what one's own says", [x for x in said if x])
+
+
+def t_grid_rows(tmp):
+    """The Grids page's rows: the caustics' three choices, of which Smooth has two and gives the third back; a slice stack's two methods
+    in the place of Quality, whose choice is there again with Grid files, also after a restart; the plane window's axes; Map options;
+    More's line."""
+    root, own = tab_root(tmp / "grid rows")
+    base = json.loads(json.dumps(tab_cases(root, own)[1][1]))
+    base["spec"].update(slice_plane="", quality="fast")
+    ini = tmp / "grid rows.ini"
+    ini.unlink(missing_ok=True)
+
+    def ask(jobs, do, which=()):
+        return app_tabs(jobs, list(which), tmp, env=plain_env(TMP), app_args=["--settings", str(ini)], do=[{"tab": 1}, *do])
+
+    def caustics(did, job="spec"):
+        return [(d["jobs"][job]["caustics"], d["jobs"][job]["caustic_cusps"]) for d in did]
+    for page, job in (("grids", "spec"), ("custom", "custom")):
+        quality, row = (f"{page}_{x}" for x in ("quality", "caustics"))
+        did = ask(base, [{"tab": 2 if page == "custom" else 1}, {"set": [{row: "cusps"}]}, {"set": [{quality: "smooth"}]}, {"set": [{quality: "exact"}]},
+                         {"set": [{quality: "smooth"}, {row: "none"}]}, {"set": [{quality: "exact"}]}, {"set": [{row: "folds"}]}])["did"]
+        assert caustics(did, job)[2:] == [(True, True), (True, False), (True, True), (False, False), (False, False), (True, False)], (page, caustics(did, job))
+    got = ask(base, [{"set": [{"output": "stack"}, {"stack_method": "point"}]}], [1])
+    s = got["did"][1]["jobs"]["spec"]
+    assert (s["output"], s["stack_method"], s["quality"]) == ("stack", "point", "exact"), s
+
+    def rows(tab):
+        return [(n["label"]["text"], [w["text"] for w in _widgets(n["field"]) if w["kind"] == "radio" and not w.get("hidden")]) for n in _nodes(tab["page"])
+                if n.get("label") and n.get("field") and not n["label"].get("hidden") and not n["field"].get("hidden")]
+    assert ("Quality", ["Exact cell averages", "Point values"]) in rows(got["tabs"][0]) and "Output prefix" not in dict(rows(got["tabs"][0])), rows(got["tabs"][0])
+    got = ask(None, [{"set": [{"output": "grids"}]}], [1])                                     # (the app started anew)
+    assert got["did"][0]["jobs"]["spec"]["output"] == "stack" and got["did"][1]["jobs"]["spec"]["quality"] == "fast", got["did"][1]["jobs"]["spec"]
+    labels = [x for x, _ in rows(got["tabs"][0])]
+    assert labels[labels.index("Output"):][:3] == ["Output", "Output prefix", "Quality"], labels
+
+    windows = []
+    for axis in "xyz":
+        page = ask(base, [{"set": [{"slice": "new"}, {"normal_axis": axis}]}], [1])["tabs"][0]["page"]
+        row = next(n["field"] for n in _nodes(page) if n.get("label", {}).get("text") == "Plane window (Mpc)")
+        windows.append(f"normal to {axis}: {row['placeholder']} / {row['tip']}")
+    did = ask(base, [{"set": [{"slice": "new"}]}, {"click": "map_options"}], [3])
+    page = did["tabs"][0]["page"]
+    sets = next(w for w in _widgets(page) if w["kind"] == "list")
+    assert did["did"][2]["tab"] == 3 and sets["items"][sets["current"]]["text"] == "Hi-res slice maps", sets
+    did = ask(base, [{"header": "More"}, {"header": "More"}, {"tab": 2}, {"header": "More"}])["did"]
+    assert [d.get("open") for d in did] == [None, True, False, None, True], [d.get("open") for d in did]
+    words.say("Grids: the plane window of each axis", windows)
+
+
+def t_stop_check(tmp):
+    """While Check memory runs its button is grey and keeps its name; Stop ends the check, and only that."""
+    root = tmp / "stop check"
+    file = mini_root(root)
+    jobs = {"custom": {**rs.CustomSpec().to_dict(), "input_file": str(file), "grid": 32, "output_dir": str(tmp / "stop check out")}}
+    did = app_tabs(jobs, [2], tmp, root=root, env=plain_env(TMP), do=[{"tab": 2}, {"check": True}, {"stop": True}, {"check": True}, {"wait": True}])["did"]
+    before, during, after, _, done = did
+    assert before["memory"]["enabled"] and not before["stop"]["enabled"], before["memory"]
+    assert during["checking"] and not during["memory"]["enabled"] and during["stop"]["enabled"] and not during["run"]["enabled"], during
+    assert during["memory"]["text"] == before["memory"]["text"] == "Check memory" and during["memory"]["tip"] != before["memory"]["tip"], during["memory"]
+    assert not after["checking"] and after["memory"] == before["memory"] and not after["stop"]["enabled"], after
+    assert done["status"].startswith("Memory check:"), done["status"]
+    words.say("Check memory while it runs, and stopped", [during["memory"]["tip"], after["status"]])
 
 
 def t_own_page(tmp):
@@ -836,7 +1190,7 @@ def t_pipeline_done(tmp):
     asked, said = tmp / "lamina that is asked", []
     for name, script, change, may_run in (("an answer after 2 s", "sleep 2", {}, [True, True]),
                                           ("an answer after 2 s", "sleep 2", {"adaptive": True, "grid": 32}, [False, False]),
-                                          ("no answer", "exit 1", {}, [True, True]), ("no answer", "exit 1", {"adaptive": True}, [False, False])):
+                                          ("no answer", "sleep 1; exit 1", {}, [True, True]), ("no answer", "sleep 1; exit 1", {"adaptive": True}, [False, False])):
         asked.write_text(f'#!/bin/bash\nif [ "$1 $2" = "run pipeline" ]; then {script}; fi\nexec "{REPO / "lamina"}" "$@"\n')
         asked.chmod(0o755)
         got = app_tabs(in_the_app({"pipeline": {**pipe, **change}}, PIPELINE, [99])[0], [], tmp, counting=True,
@@ -880,7 +1234,7 @@ def t_grids_done(tmp):
     if sys.platform == "win32":                             # (the lamina of these is a shell script)
         return
     asked, said = tmp / "lamina that is asked", []
-    for name, script in (("an answer after 2 s", "sleep 2"), ("no answer", "exit 1")):
+    for name, script in (("an answer after 2 s", "sleep 2"), ("no answer", "sleep 1; exit 1")):
         asked.write_text(f'#!/bin/bash\nif [ "$DRY_RUN $AUTO_TUNE_REPORT" = "1 " ]; then {script}; fi\nexec "{REPO / "lamina"}" "$@"\n')
         asked.chmod(0o755)
         got = app_tabs({"spec": spec}, [], tmp, counting=1, env={**env, "LAMINA_BIN": str(asked)})["counting"]
@@ -925,6 +1279,67 @@ def t_no_positions(tmp):
     jobs["spec"]["snapshots"] = []
     panel = app_tabs(jobs, [1], tmp, env=plain_env(TMP))["tabs"][0]["panel"]    # (any other error stops both)
     assert not panel["run"]["enabled"] and not panel["queue"]["enabled"], panel
+
+
+def t_links(tmp):
+    """The link in a check line: the words that have it, and the place it opens with the row or the tick that the line is about.
+    Nothing starts; the line's own text stays as it is."""
+    import h5py
+    said = []
+
+    def follow(name, jobs, tab, link, snaps=(4, 33, 99), **env):
+        mine, at = in_the_app(jobs, tab, snaps)
+        got = app_tabs(mine, [0, 1, 3], tmp, env=plain_env(TMP, **env), follow={"tab": at, "link": link})
+        *lines, after = got["links"]
+        said.extend(f"{name}: {text}" + (f"   [{words}] > {to}" if to else "") for text, words, to in lines)
+        assert after["clicked"] == bool(link) and not after["running"], (name, lines, after)
+        return got, after
+    root, own = tab_root(tmp)
+    jobs = tab_cases(root, own)[1][1]
+    got, after = follow("Data", jobs, 0, "enter it in Settings")
+    assert got["settings_opened"] == [[2, ""]], got["settings_opened"]
+    got, after = follow("Grids", {**jobs, "spec": {**jobs["spec"], "data_root": ""}}, 1, "choose one in Settings")
+    assert got["settings_opened"] == [[0, "data_folder"]], got["settings_opened"]
+    plots = {**jobs["plots"], "snapshots": [33, 99], "sets": ["fields"]}
+    got, after = follow("Plots", {**jobs, "plots": plots}, 4, "run it")
+    assert after["tab"] == 1 and got["jobs"]["spec"]["snapshots"] == [99] and got["jobs"]["spec"]["estimator"] == "ps", (after, got["jobs"]["spec"])
+    def of_figures(name, link, sets, spec, **more):           # (grids of another kind chosen: the link's own are)
+        got, after = follow(name, {**jobs, "spec": {**jobs["spec"], **spec}, "plots": {**plots, "sets": sets, **more}}, 4, link)
+        now = got["jobs"]["spec"]
+        assert after["tab"] == 1 and now["output"] == "grids", (after, now)
+        return after, {k: now[k] for k in ("snapshots", "estimator", "output_prefix", "quality", "caustics")}
+    there = {"snapshots": [99], "estimator": "ps", "output_prefix": "ps_output", "quality": "exact", "caustics": False}
+    dtfe, smooth, stack = {"estimator": "dtfe"}, {"quality": "smooth", "slice_plane": ""}, {"output": "stack", "caustics": False}
+    _, now = of_figures("Plots, another prefix", "run", ["fields"], {**dtfe, "caustics": False}, prefix="ps_big")
+    assert now == {**there, "snapshots": [33, 99], "output_prefix": "ps_big"}, now
+    after, now = of_figures("Plots, caustics", "with caustics", ["skeleton"], stack)
+    assert now == {**there, "snapshots": [33, 99], "caustics": True}, now
+    for name, spec in (("after Smooth", smooth), ("after a slice stack", stack)):
+        after, now = of_figures(f"Plots, {name}", "hi-res", ["pointeval"], {**spec, "caustics": False})
+        assert after["focus"] == "QComboBox" and now == {**there, "snapshots": [33]}, (after, now)
+    several = {**jobs["pipeline"], "render": True}
+    got, after = follow("Several simulations", {**jobs, "pipeline": several, "plots": {**plots, "options": {"pointeval": {"fields": "none"}}}}, 3, "Plots tab")
+    assert after["tab"] == 3, after
+    mini = tmp / "links"
+    with h5py.File(mini_root(mini), "r+") as f:
+        del f["PartType1/InitialCoordinates"]
+    spec = {"data_root": str(mini), "sim": "MINI", "snapshots": [99], "grid": 16}
+    got, after = follow("Grids", {"spec": spec, "data": {"data_root": str(mini), "sim": "MINI", "download_groupcats": True}}, 1, "ownload the initial", [99])
+    data = got["jobs"]["data"]
+    assert after["tab"] == 0 and data["sim"] == "MINI" and data["download_ics"] and data["convert_ics"] and not data["download_groupcats"], (after, data)
+    double = plain_repo(TMP) / "PS-DTFE-double"
+    double.rename(kept := double.with_name("kept"))
+    try:
+        got, after = follow("Grids", {**jobs, "spec": {**jobs["spec"], "advanced": {"precision": "double"}}}, 1, "open Settings")
+    finally:
+        kept.rename(double)
+    assert got["settings_opened"] == [[1, ""]], got["settings_opened"]
+    (own / "snap.a_den").write_bytes(b"")
+    custom = {**jobs["custom"], "output_dir": str(own), "estimator": "dtfe"}
+    got, after = follow("Own file", {**jobs, "custom": custom}, 2, "overwrites it")
+    assert after["tab"] == 2 and after["focus"] == "QLineEdit", after
+    follow("Grids, standard DTFE", tab_cases(root, own)[2][1], 1, "")          # (nothing to do elsewhere: no link)
+    words.say("the links of the check lines", said)
 
 
 RUN_HEAD = """Build: {binary} 3d90216 (built 2026-12-14T21:05:07Z)
@@ -1316,8 +1731,10 @@ def t_load_own_runs(tmp):
 
 
 def t_menus(tmp):
-    """The menu bar: each menu's items, their order and shortcuts."""
-    menus = app_tabs(tab_cases(*tab_root(tmp))[0][1], [], tmp, menus=True, env=plain_env(TMP))["menus"]
+    """The menu bar: each menu's items, their order and shortcuts; Copy commands puts what the Commands box shows on the clipboard."""
+    got = app_tabs(tab_cases(*tab_root(tmp))[1][1], [1], tmp, menus=True, env=plain_env(TMP))
+    menus = got["menus"]
+    assert got["copied"] == got["tabs"][0]["panel"]["commands"] and "run_ps_dtfe.sh" in got["copied"], got["copied"]
     for title, items in menus:
         words.say(f"menu {title.replace('&', '')}", ["-" if it == "-" else it[0] + (f"   {it[1]}" if it[1] else "") + ("   (a tick)" if it[2] else "")
                                   for it in items])
@@ -1431,6 +1848,33 @@ def t_export(tmp):
     assert taken.read_bytes() == b"mine", said[5]
 
 
+def t_last_folder(tmp):
+    """Export figures and the script of Export commands each start in the folder that they went to last, in the next session too; in the
+    home folder at first, and when that folder is gone."""
+    root, own = tab_root(tmp)
+    home, figs, a, b, c = (tmp / f"last {x}" for x in ("home", "figures", "a", "b", "c"))
+    for d in (home, figs, a, b, c):
+        d.mkdir(exist_ok=True)
+    (figs / "one.png").write_bytes(_tiny_png(7))
+    kept, steps = tmp / "last.ini", tmp / "last.json"
+
+    def session(*exports):
+        steps.write_text(json.dumps({"steps": [{"tab": 1}, {"folders": {"figures": str(figs)}}, {"results": "Figures"},
+                                               {"fields": [{"figures_mode": "All figures"}]},
+                                               *({"export_to": str(to), "what": what} for what, to in exports)]}))
+        pr = subprocess.run([str(APP), "--root", str(root), "--settings", str(kept), "--explore-steps", str(steps)], capture_output=True, text=True,
+                            timeout=300, env=plain_env(TMP, HOME=home))
+        assert pr.returncode == 0, pr.stderr[-800:]
+        return [x["starts"] for x in json.loads(pr.stdout) if "starts" in x]
+    first = session(("all figures", a), ("commands", b), ("figures", c), ("commands", b))
+    assert first == [[str(d)] for d in (home, home, a, b)], first
+    assert [(a / "one.png").is_file(), (b / "lamina-job.sh").is_file(), (c / "one.png").is_file()] == [True] * 3
+    shutil.rmtree(b)
+    b.with_name("last d").mkdir(exist_ok=True)
+    second = session(("figures", a), ("commands", b.with_name("last d")))
+    assert second == [[str(c)], [str(home)]], second
+
+
 def app_part():
     if not APP.is_file():
         raise Skip("./lamina-app is not built (make lamina-app)")
@@ -1451,6 +1895,7 @@ def app_part():
                 windows=None, required=True)
     words.check("the Data tab's field for more snapshots: 0 to 99 added, others refused with a word", lambda: t_add_snapshots(tmp),
                 windows=None, required=True)
+    check("the Data tab: its menu and order, the initial conditions of a simulation that lacks them", lambda: t_data_page(tmp), required=True)
     words.check("the Plots tab: a script's choices under names of their own, the job and the saved settings with the script's "
                 "values, a shown name saved by an older version read as its value", lambda: t_named_choices(tmp),
                 windows=None, required=True)
@@ -1459,6 +1904,18 @@ def app_part():
                 required=True)
     words.check("a new hi-res slice and more simulations on the Grids tab: the job they make, an older version's Pipeline tab, what "
                 "is for one run only", lambda: t_new_slice(tmp), windows=None, required=True)
+    check("the Run menu's Dry run: what the job would do, nothing made and nothing kept of it", lambda: t_dry_run(tmp), windows=None, required=True)
+    words.check("more simulations: the ticked snapshots, those that one does not have named; or each one's own missing ones", lambda: t_each_its_own(tmp),
+                windows=None, required=True)
+    check("the lists of snapshots: the size of the grids or the stack that is there, pale where nothing is left to run, out of date",
+          lambda: t_marks(tmp), required=True)
+    check("the ticks of snapshots: one clicked while a prefix is typed, one whose snapshot has gone, a greyed list's marks",
+          lambda: t_ticks(tmp), required=True)
+    words.check("presets of one's own: every setting of the run, asked for before one is replaced or deleted; an older version's",
+                lambda: t_own_presets(tmp), required=True)
+    words.check("the Grids page's rows: caustics, a slice stack's quality, the plane window's axes, Map options, More's line", lambda: t_grid_rows(tmp),
+                required=True)
+    words.check("Check memory while it runs: Stop ends it", lambda: t_stop_check(tmp), windows=None, required=True)
     words.check("the Grids tab with a file of one's own: a Grids job's rows and steps, the box's size, what is said before the run",
                 lambda: t_own_page(tmp), windows=None, required=True)
     check("the folders of the Settings window: in every job made, a queued one's own, an older version's, what opens the window",
@@ -1479,6 +1936,8 @@ def app_part():
                 required=True)
     words.check("snapshots without initial positions: Run off, Add to queue on, with a new hi-res slice too", lambda: t_no_positions(tmp),
                 windows=None, required=True)
+    words.check("the links in the check lines: the place, the row and the tick that they open; nothing starts", lambda: t_links(tmp),
+                windows=None, required=True)
     words.check("the expected time on the Grids tab, for a stack, a new hi-res slice and one's own file: the last three similar runs; the "
                 "export window's SLURM job", lambda: t_expected_time(tmp), required=True)
     check("the expected time of standard DTFE with an extra mean-field grid", lambda: t_expected_time_extra(tmp), required=True)
@@ -1496,6 +1955,8 @@ def app_part():
     words.check("the Figures tab's export: one figure, several, all; PNG, PDF, both; a folder that holds some already",
                 lambda: t_export(tmp), windows=None, required=True)
     words.check("the menu bar: the items, their order and shortcuts", lambda: t_menus(tmp), required=True)
+    check("Export figures and the script of Export commands start in the folder used last, each in its own", lambda: t_last_folder(tmp),
+          required=True)
 
 
 def main():

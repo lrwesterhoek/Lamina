@@ -58,9 +58,6 @@ json::object loads(const std::string& raw);
 json::object preset(const std::string& name, const json::object* keep = nullptr);
 std::string which_preset(const json::object& o);  // '' for none
 std::string describe(const json::object& o);
-// the options as a single map takes them: without margins means at full resolution there (a figure grid keeps the choice:
-// its panels joined)
-json::object for_map(const json::object& o);
 std::string title_text(const json::object& o, const std::string& autot, const std::string& shown);
 bool writes_pixels(const json::object& o);
 std::string format_of(const std::string& path, const std::string& fallback = "png");
@@ -109,6 +106,7 @@ struct GridName {
     double smooth_mpc = 0;
     bool smooth3d = false, contours = false;
     std::string gradient = "stored";
+    std::optional<std::array<double, 4>> part;      // the part of the slice shown (fractions of the box; none: all)
 };
 std::string grid_stem(const GridName& g);
 
@@ -145,6 +143,8 @@ std::string save_values(const std::string& path, const std::vector<double>& plan
 // ---- the Save options dialog (figsave.SaveOptionsDialog)
 struct Context {                  // what is on screen
     bool grid = false, arrows = false, voids = false, critical = false, box = true;
+    bool view3d = false;          // the 3D view: a picture of the screen, with only its title and colour bar to choose
+    bool bar = true;              // (a preset may have no colour bar)
     std::optional<double> hubble;
     std::string auto_title;
     std::optional<std::pair<int64_t, int64_t>> pixels;
@@ -162,6 +162,7 @@ private:
     void select_preset();
     void preset_picked();
     void edited();
+    bool data_width() const;
     void sync();
 
     Context ctx_;

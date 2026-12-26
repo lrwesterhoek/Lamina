@@ -67,8 +67,8 @@ scripts/run_ps_dtfe.sh -s Quijote-fiducial-0 -g 512 99
 
 makes its density, velocity and stream count and the void catalogue. A box has fewer particles than TNG300-3-Dark, so a
 computer that runs that one runs these. Smooth over 6 Mpc (two particle spacings) or more: below that the voids are
-noise. The 1024^3 boxes (`fiducial_HR`, `latin_hypercube_HR`) hold eight times the particles: *Check memory* says whether
-one fits.
+noise. The 1024^3 boxes (`fiducial_HR`, `latin_hypercube_HR`) hold eight times the particles: *Memory* in the app's window
+says before the download what one needs, *Check memory* afterwards.
 
 For [curved cells](tng.md#a-lattice-twin-for-curved-cells) give PS-DTFE the snapshot, `--ps-elements quadratic
 --ps-lattice-ids` and the `--ps-lattice-tiles` the set-up printed.

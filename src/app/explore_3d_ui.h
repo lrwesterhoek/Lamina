@@ -1,4 +1,4 @@
-// The Explore tab's 3D page (explore_3d.py's View3DMixin, reviewed): Show in 3D puts the View3D widget in place of the
+// The Explore tab's 3D page (explore_3d.py's View3DMixin, reviewed): View 3D puts the View3D widget in place of the
 // map; the map's field as a volume (choice 46's ray-march, 47's Shade tick, 48's computed fields) or on three planes,
 // the voids at their true size (with their periodic images across the box's faces: choice 36), a void's close-up.
 #pragma once
@@ -28,6 +28,7 @@ class QCheckBox;
 class QComboBox;
 class QDoubleSpinBox;
 class QLabel;
+class QLineEdit;
 class QPushButton;
 class QSlider;
 class QSpinBox;
@@ -76,6 +77,7 @@ public:
     std::function<std::string(int64_t, bool)> void_text;  // void_info(row, short)
     std::function<void()> opening;                        // about to take the map's place (the figure grid leaves)
     std::function<std::string()> void_state;              // why there are no voids to choose from ('' where there are)
+    std::function<boost::json::object()> save_options;    // Save options: a saved picture's title and colour bar
     std::function<void()> map_left;                       // the view takes the map's place
     std::function<void()> map_back;                       // the map drawn again (the view left)
     std::function<void()> restyled;                       // another style or preset, a close-up begun or ended: other settings act on it
@@ -95,17 +97,22 @@ public:
     void voids_changed();
     void voids_noted();                                   // void_state may have changed
     static std::string applicable(const explore::OutputSet* o);   // '' when the view can show it
+    static const char* tip();                             // how the view is turned
 
     std::string preset() const;                           // the preset shown ('': the map's field)
     boost::json::object state() const;
     void restore_state(const boost::json::object& d);
     boost::json::object dump() const;
-    QWidget* widget(const std::string& name) const;       // toggle, reset, style, persp, detail, opacity, lo, hi,
+    QWidget* widget(const std::string& name) const;       // reset, style, persp, detail, opacity, lo, hi,
                                                           // vol_opacity, shade, void, close, back, axis_x.._z
     bool wait_settled(int ms = 60000);                    // tests: the request served and the picture settled
     // the view to a PNG: the title, the picture at 'side' pixels on its longer side, the colour bar
     void save_png(const std::string& path, int side = 0);
+    bool has_bar() const;                                 // a colour bar under the picture
+    std::string save_title(bool html = false) const;      // a saved picture's own title: with the simulation and redshift
     View3D* view() const { return v3_; }
+    bool close_up(std::optional<int64_t> row);
+    std::optional<std::pair<view3d::V3, view3d::V3>> around(int64_t row) const;     // the window a close-up shows (Mpc)
 
 private:
     void build(QVBoxLayout* page);
@@ -115,6 +122,7 @@ private:
     void leave_preset();                                  // the map's field again (nothing asked for)
     void own_look(bool keep);                             // the volume's settings outside the presets, kept or put back
     bool left_behind() const;
+    bool ranged() const;                                  // a volume is there, and the range on the page is its own
     explore::presets::Request preset_request(const std::shared_ptr<const explore::OutputSet>& o) const;
     void style_changed();
     void planes_only(const Ctx3D& c, const std::string& why);
@@ -133,7 +141,10 @@ private:
     void sliders();
     double opacity_value() const;
     static int opacity_position(double opacity);
-    QString value_text(double s) const;
+    QString value_text(double s, bool top) const;
+    std::optional<double> typed(const QLineEdit* box, bool top, std::string& why) const;
+    void range_typed();
+    void range_texts(bool anew);                          // the boxes as the range is; not over a number half typed, unless anew
     void tf_moved(QSlider* mover);
     void tf_default();
     void tf_whole();
@@ -142,10 +153,11 @@ private:
     void state_line();
     void say(std::string t);
     void title(const Ctx3D& c, const std::string& planes);
+    std::string title_words(const Ctx3D& c, bool html, bool output) const;
+    std::string how_much() const;                         // how much of the volume is seen, and how coarsely
     void fill_list();
     void build_voids();
     void select(int64_t row);
-    bool close_up(std::optional<int64_t> row);
     void whole_box();
     void hover(double x, double y);
     std::pair<view3d::V3, view3d::V3> window(const explore::OutputSet& o) const;
@@ -157,7 +169,7 @@ private:
     ExploreView* view_;
     View3D* v3_;
     QWidget* owner_;
-    QPushButton *toggle_ = nullptr, *reset_ = nullptr, *default_ = nullptr, *close_btn_ = nullptr, *back_ = nullptr;
+    QPushButton *reset_ = nullptr, *default_ = nullptr, *close_btn_ = nullptr, *back_ = nullptr;
     QComboBox *preset_ = nullptr, *style_ = nullptr, *detail_ = nullptr, *void_ = nullptr;
     QCheckBox *persp_ = nullptr, *shade_ = nullptr;
     std::array<QCheckBox*, 3> axes_{};
@@ -165,7 +177,9 @@ private:
     QDoubleSpinBox* smoothing_ = nullptr;
     QWidget *smoothing_box_ = nullptr, *planes_box_ = nullptr, *volume_box_ = nullptr;
     QSlider *lo_ = nullptr, *hi_ = nullptr, *opacity_ = nullptr;
-    QLabel *lo_text_ = nullptr, *hi_text_ = nullptr, *opacity_text_ = nullptr, *state_ = nullptr, *gpu_ = nullptr;
+    QLineEdit *lo_box_ = nullptr, *hi_box_ = nullptr;     // the range's ends in the field's unit
+    QString lo_said_, hi_said_;                           // ... as last written there: another text was typed
+    QLabel *seen_ = nullptr, *opacity_text_ = nullptr, *state_ = nullptr, *gpu_ = nullptr;
     QLabel* detail_label_ = nullptr;
     QTimer* ticker_ = nullptr;
 
@@ -187,6 +201,7 @@ private:
     std::optional<Tf> tf_;
     std::map<std::string, std::pair<double, double>> ranges_;      // the volume's ranges set by hand, by field (Tf::of)
     std::shared_ptr<struct Result3D> res_;                // what is shown
+    std::string planes_said_;                             // ... its planes' places, as the title gives them
     // the contour shells (choices 49-51): the plan drawn, and what a close-up's basin needs, kept per volume
     std::optional<explore::contours::ShellPlan> shells_;
     struct ShellCache {

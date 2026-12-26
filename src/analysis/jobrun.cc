@@ -439,6 +439,7 @@ Next Run::next() {
         panel_.status = n > 1 ? "Step " + std::to_string(step_i_ + 1) + "/" + std::to_string(n) + ": " + st.label
                               : "Running " + st.label;
         append_log(std::string(step_i_ ? "\n" : "") + "$ " + st.line() + "\n");
+        logs_ = {};
         if (!st.tee.empty()) {
             const std::string part = st.tee + ".partial";
 #ifdef _WIN32
@@ -464,9 +465,11 @@ Next Run::next() {
 }
 
 void Run::output(std::string_view raw) {
-    const std::string text = jobs::strip_ansi(std::string(raw));
+    logs_.read(raw);
+    const std::string text = jobs::strip_ansi(logs_.brief);
     if (tee_) {
-        if (std::fwrite(text.data(), 1, text.size(), tee_) != text.size()) {
+        const std::string whole = jobs::strip_ansi(logs_.whole);
+        if (std::fwrite(whole.data(), 1, whole.size(), tee_) != whole.size()) {
             append_log(std::string("!! cannot write the run log any more: ") + std::strerror(errno));
             close_tee(std::nullopt);
         }
@@ -563,6 +566,7 @@ void Run::consume(const std::vector<std::string>& lines) {
             bar_range(0, info.chunk->second);
             bar_value(info.chunk->first);
         }
+        if (steps_[step_i_].tee.empty() && line_in.rfind("   output            : ", 0) == 0) driver_root_ = py_strip(line_in.substr(line_in.find(':') + 1));
         simulation_progress(line_in);
         problems_ += info.problem;
         if (info.snapshot_finished) snaps_ok_++;
@@ -583,6 +587,23 @@ void Run::consume(const std::vector<std::string>& lines) {
         for (size_t i = 0; i < keep.size(); i++) all += (i ? "\n" : "") + keep[i];
         append_log(all);
     }
+    find_driver_log();
+}
+
+// The driver of a job on a simulation keeps the whole log of each run itself, beside the grids ('<output>.runlog'; .partial while
+// it runs, .failed after a run that did): the newest of the output that the log named last
+void Run::find_driver_log() {
+    if (driver_root_.empty()) return;
+    std::string newest;
+    fs::file_time_type at{};
+    for (const char* suffix : runlog::kLogSuffixes) {
+        std::error_code ec;
+        const auto t = fs::last_write_time(driver_root_ + suffix, ec);
+        if (!ec && (newest.empty() || t > at)) newest = driver_root_ + suffix, at = t;
+    }
+    if (newest.empty() || newest == last_log_path_) return;
+    last_log_path_ = newest;
+    if (log_path_changed) log_path_changed();
 }
 
 // summary_ ("2 processed, 0 skipped, 1 failed") with those of the job's earlier batches added: a job of several simulations,
@@ -620,6 +641,7 @@ void Run::finished(int64_t code, bool normal_exit) {
     // (a stopped script may still end with 0: its last program has gone before it)
     if (!normal_exit || (stopping_ && code == 0)) code = -1;
     close_tee(code);
+    find_driver_log();
     results_.emplace_back(st.label, code);
     if (code != 0 && !stopping_) append_log("!! " + st.label + ": exit " + std::to_string(code));
 }

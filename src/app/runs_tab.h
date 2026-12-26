@@ -45,6 +45,7 @@ struct RunRow {
     std::array<std::optional<double>, C_N> key;        // what the column is sorted by where that is not the text
     std::optional<RunState> state;                     // (nullopt: no log)
     std::string notes;                                 // what the state means for this run
+    bool then_failed = false;                          // a later attempt at this output failed; these grids are the earlier run's
 
     bool grids() const { return static_cast<bool>(*set); }
     double bytes() const { return key[C_SIZE].value_or(0); }
@@ -96,6 +97,7 @@ public:
 
 protected:
     void showEvent(QShowEvent* e) override;  // rescans
+    bool eventFilter(QObject* o, QEvent* e) override;
 
 private:
     void set_rows(std::vector<RunRow> rows);         // the runs selected stay selected
@@ -104,6 +106,7 @@ private:
     void show_detail();
     void open_log();
     void open_in_explore();
+    void open_chosen();                              // in Explore, else its log
     void reveal();
     void trash();
     void make_missing();

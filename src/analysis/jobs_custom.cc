@@ -739,7 +739,7 @@ Problems new_method_problems(const CustomSpec& s) {
         if (!other.empty())
             out.emplace_back("error", what + " cannot write " + joined(other, ", ") + ": untick " + (other.size() > 1 ? "them" : "it"));
         if (!s.sample_points.empty()) out.emplace_back("error", what + " take no sample points: clear them");
-        if (s.caustic_cusps) out.emplace_back("error", what + " mark no cusps: untick them");
+        if (s.caustic_cusps) out.emplace_back("error", what + " mark no cusps: choose folds");
         if (s.halo_release() > 0) out.emplace_back("error", what + " take no halo release: turn it off");
         if (!s.smooth() && !(1 <= s.subdivide && s.subdivide <= 16))
             out.emplace_back("error", "Sub-cubes per spacing must be 1 to 16");

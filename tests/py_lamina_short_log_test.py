@@ -1,6 +1,8 @@
 """The short log of a normal run (--verbose 1, the default) and the whole one (--verbose, LAMINA_VERBOSE):
   * PS-DTFE and DTFE: the same grids to the byte at every level; 'lamina runs log' reads the same record from both logs;
     the short one names every file written, one peak memory (beside the planned one) and nothing of the insides;
+  * both at once, as lamina and the app run the programs (LAMINA_SPLIT_LOG, 'lamina split-log'): the short one on the screen,
+    the whole one in the log file beside the grids, of a run that fails too; --verbose and LAMINA_VERBOSE ask for one in both;
   * what a user must know is in the short log too: cells the tessellation does not cover, a method, a store or a file asked for
     and not used, a checkpoint replaced; LAMINA_VERBOSE never takes the header and the summary out of it;
   * lamina stack, twin and box-set: steps on the screen, the details in the run's own log file;
@@ -26,6 +28,22 @@ def run(*cmd, code=0, level=None):
                         stdin=subprocess.DEVNULL, env=ENV | ({"LAMINA_VERBOSE": level} if level else {}))
     assert pr.returncode == code, (cmd, pr.returncode, pr.stdout[-900:])
     return pr.stdout
+
+
+def split(*cmd, log, level=None):
+    """The program run as lamina runs it: what the screen shows. The file 'log' has the whole log."""
+    env = ENV | {"LAMINA_SPLIT_LOG": "1"} | ({"LAMINA_VERBOSE": level} if level else {})
+    with subprocess.Popen([str(c) for c in cmd], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL, cwd=TMP, env=env) as p:
+        pr = subprocess.run([str(LAMINA), "split-log", str(log)], stdin=p.stdout, capture_output=True, text=True, timeout=600, cwd=TMP, env=ENV)
+    assert p.returncode == pr.returncode == 0 and not pr.stderr, (cmd, p.returncode, pr.stdout[-900:], pr.stderr)
+    return pr.stdout
+
+
+def lines(log):
+    """A log's lines without their numbers, the output's folder, its command and the percentages drawn over, which are for a
+    screen only."""
+    kept = [x for x in log.split("\n") if "Done:" not in x and "RUNNING:" not in x]
+    return {re.sub(r"[\d.]+(e-?\d+)?", "#", re.sub(r"\d+h \d+m |\d+m |\bthreads\b", lambda m: "thread" if m[0] == "threads" else "", re.sub(r"[^\s']+/o(?![a-z])", "o", x))).strip() for x in kept}
 
 
 def snapshot():
@@ -59,15 +77,23 @@ def record(log, name):
 def program(binary, *args):
     snapshot()
     exe, logs, grids = REPO / binary, {}, {}
-    for how, more, level in (("short", (), None), ("whole", ("--verbose",), None), ("variable", (), "3")):
+    for how, more, level in (("short", (), None), ("whole", ("--verbose",), None), ("variable", (), "3"), ("screen", (), None)):
         out = TMP / f"{binary}_{how}"
         out.mkdir(exist_ok=True)
         for f in out.iterdir():
             f.unlink()
-        logs[how] = run(exe, "demo.hdf5", f"{out.name}/o", "--periodic", "--mpc-unit", 1, "--grid", 24, *args, *more, level=level)
+        cmd = (exe, "demo.hdf5", f"{out.name}/o", "--periodic", "--mpc-unit", 1, "--grid", 24, *args, *more)
+        logs[how] = split(*cmd, log=TMP / "beside.log") if how == "screen" else run(*cmd, level=level)
         grids[how] = {f.name: f.read_bytes() for f in out.iterdir()}
-    assert grids["short"] and grids["short"] == grids["whole"] == grids["variable"], sorted(grids["short"])
+    assert grids["short"] and grids["short"] == grids["whole"] == grids["variable"] == grids["screen"], sorted(grids["short"])
     short, whole = logs["short"], logs["whole"]
+    screen, file = logs["screen"], (TMP / "beside.log").read_text()
+    assert lines(screen) == lines(short) and len(screen.splitlines()) == len(short.splitlines()), sorted(lines(screen) ^ lines(short))
+    assert lines(file) == lines(whole) and "%\b\b\b " not in file, sorted(lines(file) ^ lines(whole))
+    assert record(file, "file") == record(whole, "whole") and facts(file) == facts(whole), (record(file, "file"), record(whole, "whole"), facts(file), facts(whole))
+    for more, level, same in ((("--verbose", 1), None, short), ((), "1", short), ((), "2", None)):       # one log asked for: that one in both
+        said = split(exe, "demo.hdf5", f"{binary}_screen/o", "--periodic", "--mpc-unit", 1, "--grid", 24, *args, *more, log=TMP / "beside.log", level=level)
+        assert said == (TMP / "beside.log").read_text() and (lines(said) == lines(same) if same else INSIDES.search(said)), (more, level, said)
     assert record(short, "short") == record(whole, "whole"), (record(short, "short"), record(whole, "whole"))
     assert facts(short) == facts(whole) and facts(short)["engine"].count(",") == 2, (facts(short), facts(whole))
     assert len(short.splitlines()) <= 45 and not INSIDES.search(short), short
@@ -78,6 +104,55 @@ def program(binary, *args):
     assert named and {named[1].strip(","), *named[2].replace(",", " ").split()} == {n[1:] for n in grids["short"]}, (named, sorted(grids["short"]))
     for how in ("whole", "variable"):
         assert INSIDES.search(logs[how]) and len(logs[how].splitlines()) > len(short.splitlines()), logs[how]
+
+
+def driver(which, prefix):
+    """'lamina run': the short log on the screen, the whole one beside the grids; of a run that fails too, and the app's
+    record of both attempts."""
+    snapshot()
+    folder = TMP / "root" / "SIM" / "snapdir_099"
+    folder.mkdir(parents=True, exist_ok=True)
+    (folder / "combined_099.hdf5").write_bytes((TMP / "demo.hdf5").read_bytes())
+    args = (LAMINA, "run", which, "-d", TMP / "root" / "SIM", "-s", "SIM", "-g")
+    ENV["PARTITION"], ENV["MAX_CONCURRENT"], ENV["VOIDS"] = "2 2 1", "1", "0"
+    try:
+        said, log = run(*args, 16, 99), (folder / f"{prefix}.runlog").read_text()
+        assert "total wall time" in said and not INSIDES.search(said) and INSIDES.search(log) and not re.search("[\\x02\\x03\\x0e\\x0f]", said + log), (said, log)
+        assert len(said.splitlines()) < 75 and set(re.findall(r"^   \S.* : .*$", said, re.M)) & set(re.findall(r"^   \S.* : .*$", log, re.M)), said
+        ENV["LAMINA_TEST_EXIT_AFTER_PARTITIONS"] = "2"
+        said, failed = run(*args, 20, 99, code=1), folder / f"{prefix}.runlog.failed"
+        assert failed.is_file() and INSIDES.search(failed.read_text()) and "[partitions 1/4 |" in failed.read_text() and not INSIDES.search(said), said
+    finally:
+        for k in ("PARTITION", "MAX_CONCURRENT", "VOIDS", "LAMINA_TEST_EXIT_AFTER_PARTITIONS"):
+            ENV.pop(k, None)
+    assert (folder / f"{prefix}.runlog").read_text() == log
+    one = [r for r in json.loads(run(LAMINA, "runs", "scan", "--root", TMP / "root", "--json")) if r["prefix"] == prefix]
+    assert len(one) == 1 and one[0]["ok"] and one[0]["attempt"] == "resumable" and one[0]["grid"] == 16, one
+
+
+def full_disk():
+    """A log that cannot be written: said once, exit 1, and the screen goes on."""
+    many = "a line of the log\n" * 9000
+    for file, why in (("/dev/full", "No space left on device"), (TMP / "nowhere" / "log", "No such file or directory")):
+        pr = subprocess.run([str(LAMINA), "split-log", str(file)], input=many, capture_output=True, text=True, timeout=60)
+        assert (pr.returncode, pr.stdout, pr.stderr) == (1, many, f"lamina split-log: {file}: {why}\n"), (pr.returncode, len(pr.stdout), pr.stderr)
+
+
+def peak():
+    """The driver's line of the peak memory calls a split set by hand only where it was."""
+    snapshot()
+    folder = TMP / "peak" / "SIM" / "snapdir_099"
+    folder.mkdir(parents=True, exist_ok=True)
+    (folder / "combined_099.hdf5").write_bytes((TMP / "demo.hdf5").read_bytes())
+    for by_hand in ({}, {"PARTITION": "2 2 1", "MAX_CONCURRENT": "1"}):
+        ENV.update(by_hand, VOIDS="0")
+        try:
+            said = run(LAMINA, "run", "ps", "-d", TMP / "peak" / "SIM", "-s", "SIM", "-g", 16, 99)
+        finally:
+            for k in ("PARTITION", "MAX_CONCURRENT", "VOIDS"):
+                ENV.pop(k, None)
+        line = re.findall(r"^  Peak memory: .*$", said, re.M)
+        assert len(line) == 1 and line[0].endswith("; partitions set by hand") == bool(by_hand), (by_hand, line)
 
 
 def more_than_planned(log):
@@ -148,6 +223,22 @@ def levels():
     finally:
         del ENV["LAMINA_RAM_GB"]
     assert re.search(r"^   memory +: about [\d.]+ GB, memory budget: 1800 GB$", said, re.M), said
+
+
+def memory_gate():
+    """Partitions that wait for memory: the whole log says which, the short one does not."""
+    snapshot()
+    low = {"LAMINA_FREE_GB": "0.001", "LAMINA_RAM_GB": "64", "LAMINA_AUTO_MINN": "1000", "OMP_NUM_THREADS": "8"}
+    was = dict(ENV)
+    ENV.update(low)
+    try:
+        short = split(REPO / "PS-DTFE", "demo.hdf5", "gate", "--periodic", "--mpc-unit", 1, "--grid", 24, "--field", "density_a", "--partition", 2, 2, 2,
+                      log=TMP / "gate.log")
+    finally:
+        ENV.clear()
+        ENV.update(was)
+    whole = (TMP / "gate.log").read_text()
+    assert re.search(r"^PS-DTFE memory gate: partition \d waits", whole, re.M) and "memory gate" not in short, short
 
 
 def points_and_cache():
@@ -222,10 +313,17 @@ FIELDS = ("--field", "density_a", "velocity_a", "divergence_a")
 check("PS-DTFE: the short and the whole log, the same grids and the same record", lambda: program("PS-DTFE", *FIELDS, "--partition", 2, 2, 2))
 check("DTFE: the short and the whole log, the same grids and the same record", lambda: program("DTFE", *FIELDS))
 check("DTFE, sampled: the same", lambda: program("DTFE", "--field", "density_a", "--sampled"))
+check("lamina run ps: the short log on the screen, the whole one beside the grids", lambda: driver("ps", "ps_output"))
+check("lamina run dtfe: the same", lambda: driver("dtfe", "output"))
+if os.path.exists("/dev/full"):
+    check("lamina split-log: a full disk is said, and fails", full_disk)
+if os.access("/usr/bin/time", os.X_OK):
+    check("lamina run ps: the peak memory, a split set by hand only where it was", peak)
 check("cells the tessellation does not cover: a warning with their number", not_covered)
 check("a sweep, a store or a file that is not used, a checkpoint replaced: the short log says so", not_as_asked)
 check("the files of the streams are among those written", streams_written)
 check("LAMINA_VERBOSE of another value: the short log; a large budget in digits", levels)
+check("partitions that wait for memory: in the whole log alone", memory_gate)
 check("PS-DTFE: the short log says how many points there were, and that the tessellation was loaded", points_and_cache)
 check("a snapshot that is not there: the error names it", errors)
 check("-h: one line per option", short_help)

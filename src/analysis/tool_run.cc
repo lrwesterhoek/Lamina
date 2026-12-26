@@ -67,6 +67,7 @@ extern char** environ;   // (Windows: the C runtime's, a macro)
 #include "jobs.h"
 #include "manifest.h"
 #include "run_times.h"
+#include "../split_log.h"
 #include "runlog.h"
 #include "explore_zoom.h"
 #include "fieldset.h"
@@ -320,23 +321,27 @@ int wait_rc(pid_t pid) {
     return WIFEXITED(st) ? WEXITSTATUS(st) : 128 + WTERMSIG(st);
 }
 
-void write_all(int fd, const char* p, size_t n) {
+bool write_all(int fd, const char* p, size_t n) {
     while (n > 0) {
         const ssize_t k = ::write(fd, p, n);
         if (k < 0) {
             if (errno == EINTR) continue;
-            return;
+            return false;
         }
         p += k;
         n -= size_t(k);
     }
+    return true;
 }
 
-// 'argv 2>&1 | tee log' (log '': none), or with 'indent' '| sed "s/^/<indent>/"'; the child's status. With a log
+// 'argv 2>&1 | tee log' (log '': none), or with 'indent' '| sed "s/^/<indent>/"'; the child's status. 'split': the
+// program's whole log goes into the file and its short one on the screen ('lamina split-log' for the tee). With a log
 // the tee is its own process, as in the scripts: a driver killed outright leaves the binary and its tee running, so
 // the binary is not cut off at its next line (SIGPIPE), its log keeps growing in the .partial, and the next driver
 // finds the tee naming the snapshot (Driver::lock_live_process) and keeps the lock.
-int run_piped(const std::vector<std::string>& argv, const std::string& log, const std::string& indent = "") {
+int run_piped(const std::vector<std::string>& argv, const std::string& log, const std::string& indent = "", bool split = false) {
+    const std::string self = self_exe_path();
+    split = split && !log.empty() && !self.empty();
     int p[2];
     if (pipe(p) != 0) return 127;
     fcntl(p[0], F_SETFD, FD_CLOEXEC);
@@ -344,9 +349,11 @@ int run_piped(const std::vector<std::string>& argv, const std::string& log, cons
     // (Windows: no tee program, and a driver killed outright takes its pipe with it: the copy below, in this process)
 #ifndef _WIN32
     if (!log.empty() && indent.empty()) {
+        if (split) setenv("LAMINA_SPLIT_LOG", "1", 1);
         const pid_t pid = spawn(argv, p[1]);
+        unsetenv("LAMINA_SPLIT_LOG");
         ::close(p[1]);
-        const pid_t tee = spawn({"tee", log}, -1, true, p[0]);
+        const pid_t tee = split ? spawn({self, "split-log", log}, -1, false, p[0]) : spawn({"tee", log}, -1, true, p[0]);
         ::close(p[0]);
         const int rc = wait_rc(pid);
         wait_rc(tee);
@@ -358,16 +365,20 @@ int run_piped(const std::vector<std::string>& argv, const std::string& log, cons
         logfd = ::open(log.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0666);
         if (logfd < 0) err("tee: " + log + ": " + std::strerror(errno));
     }
+    if (split) setenv("LAMINA_SPLIT_LOG", "1", 1);
     const pid_t pid = spawn(argv, p[1]);
+    unsetenv("LAMINA_SPLIT_LOG");
     ::close(p[1]);
     char buf[65536];
     bool line_start = true;
+    splitLog::Reader logs;
     for (;;) {
         const ssize_t n = ::read(p[0], buf, sizeof buf);
         if (n < 0 && errno == EINTR) continue;
         if (n <= 0) break;
+        logs.read({buf, size_t(n)});
         if (indent.empty()) {
-            write_all(1, buf, size_t(n));
+            write_all(1, logs.brief.data(), logs.brief.size());
         } else {
             std::string o;
             for (ssize_t i = 0; i < n; i++) {
@@ -377,7 +388,7 @@ int run_piped(const std::vector<std::string>& argv, const std::string& log, cons
             }
             write_all(1, o.data(), o.size());
         }
-        if (logfd >= 0) write_all(logfd, buf, size_t(n));
+        if (logfd >= 0) write_all(logfd, logs.whole.data(), logs.whole.size());
     }
     if (!indent.empty() && !line_start) write_all(1, "\n", 1);
     ::close(p[0]);
@@ -1921,7 +1932,7 @@ struct Driver {
                 if (!is_dir(keep[1])) keep.clear();
                 else out("  Tessellation: kept in " + keep[1] + ", a run in partitions writes it as it goes");
             }
-            const int rc = run_piped(joined(TIME_WRAP, joined(cmd, keep)), tee_log);
+            const int rc = run_piped(joined(TIME_WRAP, joined(cmd, keep)), tee_log, "", !reporting());
             check_stop();
             live_rc = std::to_string(rc);
             if (reporting()) {
@@ -1935,7 +1946,6 @@ struct Driver {
             if (rc == 0) ps_after(root, true);
             std::string peak = peak_memory_text(log);
             if (!peak.empty()) {
-                peak += ";";
                 std::string budget;
                 static const std::regex bre("^.*memory budget: ([0-9.]*) GB.*$");
                 std::istringstream in(read_file(log));
@@ -1946,10 +1956,9 @@ struct Driver {
                         budget = m[1];
                         break;
                     }
-                if (!budget.empty())
-                    out("  Peak memory: " + peak + " auto-tune budget " + budget + " GB");
-                else
-                    out("  Peak memory: " + peak + " partitions set by hand");
+                if (!PARTITION.empty() && !MAX_CONCURRENT.empty()) peak += "; partitions set by hand";
+                else if (!budget.empty()) peak += "; auto-tune budget " + budget + " GB";      // (not in the log of every small run)
+                out("  Peak memory: " + peak);
             }
             if (outcome(rc, log)) ok++;
             else failed++;
@@ -2151,7 +2160,7 @@ struct Driver {
             sup_record(root, run_log);
             live_log = run_log + ".partial";
             live_rc.clear();
-            const int rc = run_piped(joined(TIME_WRAP, cmd), live_log);
+            const int rc = run_piped(joined(TIME_WRAP, cmd), live_log, "", true);
             check_stop();
             live_rc = std::to_string(rc);
             run_finish(rc, root);
@@ -3091,6 +3100,36 @@ int run_after(const std::string& repo, const std::vector<std::string>& a) {
         return s.code;
     }
     return 0;
+}
+
+// 'program 2>&1 | lamina split-log FILE', the program with LAMINA_SPLIT_LOG=1: its whole log into FILE, the short one on
+// the screen
+int run_split_log(int argc, char** argv) {
+    if (argc != 2 || argv[1][0] == '-') {
+        const std::string opt = argc == 2 ? argv[1] : "";
+        const bool help = opt == "-h" || opt == "--help";
+        (help ? std::cout : std::cerr) << "lamina split-log FILE\n\n"
+                                          "The end of a run's pipe: its short log on the screen, the whole one in FILE:\n"
+                                          "LAMINA_SPLIT_LOG=1 ./PS-DTFE ... 2>&1 | ./lamina split-log FILE" << std::endl;
+        return help ? 0 : 2;
+    }
+    const int log = ::open(argv[1], O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0666);
+    bool ok = true;                 // (as tee: the screen goes on without a file that cannot be written)
+    const auto check = [&](bool done) {
+        if (ok && !done) err(std::string("lamina split-log: ") + argv[1] + ": " + std::strerror(errno));
+        ok = ok && done;
+    };
+    check(log >= 0);
+    splitLog::Reader logs;
+    char buf[65536];
+    for (ssize_t n; (n = ::read(0, buf, sizeof buf)) > 0 || (n < 0 && errno == EINTR);) {
+        if (n < 0) continue;
+        logs.read({buf, size_t(n)});
+        if (ok) check(write_all(log, logs.whole.data(), logs.whole.size()));
+        write_all(1, logs.brief.data(), logs.brief.size());
+    }
+    if (log >= 0) check(::close(log) == 0);
+    return ok ? 0 : 1;
 }
 
 int run_run(int argc, char** argv) {

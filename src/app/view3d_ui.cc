@@ -3,6 +3,7 @@
 
 #include <QFontMetrics>
 #include <QMouseEvent>
+#include <QNativeGestureEvent>
 #include <QPainterPath>
 #include <QPolygonF>
 #include <QWheelEvent>
@@ -16,6 +17,7 @@
 #include <thread>
 
 #include "../analysis/explore_view.h"
+#include "explore_canvas.h"
 #include "volume_rhi.h"
 
 namespace lamina::app {
@@ -1057,13 +1059,33 @@ void View3D::mouseDoubleClickEvent(QMouseEvent* e) {
     if (e->button() == Qt::LeftButton && on_double) on_double(e->position().x(), e->position().y());
 }
 
-void View3D::wheelEvent(QWheelEvent* e) {
+void View3D::wheelEvent(QWheelEvent* e) {            // (the map's gestures)
     const double steps = e->angleDelta().y() / 120.0;
-    if (steps != 0) {
+    if (two_finger_scroll(*e)) {
+        sized();
+        cam.pan(e->pixelDelta().x(), e->pixelDelta().y());
+        interacting();
+    } else if (steps != 0) {
         sized();
         cam.zoom(std::pow(2.0, steps / 4.0), e->position().x(), e->position().y());
         interacting();
     }
+    e->accept();
+}
+
+bool View3D::event(QEvent* e) {
+    if (e->type() == QEvent::NativeGesture) {
+        auto* g = static_cast<QNativeGestureEvent*>(e);
+        if (g->gestureType() == Qt::ZoomNativeGesture) {
+            if (const double factor = 1.0 + g->value(); factor > 0) {
+                sized();
+                cam.zoom(factor, g->position().x(), g->position().y());
+                interacting();
+            }
+            return true;
+        }
+    }
+    return QWidget::event(e);
 }
 
 void View3D::leaveEvent(QEvent*) {

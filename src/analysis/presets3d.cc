@@ -678,7 +678,7 @@ std::shared_ptr<const Built> build(const Request& q0, Progress* progress) {
     } else if (q.id == "streams") {
         r->field = "streams", r->volume_bar = true;
         r->volume = field_volume(q, "streams", progress);
-        r->look.lo = 0.24, r->look.hi = 2, r->look.opacity = 0.55, r->look.gamma = 1.3, r->look.shade = true;
+        r->look.lo = std::log10(1.74), r->look.hi = 2, r->look.opacity = 0.55, r->look.gamma = 1.3, r->look.shade = true;
         r->look.colours = ramp({{0, {47, 100, 200}}, {0.26, {53, 192, 192}}, {0.49, {242, 212, 74}}, {0.77, {255, 122, 48}}, {1, {255, 255, 255}}});
     } else if (q.id == "voids") {
         r->field = "density", r->look = web(0.075, {0.88, 0.80, 0.70}, 2.5, 60);
@@ -702,7 +702,7 @@ std::shared_ptr<const Built> build(const Request& q0, Progress* progress) {
         const auto voids = spheres_of(q, kLargestVoids, &r->note);
         r->field = "streams", r->volume_bar = true;
         r->volume = folds_volume(q, voids, progress);
-        r->look.lo = 0.06, r->look.hi = 0.7, r->look.opacity = 0.95, r->look.gamma = 0.7, r->look.shade = true;
+        r->look.lo = std::log10(1.15), r->look.hi = std::log10(5.0), r->look.opacity = 0.95, r->look.gamma = 0.7, r->look.shade = true;
         r->look.colours = ramp({{0, {255, 122, 42}}, {0.45, {255, 174, 60}}, {0.85, {255, 229, 138}}, {1, {255, 244, 205}}});
         for (const Sphere& s : voids) b.sphere(s.c, s.r, scene::rgba(128, 199, 255, 0.32));
     } else if (q.id == "halos") {

@@ -10,6 +10,7 @@
 #include <QHBoxLayout>
 #include <QImage>
 #include <QLabel>
+#include <QLineEdit>
 #include <QPainter>
 #include <QPushButton>
 #include <QSlider>
@@ -23,6 +24,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
+#include <filesystem>
 #include <sstream>
 
 #include "../analysis/explore_contours.h"
@@ -32,6 +34,7 @@
 #include "../analysis/util.h"
 #include "../memory_budget.h"
 #include "explore_canvas.h"
+#include "explore_save.h"
 #include "explore_tab.h"
 #include "explore_voids_ui.h"
 #include "volume_rhi.h"
@@ -58,15 +61,27 @@ std::string sentence(std::string t) {
     return t;
 }
 
-const char* kViewTip = "Drag turns, right-drag moves, scroll zooms; double-click approaches a void";
+const char* kViewTip = "Drag turns, wheel or pinch zooms, two fingers move; double-click approaches a void";
 const char* kStyleTip = "Planes: the map's slice and two planes across it";
 const char* kRangeTip = "Transparent below the low end";
+const char* kNoRange = "Once the volume is drawn";
+const char* kResetTip = "Also resets the opacity";
 const char* kOpacityTip = "Opacity at the high end of the range";
 
 std::string fmt(const char* f, double v) {
     char b[64];
     std::snprintf(b, sizeof b, f, v);
     return b;
+}
+
+// a value s on the volume's scale (a slider's; an end of the range at the start) as the shortest number of the field's unit
+// within a tenth of 'step', the slider's: the box says what is drawn
+double short_value(double s, double step, bool log) {
+    const double v = log ? std::pow(10.0, s) : s, room = 0.1 * step * (log ? std::log(10.0) * v : 1.0);
+    if (!log && std::abs(v) <= room) return 0.0;
+    for (int digits = 1; digits <= 15; digits++)
+        if (const double t = QString::number(v, 'g', digits).toDouble(); std::abs(t - v) <= room) return log ? std::log10(t) : t;
+    return s;
 }
 }  // namespace
 
@@ -210,10 +225,6 @@ View3DPanel::~View3DPanel() {
 
 void View3DPanel::build(QVBoxLayout* v) {
     auto* row = new WrapRow;
-    toggle_ = new QPushButton("Show in 3D");
-    toggle_->setCheckable(true);
-    toggle_->setToolTip(kViewTip);
-    connect(toggle_, &QPushButton::toggled, this, [this](bool on) { show(on); });
     reset_ = new QPushButton("Reset view");
     connect(reset_, &QPushButton::clicked, this, [this] { v3_->reset_view(); });
     style_ = new QComboBox;
@@ -224,7 +235,7 @@ void View3DPanel::build(QVBoxLayout* v) {
     persp_ = new QCheckBox("Perspective");
     persp_->setChecked(true);
     connect(persp_, &QCheckBox::toggled, this, [this](bool on) { v3_->set_perspective(on); });
-    for (auto* w : std::initializer_list<QWidget*>{toggle_, reset_, style_}) row->addWidget(w);
+    for (auto* w : std::initializer_list<QWidget*>{reset_, style_}) row->addWidget(w);
     v->addLayout(row);
     row = new WrapRow;
     row->addWidget(new QLabel("Preset"));
@@ -302,29 +313,28 @@ void View3DPanel::build(QVBoxLayout* v) {
     volume_box_ = new QWidget;
     auto* vb = new QVBoxLayout(volume_box_);
     vb->setContentsMargins(0, 0, 0, 0);
-    row = new WrapRow;
-    row->addWidget(new QLabel("Range"));
-    row->join();
-    lo_ = new QSlider(Qt::Horizontal);
-    hi_ = new QSlider(Qt::Horizontal);
-    for (auto* s : {lo_, hi_}) {
+    lo_ = new QSlider(Qt::Horizontal), hi_ = new QSlider(Qt::Horizontal);
+    lo_box_ = new QLineEdit, hi_box_ = new QLineEdit;
+    auto *from = new QLabel("Range from"), *to = new QLabel("to");
+    to->setMinimumWidth(from->sizeHint().width());
+    to->setAlignment(Qt::AlignRight | Qt::AlignVCenter);
+    for (const bool top : {false, true}) {
+        QSlider* s = top ? hi_ : lo_;
+        QLineEdit* box = top ? hi_box_ : lo_box_;
         s->setRange(0, 1000);
+        s->setValue(top ? 1000 : 0);
         s->setToolTip(kRangeTip);
+        box->setFixedWidth(QFontMetrics(box->font()).horizontalAdvance("-0.00000e+00") + 14);
+        connect(s, &QSlider::valueChanged, this, [this, s] { tf_moved(s); });
+        connect(box, &QLineEdit::editingFinished, this, [this] { range_typed(); });
+        row = new WrapRow;
+        row->addWidget(top ? to : from);
+        row->join();
+        row->addWidget(s, 1);
+        row->join();
+        row->addWidget(box);
+        vb->addLayout(row);
     }
-    hi_->setValue(1000);
-    connect(lo_, &QSlider::valueChanged, this, [this] { tf_moved(lo_); });
-    connect(hi_, &QSlider::valueChanged, this, [this] { tf_moved(hi_); });
-    lo_text_ = new QLabel, hi_text_ = new QLabel;
-    for (auto* l : {lo_text_, hi_text_}) l->setMinimumWidth(QFontMetrics(l->font()).horizontalAdvance("0.000e+00") + 4);
-    row->addWidget(lo_, 1);
-    row->join();
-    row->addWidget(lo_text_);
-    row->addWidget(new QLabel("to"));
-    row->join();
-    row->addWidget(hi_, 1);
-    row->join();
-    row->addWidget(hi_text_);
-    vb->addLayout(row);
     row = new WrapRow;
     row->addWidget(new QLabel("Opacity"));
     row->join();
@@ -344,10 +354,15 @@ void View3DPanel::build(QVBoxLayout* v) {
     connect(shade_, &QCheckBox::toggled, this, [this] { apply_tf(); });
     row->addWidget(shade_);
     default_ = new QPushButton("Reset range");
-    default_->setToolTip("Also resets the opacity");
+    default_->setToolTip(kResetTip);
     connect(default_, &QPushButton::clicked, this, [this] { tf_default(); });
     row->addWidget(default_);
     vb->addLayout(row);
+    seen_ = new QLabel;
+    seen_->setWordWrap(true);
+    seen_->setStyleSheet("color: gray;");
+    seen_->setVisible(false);
+    vb->addWidget(seen_);
     v->addWidget(volume_box_);
 
     row = new WrapRow;
@@ -413,21 +428,27 @@ void View3DPanel::say(std::string t) {
 
 std::string View3DPanel::applicable(const ex::OutputSet* o) {
     if (!o) return "no output shown";
-    if (o->dim != 3) return "it needs a 3D output";
+    if (o->dim != 3) return "needs a 3D output";
     return "";
 }
 
 bool View3DPanel::volume_style() const { return style_->currentData().toString() == "volume"; }
 
+const char* View3DPanel::tip() { return kViewTip; }
+
 void View3DPanel::buttons() {
-    const auto c = context ? context() : std::nullopt;
-    const std::string why = applicable(c ? c->out.get() : nullptr);
-    toggle_->setEnabled(why.empty() || shown_);
-    toggle_->setToolTip(why.empty() ? kViewTip : qs("No 3D view: " + why));
     close_btn_->setEnabled(shown_ && void_->currentData().isValid());
     back_->setEnabled(shown_ && close_.has_value());
     reset_->setEnabled(shown_);
+    if (const bool on = ranged(); lo_box_->isEnabled() != on) {
+        for (QWidget* w : std::initializer_list<QWidget*>{lo_, hi_, lo_box_, hi_box_, default_}) w->setEnabled(on);
+        for (QSlider* s : {lo_, hi_}) s->setToolTip(on ? kRangeTip : kNoRange);
+        default_->setToolTip(on ? kResetTip : kNoRange);
+        range_texts(true);
+    }
+    seen_->setVisible(ranged());
     const bool gpu = VolumeGpu::get() && v3_->gpu_note().empty();
+    if (shown_ && !VolumeGpu::built()) gpu_->setText("Drawn by the processor: this build has no GPU drawing");
     gpu_->setVisible(shown_ && volume_style() && !gpu);
 }
 
@@ -451,8 +472,6 @@ void View3DPanel::show(bool on) {
             refit_ = true;
             view_->canvas->setVisible(false);
             v3_->setVisible(true);
-            view_->streams->setVisible(false);
-            view_->answer->setText("");
             view_->readout->setText(" ");
             v3_->message = volume_style() ? "Reading the grid…" : "Reading the planes…";
             if (map_left) map_left();
@@ -470,10 +489,6 @@ void View3DPanel::show(bool on) {
             if (map_back) map_back();
         }
     }
-    toggle_->blockSignals(true);
-    toggle_->setChecked(shown_);
-    toggle_->setText(shown_ ? "Back to the map" : "Show in 3D");
-    toggle_->blockSignals(false);
     buttons();
 }
 
@@ -531,6 +546,8 @@ bool View3DPanel::fits(const std::shared_ptr<const ex::OutputSet>& o) const {
 
 // the preset's picture is still there, the sliders are the map's field's again
 bool View3DPanel::left_behind() const { return res_ && res_->built && !own_; }
+
+bool View3DPanel::ranged() const { return shown_ && tf_ && res_ && res_->prep && !left_behind(); }
 
 void View3DPanel::own_look(bool keep) {
     if (keep == own_.has_value()) return;
@@ -871,13 +888,14 @@ void View3DPanel::start(std::shared_ptr<Request3D> q) {
             } else if (q->style == "volume") {
                 r = std::make_shared<Result3D>();
                 r->req = *q;
+                const bool fitted = !ex::named_colours(q->c.cmap);
                 auto p = vol::prepared_hit(*q->c.out, q->c.field, q->c.component, q->lo, q->hi, q->detail, q->c.log,
-                                           q->c.gradient);
+                                           q->c.gradient, fitted);
                 if (!p) {
                     const auto avg = vol::average_window(q->c.out, q->c.field, q->c.component, q->lo, q->hi, q->detail, prog.get(),
                                                          q->c.gradient);
                     prog->set_stage("colouring");
-                    p = vol::prepare(avg, q->c.log, prog.get());
+                    p = vol::prepare(avg, q->c.log, prog.get(), fitted);
                 }
                 r->prep = p;
                 r->lo = p->lo, r->hi = p->hi;
@@ -972,9 +990,24 @@ void View3DPanel::planes_shown() {
 }
 
 void View3DPanel::title(const Ctx3D& c, const std::string& planes) {
-    view_->title->setText(qs("<b>" + c.label + ex::component_suffix(c.component) + "</b> · 3D" +
-                             (closed_named() ? " · void " + std::to_string(close_->row) : close_ ? " · close-up" : "") + (planes.empty() ? "" : " · " + planes)));
+    planes_said_ = planes;
+    view_->title->setText(qs(title_words(c, true, false)));
 }
+
+std::string View3DPanel::title_words(const Ctx3D& c, bool html, bool output) const {
+    std::string t = c.label + ex::component_suffix(c.component);
+    if (html) t = "<b>" + t + "</b>";
+    if (output && c.out) {                       // (as the figure grid names its panels)
+        const ex::OutputSet& o = *c.out;
+        const QString who = qs(o.sim.empty() ? std::filesystem::path(o.dir).filename().generic_string() : o.sim);
+        t += " · " + ss(html ? who.toHtmlEscaped() : who);
+        if (o.redshift) t += " · z = " + save::num(*o.redshift);
+    }
+    return t + " · 3D" + (closed_named() ? " · void " + std::to_string(close_->row) : close_ ? " · close-up" : "") +
+           (planes_said_.empty() ? "" : " · " + planes_said_);
+}
+
+std::string View3DPanel::save_title(bool html) const { return res_ ? title_words(res_->req.c, html, true) : ""; }
 
 void View3DPanel::volume_shown() {
     const auto& r = *res_;
@@ -982,10 +1015,12 @@ void View3DPanel::volume_shown() {
     const ps::Built* b = r.built.get();
     v3_->set_shapes(b ? b->scene : nullptr);
     v3_->set_volume(r.prep, r.lo, r.hi);
+    bool fresh = false;                          // (a range of its own: what is typed in the boxes was of another)
     const std::string of = b ? "preset|" + q.preset.id : q.c.field + "|" + q.c.out->gradient_family(q.c.field, q.c.gradient) + "|" + q.c.component + "|" + (q.c.log ? "log" : "lin") + "|" + (q.c.symmetric ? "sym" : "");
     if (!tf_ || tf_->of != of) {
         const auto kept = ranges_.find(of);
         tf_ = Tf{of, 0, 1};
+        fresh = true;
         if (kept != ranges_.end()) std::tie(tf_->lo, tf_->hi) = kept->second;
         else tf_whole();
         if (b) {
@@ -995,6 +1030,7 @@ void View3DPanel::volume_shown() {
         }
     }
     sliders();
+    range_texts(fresh || !(lo_box_->hasFocus() || hi_box_->hasFocus()));
     apply_tf();
     if (refit_) {
         refit_ = false;
@@ -1032,11 +1068,78 @@ double View3DPanel::opacity_value() const {
     return lo * std::pow(hi / lo, opacity_->value() / 100.0);
 }
 
-QString View3DPanel::value_text(double s) const {
+// an end of the range in the field's own unit: a number as it was typed, any other to six digits; of a class map the first
+// or the last class shown
+QString View3DPanel::value_text(double s, bool top) const {
     if (const auto* named = res_ ? ex::named_colours(res_->req.c.cmap) : nullptr)
-        return QString::number(std::clamp<int>(int(std::lround(s)), 0, int(named->names.size()) - 1));
-    const bool log = res_ && res_->req.c.log;
-    return qs(fmt("%.3g", log ? std::pow(10.0, s) : s));
+        return QString::number(std::clamp<int>(int(top ? std::ceil(s - 0.5) : std::floor(s + 0.5)), 0, int(named->names.size()) - 1));
+    const double v = res_ && res_->req.c.log ? std::pow(10.0, s) : s;
+    for (int digits = 6; digits <= 9; digits++)
+        if (const QString t = QString::number(v, 'g', digits); std::abs(t.toDouble() - v) <= 1e-12 * std::abs(v)) return t;
+    return QString::number(v, 'g', 6);
+}
+
+// what is typed in a box, on the volume's scale; none, and why, when it will not do
+std::optional<double> View3DPanel::typed(const QLineEdit* box, bool top, std::string& why) const {
+    bool number = false;
+    const double v = box->text().trimmed().toDouble(&number);
+    const Ctx3D& c = res_->req.c;
+    if (const auto* named = ex::named_colours(c.cmap)) {
+        const int last = int(named->names.size()) - 1;
+        if (number && v == std::floor(v) && v >= 0 && v <= last) return v + (top ? 0.5 : -0.5);
+        why = "Type 0 to " + std::to_string(last);
+    } else if (!number || !std::isfinite(v)) {
+        why = "Type a number";
+    } else if (c.log && !(v > 0)) {
+        why = "Type a number above 0: the scale is logarithmic";
+    } else if (c.symmetric && v < 0) {
+        why = "Type 0 or more: |value| is shown";
+    } else {
+        return c.log ? std::log10(v) : v;
+    }
+    return std::nullopt;
+}
+
+// a number typed in either box: taken when both will do. One beyond the values there are holds, its slider at its end
+void View3DPanel::range_typed() {
+    if (!ranged()) return;
+    const bool new_lo = lo_box_->text() != lo_said_, new_hi = hi_box_->text() != hi_said_;
+    std::string bad_lo, bad_hi;
+    const std::optional<double> lo = new_lo ? typed(lo_box_, false, bad_lo) : tf_->lo;
+    const std::optional<double> hi = new_hi ? typed(hi_box_, true, bad_hi) : tf_->hi;
+    if (lo && hi && !(*hi > *lo)) {
+        if (new_lo && !new_hi) bad_lo = "Must be below the high end";
+        else bad_hi = "Must be above the low end";
+    }
+    for (const bool top : {false, true}) {
+        const std::string& bad = top ? bad_hi : bad_lo;
+        QLineEdit* box = top ? hi_box_ : lo_box_;
+        box->setStyleSheet(bad.empty() ? "" : "color: #c62828");
+        box->setToolTip(qs(bad));
+    }
+    if (!bad_lo.empty() || !bad_hi.empty()) return;
+    if (new_lo || new_hi) {
+        tf_->lo = *lo, tf_->hi = *hi;
+        if (!res_->built) ranges_[tf_->of] = {tf_->lo, tf_->hi};
+        sliders();
+    }
+    range_texts(true);
+    if (new_lo || new_hi) apply_tf();
+}
+
+void View3DPanel::range_texts(bool anew) {
+    if (!anew && (lo_box_->text() != lo_said_ || hi_box_->text() != hi_said_)) return;
+    const bool there = ranged();
+    const auto* named = there ? ex::named_colours(res_->req.c.cmap) : nullptr;
+    for (const bool top : {false, true}) {
+        QLineEdit* box = top ? hi_box_ : lo_box_;
+        const QString t = there ? value_text(top ? tf_->hi : tf_->lo, top) : QString();
+        (top ? hi_said_ : lo_said_) = t;
+        if (box->text() != t) box->setText(t);
+        if (!box->styleSheet().isEmpty()) box->setStyleSheet("");
+        box->setToolTip(!there ? QString(kNoRange) : named ? qs(named->names[size_t(t.toInt())])
+                        : res_->built ? qs(sentence(res_->built->field)) : QString());       // (a preset's own field)
+    }
 }
 
 void View3DPanel::tf_moved(QSlider* mover) {
@@ -1048,10 +1151,13 @@ void View3DPanel::tf_moved(QSlider* mover) {
     const auto ends = span();
     const double a = ends.first, b = ends.second;
     int lk = lo_->value(), hk = hi_->value();
-    const bool pushed = lk >= hk;
+    const bool beyond = mover == hi_ ? tf_->lo < a : tf_->hi > b;       // (the other end, typed: past the sliders' reach)
+    const bool pushed = lk >= hk && !beyond;
     if (pushed) {                                // pushed against each other: the one not moved gives way
-        if (mover == hi_) lk = std::max(0, hk - 1);
-        else {
+        if (mover == hi_) {
+            hk = std::max(1, hk);
+            lk = hk - 1;
+        } else {
             hk = std::min(hi_->maximum(), lk + 1);
             lk = hk - 1;
         }
@@ -1061,10 +1167,15 @@ void View3DPanel::tf_moved(QSlider* mover) {
             sl->blockSignals(false);
         }
     }
-    auto value = [&](int k, QSlider* sl) { return a + double(k) / sl->maximum() * (b - a); };
+    const bool named = ex::named_colours(res_->req.c.cmap) != nullptr;
+    auto value = [&](int k, QSlider* sl) {
+        const double s = a + double(k) / sl->maximum() * (b - a);
+        return named || k <= 0 || k >= sl->maximum() ? s : short_value(s, (b - a) / sl->maximum(), res_->req.c.log);
+    };
     if (mover != hi_ || pushed) tf_->lo = value(lk, lo_);
     if (mover == hi_ || pushed) tf_->hi = value(hk, hi_);
     if (!res_->built) ranges_[tf_->of] = {tf_->lo, tf_->hi};        // (a preset starts with its own)
+    range_texts(true);
     apply_tf();
 }
 
@@ -1075,8 +1186,14 @@ void View3DPanel::tf_whole() {
         return;
     }
     const Ctx3D& c = res_->req.c;
-    const auto* named = ex::named_colours(c.cmap);
-    std::tie(tf_->lo, tf_->hi) = named ? named->range() : vol::default_range(*res_->prep, c.field, c.symmetric);
+    if (const auto* named = ex::named_colours(c.cmap)) {
+        std::tie(tf_->lo, tf_->hi) = named->range();
+        return;
+    }
+    const auto [lo, hi] = vol::default_range(*res_->prep, c.field, c.symmetric);
+    const auto ends = span();
+    const double step = std::min((ends.second - ends.first) / lo_->maximum(), 0.01 * (hi - lo));
+    tf_->lo = short_value(lo, step, c.log), tf_->hi = short_value(hi, step, c.log);
 }
 
 void View3DPanel::tf_default() {
@@ -1086,6 +1203,7 @@ void View3DPanel::tf_default() {
     tf_whole();
     ranges_.erase(tf_->of);
     sliders();
+    range_texts(true);
     opacity_->blockSignals(true);
     opacity_->setValue(opacity_position(b ? b->look.opacity : vol::kDefaultOpacity));
     opacity_->blockSignals(false);
@@ -1106,8 +1224,7 @@ void View3DPanel::apply_tf() {
         t.opacity = opacity_->value() == opacity_position(b->look.opacity) ? b->look.opacity : opacity;
     }
     v3_->set_transfer(t);
-    lo_text_->setText(value_text(tf_->lo));
-    hi_text_->setText(value_text(tf_->hi));
+    range_texts(false);
     const double vlo = q.c.symmetric ? -tf_->hi : tf_->lo;
     std::vector<std::pair<double, QColor>> marks;
     shells(marks);
@@ -1236,9 +1353,29 @@ void View3DPanel::shells(std::vector<std::pair<double, QColor>>& marks) {
     v3_->shell_key = sk;
 }
 
+std::string View3DPanel::how_much() const {
+    const auto& p = *res_->prep;
+    const ps::Built* b = res_->built.get();
+    std::string t;
+    if (res_->req.preset.id != "folds") {        // (its streams are left out where no void is)
+        const double pct = 100.0 * vol::share_above(p, tf_->lo, res_->req.c.symmetric);
+        t = (pct > 0 && pct < 0.01 ? "under 0.01%" : pct < 100 && pct > 99.9 ? "over 99.9%" : fmt("%.3g%%", pct)) +
+            " of the volume" + (b ? " with " + b->field : "") + " above the low end";
+    }
+    std::array<double, 3> each{};
+    for (size_t a = 0; a < 3; a++) each[a] = double(p.cells[a]) / double(std::max<int64_t>(p.shape[a], 1));
+    if (*std::max_element(each.begin(), each.end()) > 1.0 + 1e-9)
+        t += (t.empty() ? "each" : " · each") + std::string(" cell averages ") +
+             (each[0] == each[1] && each[1] == each[2] ? fmt("%.3g³", each[0])
+                                                       : fmt("%.3g", each[0]) + "×" + fmt("%.3g", each[1]) + "×" + fmt("%.3g", each[2])) +
+             " grid cells";
+    return sentence(t);
+}
+
 void View3DPanel::state_line() {
     buttons();
     if (!res_ || !res_->prep) return;
+    if (ranged()) seen_->setText(qs(how_much()));
     const auto& q = res_->req;
     title(q.c, "");
     std::string note = q.note;
@@ -1314,7 +1451,7 @@ void View3DPanel::fill_list() {
         for (int64_t k : rows) {
             const double r = radius[size_t(k)];
             std::string t = "void " + std::to_string(k) + " · " + (std::isfinite(r) ? name + " " + fmt("%.2f", r) + " Mpc" : "no ellipsoid");
-            if (std::isfinite(c.delta[size_t(k)])) t += " · δ_min " + fmt("%.2f", c.delta[size_t(k)]);
+            if (std::isfinite(c.delta[size_t(k)])) t += " · " + ex::depth_text(c.delta[size_t(k)]);
             void_->addItem(qs(t), qlonglong(k));
             if (t.size() > longest.size()) longest = t;
         }
@@ -1375,7 +1512,7 @@ void View3DPanel::build_voids() {
         reach.push_back(r);
         labels.push_back(label);
         v.rows.push_back(int(k));
-        reff.push_back(c.r_v[K]);
+        reff.push_back(vs->ellipsoids ? c.r_v[K] : c.r_eff[K]);
     }
     const auto lo = res_->lo, hi = res_->hi;
     if (close_ && v.periodic) centres = view3d::nearest_images(centres, close_->centre, v.box);
@@ -1423,20 +1560,19 @@ void View3DPanel::select(int64_t row) {
     buttons();
 }
 
-bool View3DPanel::close_up(std::optional<int64_t> row) {
+std::optional<std::pair<view3d::V3, view3d::V3>> View3DPanel::around(int64_t row) const {
     const auto vs = voids ? voids() : std::nullopt;
     const auto c = context ? context() : std::nullopt;
-    if (!vs || !row || !shown_ || !c || !c->out) return false;
+    if (!vs || row < 0 || size_t(row) >= vs->cat->size() || !c || !c->out) return std::nullopt;
     const auto& cat = *vs->cat;
-    const size_t K = size_t(*row);
-    if (K >= cat.size()) return false;
+    const size_t K = size_t(row);
     const ex::OutputSet& o = *c->out;
     const double reach = vs->ellipsoids && cat.drawn.ok[K] ? cat.drawn.semi[K][0] : cat.r_v[K];
-    const auto* p = ps::find(preset());
+    const auto* p = shown_ ? ps::find(preset()) : nullptr;
     const bool one = p && p->close_up;
-    double r = one ? ps::void_radius(cat, *row) : vs->ellipsoids ? cat.drawn.r[K] : cat.r_v[K];
+    double r = one ? ps::void_radius(cat, row) : vs->ellipsoids ? cat.drawn.r[K] : cat.r_v[K];
     if (!std::isfinite(r)) r = reach;
-    if (!std::isfinite(r)) return false;
+    if (!std::isfinite(r)) return std::nullopt;
     const auto len = o.length(), L = o.lo();
     const double cell = std::min({len[0], len[1], len[2]}) / double(o.n);
     auto [lo, hi] = view3d::close_up_window(cat.centres[K], r, cell, cat.box, std::isfinite(reach) ? reach : 0.0);
@@ -1446,6 +1582,21 @@ bool View3DPanel::close_up(std::optional<int64_t> row) {
     }
     if (!o.wraps())                                    // nothing lies beyond the box's faces
         for (size_t a = 0; a < 3; a++) lo[a] = std::max(lo[a], L[a]), hi[a] = std::min(hi[a], L[a] + len[a]);
+    return std::pair{lo, hi};
+}
+
+bool View3DPanel::close_up(std::optional<int64_t> row) {
+    const auto window = row && shown_ ? around(*row) : std::nullopt;
+    if (!window) return false;
+    const auto [lo, hi] = *window;
+    const auto vs = voids();
+    const auto& cat = *vs->cat;
+    const size_t K = size_t(*row);
+    const auto c = context();
+    const ex::OutputSet& o = *c->out;
+    const auto len = o.length(), L = o.lo();
+    const auto* p = ps::find(preset());
+    const bool one = p && p->close_up;
     if (!close_) box_index_ = index_;
     double small = cat.r_v[K];                         // the void's smallest radius: where its shells start
     if (vs->ellipsoids && cat.drawn.ok[K])
@@ -1588,7 +1739,6 @@ void View3DPanel::restore_state(const json::object& d) {
 }
 
 QWidget* View3DPanel::widget(const std::string& name) const {
-    if (name == "toggle") return toggle_;
     if (name == "reset") return reset_;
     if (name == "style") return style_;
     if (name == "preset") return preset_;
@@ -1598,6 +1748,8 @@ QWidget* View3DPanel::widget(const std::string& name) const {
     if (name == "opacity") return plane_opacity_;
     if (name == "lo") return lo_;
     if (name == "hi") return hi_;
+    if (name == "lo_box") return lo_box_;
+    if (name == "hi_box") return hi_box_;
     if (name == "vol_opacity") return opacity_;
     if (name == "shade") return shade_;
     if (name == "void") return void_;
@@ -1640,7 +1792,14 @@ json::object View3DPanel::dump() const {
                    {"title", ss(view_->title->text())}, {"state", ss(state_->text())}, {"gpu_line", ss(gpu_->text())},
                    {"message", ss(v3_->message)}, {"drawn_by", v3_->drawn_by()}, {"close", close_.has_value()},
                    {"perspective", v3_->cam.perspective}, {"settled", v3_->volume_settled()},
-                   {"unit", ss(v3_->unit)}, {"gpu_built", VolumeGpu::built()}, {"preset", preset()}};
+                   {"unit", ss(v3_->unit)}, {"gpu_built", VolumeGpu::built()}, {"preset", preset()},
+                   {"seen", seen_->isVisibleTo(volume_box_) ? ss(seen_->text()) : ""}, {"save_title", save_title()}};
+    json::array boxes;                           // the range's: (text, taken, tooltip), the sliders' places
+    for (const QLineEdit* e : {lo_box_, hi_box_}) boxes.push_back(json::array{ss(e->text()), e->styleSheet().isEmpty(), ss(e->toolTip())});
+    d["range"] = json::object{{"boxes", boxes}, {"sliders", json::array{lo_->value(), hi_->value()}}, {"on", lo_box_->isEnabled()}};
+    const auto& cam = v3_->cam;
+    d["camera"] = json::object{{"target", json::array{cam.target[0], cam.target[1], cam.target[2]}}, {"scale", cam.scale},
+                               {"yaw", cam.yaw}, {"pitch", cam.pitch}};
     if (const auto vs = voids ? voids() : std::nullopt; close_ && vs && size_t(close_->row) < vs->cat->size()) {
         const auto& x = vs->cat->centres[size_t(close_->row)];
         d["close_void"] = json::array{close_->row, x[0], x[1], x[2]};         // (where the voids shown now have that row)
@@ -1728,6 +1887,8 @@ json::object View3DPanel::dump() const {
     return d;
 }
 
+bool View3DPanel::has_bar() const { return !view_->colorbar->isHidden() && view_->colorbar->range(); }
+
 void View3DPanel::save_png(const std::string& path, int side) {
     if (side <= 0) side = kSaveSide;
     const double k = std::max(1.0, std::min<double>(side, kSaveMax) / std::max({v3_->width(), v3_->height(), 1}));
@@ -1739,9 +1900,29 @@ void View3DPanel::save_png(const std::string& path, int side) {
         w->render(&img);
         return img;
     };
-    if (!view_->title->isHidden()) parts.push_back(grab(view_->title));
+    const json::object o = save::options(save_options ? save_options() : json::object());
+    if (o.at("title").as_bool() && res_) {
+        const std::string own = save::title_text(o, save_title(), "");
+        std::string words;
+        if (o.at("title_overlays").as_bool()) {
+            if (shells_ || res_->marks_of) words += " · contours";
+            if (v3_->voids() && !v3_->voids()->centres.empty()) words += " · voids";
+        }
+        QLabel head;
+        head.setFont(view_->title->font());
+        head.setPalette(view_->title->palette());
+        head.setWordWrap(true);
+        head.setTextFormat(own.empty() ? Qt::RichText : Qt::PlainText);
+        head.setText(qs((own.empty() ? save_title(true) : own) + words));
+        head.resize(v3_->width(), head.heightForWidth(v3_->width()));
+        parts.push_back(grab(&head));
+    }
     parts.push_back(v3_->render_at(k));
-    if (!view_->colorbar->isHidden() && view_->colorbar->range()) parts.push_back(grab(view_->colorbar));
+    if (o.at("colorbar").as_bool() && has_bar()) {
+        view_->colorbar->show_label(o.at("colorbar_label").as_bool());
+        parts.push_back(grab(view_->colorbar));
+        view_->colorbar->show_label(true);
+    }
     int W = 0, H = 0;
     for (auto& im : parts) {
         im.setDevicePixelRatio(1.0);

@@ -111,6 +111,11 @@ TwinDialog::TwinDialog(QWidget* parent, const std::string& data_root) : SimWindo
     set_tip(keep_, "The rest is deleted once the box's voids are measured");
     form_->addRow("Keep per box", keep_);
     rows_.keep = form_->rowCount() - 1;
+    ics_only_ = new QCheckBox("Initial conditions only");
+    ics_only_->setObjectName("ics_only");
+    connect(ics_only_, &QCheckBox::toggled, this, [this](bool) { changed(); });
+    form_->addRow("", ics_only_);
+    rows_.ics_only = form_->rowCount() - 1;
     code_ = new QComboBox;
     code_->setObjectName("code");
     code_->addItem("Particle mesh (fast)", QString("pm"));
@@ -136,6 +141,7 @@ TwinDialog::TwinDialog(QWidget* parent, const std::string& data_root) : SimWindo
         changed();
     });
     form_->addRow("Snapshots at z =", redshifts_);
+    rows_.redshifts = form_->rowCount() - 1;
     folder_ = new QLineEdit;
     folder_->setObjectName("folder");
     connect(folder_, &QLineEdit::textEdited, this, [this](const QString&) {
@@ -166,11 +172,6 @@ TwinDialog::TwinDialog(QWidget* parent, const std::string& data_root) : SimWindo
     rows_.monofonic = form_->rowCount() - 1;
     path_row(form_, "Gadget-4", gadget_, [this] { return QFileDialog::getOpenFileName(this, "The Gadget-4 program", gadget_->text()); });
     rows_.gadget = form_->rowCount() - 1;
-    ics_only_ = new QCheckBox("Initial conditions only");
-    ics_only_->setObjectName("ics_only");
-    connect(ics_only_, &QCheckBox::toggled, this, [this](bool) { changed(); });
-    form_->addRow("", ics_only_);
-    rows_.ics_only = form_->rowCount() - 1;
     needs_ = new RowText("needs");
     form_->addRow("Needs", needs_);
     rows_.needs = form_->rowCount() - 1;
@@ -351,6 +352,13 @@ TwinSettings TwinDialog::settings() const {
     t.gadget = trimmed(gadget_);
     t.ics_only = !t.set() && ics_only_->isChecked();
     t.code = ss(code_->currentData().toString());
+    if (t.ics_only) {                  // (a mistake in the row that is hidden then is none)
+        try {
+            simjobs::redshift_list(t.redshifts, t.start());
+        } catch (const std::exception&) {
+            t.redshifts = "0";
+        }
+    }
     return t;
 }
 
@@ -426,6 +434,7 @@ void TwinDialog::update_rows() {
     program_row(rows_.monofonic, t.monofonic, !(f.finished && !f.more) && !t.goes_on() && !t.ics_made(), monofonic_missing_);
     program_row(rows_.gadget, t.gadget, m != "set" && t.code == "gadget4", gadget_missing_);
     form_->setRowVisible(rows_.ics_only, m != "set");
+    form_->setRowVisible(rows_.redshifts, !t.ics_only);
     bool z_ok = true;
     try {
         simjobs::redshift_list(t.redshifts, t.start());

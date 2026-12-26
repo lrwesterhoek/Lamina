@@ -496,13 +496,15 @@ bool readSmoothSites(User_options *userOptions)
             << ( cut.blocks > 1 ? "s" : "" ) << " of " << cut.blockMesh << "^3 nodes, about " << u.psReadPeak / gb::kMemory << " GB\n" << MESSAGE::Flush;
     int said = 0;
     double lastSaid = from;                          // (the short log: every minute, as the deposit after it)
+    MESSAGE::Message shorter( MESSAGE::shortOnly( u.verboseLevel ) );
     smoothSheet::Report const report = smoothSheet::solve( *P, n, out->pos, out->vel, [&](int const done, int const total) {
         double const spent = seconds() - from, eta = spent * double( total - done ) / double( done );
         runProgressPhase( "smooth sheet", done, total, eta );
-        if ( u.verboseLevel == 1 ? seconds() - lastSaid < 60. : done * 8 / total == said ) return;
+        bool const minute = seconds() - lastSaid >= 60., eighth = done * 8 / total != said;
         said = done * 8 / total;
-        lastSaid = seconds();
-        brief << "\t the smooth sheet: " << 100 * done / total << "% after " << spent << " s\n" << MESSAGE::Flush;
+        if ( minute ) lastSaid = seconds();
+        if ( minute ) shorter << "\t the smooth sheet: " << 100 * done / total << "% after " << spent << " s\n" << MESSAGE::Flush;
+        if ( eighth ) message << "\t the smooth sheet: " << 100 * done / total << "% after " << spent << " s\n" << MESSAGE::Flush;
     } );
     if ( not report.converged )
     {

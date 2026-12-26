@@ -236,7 +236,8 @@ static void partitionProgress(int const verboseLevel, int const done, int const 
     // the short log: one line drawn over on a terminal, else a line for each per cent
     static int said = -1;
     bool const last = done >= total, over = verboseLevel == 1 and isatty( STDOUT_FILENO ) == 1;
-    if ( verboseLevel == 1 and not over and not last and percent == said ) return;
+    bool const more = not over and not last and percent == said;       // (another line of the same per cent)
+    if ( verboseLevel == 1 and more ) return;
     said = last ? -1 : percent;
     std::ostringstream line;       // (written in one piece: another partition's thread may be writing a line of its own)
     line << ( over ? "\r\033[K" : "" )
@@ -245,7 +246,7 @@ static void partitionProgress(int const verboseLevel, int const done, int const 
          << MESSAGE::cDim() << "  elapsed " << MESSAGE::formatDuration(elapsed)
          << ( done<total ? ", ETA ~" + MESSAGE::formatDuration(eta) : ", done" )
          << MESSAGE::cReset() << ( over and not last ? "" : "\n" );
-    MESSAGE::Message prog( MESSAGE::brief( verboseLevel ) );
+    MESSAGE::Message prog( more ? verboseLevel : MESSAGE::brief( verboseLevel ) );
     prog << line.str() << MESSAGE::Flush;
 }
 
@@ -253,9 +254,9 @@ static void partitionProgress(int const verboseLevel, int const done, int const 
 static bool shortSplitSaid = false;    // (standard DTFE makes some fields in a second pass)
 static void shortSplitLines(User_options const &u, std::string const &split, double const peak, double const budget)
 {
-    if ( u.verboseLevel != 1 or shortSplitSaid ) return;
+    if ( shortSplitSaid ) return;
     shortSplitSaid = true;
-    MESSAGE::Message message( MESSAGE::brief( u.verboseLevel ) );
+    MESSAGE::Message message( MESSAGE::shortOnly( u.verboseLevel ) );
     if ( not split.empty() ) message << MESSAGE::cYellowD() << "   partitions        : " << MESSAGE::cReset() << split << "\n";
     if ( peak > 0. )
     {

@@ -23,6 +23,7 @@ Usage:  python3 tests/py_lamina_quijote_test.py   (exit 0 = pass; needs ./lamina
 ./lamina-app and the hdf5plugin package for the parts that use them)"""
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -571,11 +572,11 @@ def t_app():
     data = root / "data"
     data.mkdir(parents=True)
 
-    def window(**req):
+    def window(ram=64, **req):
         f = root / "q.json"
         f.write_text(json.dumps({"data_root": str(data), **req}))
         p = subprocess.run([str(APP), "--dump-quijote", str(f)], capture_output=True, text=True, timeout=120,
-                           env=plain_env(TMP, LAMINA_REPO=REPO, LAMINA_DATA_ROOT=data))
+                           env=plain_env(TMP, LAMINA_REPO=REPO, LAMINA_DATA_ROOT=data, LAMINA_RAM_GB=ram))
         assert p.returncode == 0, p.stderr[-800:]
         return json.loads(p.stdout)
     said = []
@@ -585,11 +586,20 @@ def t_app():
         said.append(f"{case}: {d['window'][of]}")
         return d["window"][of]
     d = window()
+    widget(d["dialog"], "memory")["text"] = "(of this computer)"
     words.say("Quijote window, its rows", d["dialog"])
     # each set with what it changes, from the table's numbers, and how many boxes it has
     sets = {it[1]: it[0] for it in widget(d["dialog"], "set")["items"]}
     assert sets["Om_p"] == "Om_p  (512³, Ωm = 0.3275)" and sets["w_m"] == "w_m  (512³, w = -0.95)" and all("," in t for t in sets.values()), sets
     said += [f"boxes of {s}: " + widget(window(set=s)["dialog"], "runs")["text"] for s in ("fiducial_HR", "Om_p", "Ob_p", "BSQ", "latin_hypercube")]
+    # what PS-DTFE needs for a box of this set, from the planner; marked where this computer has less
+    need = {}
+    for name, ram in (("fiducial", 1000), ("fiducial_HR", 1000), ("fiducial", 8), ("fiducial_HR", 8)):
+        text = widget(window(ram=ram, set=name)["dialog"], "memory")["text"]
+        gb, of = map(float, re.fullmatch(r"(?:\N{WARNING SIGN}  )?~([\d.,]+) GB of ([\d.,]+) GB for PS-DTFE on a 512³ grid", text).groups())
+        assert text.startswith("\N{WARNING SIGN}") == (gb > of) and of < ram, (name, ram, text)
+        need[name, ram] = gb, gb > of
+    assert need["fiducial_HR", 8][1] and not need["fiducial", 1000][1] and need["fiducial_HR", 8][0] > 2 * need["fiducial", 8][0], need
     into = data / "Quijote" / "download"
     def on(d, name):
         b = d["window"]["buttons"][name]

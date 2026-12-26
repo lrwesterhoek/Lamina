@@ -593,6 +593,7 @@ def t_menu():
     for v, pid, name in zip(d[1:9], IDS, NAMES):
         assert v["preset"] == pid and v["built"]["id"] == pid and v["settled"] and name in v["title"], (pid, v)
         assert v["close"] == (pid == "one_void"), v
+        assert all(len(b[0]) < 5 for b in v["range"]["boxes"]), (pid, v["range"])      # (short numbers: 1.74, not 1.7378)
     one = d[8]
     half = 0.5 * (one["hi"][0] - one["lo"][0])
     middle = [0.5 * (a + b) for a, b in zip(one["lo"], one["hi"])]
@@ -754,18 +755,21 @@ def t_beside_a_run():
 
 
 def t_saved():
-    """Each preset's saved picture has a name of its own, and is drawn at its own size, not the screen's picture enlarged."""
+    """Each preset's saved picture has a name of its own, a colour bar to choose only where there is one, and is drawn at its
+    own size, not the screen's picture enlarged."""
     env = gpu_env()
     if env is None:
         raise Skip("no X display and no Xvfb")
     st = [{"set": {"view3d_toggle": True}}, {"wait3d": 60000}]
     for n in ("Voids", "Halos", "Inside one void"):
-        st += [{"set": {"view3d_preset": n}}, {"wait3d": 120000}, {"save_info": True}]
+        st += [{"set": {"view3d_preset": n}}, {"wait3d": 120000}, {"save_info": True}, {"save_dialog": {"accept": False}}]
         if n == "Halos":
             st += [{"save3d": {"path": str(TMP / "big.png"), "side": 3000}}, {"wait3d": 120000, "dump": True}]
     d = steps(*st, env=env)
     stems = [x["stem"] for x in d if "stem" in x]
     assert [w in s for w, s in zip(("_Voids_", "_Halos_", "_Inside-one-void_"), stems)] == [True] * 3 and "void" in stems[2].split("_")[-1], stems
+    bars = [(x["dialog"]["enabled"]["colorbar"], x["dialog"]["enabled"]["colorbar_label"]) for x in d if "dialog" in x]
+    assert bars == [(False, False), (True, True), (True, True)], bars
     v = dumps(d)[0]
     if v["drawn_by"].startswith("CPU"):
         raise Skip("no GPU: " + v["drawn_by"])

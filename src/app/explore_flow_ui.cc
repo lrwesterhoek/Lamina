@@ -80,6 +80,7 @@ const std::array<uint8_t, 768> kCircle = hues(0.5, 1.5);      // -180 to 180 deg
 const std::array<uint8_t, 768> kTimes = hues(0.6, 0.15);      // blue at the earliest, yellow at the latest
 
 const char* kFlowTip = "Path lines follow the mean flow; particle paths the simulation's own particles";
+const char* kParticleTip = "Of the simulation's particles within half a cell of the slice";
 const char* kCountTip = "Lines a side over the map; for streamlines, their spacing";
 const char* kSpreadTip = "By mass: more lines where there is more matter";
 }  // namespace
@@ -98,6 +99,7 @@ FlowPanel::FlowPanel(QFormLayout* form, QWidget* owner) : QObject(owner), form_(
     auto* row = new WrapRow;
     mode_ = new QComboBox;
     for (const auto& m : kModes) mode_->addItem(m[0], m[1]);
+    mode_->setItemData(mode_->findData("particles"), kParticleTip, Qt::ToolTipRole);
     mode_->setToolTip(kFlowTip);
     row->addWidget(mode_);
     from_ = new QComboBox;
@@ -190,6 +192,7 @@ QWidget* FlowPanel::widget(const std::string& name) const {
 
 // ------------------------------------------------------------------------------------------------- the menus
 void FlowPanel::set_output(std::shared_ptr<const ex::OutputSet> o, const fl::Outputs& outputs) {
+    const QString from = o && out_ && o->root == out_->root ? from_->currentData().toString() : QString();
     out_ = std::move(o);
     outputs_ = outputs;
     chain_ = out_ ? fl::series(out_, outputs_) : fl::Outputs{};
@@ -209,6 +212,7 @@ void FlowPanel::set_output(std::shared_ptr<const ex::OutputSet> o, const fl::Out
         for (int i = 0; i < from_->count() && j < 0; i++)
             for (const auto& b : chain_)
                 if (b->root == ss(from_->itemData(i).toString()) && std::fabs(*b->redshift - *z_pref_) < 1e-3) j = i;
+    if (j < 0 && !from.isEmpty()) j = from_->findData(from);       // (more snapshots of the same run: the one chosen stays)
     if (j < 0 && from_->count()) j = 0;        // the earliest (the series runs earliest first)
     from_->setCurrentIndex(j);
     // the flow resolutions: the quick default, then doubling up to the largest grid of the run (no menu with one choice)
@@ -238,11 +242,13 @@ void FlowPanel::set_output(std::shared_ptr<const ex::OutputSet> o, const fl::Out
 }
 
 void FlowPanel::sync() {
-    const std::string why = out_ ? fl::flow_why(out_.get()) : "no output shown", why3d = in_3d_ ? "not in 3D" : "";
-    set_use(mode_, true, in_3d_ || why.empty() ? why3d : "No flow lines: " + why);
+    const std::string why = out_ ? fl::flow_why(out_.get()) : "no output shown", why3d = away_;
     const std::string mode = ss(mode_->currentData().toString());
+    set_use(mode_, true);
+    mode_->setToolTip(mode == "particles" ? kParticleTip : kFlowTip);
+    set_use(mode_, true, !away_.empty() || why.empty() ? why3d : "No flow lines: " + why);
     const bool on = why.empty() && !mode.empty();
-    set_use(from_, on && from_->count() > 0, in_3d_ ? why3d : mode == "stream" ? "not for streamlines" : "");
+    set_use(from_, on && from_->count() > 0, !away_.empty() ? why3d : mode == "stream" ? "not for streamlines" : "");
     set_use(count_, on, why3d);
     const int top = mode == "particles" ? kMaxParticleCount : kMaxCount;
     if (count_->maximum() != top || count_->value() != std::min(count_pref_, top)) {
@@ -319,9 +325,9 @@ void FlowPanel::restore_state(const json::object& d, bool kind) {
     if (changed) changed();
 }
 
-void FlowPanel::set_3d(bool on) {
-    if (on == in_3d_) return;
-    in_3d_ = on;
+void FlowPanel::set_away(const std::string& why) {
+    if (why == away_) return;
+    away_ = why;
     sync();
 }
 
@@ -515,7 +521,9 @@ std::string FlowPanel::text(const fl::Result& r) const {
     if (r.mode == "stream") return "";
     const std::string n = std::to_string(r.snapshots) + " snapshots";
     if (r.mode == "streak") return "Released at the dots · " + n;
-    return n + (r.moved && std::isfinite(*r.moved) ? fmt(" · median move %.1f Mpc in the plane", *r.moved) : "");
+    if (!r.moved || !std::isfinite(*r.moved)) return n;
+    const bool across = res_job_ && res_job_->req.output->dim == 3 && r.out_of_plane && std::isfinite(*r.out_of_plane);
+    return n + fmt(" · median move %.1f Mpc in the plane", *r.moved) + (across ? fmt(", %.1f Mpc across it", *r.out_of_plane) : "");
 }
 
 // ------------------------------------------------------------------------------------------------- the layer

@@ -166,7 +166,8 @@ def t_dialog():
               {"save_info": True}, {"save_dialog": {"options": {"margins": "none", "match_data": True}, "accept": False}},
               {"save_dialog": {"options": {"margins": "none"}, "accept": False}},
               {"save_dialog": {"options": {"dpi": 90}, "set": {"preset": "slide"}, "accept": False}},
-              {"set": {"grid_toggle": True}}, {"save_dialog": {"options": {"margins": "none"}, "accept": False}})
+              {"set": {"grid_toggle": True}}, {"save_dialog": {"options": {"margins": "none"}, "accept": False}},
+              {"save_dialog": {"options": {"match_data": True, "width": 900, "width_unit": "px"}, "accept": False}})
     bare = d[0]
     want = mine(FS.preset("bare"))
     want["critical"] = False
@@ -181,14 +182,18 @@ def t_dialog():
     assert not d[3]["dialog"]["enabled"]["dpi"], d[3]["dialog"]
     words.say("Save options, the note", [f"{name}: {x['dialog']['note']}" for name, x in
                                          zip(("bare image", "publication", "450 dpi", "full resolution"), d)])
-    # Custom an entry only while it is the state; a map without margins is one at full resolution, a grid keeps the choice
+    # Custom an entry only while it is the state; no margins is a choice for a map as for a figure grid
     named = ["standard", "publication", "bare", "slide"]
     assert [x["dialog"]["presets"] for x in d[:4]] == [named, named, named + ["custom"], named + ["custom"]], d[2]["dialog"]["presets"]
-    full, plain, back, grid = (d[k]["dialog"] for k in (6, 7, 8, 9))
-    assert (full["options"]["kind"], full["options"]["margins"], full["margins"]) == ("full", "none", ["tight", "pad"]), full
-    assert (plain["options"]["kind"], plain["options"]["margins"], plain["preset"]) == ("figure", "tight", "standard"), plain
+    match, plain, back, grid = (d[k]["dialog"] for k in (6, 7, 8, 9))
+    margins = ["tight", "pad", "none"]
+    for x in (match, plain):
+        assert (x["options"]["kind"], x["options"]["margins"], x["margins"], x["preset"]) == ("figure", "none", margins, "custom"), x
+        assert x["enabled"]["width"] and not (x["enabled"]["title"] or x["enabled"]["unit"]), x["enabled"]
     assert (back["preset"], back["presets"]) == ("slide", named), back
-    assert (grid["options"]["kind"], grid["options"]["margins"], grid["margins"]) == ("figure", "none", ["tight", "pad", "none"]), grid
+    assert (grid["options"]["kind"], grid["options"]["margins"], grid["margins"]) == ("figure", "none", margins), grid
+    # (one pixel per cell: a number of pixels typed as well would do nothing)
+    assert not d[10]["dialog"]["enabled"]["width"] and d[10]["dialog"]["options"]["width"] == 0, d[10]["dialog"]
     t = d[4]["save_options"]
     assert t["title_text"] == "A title" and t["title_for"] == d[5]["context"]["auto_title"], t
     words.say("a saved map, its own title", d[5]["context"]["auto_title"])
@@ -217,12 +222,13 @@ def t_stem_values():
 
 
 def t_bundle():
-    b1, b2, b3 = TMP / "b1", TMP / "b2", TMP / "b3"
-    for b in (b1, b2, b3):
+    b1, b2, b3, b4 = (TMP / b for b in ("b1", "b2", "b3", "b4"))
+    for b in (b1, b2, b3, b4):
         b.mkdir(exist_ok=True)
     d = steps({"tab": 5}, {"set": {"contours": True}, "dump": True}, {"save_bundle": {"dir": str(b1)}},
               {"set": {"field": "velocity", "component": "x", "vectors": True, "contours": False}, "dump": True},
               {"save_bundle": {"dir": str(b2), "options": {"kind": "full"}}},
+              {"set": {"field": "density"}, "dump": True}, {"save_bundle": {"dir": str(b4)}},
               {"select": str(TMP / "data" / "TNG50-3-Dark" / "snapdir_003" / "ps_output")},
               {"set": {"field": "vorticity"}, "dump": True}, {"save_bundle": {"dir": str(b3)}})
     assert all(x.get("bundle", True) for x in d), [x.get("error") for x in d]
@@ -255,10 +261,12 @@ def t_bundle():
     ar = q["overlay"]["arrows"]
     assert d[1]["map"]["arrows"]["count"] == len(ar["x"]) > 0 and ar["key"], (d[1]["map"]["arrows"], ar["key"])
     assert "arrows" in dict(g["overlay_words"]), g["overlay_words"]
+    over = json.loads((b4 / "figure.json").read_text())                # over the density: the same arrows of the velocity
+    assert over["panels"][0]["overlay"]["arrows"] == ar and d[2]["map"]["arrows"] == d[1]["map"]["arrows"], d[2]["map"].get("arrows")
     vort = json.loads((b3 / "figure.json").read_text())["panels"][0]
     # the arrows' key in the field's own unit
     words.say("a saved map: its slice, its overlays in the title and the arrows' key", [
-        f["slice"]["text"], *(w for _k, w in g["overlay_words"]),
+        f["slice"]["text"], *(w for x in (g, over) for _k, w in x["overlay_words"]),
         *(f"{name}: {re.sub('[0-9.]+', '#', x['overlay']['arrows']['key']['text'])}" for name, x in (("velocity", q), ("vorticity", vort)))])
     return f"{lines} contour lines, {len(ar['x'])} arrows"
 
@@ -283,6 +291,23 @@ def t_save_image():
     return Path(v3["start"]).name
 
 
+# no margins at a width of its own: the map alone, to the picture's edges
+ALONE_AT = {"margins": "none", "width": 40 * N, "width_unit": "px"}
+# and one pixel per cell at a size on paper (0.2 in by the 80 dpi found for it is a hair less than 16 pixels)
+ALONE_MATCHED = {"margins": "none", "match_data": True, "width": 0.2, "width_unit": "in"}
+LONG_TITLE = {"width": 600, "width_unit": "px", "title_text": "a title of many words, about twice as wide as the picture that is asked for"}
+
+
+def map_alone(path, rgb):
+    from PIL import Image
+    im = np.asarray(Image.open(path).convert("RGB")).astype(int)
+    assert im.shape == (40 * N, 40 * N, 3), im.shape
+    at = 40 * np.arange(N) + 20                  # each cell's middle, and the picture's very edges
+    assert np.abs(im[np.ix_(at, at)] - rgb).max() <= 3, "not the map's colours"
+    for edge, cells in ((im[0, at], rgb[0]), (im[-1, at], rgb[-1]), (im[at, 0], rgb[:, 0]), (im[at, -1], rgb[:, -1])):
+        assert np.abs(edge - cells).max() <= 3, "a margin around the map"
+
+
 def t_figures(env=None, sub="figs"):
     out = TMP / sub
     out.mkdir(exist_ok=True)
@@ -296,7 +321,8 @@ def t_figures(env=None, sub="figs"):
               {"save": {"path": str(out / "bare.png"), "options": {"margins": "none", "match_data": True}}},
               {"save": {"path": str(out / "screen.png"), "how": "screen"}},
               {"save": {"path": str(out / "big.png"), "options": {"width": 90000, "width_unit": "px"}}},
-              {"dump": True}, env=env)
+              {"dump": True}, {"save": {"path": str(out / "alone.png"), "options": ALONE_AT}},
+              {"save": {"path": str(out / "small.png"), "options": ALONE_MATCHED}}, env=env)
     from PIL import Image
     for k in range(8):
         assert d[k]["saved"], d[k]["message"]
@@ -304,10 +330,13 @@ def t_figures(env=None, sub="figs"):
     assert (out / "a.pdf").read_bytes()[:4] == b"%PDF" and b"<svg" in (out / "a.svg").read_bytes()[:400]
     assert Image.open(out / "a.tif").format == "TIFF"
     assert Image.open(out / "w.png").size[0] == 900, Image.open(out / "w.png").size
-    rgb = np.asarray(d[-1]["map"]["rgb"], np.uint8).reshape(N, N, 3)
+    rgb = np.asarray(d[9]["map"]["rgb"], np.uint8).reshape(N, N, 3)
     for name in ("full.png", "bare.png"):
         im = np.asarray(Image.open(out / name).convert("RGB"))
         np.testing.assert_array_equal(im, rgb)
+    map_alone(out / "alone.png", rgb)
+    small = np.asarray(Image.open(out / "small.png").convert("RGB")).astype(int)
+    assert small.shape == rgb.shape and np.abs(small - rgb).max() <= 3, small.shape
     assert Image.open(out / "screen.png").size[0] > 100
     big = d[8]
     assert not big["saved"], big["message"]
@@ -365,9 +394,12 @@ def t_native():
               {"save": {"path": str(out / "big.png"), "options": {"width": 90000, "width_unit": "px"}}},
               {"dump": True},
               {"save": {"path": str(out / "full.pdf"), "options": {"kind": "full"}}},
+              {"save": {"path": str(out / "alone.png"), "options": ALONE_AT}},
+              {"save": {"path": str(out / "small.png"), "options": ALONE_MATCHED}},
+              {"save": {"path": str(out / "narrow.png"), "options": LONG_TITLE}},
               *([{"save": {"path": str(out / "full.svg"), "options": {"kind": "full"}}}] if svg else []), env=alone)
     from PIL import Image
-    for k in list(range(5)) + [7] + ([8] if svg else []):
+    for k in list(range(5)) + [7, 8, 9, 10] + ([11] if svg else []):
         assert d[k]["saved"], d[k]["message"]
     words.say("saved figures, no Python here", [x["message"] for x in d[:6]])
     full_vector(out / "full.pdf", out / "full.svg" if svg else None, N, N)
@@ -376,6 +408,9 @@ def t_native():
     rgb = np.asarray(d[6]["map"]["rgb"], np.uint8).reshape(N, N, 3)
     for name in ("full.png", "bare.png"):
         np.testing.assert_array_equal(np.asarray(Image.open(out / name).convert("RGB")), rgb)
+    map_alone(out / "alone.png", rgb)
+    small = np.asarray(Image.open(out / "small.png").convert("RGB")).astype(int)
+    assert small.shape == rgb.shape and np.abs(small - rgb).max() <= 3, small.shape
     big = d[5]
     assert not big["saved"], big["message"]
     assert not (out / "big.png").exists()
@@ -385,11 +420,15 @@ def t_native():
     rc.mkdir(exist_ok=True)
     (rc / "matplotlibrc").write_text("")
     s = steps({"tab": 5}, {"save": {"path": str(out / "py.png")}}, {"save": {"path": str(out / "py.pdf")}},
+              {"save": {"path": str(out / "py_narrow.png"), "options": LONG_TITLE}},
               env={"LAMINA_NATIVE_FIGURES": "1", "LAMINA_TEST_NATIVE_UNSUPPORTED": "1", "MATPLOTLIBRC": str(rc)})
     assert s[0]["saved"] and s[1]["saved"], (s[0]["message"], s[1]["message"])
     # the map in a PDF at the save's dpi, as the script's
     mn, mp = map_pixels(out / "a.pdf"), map_pixels(out / "py.pdf")
     assert abs(mn - mp) <= max(2, 0.1 * mp), (mn, mp)
+    # a title far wider than the width typed: broken into lines, the map as large as without it
+    (w1, h1), (w2, h2) = (Image.open(out / f).size for f in ("narrow.png", "py_narrow.png"))
+    assert w1 == w2 == 600 and abs(h1 - h2) <= 30, ((w1, h1), (w2, h2))
     wn, hn = Image.open(out / "a.png").size
     wp, hp = Image.open(out / "py.png").size
     assert abs(wn - wp) <= 8 and abs(hn - hp) <= 8, ((wn, hn), (wp, hp))
@@ -458,7 +497,7 @@ def t_native_grid():
     # merged panels and a nested zoom (the squares and the lines between the panels)
     for kind, st in (("merged", ({"tab": 5}, {"set": {"grid_layout": "1x2"}}, {"press": "grid_fill_t"},
                                  {"set": {"grid_merge": True}}, {"set": {"grid_toggle": True}})),
-                     ("nested", ({"tab": 5}, {"set": {"grid_layout": "2x2"}}, {"set": {"grid_zoom": True}}))):
+                     ("nested", ({"tab": 5}, {"set": {"nested_layout": "2x2"}}, {"set": {"view": "nested"}}))):
         n = [x for x in steps(*st, {"save": {"path": str(out / f"{kind}.png")}}, env=alone) if "saved" in x][0]
         p = [x for x in steps(*st, {"save": {"path": str(py / f"{kind}.png")}}, env=script) if "saved" in x][0]
         assert n["saved"] and p["saved"], (n["message"], p["message"])
@@ -545,8 +584,8 @@ def t_ranges():
     import sys
     out = TMP / "ranges"
     out.mkdir(exist_ok=True)
-    d = steps({"tab": 5}, {"set": {"range_mode": "slice", "grid_layout": "1x2", "grid_shared": False}},
-              {"set": {"grid_zoom": True}, "dump": True}, {"save_bundle": {"dir": str(out), "options": {}}})
+    d = steps({"tab": 5}, {"set": {"range_mode": "slice", "nested_layout": "1x2", "grid_range_panel": True}},
+              {"set": {"view": "nested"}, "dump": True}, {"save_bundle": {"dir": str(out), "options": {}}})
     f = json.loads((out / "figure.json").read_text())
     ranges = [(p["lo"], p["hi"]) for p in f["panels"]]
     grid = next(x["grid"] for x in d if "grid" in x)

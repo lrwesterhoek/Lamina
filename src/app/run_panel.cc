@@ -6,6 +6,7 @@
 #include <filesystem>
 #include <cstdlib>
 #include <map>
+#include <set>
 #include <sstream>
 
 #include <QApplication>
@@ -182,7 +183,7 @@ RunPanel::RunPanel(QWidget* parent) : QWidget(parent) {
     v->addWidget(cmd_box_);
 
     v->addWidget(new QLabel("<b>Checks</b>"));
-    checks_ = new QListWidget;
+    checks_ = new CheckList;
     checks_->setMaximumHeight(110);
     checks_->setWordWrap(true);
     v->addWidget(checks_);
@@ -205,7 +206,7 @@ RunPanel::RunPanel(QWidget* parent) : QWidget(parent) {
     connect(run_btn_, &QPushButton::clicked, this, [this] { if (on_run) on_run(); });
     connect(queue_btn_, &QPushButton::clicked, this, [this] { if (on_enqueue) on_enqueue(); });
     connect(mem_btn_, &QPushButton::clicked, this, [this] { if (on_check_memory) on_check_memory(); });
-    connect(stop_btn_, &QPushButton::clicked, this, [this] { stop(); });
+    connect(stop_btn_, &QPushButton::clicked, this, [this] { stop_shown(); });
     connect(status_, &QLabel::linkActivated, this, [this] { next_problem(true); });
 
     auto* prog = new QHBoxLayout;
@@ -229,19 +230,22 @@ RunPanel::RunPanel(QWidget* parent) : QWidget(parent) {
     prog->addWidget(clock_);
     v->addLayout(prog);
 
-    banner_ = new QFrame;
-    banner_->setFrameShape(QFrame::StyledPanel);
-    banner_->setObjectName("banner");       // (its colour for itself only: a label is a QFrame too)
-    banner_->setStyleSheet("QFrame#banner { background: rgba(198, 40, 40, 0.08); }");
-    auto* bl = new QVBoxLayout(banner_);
-    banner_text_ = new QLabel("");
-    banner_text_->setWordWrap(true);
-    banner_text_->setTextInteractionFlags(Qt::TextSelectableByMouse);
-    bl->addWidget(banner_text_);
-    banner_buttons_ = new QHBoxLayout;
-    bl->addLayout(banner_buttons_);
-    banner_->hide();
-    v->addWidget(banner_);
+    const auto banner = [v](const char* colour) {
+        Banner b{new QFrame, new QLabel, new QHBoxLayout};
+        b.frame->setFrameShape(QFrame::StyledPanel);
+        b.frame->setObjectName("banner");       // (its colour for itself only: a label is a QFrame too)
+        b.frame->setStyleSheet(QString("QFrame#banner { background: rgba(%1, 0.08); }").arg(colour));
+        auto* bl = new QVBoxLayout(b.frame);
+        b.text->setWordWrap(true);
+        b.text->setTextInteractionFlags(Qt::TextSelectableByMouse);
+        bl->addWidget(b.text);
+        bl->addLayout(b.buttons);
+        b.frame->hide();
+        v->addWidget(b.frame);
+        return b;
+    };
+    failure_ = banner("198, 40, 40");
+    next_ = banner("46, 125, 50");
 
     results_ = new QTabWidget;
     log_ = new QPlainTextEdit;
@@ -293,7 +297,7 @@ QLayout* RunPanel::build_log_buttons() {
     };
     for (const B& b : {B{"\xE2\x96\xB2", "Previous match", [this] { find_in_log(find_->text(), true); }},
                        B{"\xE2\x96\xBC", "Next match (Enter)", [this] { find_in_log(find_->text()); }},
-                       B{"!", "Next problem", [this] { next_problem(); }}}) {
+                       B{"Next problem", "", [this] { next_problem(); }}}) {
         auto* t = new QToolButton;
         t->setText(b.text);
         t->setToolTip(b.tip);
@@ -305,10 +309,7 @@ QLayout* RunPanel::build_log_buttons() {
     h->addWidget(find_count_);
     auto* copy = new QToolButton;
     copy->setText("Copy log");
-    connect(copy, &QToolButton::clicked, this, [this] {
-        QApplication::clipboard()->setText(log_->toPlainText());
-        if (on_message) on_message("Log copied");
-    });
+    connect(copy, &QToolButton::clicked, this, [this] { copy_log(); });
     open_log_ = new QToolButton;
     open_log_->setText("Open log");
     connect(open_log_, &QToolButton::clicked, this, [this] { QDesktopServices::openUrl(QUrl::fromLocalFile(qs(last_log_path_))); });
@@ -317,6 +318,11 @@ QLayout* RunPanel::build_log_buttons() {
     h->addWidget(open_log_);
     log_file_changed();
     return h;
+}
+
+void RunPanel::copy_log() {
+    QApplication::clipboard()->setText(log_->toPlainText());
+    if (on_message) on_message("Log copied");
 }
 
 void RunPanel::show_log() { results_->setCurrentWidget(log_page_); }
@@ -407,7 +413,11 @@ bool RunPanel::start(JobToRun job, QueuedPtr qjob) {
     run_->bar_range = [this](int64_t lo, int64_t hi) { bar_->setRange(int(lo), int(hi)); };
     run_->bar_value = [this](int64_t v) { bar_->setValue(int(v)); };
     run_->bar_format = [this](const std::string& f) { bar_->setFormat(qs(f)); };
-    banner_->hide();
+    next_.frame->hide();
+    if (failed_.size() && !failed_.front().earlier) {        // (the box stays, and says whose it is)
+        for (auto& f : failed_) f.earlier = true;
+        fill_failures();
+    }
     current_job_ = qjob;
     title_ = qjob ? qjob->title : !job.title.empty() ? job.title : run_->steps()[0].label;
     if (!job.kind.empty()) {
@@ -450,6 +460,7 @@ void RunPanel::start_step(int i) {
     // a pipe makes Python block-buffer print(): a plot, analysis or merge step would show nothing until it exits
     env.insert("PYTHONUNBUFFERED", "1");
     for (const auto& [k, val] : st.env.items()) env.insert(qs(k), qs(val));
+    if (st.splits_log()) env.insert("LAMINA_SPLIT_LOG", "1");
     auto* p = new QProcess(this);
     proc_ = p;
     p->setProcessEnvironment(env);
@@ -551,6 +562,10 @@ void RunPanel::stop() {
     apply();
 }
 
+void RunPanel::stop_shown() {
+    if (!on_stop_check || !on_stop_check()) stop();
+}
+
 void RunPanel::stop_now() {
     if (run_) {
         run_->stop();
@@ -576,51 +591,77 @@ void RunPanel::stop_now() {
 }
 
 void RunPanel::show_banner(const std::vector<runlog::Diagnosis>& ds) {
+    if (ds.empty()) return;
+    QStringList parts;
+    Failure f{title_, last_job_.kind, {}, {}};
+    for (const auto& d : ds) {
+        parts << "<b>" + qs(d.title) + ".</b> " + qs(d.advice);
+        f.actions.push_back(d.action);
+    }
+    f.text = parts.join("<br>");
+    failed_.insert(failed_.begin(), f);
+    fill_failures();
+}
+
+void RunPanel::show_failure(const QString& text) {
+    failed_.insert(failed_.begin(), Failure{"", "", text, {}});
+    fill_failures();
+}
+
+// the red box: the failed jobs since it was closed, the newest first
+void RunPanel::fill_failures() {
     static const std::map<std::string, const char*> kActionText = {
         {"check_memory", "Check memory"},           {"scratch", "Set a scratch folder\xE2\x80\xA6"},
         {"choose_root", "Choose the data folder\xE2\x80\xA6"}, {"open_data", "Open the Data tab"},
-        {"build", "Build the programs\xE2\x80\xA6"}, {"start_over", "Tick Start over"}};
-    if (ds.empty()) {
-        banner_->hide();
-        return;
-    }
+        {"build", "Build the programs\xE2\x80\xA6"}, {"start_over", "Tick Make everything again"}};
+    constexpr size_t kShown = 3;
     QStringList parts;
-    std::vector<std::pair<QString, std::function<void()>>> buttons;
-    for (const auto& d : ds) {
-        parts << "<b>" + qs(d.title) + ".</b> " + qs(d.advice);
-        if (auto it = kActionText.find(d.action); it != kActionText.end())
-            buttons.emplace_back(it->second, [this, action = d.action] {
-                if (on_banner_action) on_banner_action(action);
-            });
+    Buttons buttons;
+    std::set<std::string> have;
+    for (size_t k = 0; k < std::min(kShown, failed_.size()); k++) {
+        const Failure& f = failed_[k];
+        QString text = f.text;
+        if (f.earlier) text.replace("See the end of the log", "See its last lines in the log");      // (another job's are the end)
+        parts << (f.title.empty() || (!f.earlier && failed_.size() == 1) ? "" : qs(f.title).toHtmlEscaped() + ": ") + text;
+        for (const auto& action : f.actions)
+            if (const auto it = kActionText.find(action); it != kActionText.end() && have.insert(action).second)
+                buttons.emplace_back(it->second, [this, kind = f.kind, action] {
+                    std::erase_if(failed_, [&](const Failure& x) { return x.kind == kind && std::count(x.actions.begin(), x.actions.end(), action); });
+                    if (!failed_.empty()) fill_failures();                  // (another job's stays until it is closed)
+                    if (on_banner_action) on_banner_action(kind, action);
+                });
     }
-    fill_banner(parts.join("<br>"), buttons, true);
+    if (failed_.size() > kShown) parts << QString("%1 more failed").arg(failed_.size() - kShown);
+    fill_banner(failure_, parts.join("<br>"), buttons, [this] { failed_.clear(); });
 }
 
-void RunPanel::show_next(const QString& text, const std::vector<std::pair<QString, std::function<void()>>>& steps) { fill_banner(text, steps, false); }
+QString RunPanel::text_of(const Banner& b) const { return b.frame->isVisibleTo(this) ? b.text->text() : QString(); }
 
-void RunPanel::show_failure(const QString& text) { fill_banner(text, {}, true); }
+void RunPanel::show_next(const QString& text, const Buttons& steps) { fill_banner(next_, text, steps); }
 
-void RunPanel::fill_banner(const QString& text, const std::vector<std::pair<QString, std::function<void()>>>& buttons, bool failure) {
-    while (banner_buttons_->count()) {
-        QLayoutItem* item = banner_buttons_->takeAt(0);
-        if (item->widget()) item->widget()->deleteLater();
+void RunPanel::fill_banner(const Banner& b, const QString& text, const Buttons& buttons, const std::function<void()>& on_close) {
+    while (b.buttons->count()) {
+        QLayoutItem* item = b.buttons->takeAt(0);
+        if (item->widget()) item->widget()->hide(), item->widget()->deleteLater();
         delete item;
     }
-    banner_->setStyleSheet(failure ? "QFrame#banner { background: rgba(198, 40, 40, 0.08); }" : "QFrame#banner { background: rgba(46, 125, 50, 0.08); }");
-    banner_text_->setText(text);
+    b.text->setText(text);
     for (const auto& [name, act] : buttons) {
-        auto* b = new QPushButton(name);
-        connect(b, &QPushButton::clicked, this, [this, act = act] {
+        auto* button = new QPushButton(name);
+        connect(button, &QPushButton::clicked, this, [act = act, frame = b.frame] {
+            frame->hide();
             act();
-            banner_->hide();
         });
-        banner_buttons_->addWidget(b);
+        b.buttons->addWidget(button);
     }
-    auto* close = new QPushButton("Dismiss");
-    connect(close, &QPushButton::clicked, banner_, &QWidget::hide);
-    banner_buttons_->addStretch(1);
-    banner_buttons_->addWidget(close);
-    banner_->show();
+    auto* dismiss = new QPushButton("Dismiss");
+    connect(dismiss, &QPushButton::clicked, this, [frame = b.frame, on_close] {
+        if (on_close) on_close();
+        frame->hide();
+    });
+    b.buttons->addStretch(1);
+    b.buttons->addWidget(dismiss);
+    b.frame->show();
 }
 
 std::string RunPanel::going(const std::string& run_folder) const {
@@ -938,7 +979,11 @@ void RunPanel::show_queued(int row) {
         queue_buttons();
         return;
     }
-    q_detail_->setPlainText(qs(jobqueue::queue_detail(*queue_[size_t(row)])));
+    std::vector<jobs::Coming> before;
+    for (int i = 0; i < row; i++)
+        if (const auto& j = queue_[size_t(i)]; j->state == "waiting" || j->state == "running")
+            for (auto& c : jobqueue::will_make(j->kind, j->spec)) before.push_back(std::move(c));
+    q_detail_->setPlainText(qs(jobqueue::queue_detail(*queue_[size_t(row)], before)));
     queue_buttons();
 }
 

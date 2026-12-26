@@ -63,7 +63,7 @@ def app(jobs=None, sets=(), settings=None, **request):
             walk(v)
     walk(got["tabs"][0])
     panel = got["tabs"][0]["panel"]
-    return {"plots": got["jobs"]["plots"], "rows": rows, "checks": [t for t, _ in panel["checks"]], "run": panel["run"]["enabled"],
+    return {"plots": got["jobs"]["plots"], "rows": rows, "page": got["tabs"][0]["page"], "checks": [t for t, _ in panel["checks"]], "run": panel["run"]["enabled"],
             "commands": [shlex.split(ln) for ln in panel["commands"].splitlines() if "/plot_" in ln or "analyze.py" in ln]}
 
 
@@ -179,9 +179,9 @@ def t_maps(root):
     none = app(plots(root, ["fields"], snapshots=(67,)), [{"plots_estimator": "dtfe"}, {"fields_maps": ["streams"]}])
     assert not none["run"] and any("Field maps: no grid of the ticked fields" in t for t in none["checks"]), none["checks"]
     got = app(plots(root, ["fields"], smooth_mpc=2.0), [{"fields_maps": ["velocity", "shear"]}, {"plots_redraw": True}])
-    assert got["commands"][0][-4:] == ["--maps", "velocity", "shear", "--force"] and got["rows"]["plots_smoothing"]["hidden"], got["commands"]
+    assert got["commands"][0][-4:] == ["--maps", "velocity", "shear", "--force"] and got["rows"]["plots_smoothing_maps"]["hidden"], got["commands"]
     assert "--smooth-mpc" not in got["commands"][0]
-    got = app(plots(root, ["fields"], smooth_mpc=2.0), [{"fields_maps": []}])
+    got = app(plots(root, ["fields"], smooth_mpc=2.0), [{"fields_maps_all": True}])
     assert len(after(got["commands"][0], "--maps", 99)) == 8 and after(got["commands"][0], "--smooth-mpc") == ["2"], got["commands"]
     assert app(plots(root, ["pointeval"]), [{"plots_redraw": True}])["commands"][0][-1] == "--force"
     once = app(plots(root, ["fields"], redraw=True), enqueue=[3])                  # (for the job it was ticked for)
@@ -232,14 +232,157 @@ def t_older(root):
 
 
 def t_missing(root):
-    """A set without its data is grey with the reason, its options still there; a ticked one can be unticked."""
+    """A set without its data is grey with the reason beside it and can be ticked and unticked; Checks says what is missing, but
+    not what a job that waits will have made by then."""
     rows = {i["data"]: i for i in app(plots(root, ["voidprof"]))["rows"]["figure_sets"]["items"] if i["data"]}
-    assert rows["satellites"]["color"] == "#808080" and rows["satellites"]["tip"] == "no merger trees" and not rows["voidprof"]["color"], rows["satellites"]
-    tried = app(plots(root, ["voidprof"]), [{"figure_sets": ["voidprof", "satellites"]}])["plots"]["sets"]
-    assert tried == ["voidprof"], tried
+    assert rows["satellites"]["color"] == "#808080" and rows["satellites"]["text"] == "Satellite orbits   (no merger trees)", rows["satellites"]
+    assert not rows["voidprof"]["color"] and rows["voidprof"]["text"] == "Void profiles", rows["voidprof"]
+    tried = app(plots(root, ["voidprof"]), [{"figure_sets": ["voidprof", "satellites"]}])
+    assert tried["plots"]["sets"] == ["voidprof", "satellites"] and tried["run"], (tried["plots"]["sets"], tried["checks"])
+    assert any("Satellite orbits" in t and "merger trees" in t for t in tried["checks"]), tried["checks"]
     was = app(plots(root, ["voidprof", "satellites"]))
     assert was["plots"]["sets"] == ["voidprof", "satellites"] and any("Satellite orbits" in t and "merger trees" in t for t in was["checks"]), was["checks"]
     assert app(plots(root, ["voidprof", "satellites"]), [{"figure_sets": ["voidprof"]}])["plots"]["sets"] == ["voidprof"]
+
+
+def t_queued(root):
+    """Figures of grids that a queued job will make: no warning, and none about another snapshot's or another output's."""
+    header(root / "TNG50" / SIM / "combined_ics.hdf5", 127.0)
+    here = {"data_root": str(root), "sim": SIM}
+    early = lambda snaps, **k: {"spec": here, "plots": {**here, "snapshots": list(snaps), "sets": ["voidprof", "fields"], **k}}      # noqa: E731
+    def queue(kind, **spec):
+        ini = TMP / f"queue {kind}.ini"                          # (loaded with a job in it, a queue waits for Resume)
+        text = json.dumps([{"id": "a", "kind": kind, "title": kind, "spec": {**here, **spec}, "state": "waiting"}])
+        ini.write_text("[General]\nqueue=" + json.dumps(text) + "\n")
+        return {"settings": ini}
+    grids = queue("grids", snapshots=[17])
+    lacks = lambda got: [t for t in got["checks"] if "grid" in t.lower()]      # noqa: E731
+    alone = app(early((17,)))
+    assert any("No grids for 017" in t for t in lacks(alone)), alone["checks"]
+    waits = app(early((17,)), **grids)
+    assert not lacks(waits) and waits["run"] and len(waits["commands"]) == 2, waits["checks"]
+    said = lambda got: any("still in the queue" in t for t in got["checks"])      # noqa: E731
+    assert said(waits) and not said(alone) and not said(app(early((50,)), **grids)), ("Run would draw before them", waits["checks"])
+    rows = [{"kind": k, "title": k, "spec": {**here, "snapshots": [17], **more}, "state": "waiting"} for k, more in (("plots", {"sets": ["voidprof"]}), ("grids", {}))]
+    for order, warned in ((rows, True), (rows[::-1], False)):
+        (TMP / "rows.json").write_text(json.dumps({"queue": order, "start": False}))
+        pr = subprocess.run([str(APP), "--run-queue", str(TMP / "rows.json")], capture_output=True, text=True, timeout=300,
+                            env={**os.environ, "LAMINA_REPO": str(REPO), "QT_QPA_PLATFORM": "offscreen", "HOME": str(TMP), "XDG_CONFIG_HOME": str(TMP / "cfg")})
+        detail = {r["text"].split(". ")[1]: r["detail"] for r in json.loads(pr.stdout)["before"]["rows"]}
+        assert ("No grids for 017" in detail["plots"]) == warned, ("the checks of a job behind the one that makes its grids", detail["plots"])
+    assert after(waits["commands"][0], "--maps", 5) == ["density", "streams", "speed", "dispersion", "dispersion_tensor"], waits["commands"]
+    more = app(early((4, 17)), **grids)
+    assert any("004" in t and "017" not in t for t in lacks(more)), more["checks"]
+    assert lacks(app(early((17,), prefix="mine"), **grids)) and lacks(app(early((17,), method="dtfe"), **grids)), "other grids"
+    can = lambda got: {i["data"] for i in got["rows"]["fields_maps"]["items"] if i.get("enabled", True)}      # noqa: E731
+    assert "dispersion" not in can(app(early((67,)))) and "dispersion" in can(app(early((67,)), **queue("grids", snapshots=[67]))), "fields of grids to come"
+    trees = lambda **k: [t for t in app(plots(root, ["satellites"]), **k)["checks"] if "merger trees" in t]      # noqa: E731
+    assert trees() and trees(**grids) and not trees(**queue("data", download_trees=True, merge_trees=True))
+
+
+def t_ticks(root):
+    """'' is every figure and every field: all of them ticked, and all ticked is saved as '' again; none ticked: a check."""
+    for key, option, word, whole in (("core", "only", "figure", None), ("pointeval", "fields", "field", None), ("fields", "maps", "field", 8)):
+        name = f"{key}_{option}"
+        usual = app(plots(root, [key]))
+        assert usual["run"] and (whole or len(ticked(usual["rows"][name])) == len(usual["rows"][name]["items"])), (key, ticked(usual["rows"][name]))
+        flag = "--only" if option == "only" else "--maps"
+        assert whole or usual["plots"]["options"][key][option] == "" and flag not in usual["commands"][0], usual["commands"]
+        first = usual["rows"][name]["items"][0]["data"]
+        one = app(plots(root, [key]), [{f"{name}_none": True}, {name: [first]}])
+        assert one["run"] and after(one["commands"][0], flag, 9) == [first], one["commands"]
+        back = app(plots(root, [key], options={key: {option: first}}), [{f"{name}_all": True}])
+        assert back["plots"]["options"][key][option] == "" if not whole else len(after(back["commands"][0], flag, 9)) == whole, back["commands"]
+        none = app(plots(root, [key]), [{f"{name}_none": True}])
+        assert not none["run"] and any(t.endswith(f"{TABLE[key]['title']}: tick a {word}") for t in none["checks"]), none["checks"]
+        kept = app({"plots": none["plots"]})
+        assert not ticked(kept["rows"][name]) and not kept["run"], "saved and loaded again"
+    panels = app(plots(root, ["panels"]), [{"panels_panels": ["sheet"]}])
+    assert not panels["run"] and any("tick a panel" in t for t in panels["checks"]), panels["checks"]
+    # the snapshots of the distributions
+    for value in (False, True):
+        got = app(plots(root, ["voidpop"]), [{"voidpop_panel_selected": value}])
+        assert after(got["commands"][0], "--panel-snaps") == (["99"] if value else None) and got["plots"]["options"]["voidpop"]["panel_selected"] is value
+
+
+def t_prefix(root):
+    """The output prefix: a menu of the outputs there are, the usual one first, or one typed."""
+    for n, name in ((67, "ps_mw"), (99, "ps_mw"), (99, "ps_curved")):
+        for ext in ("a_den", "a_streams"):
+            (root / "TNG50" / SIM / f"snapdir_{n:03d}" / f"{name}.{ext}").write_bytes(b"\0" * 4 * 32 ** 3)
+    (root / "TNG50" / SIM / "snapdir_099" / "._ps_mw.a_den").write_bytes(b"\0" * 4096)      # (as macOS writes beside it on an exFAT disk)
+    for key, name, sets in (("plots", "plots_prefix", ["voidprof"]), ("options", "voidpairs_other_prefix", ["voidpairs"])):
+        read = lambda got: got["plots"]["prefix"] if key == "plots" else got["plots"]["options"]["voidpairs"]["other_prefix"]      # noqa: E731
+        flag = "--prefix" if key == "plots" else "--other-prefix"
+        got = app(plots(root, sets))
+        assert [i[0] if isinstance(i, list) else i["text"] for i in got["rows"][name]["items"]] == ["the usual grids", "ps_curved", "ps_mw"], got["rows"][name]
+        assert read(got) == "" and flag not in got["commands"][0], got["commands"]
+        for value in ("ps_mw", "my own"):
+            got = app(plots(root, sets), [{name: value}])
+            assert read(got) == value and got["commands"] and after(got["commands"][0], flag) == [value], (value, got["commands"], got["checks"])
+            kept = app({"plots": got["plots"]})
+            assert read(kept) == value and kept["rows"][name]["text"] == value, kept["rows"][name]
+            assert read(app({"plots": got["plots"]}, [{name: ""}])) == ""
+    other = app(plots(root, ["voidpairs"]), [{"voidpairs_other": "MyBox"}])["rows"]["voidpairs_other_prefix"]
+    assert len(other["items"]) == 1, "the second run's outputs"
+
+
+def t_smoothings(root):
+    """A length for the maps and one for the voids; a job saved with one uses it for both."""
+    got = app(plots(root, ["fields", "voidprof"]), [{"plots_smoothing_maps": 1.5}, {"plots_smoothing": 3}])
+    assert [after(c, "--smooth-mpc") for c in got["commands"]] == [["1.5"], ["3"]], got["commands"]
+    assert (got["plots"]["smooth_maps_mpc"], got["plots"]["smooth_mpc"]) == (1.5, 3)
+    was = app(plots(root, ["fields", "voidprof"], smooth_mpc=2.0))
+    assert [after(c, "--smooth-mpc") for c in was["commands"]] == [["2"], ["2"]] and was["plots"]["smooth_maps_mpc"] == 2, was["commands"]
+    only = app(plots(root, ["fields", "voidprof"]), [{"plots_smoothing": 3}])["commands"]
+    assert [after(c, "--smooth-mpc") for c in only] == [None, ["3"]], only
+    for sets, shown in ((["fields"], (True, False)), (["voidprof"], (False, True)), (["fields", "voidprof"], (True, True))):
+        rows = app(plots(root, sets))["rows"]
+        assert tuple(not rows[k]["hidden"] for k in ("plots_smoothing_maps", "plots_smoothing")) == shown, sets
+    assert rows["plots_smoothing_maps"]["special"] == "none" and rows["plots_smoothing"]["special"] == "automatic"
+    cells = app(plots(root, ["fields", "voidprof"], smooth=4.0))["plots"]
+    assert abs(cells["smooth_maps_mpc"] - 4 * BOX / 32) < 1e-3 and abs(cells["smooth_mpc"] - 4 * BOX / 512) < 1e-3, "cells of the grids, and of 512 along the box"
+
+
+def t_folded(root):
+    """The headings fold and say how many of theirs are ticked; it is remembered; a ticked set's options are shown."""
+    ini = TMP / "folded.ini"
+    ini.unlink(missing_ok=True)
+    rows = lambda got: {i["data"] or i["text"]: i for i in got["rows"]["figure_sets"]["items"]}      # noqa: E731
+    heads = lambda got: [i["text"] for i in got["rows"]["figure_sets"]["items"] if not i["data"]]      # noqa: E731
+    first = app(plots(root, ["fields", "voidprof", "voidpop"]), settings=ini)
+    assert heads(first) == ["\u25be Maps", "\u25be Voids", "\u25b8 Halos", "\u25b8 Statistics"], "those with a ticked set are open"
+    assert rows(first)["core"]["hidden"] and "hidden" not in rows(first)["voidpop"], rows(first)["core"]
+    got = app(plots(root, ["fields", "voidprof", "voidpop"]), [{"figure_sets": "Voids"}, {"figure_sets": "Statistics"}], settings=ini)
+    assert heads(got) == ["\u25be Maps", "\u25b8 Voids   2 ticked", "\u25b8 Halos", "\u25be Statistics"], heads(got)
+    assert rows(got)["voidpop"]["hidden"] and "hidden" not in rows(got)["core"] and got["plots"]["sets"] == ["fields", "voidpop", "voidprof"], got["plots"]["sets"]
+    left, up, right, down, space = 0x01000012, 0x01000013, 0x01000014, 0x01000015, 0x20      # (Qt::Key_)
+    for keys, want in (([left], "\u25b8 Maps   1 ticked"), ([space], "\u25be Maps"), ([left, down, right], "\u25b8 Maps   1 ticked")):
+        keyed = app(plots(root, ["fields", "voidprof", "voidpop"]), [{"figure_sets": {"keys": [up] * 40 + keys}}], settings=ini)
+        assert heads(keyed)[0] == want and keyed["plots"]["sets"] == ["fields", "voidpop", "voidprof"], ("by keyboard", heads(keyed))
+    assert heads(keyed)[1] == "\u25be Voids", ("the next heading below a folded one", heads(keyed))
+    app(plots(root, ["fields", "voidprof", "voidpop"]), [{"figure_sets": {"keys": [up] * 40 + [right, *[down] * 40, *[up] * 40]}}, {"figure_sets": "Voids"}], settings=ini)
+    again = app(plots(root, ["fields", "voidprof"]), settings=ini)
+    assert heads(again) == ["\u25be Maps", "\u25b8 Voids   1 ticked", "\u25b8 Halos", "\u25be Statistics"], "remembered"
+    for key in ("voidenv", "crossbox"):
+        shown = app(plots(root, ["fields"]), [{"figure_sets": ["fields", key]}], settings=ini)
+        assert shown["rows"]["figure_options"]["title"] == TABLE[key]["title"], shown["rows"]["figure_options"]["title"]
+
+
+def t_words(root):
+    """What a 0 means stands in the box, what a choice means in its tooltip, the length of the boxes' comparison before the run."""
+    rows = app(plots(root, ["voidhalos", "pk", "voidenv"]), [{"voidenv_criterion": "velocity"}])["rows"]
+    for name, word in (("pk_nbins", "every mode"), ("voidhalos_randoms", "none"), ("voidhalos_fit_x", "all shells"), ("tidaltorque_grid", "automatic"),
+                       ("panels_vmin", "automatic"), ("panels_dpi", "native"), ("skeleton_sheet_min_density", "all")):
+        shown = app(plots(root, [name.split("_")[0]]), [{name: 0}])["rows"][name]
+        assert shown["value"] == shown["range"][0] and shown["special"] == word, (name, shown)
+    assert "shell from 2 to 3 R_v" in rows["voidenv_criterion"]["tip"], rows["voidenv_criterion"]
+    assert "density" in app(plots(root, ["voidenv"]), [{"voidenv_criterion": "density-smoothed"}])["rows"]["voidenv_criterion"]["tip"]
+    length = f"{next(o['default'] for o in TABLE['crossbox']['opts'] if o['key'] == 'smooth_mpc'):g} Mpc"
+    assert length in json.dumps(app(plots(root, ["crossbox"]))["page"], ensure_ascii=False), "the length the boxes are compared at"
+    assert "3.5 Mpc" in json.dumps(app(plots(root, ["crossbox"]), [{"plots_smoothing": 3.5}])["page"], ensure_ascii=False)
+    help_of = lambda key, k: next(o["help"] for o in TABLE[key]["opts"] if o["key"] == k)      # noqa: E731
+    assert "2021" in help_of("phasehalos", "dk14") and "2017" in help_of("phasehalos", "rho_satellites")
 
 
 def t_folder(root):
@@ -270,7 +413,13 @@ def main():
     check("one set of field maps, of the fields the grids hold", lambda: t_maps(root))
     check("the standard analysis set draws the ticked snapshots and grids", lambda: t_core(root))
     check("settings and jobs of older versions", lambda: t_older(root))
-    check("a set without its data is grey and says why", lambda: t_missing(root))
+    check("a set without its data is grey, says why and can be ticked", lambda: t_missing(root))
+    check("no warning about grids that a queued job makes", lambda: t_queued(make_root(TMP / "queued")))
+    check("lists that start with everything ticked, and nothing ticked", lambda: t_ticks(root))
+    check("the output prefix from a menu or typed", lambda: t_prefix(root))
+    check("a smoothing for the maps and one for the voids", lambda: t_smoothings(root))
+    check("the list of figure sets folds", lambda: t_folded(root))
+    check("boxes say what a 0 means, choices what they are", lambda: t_words(root))
     check("the Figures tab follows the Figures folder", lambda: t_folder(root))
     return summary()
 

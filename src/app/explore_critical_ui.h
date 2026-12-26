@@ -70,7 +70,7 @@ public:
     void stop_ahead() {                                        // a heavy job starts: a search ahead stops
         if (proc_ && ahead_) stop();
     }
-    void set_3d(bool on);                                      // the 3D view in the map's place, which draws none
+    void set_away(const std::string& why);                     // another view in the map's place, which draws none ('': the map)
     std::function<void()> changed;
     std::function<bool(const std::string&, const std::string&)> confirm_heavy;   // beside a DTFE run (title, text)
     boost::json::object state() const;                         // what is remembered: the tick, its options
@@ -105,7 +105,7 @@ private:
     QWidget* owner_;
     std::string lamina_, cache_dir_;
     QFormLayout* form_;
-    bool in_3d_ = false;
+    std::string away_;
     std::vector<QLayout*> rows_;               // the options' rows below the tick's own
     QCheckBox *tick_ = nullptr, *box_ = nullptr;
     std::array<QToolButton*, 4> kind_{};

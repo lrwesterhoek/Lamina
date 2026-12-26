@@ -34,13 +34,13 @@
 #include "../analysis/explore_zoom.h"
 #include "../analysis/explore_voids.h"
 #include "explore_canvas.h"
+#include "view_line.h"
 
 class QCheckBox;
 class QComboBox;
 class QLabel;
-class QProgressBar;
 class QPushButton;
-class QSpinBox;
+class QRadioButton;
 class QTableWidget;
 class QTimer;
 class QVBoxLayout;
@@ -79,6 +79,7 @@ struct GridContext {
     std::string stack;
     int64_t stack_k = 0;
     double stack_pos = 0;              // the stack plane's place along the axis (Mpc)
+    std::optional<explore::Square> part;      // the part of the slice the figure grid shows (GridRequest's)
     CanvasGeom geom;                   // the canvas's size
 };
 
@@ -111,7 +112,6 @@ struct GridPanelSpec {
     std::shared_ptr<const explore::VoidSet> voids;     // its own catalogue's voids as drawn (null: none)
     std::shared_ptr<const GridEvaluated> evaluated;    // a nested zoom square's evaluation
     bool zoom_wait = false;                            // ... on its way
-    std::string zoom_why;                              // why it is shown magnified instead ('' none)
     int64_t thickness = 1;                             // the slab averaged along the axis, in its cells
     GridColours fixed;                                 // its colours' fixed range
 };
@@ -126,6 +126,8 @@ struct GridRequest {
     int64_t max_tile = 1024;
     bool enlarge = true;                // a small grid's tiles enlarged to >= 256 pixels (not in a full-resolution save)
     std::optional<GridZoom> zoom;       // the nested zoom (panels in step order)
+    std::optional<explore::Square> part;                // the figure grid: the part of the slice every panel shows
+                                        // (fractions of the box; none: the whole slice)
     std::optional<double> at;           // the stack plane's place along the axis (Mpc) when the map shows a stack
     CanvasGeom geom;                    // the canvas it is for (empty: none, a saved figure)
     // whole-cube colours: the range a panel's output has on the map (its plane's cell along the axis; true: that plane
@@ -144,8 +146,8 @@ struct GridPanelInfo {                  // per panel shown (tests, the readout)
     int voids = 0;                      // outlines drawn (circles, ellipses, dashed)
     int step = -1;                      // a nested zoom's step
     std::string zoom_shown;             // point, exact, magnified, pending ('' the plain crop)
-    std::optional<explore::Square> region;            // a nested zoom panel's region (fractions of the box)
-    std::optional<std::array<int64_t, 4>> cells;      // ... its crop of the panel's plane
+    std::optional<explore::Square> region;            // the part shown (fractions of the box; the figure grid's none: all)
+    std::optional<std::array<int64_t, 4>> cells;      // ... its crop of the panel's plane (none: evaluated or sampled)
 };
 struct GridSavePanel {                 // what a saved figure draws of one panel (explore_save)
     std::shared_ptr<const std::vector<double>> plane;   // as drawn: n0 x n1, rows along the first plane axis
@@ -167,12 +169,17 @@ struct GridSavePanel {                 // what a saved figure draws of one panel
     std::vector<double> levels;                     // their levels (the bar's units)
     std::vector<ContourLabel> labels;               // their labels (picture pixels; only the saved figure draws them)
     int x0 = 0, y0 = 0;                             // its tile's top-left corner in the picture
+    // the plane it is a part of: its cells and extent along both axes (none: a square evaluated), its cell along the axis
+    std::array<int64_t, 2> of_n{0, 0};
+    std::array<double, 4> of_ext{0, 1, 0, 1};
+    int64_t index = 0;
+    bool hires = false;                             // ... a slice stack's
     std::string strokes_key;                        // what its contour layers are made from
 };
 struct GridResult {
     GridRequest req;
     std::vector<uint8_t> rgb;
-    int w = 0, h = 0, tile = 0, gap = 0, shown = 0;
+    int w = 0, h = 0, tile = 0, tile_h = 0, gap = 0, shown = 0;    // (a tile is tile x tile_h pixels)
     std::vector<PanelLabel> labels;
     std::vector<std::optional<GridPanelInfo>> panels;
     // one quantity in every panel (and one range): its colour bar
@@ -200,6 +207,9 @@ GridResult make_grid(const GridRequest& q, const std::function<void(const GridRe
 // what the last pictures' panels were made from is kept for the next one: let go of it (the bytes); 'on': keep nothing
 int64_t drop_grid_memo();
 void cap_grid_memo(bool on);
+// the line under the picture: the place along its two axes, the cell ('': none) and the value there
+std::string readout_text(char x, double at_x, char y, double at_y, bool box, const std::string& cell, const std::string& value);
+std::string value_text(double v, const std::string& component, int dim, bool log);
 // the cell of a panel's grid holding the map's place (choice 26), or its relative place when the place lies outside
 // that panel's box
 int64_t grid_index(const explore::OutputSet& o, int axis, double position, double rel);
@@ -211,18 +221,26 @@ public:
 
     // a panel's voids (explore_voids._panel_voids): its own catalogue's, or null (off, not applicable, asked for)
     std::function<std::shared_ptr<const explore::VoidSet>(std::shared_ptr<const explore::OutputSet>)> panel_voids;
+    // the figure grid, or the nested zoom, in the map's place. The nested zoom as it was left; 'zoomed' (the regions
+    // zoomed on the map, in order) gives its squares when they are others than those it began with
+    void open(bool nested, const std::vector<explore::Square>& zoomed = {});
     // ---- the nested zoom (explore_nested_ui.cc)
-    bool zoom_on() const;
+    void build_zoom();                                  // its rows on the Zoom page (once 'zoom' and 'server' are set)
+    bool zoom_on() const { return nested_; }            // its panels are the ones on the table
     // a rectangle dragged on the shown nested zoom (image pixels from the top-left): the next panel shows it
     void zoom_drag(double x0, double y0, double x1, double y1);
-    // the map shows another field / component / output while the nested zoom is shown: the panels that showed the
-    // old one show the new one (false: none did, the map comes back)
-    bool zoom_follow(std::shared_ptr<const explore::OutputSet> old_out, const std::string& old_field,
-                     const std::string& old_component);
+    // the map shows another field / component / output while its panels are shown: those that showed the old one show the
+    // new one, the first one where none did
+    void follow(std::shared_ptr<const explore::OutputSet> old_out, const std::string& old_field, const std::string& old_component);
     void zoom_clear();                                  // every square back to the middle third
-    void zoom_evaluate();                               // Evaluate
+    void zoom_choice();                                 // another kind or size chosen
+    void zoom_evaluate();                               // Evaluate: the squares not made yet, in their order
+    std::string evaluate_why() const;                   // why it does nothing ('': it does)
     void zoom_cancel();                                 // Cancel
     void zoom_next();                                   // the map's exact zoom ended: a square waiting starts
+    void zoom_load_ended();                             // the tessellation was not loaded, or was let go
+    std::optional<ViewLine::Run> zoom_run() const;      // the squares being evaluated, as the line over the picture says it
+    std::function<void()> run_changed;
     bool zoom_exact_running() const;                    // a square's exact run is going (the map's zoom waits)
     double zoom_held() const;                           // the squares' evaluations in memory (bytes)
     double zoom_let_go(double bytes);                   // of the ones not shown the oldest, until 'bytes' are free: bytes freed
@@ -238,19 +256,25 @@ public:
     bool shown() const { return shown_; }
     void sync_rows();                                   // the outputs listed changed: every row's menus again
     void refresh();                                     // shown: compose the panels again (the map's slice moved)
+    bool any_panel(const std::function<bool(const GridPanelSpec&)>& can) const;       // in the colours it is drawn in
+    // the range drawn of a field, the first panel's of it
+    std::optional<GridPanelInfo> range_of(const std::string& field, const std::string& component) const;
     void leave();                                       // the map again
     bool busy() const { return busy_; }
     std::function<void(std::shared_ptr<GridResult>)> on_result;   // a picture to show
     std::function<void()> opening;                      // about to take the map's place (the 3D view leaves)
+    std::function<void()> rows_changed;                 // shown: its panels are of other outputs or fields
+    std::function<void()> on_shown;                     // it has taken the map's place (or the nested zoom's, or it this one's)
     std::function<void()> on_leave;                     // the grid gave way: show the map
     std::optional<GridRequest> save_request() const { return request(); }
     std::shared_ptr<GridResult> last() const { return last_; }
     void finish_lines();                                // the picture shown, when its contour lines are still to come
-    boost::json::array rows() const;                    // what is remembered of the table: each row's output, field, component
+    // the place, cell and value at a pixel of the picture shown ('' between the panels)
+    std::string readout(int x, int y) const;
+    boost::json::array rows() const;                    // what is remembered of the figure grid: each row's output, field, component
     void restore_rows(const boost::json::array& d);     // ... each back once its row and output are there, unless filled by then
     boost::json::object dump() const;
-    // grid_layout, grid_toggle, grid_shared, grid_merge, grid_fill_*, grid_zoom, grid_zoom_reset, grid_zoom_kind,
-    // grid_zoom_res, grid_zoom_run, grid_zoom_cancel
+    // grid_layout, grid_range_field, grid_range_panel, grid_merge, grid_fill_*, nested_layout, grid_zoom_reset
     QWidget* widget(const std::string& name) const;
     // tests: row i's cell c (0 sim, 1 redshift, 2 type, 3 field, 4 component)
     QComboBox* cell(int row, int col) const;
@@ -268,6 +292,11 @@ private:
                  const std::string& component = "");
     std::optional<GridPanelSpec> row(int i) const;
     void fill(const std::string& mode);
+    using Shown = std::array<std::string, 2>;           // a field and its component
+    bool follow_output(const explore::OutputSet& old, std::shared_ptr<const explore::OutputSet> now, const Shown& old_field,
+                       const Shown& now_field);
+    bool follow_field(const Shown& old, const Shown& now);
+    void lead(char kind, std::set<int>& rows);
     bool merge_applicable() const;
     void update_merge();
     void show(bool on);
@@ -279,8 +308,9 @@ private:
 
     // ---- the nested zoom (explore_nested_ui.cc)
     struct GzJob {                                      // a square's evaluation
-        std::string key, kind;
-        int step = 0;
+        std::string key, place, kind;                   // place: the square, whatever its kind and size
+        int step = 0, panels = 0;
+        bool own_plane = false;                         // the panel shows a hi-res slice's plane, not the grid's
         std::shared_ptr<const explore::OutputSet> out;
         int axis = 0;
         int64_t index = 0;
@@ -288,6 +318,11 @@ private:
         std::array<double, 2> a0{0, 1}, a1{0, 1};
         int res = 0;
         std::optional<double> pos;                      // the plane's place along the axis (point values)
+        explore::ZoomRegion region() const {
+            explore::ZoomRegion z;
+            z.axis = axis, z.index = index, z.thickness = 1, z.rest = rest, z.a0 = a0, z.a1 = a1, z.res = res;
+            return z;
+        }
     };
     struct GzRun {
         GzJob job;
@@ -297,58 +332,59 @@ private:
     };
     struct GzKept {                                     // a square's evaluation kept (its region as gridded)
         std::shared_ptr<const ZoomShot> shot;
+        std::string place;
         double bytes = 0;
         // the plane last shown of it, "field|component": the same object while the panel shows that field, so that
         // what the figure made from it is found again
         std::string plane_of;
         std::shared_ptr<const GridEvaluated> plane;
     };
-    void build_zoom(QVBoxLayout* v);
+    std::map<int, std::array<std::string, 3>> rows_now() const;     // the table's, and those not back yet
+    void swap(bool nested);
+    void map_rows(bool all);
+    void zoom_take(const std::vector<explore::Square>& zoomed);
     std::vector<std::optional<explore::Square>> zoom_rels(int n, int axis);
     void zoom_set(int step, const explore::Square& rel);
-    void zoom_toggled(bool on);
-    void zoom_kind_changed();
     std::optional<GridZoom> zoom_request(int rows, int cols, int axis) const;
-    void zoom_header();
     GzJob gz_job(const GridPanelSpec& p, const GridRequest& q, int k) const;
     void gz_attach(GridRequest& q);
-    std::string gz_why(const GzJob& j);
+    std::string gz_key(const GzJob& j, bool exact, int res) const;
+    std::shared_ptr<GzKept> gz_find(const GzJob& j);
     std::shared_ptr<GzKept> gz_get(const std::string& key);
     void gz_put(const std::string& key, std::shared_ptr<GzKept> kept);
     void gz_trim();
-    bool gz_shown(const std::string& key) const { return shown_ && zoom_on() && gz_current_.count(key) > 0; }
-    void gz_rearm();
-    void gz_schedule(const GridRequest& q);
+    bool gz_shown(const GzKept& k) const { return shown_ && zoom_on() && gz_current_.count(k.place) > 0; }
+    void gz_again();
     void gz_next();
     bool gz_start_point(const GzJob& j);
     bool gz_start_exact(const GzJob& j);
-    void gz_decline(const std::vector<GzJob>& jobs, const std::string& note);
-    void gz_done(const std::string& key, std::shared_ptr<GzKept> kept, std::optional<double> seconds);
+    void gz_done(const std::string& key, std::shared_ptr<GzKept> kept);
     void gz_failed(const std::string& kind, const std::string& why);
     void gz_progress(const explore::ExactStep& s);
-    void gz_controls();
-    void gz_update_state();
+    void gz_say();
     void gz_join();
 
-    QCheckBox* zoom_tick_ = nullptr;
-    QLabel* zoom_squares_ = nullptr;
-    QPushButton *zoom_reset_ = nullptr, *zoom_run_ = nullptr, *zoom_cancel_ = nullptr;
-    QComboBox* zoom_kind_ = nullptr;
-    QSpinBox* zoom_res_ = nullptr;
-    QProgressBar* zoom_bar_ = nullptr;
-    QLabel* zoom_time_ = nullptr;
+    bool nested_ = false;                               // the table and dims() are the nested zoom's
+    std::map<int, std::array<std::string, 3>> parked_;  // the rows of the other one
+    QComboBox* zoom_layout_ = nullptr;
+    QPushButton* zoom_reset_ = nullptr;
+    QLabel* zoom_line_ = nullptr;
     QTimer* gz_tick_ = nullptr;
-    std::vector<std::optional<GridPanelSpec>> before_zoom_;   // the table's rows when the nested zoom was ticked
+    std::array<std::string, 3> map_was_;                // what the map showed when the nested zoom last followed it
+    std::vector<explore::Square> taken_;                // the map's zooms its squares were taken from
+    bool old_nested_ = false;                           // the state read back is an older version's nested zoom
     std::map<int, explore::Square> zoom_rel_;
     int zoom_axis_ = -1;
     std::list<std::pair<std::string, std::shared_ptr<GzKept>>> gz_store_;   // least recently used first
-    std::set<std::string> gz_current_, gz_skip_, gz_ran_, gz_allowed_, gz_agreed_;
-    std::vector<GzJob> gz_queue_;
+    std::set<std::string> gz_current_, gz_agreed_;      // the places of the squares shown; the long runs agreed to
+    std::vector<GzJob> gz_queue_, gz_to_do_;            // asked for; the squares shown without the kind and size chosen
+    int gz_magnified_ = 0, gz_no_field_ = 0, gz_new_ = 0;       // of those: without values, not of the field, not asked for
+    bool gz_boxless_ = false, plain_ = false;           // plain: Magnify chosen in the nested zoom
     std::optional<GzRun> gz_running_;
-    std::map<std::string, int> gz_whys_;
-    std::string gz_note_, gz_text_, gz_to_do_;         // to do: 'build' or 'load' the tessellation a square needs
-    bool gz_armed_ = false;
-    std::optional<std::pair<int, std::vector<double>>> gz_batch_;   // (done, seconds each)
+    bool gz_cancelling_ = false;
+    bool gz_asking_ = false;                            // the question before a long run is open
+    std::string gz_note_;
+    std::optional<std::pair<std::string, std::vector<double>>> gz_batch_;   // (kind and size, seconds each square of it took)
     std::shared_ptr<explore::ExactRun> gz_exact_;
     std::thread gz_thread_;
     std::shared_ptr<std::atomic<bool>> gz_point_cancel_;   // the point evaluation going
@@ -357,11 +393,19 @@ private:
     std::function<GridContext()> context_;
     QComboBox* layout_ = nullptr;
     QTableWidget* table_ = nullptr;
-    QPushButton *fill_z_ = nullptr, *fill_f_ = nullptr, *fill_t_ = nullptr, *toggle_ = nullptr;
-    QCheckBox *shared_ = nullptr, *merge_ = nullptr;
+    QPushButton *fill_z_ = nullptr, *fill_f_ = nullptr, *fill_t_ = nullptr;
+    std::vector<QWidget*> own_;                         // the figure grid's alone
+    QRadioButton *per_field_ = nullptr, *per_panel_ = nullptr;      // whose colour range
+    bool shared() const;
+    QCheckBox* merge_ = nullptr;
     QLabel* state_ = nullptr;
     bool shown_ = false, hold_ = false, busy_ = false;
+    bool rows_moved_ = false;                           // 'rows_changed' is due
+    bool shown_nested_ = false;                         // ... as the nested zoom
     std::optional<bool> shared_user_;
+    // the rows that followed the map's last change of each kind (simulation, redshift, type, field): of the panels that
+    // show what the map shows, those that go on with it (the others showed the same before)
+    std::map<char, std::set<int>> led_;
     std::vector<std::shared_ptr<const explore::OutputSet>> outputs_;
     std::map<int, std::array<std::string, 3>> kept_;         // the rows remembered, not back yet: (root, field, component)
     std::map<int, std::array<std::string, 3>> type_pref_;    // a row's chosen type: (prefix, estimator, root)

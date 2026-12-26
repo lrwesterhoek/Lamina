@@ -1,5 +1,5 @@
 """The Qt app's 3D view in the Explore tab (src/app/explore_3d_ui.cc, view3d_ui.cc; lamina-app --explore-steps), driven
-on a made-up 32^3 run in a periodic 50 Mpc box: Show in 3D puts the view in the map's place and back; the volume is
+on a made-up 32^3 run in a periodic 50 Mpc box: 3D puts the view in the map's place and back; the volume is
 the grid at its own cells, drawn by the GPU's ray-march (choice 46) where there is one and by the CPU's same march
 otherwise (the two pictures agree); the Shading tick (47) changes the picture; a computed field (the shear from the
 velocity: 48) makes a volume; the planes style follows the slice; voids are drawn at every periodic image that reaches
@@ -149,7 +149,7 @@ def png(path):
 
 
 def t_volume():
-    """Show in 3D: the grid's own cells as a volume, the GPU's picture = the CPU's; Shading changes it; back to the map."""
+    """The volume: the grid's own cells as a volume, the GPU's picture = the CPU's; Shading changes it; back to the map."""
     env = gpu_env()
     pics = {}
     warp = ""
@@ -176,6 +176,7 @@ def t_volume():
         if name == "cpu":
             words.say("3D view, a volume", [v["title"], v["state"]])
         assert v["drawn_by"].startswith(name.upper()), (name, v["drawn_by"], v["gpu_line"])
+        assert name == "gpu" or ("this build has no GPU" in v["gpu_line"]) != v["gpu_built"], (v["gpu_line"], v["gpu_built"])
         assert all(x.get("saved", True) for x in d), d
         p0, p1 = png(TMP / f"{name}.png"), png(TMP / f"{name}_shade.png")
         assert p0.std() > 5, "a flat picture"
@@ -192,6 +193,122 @@ def t_volume():
         diff = np.abs(g - c)
         assert diff.mean() < 1.5 and (diff > 24).mean() < 2e-3, ("gpu vs cpu", k, diff.mean(), (diff > 24).mean())
     return f"GPU = CPU picture (mean diff {np.abs(pics['gpu'][0] - pics['cpu'][0]).mean():.2f}/255)"
+
+
+def t_gestures():
+    """A pinch, two fingers and a wheel do in 3D what they do on the map: two fingers move the picture, the others zoom it."""
+    at = {"at": [300, 250]}
+    acts = {"two fingers": {"scroll": [30, -20]}, "pinch": {"pinch": 0.5, **at}, "wheel": {"wheel": 1, **at},
+            "two fingers with Ctrl": {"scroll": [0, 15], "ctrl": True, **at}}
+    shown = [{"set": {"view3d_persp": False}}, {"set": {"view3d_toggle": True}}, {"wait3d": 120000, "dump": True}]
+    d = dumps(steps({"gesture": {"on": "map", "wheel": 2}, "dump": True}, *({"gesture": {"on": "map", **a}, "dump": True} for a in acts.values()),
+                    *shown, *({"gesture": {"on": "3d", **a}, "dump": True} for a in acts.values()), env={"LAMINA_RHI": "none"}))
+    maps, views = [x["view"] for x in d[:5]], [x["view3d"]["camera"] for x in d[5:]]
+    for k, name in enumerate(acts):
+        (a, b), (c, e) = maps[k:k + 2], views[k:k + 2]
+        zoomed = (a[2] - a[0]) / (b[2] - b[0]), e["scale"] / c["scale"]
+        assert a != b and c["target"] != e["target"] and (c["yaw"], c["pitch"]) == (e["yaw"], e["pitch"]), (name, a, b, c, e)
+        if name == "two fingers":                # the picture goes where the fingers go, as far as they go
+            np.testing.assert_allclose(zoomed, 1)
+            assert b[0] < a[0] and b[1] > a[1], (a, b)
+            np.testing.assert_allclose(np.linalg.norm(np.subtract(e["target"], c["target"])) * c["scale"], np.hypot(30, 20))
+        else:
+            assert min(zoomed) > 1.05, (name, zoomed)
+        if name == "pinch":
+            np.testing.assert_allclose(zoomed, 1.5)
+
+
+def t_range():
+    """The range's ends typed: held as typed, for another redshift and in the next session too, also past the values there
+    are; what will not do is refused with a word; a slider's box says the value drawn. The line under them: the share of the
+    volume above the low end, and what each cell of the volume averages."""
+    n, d = 256, TMP / "large"
+    for sub, z in (("a", 0.0), ("b", 1.0)):
+        shutil.copytree(RUN.parent, d / sub)
+        Path(d / sub / "ps_output.gui.json").write_text(json.dumps({"estimator": "ps", "box_mpc": [0, BOX] * 3, "redshift": z}))
+    rng = np.random.default_rng(5)
+    den = rng.gamma(0.5, 2.0, (n,) * 3).astype(np.float32)
+    streams = rng.choice(np.array([1, 3, 5], np.float32), (n,) * 3, p=(0.7, 0.2, 0.1))
+    den.tofile(d / "a" / "ps_output.a_den")
+    streams.tofile(d / "a" / "ps_output.a_streams")
+    wait = {"wait3d": 120000, "dump": True}
+    lo, hi = "view3d_lo_box", "view3d_hi_box"
+    out = steps({"select": str(d / "a" / "ps_output")}, {"set": {"view3d_toggle": True}}, wait,
+                *({"set": {lo: t}, "dump": True} for t in ("0.123456789", "1", "abc", "-1", "5000")),
+                {"set": {hi: "25000"}, "dump": True}, {"set": {"view3d_lo": 437}, "dump": True}, {"set": {"view3d_lo": 1000}, "dump": True},
+                {"set": {lo: "0.3", hi: "40"}}, {"set": {"view3d_detail": 0}}, wait,
+                {"set": {"field": "streams", "view3d_detail": 1}}, wait, {"set": {lo: "3"}, "dump": True},
+                {"set": {"field": "density"}}, {"select": str(d / "b" / "ps_output")}, wait, {"state": True},
+                {"set": {"field": "divergence"}}, wait, {"set": {lo: "-1"}, "dump": True}, {"set": {lo: "0"}, "dump": True},
+                {"set": {"view3d_toggle": False}, "dump": True}, dirs=(d / "a", d / "b"), env={"LAMINA_RHI": "none"})
+    v = [x["view3d"] for x in dumps(out)]
+    first, small, one, *bad, both, slid, end, coarse, _, three, other, _, minus, zero, gone = v
+    text = lambda x: [b[0] for b in x["range"]["boxes"]]
+    taken = lambda x: [b[1] for b in x["range"]["boxes"]]
+    share = lambda x: float(re.search("[0-9.]+", x["seen"])[0])
+    np.testing.assert_allclose((small["tf"]["lo"], one["tf"]["lo"]), (np.log10(0.123456789), 0), atol=1e-15)
+    assert text(small) == ["0.123456789", text(first)[1]] and text(one)[0] == "1", (text(small), text(one))
+    for x, t in zip(bad, ("abc", "-1", "5000")):
+        assert x["tf"] == one["tf"] and text(x)[0] == t and taken(x).count(False) == 1, (x["range"], x["tf"])
+    np.testing.assert_allclose((both["tf"]["lo"], both["tf"]["hi"]), np.log10((5000, 25000)))
+    assert taken(both) == [True, True] and both["range"]["sliders"] == [1000, 1000] and share(both) == 0, both["range"]
+    assert end["tf"]["hi"] == both["tf"]["hi"] and end["tf"]["lo"] == first["volume"]["qrange"][1], end["tf"]
+    assert text(slid)[1] == "25000" and abs(10 ** slid["tf"]["lo"] / float(text(slid)[0]) - 1) < 1e-12, slid["range"]
+    for x in (first, small, one, slid):          # (half a unit of the third digit, and the levels' width)
+        want = 100 * float((den >= 10 ** x["tf"]["lo"]).mean())
+        assert abs(share(x) - want) < 0.005 * want + 0.02, (x["seen"], want)
+    mean = den.reshape(n // 2, 2, n // 2, 2, n // 2, 2).mean((1, 3, 5))
+    assert text(coarse) == ["0.3", "40"] and coarse["volume"]["shape"] == [n // 2] * 3, coarse["range"]
+    assert abs(share(coarse) - 100 * (mean >= 0.3).mean()) < 0.1 < abs(share(coarse) - 100 * (den >= 0.3).mean()), coarse["seen"]
+    assert abs(share(three) - 100 * (streams > 3).mean()) < 0.06, three["seen"]      # (three streams are left clear)
+    assert text(other) == ["0.3", "40"] and other["tf"]["lo"] == coarse["tf"]["lo"], (other["range"], other["tf"])
+    assert minus["tf"]["lo"] > 0 and not taken(minus)[0] and share(zero) > 99, (minus["range"], zero["seen"])
+    assert not gone["range"]["on"] and text(gone) == ["", ""], gone["range"]
+    words.say("3D view, a range that will not do", [f"{t}: {[b[2] for b in x['range']['boxes']]}" for t, x in
+                                                    (*zip(("abc", "-1", "from 5000"), bad), ("divergence from -1", minus))])
+    words.say("3D view, the line under the range", [re.sub("[0-9.]+%", "#%", x["seen"]) for x in (one, coarse)])
+    state = next(x["state"] for x in out if "state" in x)
+    x = dumps(steps({"restore": state}, {"set": {"view3d_toggle": True}}, wait, {"press": "view3d_default", "dump": True},
+                    {"set": {"view3d_hi": 0}, "dump": True}, dirs=(d / "a", d / "b"), env={"LAMINA_RHI": "none"}))
+    assert x[2]["view3d"]["range"]["sliders"] == [0, 1] and x[2]["view3d"]["tf"]["hi"] > x[2]["view3d"]["tf"]["lo"], x[2]["view3d"]["tf"]
+    assert text(x[0]["view3d"]) == ["0.3", "40"] and text(x[1]["view3d"]) != ["0.3", "40"], [y["view3d"]["range"] for y in x]
+    return f"{share(three)}% of more than three streams"
+
+
+def t_same_range():
+    """One typed range at two redshifts gives one picture of the same field, also where a few cells of one of them hold
+    30,000 streams; the line under it counts those above the low end; at the start the ends are short numbers."""
+    n, d = 64, TMP / "tails"
+    x = np.indices((n, n, n)) * 2 * np.pi / n
+    streams = 1 + 12 * np.clip(np.sin(x[0]) * np.sin(2 * x[1]) + 0.5 * np.cos(x[2]) - 0.5, 0, None) ** 2
+    streams = streams.astype(np.float32)
+    streams[0, 0, :8] = 0.9999972
+    for sub, top in (("a", 30000), ("b", 0)):
+        shutil.copytree(RUN.parent, d / sub)
+        grid = streams.copy()
+        if top:
+            grid[40, 40, ::16] = top
+        grid.tofile(d / sub / "ps_output.a_streams")
+        (d / sub / "ps_output.a_den").write_bytes(streams.tobytes())
+        (d / sub / "ps_output.a_vel").unlink()
+    pics = [TMP / f"tails_{k}.png" for k in "ab"]
+    wait = {"wait3d": 120000, "dump": True}
+    out = dumps(steps({"select": str(d / "a" / "ps_output")}, {"set": {"field": "streams", "view3d_toggle": True}}, wait,
+                      {"set": {"view3d_lo_box": "1", "view3d_hi_box": "6"}}, {"wait3d": 120000}, {"save3d": {"path": str(pics[0]), "side": 400}},
+                      {"set": {"view3d_lo_box": "3"}, "dump": True}, {"set": {"view3d_lo_box": "1"}},
+                      {"select": str(d / "b" / "ps_output")}, wait, {"save3d": {"path": str(pics[1]), "side": 400}},
+                      dirs=(d / "a", d / "b"), env={"LAMINA_RHI": "none"}))
+    first, three, other = (v["view3d"] for v in out)
+    assert first["range"]["boxes"][0][0] == "1" and all(len(b[0]) < 6 for b in first["range"]["boxes"]), first["range"]
+    assert [b[0] for b in other["range"]["boxes"]] == ["1", "6"], other["range"]
+    for v, low in ((first, 1), (three, 3), (other, 1)):
+        want, seen = 100 * (streams > low).mean(), float(re.search("[0-9.]+", v["seen"])[0])
+        assert abs(seen - want) < 0.1, (low, v["seen"], want)
+    a, b = map(png, pics)
+    bar = a.shape[0] - 60                        # (the title names the redshift; the picture and the colour bar are one)
+    diff = np.abs(a[40:bar] - b[40:bar]).max(-1)
+    assert a[40:bar].std() > 5 and (diff > 24).mean() < 2e-3, ("the same range, two pictures", diff.mean(), (diff > 24).mean())
+    return f"{100 * (diff > 24).mean():.2f}% of the pixels differ"
 
 
 def t_planes():
@@ -311,10 +428,14 @@ def t_change_while_computing():
 def t_save():
     """Save image while the 3D view is shown: the 3D picture as PNG under a name of its own; the figure grid and the 3D
     view give way to each other, and what is on the screen is what is saved."""
-    f = {k: TMP / f"save_{k}" for k in ("view.png", "same.png", "named.pdf", "grid.png", "map.png")}
+    looks = {"untitled.png": {"title": False}, "typed.png": {"title_text": "A title", "title_for": "density ρ/ρ̄ · run3d · z = 0.00 · 3D"},
+             "other's.png": {"title_text": "A title", "title_for": "density ρ/ρ̄ · run3d · z = 1.00 · 3D"},
+             "unlabelled.png": {"colorbar_label": False}, "alone.png": {"title": False, "colorbar": False}}
+    f = {k: TMP / f"save_{k}" for k in ("view.png", "same.png", "named.pdf", "grid.png", "map.png", *looks)}
     d = steps({"set": {"view3d_toggle": True}}, {"wait3d": 120000}, {"save_info": True},
               {"save3d": {"path": str(f["view.png"])}}, {"save": {"path": str(f["same.png"])}},
               {"save": {"path": str(f["named.pdf"])}}, {"save_dialog": {"accept": False}},
+              *({"save": {"path": str(f[k]), "options": o}} for k, o in looks.items()), {"save": {"path": str(f["same.png"]), "options": {}}},
               {"set": {"view3d_style": "planes", "smooth": 2.0}}, {"wait3d": 60000}, {"save_info": True},
               {"set": {"grid_toggle": True}, "dump": True}, {"save": {"path": str(f["grid.png"]), "how": "screen"}},
               {"set": {"view3d_toggle": True}}, {"wait3d": 60000, "dump": True},
@@ -328,7 +449,18 @@ def t_save():
     words.say("a saved 3D view", [x["message"] for x in saved])
     assert np.array_equal(png(f["view.png"]), png(str(f["named.pdf"]) + ".png")) and not f["named.pdf"].exists()
     dlg = next(x for x in d if "dialog" in x)
-    assert not dlg["accepted"] and not dlg["dialog"], dlg        # (no Save options in 3D: the view is saved as it is)
+    on = dlg["dialog"]["enabled"]
+    assert not dlg["accepted"] and on["title"] and on["title_edit"] and on["colorbar"] and on["save"], dlg
+    words.say("a saved 3D view, its own title", [x["context"]["auto_title"] for x in info])
+    pics = {k: png(f[k]) for k in ("view.png", *looks)}
+    view, bare = pics["view.png"], pics["alone.png"]
+    top = view.shape[0] - pics["untitled.png"].shape[0]           # (the title's strip; the colour bar's is below the picture)
+    assert 0 < top < view.shape[0] / 10 and np.array_equal(view[top:], pics["untitled.png"]), top
+    assert np.array_equal(view[top:top + bare.shape[0]], bare) and view.shape[0] > top + bare.shape[0], (view.shape, bare.shape)
+    typed, label = pics["typed.png"], pics["unlabelled.png"]
+    assert np.array_equal(typed[top:], view[top:]) and not np.array_equal(typed[:top], view[:top]), "the typed title"
+    assert np.array_equal(pics["other's.png"], view), "a title typed for another redshift"
+    assert label.shape == view.shape and not np.array_equal(label, view) and np.array_equal(label[:top + bare.shape[0]], view[:top + bare.shape[0]])
     assert g["grid"]["shown"] and not g["view3d"]["shown"], (g["grid"]["shown"], g["view3d"]["shown"])
     assert v["view3d"]["shown"], v["view3d"]
     assert not m["view3d"]["shown"] and not m["grid"]["shown"] and m["map"], m["view3d"]
@@ -412,11 +544,28 @@ def t_voids():
     assert images == want and images > 0, (images, want)
     # a close-up on a void near a face
     edge = min(rows, key=lambda k: min(np.min(C[k]), np.min(BOX - C[k])))
-    d = dumps(steps({"set": {"voids": True, "void_sigma": SIG}}, {"set": {"view3d_style": "planes"}},
-                    {"set": {"view3d_toggle": True}}, {"wait3d": 120000},
-                    {"set": {"view3d_void": {"data": int(edge)}}}, {"press": "view3d_close"}, {"wait3d": 120000, "dump": True},
-                    {"press": "view3d_back"}, {"wait3d": 120000, "dump": True}))
+    d = steps({"set": {"voids": True, "void_sigma": SIG}}, {"set": {"view3d_style": "planes"}},
+              {"set": {"view3d_toggle": True}}, {"wait3d": 120000},
+              {"set": {"view3d_void": {"data": int(edge)}}}, {"press": "view3d_close"}, {"wait3d": 120000, "dump": True}, {"widgets": True},
+              {"press": "view3d_back"}, {"wait3d": 120000, "dump": True},
+              {"press": "void_close_up"}, {"wait3d": 120000, "dump": True},
+              {"set": {"view3d_toggle": False}}, {"press": "void_close_up"}, {"dump": True})
+    listed = next(json.dumps(x["controls"], ensure_ascii=False) for x in d if "controls" in x)
+    d = dumps(d)
     a, b = d[0]["view3d"], d[1]["view3d"]
+    # the void chosen has the map's line under the view, and its Close up the same window; on the map, moved into the box
+    # (3D: the whole cells around it)
+    assert all(x["void_chosen"]["line"].startswith(f"<b>void {edge}</b>") for x in d), [x["void_chosen"] for x in d]
+    line = d[0]["void_chosen"]["line"].replace("<b>", "").replace("</b>", "")
+    assert f'"{line}"' in listed, (line, re.findall(f'"void {edge} [^"]*"', listed))       # (the same words in the 3D page's list)
+    assert d[2]["view3d"]["close"] and d[2]["view3d"]["window"] == a["window"], (d[2]["view3d"]["window"], a["window"])
+    flat, rest = d[3], [k for k in range(3) if k != d[3]["map"]["axis"]]
+    x0, y0, x1, y1 = (v * BOX for v in flat["view"])
+    for (p, q), k in zip(((x0, x1), (BOX - y1, BOX - y0)), rest):
+        near, far = a["window"][0][k], a["window"][1][k]
+        at = np.clip(near, 0, BOX - (far - near))
+        assert np.allclose([p, q], [at, at + far - near], atol=2 * BOX / N) and q - p <= far - near < q - p + 2 * BOX / N, (flat["view"], a["window"])
+    assert not flat["view3d"]["shown"] and flat["void_chosen"]["mark"] == str(edge), flat["void_chosen"]
     assert a["close"] and a.get("selected") == edge, (a["close"], a.get("selected"))
     lo, hi = np.array(a["window"][0]), np.array(a["window"][1])
     assert np.allclose((lo + hi) / 2, C[edge]), (lo, hi, C[edge])
@@ -516,7 +665,7 @@ def t_greyed():
     """What does not act on a volume, on the planes, in a close-up: greyed with the reason; back on the map all as before."""
     everything = {"voids": True, "void_sigma": SIG, "crit": True, "contours": True, "flow_mode": "stream", "field": "velocity",
                   "vectors": True, "smooth": 3.0, "thickness": 3}
-    d = [outline(x["controls"]) for x in steps(
+    d = [outline(x["controls"]) + outline(x["view"]) for x in steps(
         {"set": everything}, {"widgets": True}, {"set": {"view3d_toggle": True}}, {"wait3d": 120000}, {"widgets": True},
         {"set": {"view3d_style": "planes"}}, {"wait3d": 60000}, {"widgets": True},
         {"set": {"view3d_void": {"data": 0}}}, {"press": "view3d_close"}, {"wait3d": 60000}, {"widgets": True},
@@ -527,7 +676,8 @@ def t_greyed():
         for k, line in enumerate(x):
             if "(grey)" in line and "(hidden)" not in line:
                 tip = x[k + 1].strip() if k + 1 < len(x) else ""
-                r[line.strip()] = tip if tip.startswith("tip:") else ""
+                if tip != "tip: Once the volume is drawn":       # (the volume's own range, on the map)
+                    r[line.strip()] = tip if tip.startswith("tip:") else ""
     before, *shown, after = rows
     assert before == after, set(before.items()) ^ set(after.items())
     words.say("3D view, what does not act on it", [f"{what}: {k} · {tip}" for what, r in zip(
@@ -569,7 +719,7 @@ def t_flat_and_state():
 
 if __name__ == "__main__":
     try:
-        for t in (t_volume, t_planes, t_computed, t_derivative, t_computed_refused,
+        for t in (t_volume, t_gestures, t_range, t_same_range, t_planes, t_computed, t_derivative, t_computed_refused,
                   t_change_while_computing, t_save, t_voids, t_run_again, t_open_box, t_shells, t_greyed, t_no_box,
                   t_flat_and_state):
             words.check(t.__name__, t, windows=None)

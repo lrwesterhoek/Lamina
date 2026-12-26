@@ -51,11 +51,14 @@ Env plot_env(const std::string& data_root, const std::string& sim) {
     return e;
 }
 
-std::optional<std::vector<double>> window_values(const std::string& text) {
+std::string slice_axes(const std::string& axis) { return axis == "x" ? "yz" : axis == "y" ? "zx" : "xy"; }
+
+std::optional<std::vector<double>> window_values(const std::string& text, const std::string& axis) {
     const auto parts = words(text);
     if (parts.empty()) return std::nullopt;
+    const std::string u(1, slice_axes(axis)[0]), v(1, slice_axes(axis)[1]);
     if (parts.size() != 4)
-        throw std::invalid_argument("Plane window: four numbers, u0 u1 v0 v1");
+        throw std::invalid_argument("Plane window: four numbers, " + u + "0 " + u + "1 " + v + "0 " + v + "1");
     std::vector<double> vals;
     for (const auto& p : parts) {
         const auto v = runlog::py_float_text(p);
@@ -67,7 +70,7 @@ std::optional<std::vector<double>> window_values(const std::string& text) {
     for (size_t k = 1; k < 4; k++)
         if (vals[k] < lo) lo = vals[k];
     if (lo < 0 || !(vals[1] > vals[0] && vals[3] > vals[2]))
-        throw std::invalid_argument("Plane window: u1 above u0, v1 above v0, none negative");
+        throw std::invalid_argument("Plane window: " + u + "1 above " + u + "0, " + v + "1 above " + v + "0, none negative");
     return vals;
 }
 
@@ -283,6 +286,7 @@ PipelineSpec PipelineSpec::from_dict(const json::object& d) {
     if (const json::value* v = d.if_contains("snapshots"); v && v->is_array())
         for (const auto& x : v->as_array())
             if (const auto i = runlog::py_int(x)) s.snapshots.push_back(*i);
+    boolean("own_snapshots", s.own_snapshots);
     boolean("slice", s.slice);
     integer("nu", s.nu);
     str("axis", s.axis);
@@ -363,6 +367,7 @@ json::object PipelineSpec::to_dict() const {
     d["data_root"] = data_root;
     d["sims"] = sv;
     if (!snapshots.empty()) d["snapshots"] = json::array(snapshots.begin(), snapshots.end());   // (written only when set)
+    if (own_snapshots) d["own_snapshots"] = true;                              // (written only when set)
     if (!slice) d["slice"] = false;                                            // (written only when off)
     d["nu"] = nu;
     d["axis"] = axis;
@@ -410,7 +415,7 @@ json::object PipelineSpec::to_dict() const {
 }
 
 std::string PipelineSpec::memory_key() const {
-    std::vector<std::string> ignore = {"sims",         "snapshots", "maps", "nu", "force",  "plan_only", "adaptive",  "plan",
+    std::vector<std::string> ignore = {"sims",         "snapshots", "own_snapshots", "maps", "nu", "force",  "plan_only", "adaptive",  "plan",
                                        "plan_key",     "plan_nu", "figures_root", "center", "thickness",
                                        "start_over",   "tess_folder", "brick_grids", "mean_field_grids", "mean_field_extra"};
     for (const char* k : kPipelineRenderKeys) ignore.push_back(k);
@@ -656,7 +661,9 @@ Problems PipelineSpec::slice_problems() const {
         const json::object opts = map_options();
         bool below = false;
         for (const auto& kv : opts) {
-            if (kv.key() == "fields")
+            if (kv.key() == "fields" && machine::py_str(kv.value()) == kNoneTicked)
+                out.emplace_back("hint", "Hi-res slice maps: tick a field on the Plots tab");
+            else if (kv.key() == "fields")
                 for (const auto& f : words(machine::py_str(kv.value())))
                     if (!one_of(kPointevalFields, f)) bad.push_back(f);
             below = below || (kv.value().is_number() && kv.value().to_number<double>() < 0);
@@ -684,6 +691,7 @@ Problems PipelineSpec::problems() const {
     if (bad_prefix) out.emplace_back("error", "The output prefix must be one word, without /");
     for (auto& p : scratch_problems(scratch_dir)) out.push_back(p);
     std::vector<std::string> unplanned, replaced, empty, without, unknown, unknown_size;
+    std::map<std::vector<int64_t>, std::vector<std::string>> lacks;       // the ticked snapshots that simulations do not have
     std::map<std::string, std::set<int64_t>> set_aside;    // the snapshots that keep values of a slice that is replaced
     const bool plan_holds = planned();
     bool computes = false, waits = false;
@@ -691,7 +699,13 @@ Problems PipelineSpec::problems() const {
         const std::string sp = sim_dir(sim, data_root);
         if (!is_dir(sp)) continue;
         if (combined_files(sp).empty()) empty.push_back(sim);
-        else if (snaps_of(sim).empty()) without.push_back(sim);
+        else if (const auto has = snaps_of(sim); has.empty()) without.push_back(sim);
+        else if (!snapshots.empty()) {
+            std::vector<int64_t> not_there;
+            for (const auto n : std::set<int64_t>(snapshots.begin(), snapshots.end()))
+                if (std::find(has.begin(), has.end(), n) == has.end()) not_there.push_back(n);
+            if (!not_there.empty()) lacks[not_there].push_back(sim);
+        }
         // the planes this job uses: one of another geometry is made anew, for every snapshot
         std::set<int64_t> sizes;
         const ToCompute c = to_compute(sim);
@@ -722,6 +736,8 @@ Problems PipelineSpec::problems() const {
         out.emplace_back("warning", "No merged snapshots: " + joined(empty, ", ") + (empty.size() > 1 ? " are" : " is") + " left out");
     if (!without.empty())
         out.emplace_back("warning", joined(without, ", ") + (without.size() > 1 ? " have" : " has") + " none of these snapshots: left out");
+    for (const auto& [snaps, of] : lacks)
+        out.emplace_back("warning", joined(of, ", ") + (of.size() > 1 ? " have" : " has") + " no " + snapshots_text(snaps) + ": left out");
     if (!unknown.empty())
         out.emplace_back("info", "Unknown which snapshots of " + joined(unknown, ", ") + " are up to date: the run checks them");
     if (!unknown_size.empty())
@@ -832,7 +848,9 @@ std::vector<std::pair<int64_t, std::vector<int64_t>>> PipelineSpec::adaptive_gro
 }
 
 std::vector<Step> PipelineSpec::steps() const {
-    const bool draws = render && slice && !plan_only;
+    const json::object of_maps = map_options();
+    const json::value* drawn = of_maps.if_contains("fields");
+    const bool draws = render && slice && !plan_only && !(drawn && machine::py_str(*drawn) == kNoneTicked);
     // (a simulation that is not on this computer is one of the computer the script goes to)
     const auto merged = [this](const std::string& sim) {
         const std::string sp = sim_dir(sim, data_root);
@@ -867,7 +885,7 @@ std::vector<Step> PipelineSpec::steps() const {
     }
     const auto [argv, env] = command();
     Step compute{joined(sims, ", ") + ": " + (slice ? "slice of " + std::to_string(nu) + kSquare + " and grids" : "grids") +
-                     (snapshots.empty() ? "" : ", " + snapshots_text(snapshots)), argv, env, "", ""};
+                     (own_snapshots ? ", missing snapshots" : snapshots.empty() ? "" : ", " + snapshots_text(snapshots)), argv, env, "", ""};
     std::vector<Step> steps = {compute};
     if (draws)
         for (const auto& sim : sims) {
@@ -883,9 +901,10 @@ std::string PipelineSpec::summary() const {
     const std::string mode_text = run_mode == "balanced" ? "" : ", " + run_mode;
     std::string quality_text = ", " + quality_name(one_of(kQualities, quality) ? quality : kQualityDefault);
     const std::string sep = " \xC2\xB7 ";
-    return (slice ? "Grids and hi-res slice" : "Grids") + sep + joined(sims, ", ") + (snapshots.empty() ? "" : sep + snaps_text(snapshots)) + sep +
+    return (slice ? "Grids and hi-res slice" : "Grids") + sep + joined(sims, ", ") +
+           (own_snapshots ? sep + "missing snapshots" : snapshots.empty() ? "" : sep + snaps_text(snapshots)) + sep +
            (slice ? std::to_string(nu) + kSquare + sep : "") + "PS-DTFE " + std::to_string(grid) + kCube + quality_text + mode_text +
-           (plan_only ? sep + "show only" : render && slice ? sep + "+ maps" : "");
+           (plan_only ? sep + "dry run" : render && slice ? sep + "+ maps" : "");
 }
 
 }  // namespace lamina::jobs

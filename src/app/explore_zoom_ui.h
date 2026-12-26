@@ -1,8 +1,9 @@
 // The Explore tab's zoom (tests/reference/gui/explore_zoom.py ZoomMixin, reviewed: choices 31-33 of 15 Dec): the Zoom page --
 // what a rectangle dragged on the map does (Magnify the picture, or Exact cell averages: DTFE / PS-DTFE run again on
-// the region, square cells (31), as thick as the map's slab (33)), the cells across, Cancel, Back, Zoom out, the
-// progress and the state line -- the exact run's thread, the zooms kept in memory (Back, a repeated drag) and the zoom
-// on screen. The map's colours stay on the zoom (32) unless 'Stretch the colours to the zoom' is ticked.
+// the region, square cells (31), as thick as the map's slab (33)), the cells across, Evaluate and the state line, for the
+// map and the nested zoom (explore_nested_ui.cc) alike -- the exact run's thread, the steps zoomed on the map with their
+// values, the zooms kept for a second look and the zoom on screen. The map's colours stay on the zoom (32) unless
+// the Range is 'this zoom'.
 // Point values (choice 34): the loaded tessellation (explore_server_ui.h) evaluated at 2 x 2 points per pixel.
 #pragma once
 #include <QObject>
@@ -23,14 +24,14 @@
 #include <boost/json.hpp>
 
 #include "../analysis/explore_zoom.h"
+#include "view_line.h"
 
 class QButtonGroup;
-class QCheckBox;
 class QLabel;
-class QProgressBar;
 class QPushButton;
 class QRadioButton;
 class QSpinBox;
+class QLayout;
 class QTimer;
 class QVBoxLayout;
 class QWidget;
@@ -64,7 +65,6 @@ struct ZoomShot {
     std::shared_ptr<const explore::OutputSet> out;
     explore::ZoomRegion region;              // a0, a1: the region as gridded (Mpc; cells without a box)
     int64_t i0 = 0;                          // the slab's first cell along the axis (zoom_plane's centre: index - i0)
-    int depth = 1;
     int sub = 1;                             // a point zoom's points per pixel along each side (34)
     std::string thinned;                     // what a point zoom's cap took away
     bool exact = true, memo = false, mass_weighted_map = false, ps = false;
@@ -75,6 +75,21 @@ struct ZoomShot {
     std::string where() const;               // 'x 10.00–20.00, y 5.00–15.00 Mpc'
     int64_t n0() const;                      // the plane's rows (along rest[0]) and columns
     int64_t n1() const;
+    std::array<double, 4> window() const;    // zoom_window of its region
+};
+
+// a zoom's region as fractions of its slice's picture, from its top left
+std::array<double, 4> zoom_window(const explore::OutputSet& o, const std::array<int, 2>& rest, const std::array<double, 2>& a0,
+                                  const std::array<double, 2>& a1);
+// a part of the slice's picture as fractions of the picture of zoom 'z' (null: of the slice's)
+std::array<double, 4> in_picture(const std::array<double, 4>& at, const ZoomShot* z);
+
+// one step of the zoom on the map: the part of the slice it shows, and its values where it was evaluated
+struct ZoomStep {
+    int id = 0;
+    std::array<double, 4> at{0, 0, 1, 1};    // fractions of the slice's picture, from its top left
+    std::shared_ptr<ZoomShot> shot;          // its own values (none: magnified)
+    std::shared_ptr<ZoomShot> base;          // the evaluated step it magnifies (none: the slice)
 };
 
 class ZoomPanel : public QObject {
@@ -83,19 +98,42 @@ public:
     ZoomPanel(QVBoxLayout* page, QWidget* owner);
     ~ZoomPanel() override;
 
-    boost::json::object state() const;       // what is remembered: the kind, the cells per side, the stretch
+    boost::json::object state() const;       // what is remembered: the kind, the cells per side
     void restore_state(const boost::json::object& d);
     std::string kind() const;                // 'view', 'point' or 'exact'
     void set_kind(const std::string& k);
     int res() const;
-    int back_levels() const { return int(history_.size()); }
-    bool stretch() const;                    // the zoom's own colour range (else the map's: choice 32)
     // a rectangle dragged on the map or on the zoom shown: evaluate it ('view' is the caller's: the canvas magnifies),
-    // at the cells per side asked for, at least 'least_res' (a hi-res slice's own side)
+    // at the cells per side asked for, at least 'least_res' (a hi-res slice's own side). 'step' (Evaluate): the values
+    // are that step's, else a new step's
     void dragged(std::shared_ptr<const explore::OutputSet> o, const explore::ZoomRegion& z,
-                 std::optional<ZoomColours> colours, int least_res = 0);
+                 std::optional<ZoomColours> colours, int least_res = 0, int step = 0);
+    // ---- the steps: 0 the whole slice, then steps()[k - 1]
+    const std::vector<ZoomStep>& steps() const { return steps_; }
+    int at() const { return at_; }
+    ZoomStep* step() { return at_ > 0 ? &steps_[size_t(at_ - 1)] : nullptr; }         // the one shown (null: the whole slice)
+    const ZoomStep* step() const { return at_ > 0 ? &steps_[size_t(at_ - 1)] : nullptr; }
+    void add_step(const std::array<double, 4>& at, std::shared_ptr<ZoomShot> base);   // after the one shown: those after it go
+    void drop_step();                        // the one shown goes, those after it stay
+    void set_at(int k) { at_ = k; }
+    // the zoom that has just ended: evaluated on the step shown now; else back to where the map was
+    bool of_step_shown() const { return step() && before_ == step()->id; }
+    void stand_back() { at_ = place(before_); }
+    void set_steps(std::vector<ZoomStep> steps, int at) { steps_ = std::move(steps), at_ = at; }
+    void clear_steps() { steps_.clear(), at_ = 0; }
+    void stand_at(const std::array<double, 4>& at);    // on the step of this part of the slice (none has it: a new one)
+    // the output read again: the values of its files as they were are this one's, others go
+    void renew(const std::shared_ptr<const explore::OutputSet>& o);
+    void forget_values();                    // of every step and of the zooms kept: their files are others now
+    void show(std::shared_ptr<ZoomShot> shot, const std::string& text = "");         // this zoom on the map (null: the slice)
+    // a zoom in memory of this output as it is on disk now, on this slice and region (null: none): of this kind and
+    // size first, else of any
+    std::shared_ptr<const ZoomShot> find(const explore::OutputSet& o, const explore::ZoomRegion& z, bool exact) const;
+    bool holds(const explore::ZoomFields* f) const;    // the values are in held_bytes
     std::shared_ptr<const ZoomShot> shown() const { return shown_; }
+    std::shared_ptr<ZoomShot> shown_shot() const { return shown_; }
     bool running() const { return running_; }
+    std::optional<ViewLine::Run> run() const;          // what runs (or waits for its tessellation), as the line over the map says it
     void cancel();
     void load_ended();                       // the load a point zoom waited for failed or was cancelled
     // a zoom window carried from another output (explore_zoom._carry_zoom): shown on 'o' from memory (an exact zoom
@@ -105,46 +143,51 @@ public:
                std::optional<ZoomColours> colours = std::nullopt);
     bool carrying() const { return running_ && carried_; }   // the point values of a carried window are on their way
     void drop_carried();                     // ... not wanted any more: ended without a word
-    bool back();                             // one zoom level up, from memory (false: at the first level)
-    void clear(const std::string& why = ""); // the slice again: the zoom (and its history) dropped, 'why' said
-    // whose line stands there: the panel's own, the magnified picture's, or that of a window kept from another output
-    enum class Line { own, magnified, kept, kept_magnified };
+    // whose line stands there: the panel's own, or that of a window kept from another output or slice
+    enum class Line { own, kept };
     void set_state(const std::string& text, Line line = Line::own);
-    void set_view_note(const std::string& text, bool kept = false);   // the magnified picture's line ('' clears it)
     void drop_kept_line();                         // a kept window's line goes, another stays
-    void set_buttons(bool back, bool whole);       // Back, Whole slice: whether each has something to leave
-    void set_3d(bool on);                          // the 3D view in the map's place: nothing to drag on
-    void set_own_range(const std::string& why);    // why a range of the zoom's own has no effect ('': it has)
+    void set_evaluate(const std::string& why);     // why Evaluate does nothing now ('': it does)
+    void set_nested(bool on);                      // the nested zoom in the map's place: its rows, its own line
+    void add_nested(QLayout* rows, QLabel* line);  // ... which GridPanel fills
+    void set_away(const std::string& why);         // another view in the map's place: nothing to drag on ('': there is)
     void need_tessellation();                // Point values are chosen: its group opens where it does not load by itself
     std::string state_text() const;
-    QWidget* widget(const std::string& name) const;   // tests: kind_view, kind_point, kind_exact, res, stretch, ...
+    QWidget* widget(const std::string& name) const;   // tests: kind_view, kind_point, kind_exact, res, ...
     void set_server(ServerPanel* s) { server_ = s; }
-    double held_bytes() const;               // the zooms in memory: the one shown, Back's levels, those for a second look
-    // of those for a second look that are neither shown nor a level of Back, the oldest until 'bytes' are free; Back
-    // keeps its last 'levels'. Bytes freed
+    double held_bytes() const;               // the zooms in memory: the one shown, the steps', those for a second look
+    // of those for a second look that no step has, the oldest until 'bytes' are free; of the steps not shown the nearest
+    // 'levels' keep their values. Bytes freed
     double let_go(double bytes, size_t levels = SIZE_MAX);
     std::function<double()> nested_held;     // the nested zoom's squares, under the same limit
     std::function<void(double)> nested_let_go;
     void drop_point_memo();                  // a new tessellation load: point zooms of the last one go (exact ones stay)
-    std::function<void(const std::string&)> answer;   // the line under the map (point values need the tessellation)
+    // point values need the tessellation first: the line under the map has its button, 'again' evaluates them then
+    std::function<void(std::function<void()> again)> wanting;
 
     std::function<void()> changed;           // the zoom shown changed (or went): draw the map
-    std::function<void()> on_back;           // Back pressed (the canvas's view first, then a level up)
-    std::function<void()> on_out;            // Whole slice pressed
+    std::function<void()> run_changed;       // run() says something else
+    std::function<void()> changed_steps;     // a step lost its values
+    std::function<bool(const ZoomShot&)> fits;    // its region is a part of the slices on the map now (their box and axis)
+    std::function<void()> on_evaluate;       // Evaluate pressed
+    std::function<void()> on_choice;         // another kind or size
     std::function<void(const std::string&)> status;
 
 private:
-    struct Job;
-    void point(std::shared_ptr<const explore::OutputSet> o, const explore::ZoomRegion& z, int depth,
+    void point(std::shared_ptr<const explore::OutputSet> o, const explore::ZoomRegion& z, int step,
                std::optional<ZoomColours> colours);
     void begin_progress();
-    void finished(std::shared_ptr<ZoomShot> shot, const std::string& key);
+    void say_run(const std::string& text);
+    void finished(std::shared_ptr<ZoomShot> shot, const std::string& key, int step);
     void failed(const std::string& why);
     void ended_quietly();                    // a carried window's evaluation nobody wants any more has ended
     void progress(const explore::ExactStep& s);
-    void show_shot(std::shared_ptr<ZoomShot> shot);
-    void sync_rows();                        // the rows of an evaluated zoom: where one is chosen or shown
-    void say_level();
+    void show_shot(std::shared_ptr<ZoomShot> shot, int step);
+    int place(int id) const;                 // of the step with this id: its place in at() (0: none has it)
+    void sync_rows();                        // the rows of an evaluated zoom: where one is chosen
+    void say_shown();
+    void chosen();                           // another kind or size
+    void drop_farthest();                    // the values of the step farthest from the one shown
     void end_progress();
     std::shared_ptr<ZoomShot> memo_get(const std::string& key);
     void memo_put(const std::string& key, std::shared_ptr<ZoomShot> shot);
@@ -155,17 +198,25 @@ private:
     QRadioButton *view_ = nullptr, *point_ = nullptr, *exact_ = nullptr;
     QButtonGroup* kinds_ = nullptr;
     QSpinBox* res_ = nullptr;
-    QCheckBox* stretch_ = nullptr;
-    QPushButton *cancel_ = nullptr, *back_ = nullptr, *out_ = nullptr;
-    bool can_back_ = false, can_out_ = false, in_3d_ = false;
-    std::string no_stretch_;
-    QProgressBar* bar_ = nullptr;
-    QLabel *time_ = nullptr, *state_ = nullptr;
+    QPushButton* evaluate_ = nullptr;
+    bool nested_ = false;
+    std::string away_;
+    std::string no_evaluate_;
+    QLabel* state_ = nullptr;
+    QWidget* nested_rows_ = nullptr;
+    QLabel* nested_line_ = nullptr;
     QTimer* tick_ = nullptr;
+    std::string run_text_;
+    std::optional<double> run_about_;        // the seconds it was expected to take
+    int run_done_ = 0, run_total_ = 0;
+    bool cancelling_ = false;
 
     Line line_ = Line::own;
     std::shared_ptr<ZoomShot> shown_;
-    std::vector<std::shared_ptr<ZoomShot>> history_;     // Back returns through these
+    std::vector<ZoomStep> steps_;
+    int at_ = 0, ids_ = 0;
+    int from_ = 0, before_ = 0;              // the step shown (its id): as the rectangle was dragged; as its zoom ended
+    std::shared_ptr<const explore::OutputSet> read_;      // the output shown as last read (renew)
     std::list<std::pair<std::string, std::shared_ptr<ZoomShot>>> memo_;   // most recent first
     std::shared_ptr<explore::ExactRun> run_;
     ServerPanel* server_ = nullptr;
@@ -173,6 +224,8 @@ private:
     bool carried_ = false, dropped_ = false; // the point zoom going is a carried window's; it is dropped
     std::function<void()> next_;             // a rectangle dragged meanwhile: evaluated once that one has ended
     bool load_waiting_ = false;              // a point zoom waits for the tessellation's load
+    int asked_ = 0;                          // the zooms asked for so far: only the last one waits
+    bool asking_ = false;                    // the question before a long run is open
     std::shared_ptr<std::atomic<bool>> point_stop_;     // the point zoom going: its cancel flag
     std::thread thread_;
     bool running_ = false;

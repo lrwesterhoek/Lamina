@@ -5,8 +5,9 @@ as maps and in 3D. The tabs on the left follow that order. One run writes an *ou
 
 ## Data
 
-Choose the *Data folder* (*Settings…*) and a *Simulation*, tick snapshots, and tick what to *Get*: *Particles*,
-*Group catalogues*, *Merger trees*, *Initial conditions*. *Run* downloads what is missing and merges the parts.
+Choose the *Data folder* (*Settings…*) and a *Simulation* (those on the disk stand first), tick snapshots, and tick what
+to *Get*: *Particles*, *Group catalogues*, *Merger trees*, *Initial conditions*. PS-DTFE needs the initial conditions:
+they are ticked where they are missing. *Run* downloads what is missing and merges the parts.
 TNG downloads need an API key ([Settings](#settings)). *Delete the chunks after the merge* saves disk space; the merged
 files keep no gas, stars or double-precision positions.
 
@@ -14,15 +15,17 @@ files keep no gas, stars or double-precision positions.
 
 ## Grids
 
-1. *Input*: a *Simulation* and its snapshots (*Not yet run* ticks those without this output), or your
-   [*Own file*](#own-file).
-2. *Start from a preset*, or keep the settings you had. *Save as preset…* keeps yours.
-3. *Estimator and quality*: the estimator, *Quality*, *Grid* (cells per side) and *Machine use*.
+1. *Input*: a *Simulation* and its snapshots, or your [*Own file*](#own-file). The list shows the size of the grids that
+   are there (64³), grey when they are as large as *Grid* asks. *Not yet run* ticks the snapshots without this output.
+2. *Start from a preset*, or keep the settings you had. *Save as preset…* keeps all of yours except the input,
+   the folders, *Output prefix*, *Make everything again* and the memory settings.
+3. *Estimator and quality*: the estimator, the *Output* and its *Output prefix* (the files' name), *Quality*, *Grid*
+   (cells per side) and *Machine use*.
 4. *Fields*: only the ticked ones are written.
 5. *Run*, or *Add to queue*.
 
 *PS-DTFE (phase space)* follows the dark matter sheet from the initial positions: it also gives the number of streams,
-the caustics and the velocity dispersion of the streams. *Standard DTFE* needs the snapshot alone.
+the *Caustics* and the velocity dispersion of the streams. *Standard DTFE* needs the snapshot alone.
 
 *Exact* gives each cell the average of the field over the cell. *Sampled* estimates it from points in the cell
 (*Samples per cell axis*) and has noise where there are few points.
@@ -37,15 +40,17 @@ place of the Exact ones unless you give them another *Output prefix*
 it was. Explore shows it under *Hi-res slice*.
 
 *Hi-res slice* adds one sharp slice to a PS-DTFE run. Choose a slice that is there, or *New slice* and its pixels,
-normal axis, position and slab. A slab of one plane is a cross-section; 16 or more give a smooth projection.
+normal axis, position and slab. *From Explore* fills in the axis, position, thickness and window of the map that Explore
+shows. A slab of one plane is a cross-section; 16 or more give a smooth projection.
 *Velocity gradient* adds the divergence, shear and vorticity. *Then draw the maps* draws the *Hi-res slice maps* of
-the Plots tab.
+the Plots tab, *Map options…* opens their settings.
 
 *More simulations* runs the same settings for the ticked simulations, from the top down. Drag them into another order.
+*Run* there chooses between *the ticked snapshots* and *each one's own missing snapshots*, also those out of date.
 
-*More* has the output's name, *Start over*, *Show only, run nothing*, *Keep a tessellation for zooms*, the fast-read
-copies, the extra [mean-field grids](output-files.md#mean-field-grids), the precision and the memory. *Start over* and
-*Show only* hold for one job.
+*More* has *Make everything again*, *Keep a tessellation for zooms*, the fast-read copies, the extra
+[mean-field grids](output-files.md#mean-field-grids), the precision and the memory. *Make everything again* holds for
+one job: it makes finished grids again and drops the progress of a stopped run.
 
 ### Own file
 
@@ -63,39 +68,47 @@ limits the grid to a part of the box. [running.md](running.md) describes the fil
 
 ## Plots
 
-Tick sets under *Maps*, *Voids*, *Halos* and *Statistics*. A grey set lacks data; its tooltip says which.
-The *Smoothing* holds for all ticked sets. Maps that are up to date are skipped, unless *Redraw all* is ticked. The
-figures go to the Figures folder and show in the *Figures* tab.
+Tick sets under *Maps*, *Voids*, *Halos* and *Statistics*; a click on such a heading folds it. A grey set lacks data, and
+says which: it can be ticked, for instance to queue the figures after the grids they are drawn from. The options of the
+chosen set stand under the list. *Shared options* hold for all ticked sets: the *Output prefix* of the grids to draw, from
+the menu or typed, and the *Smoothing*, one length for the maps and one for the voids. Maps that are up to date are
+skipped, unless *Redraw all* is ticked. The figures go to the Figures folder and show in the *Figures* tab.
 
 ## Explore
 
 Choose the *Simulation*, *Redshift* and *Output*. *All runs…* lists every output, and *Open grid file…* in the … menu
-opens grids from elsewhere.
+opens grids from elsewhere. New outputs are listed when their job ends; the map stays. The buttons over the picture show the
+*Map*, a *Nested zoom*, the *Figure grid* or *3D*.
 
-Under *Field and slice* you choose the field, the slice axis, the slice and its thickness. A thick slice shows the
-mean along the axis, for velocities weighted by mass; flags and classes show one plane only. *Hi-res slice* shows a slice
-or stack that was made as one.
+Under *Field and slice* you choose the field, the slice axis, the slice, by its place in Mpc or its cell, and its
+thickness. A thick slice shows the mean along the axis, for velocities weighted by mass; flags and classes show one plane
+only. On another grid the slice stays as thick in Mpc, to whole cells. *Hi-res slice* shows a slice or stack that was made
+as one; of a slab the *mean of the slab* or its *central plane*.
 *Make column copy* and *Make fast-read copies* appear where slices of a large grid load slowly.
 
-*Save image…* saves the map as you see it; *Save options…* sets the look. A map with voids also gets a table of them.
+*Save image…* saves the map as you see it; *Save options…* sets the look. *Margins*: *None* leaves the map alone, as wide
+as you type. A map with voids also gets a table of them.
 
-### Map
+### Display
 
-Colours, the range (*whole cube*, *this slice* or *fixed*) and the *Smoothing*, a Gaussian σ in Mpc. *3D* smooths the
-cube before the slice is taken, otherwise the slice is smoothed. Classes are not smoothed, nor is a box with unequal
-sides. Colours, logarithm and fixed range are kept for each field.
+Colours, the range (*whole cube*, *this slice*, *this zoom* on a zoomed map, or *fixed*) and the *Smoothing*, a Gaussian
+σ in Mpc: *in 2D* of the slice, *in 3D* of the cube before the slice is taken. Classes are not smoothed, nor is a box with
+unequal sides. Colours, logarithm and fixed range are kept for each field.
 
 *PS derivatives* chooses between ∇⟨v⟩, the gradient of the mean velocity, and ⟨∇v⟩, the mean of the streams' own gradients
 ([more](output-files.md#mean-field-grids)).
 
 ### Overlays
 
-**Voids** are the minima of the density at the voids' own smoothing. Click one for its details.
+**Voids** are the minima of the density at the voids' own smoothing. Click one for its details. Under the map, *Go to its
+centre* shows the slice through it and *Close up* also magnifies the map around it.
 
 - **R_v** is the first radius where the mean density on a sphere around the minimum is back at the cosmic mean.
 - **The δ = −0.8 radius** is where the mean density inside the sphere rises through a fifth of the cosmic mean.
 - **The ellipsoid** has its shape from the curvature of the density at the minimum. It ends where a curve of that shape
   has risen to half the minimum's depth.
+- **R_eff** is the radius of the sphere with the ellipsoid's volume.
+- **Dotted circles** on a map of the streams: the largest ball in each single-stream region.
 
 **Critical points** are the minima, saddles and maxima of the smoothed field.
 
@@ -110,16 +123,21 @@ sides. Colours, logarithm and fixed range are kept for each field.
 - **Streamlines** follow the velocity in the slice at this snapshot.
 - **Path lines** follow the matter of this slice to or from another redshift.
 - **Streaklines** join the matter that left the same points at different times.
-- **Particle paths** are those of the simulation's own particles.
+- **Particle paths** are those of the simulation's own particles, taken within half a cell of the slice.
 
 *Flow colour* is white, or shows the velocity across the slice or the distance from it, the speed, the direction or the
 redshift. *Flow spread* draws more lines where there is more matter (*by mass*), or as many everywhere (*uniform*).
 
+**Arrows** are those of the vector field shown, over any other field those of the velocity.
+
 ### Compare
 
 *Compare with* shows the difference or the ratio with another output of the same box. Outputs that hold different derivatives
-of the velocity are compared in ∇⟨v⟩; where one has no ∇⟨v⟩, the title says which each side is. *Figure grid* shows many
-fields, redshifts or outputs side by side. With *Nested zoom* each panel shows a square of the one before.
+of the velocity are compared in ∇⟨v⟩; where one has no ∇⟨v⟩, the title says which each side is.
+
+The panels of the *Figure grid* show fields, redshifts or outputs side by side, each the part of the slice the map was
+zoomed to. Another field, redshift or output chosen above goes to the panels that showed the map's last one. *Colour range*
+gives panels of one field and component the same colours (*per field*) or each its own (*per panel*).
 
 ### Zoom
 
@@ -129,17 +147,25 @@ Draw a rectangle on the map. The kind of zoom says what fills it:
 - **Point values** computes the fields at the pixels, from the tessellation.
 - **Exact cell averages** runs the program again on the rectangle, with *per side* cells.
 
-*Back* goes one step back, *Whole slice* leaves the zoom. On another slice, point values are computed again and an
-exact zoom is only magnified. A click on the map shows the streams at that point.
+*Evaluate* computes the part of the map on screen. The steps over the map lead back to a zoom, with its values, until you
+zoom elsewhere. On another slice, point values are computed again and an exact zoom is only magnified. A click on the
+map shows the streams at that point.
 
-Point values and streams need the snapshot's *Tessellation*. A small one is made at once; a large one is built once
-and kept in the Tessellation folder. *Keep a tessellation for zooms* on the Grids tab builds it with the run. For an
-output of curved cells, point values and streams come from Delaunay cells.
+In a *Nested zoom* each panel shows a square of the one before: at first the parts you zoomed on the map. Draw a square on
+a panel to move it; *Evaluate* computes all of them.
+
+Point values and streams need the snapshot's *Tessellation*. A small one is made at once; a large one is built once, with
+the button here or under the map, and kept in the Tessellation folder. *Keep a tessellation for zooms* on the Grids tab
+builds it with the run. For an output of curved cells, point values and streams come from Delaunay cells.
 
 ### 3D
 
-*Show in 3D* draws the box as a *volume* or as *planes*. *Opacity*, *Range* and *Shading* set the look, *Detail* the
+The box is drawn as a *volume* or as *planes*. *Opacity*, *Range* and *Shading* set the look, *Detail* the
 number of cells. Choose a *Void* for a *Close up*.
+
+Below the low end of the *Range* the volume is transparent. Type its ends to give two redshifts the same: a number may lie
+outside the values there are, the slider then stays at its end. The grey line gives the share of the volume above the
+low end, and how many grid cells each cell of the volume averages. A saved picture names the simulation and the redshift.
 
 A *Preset* shows one thing instead of the map's field. A grey one says what it lacks.
 
@@ -155,23 +181,32 @@ A *Preset* shows one thing instead of the map's field. A grey one says what it l
 
 ## Run panel and queue
 
-The *Checks* say what keeps a run from starting and whether it fits in the memory. The line below them gives the disk
-space it takes and the time it may need. *Check memory* reads the snapshot for a better estimate.
+The *Checks* say what keeps a run from starting and whether it fits in the memory. A link in a check opens the place
+where you solve it, and starts nothing. The line below them gives the disk space it takes and the time it may need.
+*Check memory* reads the snapshot for a better estimate; *Stop* ends it.
+
+After a job that made grids or got data, a green box leads on: *Open in Explore* or *Use on the Grids tab*. When a job
+fails, a red box says why. It stays until you close it.
 
 *Add to queue* starts the job at once when nothing runs, otherwise after the other jobs. In the *Queue* tab you order,
 pause and repeat jobs. After a restart of the app, a queue that waited goes on with *Resume queue*. A job keeps the
 settings and folders it was made with.
 
-*View* > *Show commands* shows what a run will do; *File* > *Export commands…* saves it as a script or a job for a
-[cluster](cluster.md#jobs-from-the-app).
+*Run* > *Dry run* writes in the *Log* what a job of the Grids tab would do, and makes nothing.
+*View* > *Show commands* shows what a run will do, *Edit* > *Copy commands* copies it, and *File* > *Export commands…*
+saves it as a script or a job for a [cluster](cluster.md#jobs-from-the-app).
 
-- *Log*: what the run says.
-- *Figures*: the last run's figures, or all. *Export…* copies the selected ones to a folder, as PNG, PDF or both.
+- *Log*: what the run says, in short. *Next problem* goes to the next warning or error. *Open log* opens the whole log,
+  kept beside the grids.
+- *Figures*: the last run's figures, or all; during a run, those it has drawn so far. *Export…* copies the selected ones
+  to a folder, as PNG, PDF or both.
 - *Running now*: all runs on this computer, also those started outside the app.
 
 ## Runs
 
-The *Runs* tab lists every output with its settings, time, memory and size. A double click opens it in Explore.
+The *Runs* tab lists every output with its settings, time, memory and size. A double click or Enter opens it in Explore.
+*then failed* marks an output whose later run failed: the grids are still those of the run before, unless its tooltip
+says otherwise.
 *Load settings* fills the Grids tab with its settings; *Make missing files…* writes what an older output lacks.
 
 ## Settings
@@ -193,8 +228,8 @@ one that stopped.
 - *New simulation…*: a *Twin of a TNG box* (the same box from its own seed, started on a lattice), a *1 Gpc box*, or a
   *Box set* of many boxes with different seeds. *Particle mesh* is the faster code; *Tree* resolves the halos.
 - *Zoom in on a cluster…*: *Find clusters* in a finished simulation, choose one, and run it again with more particles.
-- *Quijote box…*: choose a set, a box and its snapshots, and download them with *Open on Globus*. *Run* then sets them up
-  as a simulation. See [quijote.md](quijote.md).
+- *Quijote box…*: choose a set, a box and its snapshots, and download them with *Open on Globus*. *Memory* says what
+  PS-DTFE needs for such a box. *Run* then sets them up as a simulation. See [quijote.md](quijote.md).
 
 *Use on the Grids tab* fills the Grids tab for the finished simulation.
 
@@ -205,22 +240,24 @@ On a Mac, Ctrl is Cmd.
 | On the map | |
 |---|---|
 | Drag | Draw a rectangle to zoom |
-| Click | The streams at the point, or a void's details |
-| Wheel or pinch | Magnify |
+| Click | The streams at the point, and the void around it |
+| Wheel, pinch or Ctrl+scroll | Magnify |
 | Middle-button drag, or two-finger scroll | Move the magnified map |
-| Double click | Back to the whole map |
+| Double click | One step back |
 | Left, Right | Previous and next slice (with Shift: ten slices) |
 | Up, Down | Previous and next field |
 | Ctrl+=, Ctrl+- | Zoom in and out |
 | Ctrl+Shift+O | Whole slice |
-| Ctrl+G | Figure grid |
+| Ctrl+[, Ctrl+] | One zoom step back and forward |
+| Ctrl+1 to Ctrl+4 | Map, nested zoom, figure grid, 3D |
+| Ctrl+G | Figure grid, and back to the map |
 | Ctrl+S | Save image… |
 
 | In 3D | |
 |---|---|
 | Drag | Turn |
-| Right-button, middle-button or Shift drag | Move |
-| Scroll | Zoom |
+| Two-finger scroll, or right-button, middle-button or Shift drag | Move |
+| Wheel, pinch or Ctrl+scroll | Zoom |
 | Click, double click | Choose a void, go to it |
 
 | Everywhere | |

@@ -56,7 +56,7 @@
  "pipeline: checks": [
   "error: No data folder: choose one in Settings   (44x)",
   "error: Slab: 1 to 256 planes   (14x)",
-  "error: Plane window: u1 above u0, v1 above v0, none negative   (13x)",
+  "error: Plane window: x1 above x0, y1 above y0, none negative   (12x)",
   "error: Run Check memory first: no size yet for TNG100-3-Dark   (12x)",
   "hint: Tick the simulations to run   (73x)",
   "error: nosuch is not in the data folder: get it on the Data tab   (67x)",
@@ -78,13 +78,15 @@
   "warning: Device: ignored (this build has no GPU)   (7x)",
   "error: Position: a number in Mpc   (9x)",
   "warning: Memory budget 24 GB is over the 6.0 GB of this computer   (2x)",
-  "error: Cusps need caustics: tick them too   (5x)",
+  "error: Cusps need caustics: choose them under Caustics   (5x)",
   "info: Sampled: some fold cells get no caustic class   (16x)",
   "warning: Velocity derivatives: ignored (needs Exact)   (1x)",
   "warning: Replaces the slice of TNG100-3-Dark: all its snapshots run again   (8x)",
-  "error: Plane window: four numbers, u0 u1 v0 v1   (5x)",
+  "error: Plane window: four numbers, y0 y1 z0 z1   (2x)",
   "error: Slab: give a thickness   (4x)",
-  "error: Plane window: 'a' is not a number   (2x)"
+  "error: Plane window: 'a' is not a number   (2x)",
+  "error: Plane window: four numbers, x0 x1 y0 y1   (3x)",
+  "error: Plane window: y1 above y0, z1 above z0, none negative   (1x)"
  ],
  "pipeline: steps": [
   "TNG100-3-Dark, TNG50-3-Dark: slice of 4096² and grids   (204x)",
@@ -95,11 +97,11 @@
  ],
  "pipeline: queue lines": [
   "Grids and hi-res slice · TNG100-3-Dark, TNG50-3-Dark · 4096² · PS-DTFE 256³, Sampled · + maps",
-  "Grids and hi-res slice · TNG100-3-Dark · 8192² · PS-DTFE 256³, Exact, gentle · show only",
+  "Grids and hi-res slice · TNG100-3-Dark · 8192² · PS-DTFE 256³, Exact, gentle · dry run",
   "Grids and hi-res slice ·  · 128² · PS-DTFE 2048³, Exact · + maps",
   "Grids and hi-res slice · nosuch, empty-sim · 128² · PS-DTFE 256³, Sampled, gentle · + maps",
   "Grids and hi-res slice · TNG50-3-Dark, TNG100-3-Dark, flatsim · 8192² · PS-DTFE 512³, Exact, performance · + maps",
-  "Grids and hi-res slice · flatsim, TNG50-3-Dark, nosuch · 4096² · PS-DTFE 512³, Sampled, performance · show only"
+  "Grids and hi-res slice · flatsim, TNG50-3-Dark, nosuch · 4096² · PS-DTFE 512³, Sampled, performance · dry run"
  ],
  "pipeline: what the exported script says": [
   "# exported by Lamina on 2026-01-02 03:04: 3 commands, run in order from the repository root   (132x)",

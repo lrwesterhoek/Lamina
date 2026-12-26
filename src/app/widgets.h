@@ -1,6 +1,6 @@
 // The app's own small widgets and widget helpers, as the launcher's (tests/reference/gui/app_widgets.py): the run tabs' choice
 // rows, folding groups, grey notes, the tick-box delegate and the form helpers. No moc: a widget's "signal" is a list
-// of callbacks (on_changed, on_opened, on_clicked).
+// of callbacks (on_changed, on_opened).
 #pragma once
 #include <functional>
 #include <map>
@@ -39,6 +39,9 @@ void emit_all(const Callbacks& cbs);
 
 inline constexpr int kGap = 2, kGroupMargin = 4, kIndent = 24, kSectionGap = 12, kWideComboPx = 300;
 inline constexpr const char* kOpenKey = "open_sections";
+// a section's state among those the settings keep, by its key; without settings: dflt
+bool section_open(QSettings* settings, const std::string& key, bool dflt);
+void keep_section(QSettings* settings, const std::string& key, bool open);
 inline const int kGridPresets[] = {512, 1024, 2048, 4096};
 
 QString qs(const std::string& s);
@@ -97,7 +100,8 @@ public:
     std::string value() const;
     void set_value(const std::string& key);
     QRadioButton* button(const std::string& key) const;
-    void offer(const std::string& key, bool on);      // a choice of some jobs only: hidden for the others, which fall back to the first
+    // a choice of some jobs only: hidden for the others, which fall back to the first, or to 'instead' until it is back
+    void offer(const std::string& key, bool on, const std::string& instead = "");
     const std::vector<QRadioButton*>& radios() const { return radios_; }
     Callbacks on_changed;
 
@@ -105,20 +109,19 @@ private:
     QButtonGroup* group_;
     std::vector<QRadioButton*> radios_;
     std::vector<std::string> keys_;
+    std::string withdrawn_;            // the choice that 'instead' stands for
 };
 
 // A one-line label that never widens its form: its text cut with '…' at the width it is given (the whole text its
-// tooltip); a click is on_clicked.
+// tooltip).
 class ElidedLabel : public QLabel {
 public:
     explicit ElidedLabel(const QString& text = QString(), Qt::TextElideMode where = Qt::ElideRight);
     void set_full_text(const QString& text);
     const QString& full_text() const { return full_; }
-    Callbacks on_clicked;
 
 protected:
     void resizeEvent(QResizeEvent* e) override;
-    void mousePressEvent(QMouseEvent* e) override;
 
 private:
     void elide();
@@ -126,7 +129,8 @@ private:
     Qt::TextElideMode where_;
 };
 
-// A group that folds to one line: its title, an arrow and a summary of what it holds.
+// A group that folds to one line: an arrow, its title and a summary of what it holds; a click anywhere on that line opens it.
+// The frame is that of its body: none while it is folded.
 class Collapsible : public QGroupBox {
 public:
     Collapsible(const QString& title, const std::string& key, QSettings* settings,
@@ -139,9 +143,16 @@ public:
     QWidget* body() const { return body_; }
     QToolButton* arrow() const { return arrow_; }
     std::vector<std::function<void(bool)>> on_opened;
+    QSize minimumSizeHint() const override { return QWidget::minimumSizeHint(); }
+
+protected:
+    // (a group box that draws no frame and keeps no room for its title)
+    void paintEvent(QPaintEvent*) override {}
+    void resizeEvent(QResizeEvent* e) override { QWidget::resizeEvent(e); }
+    void changeEvent(QEvent* e) override { QWidget::changeEvent(e); }
+    void mousePressEvent(QMouseEvent* e) override;
 
 private:
-    bool remembered(bool dflt) const;
     void show_body(bool on);
     void toggled(bool on);
     std::string key_;
@@ -192,6 +203,9 @@ class CheckDelegate : public QStyledItemDelegate {
 public:
     using QStyledItemDelegate::QStyledItemDelegate;
     void paint(QPainter* painter, const QStyleOptionViewItem& option, const QModelIndex& index) const override;
+
+protected:
+    void initStyleOption(QStyleOptionViewItem* option, const QModelIndex& index) const override;
 };
 
 // a stack of pages as big as the page shown: the others hidden in a column (a QStackedWidget is as big as its biggest

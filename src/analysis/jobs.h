@@ -3,6 +3,7 @@
 // knobs pinned). The Qt app's run tabs build on these. The launcher's Python (tests/reference/gui/runspec.py) does the same
 // until the Qt app replaces it; tests/py_lamina_jobs_test.py holds the two to the same answers.
 #pragma once
+#include <algorithm>
 #include <cstdint>
 #include <functional>
 #include <map>
@@ -36,7 +37,7 @@ inline const char* const kRunModes[] = {"gentle", "balanced", "performance"};
 inline const char* const kAdvancedKeys[] = {"gpu", "nsub", "smooth_sites", "face_gradient", "partition", "max_concurrent",
                                             "mem_budget_gb", "parallel_triangulation", "ordered_merge", "precision"};
 inline constexpr const char* kDeviceMixed = "mixed";
-inline constexpr const char* kAutomatic = "Automatic";
+inline constexpr const char* kAutomatic = "automatic";
 extern const std::vector<std::string> kDefaultFields;          // both drivers' FIELDS default
 extern const std::vector<std::string> kDtfeAllowedFields;      // what the standard binary computes
 extern const std::vector<std::string> kStackDefaultFields;
@@ -98,6 +99,7 @@ struct Step {
     std::vector<std::string> argv;
     Env env;
     std::string tee, after;
+    bool splits_log() const;        // the program itself writes the log of 'tee': all of it there, its short form on the screen
     std::string line() const;
     json::object to_json() const;
 };
@@ -332,7 +334,8 @@ std::vector<std::string> words(const std::string& text);   // a typed list: comm
 Env plot_env(const std::string& data_root, const std::string& sim);
 // [u0, u1, v0, v1] from a 'u0 u1 v0 v1' window (Mpc); nullopt when blank; std::invalid_argument (Python's message)
 // when malformed
-std::optional<std::vector<double>> window_values(const std::string& text);
+std::string slice_axes(const std::string& axis);       // the axes of a slice's picture, the horizontal one first: "xy", "yz", "zx"
+std::optional<std::vector<double>> window_values(const std::string& text, const std::string& axis = "z");
 // does an image plane's sidecar ('lamina plane''s .json) describe this geometry (dtfelib.io.plane_geometry_matches)
 bool plane_geometry_matches(const json::value& side, std::optional<double> center, int64_t planes, double thickness,
                             int64_t supersample, const std::optional<std::vector<double>>& window);
@@ -359,7 +362,7 @@ public:
     std::vector<int64_t> adaptive_sizes() const;
     std::optional<int64_t> planned_nu(const std::string& sim, int64_t snap) const;
     bool planned() const;                 // adaptive, with a plan made for these settings
-    std::optional<std::vector<double>> window() const { return window_values(window_); }
+    std::optional<std::vector<double>> window() const { return window_values(window_, axis); }
     int64_t plane_points(int64_t nu = 0) const;
     std::optional<bool> plane_matches(const std::string& sim, int64_t nu = 0) const;   // nullopt: malformed
     Step check_step(const std::string& sim, const std::vector<int64_t>& snaps, int64_t nu) const;
@@ -377,6 +380,7 @@ public:
     std::string data_root;
     std::vector<std::string> sims;
     std::vector<int64_t> snapshots;       // of each simulation, those of them that it has; empty: all it has
+    bool own_snapshots = false;           // chosen so: each simulation's own missing ones ('snapshots' is empty)
     bool slice = true;                    // false: the grids alone
     int64_t nu = 8192;
     std::string axis = "z", center;
@@ -517,6 +521,7 @@ CustomSpec demo_spec(const std::string& output_dir = "");
 // ---- the Data job: download_snapshots.sh (snapshots, group catalogues, merger trees, initial conditions), then
 // 'lamina merge' (h-free combined files); only what is not merged yet
 inline constexpr int64_t kRawBytesPerParticle = 64, kMergedBytesPerParticle = 52;
+inline constexpr int64_t kIcsBytesPerParticle = 32;     // the initial conditions, and their converted copy again as much
 std::string api_key_file();                       // ~/.tng_api_key
 
 // ---- the first-run setup (setup_wizard.py; jobs_setup.cc)
@@ -601,7 +606,10 @@ struct FigureOpt {
     json::value dflt;
     std::vector<std::string> choices;             // the script's values
     std::map<std::string, std::string> names;     // a choice's name in the app, where it is not the value itself
+    std::map<std::string, std::string> tips;      // ... and its one-line explanation (a bool with names is a choice of two)
     std::string help;
+    std::string zero;                 // the word its box shows for 0
+    bool outputs = false;             // a text: one of the output prefixes there are
     std::vector<double> limits;       // a float's (min, max, decimals), an int's (min, max)
     std::string row;
     bool more = false;                // under More
@@ -637,7 +645,29 @@ const FigureTable& figure_table();
 std::vector<std::string> slice_map_args(const json::object& options);
 bool has_outputs(const std::string& snapdir, const std::string& prefix, const std::string& estimator);
 bool has_grids(const std::string& snapdir, const std::string& method, const std::string& prefix);
+// the output of a kind that a snapshot's folder holds (jobs_up_to_date.cc)
+struct OnDisk {
+    bool there = false;               // (a slice stack: with every slice)
+    int64_t side = 0;                 // its cells per side, the largest where there are several; 0: cannot be told
+    bool old = false;                 // the snapshot file has changed since
+    std::string text;                 // "512³", "512³, out of date", "512³ stack", "40 of 512 slices"; '' for none
+};
+OnDisk grids_on_disk(const std::string& snapdir, const std::string& prefix, const std::string& estimator);
+OnDisk plot_grids_on_disk(const std::string& snapdir, const std::string& method, const std::string& prefix);    // has_grids
+OnDisk stack_on_disk(const std::string& snapdir, const std::string& method, int64_t grid);     // (that size's first)
 std::vector<std::string> plane_sidecars(const std::string& sim_path);
+// a list option of which nothing is ticked ('' is all of it, as in every job saved before)
+inline constexpr const char* kNoneTicked = "none";
+// the output prefixes a simulation's PS-DTFE grids have besides the usual one
+std::vector<std::string> output_prefixes(const std::string& sim_path);
+// what a job that runs or waits will put on the disk
+struct Coming {
+    std::string sim_path;
+    std::vector<int64_t> snapshots;   // empty: any
+    std::set<std::string> what;       // (FigureSet::needs' words)
+    std::string method, prefix;       // of grids, sample points and caustics: ps | dtfe, and their output prefix
+    bool has(int64_t snap) const { return snapshots.empty() || std::count(snapshots.begin(), snapshots.end(), snap) > 0; }
+};
 
 // ---- what is on disk for the run tabs (jobs_find.cc)
 std::vector<std::string> simulations(const std::string& root);    // with merged snapshots under the data root
@@ -674,9 +704,14 @@ public:
     json::value opt(const std::string& set_key, const std::string& key) const;
     bool holds(const std::string& set_key, const FigureWhen& when) const;
     bool uses(const std::string& what) const;                            // a ticked set does (none ticked: yes)
+    bool smooths(bool maps) const;                                       // ... of maps, or of voids, by the shared length
     // what a figure set needs that no snapshot of the simulation has, in at most eight words ('' nothing)
     std::string cannot(const FigureSet& fs, const std::set<std::string>& there) const;
+    // a list option the job takes into account with nothing ticked
+    bool none_ticked(const std::string& set_key, const FigureOpt& o) const;
+    std::string about(const FigureSet& fs) const;                        // the set's sentence, with the values it names
     std::set<std::string> on_disk() const;                               // (FigureSet::needs' words)
+    bool grids_coming() const;                                           // for a ticked snapshot, by a job of 'coming'
     std::set<std::string> map_fields() const;                            // the fields the ticked snapshots' grids hold, as 'Field maps' names them
     // an older job in the terms of the Plots tab: its cells of smoothing as Mpc (cell: of the grids on disk, cell_512: of
     // the 512 cells its void figures meant; 0: not known), a set's own smoothing and statistics as the tab's, its
@@ -695,15 +730,18 @@ public:
     std::vector<std::string> sets = {"fields"};
     std::string method = "auto", prefix;
     double smooth = 0.0;              // an older job's, in cells
-    double smooth_mpc = 0.0;          // 0: automatic (maps none, voids 10 cells of a 512^3 grid)
+    double smooth_mpc = 0.0;          // the voids'; 0: automatic (10 cells of a 512^3 grid)
+    double smooth_maps_mpc = 0.0;     // the maps' (0: none); a job saved without it: smooth_mpc
     int64_t n_boot = 200, min_count = 0, seed = 0;      // min_count 0: each set's own
     bool redraw = false;              // maps that are up to date too
     json::value options = json::object();
     std::string figures_root_;
+    std::vector<Coming> coming;       // (not saved: no warning for what these will have made)
 
 private:
     bool own(const std::string& set_key, const std::string& key) const;   // the job has a value of its own for the option
     bool met(const std::string& need, std::optional<int64_t> snap) const;
+    bool will(const std::string& need, std::optional<int64_t> snap) const;      // met, or 'coming'
     Env figure_env(const std::string& of_sim) const;
     void needs_problems(Problems& out) const;
     void choice_problems(Problems& out) const;

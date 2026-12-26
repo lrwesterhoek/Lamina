@@ -23,6 +23,7 @@
  "a saved map: its slice, its overlays in the title and the arrows' key": [
   "x = 18.59 Mpc",
   "arrows",
+  "velocity arrows",
   "velocity: # km/s",
   "vorticity: # km/s/Mpc"
  ],

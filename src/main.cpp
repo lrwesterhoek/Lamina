@@ -94,6 +94,9 @@ try
     static char stderrBuffer[1 << 16];
     std::setvbuf( stderr, stderrBuffer, _IOLBF, sizeof stderrBuffer );
 #endif
+    // both logs in one stream: a buffer larger than any message, so that a line of stderr never lands between its marks
+    static char stdoutBuffer[1 << 16];
+    if ( Env::splitLog() ) std::setvbuf( stdout, stdoutBuffer, _IOFBF, sizeof stdoutBuffer );
 
     // '--version': the build stamp only (checked before option parsing, which needs an input file)
     for (int i = 1; i < argc; ++i)
@@ -380,7 +383,7 @@ try
     {
         double const wallSec = std::chrono::duration<double>( std::chrono::steady_clock::now() - wallStart ).count();
         MESSAGE::Message( MESSAGE::brief( userOptions.verboseLevel ) ) << MESSAGE::banner("SUMMARY");
-        bool const all = userOptions.verboseLevel >= 2;
+        MESSAGE::Message whole( userOptions.verboseLevel ), shorter( MESSAGE::shortOnly( userOptions.verboseLevel ) );
         if ( std::string const files = outputStageWritten( userOptions.outputFilename ); not files.empty() )
             std::cout << MESSAGE::cYellowD() << "   files written     : " << MESSAGE::cReset() << files << "\n";
         std::cout << MESSAGE::cYellowD() << "   engine            : " << MESSAGE::cReset() << engineNote::engine() << "\n"
@@ -398,17 +401,19 @@ try
 #endif
             // (the short log names the auto-tuner's figure here, the whole one in the line of its own below)
             char planned[48] = "";
-            if ( not all and runProgressPredicted() > 0. )
+            if ( runProgressPredicted() > 0. )
                 std::snprintf( planned, sizeof planned, ", %.2f GB planned", runProgressPredicted()/gb::kMemory );
             std::cout << MESSAGE::cYellowD() << "   peak memory (RSS) : " << MESSAGE::cReset()
-                      << MESSAGE::cMagenta() << std::setprecision(4) << peakGB << " GB" << MESSAGE::cReset() << planned << "\n" << std::flush;
+                      << MESSAGE::cMagenta() << std::setprecision(4) << peakGB << " GB" << MESSAGE::cReset();
+            shorter << planned;
+            std::cout << "\n" << std::flush;
         }
         // the auto-tuner's predicted peak against the measured one: a model that drifts low shows up in every runlog
         // instead of only when someone reads two logs side by side (run_progress.h)
         double const predicted = runProgressPredicted();
         double maxRss = -1.;
         double const measured = runProgressPeak( &maxRss );
-        if ( all and predicted > 0. and measured > 0. )
+        if ( predicted > 0. and measured > 0. )
         {
             char line[256];
             std::snprintf( line, sizeof(line), "%.2f GB predicted (auto-tune) vs %.2f GB measured (%s; max RSS %.2f GB): "
@@ -419,12 +424,12 @@ try
                            "max RSS",
 #endif
                            maxRss/gb::kMemory, (measured - predicted)/gb::kMemory, 100.*(measured - predicted)/predicted );
-            std::cout << MESSAGE::cYellowD() << "   memory model      : " << MESSAGE::cReset() << line << "\n" << std::flush;
+            whole << MESSAGE::cYellowD() << "   memory model      : " << MESSAGE::cReset() << line << "\n" << MESSAGE::Flush;
             // --scratch-dir: both plans book a partition's blocks of the threshold or more as memory, though they are
             // scratch files, and leave the full grids out (auto_tune.cc): the footprint counts neither file, the max
             // RSS their resident pages
             if ( double const thr = userOptions.scratchThresholdBytes(); thr > 0. )
-                std::cout << "                       (--scratch-dir: the partitions' blocks of " << thr/1.e9
+                whole << "                       (--scratch-dir: the partitions' blocks of " << thr/1.e9
                           << " GB or more are in the prediction but in scratch files, which the "
 #ifdef __APPLE__
                           << "footprint leaves out; the full grids are in neither"
@@ -432,11 +437,11 @@ try
                           << "max RSS counts while their pages are resident, as it does the full grids, which the "
                              "prediction leaves out"
 #endif
-                          << ")\n" << std::flush;
+                          << ")\n" << MESSAGE::Flush;
         }
         // ... and the peak when the post-processing began: equal to the run's peak when the partition loop set it,
         // or the start-up before it (the full grids' sizing: their zero fill under --scratch-dir, run_progress.h)
-        if ( double const loopPeak = runProgressLoopPeak(); all and loopPeak > 0. and measured > 0. )
+        if ( double const loopPeak = runProgressLoopPeak(); loopPeak > 0. and measured > 0. )
         {
             double const startPeak = runProgressStartPeak(), preGrids = runProgressPreGridsPeak();
             char const *who = loopPeak < measured ? "the post-processing raised it"
@@ -445,9 +450,9 @@ try
                             : ( startPeak > 0. and startPeak >= measured ) ? "set before the partition loop: the full "
                                                                              "grids' sizing"
                             : "the loop set the run's peak";
-            std::cout << MESSAGE::cYellowD() << "   before post-proc  : " << MESSAGE::cReset() << std::fixed
-                      << std::setprecision(2) << loopPeak/gb::kMemory << " GB peak (" << who << ")\n" << std::defaultfloat
-                      << std::flush;
+            char peak[32];
+            std::snprintf( peak, sizeof peak, "%.2f", loopPeak/gb::kMemory );
+            whole << MESSAGE::cYellowD() << "   before post-proc  : " << MESSAGE::cReset() << peak << " GB peak (" << who << ")\n" << MESSAGE::Flush;
         }
         std::cout << MESSAGE::cYellowD() << "   total wall time   : " << MESSAGE::cReset()
                   << MESSAGE::cGreen() << MESSAGE::formatDuration(wallSec) << MESSAGE::cReset() << "\n"

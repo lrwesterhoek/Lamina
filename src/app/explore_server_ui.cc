@@ -38,6 +38,8 @@ namespace ex = lamina::explore;
 namespace fs = std::filesystem;
 
 namespace {
+const char* const kSnapshotText = "Snapshot…";
+const char* const kIcsText = "ICs…";
 
 // free space on the disk of 'path' (its nearest existing ancestor), in bytes; inf when it cannot be read
 double free_bytes(const std::string& path) {
@@ -70,7 +72,7 @@ ServerPanel::ServerPanel(QVBoxLayout* page, QWidget* owner, std::string repo, st
     snapshot_ = new ElidedLabel("—");
     srow->addWidget(snapshot_, 1);
     auto* snap_btn = new QToolButton;
-    snap_btn->setText("Snapshot…");
+    snap_btn->setText(kSnapshotText);
     connect(snap_btn, &QToolButton::clicked, this, [this] { choose_snapshot(); });
     srow->addWidget(snap_btn);
     f->addRow("Snapshot", srow);
@@ -80,7 +82,7 @@ ServerPanel::ServerPanel(QVBoxLayout* page, QWidget* owner, std::string repo, st
     ics_ = new ElidedLabel("—");
     irow->addWidget(ics_, 1);
     ics_btn_ = new QToolButton;
-    ics_btn_->setText("ICs…");
+    ics_btn_->setText(kIcsText);
     connect(ics_btn_, &QToolButton::clicked, this, [this] { choose_ics(); });
     irow->addWidget(ics_btn_);
     f->addRow("Initial conditions", ics_row_);
@@ -282,10 +284,35 @@ std::string ServerPanel::why_not(const ex::OutputSet& o) {
 
 std::string ServerPanel::to_do(const ex::OutputSet& o) const { return ex::tess_state(plan(o)).complete ? "load" : "build"; }
 
+ServerPanel::Remedy ServerPanel::remedy(const ex::OutputSet& o) const {
+    if (starting_) return {ex::kTessCancelText, ""};
+    const ex::ServerPlan p = plan(o);
+    if (!p.kw) return {kSnapshotText, "snapshot"};
+    if (!p.problem.empty()) return {kIcsText, "initial conditions"};
+    return {ex::tess_state(p).complete ? ex::kTessLoadText : ex::kTessBuildText, ""};
+}
+
+void ServerPanel::press() {
+    if (!current_) return;
+    const std::string what = remedy(*current_).button;
+    if (what == kSnapshotText) {
+        choose_snapshot();
+    } else if (what == kIcsText) {
+        choose_ics();
+    } else if (starting_) {
+        cancel_load();
+    } else {
+        note_.clear();
+        start(true);
+    }
+}
+
+bool ServerPanel::has(const ex::OutputSet* o) const { return (running_ || starting_) && same(server_output_.get(), o); }
+
 void ServerPanel::open_group() { group_->set_open(true); }
 
 void ServerPanel::need() {
-    if (current_ && !((running_ || starting_) && same(server_output_.get(), current_.get())) && !ex::tess_quick(plan(*current_)))
+    if (current_ && !has(current_.get()) && !ex::tess_quick(plan(*current_)))
         open_group();
 }
 
@@ -457,6 +484,7 @@ void ServerPanel::start(bool confirm) {
     if (ec) {
         after_load_.clear();
         set_note("Cannot make the tessellation folder: " + ec.message());
+        if (failed) failed(note_);
         return;
     }
     if (moved) moved_[kw.snapshot] = cache;
@@ -531,6 +559,7 @@ void ServerPanel::poll_build() {
     const double el = std::chrono::duration<double>(std::chrono::steady_clock::now() - build_t0_).count();
     if (same(server_output_.get(), current_.get()))
         say(ex::build_progress(tail_of(log_path_, 20000), el, build_ready_));
+    if (progressed) progressed();
 }
 
 void ServerPanel::on_started(const std::string& info) {
@@ -569,7 +598,7 @@ void ServerPanel::on_failed_start(const std::string& full) {
     refresh();
     state_->setToolTip(qs(full.size() > 3000 ? full.substr(full.size() - 3000) : full));
     open_group();
-    if (failed) failed("Tessellation not loaded: see the Zoom tab");
+    if (failed) failed("Tessellation not loaded: " + ex::failure_reason(full));
 }
 
 void ServerPanel::on_request_failed(const std::string& what, const std::string& msg, bool exited,

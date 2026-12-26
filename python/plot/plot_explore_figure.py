@@ -508,17 +508,18 @@ def grid_file(folder: Path, b: dict, out: str, fmt: str, opts: dict) -> str:
     tile = merged or bare or zoom
     gap = (ZOOM_GAP if bare else ZOOM_GAP_AXES) if zoom else 0.0
     with matplotlib.rc_context(FS.rc(opts, fmt)):
+        e0 = live[0]["ext"]
+        aspect = (e0[3] - e0[2]) / (e0[1] - e0[0]) if e0[1] > e0[0] and e0[3] > e0[2] else 1.0
+        aspect = float(np.clip(aspect, 0.25, 4.0))
         if tile:
-            e0 = live[0]["ext"]
-            aspect = (e0[3] - e0[2]) / (e0[1] - e0[0]) if e0[1] > e0[0] and e0[3] > e0[2] else 1.0
-            pw, ph = 4.2, 4.2 * float(np.clip(aspect, 0.25, 4.0))
+            pw, ph = 4.2, 4.2 * aspect
             if bare:                         # (a nested zoom's: room for the panels' frames)
                 ml = mr = mb = mt = 0.03 if zoom else 0.0
             else:
                 ml, mr, mb, mt = 0.75, (1.3 if bars_on else 0.2), 0.6, (0.55 if opts["title"] else 0.2)
             size_in = (pw * (cols + gap * (cols - 1)) + ml + mr, ph * (rows + gap * (rows - 1)) + mb + mt)
         else:
-            size_in = (4.8 * cols, 4.2 * rows)
+            size_in = (4.8 * cols, 4.2 * (0.2 + 0.8 * aspect if abs(aspect - 1.0) > 1e-6 else 1.0) * rows)
         fig = Figure(figsize=size_in, dpi=opts["dpi"])
         FigureCanvasAgg(fig)
         W, H = size_in

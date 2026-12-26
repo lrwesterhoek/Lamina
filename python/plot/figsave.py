@@ -456,7 +456,7 @@ def match_dpi(fig, axes_px, relayout=None) -> float:
         return b > 0 and abs(p * (1.0 - DPI_MIN / b)) < 0.02
     best, px = need()
     if best >= DPI_MIN or best <= 0:
-        return float(min(max(best or DPI_MIN, DPI_MIN), DPI_MAX))
+        return whole_pixels(fig, axes_px, float(min(max(best or DPI_MIN, DPI_MIN), DPI_MAX)))
     own = fig.dpi
     fig.set_dpi(DPI_MIN)                            # the text's extent at the dpi it is saved at (as fit_width)
     try:
@@ -482,7 +482,22 @@ def match_dpi(fig, axes_px, relayout=None) -> float:
         fig.set_size_inches(W + eps, H + eps)
     finally:
         fig.set_dpi(own)
-    return float(DPI_MIN)
+    return whole_pixels(fig, axes_px, float(DPI_MIN))
+
+
+def whole_pixels(fig, axes_px, dpi: float) -> float:
+    """The dpi at which a picture without borders is a whole number of pixels to the last digit, its size set for it: of
+    a hair less matplotlib leaves the last pixel out, over a hair more matplotlib 3.10 stretches the map by one."""
+    at = np.array([ax.get_position().extents for ax, _ in axes_px])
+    if np.abs([*at[:, :2].min(axis=0), *(at[:, 2:].max(axis=0) - 1.0)]).max() > 1e-9:
+        return dpi
+    n = np.maximum(np.round(fig.get_size_inches() * dpi), 1.0)
+    for k in range(200):                            # (n / d * d is not n for every d)
+        d = dpi * (1.0 + k * 1e-12)
+        if (n / d * d == n).all():
+            fig.set_size_inches(n / d)
+            return d
+    return dpi
 
 
 def write_pixels(path, rgb: np.ndarray, fmt: str, overlay=None, transparent: bool = False) -> None:

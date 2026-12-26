@@ -191,14 +191,6 @@ struct Tracer {
         if (pc && j == pc) j = 0;
         return 2 * (i * nc + j) + k % 2;
     }
-    int64_t key(int edge, int64_t I, int64_t J) const {
-        switch (edge) {
-            case 0: return 2 * (I * nc + J);                  // (I, J) - (I+1, J)
-            case 1: return 2 * ((I + 1) * nc + J) + 1;        // (I+1, J) - (I+1, J+1)
-            case 2: return 2 * (I * nc + J + 1);              // (I, J+1) - (I+1, J+1)
-            default: return 2 * (I * nc + J) + 1;             // (I, J) - (I, J+1)
-        }
-    }
     // the crossing on an edge, interpolated from its lower end (the same point from either cell)
     Point point(int64_t k) const {
         const int64_t base = k / 2;

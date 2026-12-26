@@ -36,17 +36,25 @@ void Ask::stop() {
     delete p;
 }
 
-void Ask::start(const std::vector<std::string>& args, Done done) {
+void Ask::start(const std::vector<std::string>& args, Done done) { launch(jobs::places().repo + "/lamina", args, std::move(done)); }
+void Ask::start(const jobs::Step& step, Done done) { launch(step.argv[0], {step.argv.begin() + 1, step.argv.end()}, std::move(done), &step.env); }
+
+void Ask::launch(const std::string& program, const std::vector<std::string>& args, Done done, const jobs::Env* env) {
     stop();
     done_ = std::move(done);
     proc_ = new QProcess(this);
+    if (env) {
+        QProcessEnvironment all = QProcessEnvironment::systemEnvironment();
+        for (const auto& [k, v] : env->items()) all.insert(qs(k), qs(v));
+        proc_->setProcessEnvironment(all);
+    }
     connect(proc_, &QProcess::finished, this, [this](int code, QProcess::ExitStatus how) { ended(how == QProcess::NormalExit ? code : -1); });
     connect(proc_, &QProcess::errorOccurred, this, [this](QProcess::ProcessError e) {
         if (e == QProcess::FailedToStart) ended(-2);
     });
     QStringList a;
     for (const std::string& s : args) a << qs(s);
-    proc_->start(qs(jobs::places().repo + "/lamina"), a);
+    proc_->start(qs(program), a);
 }
 
 void Ask::ended(int code) {
@@ -81,6 +89,7 @@ QString needs_text(const QString& said) {
     for (const auto& [a, b] : std::initializer_list<std::pair<const char*, const char*>>{
              {"WARNING: ", "⚠  "}, {"NOTE: ", ""}, {" or --pm-factor", ""}, {": lower --particles", ": choose fewer particles"},
              {"fewer --redshifts or another folder", "choose fewer snapshots or another disk"},
+             {"fewer --particles or another folder", "choose fewer particles or another disk"},
              {"a smaller --refine or --trace", "choose a smaller refinement"},
              {" (--mem)", ""}, {"; disk: ", "\ndisk: "}, {" Msun", " M⊙"}, {"^3", "³"}, {"sigma_8", "σ8"}, {"LCDM", "ΛCDM"}})
         t.replace(QString::fromUtf8(a), QString::fromUtf8(b));

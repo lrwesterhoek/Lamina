@@ -15,6 +15,7 @@ Usage:  python3 tests/py_lamina_explore_hires_test.py   (needs make lamina; exit
 
 import json
 import os
+import re
 import subprocess
 import threading
 import time
@@ -403,12 +404,13 @@ def t_qt():
     build()
     sx, sy = stack_data("pointeval_stack_x"), stack_data("exact_stack_y")
     side = str(SIMDIR / "hires_plane_y12.json")
-    d0, own, cut, step, gap, pts, mid, need_copy, queued = app(
+    d0, own, cut, step, back, placed, gap, pts, mid, need_copy, queued = app(
         {"set": {"field": "density"}, "dump": True},
         {"set": {"hires": sx}}, {"set": {"axis": 0}}, {"set": {"index": 4}, "dump": True},
         {"save": {"path": str(TMP / "slice.csv")}},
         {"set": {"axis": 1}}, {"set": {"index": 8}, "dump": True},
-        {"set": {"index": 9}}, {"set": {"index": 10}}, {"set": {"index": 11}, "dump": True},
+        {"set": {"index": 9}}, {"set": {"index": 10}}, {"set": {"index": 11}, "dump": True}, {"step": {"position": -1}, "dump": True},
+        {"set": {"position": 14.9}, "dump": True},
         {"set": {"axis": 0}}, {"set": {"index": 3}, "dump": True},
         {"set": {"hires": side}, "dump": True}, {"set": {"hires_central": True}, "dump": True},
         {"set": {"hires": sy}}, {"set": {"axis": 2}}, {"set": {"index": 5}, "dump": True},
@@ -439,6 +441,10 @@ def t_qt():
     # stepping: the neighbours are made ahead (42)
     a = step["hires"]["ahead"]
     assert a["made"] + a["hits"] >= 1 and a["reach"] >= 1, a
+    # its place in Mpc: along its own axis its slices, 4 Mpc apart, across it their cells, 24 of them
+    places = [float(x["position"].split()[0]) for x in (own, cut, step, back, placed, gap)]
+    assert np.allclose(places, [18.0, *(cut["hires"]["center"] + 40 / 24 * k for k in (0, 3, 2)), cut["hires"]["center"], 14.0], atol=0.006), places
+    assert placed["hires"]["index"] == 8 and back["hires"]["index"] == 10, (placed["hires"]["index"], back["hires"]["index"])
     # an unwritten slice along the stack's own axis: no map
     assert gap["map"] is None and gap["hires"]["index"] == 3, gap["hires"]
     assert "density" in gap["title"] and "x = 14.00 Mpc" in gap["title"], gap["title"]
@@ -448,9 +454,15 @@ def t_qt():
     assert pts["hires"]["central_visible"] and pts["hires"]["where"] == slab, pts["hires"]
     assert (pts["map"]["w"], pts["map"]["h"]) == (10, 12) and pts["hires"]["rest"] == [0, 2], pts["map"]["w"]
     assert mid["hires"]["where"] == middle != slab, mid["hires"]["where"]
+    assert pts["position"] == mid["position"] == f"y = {pts['hires']['center']:.2f} Mpc" and pts["greyed"]["position"], pts["position"]
     # a cut at fixed z through the exact y-stack without its column copy: refused, the button queues it (43)
     assert need_copy["map"] is None and need_copy["hires"]["columns_button"], need_copy["hires"]
     assert queued["hires"]["columns_button"], queued["hires"]
+    # the grid's slice beneath one, in another session
+    st = next(x["state"] for x in app({"set": {"axis": 2, "index": 9, "thickness": 4}}, {"set": {"hires": side}}, {"state": True}, notes=True) if "state" in x)
+    under, grid = app({"restore": st, "dump": True}, {"set": {"hires": 0}, "dump": True})
+    assert under["hires"]["data"] == side and under["greyed"]["thickness"], (under["hires"]["data"], under["greyed"])
+    assert [grid["map"][k] for k in ("axis", "index", "thickness")] == [2, 9, 4], grid["title"]
     return f"{own['hires']['where'][:60]}…; ahead {a}"
 
 
@@ -477,6 +489,51 @@ def t_qt_saved():
         assert b["panels"][0]["box"] and b["options"]["units"] and name not in b["panels"][0]["names"], b["panels"][0]["names"]
         said.append(b["title"])
     return "; ".join(said)
+
+
+def t_qt_grid_part():
+    """The figure grid of a slice stack's map: the stack's plane, its whole or the magnified part of it alone, whose cells
+    are those of 'lamina explore hires'; the value under the mouse. Of a single plane: the grid's slice through it, in the
+    nested zoom too."""
+    build()
+    sx, out = stack_data("pointeval_stack_x"), TMP / "bundle_part"
+    out.mkdir(exist_ok=True)
+    notes = app({"set": {"field": "density"}}, {"set": {"hires": sx}}, {"set": {"axis": 0}}, {"set": {"index": 4}},
+                {"drag": [4, 3, 14, 13], "dump": True}, {"set": {"grid_layout": "1x2"}}, {"press": "grid_fill_f", "dump": True},
+                {"save_bundle": {"dir": str(out)}}, {"hover": [20, 30], "dump": True}, {"press": "step_0", "dump": True}, notes=True)
+    zoomed, part, under, whole = [n for n in notes if "outputs" in n]
+    ref = ok({"op": "stack_plane", "data": sx, "k": 4, "field": "density", "axis": 0, "out": str(TMP / "plane.f64")})[0]
+    plane, e0, e1 = read_plane(ref), ref["geom"]["e0"], ref["geom"]["e1"]
+    u0, v0, u1, v1 = zoomed["view"]
+    want = [e0[0] + u0 * (e0[1] - e0[0]), e0[0] + u1 * (e0[1] - e0[0]), e1[1] - v1 * (e1[1] - e1[0]), e1[1] - v0 * (e1[1] - e1[0])]
+    p, w = part["grid"]["panels"][0], whole["grid"]["panels"][0]
+    saved = json.loads((out / "figure.json").read_text())["panels"][0]
+    got, e = np.load(out / saved["values"]).T, saved["ext"]
+    cu, cv = (e0[1] - e0[0]) / plane.shape[0], (e1[1] - e1[0]) / plane.shape[1]
+    assert p["hires"] and w["hires"] and (w["n0"], w["n1"]) == plane.shape and "region" not in w, (p, w)
+    assert all(-1e-6 <= d <= c + 1e-6 for d, c in zip((want[0] - e[0], e[1] - want[1], want[2] - e[2], e[3] - want[3]), (cu, cu, cv, cv))), (want, e)
+    i, j = (np.floor((a + (np.arange(m) + 0.5) / m * (b - a) - o) / c).astype(int)
+            for m, a, b, o, c in ((got.shape[0], e[0], e[1], e0[0], cu), (got.shape[1], e[2], e[3], e1[0], cv)))
+    np.testing.assert_array_equal(got, plane[np.ix_(i, j)])
+    assert min(len(set(i)), len(set(j))) >= 8 and p["lo"] == w["lo"], (i, j)
+    # the mouse: its place, its cell of the stack, its value there
+    T, H = part["grid"]["size"][2], part["grid"]["tile_h"]
+    y, z = e[0] + 20.5 / T * (e[1] - e[0]), e[3] - 30.5 / H * (e[3] - e[2])
+    k = int((y - e0[0]) / cu), int((z - e1[0]) / cv)
+    text = under["readout"]
+    assert f"stack cell ({k[0]}, {k[1]})" in text and abs(float(text.split("·")[-1]) - plane[k]) < 1e-3 * plane[k], (text, k, plane[k])
+    here, grid_, nested, back = app({"set": {"axis": 0, "index": 3}}, {"set": {"hires": str(SIMDIR / "hires_plane_y12.json")}}, {"drag": [1, 1, 5, 4], "dump": True},
+                                    {"set": {"grid_layout": "1x2", "nested_layout": "1x2", "view": "grid"}}, {"hover": [3, 3], "dump": True},
+                                    {"set": {"view": "nested"}}, {"hover": [3, 3], "dump": True}, {"set": {"view": "map"}, "dump": True})
+    den, j = np.fromfile(str(PREFIX) + ".a_den", "<f4").reshape((N,) * 3), int(13.3 / BOX * N)
+    for x in (grid_, nested):
+        at = [int(q) for q in re.search(r"cell \((\d+), (\d+), (\d+)\)", x["readout"]).groups()]
+        assert at[1] == j and abs(float(x["readout"].split("·")[-1]) - den[tuple(at)]) < 1e-3, (x["readout"], den[tuple(at)])
+        assert [p["index"] for p in x["grid"]["panels"]] == [j, j] and f"y = {(j + 0.5) * BOX / N:.2f} Mpc" in x["title"], x["title"]
+    u0, v0, u1, v1 = here["view"]
+    assert np.allclose(grid_["grid"]["panels"][0]["region"], (u0, u1, 1 - v1, 1 - v0)) and back["view"] == here["view"], (here["view"], grid_["grid"]["panels"])
+    assert nested["grid"]["panels"][1]["region"][3] == 1 and nested["grid"]["zoom_rel"]["1"][0] == u0, nested["grid"]["zoom_rel"]
+    return text
 
 
 def t_qt_preview():
@@ -569,6 +626,68 @@ def t_qt_magnitude():
     return f"shear {shear['map']['lo']:.3g} .. {shear['map']['hi']:.3g}"
 
 
+def t_qt_void():
+    """A void chosen on a hi-res plane: Go to its centre shows the grid's slice along the plane's own axis, not the one the
+    Slice list was on; on a stack, its own slice; Close up magnifies either around it."""
+    build()
+    m, sim = 24, ROOT / "VOIDS-1-Dark"
+    snap = sim / f"snapdir_{SNAP}"
+    snap.mkdir(parents=True)
+    k2 = sum(q ** 2 for q in np.meshgrid(*[np.fft.fftfreq(m, 1 / m)] * 3, indexing="ij"))
+    k2[0, 0, 0] = 1
+    f = np.fft.ifftn(np.fft.fftn(np.random.default_rng(5).normal(size=(m,) * 3)) * k2 ** -0.6 * np.exp(-k2 / 60)).real
+    rho = np.exp(1.3 * f / f.std())
+    (rho / rho.mean()).astype(np.float32).tofile(snap / "ps_output.a_den")
+    (snap / "ps_output.gui.json").write_text(json.dumps({"estimator": "ps", "box_mpc": [0, BOX] * 3}))
+    grid = [{"select": str(snap / "ps_output")}, {"set": {"field": "density", "voids": True}}]
+    # a plane through a small void's centre along y, and an x-stack of all of the box
+    voids = app(*grid, {"set": {"axis": 1}}, *({"set": {"index": i}, "dump": True} for i in range(m)))
+    cell, best = BOX / m, None
+    for v in voids:
+        for x, y, rx, ry, _a, k in v["voids"]["overlay"]["ellipses"]:
+            if 1.5 < ry and rx < 5 and 4 < x < m - 4 and 4 < y < m - 4 and (best is None or rx > best[0]):
+                best = (rx, v["map"]["index"], x, y, k)
+    assert best, "no void of that size: the made-up density changed"
+    _, at, x, y, k = best
+    side = {"axis": "y", "u_axis": "z", "v_axis": "x", "u0": 0.0, "u1": BOX, "v0": 0.0, "v1": BOX, "nu": 2 * m, "nv": 2 * m,
+            "supersample": 1, "center": (at + 0.5) * cell, "thickness": cell, "planes": 1, "redshift": 0.0, "box": BOX}
+    np.ones((2 * m, 2 * m)).tofile(snap / "ps_output.pts_den")
+    plane = sim / "hires_plane_y.json"
+    plane.write_text(json.dumps(side))
+    make_stack(snap / "pointeval_stack_x", "x", "y", "z", nu=2 * m, nv=2 * m, slices=2 * m, method="point", v=(0.0, BOX), unwritten=())
+    press = [{"press": "void_go", "dump": True}, {"press": "void_close_up", "dump": True}]
+    a, b, c = app(*grid, {"set": {"hires": str(plane)}}, {"click": [2 * x, 2 * y], "dump": True}, *press)
+    centre = [float(q) for q in a["voids"]["info"].split("centre (")[1].split(")")[0].split(",")]
+    assert a["void_chosen"]["mark"] == str(k) and a["hires"]["data"], a["void_chosen"]
+    for d in (b, c):
+        assert not d["hires"]["data"] and (d["map"]["axis"], d["map"]["index"]) == (1, int(centre[1] / cell)), (d["map"]["axis"], d["map"]["index"], centre)
+
+    def around(view, u, v):
+        x0, y0, x1, y1 = view
+        assert x0 < u / BOX < x1 and y0 < 1 - v / BOX < y1 and x1 - x0 < 0.95, (view, u, v)
+    around(c["view"], centre[0], centre[2])
+    e = app(*grid, {"set": {"hires": "stack:" + str(snap / "pointeval_stack_x")}}, {"set": {"axis": 0}}, {"set": {"index": int(2 * centre[0] / cell)}},
+            {"click": [2 * centre[1] / cell, 2 * (BOX - centre[2]) / cell], "dump": True}, *press)
+    assert e[0]["void_chosen"]["mark"] and all(d["hires"]["data"] and d["map"]["axis"] == 0 for d in e), e[0]["void_chosen"]
+    centre = [float(q) for q in e[0]["voids"]["info"].split("centre (")[1].split(")")[0].split(",")]
+    assert abs(e[2]["hires"]["stack_index"] + 0.5 - 2 * centre[0] / cell) < 0.51, (e[2]["hires"]["stack_index"], centre)
+    around(e[2]["view"], centre[1], centre[2])
+    return f"void {k}, y-plane at {(at + 0.5) * cell:.1f} Mpc"
+
+
+def t_from_explore():
+    """The Grids tab's From Explore on a hi-res slice: the plane's own place, a slab with its thickness, its part of the box."""
+    build()
+    sx, side = stack_data("pointeval_stack_x"), str(SIMDIR / "hires_plane_y12.json")
+    press = {"job_tabs": [{"tab": 1}, {"click": "from_explore"}]}
+    notes = app({"fields": [{"simulation": SIM}]}, {"set": {"field": "density"}}, {"set": {"hires": sx}}, {"set": {"axis": 0}},
+                {"set": {"index": 4}}, press, {"tab": 5}, {"set": {"hires": side}}, press, {"tab": 5}, {"set": {"hires_central": True}}, press, notes=True)
+    did = [n["job_tabs"][1] for n in notes if "job_tabs" in n]
+    assert [d["button"]["enabled"] for d in did] == [True] * 3, [d["button"] for d in did]
+    got = [[d["jobs"]["pipeline"][k] for k in ("axis", "center", "planes", "thickness", "window")] for d in did]
+    assert got == [["x", "18", 1, 2.0, "0 40 4 36"], ["y", "13.3", 16, 2.0, ""], ["y", "13.3", 1, 2.0, ""]], got
+
+
 if __name__ == "__main__":
     check("point-evaluated planes = explore.pts_plane (every field, y-plane turned to the grid's order)", t_pts_planes)
     check("slab mean over the sampling planes (41), partial edge blocks (44)", t_pts_slab_blocks)
@@ -579,7 +698,10 @@ if __name__ == "__main__":
     check("true cut shape (38), sampled range (40), column copy", t_stack_reviewed)
     check("the Qt tab: menu, stack along and across its axis, read-ahead, slab plane, Make column copy", t_qt)
     check("a saved hi-res slice: its own place in the title, the file name and the figure", t_qt_saved)
+    check("the Grids tab's From Explore: the axis, position, thickness and window of a hi-res slice", t_from_explore)
     check("a stack scrolled faster than its planes are made: quick previews, never back, the full plane last", t_qt_preview)
     check("a stack written again while it is shown: new colours draw the new values", t_qt_rewritten)
+    check("the figure grid of a slice stack's map: its plane, the magnified part of it, the value under the mouse", t_qt_grid_part)
     words.check("a hi-res plane's shear: the magnitude in Component, the one picked before back after it", t_qt_magnitude, windows=None)
+    check("a void chosen on a hi-res plane or a stack: its centre and its close-up", t_qt_void)
     raise SystemExit(summary())

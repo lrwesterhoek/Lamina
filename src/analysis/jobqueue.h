@@ -82,6 +82,7 @@ public:
     const jobs::JobSpec* run_spec() const { return run_.get(); }          // Grids, Pipeline, Custom
     const jobs::DataSpec* data() const { return data_ ? &*data_ : nullptr; }
     const jobs::PlotSpec* plots() const { return plots_ ? &*plots_ : nullptr; }
+    void expect(const std::vector<jobs::Coming>& coming) { if (plots_) plots_->coming = coming; }
     const VoidsJob* voids() const { return voids_ ? &*voids_ : nullptr; }
     const ColumnsJob* columns() const { return columns_ ? &*columns_ : nullptr; }
     const MeanFieldJob* meanfield() const { return meanfield_ ? &*meanfield_ : nullptr; }
@@ -100,6 +101,10 @@ private:
     std::shared_ptr<const simjobs::SimJob> sim_;
 };
 
+// what a Data, Grids or Pipeline job puts on the disk that a figure set may need (settings that cannot be read: nothing)
+std::vector<jobs::Coming> will_make(const Built& b);
+std::vector<jobs::Coming> will_make(const std::string& kind, const json::value& spec);
+
 struct QueuedJob {
     std::string kind;
     json::value spec;                  // the settings as queued (a dict; anything else cannot be built)
@@ -115,7 +120,7 @@ std::string state_icon(const std::string& state);         // QUEUE_ICON
 std::string queued_advanced(const QueuedJob& j);          // its Advanced settings on one line, '' for none
 std::string queue_line(const QueuedJob& j, size_t k);     // the Queue list's row (k from 1)
 std::string queue_tip(const QueuedJob& j);                 // what its row leaves out: the settings under More
-std::string queue_detail(const QueuedJob& j);             // the pane under the list
+std::string queue_detail(const QueuedJob& j, const std::vector<jobs::Coming>& before = {});      // the pane under the list; before: by the jobs above it
 std::string state_counts(const std::vector<QueuedJob>& q);   // '2 done, 1 failed' (first-seen order)
 std::string check_icon(const std::string& level);         // CHECK_ICON ('✖  ', '⚠  ', ...)
 

@@ -3,6 +3,7 @@
 
 #include "fieldset.h"
 
+#include <algorithm>
 #include <cstdio>
 #include <stdexcept>
 
@@ -41,6 +42,45 @@ Built Built::of(const std::string& kind, const json::object& spec) {
     else if (simjobs::sim_kind(kind)) b.sim_ = simjobs::from_dict(kind, spec);
     else throw std::invalid_argument("unknown job kind '" + kind + "'");
     return b;
+}
+
+std::vector<jb::Coming> will_make(const Built& b) {
+    std::vector<jb::Coming> out;
+    const auto grids = [&](const jb::JobSpec& s, const std::string& path, const std::vector<int64_t>& snaps, bool slice, const std::string& prefix) {
+        const bool ps = s.estimator() == "ps";
+        jb::Coming c{path, snaps, {}, ps ? "ps" : "dtfe", ps ? prefix : ""};
+        if (std::find(s.fields.begin(), s.fields.end(), "density_a") != s.fields.end()) {
+            c.what.insert("grids");
+            if (ps) c.what.insert("ps");
+        }
+        if (slice) c.what.insert("hires");
+        if (ps && s.caustics) c.what.insert("caustics");
+        out.push_back(c);
+    };
+    if (b.kind() == "grids") {
+        const auto& s = static_cast<const jb::RunSpec&>(*b.run_spec());
+        if (!s.is_stack() && !s.plan_only) grids(s, s.sim_path(), s.snapshots, !s.slice_plane.empty(), s.output_prefix);
+    } else if (b.kind() == "pipeline") {
+        const auto& s = static_cast<const jb::PipelineSpec&>(*b.run_spec());
+        for (const auto& sim : s.plan_only ? std::vector<std::string>{} : s.sims) grids(s, jb::sim_dir(sim, s.data_root), s.snapshots, s.slice, s.output_prefix);
+    } else if (const jb::DataSpec* d = b.data()) {
+        const std::string path = d->sim_path();
+        const bool some = !d->snapshots.empty();
+        if (some && (d->download_snapshots || d->merge_snapshots)) out.push_back({path, d->snapshots, {"particles"}, "", ""});
+        if (some && (d->download_groupcats || d->merge_groupcats)) out.push_back({path, d->snapshots, {"groups", "halos"}, "", ""});
+        if (d->download_trees || d->merge_trees) out.push_back({path, {}, {"trees", "halos"}, "", ""});
+        if (d->download_ics || d->convert_ics) out.push_back({path, {}, {"ics"}, "", ""});
+    }
+    return out;
+}
+
+std::vector<jb::Coming> will_make(const std::string& kind, const json::value& spec) {
+    if ((kind != "data" && kind != "grids" && kind != "pipeline") || !spec.is_object()) return {};
+    try {
+        return will_make(Built::of(kind, spec.as_object()));
+    } catch (const std::exception&) {
+        return {};
+    }
 }
 
 std::vector<jb::Step> Built::steps() const {
@@ -306,7 +346,7 @@ std::vector<std::string> fields_of(const std::string& kind) {
     if (kind == "grids" || kind == "pipeline") out.insert(out.end(), {"tess_folder", "brick_grids", "mean_field_grids", "mean_field_extra",
                                                                      "stream_twins", "density_weighted"});
     if (kind == "grids") out.emplace_back("plan_only");
-    if (kind == "pipeline") out.insert(out.end(), {"snapshots", "slice", "maps", "plan_nu"});
+    if (kind == "pipeline") out.insert(out.end(), {"snapshots", "own_snapshots", "slice", "maps", "plan_nu"});
     if (kind == "custom") out.insert(out.end(), {"elements", "lattice_sites", "subdivide", "cell_streams", "flat_tets", "tess_folder",
                                                  "keep_tess", "brick_grids", "mean_field_extra", "stream_twins", "density_weighted", "start_over"});
     if (kind == "meanfield") out.insert(out.end(), {"extra", "defaults"});
@@ -333,6 +373,7 @@ QueuedJob QueuedJob::from_dict(const json::object& d) {
     j.spec = d.at("spec");
     j.title = str_field(d, "title", "");
     if (const size_t k = j.title.find(", Fast"); k != std::string::npos) j.title.replace(k, 6, ", Sampled");   // (as older versions wrote it)
+    if (const size_t k = j.title.find(" · show only"); k != std::string::npos) j.title.replace(k + 4, 9, "dry run");
     j.state = str_field(d, "state", "waiting");
     j.note = str_field(d, "note", "");
     if (!known_kind(j.kind)) throw std::invalid_argument("unknown job kind '" + j.kind + "'");
@@ -421,10 +462,11 @@ std::string queue_tip(const QueuedJob& j) {
     return queued_advanced(j);
 }
 
-std::string queue_detail(const QueuedJob& j) {
+std::string queue_detail(const QueuedJob& j, const std::vector<jb::Coming>& before) {
     std::vector<std::string> text{j.title, "State: " + j.state + (j.note.empty() ? "" : " (" + j.note + ")")};
     try {
-        const Built b = j.build();
+        Built b = j.build();
+        b.expect(before);
         const std::string script = jb::script_text(b.steps());
         text.emplace_back("");
         text.emplace_back("Commands:");

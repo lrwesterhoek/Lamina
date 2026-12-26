@@ -120,7 +120,9 @@ struct Prepared {
     std::array<int64_t, 3> coarse_shape{0, 0, 0};
     std::pair<double, double> qrange{0, 1};
     std::vector<double> levels;              // each level's scaled value
+    bool fitted = false;                     // ... not evenly spaced: closer together where most cells lie
     std::vector<int64_t> counts;
+    std::vector<int64_t> spread;             // the cells by value, finer than the levels: share_above
     V3 lo{0, 0, 0}, hi{0, 0, 0};
     std::array<int64_t, 3> cells{0, 0, 0};
     bool log = false;
@@ -128,10 +130,12 @@ struct Prepared {
     mutable std::shared_ptr<const std::vector<double>> slopes;     // level_slopes, once
     int64_t bytes() const;
 };
-std::shared_ptr<const Prepared> prepare(const Average& avg, bool log, Progress* progress = nullptr);
+// 'fitted': a linear scale's levels follow the values where a few extreme ones would leave the rest a level or two (a
+// stream count of 1 to 30,000)
+std::shared_ptr<const Prepared> prepare(const Average& avg, bool log, Progress* progress = nullptr, bool fitted = false);
 std::shared_ptr<const Prepared> prepared_hit(const OutputSet& o, const std::string& name, const std::string& component,
                                              const V3& lo, const V3& hi, int detail, bool log,
-                                             const std::string& gradient = "stored");
+                                             const std::string& gradient = "stored", bool fitted = false);
 
 // ---- the transfer function
 double opacity_curve(double t, double gamma = kDefaultGamma);
@@ -156,6 +160,9 @@ std::vector<std::array<uint16_t, 4>> transfer(const std::vector<double>& levels,
                                               const std::vector<Shell>& shells = {});
 std::pair<double, double> default_range(const Prepared& p, const std::string& name, bool symmetric = false);
 double visible_fraction(const Prepared& p, double lo, bool symmetric = false);
+// the share of the volume's cells with a value above lo (symmetric: |value|), from Prepared::spread; a cell at lo itself,
+// which the transfer function leaves clear, is not above it
+double share_above(const Prepared& p, double lo, bool symmetric = false);
 std::pair<int, int> clear_levels(const std::vector<std::array<uint16_t, 4>>& lut);
 
 // ---- the GPU's side

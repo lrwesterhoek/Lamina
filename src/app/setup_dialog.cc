@@ -446,8 +446,36 @@ void SetupDialog::folder_notes() {
         else if (!is_dir(path) && text == r.was && r.edit != cache_dir_ && !text.empty()) state = "not found";
         else state = (is_dir(path) ? "" : "new, ") + gb::disk(disk_free_bytes(nearest_folder(path))) + " free";
         if (!path.empty() && on_icloud(path)) state = "⚠ iCloud Drive";
+        if (r.edit == root_) {
+            if (path != sims_of_) count_sims(path);
+            QStringList names;
+            if (sims_ && is_dir(path)) {
+                state = (sims_->empty() ? "no simulations" : std::to_string(sims_->size()) + (sims_->size() == 1 ? " simulation" : " simulations")) + " · " + state;
+                for (const auto& s : *sims_) names << qs(s);
+            }
+            r.state->setToolTip(names.join("\n"));
+        }
         r.state->setText(qs(state));
     }
+}
+
+// the simulations of a data folder, for its note: counted off this thread (a slow disk, a large folder)
+void SetupDialog::count_sims(const std::string& root) {
+    sims_of_ = root;
+    sims_.reset();
+    if (root.empty()) return;
+    QPointer<SetupDialog> self(this);
+    std::thread([self, root] {
+        auto found = jobs::simulations(root);
+        QMetaObject::invokeMethod(
+            qApp,
+            [self, root, found = std::move(found)] {
+                if (!self || root != self->sims_of_) return;
+                self->sims_ = found;
+                self->folder_notes();
+            },
+            Qt::QueuedConnection);
+    }).detach();
 }
 
 void SetupDialog::root_note() {
