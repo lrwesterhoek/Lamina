@@ -745,8 +745,9 @@ def t_arrow_key():
     right = int(np.flatnonzero(new.sum(0) > 60).max())               # (the dark box the key stands on)
     rows = np.flatnonzero(new[:, right - 40:right].all(1))
     key = np.s_[rows.min():rows.max(), right - 40:right]
-    text = arrows[key].min(-1) > 235
-    assert text.sum() > 30 and (both != arrows).any() and both[key][text].min() > 200, (text.sum(), both[key][text].min())
+    before, after = arrows[key].mean(-1), both[key].mean(-1)         # (means: Linux can give white letters coloured edges)
+    text = before > 200
+    assert text.sum() > 30 and (both != arrows).any() and after[text].min() > 150, (text.sum(), after[text].min())
 
 
 def t_readout_arrows_contours():

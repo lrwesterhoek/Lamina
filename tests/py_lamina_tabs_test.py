@@ -811,11 +811,13 @@ def t_ticks(tmp):
             [int(text[:3]) for text, _, on in d["snapshots"] if on]) for d in did[1:5]]
     assert got == [("ps_output", 512, [99], [99]), ("other", 512, [50, 99], [50, 99]), ("ps_output", 512, [50], [50]), ("ps_output", 64, [50, 99], [50, 99])], got
 
-    def orange(file):
+    def orange(file):           # (means of 8 x 4 pixels: Linux can give every letter an orange and a blue edge, which cancel)
         im = Image.open(file).convert("RGB")
-        return sum(n for n, (r, g, b) in im.crop((0, 0, im.width * 3 // 5, im.height // 2)).getcolors(1 << 24) if r > 150 and r - b > 110 and 40 < r - g < 110)
+        k = max(1, im.width // 1300)
+        im = im.crop((0, 0, im.width * 3 // 5, im.height // 2)).reduce((8 * k, 4 * k))
+        return sum(n for n, (r, g, b) in im.getcolors(1 << 24) if r - b > 40 and 0.2 < (r - g) / (r - b) < 0.6)
     seen = [orange(x) for x in grabs]
-    assert seen[0] > 40 and not seen[1], seen
+    assert seen[0] > 100 and not seen[1], seen
 
     command = re.search(r"run_ps_dtfe\.sh -s AAA[^\"]*", json.dumps(json.loads(out)[-1]["panel"]))[0]
     assert command.endswith(" -e 99"), command
