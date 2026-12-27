@@ -66,8 +66,9 @@ bool cut_short(const std::string& path) {
     return uint64_t(file_size(path)) < end;
 }
 
-// The chunks <prefix>N.hdf5 of a folder: how many there are, how many the first one's header says there are, and whether
-// each of those is there whole. Read again after a while or when the folder changed: a job asks many times for each change.
+// The chunks <prefix>N.hdf5 of a folder: how many there are, how many the first header that can be read says there are (a
+// chunk cut short can't be), and whether each of those is there whole. Read again after a while or when the folder
+// changed: a job asks many times for each change.
 struct Chunks {
     int64_t there = 0, of = 0;
     bool whole = false;
@@ -95,7 +96,9 @@ Chunks chunks_in(const std::string& dir, const std::string& prefix, const char* 
         return it->second.is;
     Chunks c;
     c.there = int64_t(files.size());
-    if (const auto v = h5_attr(files[0], "Header", count); v && !v->empty()) c.of = int64_t((*v)[0]);
+    std::sort(files.begin(), files.end());         // (a folder lists them in another order on another disk)
+    for (size_t k = 0; k < files.size() && c.of == 0; k++)
+        if (const auto v = h5_attr(files[k], "Header", count); v && !v->empty()) c.of = int64_t((*v)[0]);
     c.whole = c.of > 0 && c.there >= c.of;
     if (c.whole) {                                 // (a stopped download leaves only the last ones it wrote short)
         std::vector<std::pair<int64_t, std::string>> last;

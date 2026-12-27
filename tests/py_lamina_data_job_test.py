@@ -253,6 +253,13 @@ def t_tng_fields():
     size = {tuple(d["snapshots"]) + (d["sim"],): r["download_bytes"] for (_, d, _), r in zip(jobs, got) if "merge_snapshots" in d}
     assert size[4, 25, "TNG300-3"] == [2 * n * 68, 0] and size[1, 5, "TNG300-3"] == [n * 48, 0], size
     assert size[1, 50, "TNG300-3-Dark"] == [n * 8, 0] and size[67, 72, "TNG300-3"] == [n * 68 * 3 // 4, 0], size
+    # whichever of a stopped download's chunks is cut short, the others say how many there are
+    for short in range(3):
+        cut = snapshot("TNG300-3", 67, "columns", query("TNG300-3", 67), files=3, of=4)[short]
+        cut.write_bytes(cut.read_bytes()[:-500])
+        r = lamina_job([{"data_root": str(FIELDS_ROOT), "tng_fields": True, "download_snapshots": False, "merge_snapshots": False, "sim": "TNG300-3",
+                         "snapshots": [67]}], plain_env(TMP, TNG_API_KEY="k"))[0]
+        assert r["steps"] and r["download_bytes"] == [n * 68 // 4, 0], (short, r["download_bytes"])
 
 
 def t_script_lists():
