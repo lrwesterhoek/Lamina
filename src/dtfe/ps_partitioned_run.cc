@@ -98,6 +98,7 @@ static void psAggregateReport(Quantities *uQuantities, Quantities *aQuantities, 
         size_t const ncell = sc->size();
         size_t covered = 0, multi = 0;
         Real maxStreams = Real(0.);
+        #pragma omp parallel for reduction(+:covered,multi) reduction(max:maxStreams) schedule(static)
         for (size_t i = 0; i < ncell; ++i)
         {
             Real const v = (*sc)[i];
@@ -232,8 +233,12 @@ static void psPartitionedRun(DTFE_State &state, vector<Sample_point> &samples, U
         double const once = std::min( state.options.psOnceBytes, state.options.psPartitionBytes );
         double const need = double( psFloor + 1 ) * ( state.options.psPartitionBytes - once ) + once;
         double const reserve = state.options.psReserveEnd + state.options.psReserveFirstMerge;
+        // (the particle store's table of initial positions goes before the loop starts)
+        double const passing = state.options.psParticleStore ? state.options.psParticleStore->tableBytes : 0.;
         dynStartFree = autoTuneSystemFree();
         dynStartOwn = autoTuneOwnFootprint();
+        if ( dynStartFree >= 0. ) dynStartFree += passing;
+        if ( dynStartOwn >= 0. ) dynStartOwn = std::max( 0., dynStartOwn - passing );
         bool const room = dynStartFree >= 0. and dynStartOwn >= 0.
                           and dynStartFree - kAutoTuneHeadroom - reserve >= need
                           and ( state.options.psBudgetBytes <= 0.
@@ -354,7 +359,7 @@ static void psPartitionedRun(DTFE_State &state, vector<Sample_point> &samples, U
             psReadLate( userOptions, state.particles );
             if ( store->numbered )
                 for (size_t i=0; i<state.particles.size(); ++i) state.particles[i].particleID() = uint64_t( i ) + 1;
-            psUnwrapEulerian( state.particles, state.options );
+            psUnwrapEulerian( state.particles, state.options, dtfeOmpMax() );
             state.options.psParticlesDeferred = userOptions.psParticlesDeferred = false;
             state.options.psParticleStore.reset();
             userOptions.psParticleStore.reset();

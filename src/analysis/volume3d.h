@@ -56,8 +56,9 @@ struct Progress {
     }
 };
 
-int workers();                               // threads per pass: max(2, min(8, cores - 2))
-// fn(i) for i in 0..n-1 on worker threads; Cancelled when progress->cancel is set; the first error rethrown
+int workers();                               // threads per pass: max(2, min(8, cores - 2)); in work ahead (BackgroundWork) fewer
+// fn(i) for i in 0..n-1 on worker threads; Cancelled when progress->cancel or the calling thread's cancel flag (cancel.h)
+// is set; the first error rethrown
 void parallel_for(int64_t n, const std::function<void(int64_t)>& fn, Progress* progress = nullptr, bool count = false);
 
 // ---- averaging the grid down
@@ -94,6 +95,14 @@ std::string volume_key(const OutputSet& o, const std::string& name, const std::s
 Average average_window(const std::shared_ptr<const OutputSet>& o, const std::string& name, const std::string& component,
                        const V3& lo, const V3& hi, int detail = kDefaultDetail, Progress* progress = nullptr,
                        const std::string& gradient = "stored");
+// what averaging this window reads from files, bytes: 0 when it is kept, or its grid is in memory; infinite for a field that
+// is computed from the velocity first
+double read_bytes(const std::shared_ptr<const OutputSet>& o, const std::string& name, const std::string& component,
+                  const V3& lo, const V3& hi, int detail, const std::string& gradient = "stored");
+// The coarse copy to show such a volume from first, while its own average is made: the smallest there is; null: none. (Not
+// the same numbers: the copies hold block means, and the length of a mean is not the mean of the lengths)
+std::shared_ptr<const OutputSet> first_look(const std::shared_ptr<const OutputSet>& o, const std::string& name,
+                                            const std::string& gradient, std::vector<int> levels);
 int64_t drop_volumes();                      // forget the averaged and prepared cubes; the bytes freed
 void cap_volumes(bool on);                   // a job runs: none kept
 bool volumes_capped();
@@ -133,8 +142,9 @@ struct Prepared {
 // 'fitted': a linear scale's levels follow the values where a few extreme ones would leave the rest a level or two (a
 // stream count of 1 to 30,000)
 std::shared_ptr<const Prepared> prepare(const Average& avg, bool log, Progress* progress = nullptr, bool fitted = false);
-std::shared_ptr<const Prepared> prepared_hit(const OutputSet& o, const std::string& name, const std::string& component,
-                                             const V3& lo, const V3& hi, int detail, bool log,
+// the volume of this window when it is kept (null: it is not); nothing is read for it
+std::shared_ptr<const Prepared> prepared_hit(const std::shared_ptr<const OutputSet>& o, const std::string& name,
+                                             const std::string& component, const V3& lo, const V3& hi, int detail, bool log,
                                              const std::string& gradient = "stored", bool fitted = false);
 
 // ---- the transfer function

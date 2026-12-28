@@ -67,6 +67,7 @@ std::vector<std::pair<std::string, std::string>> file_filters();   // (format, t
 // ---- file names (explore_save.py)
 std::string piece(const std::string& text);
 std::string num(double v, int decimals = 2);
+std::string at_redshift(double z);                                 // "z = 0.50": a redshift wherever the app names one
 // (simulation, 'z0.00' | 'snap099' | '', prefix, 'grid1024')
 std::array<std::string, 4> output_pieces(const explore::OutputSet& o);
 std::string field_piece(const explore::OutputSet& o, const std::string& field, const std::string& component,
@@ -107,6 +108,8 @@ struct GridName {
     bool smooth3d = false, contours = false;
     std::string gradient = "stored";
     std::optional<std::array<double, 4>> part;      // the part of the slice shown (fractions of the box; none: all)
+    std::string about;                              // what a preset's panels show and where ('': their layout and slice)
+    bool after_first = false;                       // ... of several outputs or fields: named after the first panel's output
 };
 std::string grid_stem(const GridName& g);
 
@@ -135,6 +138,7 @@ json::object vectors_json(const ArrowLayer& a, const Frame& f);
 json::object voids_json(const VoidLayer& v, const Frame& f);
 json::array critical_json(const CritLayer& c, const Frame& f);
 json::object flow_json(const FlowLayer& fl, const Frame& f);    // the flow layer is in fractions of the picture
+json::object marks_json(const MarkLayer& m, const Frame& f);    // as the marks are
 
 // ---- the values (explore_save.save_values): '.npy' values[iy, ix] from the bottom, float64; '.csv' 'x,y,value' at the
 // cell centres. 'plane' n0 x n1, rows along the first in-plane axis. Returns the path written; throws on failure.
@@ -185,18 +189,24 @@ private:
 };
 
 // ---- the helper that draws: python/plot/plot_explore_figure.py FOLDER OUT, one at a time
+// writes a figure's data files into the folder given and returns its description (figure.json)
+using Bundle = std::function<boost::json::object(const std::string& folder)>;
+
 class Drawer : public QObject {
 public:
     explicit Drawer(QObject* parent = nullptr);
     ~Drawer() override;
     // done(ok, the files written or the error, a note). The app draws the figure itself (unless LAMINA_NATIVE_FIGURES=0)
     // on a worker thread (figure_draw.h); what that drawer cannot draw, or a drawing that fails, goes to the script.
-    // (figure: the folder's figure.json not written, its description handed over: the native drawer reads it, and
-    // writes it into the folder only for the script)
-    void start(const std::string& folder, const std::string& out,
-               std::function<void(bool, const std::string&, const std::string&)> done,
-               std::shared_ptr<const boost::json::object> figure = nullptr);
-    bool busy() const;
+    // The figure's data are written by 'bundle' on that thread too, into a temporary folder: the native drawer reads the
+    // description as it is given, the script from the folder's figure.json. A bundle that fails: the note is "no_data".
+    // While a figure is being drawn another one is refused
+    void start(const std::string& out, std::function<void(bool, const std::string&, const std::string&)> done, Bundle bundle);
+    bool drawing() const { return proc_ != nullptr || native_busy_; }
+    // some other file, written by 'file' on a thread of its own, one after the other: done(true, what it gives) or
+    // done(false, why it threw)
+    void write(std::function<std::string()> file, std::function<void(bool, const std::string&)> done);
+    bool busy() const { return drawing() || writing_ > 0; }
 
 private:
     void start_python(const std::string& out, const std::string& why_not_native);
@@ -204,6 +214,8 @@ private:
     QProcess* proc_ = nullptr;
     std::thread native_;              // the native drawer's worker (joined before the next one, and at the end)
     bool native_busy_ = false;
+    std::thread writer_;              // the last write()'s, which joins the one before it
+    int writing_ = 0;
     std::string folder_;
     std::function<void(bool, const std::string&, const std::string&)> done_;
 };

@@ -1,5 +1,6 @@
 #include "pointstack.h"
 #include "../machine_limits.h"
+#include "side_by_side.h"
 
 #include <algorithm>
 #include <chrono>
@@ -159,33 +160,44 @@ std::vector<std::pair<int64_t, uint32_t>> PointStack::overflow() const {
 
 std::vector<float> PointStack::read_runs(const std::string& file, const StackField& f,
                                          const std::vector<int64_t>& offsets, int64_t step) const {
-    const int64_t per = step / f.item;                     // values per run
-    std::vector<float> out(size_t(per) * offsets.size());
-    std::vector<uint8_t> buf(f.item == 4 ? 0 : static_cast<size_t>(step));   // (float32 is read straight into 'out')
+    const int64_t per = step / f.item, runs = int64_t(offsets.size());       // values per run
+    std::vector<float> out(size_t(per * runs));
+    std::vector<uint8_t> raw(f.item == 4 ? 0 : static_cast<size_t>(step * runs));   // (float32 is read straight into 'out')
     const int fd = ::open((fs::path(path) / file).generic_string().c_str(), O_RDONLY);
     if (fd < 0) fail((fs::path(path) / file).generic_string() + " cannot be opened");
-    for (size_t r = 0; r < offsets.size(); r++) {
-        float* o = out.data() + r * size_t(per);
-        uint8_t* into = f.item == 4 ? reinterpret_cast<uint8_t*>(o) : buf.data();
+    const struct Close {
+        int fd;
+        ~Close() { ::close(fd); }
+    } closes{fd};
+    // (a slice is one long run, a cut across the slices thousands of short ones: read side by side, a megabyte at most
+    // at a time)
+    constexpr int64_t kPiece = int64_t(1) << 20;
+    uint8_t* const to = f.item == 4 ? reinterpret_cast<uint8_t*>(out.data()) : raw.data();
+    const int64_t pieces = (step + kPiece - 1) / kPiece;
+    side_by_side(runs * pieces, 16, [&](int64_t q) {
+        const int64_t r = q / pieces, from = q % pieces * kPiece, want = std::min(kPiece, step - from);
+        uint8_t* into = to + r * step + from;
+        stop_if_cancelled();
         int64_t got = 0;
-        while (got < step) {
-            const ssize_t k = ::pread(fd, into + got, size_t(step - got), off_t(offsets[r] + got));
+        while (got < want) {
+            const ssize_t k = ::pread(fd, into + got, size_t(want - got), off_t(offsets[size_t(r)] + from + got));
             if (k <= 0) break;
             got += k;
         }
-        if (got < step) std::memset(into + got, 0, size_t(step - got));     // a file still growing: zeros
-        if (f.item == 4) {
-        } else if (f.item == 2) {
-            for (int64_t q = 0; q < per; q++) {
-                uint16_t u;
-                std::memcpy(&u, buf.data() + 2 * q, 2);
-                o[q] = float(u);
-            }
-        } else {
-            for (int64_t q = 0; q < per; q++) o[q] = float(buf[size_t(q)]);
+        if (got < want) std::memset(into + got, 0, size_t(want - got));     // a file still growing: zeros
+    });
+    const int64_t values = per * runs;
+    if (f.item == 2) {
+#pragma omp parallel for schedule(static) if (values > (1 << 18))
+        for (int64_t q = 0; q < values; q++) {
+            uint16_t u;
+            std::memcpy(&u, raw.data() + 2 * q, 2);
+            out[size_t(q)] = float(u);
         }
+    } else if (f.item != 4) {
+#pragma omp parallel for schedule(static) if (values > (1 << 18))
+        for (int64_t q = 0; q < values; q++) out[size_t(q)] = float(raw[size_t(q)]);
     }
-    ::close(fd);
     return out;
 }
 
@@ -237,12 +249,12 @@ std::vector<float> PointStack::column(const std::string& name, int64_t i) const 
     } else {                                           // the whole field, a slice at a time: its column i
         out.resize(size_t(slices * nv * f.comps));
         const int64_t step = nv * nu * f.comps * f.item;
-        for (int64_t k = 0; k < slices; k++) {
+        side_by_side(slices, 4, [&](int64_t k) {        // (a few slices in memory at a time)
             const auto s = read_runs(f.file, f, {k * step}, step);
             for (int64_t r = 0; r < nv; r++)
                 for (int c = 0; c < f.comps; c++)
                     out[size_t((k * nv + r) * f.comps + c)] = s[size_t((r * nu + i) * f.comps + c)];
-        }
+        });
     }
     if (name == "streams") {
         const int64_t plane = nv * nu;

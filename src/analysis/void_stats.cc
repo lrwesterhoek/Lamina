@@ -810,27 +810,10 @@ std::array<double, 3> vic_fraction(const std::vector<uint8_t>& vic, int n_boot, 
 }
 
 std::vector<uint8_t> distinct_mask(const VoidCatalogue& cat, const std::vector<uint8_t>& sample) {
-    const size_t nv = cat.size();
-    std::vector<uint8_t> out(nv, 0);
-    bool any = false;
-    for (auto s : sample) any = any || s;
-    std::vector<size_t> rows;
-    for (size_t i = 0; i < nv; i++)
-        if (cat.well_resolved[i] && std::isfinite(cat.r_eff_mpc[i])) rows.push_back(i);
-    if (rows.empty() || !any) return out;
-    std::vector<Cell> rc;
-    std::vector<float> rd;
-    std::vector<double> rv, re;
-    const float fcell = float(cat.frame.cell_mpc);
-    for (size_t i : rows) {
-        rc.push_back(cat.coords[i]);
-        rd.push_back(cat.delta_values[i]);
-        rv.push_back(cat.r_v_cells[i]);
-        re.push_back(double(cat.r_eff_mpc[i] / fcell));
-    }
-    const std::vector<uint8_t> keep = distinct_voids(rc, rd, rv, re, cat.frame);
-    for (size_t t = 0; t < rows.size(); t++)
-        if (keep[t] && sample[rows[t]]) out[rows[t]] = 1;
+    std::vector<uint8_t> out(cat.size(), 0);
+    if (std::none_of(sample.begin(), sample.end(), [](uint8_t s) { return s != 0; })) return out;
+    const std::vector<uint8_t> keep = distinct_resolved(cat);
+    for (size_t i = 0; i < out.size(); i++) out[i] = keep[i] && sample[i];
     return out;
 }
 

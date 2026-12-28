@@ -183,6 +183,10 @@
   2,
   "Error: FIELDS names fields, not options (got '-x'); a particle value to grid is SCALAR_DATASET=NAME.\n"
  ],
+ "dtfe: an unknown EXPLORE_TABLES refused": [
+  2,
+  "Error: EXPLORE_TABLES: unknown table 'walls' (one of tree, skeleton, fold_class, nexus_class, fates, or all)\n"
+ ],
  "dtfe: an unknown MEAN_FIELD_EXTRA refused": [
   2,
   "Error: unknown MEAN_FIELD_EXTRA 'tweb' (one of potential, qcriterion, helicity, helmholtz, tidal, acceleration, velocity_linear, momentum, density_gradient, or all)\n"
@@ -482,6 +486,10 @@
  "ps: an option in FIELDS": [
   2,
   "Error: FIELDS names fields, not options (got '-x'); a particle value to grid is SCALAR_DATASET=NAME.\n"
+ ],
+ "ps: an unknown EXPLORE_TABLES refused": [
+  2,
+  "Error: EXPLORE_TABLES: unknown table 'walls' (one of tree, skeleton, fold_class, nexus_class, fates, or all)\n"
  ],
  "ps: an unknown MEAN_FIELD_EXTRA refused": [
   2,

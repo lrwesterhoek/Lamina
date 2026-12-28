@@ -20,7 +20,7 @@ public:
     using Row = std::array<std::string, 5>;             // explore::ClickAnswer's
 
     explicit AnswerStrip(QWidget* parent = nullptr);
-    void set_void(const QString& html);                 // the void's line ('': none is chosen)
+    void set_void(const QString& html, bool chosen = true);      // the void's line ('': none is chosen); not 'chosen': without its buttons
     // the streams' line; 'button': what gets them, at its end ('': nothing to do)
     void say(const QString& html, const QString& button = QString());
     // the answer: the table opens with it, unless it was closed by its cross. No rows (an output without streams): it closes

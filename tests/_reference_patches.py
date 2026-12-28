@@ -91,7 +91,12 @@ def apply_own_file():
             return out
         ps = self.estimator == "ps"
         part = ps and bool(self.window)
-        env = {} if self.periodic and not part else {"MEAN_FIELD_GRIDS": "0", "MEAN_FIELD_EXTRA": "", "TNG_FIELDS": ""}
+        copies = ("--coarse-copies", "--fast-read-copies", "--keep-free-gb")
+        if self.grid >= 512 and not part and not any(o in out[-1].argv for o in copies):
+            # the run makes the copies that this step would make of its grids
+            out[-1].argv.extend(["--coarse-copies", "512", "256"] if ps else [])
+            out[-1].argv.extend(["--fast-read-copies", "main", "--keep-free-gb", "100"])
+        env = {} if self.periodic and not part else {"MEAN_FIELD_GRIDS": "0", "MEAN_FIELD_EXTRA": "", "TNG_FIELDS": "", "EXPLORE_TABLES": ""}
         env["GRID_SIZE"] = "0" if part else str(self.grid)
         env.update({"VOIDS": "0"} if part else {})
         env["FIELDS"] = " ".join(self.fields if ps else rs.dtfe_fields(self.fields))

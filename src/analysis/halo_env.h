@@ -111,10 +111,6 @@ DensityEnvironment density_environment(const OutputInput& in, int k, double box_
 int web_class(const double* ev3, double lambda_th);
 extern const char* const kWebNames[4];
 
-// The eigen-decomposition of a symmetric 3x3 matrix given as (00, 01, 02, 11, 12, 22): eigenvalues descending, unit
-// eigenvectors (vec[k] = eigenvector k) with the sign that makes the largest component positive.
-void sym3_eigen(const double* h6, double ev[3], double vec[3][3]);
-
 // |cos| of the angle between two vectors (NaN when either has no length).
 double abs_cos(const double* v, const double* w);
 

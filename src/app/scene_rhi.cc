@@ -24,13 +24,19 @@ namespace scene = explore::scene;
 namespace vol = explore::vol;
 
 #ifdef LAMINA_NO_RHI
+struct SceneShaders::Impl {};
+SceneShaders::SceneShaders() = default;
+SceneShaders::~SceneShaders() = default;
+bool SceneShaders::compile_one() { return false; }
 struct ScenePass::Impl {};
-ScenePass::ScenePass(QRhi*) { throw std::runtime_error("this build's Qt has no RHI headers"); }
+ScenePass::ScenePass(QRhi*, SceneShaders&) { throw std::runtime_error("this build's Qt has no RHI headers"); }
 ScenePass::~ScenePass() = default;
 void ScenePass::set(std::shared_ptr<const scene::Scene>) {}
 void ScenePass::forget_volume() {}
 void ScenePass::drop_larger(int, int) {}
-QImage ScenePass::draw(const Volume&, const vol::MarchParams&, const scene::View&, int, int, bool, int) { return {}; }
+QImage ScenePass::draw(const Volume&, const vol::MarchParams&, const scene::View&, int, int, bool, int, const std::atomic<bool>*) {
+    return {};
+}
 int64_t ScenePass::held_bytes() const { return 0; }
 #else
 
@@ -333,6 +339,7 @@ QShader bake(const std::string& body, QShader::Stage stage, const char* defines 
 }
 
 constexpr int kFrameLayers = 4;                  // layers per GPU frame: a slow GPU's driver stops a long one
+constexpr int kStopLayers = 2;                   // ... of a picture that may be given up between two frames
 
 template <class T>
 using Own = std::unique_ptr<T>;
@@ -345,6 +352,33 @@ T* made(T* r, const char* what) {
     return r;
 }
 }  // namespace
+
+struct SceneShaders::Impl {
+    enum { line_v, line_f, ball_v, ball_f, glow_v, glow_f, mesh_v, mesh_f, full_v, slab_f, count };
+    QShader made[count];
+    int n = 0;
+    void next() {
+        struct Source {
+            const char* body;
+            QShader::Stage stage;
+            const char* defines;
+        };
+        static const Source sources[count] = {
+            {kLineVertex, QShader::VertexStage, ""}, {kLineFragment, QShader::FragmentStage, ""},
+            {kBallVertex, QShader::VertexStage, ""}, {kBallFragment, QShader::FragmentStage, ""},
+            {kBallVertex, QShader::VertexStage, "#define GLOW\n"}, {kBallFragment, QShader::FragmentStage, "#define GLOW\n"},
+            {kMeshVertex, QShader::VertexStage, ""}, {kMeshFragment, QShader::FragmentStage, ""},
+            {kFullVertex, QShader::VertexStage, ""}, {kSlabFragment, QShader::FragmentStage, ""}};
+        made[n] = bake(sources[n].body, sources[n].stage, sources[n].defines);
+        n++;
+    }
+};
+SceneShaders::SceneShaders() : d(std::make_unique<Impl>()) {}
+SceneShaders::~SceneShaders() = default;
+bool SceneShaders::compile_one() {
+    if (d->n < Impl::count) d->next();
+    return d->n < Impl::count;
+}
 
 struct ScenePass::Impl {
     QRhi* rhi;
@@ -370,15 +404,16 @@ struct ScenePass::Impl {
     Own<QRhiGraphicsPipeline> p_line, p_ball, p_glow, p_mesh, p_slab, p_last;
     Volume volume;
 
-    explicit Impl(QRhi* r) : rhi(r) {
+    Impl(QRhi* r, SceneShaders& shaders) : rhi(r) {
         for (const auto f : {QRhiTexture::RGBA16F, QRhiTexture::R32F, QRhiTexture::D32F})
             if (!rhi->isTextureFormatSupported(f, QRhiTexture::RenderTarget)) throw std::runtime_error("the GPU cannot draw the presets");
         if (!rhi->isFeatureSupported(QRhi::Instancing)) throw std::runtime_error("the GPU cannot draw the presets");
-        line_v = bake(kLineVertex, QShader::VertexStage), line_f = bake(kLineFragment, QShader::FragmentStage);
-        ball_v = bake(kBallVertex, QShader::VertexStage), ball_f = bake(kBallFragment, QShader::FragmentStage);
-        glow_v = bake(kBallVertex, QShader::VertexStage, "#define GLOW\n"), glow_f = bake(kBallFragment, QShader::FragmentStage, "#define GLOW\n");
-        mesh_v = bake(kMeshVertex, QShader::VertexStage), mesh_f = bake(kMeshFragment, QShader::FragmentStage);
-        full_v = bake(kFullVertex, QShader::VertexStage), slab_f = bake(kSlabFragment, QShader::FragmentStage);
+        while (shaders.compile_one()) {
+        }
+        using S = SceneShaders::Impl;
+        const auto& s = shaders.d->made;
+        line_v = s[S::line_v], line_f = s[S::line_f], ball_v = s[S::ball_v], ball_f = s[S::ball_f], glow_v = s[S::glow_v];
+        glow_f = s[S::glow_f], mesh_v = s[S::mesh_v], mesh_f = s[S::mesh_f], full_v = s[S::full_v], slab_f = s[S::slab_f];
         numbers.reset(made(rhi->newBuffer(QRhiBuffer::Dynamic, QRhiBuffer::UniformBuffer, 17 * 16), "numbers"));
         nearest.reset(made(rhi->newSampler(QRhiSampler::Nearest, QRhiSampler::Nearest, QRhiSampler::None, QRhiSampler::ClampToEdge,
                                            QRhiSampler::ClampToEdge), "sampler"));
@@ -557,7 +592,7 @@ struct ScenePass::Impl {
     }
 };
 
-ScenePass::ScenePass(QRhi* rhi) : d(std::make_unique<Impl>(rhi)) {}
+ScenePass::ScenePass(QRhi* rhi, SceneShaders& shaders) : d(std::make_unique<Impl>(rhi, shaders)) {}
 ScenePass::~ScenePass() { d->drop_pictures(); }
 
 void ScenePass::set(std::shared_ptr<const scene::Scene> s) {
@@ -574,7 +609,8 @@ int64_t ScenePass::held_bytes() const {
     return d->bytes + (d->size.isEmpty() ? 0 : int64_t(d->size.width()) * d->size.height() * 52);      // (bytes a pixel of all the pictures)
 }
 
-QImage ScenePass::draw(const Volume& v, const vol::MarchParams& p, const scene::View& view, int width, int height, bool quick, int layers) {
+QImage ScenePass::draw(const Volume& v, const vol::MarchParams& p, const scene::View& view, int width, int height, bool quick, int layers,
+                       const std::atomic<bool>* stop) {
     QRhi* rhi = d->rhi;
     d->make_pictures(width, height);
     d->bind_volume(v);
@@ -639,8 +675,13 @@ QImage ScenePass::draw(const Volume& v, const vol::MarchParams& p, const scene::
         cb->setShaderResources(b);
         cb->draw(3);
     };
+    const int per_frame = stop ? kStopLayers : kFrameLayers;
     for (int i = 0; i < layers; i++) {
-        if (i && i % kFrameLayers == 0) end(), begin();
+        if (i && i % per_frame == 0) {
+            end();
+            if (stop && *stop) throw vol::Cancelled();
+            begin();
+        }
         const int to = i % 2;
         cb->beginPass(d->to_layer[to].get(), QColor(0, 0, 0, 0), far);
         cb->setGraphicsPipeline(d->p_mesh.get());

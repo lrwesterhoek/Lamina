@@ -9,7 +9,6 @@
 
 #include <QCheckBox>
 #include <QComboBox>
-#include <QDir>
 #include <QDoubleSpinBox>
 #include <QFileDialog>
 #include <QFont>
@@ -24,11 +23,9 @@
 #include <QSpinBox>
 #include <QVBoxLayout>
 
-#include "../analysis/explore_data.h"
 #include "../analysis/jobqueue.h"
 #include "../analysis/jobs_detail.h"
 #include "../analysis/machine.h"
-#include "../analysis/run_layout.h"
 #include "../analysis/util.h"
 #include "folders.h"
 #include "job_tabs.h"
@@ -85,6 +82,7 @@ void set_prefix(QComboBox* c, const std::string& prefix) {
 }
 void fill_prefixes(QComboBox* c, const std::vector<std::string>& there) {
     const std::string now = prefix_of(c);
+    const KeepTyped typed(c, "");
     const QSignalBlocker quiet(c);
     while (c->count() > 1) c->removeItem(1);
     for (const auto& p : there) c->addItem(qs(p), qs(p));
@@ -107,30 +105,6 @@ protected:
         else QListWidget::keyPressEvent(e);
     }
 };
-
-// the folders of a data folder's runs: itself a level or two below it
-std::vector<std::string> run_folders(const std::string& root, bool box_sets) {
-    std::vector<std::string> out;
-    if (!jobs::root_ok(root)) return out;
-    auto take = [&](const QString& dir) {
-        const std::string d = ss(dir);
-        if (box_sets ? !QDir(dir + "/combined").entryList({"*.h5"}, QDir::Files).isEmpty() : runs::read_run(d)->marked) out.push_back(d);
-    };
-    const QDir top(qs(jobs::detail::expanded(root)));
-    for (const QString& a : top.entryList(QDir::Dirs | QDir::NoDotAndDotDot, QDir::Name)) {
-        take(top.filePath(a));
-        const QDir in(top.filePath(a));
-        for (const QString& b : in.entryList(QDir::Dirs | QDir::NoDotAndDotDot, QDir::Name)) take(in.filePath(b));
-    }
-    return out;
-}
-
-int planes_of(const std::string& sidecar) {
-    const auto side = read_json_file(sidecar);
-    if (!side || !side->is_object()) return 0;
-    const json::value* n = side->as_object().if_contains("planes");
-    return n && n->is_number() ? n->to_number<int>() : 0;
-}
 }  // namespace
 
 QWidget* JobTabs::build_plots_tab() {
@@ -562,37 +536,32 @@ int JobTabs::usual_snapshot(const QComboBox* c, const jobs::FigureOpt& o) const 
     return best;
 }
 
-// the cells of the grids the ticked snapshots have, and the 512th part of the box, in Mpc (0: not known); also the
-// fields those grids hold
-std::pair<double, double> JobTabs::plot_cells() {
-    const std::string sp = plots.sim.empty() || !jobs::root_ok(plots.data_root) ? "" : plots.sim_path();
-    std::string key = sp + "\x1f" + plots.method + "\x1f" + plots.prefix;
-    for (const auto n : plots.snapshots) key += " " + std::to_string(n);
-    if (key == cells_key_) return cells_;
-    cells_key_ = key, cells_ = {0, 0}, map_fields_.clear();
-    if (sp.empty()) return cells_;
-    map_fields_ = plots.map_fields();
-    double box = runs::read_run(sp)->box;
-    std::vector<std::string> dirs;
-    for (const auto n : plots.snapshots) dirs.push_back(join(sp, "snapdir_" + jobs::detail::snap3(n)));
-    for (const auto& s : jobs::snapshots(sp)) dirs.push_back(join(sp, "snapdir_" + jobs::detail::snap3(s.n)));
-    for (const auto& d : dirs) {
-        if (box <= 0)
-            if (const auto b = explore::header_value(join(d, "combined_" + d.substr(d.size() - 3) + ".hdf5"), "BoxSize")) box = *b / 1000;
-        for (const std::string& pre : {plots.prefix.empty() ? std::string("ps_output") : plots.prefix, std::string("output")}) {
-            if ((pre == "output" && (plots.method == "ps" || !plots.prefix.empty())) || (pre == "ps_output" && plots.method == "dtfe")) continue;
-            for (const char* ext : {".a_den", ".den"})
-                if (const auto shape = explore::grid_shape(join(d, pre + ext), 1); shape && box > 0 && cells_.first == 0) cells_.first = box / double(shape->first);
-        }
-        if (cells_.first > 0) break;
-    }
-    if (box > 0) cells_.second = box / 512;
+namespace {
+// as much of the job as says which of the simulation's output it draws
+jobs::PlotSpec output_of(const jobs::PlotSpec& p) {
+    jobs::PlotSpec out;
+    out.data_root = p.data_root, out.sim = p.sim, out.snapshots = p.snapshots, out.method = p.method, out.prefix = p.prefix;
+    return out;
+}
+std::string output_words(const jobs::PlotSpec& p) { return p.data_root + "\x1f" + p.sim + "\x1f" + p.method + "\x1f" + p.prefix; }
+}  // namespace
+
+// of the ticked snapshots; until they are known those of the snapshots ticked before
+lists::Cells JobTabs::plot_cells() {
+    const std::string of = output_words(plots);
+    std::string question = "cells\x1f" + of;
+    for (const auto n : plots.snapshots) question += " " + std::to_string(n);
+    disk_.begin("cells");
+    const auto known = disk_.of<lists::Cells>("cells", question, [p = output_of(plots)] { return lists::cells(p); });
+    if (known) cells_ = *known;
+    else if (of != cells_of_) cells_ = {};
+    cells_of_ = of;
     return cells_;
 }
 
 void JobTabs::load_plots() {
-    const auto [cell, cell_512] = plot_cells();
-    plots.renew(cell, cell_512);
+    const lists::Cells grids = plot_cells();
+    plots.renew(grids.cell, grids.cell_512);
     for (int i = 0; i < fig_list_->count(); i++) {
         QListWidgetItem* it = fig_list_->item(i);
         if (const std::string key = ss(it->data(Qt::UserRole).toString()); !key.empty())
@@ -615,7 +584,8 @@ void JobTabs::load_plots() {
     pl_least_->setValue(int(plots.min_count));
     pl_seed_->setValue(int(plots.seed));
     pl_redraw_->setChecked(plots.redraw);
-    for (auto& ow : opt_widgets_) set_opt(ow.opt, ow.w, plots.opt(ow.set_key, ow.opt.key));
+    for (auto& ow : opt_widgets_)
+        if (!ow.waits) set_opt(ow.opt, ow.w, plots.opt(ow.set_key, ow.opt.key));
 }
 
 void JobTabs::read_plots() {
@@ -635,37 +605,49 @@ void JobTabs::read_plots() {
     for (const auto& ow : opt_widgets_) {
         json::value& grp = opts[ow.set_key];
         if (!grp.is_object()) grp = json::object();
-        grp.as_object()[ow.opt.key] = get_opt(ow.opt, ow.w);
+        grp.as_object()[ow.opt.key] = ow.waits ? plots.opt(ow.set_key, ow.opt.key) : get_opt(ow.opt, ow.w);
     }
     if (json::value* v = opts.if_contains("panels"))                      // (only the panel whose tick is grey)
         if (json::object& p = v->as_object(); p["panels"] == "sheet" && p["image"] == false) p["panels"] = jobs::kNoneTicked;
     plots.options = opts;
     if (plots.smooth > 0) {                 // an older job's cells, until the size of one is known or a length is given
-        const auto [cell, cell_512] = plot_cells();
-        plots.renew(cell, cell_512);
+        const lists::Cells grids = plot_cells();
+        plots.renew(grids.cell, grids.cell_512);
         const QSignalBlocker quiet(pl_smooth_.box), too(pl_smooth_maps_.box);
         pl_smooth_.box->setValue(plots.smooth_mpc);
         pl_smooth_maps_.box->setValue(plots.smooth_maps_mpc);
     }
 }
 
-// the lists of what the chosen simulation and the data folder have
+namespace {
+std::string choices_of(const std::string& sim, const std::string& root) { return "choices\x1f" + sim + "\x1f" + root; }
+}  // namespace
+
+// the lists of what the chosen simulation and the data folder have; an option whose list is not known yet waits for it
 void JobTabs::fill_plot_choices() {
-    cells_key_ = "\x1f";
-    const std::string path = sim_path(), root = data_root_text();
-    const std::vector<std::string> sidecars = path.empty() ? std::vector<std::string>{} : jobs::plane_sidecars(path);
-    const std::vector<jobs::SnapInfo> snaps = path.empty() ? std::vector<jobs::SnapInfo>{} : jobs::snapshots(path);
-    std::vector<std::string> sims = jobs::simulations(root);
+    const std::string root = data_root_text();
+    disk_.begin("choices");
+    const auto there = disk_.of<lists::PlotChoices>("choices", choices_of(sim, root), [sim = sim, root] { return lists::plot_choices(sim, root); });
+    const auto folders_of = [&](bool box_sets) {
+        return disk_.of<std::vector<std::string>>("choices", (box_sets ? "box sets\x1f" : "runs\x1f") + root, [root, box_sets] { return lists::run_folders(root, box_sets); });
+    };
+    std::vector<std::string> sims = sims_ ? sims_->names : std::vector<std::string>{};
     std::sort(sims.begin(), sims.end(), jobs::sim_less);
-    fill_prefixes(pl_prefix_, path.empty() ? std::vector<std::string>{} : jobs::output_prefixes(path));
-    std::optional<std::vector<std::string>> run_dirs, set_dirs;
+    if (there) fill_prefixes(pl_prefix_, there->prefixes);
+    std::optional<std::optional<std::vector<std::string>>> run_dirs, set_dirs;
     const bool moved = !choices_root_.empty() && choices_root_ != root && !sims.empty();      // another data folder: its own simulations
-    if (!root.empty()) choices_root_ = root;
+    if (!root.empty() && sims_) choices_root_ = root;
     auto none_here = [&](const std::vector<std::string>& names) {
         return std::none_of(names.begin(), names.end(), [&](const std::string& s) { return jobs::detail::contains(sims, s); });
     };
+    const std::vector<jobs::SnapInfo> none;
     for (auto& ow : opt_widgets_) {
         const std::string& kind = ow.opt.kind;
+        auto& dirs = kind == "run" ? run_dirs : set_dirs;
+        if ((kind == "run" || kind == "box_set") && !dirs) dirs = folders_of(kind == "box_set");
+        ow.waits = kind == "plane" || kind == "snapshot" ? !there : kind == "simulation" || kind == "sims" ? !sims_ : kind == "run" || kind == "box_set" ? !*dirs : false;
+        if (ow.waits) continue;
+        const std::vector<jobs::SnapInfo>& snaps = there ? there->snaps : none;
         json::value now = plots.opt(ow.set_key, ow.opt.key);
         if ((kind == "snapshot" && !snaps.empty() && now != 0 && std::none_of(snaps.begin(), snaps.end(), [&](const auto& s) { return double(s.n) == number_of(now); })) ||
             (moved && (kind == "simulation" || kind == "sims") && none_here(jobs::words(py_str(now)))))
@@ -675,11 +657,9 @@ void JobTabs::fill_plot_choices() {
         if (kind == "plane") {
             c->clear();
             c->addItem(ow.set_key == "pointeval" ? "the first that fits" : "choose a slice", QString(""));
-            for (const auto& sc : sidecars) {
-                const std::string stem = name_of(sc).substr(0, name_of(sc).rfind('.'));
-                const std::string bin = sc.substr(0, sc.rfind('.')) + ".bin";
-                c->addItem(qs(stem + "  (" + jobs::plane_shape(bin) + ")"), qs(sc));
-                c->setItemData(c->count() - 1, planes_of(sc), Qt::UserRole + 1);
+            for (const auto& sl : there->slices) {
+                c->addItem(qs(sl.text), qs(sl.sidecar));
+                c->setItemData(c->count() - 1, sl.planes, Qt::UserRole + 1);
             }
         } else if (kind == "snapshot") {
             c->clear();
@@ -693,11 +673,9 @@ void JobTabs::fill_plot_choices() {
             c->addItem(qs(ow.opt.help), QString(""));
             for (const auto& s : sims) c->addItem(qs(s), qs(s));
         } else if (kind == "run" || kind == "box_set") {
-            auto& dirs = kind == "run" ? run_dirs : set_dirs;
-            if (!dirs) dirs = run_folders(root, kind == "box_set");
             c->clear();
             c->addItem(qs(ow.opt.help), QString(""));
-            for (const auto& d : *dirs) c->addItem(qs(name_of(d)), qs(d));
+            for (const auto& d : **dirs) c->addItem(qs(name_of(d)), qs(d));
             c->addItem("Other folder…", QString(kBrowse));
         } else if (kind == "sims") {
             auto* lw = qobject_cast<QListWidget*>(ow.w);
@@ -720,13 +698,15 @@ void JobTabs::fill_plot_choices() {
 
 // the snapshots and output prefixes of a set's second simulation ("other")
 void JobTabs::fill_other_snaps() {
+    disk_.begin("other");
     for (auto& ow : opt_widgets_) {
         if (ow.opt.kind != "snapshots" && !ow.opt.outputs) continue;
         const std::string other = py_str(plots.opt(ow.set_key, "other")), sim = other.empty() ? plots.sim : other;
-        const std::string path = sim.empty() || !jobs::root_ok(plots.data_root) ? "" : jobs::sim_dir(sim, plots.data_root);
-        if (path == other_sim_) return;
+        const std::string of = choices_of(sim, plots.data_root);
+        const auto there = disk_.of<lists::PlotChoices>("other", of, [sim, root = plots.data_root] { return lists::plot_choices(sim, root); });
+        if (!there || of == other_sim_) return;
         if (ow.opt.outputs) {
-            fill_prefixes(static_cast<QComboBox*>(ow.w), path.empty() ? std::vector<std::string>{} : jobs::output_prefixes(path));
+            fill_prefixes(static_cast<QComboBox*>(ow.w), there->prefixes);
             continue;
         }
         auto* lw = qobject_cast<QListWidget*>(ow.w);
@@ -734,7 +714,7 @@ void JobTabs::fill_other_snaps() {
         json::value now = plots.opt(ow.set_key, ow.opt.key);
         std::string kept;
         lw->clear();
-        for (const auto& s : path.empty() ? std::vector<jobs::SnapInfo>{} : jobs::snapshots(path)) {
+        for (const auto& s : there->snaps) {
             auto* it = new QListWidgetItem(qs(jobs::detail::snap3(s.n) + (s.z ? jobs::detail::fmt("   z = %.2f", *s.z) : "")));
             it->setData(Qt::UserRole, qs(std::to_string(s.n)));
             it->setFlags(it->flags() | Qt::ItemIsUserCheckable);
@@ -747,7 +727,7 @@ void JobTabs::fill_other_snaps() {
         set_opt(ow.opt, lw, now);
         if (plots.options.is_object())
             if (json::value* g = plots.options.as_object().if_contains(ow.set_key); g && g->is_object()) g->as_object()[ow.opt.key] = get_opt(ow.opt, lw);
-        other_sim_ = path;
+        other_sim_ = of;
     }
 }
 
@@ -814,10 +794,10 @@ void JobTabs::sync_plots() {
     if (tabs_->currentIndex() == PLOTS) plot_cells();
     if (auto* list = findChild<QListWidget*>("fields_maps")) {           // the fields these grids hold
         const QSignalBlocker quiet(list);
-        const bool any = map_fields_.empty() || plots.grids_coming();
+        const bool any = cells_.fields.empty() || plots.grids_coming();
         for (int i = 0; i < list->count(); i++) {
             QListWidgetItem* it = list->item(i);
-            const bool there = any || map_fields_.count(ss(it->data(Qt::UserRole).toString())) > 0;
+            const bool there = any || cells_.fields.count(ss(it->data(Qt::UserRole).toString())) > 0;
             it->setFlags(it->flags().setFlag(Qt::ItemIsEnabled, there));
             it->setToolTip(there ? list->toolTip() : "Not in these grids");
         }
@@ -832,7 +812,7 @@ void JobTabs::sync_plots() {
     row(pl_prefix_, plots.uses("prefix"));
     const bool of_maps = plots.smooths(true), of_voids = plots.smooths(false);
     row(pl_smooth_row_, of_maps || of_voids);
-    const double cell = (of_maps && plots.smooth_maps_mpc > 0) || (of_voids && plots.smooth_mpc > 0) ? plot_cells().first : 0;
+    const double cell = (of_maps && plots.smooth_maps_mpc > 0) || (of_voids && plots.smooth_mpc > 0) ? plot_cells().cell : 0;
     for (const auto& [s, on, mpc] : {std::tuple{&pl_smooth_maps_, of_maps, plots.smooth_maps_mpc}, std::tuple{&pl_smooth_, of_voids, plots.smooth_mpc}}) {
         for (QWidget* w : std::initializer_list<QWidget*>{s->label, s->box, s->cells}) w->setVisible(on);
         s->cells->setText(plots.smooth > 0      ? qs("= " + jobs::g_text(plots.smooth) + " cells")
@@ -851,14 +831,16 @@ void JobTabs::sync_plots() {
     row(pl_redraw_, plots.uses("redraw"));
     pl_box_->setVisible(plots.uses("estimator") || plots.uses("prefix") || plots.uses("smoothing") || boot || least || seed || plots.uses("redraw"));
     // the sets this simulation has no data for yet: grey, with what is missing
-    const std::string key = plots.data_root + "\x1f" + plots.sim + "\x1f" + plots.method + "\x1f" + plots.prefix;
-    if (tabs_->currentIndex() == PLOTS && key != on_disk_key_) on_disk_key_ = key, on_disk_ = plots.on_disk();
+    disk_.begin("figures");
+    std::optional<std::set<std::string>> on_disk;
+    if (tabs_->currentIndex() == PLOTS)
+        on_disk = disk_.of<std::set<std::string>>("figures", "figures\x1f" + output_words(plots), [p = output_of(plots)] { return p.on_disk(); });
     const QSignalBlocker quiet(fig_list_);
     for (int i = 0; i < fig_list_->count(); i++) {
         QListWidgetItem* it = fig_list_->item(i);
         const jobs::FigureSet* fs = jobs::figure_table().find(ss(it->data(Qt::UserRole).toString()));
         if (!fs) continue;
-        const std::string why = plots.sim.empty() || on_disk_key_ != key ? "" : plots.cannot(*fs, on_disk_);
+        const std::string why = plots.sim.empty() || !on_disk ? "" : plots.cannot(*fs, *on_disk);
         it->setText(qs(fs->title + (why.empty() ? "" : "   (" + why + ")")));
         it->setData(Qt::ForegroundRole, why.empty() ? QVariant() : QVariant(QColor("gray")));
     }

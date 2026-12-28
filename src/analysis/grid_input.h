@@ -53,8 +53,9 @@ OutputInput find_output(const std::string& path, const InputOverrides& ov);
 std::vector<std::string> snapshot_files(const OutputInput& in);
 
 // The density in rho/rho_bar, float32, averaged over k^3 blocks (k = 1: as stored). A physical-units grid is divided
-// by the header's rho_bar, as FieldSet.density(units='mean').
-Grid<float> read_density(const OutputInput& in, int k);
+// by the header's rho_bar, as FieldSet.density(units='mean'). 'copies': off a coarse copy ('lamina coarse') whose cells fit
+// the blocks where there is one: the same means to float32's rounding, 0.5 GB read for the 275 GB of 4096^3
+Grid<float> read_density(const OutputInput& in, int k, bool copies = false);
 
 // read_density(in, 1)'s values one plane at a time, by any number of threads at once and without the rest of the grid: a
 // cubic 3D grid set. What the stored values are divided by (read_density's rule: every 997th of all of them) is taken from

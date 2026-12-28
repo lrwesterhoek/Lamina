@@ -2,7 +2,7 @@
 A random displacement field moves a 32^3 lattice of particles; its larger and smaller amplitudes are the later and the
 earlier snapshots, a cloud-in-cell grid each. Checked for every snapshot: the basins (steepest descent of the smoothed
 contrast), each void's heir, who lives on in it, the shares and volumes, the core's volume change, shift and contrast, the
-classes and their counts; the same table from 1 and 4 threads and from particles in another order; the reference
+classes and their counts, the core's place, the basins' radii; the same table from 1 and 4 threads and from particles in another order; the reference
 snapshot in the middle; the numbers of the figures (ages, surroundings, walls, shares by size, surroundings and walls, the maps' slab)
 and plot_void_basins.py drawing them; particles missing from a snapshot; the refusals.
 Usage:  python3 tests/py_lamina_basins_test.py      (exit 0 = pass; needs ./lamina, h5py, numpy, scipy)"""
@@ -23,7 +23,7 @@ if not LAMINA.exists():
 try:
     import h5py
     import numpy as np
-    from scipy.ndimage import gaussian_filter
+    from scipy.ndimage import gaussian_filter, map_coordinates
 except ImportError as e:
     print(f"SKIP: needs h5py, numpy and scipy ({e})")
     sys.exit(0)
@@ -65,7 +65,7 @@ SNAPS = {"010": (0.5, 1.2), "020": (1.0, 2.2), "030": (2.0, 3.2), "040": (4.0, 4
 POS = {s: np.mod(lattice + amp * psi, BOX) for s, (_, amp) in SNAPS.items()}
 
 
-def write(root, order=None, drop=None, first=1):
+def write(root, order=None, drop=None, first=1, corner=0):          # corner: the grids' first cell lies that many cells from 0
     for s, (a, _) in SNAPS.items():
         d = root / f"snapdir_{s}"
         d.mkdir(parents=True, exist_ok=True)
@@ -80,8 +80,8 @@ def write(root, order=None, drop=None, first=1):
             g = f.create_group("PartType1")
             g["Coordinates"] = POS[s][o] * 1000                                       # kpc, as TNG's
             g["ParticleIDs"] = ids[o]
-        cic(POS[s]).tofile(d / "ps_output.a_den")
-        (d / "ps_output.gui.json").write_text(json.dumps({"dim": 3, "periodic": True, "box_mpc": [0.0, BOX] * 3}))
+        np.roll(cic(POS[s]), (-corner,) * 3, (0, 1, 2)).tofile(d / "ps_output.a_den")
+        (d / "ps_output.gui.json").write_text(json.dumps({"dim": 3, "periodic": True, "box_mpc": [corner * BOX / G, corner * BOX / G + BOX] * 3}))
     return [str(root / f"snapdir_{s}") for s in SNAPS]
 
 
@@ -162,8 +162,30 @@ def reference(ref, sigma=SIGMA, core_radius=CORE):
         out[s] = dict(heir=heir, lives_in=into, volume_ratio=ratio, core_volume=cv, core_delta=at, cls=cls,
                       core_share=np.where(nc > 0, pair.max(1) / np.maximum(nc, 1), np.nan),
                       matter_share=np.where(heir >= 0, given / np.maximum(np.bincount(own, minlength=nv), 1), np.nan),
-                      core_shift_mpc=np.linalg.norm(m, axis=1))
+                      core_shift_mpc=np.linalg.norm(m, axis=1), core_pos_mpc=np.mod(cen + m, BOX))
     return dict(n=nv, pos=cen, delta=d0.ravel()[r0], n_core=nc, volume=np.bincount(l0) * (BOX / G) ** 3), out
+
+
+BALL = (lambda u: u[(u**2).sum(1) <= 1])(2 * (np.stack(np.meshgrid(*[np.arange(32)] * 3, indexing="ij"), -1).reshape(-1, 3) + 0.5) / 32 - 1)
+
+
+def empty_radii(s, r08, pos, root="a"):
+    """Each basin's 'basin_r08_mpc' against the mean of the density in balls about its minimum: a fifth of the mean there,
+    less further in; none: no ball about it is so empty. The largest difference, and how many have a radius."""
+    rho = np.fromfile(TMP / f"{root}/snapdir_{s}/ps_output.a_den", np.float32).reshape(G, G, G).astype(float)
+    rho /= rho.mean()
+
+    def inside(p, r):
+        return map_coordinates(rho, ((p + r * BALL) / (BOX / G) - 0.5).T, order=1, mode="grid-wrap").mean()
+    worst = 0.
+    for p, r in zip(pos, r08):
+        if 0 < r < BOX / G:                                                      # (less than a cell: between two samples)
+            continue
+        if np.isfinite(r):
+            worst = max(worst, abs(inside(p, r) - 0.2), *(inside(p, k * r) - 0.2 for k in (0.4, 0.7, 0.9)))
+        else:
+            worst = max(worst, *(0.2 - inside(p, k * BOX / G) for k in (0.5, 1, 2, 4, 8)))
+    return worst, int(np.isfinite(r08).sum())
 
 
 def figure_numbers(t, at, ref, sigma):
@@ -258,6 +280,26 @@ if rc == 0:
             seen += cc
             check(f"  {ref} -> {s}: heirs, who lives on, shares, volumes, cores and classes (counts {cc.tolist()})",
                   not bad and np.array_equal(t[f"snap{i}_class_counts"], cc), str(bad))
+        if tab == "a.h5":
+            for i, s in enumerate(SNAPS):
+                worst, n = empty_radii(s, t[f"snap{i}_basin_r08_mpc"], t[f"snap{i}_basin_pos_mpc"])
+                check(f"  {s}: the radius out to a fifth of the mean density, of {n} of {len(t[f'snap{i}_basin_r08_mpc'])} basins ({worst:.3f})",
+                      worst < 0.03 and n > 0)
+    # a field as clumpy as a simulation's, cell by cell: the same radii as counted from every cell, of voids of more than four cells
+    rough = np.random.default_rng(3)
+    pair = write(TMP / "rough")[2:]
+    for s in ("030", "040"):
+        f = TMP / f"rough/snapdir_{s}/ps_output.a_den"
+        d = np.fromfile(f, np.float32) * rough.lognormal(0, 1.5, G**3)
+        (d / d.mean()).astype(np.float32).tofile(f)
+    rc, log = run(pair, TMP / "rough.h5")
+    t = table(TMP / "rough.h5")[0]
+    found = []
+    for i, s in enumerate(("030", "040")):
+        r, pos = t[f"snap{i}_basin_r08_mpc"], t[f"snap{i}_basin_pos_mpc"]
+        found.append(empty_radii(s, r[r > 4 * BOX / G], pos[r > 4 * BOX / G], "rough"))
+    check(f"the same radius in a clumpy field, of {sum(n for _, n in found)} voids ({max(w for w, _ in found):.4f})",
+          rc == 0 and min(n for _, n in found) > 1 and max(w for w, _ in found) < 0.008, log[-300:])
     check(f"the test field has voids of every class ({seen.tolist()})", (seen[:4] > 0).all())
     t, _ = table(TMP / "a.h5")
     merged = [int((t[f"snap{i}_cls"] == 2).sum()) for i in range(4)]
@@ -300,8 +342,15 @@ if rc == 0:
     check("  the maps are cuts across x: y and z on their axes", axes == {("y", "z")}, str(axes))
 
     # hardly smoothed, the emptiest voids are far below a hundredth of the mean density
-    rc, log = run(paths, TMP / "empty.h5", "--ref-snap", "040", sigma=0.4)
-    p = subprocess.run([str(LAMINA), "void-tree", paths[3], "-o", str(TMP / "empty_tree.h5"), "--smooth-mpc", "0.4"], capture_output=True, text=True)
+    # (on cells twice as large, in two snapshots: there are thousands of voids, and the search for each one's radius goes on to half the box)
+    coarse = []
+    for q in paths[2:]:
+        d = TMP / "coarse" / Path(q).name
+        shutil.copytree(q, d)
+        np.fromfile(d / "ps_output.a_den", np.float32).reshape((G // 2, 2) * 3).mean((1, 3, 5)).tofile(d / "ps_output.a_den")
+        coarse.append(str(d))
+    rc, log = run(coarse, TMP / "empty.h5", "--ref-snap", "040", sigma=0.8)
+    p = subprocess.run([str(LAMINA), "void-tree", coarse[1], "-o", str(TMP / "empty_tree.h5"), "--smooth-mpc", "0.8"], capture_output=True, text=True)
     t, tree = table(TMP / "empty.h5")[0], table(TMP / "empty_tree.h5")[0]
     ok = np.isfinite(tree["ratio"])
     check("  empty voids: the walls against a centre of 1e-6 at least, as 'lamina void-tree' has them", rc == p.returncode == 0
@@ -335,6 +384,18 @@ if rc == 0:
     check("a particle stored twice in the reference snapshot counts once in its core, twice in what the core holds",
           rc == 0 and np.array_equal(t2["n_core"], t["n_core"]) and abs(t2["snap0_core_share"][v] - (n + 1) / n) < 1e-12
           and np.array_equal(np.delete(t2["snap0_core_volume"], v), np.delete(t["snap0_core_volume"], v), equal_nan=True), log[-300:])
+    # the same matter in grids that start elsewhere (a run's own --box): each void's row by its place
+    rc, log = run(write(TMP / "f", corner=10), TMP / "f.h5")
+    m, _ = table(TMP / "f.h5")
+    d = m["pos_mpc"][:, None] + 10 * BOX / G - t["pos_mpc"][None]
+    d = np.abs(d - BOX * np.round(d / BOX)).max(-1)
+    at_ = d.argmin(1)
+    check("grids that do not start at 0: every void meets the particles inside it, and becomes the same",
+          rc == 0 and len(m["delta"]) == len(t["delta"]) and d.min(1).max() < 1e-9 and np.array_equal(m["n_core"], t["n_core"][at_])
+          and all(np.array_equal(m[f"snap{s}_cls"], t[f"snap{s}_cls"][at_]) and np.allclose(m[f"snap{s}_core_delta"], t[f"snap{s}_core_delta"][at_], atol=1e-4, equal_nan=True)
+                  for s in range(4)), log[-300:])
+    rc, log = run([paths[0], str(TMP / "f/snapdir_020")], TMP / "x.h5")
+    check("refused: grids of two boxes", rc == 1 and "another box" in log, log)
     rc, log = run(paths, TMP / "x.h5", "--ref-snap", "050")
     check("refused: a --ref-snap that is none of the outputs", rc == 1 and "none of the outputs" in log, log)
     rc, log = run(paths[:1], TMP / "x.h5")

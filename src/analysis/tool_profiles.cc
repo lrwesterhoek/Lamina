@@ -248,7 +248,7 @@ Origin origin_of(const OutputInput& in, const CatalogueOptions& o, const std::st
     t += ";" + source;
     num("smooth_mpc", o.smooth_mpc), num("smooth_cells", o.smooth_cells), num("footprint", o.footprint);
     num("coarsen", o.coarsen), num("python", o.python);
-    t += ";" + void_gate(o) + ";" + o.smoothing;
+    t += ";" + void_gate(o) + ";" + o.smoothing + (o.sparse ? ";sparse" : "");
     g.text = t;
     return g;
 }
@@ -361,11 +361,11 @@ int run_profiles(int argc, char** argv) {
             if (vm.count("radius") || vm.count("sample") || vm.count("definition") || keep_overlaps || vm.count("points") || vm.count("fields"))
                 return say("lamina profiles: --restack keeps the earlier table's voids and shells: no --radius, --sample, "
                            "--definition, --keep-overlaps, --points or --fields"), 2;
-            bool other = o.python;
+            bool other = o.python || o.sparse;
             for (const char* k : {"smooth-mpc", "smooth-cells", "footprint", "coarsen", "smoothing", "gate", "box-mpc"}) other = other || vm.count(k);
             if (other)
                 return say("lamina profiles: --restack keeps the earlier table's catalogue: no --smooth-mpc, --smooth-cells, --footprint, "
-                           "--coarsen, --smoothing, --gate, --box-mpc or --python"), 2;
+                           "--coarsen, --smoothing, --gate, --sparse, --box-mpc or --python"), 2;
             m = read_back(restack);
             radius = m.radius;
             kept = restack;
@@ -546,7 +546,7 @@ int run_profiles(int argc, char** argv) {
         tw.attr("made_from", origin.text);         // (--reuse)
         tw.attr("catalogue", cr.file);
         tw.attr("catalogue_stamp", stamp_text(cr.file));
-        tw.attr("rules", o.python ? "python" : "default");
+        tw.attr("rules", rules_name(o));
         tw.attr("sample", sample);
         tw.attr("radius", radius);
         tw.attr("definition", definition);

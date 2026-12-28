@@ -61,7 +61,7 @@ enum RunUnitGrid
     RU_N
 };
 
-// The particles' global moments (RunUnits::measure)
+// The particles' global moments (particle_passes.h ParticleFacts)
 struct RunMoments
 {
     double totalMass = 0.;   // M = sum m
@@ -82,29 +82,6 @@ struct RunUnits
     int    K[RU_N] = {};           // the units 2^-K
     bool   ok[RU_N] = {};          // K in [-120, 120] (runUnitsSetup clears the scalar grids' under approx PSD)
     int    capLog2[RU_N] = {};     // one share's integer stays below 2^capLog2 units
-
-    // One serial pass over the particles in array order: the total mass and the largest |velocity component| and
-    // |scalar component|. The sum runs in one order, the maxima are exact: a function of the array alone.
-    template<class Particles>
-    static RunMoments measure(Particles &particles)
-    {
-        RunMoments m;
-        for (auto &p : particles)
-        {
-            m.totalMass += double( p.weight() );
-            for (size_t j = 0; j < noVelComp; ++j)
-            {
-                double const v = double( p.velocity( int(j) ) );
-                m.vmax = std::max( m.vmax, std::fabs( v ) );
-            }
-#ifdef SCALAR
-            for (size_t j = 0; j < noScalarComp; ++j)
-                m.smax = std::max( m.smax, std::fabs( double( p.scalar( int(j) ) ) ) );
-#endif
-            ++m.n;
-        }
-        return m;
-    }
 
     // The table (the header comment): side = the grid's cell sides, meanDensity = rho_bar
     void fill(double const side[NO_DIM], double const meanDensity, RunMoments const &m)

@@ -281,7 +281,7 @@ int run_environment(int argc, char** argv) {
         tw.attr("output", in.root);
         tw.attr("catalogue", cr.file);
         tw.attr("centres", centres_file);
-        tw.attr("rules", o.python ? "python" : "default");
+        tw.attr("rules", rules_name(o));
         tw.attr("criterion", criterion);
         tw.attr("factor", factor);
         tw.attr("definition", definition);

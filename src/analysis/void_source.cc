@@ -95,6 +95,9 @@ CatalogueResult catalogue_for(const OutputInput& in, const CatalogueOptions& o, 
     }
     s.sigma_cells = sigma_cells_at(in, o, sigma_mpc, k);
     s.footprint = o.footprint > 0 ? o.footprint : (o.smooth_cells > 0 ? 11 : footprint_for(s.sigma_cells));
+    if (o.sparse && o.python) throw CatalogueRefused("--python is the old pipeline's rules: not with --sparse");
+    if (o.sparse && o.footprint > 0) throw CatalogueRefused("--footprint is a box of whole cells: not with --sparse, whose window follows the smoothing");
+    if (o.sparse) s.window_rule = "sigma", s.distinct_rule = "measured";
     s.raw = !o.no_raw;
     const std::string gate = void_gate(o);
     if (gate != "ellipsoid" && gate != "none") throw CatalogueRefused("--gate must be none or ellipsoid, got " + gate);
@@ -106,6 +109,7 @@ CatalogueResult catalogue_for(const OutputInput& in, const CatalogueOptions& o, 
     if (gate == "none") tag += "_gatenone";   // (always named: an untagged file holds the ellipsoid gate's voids)
     if (o.python) tag += "_py";
     if (s.smoothing == "fourier") tag += "_fourier";
+    if (o.sparse) tag += "_sparse";
     // given --cache-dir (the app's), it is written there and one next to the grids is only read: nothing is
     // written beside the data. Without it, beside the grids when that folder is writable (one in the cache, the
     // app's, is read first if it matches), else in the cache. The app's cache is this one (jobs::void_cache_dir).
@@ -170,7 +174,8 @@ CatalogueResult catalogue_for(const OutputInput& in, const CatalogueOptions& o, 
     }
     say(who + ": " + in.root + ": " + std::to_string(fr.n) + "^" + std::to_string(in.dim) + " cells" +
         (k > 1 ? " (blocks of " + std::to_string(k) + " averaged)" : "") + ", sigma " + gfmt(s.sigma_cells) +
-        " cells = " + gfmt(s.sigma_cells * fr.cell_mpc, 4) + " Mpc, footprint " + std::to_string(s.footprint) +
+        " cells = " + gfmt(s.sigma_cells * fr.cell_mpc, 4) + " Mpc, " + (s.window_rule == "sigma" ? "window " + gfmt(window_half(s.sigma_cells)) + " cells each way"
+                                                                           : "footprint " + std::to_string(s.footprint)) +
         (in.box_known ? "" : " (no box found, cells of 1 Mpc: --box-mpc gives it)") +
         (fr.periodic ? "" : ", a region with edges") + (why == "no catalogue yet" || why.empty() ? "" : " (the file there was " + why + ")"));
     const auto t0 = std::chrono::steady_clock::now();
@@ -206,9 +211,15 @@ CatalogueResult catalogue_for(const OutputInput& in, const CatalogueOptions& o, 
     for (const auto& x : res.extrema) ex += ", " + std::to_string(x.coords.size()) + " " + x.field + " " + x.kind;
     say(who + ": " + std::to_string(res.cat.size()) + " minima, " + std::to_string(resolved) + " resolved" + ex + " -> " +
         file.generic_string());
+    size_t distinct = 0;
+    for (auto d : res.cat.distinct) distinct += d;
+    if (!o.sparse && !o.python && res.cat.n_far_claimed >= 5 && 20 * size_t(res.cat.n_far_claimed) >= distinct)
+        say(who + ": note: " + std::to_string(res.cat.n_far_claimed) + " of the voids that are not distinct lie past the half-depth radius of the deeper "
+            "void whose sphere takes them, " + std::to_string(res.cat.n_far_most) + " of them in one of " + gfmt(res.cat.far_most_cells * fr.cell_mpc, 3) +
+            " Mpc (" + std::to_string(distinct) + " are distinct); in 'lamina voids --sparse' a void takes none past that radius");
     res.src = want;
-    // (a search in the background, or for the Python pipeline's own catalogue, takes longer than one asked for)
-    if (in.dim == 3 && !o.python && !::Env::flag("LAMINA_BACKGROUND")) {
+    // (a search in the background, beside other work (LAMINA_BESIDE, set by 'lamina run'), or for the Python pipeline's own catalogue, takes longer than one asked for)
+    if (in.dim == 3 && !o.python && !::Env::flag("LAMINA_BACKGROUND") && !::Env::flag("LAMINA_BESIDE")) {
         auto t = times::smoothed_search("voids", in.n, sigma_mpc / cell);
         t.what = in.sim, t.engine = "CPU", t.peak_gb = times::own_peak_gb();
         t.seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
@@ -242,7 +253,7 @@ void add_catalogue_options(po::options_description& opts, CatalogueOptions& o, I
     opts.add_options()
         ("smooth-mpc", po::value(&o.smooth_mpc), "the catalogue's smoothing length in Mpc (default: 10 cells of a 512^3 grid of "
                                                  "the box)")
-        ("smooth-cells", po::value(&o.smooth_cells), "the smoothing length in cells instead (the footprint stays 11)")
+        ("smooth-cells", po::value(&o.smooth_cells), "the smoothing length in cells instead (the footprint stays 11; with --sparse the window follows the smoothing)")
         ("footprint", po::value(&o.footprint), "the minima finder's box in cells, odd (default: about 1.1 smoothing lengths)")
         ("coarsen", po::value(&o.coarsen), "first average blocks of this many cells a side (default: what fits in memory)")
         ("memory-gb", po::value(&o.memory_gb), "the memory the build may use (default: 60% of the RAM)")
@@ -250,6 +261,7 @@ void add_catalogue_options(po::options_description& opts, CatalogueOptions& o, I
         ("box-mpc", po::value(&box_mpc), "the box side in Mpc, when the output does not say it")
         ("cache-dir", po::value(&o.cache_dir), "write catalogues here (default: beside the grids when writable, else the cache)")
         ("python", po::bool_switch(&o.python), "the void catalogue under the Python pipeline's rules (lamina voids --python)")
+        ("sparse", po::bool_switch(&o.sparse), "the void catalogue for halos, galaxies and other sparse samples (lamina voids --sparse)")
         ("smoothing", po::value(&o.smoothing), "how the catalogue smooths a periodic grid: real (default) or fourier (the same "
                                                "kernel; file tag _fourier)")
         ("gate", po::value(&o.gate), "none (default): voids of any size; ellipsoid: none with a semi-axis over 10 smoothing "

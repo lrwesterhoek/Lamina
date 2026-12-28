@@ -11,11 +11,17 @@ Usage:  python3 tests/py_lamina_void_tree_test.py      (exit 0 = pass; needs ./l
 import json
 import os
 import shutil
+import signal
 import subprocess
 import sys
 from pathlib import Path
 
 from _harness import REPO, check_ok as check, setup, summary
+
+try:
+    import resource
+except ImportError:                        # (Windows)
+    resource = None
 
 TMP = Path(setup("lamina_void_tree_", paths=("tests",)))
 LAMINA = Path(os.environ.get("LAMINA_BIN") or REPO / "lamina")
@@ -25,7 +31,7 @@ if not LAMINA.exists():
 try:
     import h5py
     import numpy as np
-    from scipy.ndimage import gaussian_filter
+    from scipy.ndimage import gaussian_filter, map_coordinates
     from scipy.special import erf
 except ImportError as e:
     print(f"SKIP: needs h5py, numpy and scipy ({e})")
@@ -93,7 +99,8 @@ def basins(d):
 
 def flood(d, to):
     """The cells in order of value, each joined to the pools of its lower neighbours: {minimum: (parent's minimum, pass, the
-    minimum of the basin behind it)}: the pass's own basin where the parent's pool holds that, else the first that touches it."""
+    minimum of the basin behind it, of the one on its own side)}: the pass's own basin where that pool holds it, else the
+    first that touches it."""
     v, near = d.ravel(), around(len(d))
     order = np.argsort(v, kind="stable")
     rank = np.empty(v.size, int)
@@ -110,10 +117,9 @@ def flood(d, to):
         lower = near[c][rank[near[c]] < rank[c]]
         pools = sorted({pool(x) for x in lower}, key=lambda p: rank[p])
         up[c] = pools[0] if pools else c
-        if len(pools) > 1:
-            behind = to[c] if pool(to[c]) == pools[0] else min(to[x] for x in lower if pool(x) == pools[0])
-        for p in pools[1:]:
-            joined[p] = (pools[0], c, behind)
+        there = [to[c] if pool(to[c]) == p else min(to[x] for x in lower if pool(x) == p) for p in pools] if len(pools) > 1 else []
+        for p, own in zip(pools[1:], there[1:]):
+            joined[p] = (pools[0], c, there[0], own)
             up[p] = pools[0]
     return joined
 
@@ -127,7 +133,7 @@ def reference(rho, highest=None, least=1.0, sigma=SIGMA):
     n, row = len(cells), {c: i for i, c in enumerate(cells)}
     deeper = np.array([row[joined[c][0]] if c in joined else -1 for c in cells])
     at = np.array([joined[c][1] if c in joined else -1 for c in cells])
-    across = np.array([row[joined[c][2]] if c in joined else -1 for c in cells])
+    across, beside = (np.array([row[joined[c][i]] if c in joined else -1 for c in cells]) for i in (2, 3))
     wall = np.where(at >= 0, v[at], np.nan)
     vol, mass = np.bincount(label) * (BOX / G) ** 3, np.bincount(label, rho.ravel()) / rho.sum() * MEAN * BOX**3
     order = [i for i in np.argsort(wall) if deeper[i] >= 0]
@@ -158,7 +164,7 @@ def reference(rho, highest=None, least=1.0, sigma=SIGMA):
     wall_pos = np.where(at[:, None] >= 0, (np.stack(np.unravel_index(np.maximum(at, 0), (G,) * 3), 1) + 0.5) * BOX / G, np.nan)
     whole = {k: np.array([sum(x[j] for j in range(n) if i in up[j]) for i in range(n)]) for k, x in (("vol", vol), ("mass", mass))}
     main = mains(least)
-    want = dict(pos_mpc=pos, delta=v[cells], parent=parent, wall=wall, wall_pos_mpc=wall_pos, across=across, ratio=ratio,
+    want = dict(pos_mpc=pos, delta=v[cells], parent=parent, wall=wall, wall_pos_mpc=wall_pos, across=across, beside=beside, ratio=ratio,
                 level=np.array([len(u) - 1 for u in up]), inside=np.array([sum(i in u for u in up) - 1 for i in range(n)]),
                 volume_mpc3=vol, volume_all_mpc3=whole["vol"], radius_mpc=np.cbrt(3 * vol / (4 * np.pi)),
                 radius_all_mpc=np.cbrt(3 * whole["vol"] / (4 * np.pi)), mass_msun=mass, mass_all_msun=whole["mass"], main=main,
@@ -206,7 +212,8 @@ if rc == 0:
           "figures' curves as by flooding", not bad, str(bad))
     check(f"  the voids become one network over walls of {network:.2f}", np.isclose(at["network_density"], network, rtol=1e-5)
           and at["max_wall"] == at["network_density"], str(at["network_density"]))
-    check("  the basin behind a wall is not always the parent", (want["across"] != deeper).sum() > 10)
+    check("  the basin behind a wall is not always the parent, nor the one before it always the void itself",
+          (want["across"] != deeper).sum() > 10 and (want["beside"] != np.arange(n))[deeper >= 0].sum() > 5)
     have = deeper >= 0
     x = int(at["map_void"])
     lo = int(np.floor((want["pos_mpc"][x, 0] - SIGMA) / BOX * G))
@@ -251,6 +258,16 @@ if rc == 0:
                  noise_chance="noise_chance", main="main")
     check("--csv: the same voids as text", len(rows) == n and np.allclose(np.stack([rows[a + "_mpc"] for a in "xyz"], 1), t["pos_mpc"], rtol=1e-4)
           and all(np.allclose(rows[a], t[b], rtol=1e-4, equal_nan=True) for a, b in pairs.items()))
+
+    v = gaussian_filter(rho, SIGMA / BOX * G, mode="wrap", truncate=8) - 1
+    for most, how in ((24, "blocks of two"), (10, "no whole number of cells in each: their middles")):
+        rc, log = run(box, TMP / "cells.h5", "--cells", most)
+        tc, ac = table(TMP / "cells.h5")
+        x = (np.arange(most) + 0.5) * G / most
+        d = (v.reshape(most, 2, most, 2, most, 2).mean((1, 3, 5)) if most == 24 else
+             map_coordinates(v, np.stack(np.meshgrid(x, x, x, indexing="ij")) - 0.5, order=1, mode="grid-wrap"))
+        check(f"--cells {most}: the basins on that many cells a side ({how})", rc == 0 and ac["cells"] == most and tc["cells_delta"].shape == (most,) * 3
+              and np.array_equal(tc["cells_label"], label[np.ix_(*[x.astype(int)] * 3)]) and np.allclose(tc["cells_delta"], d, atol=2e-4), log[-300:])
 
     for args, kw in ((("--max-wall", 0.5), dict(highest=0.5)), (("--min-ratio", 1.5), dict(least=1.5)), (("--max-wall", 100), dict(highest=100.0))):
         rc, log = run(box, TMP / "b.h5", *args)
@@ -300,6 +317,20 @@ if rc == 0:
     check(f"a grid of 16 cells in the smoothing length: read in blocks of 8 cells, the same table ({len(ca['delta'])} voids)",
           rc == rc2 == 0 and af["grid"] == g and len(ca["delta"]) > 8
           and all(ca[k].shape == fi[k].shape and np.allclose(ca[k], fi[k], rtol=1e-4, atol=1e-6, equal_nan=True) for k in t if k != "map"), log2[-300:])
+    den = TMP / "fine/snapdir_099/ps_output.a_den"
+    p = subprocess.run([str(LAMINA), "coarse", str(den.with_name("ps_output")), "--levels", str(g)], capture_output=True, text=True)
+    at, kept = os.stat(den).st_mtime_ns, den.read_bytes()
+    fine[::-1].astype(np.float32).tofile(den)             # (other values, unseen by the copy's stamp: who reads them is told)
+    os.utime(den, ns=(at, at))
+    rc, log = run(TMP / "fine/snapdir_099", TMP / "copy.h5", "--copies", "--no-map", sigma=8.0)
+    rc2, log2 = run(TMP / "fine/snapdir_099", TMP / "whole.h5", sigma=8.0)
+    den.write_bytes(kept)
+    os.utime(den, ns=(at, at))
+    co, wh = table(TMP / "copy.h5")[0], table(TMP / "whole.h5")[0]
+    check("  --copies: off the coarse copy of those blocks, the same table; else the whole grid is read; --no-map: no map",
+          p.returncode == rc == rc2 == 0 and not np.array_equal(wh["pos_mpc"], fi["pos_mpc"]) and set(fi) - set(co) == {"map", "map_basin"}
+          and all(co[k].shape == fi[k].shape and np.allclose(co[k], fi[k], rtol=1e-4, atol=1e-6, equal_nan=True) for k in co),
+          (p.stderr + log + log2)[-500:])
     rc, log = run(box, TMP / "usual.h5", sigma=None)
     check("without --smooth-mpc: 10 cells of a 512^3 grid of the box", rc == 0 and np.isclose(table(TMP / "usual.h5")[1]["sigma_mpc"], 10 * BOX / 512))
 
@@ -331,6 +362,18 @@ if rc == 0:
     bad[1, 2, 3] = np.nan
     rc, log = run(write(TMP / "nan", bad), TMP / "nan.h5")
     check("refused: a grid with a value that is no number", rc == 1 and "not numbers" in log and not (TMP / "nan.h5").exists(), log[-300:])
+
+    # no room for the table, as on a full disk: said in one line, no crash at the end, nothing left
+    def little(room):
+        signal.signal(signal.SIGXFSZ, signal.SIG_IGN)
+        resource.setrlimit(resource.RLIMIT_FSIZE, (room, room))
+    (TMP / "full").mkdir()
+    for room in (4096, 100_000, 600_000) if resource else ():
+        p = subprocess.run([str(LAMINA), "void-tree", box, "-o", str(TMP / "full" / "x.h5"), "--smooth-mpc", str(SIGMA), "--cells", str(G)], capture_output=True, text=True,
+                           preexec_fn=lambda: little(room))
+        said = p.stderr.strip().splitlines()[-1]
+        check(f"  a disk with room for {room} bytes", p.returncode == 1 and said.startswith("lamina void-tree: Unable to ") and "File too large)" in said
+              and not list((TMP / "full").iterdir()), f"{p.returncode} {p.stderr[-400:]}")
 
     # three voids made by hand, the middle one inside the deep one, the shallow one inside the middle one; one far away on its own
     x = (np.indices((G,) * 3) + 0.5) * BOX / G

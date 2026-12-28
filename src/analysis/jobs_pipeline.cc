@@ -15,6 +15,7 @@
 #include "explore_server.h"
 #include "jobs.h"
 #include "jobs_detail.h"
+#include "preset_needs.h"
 #include "proc.h"
 #include "util.h"
 #include "../env_knobs.h"
@@ -32,7 +33,7 @@ std::string figures_root() {
 }
 
 std::string analysis_python() {
-    if (!places().python.empty()) return places().python;
+    if (const std::string found = python_place(true); !found.empty()) return found;
     const std::string w = which("python3");
     return w.empty() ? "python3" : w;
 }
@@ -309,6 +310,7 @@ PipelineSpec PipelineSpec::from_dict(const json::object& d) {
     boolean("mean_field_grids", s.mean_field_grids);
     str("mean_field_extra", s.mean_field_extra);
     str("tng_fields", s.tng_fields);
+    str("tables", s.tables);
     str("stream_twins", s.stream_twins);
     str("density_weighted", s.density_weighted);
     boolean("start_over", s.start_over);
@@ -391,6 +393,7 @@ json::object PipelineSpec::to_dict() const {
     if (!mean_field_grids) d["mean_field_grids"] = false;
     if (!mean_field_extra.empty()) d["mean_field_extra"] = mean_field_extra;   // (written only when set)
     if (!tng_fields.empty()) d["tng_fields"] = tng_fields;                     // (written only when set)
+    if (!tables.empty()) d["tables"] = tables;                                 // (written only when set)
     if (!stream_twins.empty()) d["stream_twins"] = stream_twins;               // (written only when set)
     if (!density_weighted.empty()) d["density_weighted"] = density_weighted;   // (written only when set)
     d["start_over"] = start_over;
@@ -420,7 +423,7 @@ std::string PipelineSpec::memory_key() const {
     std::vector<std::string> ignore = {"sims",         "snapshots", "own_snapshots", "maps", "nu", "force",  "plan_only", "adaptive",  "plan",
                                        "plan_key",     "plan_nu", "figures_root", "center", "thickness",
                                        "start_over",   "tess_folder", "brick_grids", "mean_field_grids", "mean_field_extra",
-                                       "tng_fields"};
+                                       "tng_fields",   "tables"};
     for (const char* k : kPipelineRenderKeys) ignore.push_back(k);
     return memory_key_of(*this, ignore);
 }
@@ -735,6 +738,7 @@ Problems PipelineSpec::problems() const {
             }
         for (auto& p : initial_position_problems(sp, c.todo)) out.push_back(p);
         for (auto& p : tng_problems(*this, sp, c.todo, sims.size() > 1)) out.push_back(p);
+        for (auto& p : fates_problems(*this, sp, snapshots.empty() ? snaps_of(sim) : snapshots, output_prefix, sims.size() > 1)) out.push_back(p);
     }
     if (!empty.empty())
         out.emplace_back("warning", "No merged snapshots: " + joined(empty, ", ") + (empty.size() > 1 ? " are" : " is") + " left out");
@@ -871,11 +875,16 @@ std::vector<Step> PipelineSpec::steps() const {
         for (const auto& sim : sims) {
             const auto groups = adaptive_groups(sim);
             if (groups.empty() && draws && merged(sim)) steps.push_back(render_step(sim, nu, nullptr));
+            // (the void fates go through all of a simulation's snapshots: once the last size is done)
+            const bool fates = groups.size() > 1 && explore::needs::has(tables, explore::needs::kFates);
+            std::vector<std::string> outputs;
             for (const auto& [n, snaps] : groups) {
                 auto [argv, env] = command();
                 env.set("SIMS", sim);
                 env.set("NU", std::to_string(n));
                 env.set("SNAPS", numbers_text(snaps));
+                if (fates) env.set("EXPLORE_TABLES", explore::needs::without(tables, explore::needs::kFates));
+                for (const int64_t k : snaps) outputs.push_back(join(sim_dir(sim, data_root), "snapdir_" + snap3(k)) + "/" + output_prefix);
                 Step compute{sim + ": slice of " + std::to_string(n) + kSquare + " and grids, " + snapshots_text(snaps), argv, env, "", ""};
                 steps.push_back(compute);
                 if (draws) {
@@ -883,6 +892,12 @@ std::vector<Step> PipelineSpec::steps() const {
                     r.after = compute.label;
                     steps.push_back(r);
                 }
+            }
+            if (fates && !plan_only) {
+                std::vector<std::string> a{places().repo + "/lamina", "explore", "tables"};
+                a.insert(a.end(), outputs.begin(), outputs.end());
+                a.insert(a.end(), {"--root", data_root, "--make", explore::needs::kFates});
+                steps.push_back(Step{sim + ": void fates", a, Env{}, "", ""});
             }
         }
         return steps;

@@ -2,6 +2,7 @@
 // CGAL's structures (ps_flat_partition.h): from points to the mesh the shared-face deposit takes.
 
 #if NO_DIM==3
+#include "../flat_vectors.h"
 
 // a run they are made for, whatever it deposits
 static bool psFlatRun(User_options &u)
@@ -145,6 +146,7 @@ static void psFlatKeepStars(PSFlatPartition &F, flatDelaunay::Tessellation const
         F.massRatio[i] = s.lagDeposit > 0. ? s.mass / ( rhoBar * s.lagDeposit ) : 0.;
     }
 }
+
 } // namespace
 
 void psFlatCanonical(PSFlatPartition const &F, uint32_t const *const c, uint32_t *const out)
@@ -171,7 +173,19 @@ bool psFlatTessellate(PSFlatPartition &F, User_options &userOptions, std::string
     }
     double t0 = PSCpuProfile::now();
     flatDelaunay::Tessellation T;
-    T.build( F.lag.data(), n );
+    {   // the points in the order the tessellation takes them in, in which neighbours in space are neighbours in memory
+        std::vector<uint32_t> order;
+        T.arrange( F.lag.data(), n, order );
+        auto const arrange = [&](auto &a)
+        {
+            typename std::decay<decltype( a )>::type b( a.size() );
+            size_t const w = a.size() / n;
+            for (size_t i = 0; i < n; ++i) for (size_t k = 0; k < w; ++k) b[w*i+k] = a[w*size_t(order[i])+k];
+            a.swap( b );
+        };
+        arrange( F.lag ); arrange( F.pos ); arrange( F.vel ); arrange( F.weight ); arrange( F.id ); arrange( F.scalar );
+    }
+    T.build( F.lag.data(), n, nullptr, true );
     F.delaunaySec += PSCpuProfile::now() - t0;
     t0 = PSCpuProfile::now();
     if ( !T.left.empty() ) { why = "equal Lagrangian positions"; return false; }
@@ -197,85 +211,98 @@ bool psFlatTessellate(PSFlatPartition &F, User_options &userOptions, std::string
     meshDeposit::Mesh &mesh = F.mesh;
     double corner[3] = { 1e300, 1e300, 1e300 }, top[3] = { -1e300, -1e300, -1e300 }, wSum = 0.;
     mesh.x.resize( 3 * n );
+    Box &own = userOptions.lagrangianRegion;
+    double oLo[3], oHi[3];
+    for (int d = 0; d < 3; ++d) { oLo[d] = double( own[2*d] ); oHi[d] = double( own[2*d+1] ); }
+    enum : uint8_t { OUTER = 64 };          // (a point of the outer tetrahedron)
+    std::vector<uint8_t> beyond( n + 4, 0 );             // a bit for each side of the partition's box that the point lies beyond
+    std::fill( beyond.end() - 4, beyond.end(), uint8_t( OUTER ) );
+    struct alignas(16) Near { float cell[3], speed; };   // the grid's cell the point lies in, and its velocity's largest component
+    std::vector<Near> near( n );
     for (size_t i = 0; i < n; ++i)
     {
         wSum += double( F.weight[i] );
+        unsigned out = 0;
+        float speed = 0.f;
         for (int d = 0; d < 3; ++d)
         {
             double const q = F.lag[3*i+d];
             double p = F.pos[3*i+d];
-            p += len[d] * std::nearbyint( ( q - p ) / len[d] );
-            mesh.x[3*i+d] = ( p - lo[d] ) / dx[d];
+            double const images = ( q - p ) / len[d];
+            if ( std::fabs( images ) > 0.5 ) p += len[d] * std::nearbyint( images );
+            double const x = mesh.x[3*i+d] = ( p - lo[d] ) / dx[d];
             corner[d] = std::min( corner[d], q );
             top[d] = std::max( top[d], q );
+            out |= unsigned( q < oLo[d] ) << d | unsigned( q >= oHi[d] ) << ( 3 + d );
+            int const down = int( x );
+            near[i].cell[d] = float( down - int( x < double( down ) ) );
+            speed = std::max( speed, std::fabs( F.vel[3*i+d] ) );
         }
+        near[i].speed = speed;
+        beyond[i] = uint8_t( out );
     }
     double const lagBox = ( top[0] - corner[0] ) * ( top[1] - corner[1] ) * ( top[2] - corner[2] );
     F.massBound = std::max( wSum, std::fabs( rhoBar ) * lagBox );
     F.spacing = std::cbrt( lagBox / double( n ) );
     if ( !( F.spacing > 0. ) ) { why = "points in a plane"; return false; }
 
-    // OWNERSHIP (psFilterCell's: the centroid in the partition's box, decided on exact differences where it is close) and the
-    // CERTIFICATE: a tetrahedron whose circumsphere lies in the padded box is one of the whole set's tessellation
+    // OWNERSHIP (psFilterCell's: the centroid in the partition's box, told by the vertices where they all lie in it or beyond one of
+    // its sides, else by its exact differences) and the CERTIFICATE: a tetrahedron whose circumsphere lies in the padded box is one
+    // of the whole set's tessellation. The owned ones go into the mesh as they come
     enum : uint8_t { LIVE = 1, CERTAIN = 2, OWNED = 4, DEPOSITS = 8 };
     size_t const nc = T.cells();
     F.cells = nc;
     std::vector<uint8_t> state( nc, 0 ), need( n, 0 );
-    Box &own = userOptions.lagrangianRegion;
-    double oLo[3], oHi[3], tol[3];
-    for (int d = 0; d < 3; ++d)
-    {
-        oLo[d] = double( own[2*d] ); oHi[d] = double( own[2*d+1] );
-        tol[d] = 1e-14 * ( std::fabs( oLo[d] ) + std::fabs( oHi[d] ) + std::fabs( corner[d] ) + std::fabs( top[d] ) );
-    }
     double const *const Q = F.lag.data();
     std::vector<uint32_t> doubtful;         // the living ones without a certificate, the hull's among them
-    size_t nOwned = 0;
-    double lagVolume = 0.;
+    std::vector<uint32_t> others;           // the living ones that are not owned
+    std::vector<uint32_t> cellOf;           // of each tetrahedron of the mesh, where it is kept
     int32_t const N = int32_t( n );
-    for (size_t c = 0; c < nc; ++c)
+    flatDelaunay::Tessellation::Walls const padded = T.walls( F.padLo, F.padHi );
+    mesh.tet.clear();
+    mesh.tet.reserve( 4 * size_t( 7. * double( n ) * std::min( 1., 1.05 * ( oHi[0] - oLo[0] ) * ( oHi[1] - oLo[1] ) * ( oHi[2] - oLo[2] ) / lagBox ) ) );
+    uint32_t some[4096];                    // (they go into the mesh a thousand at a time)
+    size_t nSome = 0;
+    for (size_t c = 1; c < nc; ++c)
     {
         flatDelaunay::Cell const &C = T.at( c );
         if ( C.v[0] < 0 ) continue;
-        if ( C.v[0] >= N || C.v[1] >= N || C.v[2] >= N || C.v[3] >= N ) { state[c] = LIVE; doubtful.push_back( uint32_t( c ) ); continue; }
-        double const *const q[4] = { Q + 3*size_t(C.v[0]), Q + 3*size_t(C.v[1]), Q + 3*size_t(C.v[2]), Q + 3*size_t(C.v[3]) };
-        bool owned = true, sure = true;
-        for (int d = 0; d < 3; ++d)
-        {
-            double const s = q[0][d] + q[1][d] + q[2][d] + q[3][d], a = s - 4. * oLo[d], b = 4. * oHi[d] - s;
-            owned = owned && a >= 0. && b > 0.;
-            sure = sure && std::fabs( a ) > tol[d] && std::fabs( b ) > tol[d];
-        }
-        if ( !sure )
+        size_t const v0 = size_t( C.v[0] ), v1 = size_t( C.v[1] ), v2 = size_t( C.v[2] ), v3 = size_t( C.v[3] );
+        unsigned const b0 = beyond[v0], b1 = beyond[v1], b2 = beyond[v2], b3 = beyond[v3], any = b0 | b1 | b2 | b3;
+        if ( any & OUTER ) { state[c] = LIVE; doubtful.push_back( uint32_t( c ) ); continue; }
+        bool owned = any == 0;
+        if ( any != 0 && ( b0 & b1 & b2 & b3 ) == 0 )
         {
             owned = true;
-            for (int d = 0; d < 3 && owned; ++d)
+            for (size_t d = 0; d < 3 && owned; ++d)
             {
                 double sLo = 0., sHi = 0.;
-                for (int v = 0; v < 4; ++v) { sLo += q[v][d] - oLo[d]; sHi += q[v][d] - oHi[d]; }
+                for (size_t const v : { v0, v1, v2, v3 }) { sLo += Q[3*v+d] - oLo[d]; sHi += Q[3*v+d] - oHi[d]; }
                 if ( sLo < 0. || sHi >= 0. ) owned = false;
             }
         }
-        double centre[3], r2;
-        T.sphereBound( c, centre, r2 );
-        bool certain = true;
-        for (int d = 0; d < 3; ++d)
-        {
-            double const a = centre[d] - F.padLo[d], b = F.padHi[d] - centre[d];
-            certain = certain && a > 0. && b > 0. && a * a > r2 && b * b > r2;
-        }
+        bool const certain = flatDelaunay::Tessellation::within( C, padded );
         state[c] = uint8_t( LIVE | ( certain ? CERTAIN : 0 ) | ( owned ? OWNED : 0 ) );
         if ( !certain ) doubtful.push_back( uint32_t( c ) );
-        if ( !owned ) continue;
-        if ( !certain && std::isfinite( r2 ) ) { why = "margin"; return false; }
-        for (int v = 0; v < 4; ++v) need[size_t(C.v[v])] = 1;
-        ++nOwned;
+        if ( !owned ) { others.push_back( uint32_t( c ) ); continue; }
+        if ( !certain && std::isfinite( C.out ) ) { why = "margin"; return false; }
+        need[v0] = need[v1] = need[v2] = need[v3] = 1;
+        std::memcpy( some + nSome, C.v, 16 );
+        if ( ( nSome += 4 ) == 4096 ) { mesh.tet.insert( mesh.tet.end(), some, some + nSome ); nSome = 0; }
+        if ( F.keep ) cellOf.push_back( uint32_t( c ) );
+    }
+    mesh.tet.insert( mesh.tet.end(), some, some + nSome );
+    size_t const nOwned = mesh.tet.size() / 4;
+    if ( nOwned == 0 ) { why = "margin"; return false; }
+    double lagVolume = 0.;
+    for (uint32_t const *t = mesh.tet.data(), *const end = t + mesh.tet.size(); t != end; t += 4)
+    {
+        double const *const q[4] = { Q + 3*size_t(t[0]), Q + 3*size_t(t[1]), Q + 3*size_t(t[2]), Q + 3*size_t(t[3]) };
         double e[3][3];
         for (int v = 0; v < 3; ++v) for (int d = 0; d < 3; ++d) e[v][d] = q[v+1][d] - q[0][d];
         lagVolume += ( e[0][0] * ( e[1][1] * e[2][2] - e[1][2] * e[2][1] ) + e[0][1] * ( e[1][2] * e[2][0] - e[1][0] * e[2][2] )
                        + e[0][2] * ( e[1][0] * e[2][1] - e[1][1] * e[2][0] ) ) / 6.;
     }
-    if ( nOwned == 0 ) { why = "margin"; return false; }
     F.lagVolume = lagVolume;
 
     // the vertices whose stars must be whole: the owned tetrahedra's, for a flat mesh also those of the tetrahedra around these
@@ -333,10 +360,9 @@ bool psFlatTessellate(PSFlatPartition &F, User_options &userOptions, std::string
     // THE FILTER, over the tetrahedra around the owned ones' vertices: those that deposit give the degrees; of the owned ones the
     // mesh and the bounds of the pass's sums (PSFxState::tetBound)
     F.degree.assign( n, 0 );
-    mesh.tet.resize( 4 * nOwned );
     if ( caustics || flags ) mesh.bits.resize( nOwned );
     if ( !vertexMass ) mesh.mass.resize( nOwned );
-    std::vector<float> flux( nOwned );     // per tetrahedron of the mesh: what its mass multiplies in the momentum's bound
+    std::vector<float> flux( nOwned + 4 );   // per tetrahedron of the mesh: what its mass multiplies in the momentum's bound
     std::vector<double> leftFlux;
     // ... and in the bounds of the density-weighted sums, where a field needs them: its largest velocity, and its sections'
     // area over its volume
@@ -352,21 +378,18 @@ bool psFlatTessellate(PSFlatPartition &F, User_options &userOptions, std::string
     }
     float const *const V = F.vel.data();
     double const *const X = mesh.x.data();
-    double bMom = 0., bVol = 0., bS = 0., bN = 0., bGrad = 0., bTerm = 0.;
     double const half[3] = { 0.49 * double( nGrid[0] ), 0.49 * double( nGrid[1] ), 0.49 * double( nGrid[2] ) };
     double const blur = 2e-15 * ( std::fabs( lo[0] ) + len[0] + std::fabs( lo[1] ) + len[1] + std::fabs( lo[2] ) + len[2] );
-    long const wide = nSub > 1 ? 1 : 0;    // (psSubgridBox's extra plane each side)
+    int const wide = nSub > 1 ? 1 : 0;     // (psSubgridBox's extra plane each side)
     uint16_t const NEGATIVE = 2;           // (orientBits' parity bits: 1 upright, 2 folded)
     bool const streamGradient = ( field.velocity_gradient || field.velocity_divergence || field.velocity_shear || field.velocity_vorticity )
                                 && !userOptions.psNoStreamAverage;
-    for (size_t c = 0; c < nc; ++c)
+    enum : int { DROPPED = 0, KEPT = 1, TO_LOOP = 2 };
+    // One tetrahedron in double precision, and by the filter itself where that is close to its edge, or two vertices are half a box
+    // apart. For one that the loop takes: its extent in cells and six times its volume
+    auto const closely = [&](uint32_t const *const t, bool const owned, bool &upright, float (&ext)[3], float &size) -> int
     {
-        if ( !( state[c] & CERTAIN ) ) continue;
-        flatDelaunay::Cell const &C = T.at( c );
-        size_t const i0 = size_t( C.v[0] ), i1 = size_t( C.v[1] ), i2 = size_t( C.v[2] ), i3 = size_t( C.v[3] );
-        if ( !( whole[i0] | whole[i1] | whole[i2] | whole[i3] ) ) continue;
-        bool const owned = ( state[c] & OWNED ) != 0;
-        double const *const p0 = X + 3*i0, *const p1 = X + 3*i1, *const p2 = X + 3*i2, *const p3 = X + 3*i3;
+        double const *const p0 = X + 3*size_t(t[0]), *const p1 = X + 3*size_t(t[1]), *const p2 = X + 3*size_t(t[2]), *const p3 = X + 3*size_t(t[3]);
         double A[3][3], over = -1e300;
         for (int d = 0; d < 3; ++d)
         {
@@ -387,106 +410,203 @@ bool psFlatTessellate(PSFlatPartition &F, User_options &userOptions, std::string
         double const e12 = gap( 0, 1 ), e13 = gap( 0, 2 ), e23 = gap( 1, 2 );
         double const star = std::max( std::max( e01 + e02 + e03, e01 + e12 + e13 ), std::max( e02 + e12 + e23, e03 + e13 + e23 ) ) / 3.;
         double const flat = 1e-6 * star * std::sqrt( star );
-        double size = std::fabs( det );
-        double ext[3];
-        bool toLoop = false;
-        if ( !( over < 0. ) || !( size > 1.001 * flat + blur * star ) )
-        {   // close to the filter's edge, or two vertices half a box apart: the filter itself
-            PSFlatRef cell( F, C.v );
-            PSCellGeometry geo;
-            size_t nDeg = 0;
-            ++F.nExact;
-            if ( !psFilterCell( cell, userOptions, box, true, &nDeg, geo, true ) )
-            {
-                if ( owned ) { F.nDegenerate += nDeg; F.nFlatDropped += geo.flatDropped ? 1 : 0; }
-                continue;
-            }
-            toLoop = geo.flat || !( over < 0. );
-            if ( owned && toLoop )
-            {   // the planes the loop reaches with it, as psSubgridBox marks them, and one more each side
-                ++( geo.flat ? F.nLeftFlat : F.nLeftWrapped );
-                size = geo.cellAbsDet;
-                for (int d = 0; d < 3; ++d)
-                {
-                    double eLo = double( geo.eulerPos[0][d] ), eHi = eLo;
-                    for (int v = 1; v < 4; ++v) { eLo = std::min( eLo, double( geo.eulerPos[v][d] ) ); eHi = std::max( eHi, double( geo.eulerPos[v][d] ) ); }
-                    ext[d] = ( eHi - eLo ) / dx[d];
-                    long const a = long( std::floor( ( eLo - lo[d] ) / dx[d] ) ) - 1, b = long( std::floor( ( eHi - lo[d] ) / dx[d] ) ) + 1;
-                    for (long g = a; g <= b; ++g) F.touchedLeft[d][size_t( ( g % nGrid[d] + nGrid[d] ) % nGrid[d] )] = 1;
-                }
-            }
-        }
-        ++F.degree[i0]; ++F.degree[i1]; ++F.degree[i2]; ++F.degree[i3];
-        state[c] |= DEPOSITS;
-        if ( !owned ) continue;
-        if ( !toLoop )
+        upright = det > 0.;
+        size = float( std::fabs( det ) );
+        if ( over < 0. && std::fabs( det ) > 1.001 * flat + blur * star ) return KEPT;
+        int32_t const c[4] = { int32_t( t[0] ), int32_t( t[1] ), int32_t( t[2] ), int32_t( t[3] ) };
+        PSFlatRef cell( F, c );
+        PSCellGeometry geo;
+        size_t nDeg = 0;
+        ++F.nExact;
+        if ( !psFilterCell( cell, userOptions, box, true, &nDeg, geo, true ) )
         {
-            bool inRange = true;
+            if ( owned ) { F.nDegenerate += nDeg; F.nFlatDropped += geo.flatDropped ? 1 : 0; }
+            return DROPPED;
+        }
+        if ( !geo.flat && over < 0. ) return KEPT;
+        if ( owned )
+        {   // the planes the loop reaches with it, as psSubgridBox marks them, and one more each side
+            ++( geo.flat ? F.nLeftFlat : F.nLeftWrapped );
+            size = float( geo.cellAbsDet );
             for (int d = 0; d < 3; ++d)
             {
-                double const a = std::min( std::min( p0[d], p1[d] ), std::min( p2[d], p3[d] ) ), b = std::max( std::max( p0[d], p1[d] ), std::max( p2[d], p3[d] ) );
-                ext[d] = b - a;
-                long const zero = nGrid[d] + nGrid[d] / 2;
-                long const first = long( std::floor( a ) ) + zero - wide, end = long( std::floor( b ) ) + zero + wide + 1;
-                if ( first < 0 || end > 4 * nGrid[d] ) { inRange = false; break; }
-                ++F.touched[d][size_t( first )];
-                --F.touched[d][size_t( end )];
+                double eLo = double( geo.eulerPos[0][d] ), eHi = eLo;
+                for (int v = 1; v < 4; ++v) { eLo = std::min( eLo, double( geo.eulerPos[v][d] ) ); eHi = std::max( eHi, double( geo.eulerPos[v][d] ) ); }
+                ext[d] = float( ( eHi - eLo ) / dx[d] );
+                long const a = long( std::floor( ( eLo - lo[d] ) / dx[d] ) ) - 1, b = long( std::floor( ( eHi - lo[d] ) / dx[d] ) ) + 1;
+                for (long g = a; g <= b; ++g) F.touchedLeft[d][size_t( ( g % nGrid[d] + nGrid[d] ) % nGrid[d] )] = 1;
             }
-            if ( !inRange ) { why = "a particle more than a box from its Lagrangian position"; return false; }
         }
-        // the bounds of the pass's sums (PSFxState::tetBound)
-        float vMax = 0.f;
-        for (size_t const i : { i0, i1, i2, i3 })
-            for (size_t d = 0; d < 3; ++d) vMax = std::max( vMax, std::fabs( V[3*i+d] ) );
-        double const volume = size / 6., vm = double( vMax );
-        double const ex = ext[0] * dx[0], ey = ext[1] * dx[1], ez = ext[2] * dx[2];
-        double const section = double( long( ext[0] ) + 2 ) * ey * ez + double( long( ext[1] ) + 2 ) * ez * ex + double( long( ext[2] ) + 2 ) * ex * ey;
-        if ( streamGradient )
-        {   // volume x dv_i/dx_j: a velocity's change times an area of the tetrahedron, seen along j
-            double dv = 0.;
-            for (size_t d = 0; d < 3; ++d)
-            {
-                float const *const u = V + d;
-                dv = std::max( dv, double( std::max( std::max( u[3*i0], u[3*i1] ), std::max( u[3*i2], u[3*i3] ) ) )
-                                   - double( std::min( std::min( u[3*i0], u[3*i1] ), std::min( u[3*i2], u[3*i3] ) ) ) );
-            }
-            bGrad += dv * std::max( ex * ey, std::max( ey * ez, ez * ex ) );
-            bTerm = std::max( bTerm, vm * section );
-        }
-        bMom += volume * vm;
-        bVol += volume;
-        bS += vm * section;
-        bN += section;
-        double const f = vm * section / ( volume * rhoBar );
-        Reach const far{ vMax, float( section / ( volume * rhoBar ) ) };
-        if ( toLoop )
+        return TO_LOOP;
+    };
+    /* Four of them at a time, in single precision from the differences of their positions. A tetrahedron passes at once when it is a
+       hundred times as thick as the filter wants it, by a scale that is never the smaller one (S >= the filter's: twice the mean of
+       its six edges' squares): rounding is some 10^-6 of that scale's cube, so its volume is good to a percent, and enough for the
+       bounds. The few others go through closely(). */
+    using flatDelaunay::F4; using flatDelaunay::I4; using flatDelaunay::four; using flatDelaunay::larger; using flatDelaunay::smaller;
+    typedef double D4 __attribute__(( vector_size( 32 ) ));
+    D4 bMom = {}, bVol = {}, bS = {}, bN = {}, bGrad = {};     // the bounds
+    float bTerm = 0.f;
+    F4 const dx4[3] = { four( float( dx[0] ) ), four( float( dx[1] ) ), four( float( dx[2] ) ) };
+    F4 const half4[3] = { four( float( half[0] * ( 1. - 1e-6 ) ) ), four( float( half[1] * ( 1. - 1e-6 ) ) ), four( float( half[2] * ( 1. - 1e-6 ) ) ) };
+    F4 const blur4 = four( float( 1.21 * blur * blur ) ), rho4 = four( float( rhoBar ) );
+    int32_t zero[4] = { 0, 0, 0, 0 }, planes[4] = { 0, 0, 0, INT32_MAX };
+    for (int d = 0; d < 3; ++d) { zero[d] = int32_t( nGrid[d] + nGrid[d] / 2 ); planes[d] = int32_t( 4 * nGrid[d] ); }
+    I4 const from4 = { zero[0] - wide, zero[1] - wide, zero[2] - wide, 0 }, end4 = { zero[0] + wide + 1, zero[1] + wide + 1, zero[2] + wide + 1, 0 };
+    I4 const planes4 = { planes[0], planes[1], planes[2], planes[3] };
+    int32_t *const degree = F.degree.data(), *const touch[3] = { F.touched[0].data(), F.touched[1].data(), F.touched[2].data() };
+    bool inRange = true;
+    // the first m of the four tetrahedra t; the mesh's own ones (OWN) are number k on in it, and move up to number nt on
+    auto const fourOf = [&](uint32_t const *const t, size_t const m, auto const OWN, size_t const k, uint32_t const *const cells)
+    {
+        alignas( 16 ) float e[9][4];
+        F4 low[4], high[4];
+        for (size_t s = 0; s < 4; ++s)
         {
-            F.left.insert( F.left.end(), { uint32_t( i0 ), uint32_t( i1 ), uint32_t( i2 ), uint32_t( i3 ) } );
-            leftFlux.push_back( f );
-            if ( weighted ) leftReach.push_back( far );
-            continue;
+            uint32_t const *const v = t + 4 * std::min( s, m - 1 );
+            double const *const p0 = X + 3*size_t(v[0]), *const p1 = X + 3*size_t(v[1]), *const p2 = X + 3*size_t(v[2]), *const p3 = X + 3*size_t(v[3]);
+            for (int d = 0; d < 3; ++d) { e[d][s] = float( p1[d] - p0[d] ); e[3+d][s] = float( p2[d] - p0[d] ); e[6+d][s] = float( p3[d] - p0[d] ); }
+            F4 const n0 = flatDelaunay::load( near[v[0]].cell ), n1 = flatDelaunay::load( near[v[1]].cell ), n2 = flatDelaunay::load( near[v[2]].cell ),
+                     n3 = flatDelaunay::load( near[v[3]].cell );
+            low[s] = smaller( smaller( n0, n1 ), smaller( n2, n3 ) );
+            high[s] = larger( larger( n0, n1 ), larger( n2, n3 ) );
         }
-        uint32_t *const t = &mesh.tet[4*nt];
-        t[0] = uint32_t( i0 ); t[1] = uint32_t( i1 ); t[2] = uint32_t( i2 ); t[3] = uint32_t( i3 );
-        flux[nt] = float( f );
-        if ( weighted ) reach[nt] = far;
-        if ( !vertexMass || caustics )
+        F4 const none = four( 0.f );
+        F4 ext[3], A[9];
+        I4 good = { -1, -1, -1, -1 };
+        for (int d = 0; d < 3; ++d)
         {
-            double Lag[3][3];
-            for (size_t d = 0; d < 3; ++d)
-            {
-                Lag[0][d] = Q[3*i1+d] - Q[3*i0+d];
-                Lag[1][d] = Q[3*i2+d] - Q[3*i0+d];
-                Lag[2][d] = Q[3*i3+d] - Q[3*i0+d];
-            }
-            if ( !vertexMass ) mesh.mass[nt] = rhoBar * std::fabs( determinant( Lag ) ) / 6.;
-            if ( caustics ) mesh.bits[nt] = uint16_t( PSCausticClass::quickClassifyTet( A, Lag ) );
+            F4 const a = flatDelaunay::load( e[d] ), b = flatDelaunay::load( e[3+d] ), c = flatDelaunay::load( e[6+d] );
+            ext[d] = larger( larger( a, b ), larger( c, none ) ) - smaller( smaller( a, b ), smaller( c, none ) );
+            good &= I4( ext[d] < half4[d] );
+            A[d] = a * dx4[d]; A[3+d] = b * dx4[d]; A[6+d] = c * dx4[d];
         }
-        if ( caustics || flags ) mesh.bits[nt] |= uint16_t( det > 0. ? 1 : NEGATIVE );
-        ++nt;
+        F4 const det = A[0] * ( A[4] * A[8] - A[5] * A[7] ) + A[1] * ( A[5] * A[6] - A[3] * A[8] ) + A[2] * ( A[3] * A[7] - A[4] * A[6] );
+        // (the squares of all six edges: four times those from one vertex, less the square of these edges' sum)
+        F4 squares = none, sums = none;
+        for (int d = 0; d < 3; ++d)
+        {
+            F4 const sum = A[d] + A[3+d] + A[6+d];
+            squares += A[d] * A[d] + A[3+d] * A[3+d] + A[6+d] * A[6+d];
+            sums += sum * sum;
+        }
+        F4 const S = ( four( 4.f ) * squares - sums ) * four( 0.33334f ), size2 = det * det;
+        good &= I4( size2 > four( 2.f ) * S * S * ( four( 1e-8f ) * S + blur4 ) );
+        F4 size = larger( det, -det );
+        // ('all': each of them passed at once)
+        auto const take = [&](auto const all, int const (&kind)[4], bool const (&upright)[4])
+        {
+            for (size_t s = 0; s < ( all ? 4 : m ); ++s)
+            {
+                if ( !all && kind[s] == DROPPED ) continue;
+                uint32_t const *const v = t + 4 * s;
+                ++degree[v[0]]; ++degree[v[1]]; ++degree[v[2]]; ++degree[v[3]];
+                if ( F.keep ) state[cells[s]] |= DEPOSITS;
+            }
+            if constexpr ( !OWN ) return;
+            F4 const kept = { float( kind[0] != DROPPED ), float( kind[1] != DROPPED ), float( kind[2] != DROPPED ), float( kind[3] != DROPPED ) };
+            for (size_t s = 0; s < 4; ++s)
+            {   // the planes it starts at and ends before
+                if ( !all && kind[s] != KEPT ) continue;
+                I4 const a = __builtin_convertvector( low[s], I4 ) * I4{ 1, 1, 1, 0 } + from4, b = __builtin_convertvector( high[s], I4 ) * I4{ 1, 1, 1, 0 } + end4;
+                I4 const bad = I4( a < I4{ 0, 0, 0, 0 } ) | I4( b > planes4 );
+                if ( __builtin_expect( ( bad[0] | bad[1] | bad[2] ) != 0, 0 ) ) { inRange = false; return; }
+                for (int d = 0; d < 3; ++d) { ++touch[d][a[d]]; --touch[d][b[d]]; }
+            }
+            // the bounds of the pass's sums (PSFxState::tetBound)
+            F4 const speed = F4{ high[0][3], high[1][3], high[2][3], high[3][3] } * kept, volume = size * kept * four( 1.f / 6.f );
+            F4 const ex = ext[0] * dx4[0], ey = ext[1] * dx4[1], ez = ext[2] * dx4[2], two = four( 2.f );
+            auto const cuts = [&](F4 const x) { return __builtin_convertvector( __builtin_convertvector( x, I4 ), F4 ) + two; };
+            F4 const section = ( cuts( ext[0] ) * ey * ez + cuts( ext[1] ) * ez * ex + cuts( ext[2] ) * ex * ey ) * kept, load = speed * section;
+            if ( streamGradient )
+            {   // volume x dv_i/dx_j: a velocity's change times an area of the tetrahedron, seen along j
+                F4 dv = none;
+                for (size_t s = 0; s < m; ++s)
+                    for (size_t d = 0; d < 3; ++d)
+                    {
+                        float const a = V[3*size_t(t[4*s])+d], b = V[3*size_t(t[4*s+1])+d], c = V[3*size_t(t[4*s+2])+d], g = V[3*size_t(t[4*s+3])+d];
+                        dv[int( s )] = std::max( dv[int( s )], std::max( std::max( a, b ), std::max( c, g ) ) - std::min( std::min( a, b ), std::min( c, g ) ) );
+                    }
+                bGrad += __builtin_convertvector( dv * kept * larger( ex * ey, larger( ey * ez, ez * ex ) ), D4 );
+                for (int s = 0; s < 4; ++s) bTerm = std::max( bTerm, load[s] );
+            }
+            bMom += __builtin_convertvector( volume * speed, D4 );
+            bVol += __builtin_convertvector( volume, D4 );
+            bS += __builtin_convertvector( load, D4 );
+            bN += __builtin_convertvector( section, D4 );
+            F4 const over = four( 1.f ) / ( volume * rho4 ), f = load * over, g = section * over;
+            for (size_t s = 0; s < ( all ? 4 : m ); ++s)
+            {
+                uint32_t const *const v = t + 4 * s;
+                if ( !all && kind[s] == DROPPED ) continue;
+                Reach const far{ speed[int( s )], g[int( s )] };
+                if ( !all && kind[s] == TO_LOOP )
+                {
+                    F.left.insert( F.left.end(), v, v + 4 );
+                    leftFlux.push_back( double( f[int( s )] ) );
+                    if ( weighted ) leftReach.push_back( far );
+                    continue;
+                }
+                if ( nt != k + s )
+                {
+                    std::copy( v, v + 4, &mesh.tet[4*nt] );
+                    if ( F.keep ) cellOf[nt] = cellOf[k + s];
+                }
+                flux[nt] = f[int( s )];
+                if ( weighted ) reach[nt] = far;
+                if ( caustics || flags ) mesh.bits[nt] = uint16_t( upright[s] ? 1 : NEGATIVE );
+                ++nt;
+            }
+        };
+        int kind[4] = { KEPT, KEPT, KEPT, KEPT };
+        bool upright[4] = { det[0] > 0.f, det[1] > 0.f, det[2] > 0.f, det[3] > 0.f };
+        if ( __builtin_expect( ( good[0] & good[1] & good[2] & good[3] ) != 0 && m == 4, 1 ) ) { take( std::true_type(), kind, upright ); return; }
+        for (size_t s = 0; s < 4; ++s)
+        {
+            if ( s >= m ) { kind[s] = DROPPED; continue; }
+            if ( good[int( s )] ) continue;
+            float far[3] = { ext[0][int( s )], ext[1][int( s )], ext[2][int( s )] }, thick = size[int( s )];
+            kind[s] = closely( t + 4 * s, OWN, upright[s], far, thick );
+            for (int d = 0; d < 3; ++d) ext[d][int( s )] = far[d];
+            size[int( s )] = thick;
+        }
+        take( std::false_type(), kind, upright );
+    };
+    for (size_t k = 0; k < nOwned && inRange; k += 4)
+        fourOf( &mesh.tet[4*k], std::min( size_t( 4 ), nOwned - k ), std::true_type(), k, F.keep ? &cellOf[k] : nullptr );
+    if ( !inRange ) { why = "a particle more than a box from its Lagrangian position"; return false; }
+    {   // the others around the vertices whose stars must be whole
+        uint32_t t[16], cells[4];
+        size_t m = 0;
+        for (uint32_t const c : others)
+        {
+            if ( !( state[c] & CERTAIN ) ) continue;
+            int32_t const *const v = T.at( c ).v;
+            if ( !( whole[size_t(v[0])] | whole[size_t(v[1])] | whole[size_t(v[2])] | whole[size_t(v[3])] ) ) continue;
+            for (int j = 0; j < 4; ++j) t[4*m+size_t(j)] = uint32_t( v[j] );
+            cells[m] = c;
+            if ( ++m == 4 ) { fourOf( t, m, std::false_type(), 0, cells ); m = 0; }
+        }
+        if ( m ) fourOf( t, m, std::false_type(), 0, cells );
     }
     mesh.tet.resize( 4 * nt );
     if ( caustics || flags ) mesh.bits.resize( nt );
+    // what else is asked of a tetrahedron: its Lagrangian volume, its caustic bits
+    for (size_t t = 0; ( !vertexMass || caustics ) && t < nt; ++t)
+    {
+        uint32_t const *const v = &mesh.tet[4*t];
+        double Lag[3][3], A[3][3];
+        for (size_t a = 0; a < 3; ++a) for (size_t d = 0; d < 3; ++d) Lag[a][d] = Q[3*size_t(v[a+1])+d] - Q[3*size_t(v[0])+d];
+        if ( !vertexMass ) mesh.mass[t] = rhoBar * std::fabs( determinant( Lag ) ) / 6.;
+        if ( !caustics ) continue;
+        for (size_t a = 0; a < 3; ++a) for (size_t d = 0; d < 3; ++d) A[a][d] = ( X[3*size_t(v[a+1])+d] - X[3*size_t(v[0])+d] ) * dx[d];
+        mesh.bits[t] |= uint16_t( PSCausticClass::quickClassifyTet( A, Lag ) );
+    }
+
+    // (no longer needed: the most memory is taken here)
+    if ( !F.keep ) T = flatDelaunay::Tessellation();
+    std::vector<Near>().swap( near );
+    std::vector<uint32_t>().swap( others );
 
     double const t2 = PSCpuProfile::now();
     F.filterSec += t2 - t1;
@@ -533,13 +653,15 @@ bool psFlatTessellate(PSFlatPartition &F, User_options &userOptions, std::string
         psFlatKeepStars( F, T, need, userOptions, [&](size_t const c) { return ( state[c] & CERTAIN ) != 0; },
                          [&](size_t const c) { return ( state[c] & DEPOSITS ) != 0; } );
     F.bounds = PSFixedBounds();
-    F.bounds.B[PS_FX_MOM] = bMom;
-    F.bounds.B[PS_FX_GRAD] = bGrad;
-    F.bounds.openTerm = bTerm;
-    F.bounds.B[PS_FX_MOMW] = bVol;
-    F.bounds.B[PS_FX_SV] = bVol / cellVolume;
-    F.bounds.faceS = bS;
-    F.bounds.faceN = bN;
+    auto const all = [](D4 const &s) { return ( s[0] + s[1] ) + ( s[2] + s[3] ); };
+    double const momentum = all( bMom ), eulerVolume = all( bVol ), faceS = all( bS );
+    F.bounds.B[PS_FX_MOM] = momentum;
+    F.bounds.B[PS_FX_GRAD] = all( bGrad );
+    F.bounds.openTerm = double( bTerm );
+    F.bounds.B[PS_FX_MOMW] = eulerVolume;
+    F.bounds.B[PS_FX_SV] = eulerVolume / cellVolume;
+    F.bounds.faceS = faceS;
+    F.bounds.faceN = all( bN );
     F.bounds.faceP = bP;
     F.bounds.faceR = bR;
     F.bounds.B[PS_FX_DV] = bMean;
@@ -547,7 +669,7 @@ bool psFlatTessellate(PSFlatPartition &F, User_options &userOptions, std::string
     F.bounds.B[PS_FX_M2] = bSecond;
     // (velocities or masses next to nothing: the sums' bounds have no fixed-point unit, and the loop adds them up in Real)
     bool const moves = userOptions.aField.selectedVelocity();
-    for (double const b : { F.massBound, moves ? bMom : 0., moves ? bS : 0., moves ? bP : 0., F.bounds.gradBound(), bR, bMean,
+    for (double const b : { F.massBound, moves ? momentum : 0., moves ? faceS : 0., moves ? bP : 0., F.bounds.gradBound(), bR, bMean,
                             field.velocity_dispersion ? bSecond : 0. })
     {
         float unit = 0.f;

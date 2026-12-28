@@ -157,6 +157,32 @@ bool start_ok(QWidget* owner, const std::string& title, ex::Takes takes, bool is
     return QMessageBox::question(owner, qs(title), qs(text)) == QMessageBox::Yes;
 }
 
+ExactAsk ask_exact(const ex::OutputSet& o, const ex::ZoomRegion& z, const std::function<ex::PlanOptions()>& options,
+                   const std::set<std::string>& known, const std::function<bool()>& question, bool window) {
+    ExactAsk a;
+    std::optional<RememberedOnly> remembered;
+    if (!window) remembered.emplace();
+    try {
+        a.options = options();
+        a.options.make_dir = false;               // (the plan alone: its region is the memory's key)
+        a.plan = ex::exact_zoom_plan(o, z, a.options);
+        if (!a.plan.cmd.empty()) {
+            ex::ZoomRegion gridded = z;
+            gridded.a0 = a.plan.e0, gridded.a1 = a.plan.e1;
+            a.key = zoom_memo_key(o, gridded, true, {a.options.snapshot, a.options.ics});
+            if (!known.count(a.key)) a.estimate = ex::exact_zoom_estimate(a.plan);
+        }
+    } catch (const std::exception& e) {
+        a.plan = {};
+        a.plan.note = e.what();
+    }
+    a.missed = remembered && remembered->missed();
+    if (a.missed || a.plan.cmd.empty() || known.count(a.key) || !question()) return a;
+    (void)machine::dtfe_processes();              // (start_ok asks again: remembered for a moment)
+    a.memory_gb = ex::exact_zoom_memory_gb(a.plan);
+    return a;
+}
+
 double zoom_keep_bytes() {
     static const double b = [] {
         const double gb = ::Env::real("LAMINA_ZOOM_KEEP_GB", 0);
@@ -252,6 +278,7 @@ void ZoomPanel::set_nested(bool on) {
 }
 
 ZoomPanel::~ZoomPanel() {
+    plan_no_++;
     if (run_) {
         run_->cancel = true;
         run_->kill();
@@ -287,6 +314,11 @@ void ZoomPanel::sync_rows() {
 
 void ZoomPanel::need_tessellation() {
     if (kind() == "point" && server_) server_->need();
+    head_for();
+}
+
+void ZoomPanel::head_for() {
+    if (kind() == "point" && server_ && point_->isVisible()) server_->load_ahead(300);
 }
 
 int ZoomPanel::res() const { return res_->value(); }
@@ -409,8 +441,10 @@ void ZoomPanel::dragged(std::shared_ptr<const ex::OutputSet> o, const ex::ZoomRe
     if (!o) return;
     res_->interpretText();
     if (kind() == "view") return;                // (Magnify is the canvas's)
-    if (carrying()) {                            // (a carried window's values give way)
-        drop_carried();
+    if (planning_) stop_planning();              // (nothing runs yet: it gives way)
+    if (running_ && point_running_) {            // (the point values on their way give way)
+        dropped_ = true;
+        if (point_stop_) *point_stop_ = true;
         next_ = [this, o, z_in, colours, least_res, step] { dragged(o, z_in, colours, least_res, step); };
         return;
     }
@@ -427,24 +461,60 @@ void ZoomPanel::dragged(std::shared_ptr<const ex::OutputSet> o, const ex::ZoomRe
         point(o, z, step, colours);
         return;
     }
-    ex::PlanOptions po = server_->plan_options(*o);
-    po.make_dir = false;                          // first the plan alone: its region is the memory's key
-    ex::ExactPlan plan;
-    try {
-        plan = ex::exact_zoom_plan(*o, z, po);
-    } catch (const std::exception& e) {
-        set_state(std::string("⚠ ") + e.what());
-        return;
-    }
+    exact(o, z, step, colours);
+}
+
+// The plan of an exact zoom, off the window's thread (planned() then)
+void ZoomPanel::exact(std::shared_ptr<const ex::OutputSet> o, const ex::ZoomRegion& z, int step, std::optional<ZoomColours> colours) {
+    run_.reset();
+    planning_ = true;
+    begin_progress();
+    say_run("Preparing…");
+    // (the thread before: ended, or a plan that nobody wants now, waited for there)
+    thread_ = std::thread([this, n = ++plan_no_, o, z, step, colours, options = server_->plan_finder(o), known = kept_keys(),
+                           before = std::make_shared<std::thread>(std::move(thread_))] {
+        if (before->joinable()) before->join();
+        if (n != plan_no_) return;
+        const auto a = std::make_shared<ExactAsk>(ask_exact(*o, z, options, known, [this, n] { return n == plan_no_; }, false));
+        QMetaObject::invokeMethod(this, [this, n, a, o, z, step, colours] {
+            if (planning_ && n == plan_no_) planned(std::move(*a), o, z, step, colours);
+        }, Qt::QueuedConnection);
+    });
+}
+
+std::set<std::string> ZoomPanel::kept_keys() const {
+    std::set<std::string> keys;
+    for (const auto& m : memo_) keys.insert(m.first);
+    return keys;
+}
+
+void ZoomPanel::stop_planning() {
+    plan_no_++;
+    planning_ = running_ = cancelling_ = false;
+    tick_->stop();
+    set_evaluate(no_evaluate_);
+    if (run_changed) run_changed();
+}
+
+void ZoomPanel::planned(ExactAsk a, std::shared_ptr<const ex::OutputSet> o, const ex::ZoomRegion& z, int step,
+                        std::optional<ZoomColours> colours) {
+    stop_planning();
+    join();
+    if (a.missed) a = ask_exact(*o, z, server_->plan_finder(o), kept_keys(), [] { return true; }, true);
+    const ex::ExactPlan& plan = a.plan;
+    const auto not_run = [this](const std::string& why) {
+        set_state(why);
+        if (changed) changed();              // (what waited for it goes on)
+    };
     if (plan.cmd.empty()) {
-        set_state("⚠ " + plan.note);
         if (plan.note == server_->why_not(*o)) server_->open_group();
         if (status) status(plan.note);
+        not_run("⚠ " + plan.note);
         return;
     }
     ex::ZoomRegion gridded = z;
     gridded.a0 = plan.e0, gridded.a1 = plan.e1;
-    const std::string key = zoom_memo_key(*o, gridded, true, {po.snapshot, po.ics});
+    const std::string key = a.key;
     if (auto hit = memo_get(key)) {               // the same exact zoom ran a moment ago: no run, no question
         auto shot = std::make_shared<ZoomShot>(*hit);
         shot->out = o, shot->memo = true, shot->seconds.reset();
@@ -452,25 +522,26 @@ void ZoomPanel::dragged(std::shared_ptr<const ex::OutputSet> o, const ex::ZoomRe
         show_shot(shot, step);
         return;
     }
-    const auto est = ex::exact_zoom_estimate(plan);
+    const auto& est = a.estimate;
     const ex::Takes takes = est ? ex::exact_zoom_takes(*est) : ex::Takes();
     asking_ = true;                               // (events go on under the question)
-    const bool go = start_ok(owner_, kZoomExactText, takes, takes.is_long(), [&] { return ex::exact_zoom_memory_gb(plan); });
+    const bool go = start_ok(owner_, kZoomExactText, takes, takes.is_long(), [&] { return a.memory_gb; });
     asking_ = false;
     if (!go) {
-        set_state("Not started");
+        not_run("Not started");
         return;
     }
+    // (its folder made with the run; where the window's thread had to look, it plans that too)
+    ex::PlanOptions po = a.options;
     po.make_dir = true;
-    try {
-        plan = ex::exact_zoom_plan(*o, z, po);
-    } catch (const std::exception& e) {
-        set_state(std::string("⚠ ") + e.what());
-        return;
-    }
-    if (plan.cmd.empty()) {
-        set_state("⚠ " + plan.note);
-        return;
+    std::optional<ex::ExactPlan> whole;
+    if (a.missed) {
+        try {
+            whole = ex::exact_zoom_plan(*o, z, po);
+        } catch (const std::exception& e) {
+            not_run(std::string("⚠ ") + e.what());
+            return;
+        }
     }
     auto shot = std::make_shared<ZoomShot>();
     shot->out = o;
@@ -490,9 +561,17 @@ void ZoomPanel::dragged(std::shared_ptr<const ex::OutputSet> o, const ex::ZoomRe
     say_run(pf("%lld × %lld cells", (long long)cells[0], (long long)cells[1]));
     if (changed) changed();
     auto run = run_;
-    thread_ = std::thread([this, plan, run, shot, key, step] {
+    thread_ = std::thread([this, whole, z, po, run, shot, key, step] {
         std::string why;
+        ex::ExactPlan plan;
         try {
+            if (whole) {
+                plan = *whole;
+            } else {
+                const RememberedOnly known;
+                plan = ex::exact_zoom_plan(*shot->out, z, po);
+            }
+            if (plan.cmd.empty()) throw std::runtime_error(plan.note);
             ex::run_exact(plan, *run, [this](const ex::ExactStep& s) {
                 QMetaObject::invokeMethod(this, [this, s] { progress(s); }, Qt::QueuedConnection);
             });
@@ -502,7 +581,7 @@ void ZoomPanel::dragged(std::shared_ptr<const ex::OutputSet> o, const ex::ZoomRe
             why = e.what();
         }
         std::error_code ec;
-        fs::remove_all(plan.out_dir, ec);
+        if (!plan.out_dir.empty()) fs::remove_all(plan.out_dir, ec);
         if (why.empty())
             QMetaObject::invokeMethod(this, [this, shot, key, step] { finished(shot, key, step); }, Qt::QueuedConnection);
         else
@@ -591,13 +670,34 @@ void ZoomPanel::point(std::shared_ptr<const ex::OutputSet> o, const ex::ZoomRegi
             },
             [this](const std::string& why) {   // (its own failure: the map's zoom ends, its line says why)
                 if (point_running_) failed(why);
+            },
+            [this, shot, plan](std::shared_ptr<ex::ZoomFields> f) {
+                if (!point_running_ || !first_look) return;
+                auto look = std::make_shared<ZoomShot>(*shot);
+                look->fields = std::move(f);
+                look->look_at = {plan.n0, plan.n1};
+                first_look(look);
             });
     };
     if (server_->running_for(o.get())) {
         go();
         return;
     }
-    if (server_->load_then(o, go)) {
+    const auto missing = [this, o, z, step, colours] {      // (the line under the map says what, until it is there)
+        server_->open_group();
+        set_state("");
+        if (wanting)
+            wanting([this, o, z, step, colours] {
+                if (kind() == "point" && !running_) point(o, z, step, colours);
+            });
+    };
+    const auto not_loaded = [this, missing, asked = asked_] {
+        if (asked != asked_ || !std::exchange(load_waiting_, false)) return;
+        if (run_changed) run_changed();
+        missing();
+        if (changed) changed();
+    };
+    if (server_->load_then(o, go, not_loaded)) {
         load_waiting_ = true;
         cancelling_ = false;
         run_done_ = run_total_ = 0;
@@ -606,12 +706,7 @@ void ZoomPanel::point(std::shared_ptr<const ex::OutputSet> o, const ex::ZoomRegi
         if (changed) changed();
         return;
     }
-    server_->open_group();
-    set_state("");                                // (the line under the map says what is missing, until it is there)
-    if (wanting)
-        wanting([this, o, z, step, colours] {
-            if (kind() == "point" && !running_) point(o, z, step, colours);
-        });
+    missing();
 }
 
 void ZoomPanel::progress(const ex::ExactStep& s) {
@@ -670,8 +765,11 @@ bool ZoomPanel::carry(std::shared_ptr<const ex::OutputSet> o, const ex::ZoomRegi
                       std::optional<ZoomColours> colours) {
     if (!o || running_ || asking_) return false;
     for (const bool exact : {exact_first, !exact_first}) {
+        if (std::none_of(memo_.begin(), memo_.end(),
+                         [&](const auto& m) { return m.second->exact == exact && m.second->out->root == o->root; }))
+            continue;                             // (nothing kept that it could be: no plan, which looks at files)
         ex::ZoomRegion g = z;
-        ex::PlanOptions po = server_->plan_options(*o);
+        ex::PlanOptions po = server_->plan_options(o);
         po.make_dir = false;
         try {
             if (exact) {
@@ -824,9 +922,20 @@ void ZoomPanel::load_ended() {
 
 void ZoomPanel::cancel() {
     if (!running_ && load_waiting_ && server_) server_->cancel_load();   // (its end comes back to load_ended)
+    if (planning_) {
+        stop_planning();
+        QMetaObject::invokeMethod(this, [this, n = plan_no_.load()] {     // (said when what cancelled it is done, as a run's end is)
+            if (n != plan_no_ || running_) return;
+            set_state("Cancelled");
+            if (status) status("Zoom cancelled");
+            if (changed) changed();
+        }, Qt::QueuedConnection);
+        return;
+    }
     if (!running_) return;
     if (point_running_) {
         if (!point_stop_) return;
+        next_ = nullptr, dropped_ = false;        // (nor the one dragged over it)
         *point_stop_ = true;
     } else {
         if (!run_) return;

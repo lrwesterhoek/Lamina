@@ -17,6 +17,7 @@
 #include <string>
 #include <vector>
 
+#include "expansion.h"
 #include "explore_data.h"
 #include "volume3d.h"
 
@@ -42,6 +43,8 @@ struct Inputs {
     double box = 0;                              // Mpc
     double growth = 0;                           // D(snapshot) / D(initial conditions)
     int64_t particles = 0;
+    double a = 1, om = 0.3089, ol = 0.6911;      // the snapshot's scale factor and its header's cosmology: what the growth is of
+    DarkEnergy de;
 };
 // nullopt and 'why' when it cannot be made: no snapshot, no initial conditions, not a whole periodic box
 std::optional<Inputs> inputs(const OutputSet& o, const std::string& ics, const std::vector<std::string>& ic_roots,
@@ -49,6 +52,18 @@ std::optional<Inputs> inputs(const OutputSet& o, const std::string& ics, const s
 // the same from the files themselves; 'box' in Mpc, the redshift the snapshot header's unless given
 std::optional<Inputs> inputs_of(const std::string& snapshot, const std::string& ics, double box, std::string* why = nullptr,
                                 std::optional<double> redshift = std::nullopt);
+
+// When matter folded, in linear theory: l1 goes with the linear growth, so that matter with l1 at the snapshot had 1 at the
+// redshift z where D(z) = D(snapshot) / l1
+class FoldTimes {
+public:
+    explicit FoldTimes(const Inputs& in);
+    double redshift(double l1) const;            // the snapshot's own for l1 <= 1
+    double l1(double redshift) const;            // ... and back
+
+private:
+    std::vector<double> x_, d_;                  // ln a and ln (D(a) / D(snapshot)), rising
+};
 
 inline constexpr double kNodesPerLength = 4.5;   // the mesh's nodes per smoothing length
 inline constexpr int kMostNodes = 512;

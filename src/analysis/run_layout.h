@@ -111,8 +111,10 @@ struct Found {
     std::vector<std::string> files;             // the names that were asked for, sorted
 };
 // Every folder with files of the 'wanted' names, 'top' and up to 'depth' levels below it, in path order. Hidden folders
-// and those of catalogues, trees, reduced copies, slice stacks and solver files are not looked into.
-std::vector<Found> search(const std::string& top, int depth, const std::function<bool(const std::string& name)>& wanted);
+// and those of catalogues, trees, reduced copies, slice stacks and solver files are not looked into. 'only': that folder
+// and those on the way to it alone.
+std::vector<Found> search(const std::string& top, int depth, const std::function<bool(const std::string& name)>& wanted,
+                          const std::string& only = "");
 inline constexpr int kSearchDepth = 6;          // <data root>/<box>/<set>/<run>/lamina/snapdir_NNN
 
 }  // namespace lamina::runs

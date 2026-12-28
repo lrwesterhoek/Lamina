@@ -9,6 +9,7 @@
 
 #include "jobs_detail.h"
 #include "launcher_text.h"
+#include "preset_needs.h"
 #include "tng_columns.h"
 
 namespace lamina::jobqueue {
@@ -16,7 +17,7 @@ namespace lamina::jobqueue {
 namespace jb = jobs;
 
 bool known_kind(const std::string& kind) {
-    if (kind == "voids" || kind == "columns" || kind == "meanfield" || kind == "copies" || simjobs::sim_kind(kind)) return true;
+    if (kind == "voids" || kind == "columns" || kind == "meanfield" || kind == "copies" || kind == "tables" || simjobs::sim_kind(kind)) return true;
     for (const char* k : kKinds)
         if (kind == k) return true;
     return false;
@@ -40,6 +41,7 @@ Built Built::of(const std::string& kind, const json::object& spec) {
     else if (kind == "columns") b.columns_ = ColumnsJob::from_dict(spec);
     else if (kind == "meanfield") b.meanfield_ = MeanFieldJob::from_dict(spec);
     else if (kind == "copies") b.copies_ = CopiesJob::from_dict(spec);
+    else if (kind == "tables") b.tables_ = TablesJob::from_dict(spec);
     else if (simjobs::sim_kind(kind)) b.sim_ = simjobs::from_dict(kind, spec);
     else throw std::invalid_argument("unknown job kind '" + kind + "'");
     return b;
@@ -93,6 +95,7 @@ std::vector<jb::Step> Built::steps() const {
     if (columns_) return columns_->steps();
     if (meanfield_) return meanfield_->steps();
     if (copies_) return copies_->steps();
+    if (tables_) return tables_->steps();
     if (sim_) return sim_->steps();
     return plots_->steps();
 }
@@ -106,6 +109,7 @@ jb::Problems Built::problems() const {
     if (columns_) return columns_->problems();
     if (meanfield_) return meanfield_->problems();
     if (copies_) return copies_->problems();
+    if (tables_) return tables_->problems();
     if (sim_) return sim_->problems();
     return plots_->problems();
 }
@@ -119,6 +123,7 @@ std::string Built::summary() const {
     if (columns_) return columns_->summary();
     if (meanfield_) return meanfield_->summary();
     if (copies_) return copies_->summary();
+    if (tables_) return tables_->summary();
     if (sim_) return sim_->summary();
     return plots_->summary();
 }
@@ -130,6 +135,7 @@ json::object Built::to_dict() const {
     if (columns_) return columns_->to_dict();
     if (meanfield_) return meanfield_->to_dict();
     if (copies_) return copies_->to_dict();
+    if (tables_) return tables_->to_dict();
     if (sim_) return sim_->to_dict();
     return plots_->to_dict();
 }
@@ -350,6 +356,62 @@ std::string CopiesJob::summary() const {
     return what + ": " + (title.empty() ? root : title);
 }
 
+TablesJob TablesJob::from_dict(const json::object& d) {
+    TablesJob j;
+    for (auto [k, out] : {std::pair<const char*, std::string*>{"root", &j.root}, {"title", &j.title}, {"data_root", &j.data_root},
+                          {"tables", &j.tables}, {"ics", &j.ics}, {"tess_folder", &j.tess_folder}})
+        if (const json::value* v = d.if_contains(k)) {
+            if (!v->is_string()) throw std::invalid_argument(std::string("'") + k + "' is not text");
+            *out = std::string(v->as_string());
+        }
+    (void)explore::needs::tables_of(j.tables);       // throws on an unknown table
+    if (const json::value* v = d.if_contains("tessellation")) {
+        if (!v->is_bool()) throw std::invalid_argument("'tessellation' is not true or false");
+        j.tessellation = v->as_bool();
+    }
+    return j;
+}
+
+json::object TablesJob::to_dict() const {
+    json::object d{{"root", root}, {"title", title}, {"data_root", data_root}, {"tables", tables}};
+    if (!ics.empty()) d["ics"] = ics;                // (written only when set)
+    if (tessellation) d["tessellation"] = true;
+    if (!tess_folder.empty()) d["tess_folder"] = tess_folder;
+    return d;
+}
+
+std::vector<jb::Step> TablesJob::steps() const {
+    const std::string lam = jb::places().repo + "/lamina", name = title.empty() ? root : title;
+    std::vector<jb::Step> out;
+    if (!tables.empty()) {
+        std::vector<std::string> cmd{lam, "explore", "tables", root, "--root", data_root, "--make", tables, "--strict"};
+        if (!ics.empty()) cmd.insert(cmd.end(), {"--ics", ics});
+        out.push_back(jb::Step{"Tables for Explore " + name, cmd, jb::Env{}, "", ""});
+    }
+    if (tessellation) {
+        std::vector<std::string> cmd{lam, "explore", "keep-tessellation", root, "--root", data_root};
+        if (!tess_folder.empty()) cmd.insert(cmd.end(), {"--cache", tess_folder});
+        out.push_back(jb::Step{"Tessellation " + name, cmd, jb::Env{}, "", ""});
+    }
+    return out;
+}
+
+jb::Problems TablesJob::problems() const {
+    jb::Problems out;
+    if (!jb::detail::is_file(jb::places().repo + "/lamina")) out.emplace_back("error", "lamina is not built: open Settings");
+    if (root.empty() || !(jb::detail::is_file(root + ".a_den") || jb::detail::is_file(root + ".den")))
+        out.emplace_back("error", "the run's density grid is gone" + (root.empty() ? std::string() : ": " + root));
+    if (tables.empty() && !tessellation) out.emplace_back("error", "Choose a table");
+    return out;
+}
+
+std::string TablesJob::summary() const {
+    std::string what;
+    for (const std::string& t : explore::needs::tables_of(tables)) what += (what.empty() ? "" : ", ") + explore::needs::label_of(t);
+    if (tessellation) what += (what.empty() ? "" : ", ") + explore::needs::label_of("tessellation");
+    return what + ": " + (title.empty() ? root : title);
+}
+
 std::string Built::advanced_text() const { return run_ ? jb::advanced_text(*run_) : ""; }
 
 QueuedJob QueuedJob::of(const Built& b) {
@@ -368,12 +430,13 @@ std::vector<std::string> fields_of(const std::string& kind) {
     if (run_kind(kind)) out.emplace_back("advanced");
     // the keys a dict holds only when set (left out at their defaults, so the default's dict is as before)
     if (kind == "grids" || kind == "pipeline") out.insert(out.end(), {"tess_folder", "brick_grids", "mean_field_grids", "mean_field_extra",
-                                                                     "tng_fields", "stream_twins", "density_weighted"});
+                                                                     "tng_fields", "tables", "stream_twins", "density_weighted"});
     if (kind == "grids") out.emplace_back("plan_only");
     if (kind == "pipeline") out.insert(out.end(), {"snapshots", "own_snapshots", "slice", "maps", "plan_nu"});
     if (kind == "custom") out.insert(out.end(), {"elements", "lattice_sites", "subdivide", "cell_streams", "flat_tets", "tess_folder",
-                                                 "keep_tess", "brick_grids", "mean_field_extra", "stream_twins", "density_weighted", "start_over"});
+                                                 "keep_tess", "brick_grids", "mean_field_extra", "tables", "stream_twins", "density_weighted", "start_over"});
     if (kind == "meanfield") out.insert(out.end(), {"extra", "defaults", "tng"});
+    if (kind == "tables") out.insert(out.end(), {"ics", "tessellation", "tess_folder"});
     return out;
 }
 const std::vector<std::string>& advanced_keys_of(const std::string& kind) {

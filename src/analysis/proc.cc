@@ -7,6 +7,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
+#include <mutex>
 #include "../posix_compat.h"
 #ifndef _WIN32
 #include <poll.h>
@@ -34,6 +35,10 @@ volatile std::sig_atomic_t g_interrupted = 0;
 namespace {
 
 void on_sigint(int) { g_interrupted = 1; }
+
+// One child is started at a time: started between another's pipe() and its fcntl(), it would inherit the pipe, and the end
+// of the other's output would be seen only once both have ended
+std::mutex g_starting;
 
 void cloexec_pipe(int fds[2]) {
     if (pipe(fds) != 0) throw std::runtime_error(std::string("cannot make a pipe: ") + std::strerror(errno));
@@ -66,7 +71,8 @@ void ignore_sigpipe() {
 }
 
 Child::Child(const ChildSpec& spec) {
-    int in_p[2] = {-1, -1}, out_p[2] = {-1, -1};
+    std::lock_guard<std::mutex> one(g_starting);
+    int in_p[2] = {-1, -1}, out_p[2] = {-1, -1}, err_p[2] = {-1, -1};
     posix_spawn_file_actions_t fa;
     posix_spawnattr_t attr;
     posix_spawn_file_actions_init(&fa);
@@ -86,7 +92,10 @@ Child::Child(const ChildSpec& spec) {
         } else if (spec.stdout_devnull) {
             posix_spawn_file_actions_addopen(&fa, 1, "/dev/null", O_WRONLY, 0);
         }
-        if (spec.stderr_to_stdout && spec.pipe_stdout) posix_spawn_file_actions_adddup2(&fa, out_p[1], 2);
+        if (spec.pipe_stderr) {
+            cloexec_pipe(err_p);
+            posix_spawn_file_actions_adddup2(&fa, err_p[1], 2);
+        } else if (spec.stderr_to_stdout && spec.pipe_stdout) posix_spawn_file_actions_adddup2(&fa, out_p[1], 2);
         else if (spec.stderr_fd >= 0) posix_spawn_file_actions_adddup2(&fa, spec.stderr_fd, 2);
         else if (spec.stderr_devnull) posix_spawn_file_actions_addopen(&fa, 2, "/dev/null", O_WRONLY, 0);
         // the child starts with every signal at its default and none blocked (Python's restore_signals)
@@ -115,7 +124,7 @@ Child::Child(const ChildSpec& spec) {
             throw std::runtime_error("[Errno " + std::to_string(rc) + "] " + std::strerror(rc) + ": '" + spec.argv[0] + "'");
         }
     } catch (...) {
-        for (int fd : {in_p[0], in_p[1], out_p[0], out_p[1]})
+        for (int fd : {in_p[0], in_p[1], out_p[0], out_p[1], err_p[0], err_p[1]})
             if (fd >= 0) ::close(fd);
         cleanup();
         throw;
@@ -129,6 +138,10 @@ Child::Child(const ChildSpec& spec) {
         ::close(out_p[1]);
         out_ = out_p[0];
     }
+    if (spec.pipe_stderr) {
+        ::close(err_p[1]);
+        err_ = err_p[0];
+    }
 }
 
 Child::Child(Child&& o) noexcept { *this = std::move(o); }
@@ -137,16 +150,18 @@ Child& Child::operator=(Child&& o) noexcept {
     if (this != &o) {
         close_in();
         close_out();
+        close_err();
         pid_ = o.pid_;
         in_ = o.in_;
         out_ = o.out_;
+        err_ = o.err_;
         rc_ = o.rc_;
         buf_ = std::move(o.buf_);
         pos_ = o.pos_;
         eof_ = o.eof_;
         pending_cr_ = o.pending_cr_;
         o.pid_ = -1;
-        o.in_ = o.out_ = -1;
+        o.in_ = o.out_ = o.err_ = -1;
     }
     return *this;
 }
@@ -154,6 +169,7 @@ Child& Child::operator=(Child&& o) noexcept {
 Child::~Child() {
     close_in();
     close_out();
+    close_err();
 }
 
 void Child::close_in() {
@@ -164,6 +180,11 @@ void Child::close_in() {
 void Child::close_out() {
     if (out_ >= 0) ::close(out_);
     out_ = -1;
+}
+
+void Child::close_err() {
+    if (err_ >= 0) ::close(err_);
+    err_ = -1;
 }
 
 std::optional<int> Child::poll() {

@@ -20,6 +20,7 @@
 // split into words at blanks as bash splits them; bash would also expand a word with * ? [ against the repository's
 // files, which this does not.
 #include <algorithm>
+#include <atomic>
 #include <cerrno>
 #include <chrono>
 #include <climits>
@@ -42,6 +43,7 @@
 #include <set>
 #include <sstream>
 #include <string>
+#include <thread>
 #include <vector>
 
 #include "../posix_compat.h"
@@ -59,6 +61,7 @@ extern char** environ;   // (Windows: the C runtime's, a macro)
 #include <hdf5.h>
 
 #include "ascii.h"
+#include "bricks.h"
 #include "proc.h"
 #include "tools.h"
 #include "tess_cache.h"
@@ -66,6 +69,7 @@ extern char** environ;   // (Windows: the C runtime's, a macro)
 #include "explore_zoom.h"
 #include "jobs.h"
 #include "manifest.h"
+#include "preset_needs.h"
 #include "run_times.h"
 #include "tng_columns.h"
 #include "../split_log.h"
@@ -410,6 +414,50 @@ int run_piped(const std::vector<std::string>& argv, const std::string& log, cons
 #endif
 }
 
+// ... of a step with another one at work beside it ('beside', -1: none): a stop of this program stops both, so that neither is left behind
+int wait_beside(pid_t pid, pid_t beside) {
+    if (pid < 0) return 127;
+    int st = 0;
+    for (bool told = false;;) {
+        const pid_t got = waitpid(pid, &st, WNOHANG);
+        if (got == pid) break;
+        if (got < 0 && errno != EINTR) return 127;
+        if (g_stop && !told) {
+            for (pid_t p : {pid, beside})
+                if (p > 0) kill(p, SIGTERM);
+            told = true;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    }
+    return WIFEXITED(st) ? WEXITSTATUS(st) : 128 + WTERMSIG(st);
+}
+
+// what program 'pid' writes into 'fd', each line after 'indent', until it ends; a stop of this program stops it
+void show_indented(pid_t pid, int fd, const std::string& indent) {
+    std::atomic<bool> over{false};
+    std::thread watch([&] {
+        while (!over && !g_stop) std::this_thread::sleep_for(std::chrono::milliseconds(20));
+        if (!over && pid > 0) kill(pid, SIGTERM);
+    });
+    char buf[65536];
+    bool line_start = true;
+    for (;;) {
+        const ssize_t n = ::read(fd, buf, sizeof buf);
+        if (n < 0 && errno == EINTR) continue;
+        if (n <= 0) break;
+        std::string o;
+        for (ssize_t i = 0; i < n; i++) {
+            if (line_start) o += indent;
+            o += buf[i];
+            line_start = buf[i] == '\n';
+        }
+        write_all(1, o.data(), o.size());
+    }
+    over = true;
+    watch.join();
+    if (!line_start) write_all(1, "\n", 1);
+}
+
 int run_quiet(const std::vector<std::string>& argv) {
     const int dn = ::open(LAMINA_DEVNULL, O_WRONLY | O_CLOEXEC);
     const int rc = wait_rc(spawn(argv, dn));
@@ -543,7 +591,7 @@ struct Driver {
     // the drivers'
     std::string PARTITION, MAX_CONCURRENT, SUBSAMPLES, THREADS, SCRATCH_DIR, SAMPLE_POINTS, PTS_VEL_GRAD, GPU_SHARE,
         PARTICLE_STORE, PS_MERGE, LAMINA_RESUME, AUTO_TUNE_REPORT, PS_VERTEX_MASS, PS_CAUSTICS, PS_CAUSTIC_CUSPS, PS_MASS_FLUX,
-        PS_STREAM_AVERAGE, PS_STREAM_TWINS, PS_DENSITY_WEIGHTED, MEAN_FIELD_GRIDS, MEAN_FIELD_EXTRA, TNG_FIELDS, COARSE_GRIDS, BRICK_GRIDS, VOIDS, KEEP_TESSELLATION, TESSELLATION_FOLDER, TESSELLATION_CACHE, caller_exact, LAMINA_EXACT_AVERAGE, FACE_GRADIENT,
+        PS_STREAM_AVERAGE, PS_STREAM_TWINS, PS_DENSITY_WEIGHTED, MEAN_FIELD_GRIDS, MEAN_FIELD_EXTRA, TNG_FIELDS, EXPLORE_TABLES, COARSE_GRIDS, BRICK_GRIDS, VOIDS, KEEP_TESSELLATION, TESSELLATION_FOLDER, TESSELLATION_CACHE, caller_exact, LAMINA_EXACT_AVERAGE, FACE_GRADIENT,
         DATA_DIR, PARALLEL_TRIANGULATION, PS_LAGRANGIAN_PADDING, PS_ELEMENTS, PS_SMOOTH_SITES, PS_STARTS_AS_GIVEN, OUTPUT_PREFIX, DRY_RUN, FIELDS, SCALAR_DATASET,
         LAMINA_PRECISION, PS_LAGRANGIAN_INPUT, BIN, DTFE_GPU, OMP, FORCE;
     std::string MPC_UNIT = "1000";
@@ -1289,6 +1337,7 @@ struct Driver {
         after.coarse = ps && integer_ge(GRID_SIZE, 512);
         after.bricks = after.bricks_all = integer_ge(GRID_SIZE, 512);
         after.tessellation = true;
+        after.tables = explore::needs::tables_of("all");
         after.tessellation_dir = env("TESSELLATION_FOLDER").empty() ? env("TESSELLATION_CACHE") : env("TESSELLATION_FOLDER");
         const DiskPlan plan = disk_plan(cmd, after);
         if (!plan.error.empty()) return "";
@@ -1301,6 +1350,8 @@ struct Driver {
             std::replace(key.begin(), key.end(), '-', '_');
             text += " " + key + "_b=" + std::to_string(bytes);
         }
+        for (const auto& f : plan.files)
+            if (f.memory > 0) text += " " + f.step + "_memory=" + std::to_string(int64_t(f.memory));
         return text;
     }
     // auto_tune_report_line: the report's line from the temp log (removed); false when there is none
@@ -1430,6 +1481,15 @@ struct Driver {
             throw Stop{2};
         }
     }
+    // explore_tables_check: EXPLORE_TABLES's words are tables of 'lamina explore tables', or 'all'
+    void explore_tables_check() const {
+        try {
+            (void)explore::needs::tables_of(EXPLORE_TABLES);
+        } catch (const std::exception& e) {
+            err(std::string("Error: EXPLORE_TABLES: ") + e.what());
+            throw Stop{2};
+        }
+    }
     // exact_extras_resolve (both drivers, after FIELDS): the MEAN_FIELD_EXTRA fields the run can deposit exactly itself,
     // 'momentum_a' and 'densityGradient_a', join FIELDS with '--exact-extras-cpu-only': the program makes them where its
     // exact CPU deposit runs and leaves them out (a note) where the deposit runs on the GPU or cannot make them (sampled;
@@ -1492,7 +1552,7 @@ struct Driver {
         }
         std::vector<std::string> cmd{lam, "meanfield"};
         cmd.insert(cmd.end(), a.begin(), a.end());
-        if (wait_rc(spawn(cmd, -1)) != 0) out("  WARNING: the mean-field grids were not written");
+        if (wait_beside(spawn(cmd, -1), -1) != 0 && !g_stop) out("  WARNING: the mean-field grids were not written");
     }
     // tng_command: './lamina tng-fields <root>' for the fields that TNG_FIELDS names ({}: none). All of them: those whose
     // columns are there; a -Dark simulation is not asked for gas, which would keep it from the others
@@ -1517,24 +1577,76 @@ struct Driver {
     // tng_grids (both drivers): TNG's own fields after a run, from the columns beside the snapshot
     void tng_grids(const std::string& root) const {
         const std::vector<std::string> cmd = tng_command(root);
-        if (cmd.empty()) return;
+        if (cmd.empty() || g_stop) return;
         if (!is_exec(cmd[0])) {
             out("  Note: none of TNG's own fields: lamina is not built");
             return;
         }
-        if (wait_rc(spawn(cmd, -1)) != 0) out("  WARNING: not all of TNG's own fields were written (see the log)");
+        if (wait_beside(spawn(cmd, -1), -1) != 0 && !g_stop) out("  WARNING: not all of TNG's own fields were written (see the log)");
     }
     // void_catalogue: './lamina voids <root>' after a run that wrote the density
-    void void_catalogue(const std::string& root) const {
-        if (VOIDS != "1" || !is_file(root + ".a_den")) return;
+    // It is computing for the most part and the copies are reading and writing, so it goes beside them: it starts here ('copying':
+    // they are still to be made, which slows it down: its time says nothing of other searches) ...
+    struct VoidSearch {
+        pid_t pid = -1;
+        int from = -1;                  // its output
+        bool wanted = false;
+    };
+    VoidSearch void_catalogue_begin(const std::string& root, bool copying) const {
+        VoidSearch v;
+        v.wanted = VOIDS == "1" && is_file(root + ".a_den") && !g_stop;
         const std::string lam = repo + "/lamina";
-        if (!is_exec(lam)) {
+        if (!v.wanted || !is_exec(lam)) return v;
+        int p[2];
+        if (pipe(p) != 0) return v;
+        fcntl(p[0], F_SETFD, FD_CLOEXEC);
+        fcntl(p[1], F_SETFD, FD_CLOEXEC);
+        if (copying) setenv("LAMINA_BESIDE", "1", 1);
+        v.pid = spawn({lam, "voids", root}, p[1]);
+        unsetenv("LAMINA_BESIDE");
+        ::close(p[1]);
+        v.from = p[0];
+        return v;
+    }
+    // ... and its lines come out here, after theirs
+    void void_catalogue_end(const std::string& root, const VoidSearch& v) const {
+        if (!v.wanted) return;
+        if (!is_exec(repo + "/lamina")) {
             out("  Note: no void catalogue: lamina is not built");
             return;
         }
-        out("  Void catalogue of " + root);
-        if (run_piped({lam, "voids", root}, "", "    ") != 0)
-            out("  WARNING: the void catalogue was not written");
+        if (!g_stop) out("  Void catalogue of " + root);
+        if (v.from >= 0) {
+            show_indented(v.pid, v.from, "    ");
+            ::close(v.from);
+        }
+        if (wait_beside(v.pid, -1) != 0 && !g_stop) out("  WARNING: the void catalogue was not written");
+    }
+    // tables_command: './lamina explore tables': what Explore's presets read besides the grids, those that EXPLORE_TABLES
+    // names ({}: none), where they look for it. The void fates ('fates') follow the voids through all of a run's
+    // snapshots, so they are made once those are done; the rest after each
+    std::vector<std::string> tables_command(const std::vector<std::string>& roots, bool fates) const {
+        std::vector<std::string> make;
+        for (const std::string& t : explore::needs::tables_of(EXPLORE_TABLES))
+            if ((t == explore::needs::kFates) == fates) make.push_back(t);
+        if (make.empty() || roots.empty()) return {};
+        std::vector<std::string> cmd{repo + "/lamina", "explore", "tables"};
+        cmd.insert(cmd.end(), roots.begin(), roots.end());
+        cmd.insert(cmd.end(), {"--root", data_root(), "--make", join_words(make)});
+        if (is_file(PS_LAGRANGIAN_INPUT)) cmd.insert(cmd.end(), {"--ics", PS_LAGRANGIAN_INPUT});
+        return cmd;
+    }
+    // explore_tables (both drivers): none of them stops the run
+    void explore_tables(const std::vector<std::string>& roots, bool fates = false) const {
+        const std::vector<std::string> cmd = tables_command(roots, fates);
+        if (cmd.empty()) return;
+        if (!is_exec(cmd[0])) {
+            out("  Note: no tables for Explore: lamina is not built");
+            return;
+        }
+        if (fates && roots.size() > 1) out("Void fates over " + std::to_string(roots.size()) + " snapshots...");
+        if (wait_rc(spawn(cmd, -1)) != 0 && !g_stop) out("  WARNING: not all tables for Explore were made (see above)");
+        if (fates) out("");
     }
     // keep_tessellation (both drivers; Luuk's choice 16 Dec): after a run, the tessellation Explore's zoom
     // and point values load, built where the app looks for it, in TESSELLATION_FOLDER or in the run's own TESSELLATION_CACHE
@@ -1663,8 +1775,8 @@ struct Driver {
     // and velocity grids as 32^3 bricks, from which Explore reads any x, y or z plane in a fraction of a second
     // (BRICK_GRIDS=all: every grid; 0: none). Not where they would leave less than kKeepFreeBytes of their disk (the step
     // says so and the run goes on), so the disk preflight does not count them.
-    void fast_read_copies(const std::string& root) const {
-        if (BRICK_GRIDS == "0" || !integer_ge(GRID_SIZE, 512)) return;
+    void fast_read_copies(const std::string& root, pid_t beside = -1) const {
+        if (BRICK_GRIDS == "0" || !integer_ge(GRID_SIZE, 512) || g_stop) return;
         const std::string lam = repo + "/lamina";
         if (!is_exec(lam)) {
             out("  Note: no fast-read copies: lamina is not built");
@@ -1672,35 +1784,69 @@ struct Driver {
         }
         std::vector<std::string> cmd{lam, "bricks", root, "--keep-free-gb", keep_free_gb()};
         if (BRICK_GRIDS == "all") cmd.push_back("--all");
-        if (wait_rc(spawn(cmd, -1)) != 0)
+        if (wait_beside(spawn(cmd, -1), beside) != 0 && !g_stop)
             out("  WARNING: the fast-read copies were not written");
+    }
+    // copies_args (both drivers): the run makes the coarse copies (PS-DTFE) and the fast-read copies with its grids, so that no step has
+    // to read them again; the steps after it then enter these in the manifest, and make those of the grids that they write themselves.
+    // {} for a grid without copies and for a program that does not know the options. They change no grid: the run's record is
+    // without them.
+    std::vector<std::string> copies_args(std::vector<std::string> cmd, bool coarse) const {
+        if (!integer_ge(GRID_SIZE, 512) || !is_exec(repo + "/lamina")) return {};
+        const std::vector<std::string> args = jobs::copies_args(coarse && COARSE_GRIDS == "1", BRICK_GRIDS);
+        if (args.empty()) return {};
+        for (const auto& a : report_args()) cmd.erase(std::remove(cmd.begin(), cmd.end(), a), cmd.end());
+        return disk_plan(joined(cmd, args), AfterSteps{}).error.empty() ? args : std::vector<std::string>{};
     }
     // the steps after a good PS-DTFE run, in order: the mean-field grids (MEAN_FIELD_GRIDS, MEAN_FIELD_EXTRA), TNG's own
     // fields (TNG_FIELDS), the coarse copies Explore previews (COARSE_GRIDS, a grid of 512 and up), the fast-read copies
-    // (BRICK_GRIDS, 512 and up), the void catalogue and the kept tessellation. Each makes only what is not up to date, so
+    // (BRICK_GRIDS, 512 and up), the void catalogue, the tables of Explore's presets (EXPLORE_TABLES) and the kept
+    // tessellation. Each makes only what is not up to date, so
     // they also run after a snapshot that was up to date ('timed': after a run, so all of them are made: run_times.h keeps
-    // their time).
+    // their time). A stop (g_stop) ends them where they are.
     void ps_after(const std::string& root, bool timed = false) const {
         const auto t0 = std::chrono::steady_clock::now();
+        const Missing own = copies_missing(root, true);
         mean_field_grids(root, MEAN_FIELD_GRIDS == "1");
         tng_grids(root);
-        if (COARSE_GRIDS == "1" && integer_ge(GRID_SIZE, 512)) {
+        const Missing left = copies_missing(root, true);
+        const std::string steps = "ps: " + steps_text(MEAN_FIELD_GRIDS == "1", own, left);
+        const VoidSearch voids = void_catalogue_begin(root, left.coarse || left.bricks);
+        if (COARSE_GRIDS == "1" && integer_ge(GRID_SIZE, 512) && !g_stop) {
             const std::string lam = repo + "/lamina";
             if (is_exec(lam)) {
-                if (wait_rc(spawn({lam, "coarse", root}, -1)) != 0)
+                if (wait_beside(spawn({lam, "coarse", root}, -1), voids.pid) != 0 && !g_stop)
                     out("  WARNING: the coarse copies were not written");
             } else {
                 out("  Note: no coarse copies: lamina is not built");
             }
         }
-        fast_read_copies(root);
-        void_catalogue(root);
-        const bool large = integer_ge(GRID_SIZE, 512);
-        if (timed)
-            keep_time("ps: " + times::steps_after(MEAN_FIELD_GRIDS == "1", MEAN_FIELD_EXTRA, COARSE_GRIDS == "1" && large,
-                                                  large ? BRICK_GRIDS : "0", VOIDS == "1", TNG_FIELDS), t0);
+        fast_read_copies(root, voids.pid);
+        void_catalogue_end(root, voids);
+        if (!g_stop) explore_tables({root});
+        if (g_stop) return;
+        if (timed) keep_time(steps, t0);
         if (!smooth_sheet()) keep_tessellation(root);
         else if (KEEP_TESSELLATION == "1") sheet_kept(root);
+    }
+    // The copies of the grids there are now that the steps after a run have still to make: a run makes those of its own grids with them
+    // (copies_args), the mean-field grids and TNG's fields come after it
+    struct Missing {
+        bool coarse = false, bricks = false;
+    };
+    Missing copies_missing(const std::string& root, bool coarse) const {
+        Missing m;
+        if (!integer_ge(GRID_SIZE, 512)) return m;
+        m.coarse = coarse && COARSE_GRIDS == "1" && coarse_copies_missing(root);
+        m.bricks = BRICK_GRIDS != "0" && bricks_missing(root, BRICK_GRIDS == "all" ? brick_all_suffixes(root) : brick_default_suffixes(),
+                                                        std::atof(keep_free_gb().c_str()) * 1e9);
+        return m;
+    }
+    // ('own': those missing after the run; 'left': after the grids that came then)
+    std::string steps_text(bool mean_field, const Missing& own, const Missing& left) const {
+        return times::steps_after(mean_field, MEAN_FIELD_EXTRA, !left.coarse ? "0" : own.coarse ? "1" : "rest",
+                                  !left.bricks ? "0" : own.bricks ? BRICK_GRIDS : "rest", VOIDS == "1", TNG_FIELDS,
+                                  explore::needs::without(EXPLORE_TABLES, explore::needs::kFates));
     }
     void keep_time(const std::string& steps, std::chrono::steady_clock::time_point t0) const {
         times::Timing t;
@@ -1710,15 +1856,20 @@ struct Driver {
         times::record(t);
     }
     // the same after a good standard DTFE run: its optional mean-field fields, TNG's own fields, the fast-read copies, the
-    // void catalogue, the tessellation
+    // void catalogue, the tables of Explore's presets, the tessellation
     void dtfe_after(const std::string& root, bool timed = false) const {
         const auto t0 = std::chrono::steady_clock::now();
+        const Missing own = copies_missing(root, false);
         mean_field_grids(root, false);
         tng_grids(root);
-        fast_read_copies(root);
-        void_catalogue(root);
-        if (timed)
-            keep_time("dtfe: " + times::steps_after(false, MEAN_FIELD_EXTRA, false, integer_ge(GRID_SIZE, 512) ? BRICK_GRIDS : "0", VOIDS == "1", TNG_FIELDS), t0);
+        const Missing left = copies_missing(root, false);
+        const std::string steps = "dtfe: " + steps_text(false, own, left);
+        const VoidSearch voids = void_catalogue_begin(root, left.bricks);
+        fast_read_copies(root, voids.pid);
+        void_catalogue_end(root, voids);
+        if (!g_stop) explore_tables({root});
+        if (g_stop) return;
+        if (timed) keep_time(steps, t0);
         keep_tessellation(root);
     }
     // snapshot_outcome: the wall time and the snapshot's line; true when it was processed
@@ -1764,6 +1915,7 @@ struct Driver {
         MEAN_FIELD_GRIDS = envd("MEAN_FIELD_GRIDS", "1");
         MEAN_FIELD_EXTRA = env("MEAN_FIELD_EXTRA");
         TNG_FIELDS = env("TNG_FIELDS");
+        EXPLORE_TABLES = env("EXPLORE_TABLES");
         COARSE_GRIDS = envd("COARSE_GRIDS", "1");
         BRICK_GRIDS = envd("BRICK_GRIDS", "1");
         VOIDS = envd("VOIDS", "1");
@@ -1792,6 +1944,7 @@ struct Driver {
         auto_tune_report_check();
         mean_field_extra_check();
         tng_fields_check();
+        explore_tables_check();
         stream_twins_check();
         density_weighted_check();
         brick_grids_check();
@@ -1846,6 +1999,7 @@ struct Driver {
         out("");
 
         int planned = 0, skipped = 0, ok = 0, failed = 0, current = 0;
+        std::vector<std::string> with_grids;    // the outputs whose voids are followed at the end
         for (const auto& snap : SNAPSHOTS) {
             check_stop();
             const std::string n = n_str_of(snap);
@@ -1938,21 +2092,24 @@ struct Driver {
             const bool current_run = up_to_date(command({}), input_file, root, run_log);
             // (keep: the options with which the run keeps its tessellation for Explore. They change no grid, so the record of
             // the run is without them: another answer of the disk rule is no reason to run again)
-            std::vector<std::string> cmd, keep;
+            std::vector<std::string> cmd, keep, copies;
             if (!current_run) {
                 out("  Running PS-DTFE on " + input_file + "...");
                 cmd = command(resume_args_for(root));
                 keep = keep_flat_args(input_dir, input_file, lagr.empty() ? "" : lagr[1], cmd);
+                if (!reporting()) copies = copies_args(cmd, true);
             }
             if (DRY_RUN == "1") {
                 if (current_run) current++;
-                else dry_run_print(input_file, root, run_log, joined(cmd, keep));
+                else dry_run_print(input_file, root, run_log, joined(joined(cmd, keep), copies));
                 planned++;
                 out("");
                 continue;
             }
             if (current_run) {  // the steps after the run only, each of which skips what is up to date
                 ps_after(root);
+                with_grids.push_back(root);
+                check_stop();
                 out("  Snapshot " + n + " up to date");
                 current++;
                 out("");
@@ -1980,7 +2137,7 @@ struct Driver {
                 if (!is_dir(keep[1])) keep.clear();
                 else out("  Tessellation: kept in " + keep[1] + ", a run in partitions writes it as it goes");
             }
-            const int rc = run_piped(joined(TIME_WRAP, joined(cmd, keep)), tee_log, "", !reporting());
+            const int rc = run_piped(joined(TIME_WRAP, joined(joined(cmd, keep), copies)), tee_log, "", !reporting());
             check_stop();
             live_rc = std::to_string(rc);
             if (reporting()) {
@@ -1991,7 +2148,8 @@ struct Driver {
             run_finish(rc, root);
             if (rc == 0) record_run_after(cmd);
             const std::string log = rc == 0 ? run_log : run_log + ".failed";
-            if (rc == 0) ps_after(root, true);
+            if (rc == 0) ps_after(root, true), with_grids.push_back(root);
+            check_stop();
             std::string peak = peak_memory_text(log);
             if (!peak.empty()) {
                 std::string budget;
@@ -2014,6 +2172,8 @@ struct Driver {
         }
         check_stop();
         if (DRY_RUN == "1") return dry_run_exit(planned, skipped, current);
+        explore_tables(with_grids, true);
+        check_stop();
         out("PS-DTFE processing complete: " + std::to_string(ok) + " processed, " + std::to_string(skipped) +
             " skipped, " + std::to_string(failed) + " failed" + up_to_date_count(current) + ".");
         if (failed > 0) {
@@ -2042,6 +2202,7 @@ struct Driver {
         AUTO_TUNE_REPORT = envd("AUTO_TUNE_REPORT", "0");
         LAMINA_PRECISION = envd("LAMINA_PRECISION", "single");
         SCRATCH_DIR = env("SCRATCH_DIR");
+        PARTICLE_STORE = envd("PARTICLE_STORE", "auto");
         SAMPLE_POINTS = env("SAMPLE_POINTS");
         PTS_VEL_GRAD = envd("PTS_VEL_GRAD", "0");
         TESSELLATION_CACHE = env("TESSELLATION_CACHE");
@@ -2065,6 +2226,7 @@ struct Driver {
         SCALAR_DATASET = env("SCALAR_DATASET");
         MEAN_FIELD_EXTRA = env("MEAN_FIELD_EXTRA");
         TNG_FIELDS = env("TNG_FIELDS");
+        EXPLORE_TABLES = env("EXPLORE_TABLES");
         BRICK_GRIDS = envd("BRICK_GRIDS", "1");
         VOIDS = envd("VOIDS", "1");
         KEEP_TESSELLATION = envd("KEEP_TESSELLATION", "0");
@@ -2076,6 +2238,7 @@ struct Driver {
         auto_tune_report_check();
         mean_field_extra_check();
         tng_fields_check();
+        explore_tables_check();
         brick_grids_check();
 
         help_version(args.empty() ? "" : args[0]);
@@ -2120,6 +2283,7 @@ struct Driver {
         out("");
 
         int planned = 0, skipped = 0, ok = 0, failed = 0, current = 0;
+        std::vector<std::string> with_grids;    // the outputs whose voids are followed at the end
         for (const auto& snap : SNAPSHOTS) {
             check_stop();
             const std::string n = n_str_of(snap);
@@ -2148,6 +2312,7 @@ struct Driver {
             if (!MAX_CONCURRENT.empty()) add(part, {"--max-concurrent", MAX_CONCURRENT});
             add(part, run_mode_args);
             if (!SCRATCH_DIR.empty()) scratch = {"--scratch-dir", SCRATCH_DIR};
+            if (PARTICLE_STORE != "auto") add(scratch, {"--particle-store", PARTICLE_STORE});
             if (!SAMPLE_POINTS.empty()) sp = {"--sample-points", SAMPLE_POINTS};
             if (!SAMPLE_POINTS.empty() && PTS_VEL_GRAD == "1") sp.push_back("--pts-vel-grad");
             if (!TESSELLATION_CACHE.empty()) {
@@ -2175,20 +2340,23 @@ struct Driver {
                 return cmd;
             };
             const bool current_run = up_to_date(command({}), input_file, root, run_log);
-            std::vector<std::string> cmd;
+            std::vector<std::string> cmd, copies;
             if (!current_run) {
                 cmd = command(resume_args_for(root));
+                if (!reporting()) copies = copies_args(cmd, false);
                 out("  Running DTFE on " + input_file + "...");
             }
             if (DRY_RUN == "1") {
                 if (current_run) current++;
-                else dry_run_print(input_file, root, run_log, cmd);
+                else dry_run_print(input_file, root, run_log, joined(cmd, copies));
                 planned++;
                 out("");
                 continue;
             }
             if (current_run) {  // the steps after the run only, each of which skips what is up to date
                 dtfe_after(root);
+                with_grids.push_back(root);
+                check_stop();
                 out("  Snapshot " + n + " up to date");
                 current++;
                 out("");
@@ -2210,13 +2378,14 @@ struct Driver {
             sup_record(root, run_log);
             live_log = run_log + ".partial";
             live_rc.clear();
-            const int rc = run_piped(joined(TIME_WRAP, cmd), live_log, "", true);
+            const int rc = run_piped(joined(TIME_WRAP, joined(cmd, copies)), live_log, "", true);
             check_stop();
             live_rc = std::to_string(rc);
             run_finish(rc, root);
             if (rc == 0) record_run_after(cmd);
             const std::string log = rc == 0 ? run_log : run_log + ".failed";
-            if (rc == 0) dtfe_after(root, true);
+            if (rc == 0) dtfe_after(root, true), with_grids.push_back(root);
+            check_stop();
             const std::string peak = peak_memory_text(log);
             if (!peak.empty()) out("  Peak memory: " + peak);
             if (outcome(rc, log)) ok++;
@@ -2225,6 +2394,8 @@ struct Driver {
         }
         check_stop();
         if (DRY_RUN == "1") return dry_run_exit(planned, skipped, current);
+        explore_tables(with_grids, true);
+        check_stop();
         out("DTFE processing complete: " + std::to_string(ok) + " processed, " + std::to_string(skipped) +
             " skipped, " + std::to_string(failed) + " failed" + up_to_date_count(current) + ".");
         if (failed > 0) {
@@ -2789,6 +2960,8 @@ struct Pipeline {
         d.average_resolve("");
         d.TNG_FIELDS = env("TNG_FIELDS");
         d.tng_fields_check();
+        d.EXPLORE_TABLES = env("EXPLORE_TABLES");
+        d.explore_tables_check();
         if (smooth && NU != "0") {
             err("Error: PS_ELEMENTS=smooth makes no image planes (points are evaluated on the particles' tetrahedra): "
                 "set NU=0 for its grids alone.");
@@ -3025,11 +3198,16 @@ struct Pipeline {
                 say("-- " + sim + ": all snapshots up to date");
             }
             // (the drivers make them for the snapshots computed)
+            std::vector<std::string> there;
             for (long long n : snaps) {
                 if (std::find(compute.begin(), compute.end(), std::to_string(n)) != compute.end()) continue;
-                const auto tng = d.tng_command(simdir + "/snapdir_" + pad3(n) + "/" + PREFIX);
+                there.push_back(simdir + "/snapdir_" + pad3(n) + "/" + PREFIX);
+                const auto tng = d.tng_command(there.back());
                 if (!tng.empty() && run(tng) != 0) say("  WARNING: not all of TNG's own fields were written (see the log)");
             }
+            for (const bool fates : {false, true})
+                if (const auto tables = d.tables_command(there, fates); !tables.empty() && run(tables) != 0)
+                    say("  WARNING: not all tables for Explore were made (see the log)");
         }
 
         say("");
@@ -3141,6 +3319,7 @@ int run_after(const std::string& repo, const std::vector<std::string>& a) {
     d.MEAN_FIELD_GRIDS = envd("MEAN_FIELD_GRIDS", "1");
     d.MEAN_FIELD_EXTRA = env("MEAN_FIELD_EXTRA");
     d.TNG_FIELDS = env("TNG_FIELDS");
+    d.EXPLORE_TABLES = env("EXPLORE_TABLES");
     d.COARSE_GRIDS = envd("COARSE_GRIDS", "1");
     d.BRICK_GRIDS = envd("BRICK_GRIDS", "1");
     d.VOIDS = envd("VOIDS", "1");
@@ -3150,12 +3329,15 @@ int run_after(const std::string& repo, const std::vector<std::string>& a) {
     try {
         d.mean_field_extra_check();
         d.tng_fields_check();
+        d.explore_tables_check();
         d.brick_grids_check();
         const bool timed = integer_ge(d.GRID_SIZE, 1);
         describe_own_run(a[1]);
         d.supersede_earlier(a[1]);
+        d.contract_start();
         if (d.ps) d.ps_after(a[1], timed);
         else d.dtfe_after(a[1], timed);
+        d.check_stop();
     } catch (const Stop& s) {
         return s.code;
     }

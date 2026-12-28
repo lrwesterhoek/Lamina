@@ -1868,6 +1868,7 @@ static void psLatticeRun(DTFE_State &state, User_options &userOptions, Quantitie
     R.sum = sum.data(); R.mv = mv.data(); R.grad = grad.data(); R.dW = dW.data(); R.dM = dM.data(); R.dS = dS.data(); R.caus = caus.data();
     // the fields: each plane straight into the output files as it is done, or into the run's grids
     PlaneOutput out( userOptions, af, atCentres ? PlaneOutput::CENTRES : PlaneOutput::ELEMENTS, atCentres ? *uQuantities : *aQuantities, plan.files, nx, plane, omp_get_max_threads() );
+    out.copy( plan.copies );
     // the mean velocity of the sites, from which the dispersion's sums take theirs, and the sites without a finite one (in
     // chunks, added up in order: the same at any thread count)
     size_t lost = 0;

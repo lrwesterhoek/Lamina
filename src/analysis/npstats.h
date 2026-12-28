@@ -71,4 +71,8 @@ double np_std(const std::vector<double>& v, int ddof);
 // np.var(v, ddof), the same two passes without the square root.
 double np_var(const std::vector<double>& v, int ddof);
 
+// The eigen-decomposition of a symmetric 3x3 matrix given as (00, 01, 02, 11, 12, 22): eigenvalues descending, unit
+// eigenvectors (vec[k] = eigenvector k) with the sign that makes the largest component positive.
+void sym3_eigen(const double* h6, double ev[3], double vec[3][3]);
+
 }  // namespace lamina

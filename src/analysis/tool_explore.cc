@@ -5,6 +5,8 @@
 //   lamina explore view < requests.json                   colours, ranges, smoothing and ticks of given values
 //   lamina explore slice [--root DIR] [--dir DIR]... < requests.json   map planes and arrows of the runs found there
 //   lamina explore voids < requests.json                  a void catalogue's outlines on given slices, picks, texts
+#include <atomic>
+#include <chrono>
 #include <filesystem>
 #include <fstream>
 #include <cmath>
@@ -14,8 +16,10 @@
 #include <memory>
 #include <optional>
 #include <string>
+#include <thread>
 #include <vector>
 
+#include "cancel.h"
 #include "explore_contours.h"
 #include "explore_flow.h"
 #include "explore_zoom.h"
@@ -45,7 +49,8 @@ namespace json = boost::json;
 const char* kUsage =
     "usage: lamina explore outputs [--root DIR] [--dir DIR]... | lamina explore fields | lamina explore view\n"
     "       lamina explore slice|flow|zoom|server|hires|volume [--root DIR] [--dir DIR]... < requests.json | lamina explore voids|tess|view3d|nested < requests.json\n"
-    "       lamina explore keep-tessellation OUTPUT_ROOT [--root DIR]\n\n"
+    "       lamina explore keep-tessellation OUTPUT_ROOT [--root DIR]\n"
+    "       lamina explore tables OUTPUT_ROOT... [--make WORDS] [--root DIR]\n\n"
     "'tess': per request {op (cost | sets | state | globals | occupancy | touches), cache, snapshot, lagrangian,\n"
     "periodic, phase_space, ram, path, bits, region, window} the tessellation folder read without the program.\n"
     "'outputs': every run with grids under the data folder's TNG layout (DIR/SIM/snapdir_NNN/ or DIR/GROUP/SIM/\n"
@@ -76,7 +81,8 @@ const char* kUsage =
     "grid's nested zoom geometry. 'keep-tessellation': the tessellation Explore's zoom and point values load for a\n"
     "run's output, built with its compact copies where Explore looks for it or in '--cache DIR' (lamina run's\n"
     "KEEP_TESSELLATION and TESSELLATION_FOLDER); not when it is there already, or when its disk would be left\n"
-    "too full.";
+    "too full. 'tables': what the presets read besides the grids, made where they look for it (lamina run's\n"
+    "EXPLORE_TABLES; 'lamina explore tables --help').";
 
 // ---- 'nested': the figure grid's nested zoom geometry (explore_nested.h)
 ex::Square square_of(const json::value& v) {
@@ -473,6 +479,7 @@ json::value flow_one(const std::vector<std::pair<std::string, std::shared_ptr<ex
         q.seeding = text("seeding", "");
         q.half_width = num("half_width", 0);
         q.resolution = int64_t(num("resolution", 0));
+        if (const auto f = nums_in(r.if_contains("frame")); f.size() == 4) q.frame = fl::Frame{{f[0], f[1], f[2]}, f[3]};
         if (op == "mass_seeds") {
             const auto g = fl::flow_grid(o);
             const auto sd = fl::mass_seed_points(*g, q.axis, q.position, q.rest, q.lo, q.hi, q.count,
@@ -517,6 +524,7 @@ json::value flow_one(const std::vector<std::pair<std::string, std::shared_ptr<ex
         if (res.z_other) out["z_other"] = num_out(*res.z_other);
         if (res.moved) out["moved"] = num_out(*res.moved);
         if (res.out_of_plane) out["out_of_plane"] = num_out(*res.out_of_plane);
+        if (res.motion) out["motion"] = nums_out(std::vector<double>(res.motion->begin(), res.motion->end()));
         return out;
     } catch (const std::exception& e) {
         return json::object{{"error", e.what()}};
@@ -767,27 +775,33 @@ json::value server_one(const std::vector<std::pair<std::string, std::shared_ptr<
             out["n0"] = zp.n0, out["n1"] = zp.n1, out["k"] = zp.k, out["i0"] = zp.i0, out["sub"] = zp.sub;
             out["e0"] = arr(zp.e0), out["e1"] = arr(zp.e1), out["along"] = arr(zp.along);
             out["thinned"] = zp.thinned, out["note"] = zp.note;
+            const auto planes_of = [&](const ex::ZoomFields& f) {
+                json::array planes;
+                if (const json::value* fl = r.if_contains("fields"))
+                    for (const auto& e : fl->as_array()) {
+                        const std::string name(e.as_array()[0].as_string()), comp(e.as_array()[1].as_string());
+                        const auto pl = ex::zoom_plane(f, name, comp, z.axis, z.index - zp.i0);
+                        if (!pl) {
+                            planes.emplace_back(nullptr);
+                            continue;
+                        }
+                        json::array v;
+                        for (double x : pl->v) v.push_back(std::isfinite(x) ? json::value(x) : json::value(nullptr));
+                        planes.push_back(json::object{{"name", name}, {"component", comp}, {"n0", pl->n0}, {"n1", pl->n1},
+                                                      {"plane", v}});
+                    }
+                return planes;
+            };
             json::array said;
-            const ex::ZoomFields f = ex::point_zoom_eval(zp, s, [&](uint64_t a, uint64_t b) {
+            ex::PointZoomCalls calls;
+            calls.progress = [&](uint64_t a, uint64_t b) {
                 said.push_back(json::array{a, b});
                 return true;
-            });
+            };
+            if (r.if_contains("coarse")) calls.coarse = [&](const ex::ZoomFields& f) { out["coarse"] = planes_of(f); };    // (the first picture too)
+            const ex::ZoomFields f = ex::point_zoom_eval(zp, s, calls);
             out["progress"] = said;
-            json::array planes;
-            if (const json::value* fl = r.if_contains("fields"))
-                for (const auto& e : fl->as_array()) {
-                    const std::string name(e.as_array()[0].as_string()), comp(e.as_array()[1].as_string());
-                    const auto pl = ex::zoom_plane(f, name, comp, z.axis, z.index - zp.i0);
-                    if (!pl) {
-                        planes.emplace_back(nullptr);
-                        continue;
-                    }
-                    json::array v;
-                    for (double x : pl->v) v.push_back(std::isfinite(x) ? json::value(x) : json::value(nullptr));
-                    planes.push_back(json::object{{"name", name}, {"component", comp}, {"n0", pl->n0}, {"n1", pl->n1},
-                                                  {"plane", v}});
-                }
-            out["planes"] = planes;
+            out["planes"] = planes_of(f);
         }
         s.close();
     } catch (const std::exception& e) {
@@ -828,7 +842,63 @@ json::value slice_one(const std::vector<std::pair<std::string, std::shared_ptr<e
         if (!v || !v->is_string()) return std::nullopt;
         return std::string(v->as_string());
     };
+    if (const auto ms = num("cancel_ms")) {     // the same request given up after this long (tests)
+        json::object rest = r;
+        rest.erase("cancel_ms");
+        const auto wait = std::chrono::microseconds(int64_t(1000 * std::max(0.0, *ms)));
+        if (rest.erase("ahead")) {              // ... by work ahead of the user, and wanted by a map right after that
+            std::atomic<bool> stop{false};
+            std::thread ahead([&] {
+                const ex::BackgroundWork background;
+                const CancelScope scope(&stop);
+                (void)slice_one(outs, rest);
+            });
+            std::this_thread::sleep_for(wait);
+            stop = true;
+            json::value v = slice_one(outs, rest);
+            ahead.join();
+            return v;
+        }
+        std::atomic<bool> stop{*ms <= 0};
+        std::thread later([&] {
+            std::this_thread::sleep_for(wait);
+            stop = true;
+        });
+        json::value v;
+        {
+            const CancelScope scope(&stop);
+            v = slice_one(outs, rest);
+        }
+        later.join();
+        const json::value* why = v.as_object().if_contains("error");
+        return json::object{{"cancelled", why && *why == "cancelled"}, {"error", why ? *why : json::value(nullptr)}};
+    }
     try {
+        if (r.contains("cost")) {        // what the map takes now, the copy drawn before it, its copy read ahead ('warm')
+            ex::MapAsk q;
+            q.name = name, q.component = comp, q.gradient = grad, q.axis = axis, q.index = index.value_or(o->n / 2);
+            q.thickness = int64_t(num("thickness").value_or(1.0)), q.sigma = sigma, q.smooth3d = smooth3d;
+            q.vectors = r.contains("vectors");
+            std::vector<int> levels;
+            for (double v : nums_in(r.if_contains("levels"))) levels.push_back(int(v));
+            if (levels.empty()) levels = kCoarseLevels;
+            const double within = num("within").value_or(0.1);
+            json::object res;
+            if (r.contains("warm")) res["warm"] = ex::warm_preview(o, name, comp, grad, levels);
+            const auto cost = ex::map_cost(*o, q);
+            res["read"] = cost.read, res["pass"] = cost.pass, res["room"] = ex::cube_room();
+            const auto level = [](const std::shared_ptr<const ex::OutputSet>& c) { return c ? json::value(c->n) : json::value(nullptr); };
+            if (const auto other = str("other")) {
+                std::shared_ptr<const ex::OutputSet> b;
+                for (const auto& [t, p] : outs)
+                    if (p->root == *other) b = p;
+                const auto two = ex::quick_outputs(o, b, q, levels, within);
+                res["quick"] = json::array{level(two.first), level(two.second)};
+            } else {
+                res["quick"] = level(ex::quick_output(o, q, levels, within));
+            }
+            return res;
+        }
         if (const json::value* fl = r.if_contains("full_load")) {    // the whole grid in the background (tests)
             const auto plan = ex::full_load_plan(o, name, comp, grad);
             json::object res;
@@ -896,7 +966,7 @@ json::value slice_one(const std::vector<std::pair<std::string, std::shared_ptr<e
             std::vector<int> levels;
             for (double v : nums_in(r.if_contains("levels"))) levels.push_back(int(v));
             const auto pv = ex::preview_output(o, name, grad, levels);
-            return json::object{
+            json::object res{
                 {"kind", ex::smooth3d_kind(*o, name, grad)},
                 {"why", ex::smooth3d_why(*o, name, grad, false, sigma)},
                 {"need", o->has(name) ? json::value(ex::smooth3d_need(*o, name, sigma)) : json::value(nullptr)},
@@ -905,6 +975,9 @@ json::value slice_one(const std::vector<std::pair<std::string, std::shared_ptr<e
                                           int64_t(num("min_bytes").value_or(double(ex::kPreviewMinBytes))))},
                 {"preview", pv ? json::value(pv->root) : json::value(nullptr)},
                 {"preview_level", pv ? json::value(pv->level) : json::value(nullptr)}};
+            if (r.contains("mapped"))           // whether the copy, once read, is a mapped file (tests)
+                if (const auto cube = pv && pv->has(name) ? ex::kept_cube(pv->file(name)->path) : nullptr) res["preview_mapped"] = cube->mapped();
+            return res;
         }
         if (r.contains("levels")) {     // the plane of the preview copy
             std::vector<int> levels;
@@ -957,6 +1030,15 @@ json::value slice_one(const std::vector<std::pair<std::string, std::shared_ptr<e
             return json::object{{"range", json::array{num_out(lo), num_out(hi)}}, {"planes", pl}};
         }
         const int64_t thick = int64_t(num("thickness").value_or(1.0));
+        if (const auto other = str("other"); other && num("match")) {      // both outputs' planes of a comparison
+            std::shared_ptr<const ex::OutputSet> b;
+            for (const auto& [t, q] : outs)
+                if (q->root == *other) b = q;
+            if (!b) return json::object{{"error", "no such output: " + *other}};
+            const auto two = ex::matched_planes(*o, *b, int64_t(*num("match")), name, axis, index.value_or(o->n / 2), comp, grad,
+                                                thick, wrap);
+            return json::object{{"values", nums_out(two.first.v)}, {"other", nums_out(two.second.v)}};
+        }
         if (thick > 1 || num("match")) {                // a slab, or a finer output averaged onto coarser cells
             ex::Plane p = num("match") ? ex::matched_plane(*o, int64_t(*num("match")), name, axis,
                                                            index.value_or(o->n / 2), comp, grad, thick, wrap)
@@ -1312,6 +1394,7 @@ int run_explore(int argc, char** argv) {
     }
     if (what == "view3d") return view3d_tool();
     if (what == "keep-tessellation") return keep_tessellation_tool(argc, argv);
+    if (what == "tables") return explore_tables_tool(argc, argv);
     if (what == "nested") {
         const std::string text{std::istreambuf_iterator<char>(std::cin), std::istreambuf_iterator<char>()};
         const json::value req = parse_json(text);

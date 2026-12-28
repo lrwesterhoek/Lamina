@@ -16,6 +16,7 @@ Usage:  python3 tests/py_lamina_explore_hires_test.py   (needs make lamina; exit
 import json
 import os
 import re
+import shutil
 import subprocess
 import threading
 import time
@@ -596,6 +597,35 @@ def t_qt_rewritten():
     return f"slices {[d['hires']['stack_index'] for d in after]} drawn from the new file"
 
 
+def t_qt_new_stack():
+    """A stack made while the app is open, chosen, stays chosen on another output of its snapshot whose menu was read before it was
+    made."""
+    build()
+    other, hold = SNAPDIR / "ps_other", TMP / "held"
+    away, here = hold / "pointeval_stack_new", SNAPDIR / "pointeval_stack_new"
+    seen = TMP / "new_stack.png"
+    seen.unlink(missing_ok=True)
+    np.full((N, N, N), 2.0, np.float32).tofile(str(other) + ".a_den")
+    shutil.copytree(SNAPDIR / "pointeval_stack_x", away)
+
+    def move():
+        end = time.time() + 120
+        while not seen.exists() and time.time() < end:
+            time.sleep(0.02)
+        away.rename(here)
+
+    writer = threading.Thread(target=move)
+    writer.start()
+    try:
+        d = app({"set": {"field": "density"}}, {"select": str(other)}, {"select": str(PREFIX)}, {"grab": str(seen)}, {"sleep": 1500},
+                {"refresh": True}, {"set": {"hires": stack_data("pointeval_stack_new")}, "dump": True}, {"select": str(other), "dump": True})
+    finally:
+        writer.join()
+        for f in (here, hold, Path(str(other) + ".a_den")):
+            shutil.rmtree(f, ignore_errors=True) if f.is_dir() else f.unlink(missing_ok=True)
+    assert [x["hires"]["data"] for x in d[-2:]] == [stack_data("pointeval_stack_new")] * 2, [x["hires"] for x in d[-2:]]
+
+
 def t_qt_magnitude():
     """A hi-res plane's shear and vorticity are magnitudes: Component says so, the one picked before comes back after, and in 3D, which
     shows the grid; what a hi-res slice rules out is greyed with the reason."""
@@ -706,6 +736,7 @@ if __name__ == "__main__":
     check("the Grids tab's From Explore: the axis, position, thickness and window of a hi-res slice", t_from_explore)
     check("a stack scrolled faster than its planes are made: quick previews, never back, the full plane last", t_qt_preview)
     check("a stack written again while it is shown: new colours draw the new values", t_qt_rewritten)
+    check("a stack made while the app is open stays chosen on another output seen before", t_qt_new_stack)
     check("the figure grid of a slice stack's map: its plane, the magnified part of it, the value under the mouse", t_qt_grid_part)
     words.check("a hi-res plane's shear: the magnitude in Component, the one picked before back after it", t_qt_magnitude, windows=None)
     check("a void chosen on a hi-res plane or a stack: its centre and its close-up", t_qt_void)

@@ -220,8 +220,8 @@ def mean_field_files(velocity, box_mpc: float) -> dict:
 # and flags, and for the velocity dispersion its
 # value over the block's mass: sum rho (sigma^2 + (v - V)(v - V)) / sum rho, V the block's density-weighted velocity
 # ('mass'; 'mass-den' without a velocity grid). Trusted file by file only while the level's record -- written last:
-# the manifest's "coarse" section, or the stamp of before, '<dir>/coarse<L>/<prefix>.coarse.json' -- names the full
-# grid as it is now (size, mtime) and the rule its copy took is today's.
+# the manifest's "coarse" section with the stamp '<dir>/coarse<L>/<prefix>.coarse.json' over it (a run that made the
+# copies itself, '--coarse-copies') -- names the full grid as it is now (size, mtime) and the rule its copy took is today's.
 COARSE_LEVELS = tuple(FIELD_TABLE["coarse_levels"])
 COARSE_OR = tuple(r["suffix"] for r in _ROWS if r["coarse"] == "or")      # bitmasks and flags: OR over the block
 COARSE_MASS = tuple(r["suffix"] for r in _ROWS if r["coarse"] == "mass")  # the dispersion over the block's mass
@@ -278,27 +278,36 @@ def coarse_dir(root, level: int) -> Path:
     return root.parent / f"coarse{int(level)}"
 
 
-def coarse_old_stamp_path(root, level: int) -> Path:
-    """The stamp lamina wrote before the manifest: 'coarse<L>/<prefix>.coarse.json' (still read where the manifest has
-    no record of the level; removed when lamina writes it)."""
+def coarse_own_stamp_path(root, level: int) -> Path:
+    """The stamp 'coarse<L>/<prefix>.coarse.json' of a run that made copies of its grids itself, or of lamina before the
+    manifest ('lamina coarse' moves it into the manifest)."""
     root = Path(root)
     return coarse_dir(root, level) / f"{root.name}.coarse.json"
 
 
-def coarse_stamp_path(root, level: int) -> Path:
-    """The file vouching for the level-L copies now: the output's manifest when its "coarse" section holds the level,
-    else the old stamp."""
+def _manifest_level(root, level: int):
     c = manifest_section(root, "coarse")
-    return manifest_path(root) if c is not None and isinstance(c.get(str(int(level))), dict) \
-        else coarse_old_stamp_path(root, level)
+    lv = c.get(str(int(level))) if c is not None else None
+    return lv if isinstance(lv, dict) else None
+
+
+def coarse_stamp_path(root, level: int) -> Path:
+    """The file to watch for a change of the level-L copies' record: their stamp where there is one or the manifest's
+    "coarse" section has no such level, else the manifest."""
+    stamp = coarse_own_stamp_path(root, level)
+    return manifest_path(root) if not stamp.is_file() and _manifest_level(root, level) is not None else stamp
 
 
 def _coarse_record(root, level: int):
+    """The level's record: the manifest's, with the files of the stamp (the later one) over it."""
     import json
-    c = manifest_section(root, "coarse")
-    if c is not None and isinstance(c.get(str(int(level))), dict):
-        return c[str(int(level))]
-    return json.loads(coarse_old_stamp_path(root, level).read_text())
+    old, stamp = _manifest_level(root, level), coarse_own_stamp_path(root, level)
+    if old is not None and not stamp.is_file():
+        return old
+    new = json.loads(stamp.read_text())
+    if old is not None and all(old.get(k) == new.get(k) for k in ("prefix", "level", "n", "itemsize")):
+        new["files"] = {**old.get("files", {}), **new.get("files", {})}
+    return new
 
 
 def coarse_files(root, level: int) -> dict:

@@ -294,6 +294,8 @@ def t_smooth3d(tmp):
             why = differs(r | {"smooth": 0.0}, g, w, False) or ("" if g.get("preview") == w.get("preview") else
                                                                 "preview root")
         else:
+            if "why" in r and outs[r["output"]]._from_velocity(r["name"], r["gradient"]):
+                g["ready"] = w["ready"]                 # (a computed derivative: once its values are found, t_first_picture)
             why = "" if g == w or ("error" in g and "error" in w) else f"{g} != {w}"
         if why:
             bad.append((r, why))
@@ -898,6 +900,144 @@ def t_smooth3d_half(tmp):
     return ", ".join(f"{k}: at most {x:.1g} off" for k, x in worst.items())
 
 
+def t_first_picture(tmp):
+    """What Explore asks before it draws a map: whether it needs a pass over a whole grid (map_cost), which coarse copy is
+    there first (quick_output: none when the map itself is there in time, the finest one that is, else the smallest),
+    the smallest copy read ahead and kept beside the grids (warm_preview, not in a cache without room for it), and the two
+    planes of a comparison read together, each the plane read alone."""
+    rng = np.random.default_rng(13)
+    c = tmp / "fp"
+    n = 32
+    for nm in ("a", "b"):
+        grid(c / f"{nm}.a_den", n, rng=rng)
+        grid(c / f"{nm}.a_vel", n, 3, rng=rng)
+        grid(c / f"{nm}.a_streams", n, rng=rng, kind="streams")
+        (c / f"{nm}.gui.json").write_text(json.dumps({"estimator": "ps", "box_mpc": [0, 20, 0, 20, 0, 20]}))
+        pr = subprocess.run([str(LAMINA), "coarse", str(c / nm), "--levels", "16", "8"], capture_output=True, text=True,
+                            timeout=300)
+        assert pr.returncode == 0, pr.stderr[-800:]
+    root = tmp / "nodata"
+    root.mkdir(parents=True, exist_ok=True)
+    a, b = str(c / "a"), str(c / "b")
+
+    def run(reqs, extra=None):
+        pr = subprocess.run([str(LAMINA), "explore", "slice", "--root", str(root), "--dir", str(c)], input=json.dumps(reqs),
+                            capture_output=True, text=True, timeout=600, env={**os.environ, "LAMINA_FREE_GB": "64", **(extra or {})})
+        assert pr.returncode == 0, pr.stderr[-800:]
+        return json.loads(pr.stdout)
+
+    den = {"output": a, "name": "density", "component": "value", "axis": 2, "index": 9, "gradient": "stored"}
+    div = den | {"name": "divergence"}
+    ask = {"cost": True, "levels": [16, 8]}
+    slow, soon = ask | {"within": 0.0}, ask | {"within": 1e9}
+    got = run([den | soon, den | ask | {"cost": True, "warm": True}, div | slow, div | soon, div | slow | {"other": b},
+               den | soon | {"other": b}, div, div | slow, den | slow | {"smooth": 1.5, "smooth3d": True}])
+    assert got[0]["quick"] is None and not got[0]["pass"], got[0]
+    assert got[1]["warm"] is True and got[1]["read"] in range(0, 4 * n ** 3 + 1), got[1]
+    assert got[2]["pass"] and got[2]["quick"] == 8 and got[3]["quick"] is None, got[2:4]
+    assert got[4]["quick"] == [8, 8] and got[5]["quick"] == [None, None], got[4:6]
+    assert not got[7]["pass"] and got[7]["read"] == 0, got[7]              # (its values are kept now)
+    assert got[8]["quick"] == 8, got[8]
+    # a coarse copy is kept in memory of its own: the pages of a mapped file go while a large grid is read past them
+    got = run([den | {"cost": True, "warm": True, "levels": [8]}, den | {"why": True, "mapped": True, "levels": [8]}])
+    assert got[0]["warm"] is True and got[1]["preview_level"] == 8 and got[1]["preview_mapped"] is False, got
+    # a derivative's plane is quick once its values are found; made of derivatives within the plane, it needs no pass
+    ready = div | {"why": True, "min_bytes": 4096}
+    vort = [div | {"name": "vorticity", "component": comp, "axis": ax, "index": 5} for comp in "xyz" for ax in range(3)]
+    grad = [div | {"name": "gradient", "component": comp, "axis": ax, "index": 5} for comp in ("xy", "yz", "zz") for ax in range(3)]
+    got = run([ready, div, ready] + [v | ask for v in vort + grad])
+    assert [g["ready"] for g in (got[0], got[2])] == [False, True], got[:3:2]
+    for v, g in zip(vort + grad, got[3:]):
+        normal, comp = "xyz"[v["axis"]], v["component"]
+        assert g["pass"] == (normal != comp if v["name"] == "vorticity" else normal == comp[1]), (v, g)
+    # ... with the values of the pass (the plane's gradient kept: found by the divergence's)
+    for v in vort + grad:
+        own, off_pass = run([v])[0], run([div | {"axis": v["axis"], "index": 5}, v])[1]
+        assert "error" not in own and own["values"] == off_pass["values"], v
+    # what a slab, a z-plane, arrows and a grid written of a derivative read, and the written one's copy: the coarse velocity
+    small = {"LAMINA_CUBE_EAGER_BYTES": "1000", "LAMINA_NO_MMAP": "1", "LAMINA_NO_BRICKS": "1"}
+    import h5py
+    with h5py.File(c / "combined_004.hdf5", "w") as f:
+        parts = np.array([0, 4096, 0, 0, 0, 0], np.uint32)
+        f.create_group("Header").attrs.update({"NumPart_ThisFile": parts, "NumPart_Total": parts, "MassTable": parts * 0.01, "Omega0": 0.31,
+                                               "OmegaLambda": 0.69, "BoxSize": 20000.0, "Time": 1.0, "Redshift": 0.0, "HubbleParam": 0.7})
+    pr = subprocess.run([str(LAMINA), "meanfield", b], capture_output=True, text=True, timeout=300)
+    assert pr.returncode == 0 and Path(b + ".a_velDivMean").exists(), pr.stderr[-800:]
+    plane = 4 * n * n
+    of_b = {"output": b, "axis": 0, "index": 9}
+    for q, want in ((den | {"axis": 0}, plane), (den | {"axis": 0, "thickness": 4}, 4 * plane), (den, n * plane),
+                    (den | {"axis": 0, "name": "velocity", "component": "norm", "thickness": 4}, 4 * 4 * plane),
+                    (div | of_b, plane), (div | of_b | {"axis": 2}, n * plane), (div | of_b | {"thickness": 3}, 3 * plane)):
+        g = run([q | slow], small)[0]
+        assert not g["pass"] and g["read"] == want and (q["axis"] < 2 or g["quick"] == 8), (q, want, g)
+    # no room beside the grids kept: nothing is read ahead
+    assert run([den | ask | {"warm": True}], {"LAMINA_GUI_CUBE_GB": "0.0000001"})[0]["warm"] is False
+    # a comparison's two planes
+    pairs = [{"output": a, "name": nm, "component": comp, "axis": ax, "index": i, "gradient": "stored", "match": m,
+              "thickness": t, "edges": "wrap"} for nm, comp in (("density", "value"), ("velocity", "norm"), ("divergence", "value"))
+             for ax, i, m, t in ((2, 5, n, 1), (0, 3, n, 4), (1, 7, 16, 1))]
+    both = run([p | {"other": b} for p in pairs])
+    alone = run([p | {"output": o} for p in pairs for o in (a, b)])
+    for k, (p, g) in enumerate(zip(pairs, both)):
+        assert "error" not in g and g["values"] == alone[2 * k]["values"] and g["other"] == alone[2 * k + 1]["values"], (p, g.get("error"))
+    return f"{len(pairs)} pairs of planes, copies of {ask['levels']} cells a side"
+
+
+def t_given_up(tmp):
+    """A map given up while it is read or computed (cancel.h: Explore's next map is wanted by then) ends with nothing half
+    made: before it starts and at some moments on its way, for every kind of map, from the files and through the
+    fast-read copies -- and the same map asked for again has the values of one never given up."""
+    rng = np.random.default_rng(14)
+    c = tmp / "gu"
+    n = 64
+    grid(c / "g.a_den", n, rng=rng)
+    grid(c / "g.a_vel", n, 3, rng=rng)
+    grid(c / "g.a_streams", n, rng=rng, kind="streams")
+    (c / "g.gui.json").write_text(json.dumps({"estimator": "ps", "box_mpc": [0, 20, 0, 20, 0, 20]}))
+    root = tmp / "nodata"
+    root.mkdir(parents=True, exist_ok=True)
+    g = str(c / "g")
+    base = {"output": g, "axis": 2, "index": 21, "gradient": "stored", "edges": "wrap"}
+    maps = [base | {"name": "density", "component": "value"}, base | {"name": "density", "component": "value", "axis": 0},
+            base | {"name": "velocity", "component": "norm", "thickness": 9},
+            base | {"name": "density", "component": "value", "smooth": 2.0, "smooth3d": True},
+            base | {"name": "divergence", "component": "value"}, base | {"name": "vorticity", "component": "norm", "axis": 1},
+            base | {"name": "density", "component": "value", "range": True, "log": True},
+            base | {"name": "shear", "component": "norm", "range": True},
+            base | {"name": "velocity", "component": "norm", "arrows": 8}]
+
+    def run(reqs, extra):
+        pr = subprocess.run([str(LAMINA), "explore", "slice", "--root", str(root), "--dir", str(c)], input=json.dumps(reqs),
+                            capture_output=True, text=True, timeout=600, env={**os.environ, "LAMINA_FREE_GB": "64", **extra})
+        assert pr.returncode == 0, pr.stderr[-800:]
+        return json.loads(pr.stdout)
+
+    for how, extra in (("kept", {}), ("windows", {"LAMINA_CUBE_EAGER_BYTES": "1000"}),
+                       ("tight", {"LAMINA_CUBE_EAGER_BYTES": "1000", "LAMINA_GUI_CUBE_GB": "0.004"}), ("copies", {})):
+        if how == "copies":
+            extra = {"LAMINA_CUBE_EAGER_BYTES": "1000"}
+            pr = subprocess.run([str(LAMINA), "bricks", g, "--suffixes", "a_den,a_vel"], capture_output=True, text=True, timeout=120)
+            assert pr.returncode == 0, pr.stderr[-800:]
+        want = run(maps, extra)
+        assert not [w for w in want if "error" in w], [w.get("error") for w in want]
+        tries = [0, 0.05, 0.3, 1, 3]
+        got = run([m | t for m in maps for t in [{"cancel_ms": ms} for ms in tries] + [{}]], extra)
+        for k, (m, w) in enumerate(zip(maps, want)):
+            mine = got[k * (len(tries) + 1):(k + 1) * (len(tries) + 1)]
+            assert all(x["error"] in (None, "cancelled") for x in mine[:-1]), (how, m, mine[:-1])
+            if m["name"] in ("divergence", "vorticity") or "smooth3d" in m:
+                assert mine[0]["cancelled"], (how, m, mine[0])
+            assert mine[-1] == w, (how, m)
+    # a plane made ahead of the user and given up at the moment that a map comes to wait for it: the map's values are whole
+    ahead = [base | {"name": "divergence", "component": "value", "axis": a, "index": i, "cancel_ms": 0.05 * (i % 40)}
+             for a in (0, 1, 2) for i in range(n)]
+    want = run([{k: v for k, v in m.items() if k != "cancel_ms"} for m in ahead], {})
+    for m, w, got in zip(ahead, want, run([m | {"ahead": True} for m in ahead], {})):
+        assert "error" not in w and got == w, (m, got.get("error"))
+    return (f"{len(maps)} kinds of map, each given up at {len(tries)} moments, 4 ways of reading; {len(ahead)} planes wanted "
+            "while the work ahead that made them was given up")
+
+
 def main():
     if not LAMINA.is_file():
         raise Skip("./lamina is not built (make lamina)")
@@ -928,6 +1068,10 @@ def main():
           required=True)
     check("z-planes read several at a time and kept: every plane the grid's own, forwards, backwards and in jumps",
           lambda: t_z_windows(TMP / "zw"), required=True)
+    check("before a map is drawn: what it costs, the coarse copy that is there first, that copy read ahead; both planes of a "
+          "comparison", lambda: t_first_picture(TMP / "fp"), required=True)
+    check("maps given up on their way: they end, and the same maps asked for again have their values",
+          lambda: t_given_up(TMP / "gu"), required=True)
     return summary()
 
 

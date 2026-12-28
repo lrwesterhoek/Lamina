@@ -47,6 +47,7 @@
 #include "user_options.h"
 #include "quantities.h"
 #include "subpartition.h"
+#include "particle_passes.h"
 #include "miscellaneous.h"
 #include "phase_totals.h"
 #include <limits>
@@ -66,6 +67,7 @@
 #include "incomplete_cells.h"
 #include "partition_checkpoint.h"
 #include "output_plan.h"
+#include "output_planes.h"
 #include "web_fields.h"
 #ifdef PHASE_SPACE
 #include "CGAL_triangulation/ps_mass_audit.h"
@@ -276,6 +278,7 @@ static void shortSplitLines(User_options const &u, std::string const &split, dou
 struct DTFE_State {
     vector<Particle_data> particles;
     User_options options;
+    ParticleFacts facts;   // of the particles as they were read (n 0: of other ones, a region's or one partition's)
 };
 
 #include "dtfe/ps_partition_plan.cc"
@@ -368,7 +371,8 @@ void DTFE(vector<Particle_data> *allParticles,
           Quantities *aQuantities)
 {
 #if NO_DIM==3 && !defined(PHASE_SPACE)
-    if ( userOptions.sweepOptions() and samples.empty() and stdSweepFits( userOptions, userOptions.tunePlanOnly ? userOptions.psPresetN : allParticles->size() ) )   // the whole box in one sweep, no partitions
+    if ( userOptions.sweepOptions() and samples.empty()
+         and stdSweepFits( userOptions, userOptions.tunePlanOnly or userOptions.stdParticleStore ? userOptions.psPresetN : allParticles->size() ) )   // the whole box in one sweep, no partitions
     {
         userOptions.stdSweep = true;
         DTFE_State sweep = DTFE_setup( allParticles, samples, userOptions );
@@ -380,6 +384,14 @@ void DTFE(vector<Particle_data> *allParticles,
             return;
         }
         *allParticles = std::move( sweep.particles );
+        if ( userOptions.stdParticleStore )         // (partitions take them from memory)
+        {
+            userOptions.stdParticleStore.reset();
+            userOptions.psParticlesDeferred = false;
+            User_options readOpts = userOptions;
+            readOpts.boxCoordinates = userOptions.psBoxAsGiven;
+            readInputData( allParticles, &samples, &readOpts );
+        }
     }
     if ( not userOptions.gpuGivenUp.empty() )   // the GPU after all: its lines replace the header's
     {
@@ -394,7 +406,8 @@ void DTFE(vector<Particle_data> *allParticles,
     bool sampled = false;                                      // the particles are the '--particle-fraction' already
 #if defined(PHASE_SPACE) && NO_DIM==3
     bool const atCentres = userOptions.psPointValues and userOptions.psElements == "delaunay";
-    if ( atCentres or ( samples.empty() and psGridSweepTakes( userOptions, userOptions.tunePlanOnly ? userOptions.psPresetN : allParticles->size() ) ) )   // a whole grid in one sweep, no partitions
+    std::string noSweep;                                       // why the run goes in partitions
+    if ( atCentres or ( samples.empty() and psGridSweepTakes( userOptions, noSweep ) ) )   // a whole grid in one sweep, no partitions
     {
         User_options const asGiven = userOptions;
         userOptions.psGridSweep = true;
@@ -402,25 +415,43 @@ void DTFE(vector<Particle_data> *allParticles,
         Box lagBox;
         lagBox.assign( Real(0.) );
         bool periodicCopies = false;
-        std::string why;
         psCloudNormalization( sweep, userOptions );
         psLagrangianPeriodicSetup( sweep, userOptions, lagBox, periodicCopies );
         if ( userOptions.tunePlanOnly ) { lagBox = sweep.options.boxCoordinates; periodicCopies = userOptions.periodic; }   // (no particles)
         psResolveWindow( sweep, userOptions );
-        if ( psGridSweepRun( sweep, userOptions, atCentres ? *uQuantities : *aQuantities, lagBox, periodicCopies, why ) )
+        if ( psGridSweepRun( sweep, userOptions, atCentres ? *uQuantities : *aQuantities, lagBox, periodicCopies, noSweep, atCentres ? nullptr : &asGiven ) )
         {
             userOptions.psGridSweep = false;
             dtfeFinishFields( sweep, userOptions, uQuantities, aQuantities );
             return;
         }
-        if ( atCentres ) throwError( "'--point-values' cannot make this grid: ", why, ". '--sample-points' takes a list of the cell centres." );
+        if ( atCentres ) throwError( "'--point-values' cannot make this grid: ", noSweep, ". '--sample-points' takes a list of the cell centres." );
         userOptions = asGiven;
+        if ( userOptions.psParticleStore and userOptions.psParticleStore->sample.empty() )     // (split for the sweep, or used up: opened anew)
+        {
+            std::string none;
+            userOptions.psParticleStore->close();              // (the sweep's own options hold it too: its files give the disk back now)
+            sweep.options.psParticleStore.reset();
+            userOptions.psParticleStore.reset();
+            userOptions.psParticlesDeferred = userOptions.psParticlesOnDisk = false;
+            userOptions.boxCoordinates = userOptions.psBoxAsGiven;
+            if ( not psOpenParticleStore( &userOptions, autoTuneBudget( autoTunePhysicalRAM(), none ) ) )
+            {
+                User_options const late = psReadLate( userOptions, sweep.particles );
+                userOptions.boxCoordinates = late.boxCoordinates;
+            }
+        }
         *aQuantities = Quantities();                           // (the grids it had made room for)
         *allParticles = std::move( sweep.particles );
         sampled = true;
         shortSplitSaid = false;                // (the split and the memory are others)
         MESSAGE::Message message( MESSAGE::brief( userOptions.verboseLevel ) );
-        message << MESSAGE::cBold() << "PS-DTFE:" << MESSAGE::cReset() << " not in one sweep of the box (" << why << "): in partitions instead.\n" << MESSAGE::Flush;
+        message << MESSAGE::cBold() << "PS-DTFE:" << MESSAGE::cReset() << " not in one sweep of the box (" << noSweep << "): in partitions instead.\n" << MESSAGE::Flush;
+    }
+    else if ( not noSweep.empty() )
+    {
+        MESSAGE::Message message( userOptions.verboseLevel );
+        message << MESSAGE::cBold() << "PS-DTFE:" << MESSAGE::cReset() << " not in one sweep of the box (" << noSweep << "): in partitions.\n" << MESSAGE::Flush;
     }
 #endif
     Real const fraction = userOptions.randomSample;

@@ -49,9 +49,12 @@ namespace bfs=boost::filesystem;
 #include "message.h"
 #include "ps_point_eval.h"
 #include "output_plan.h"
+#include "output_planes.h"
 #include "field_table.h"
 #include "cell_stream_maps.h"
 #include "env_knobs.h"
+#include "particle_passes.h"
+#include "thread_count.h"
 #include <chrono>
 
 // the field table (src/field_table.h) holds every grid's file and values a cell for lamina, Python and the app; the
@@ -98,12 +101,12 @@ static_assert( fieldtable::same( fieldtable::find( "cell_streams", fieldtable::k
 
 void openInputBinaryFile(std::fstream & inputFile,
                          std::string & fileName);
-void openOutputBinaryFile(std::fstream & outputFile,
-                          std::string & fileName);
+std::string openOutputBinaryFile(std::fstream & outputFile,
+                                 std::string & fileName);
 void openInputTextFile(std::fstream & inputFile,
                        std::string & fileName);
-void openOutputTextFile(std::fstream & outputFile,
-                        std::string & fileName);
+std::string openOutputTextFile(std::fstream & outputFile,
+                               std::string & fileName);
 
 
 
@@ -253,6 +256,7 @@ static void noInitialPositions(User_options const &u)
 #include "io/lattice_sites.cc"     // readLatticeSites: a lattice run's particles straight onto their sites
 #include "io/smooth_sites.cc"      // readSmoothSites: the smooth sheet through the particles, on a lattice's sites
 #include "io/particle_store.cc"    // psOpenParticleStore: a partitioned run's particles kept on disk by partition
+#include "io/std_particle_store.cc"   // stdOpenParticleStore: standard DTFE's, by layers of the box for its sweep
 
 
 void planInputHeader(User_options *userOptions)
@@ -565,10 +569,22 @@ class OutputData
 {
     public:
     int outputFileType;
+    std::unique_ptr<gridCopies::Maker> copies;    // the coarse and the fast-read copies, made from the grids in memory
 
     OutputData(int fileType)
     {
         this->outputFileType = fileType;
+    }
+
+    // before the first grid: '--coarse-copies', '--fast-read-copies'
+    void copy(User_options const &u)
+    {
+        gridCopies::Want const want = gridCopies::wantOf( u );
+        if ( not want.any() ) return;
+        std::string said;
+        this->copies = gridCopies::Maker::make( u.outputFilename, this->outputFileType == 101 ? outputCopiesCells( u ) : 0, sizeof( Real ), outputCopiesGrids( u ),
+                                                outputCopiesOthers( u ), want, 0., 1, said );
+        if ( not said.empty() ) MESSAGE::Message( u.verboseLevel ) << said << "\n" << MESSAGE::Flush;
     }
 
     template <typename T>
@@ -578,7 +594,11 @@ class OutputData
                 User_options const &userOptions)
     {
         if ( this->outputFileType==101 )
+        {
             writeBinaryFile( dataToWrite, filename, variableName, userOptions );        // binary file
+            if ( this->copies and not dataToWrite.empty() )
+                this->copies->whole( filename.substr( userOptions.outputFilename.size() + 1 ), dataToWrite.data(), dataToWrite.size() * sizeof( dataToWrite[0] ) );
+        }
         else if ( this->outputFileType==111 )
             writeTextFile( dataToWrite, filename, variableName, userOptions );          // text file
         else if ( this->outputFileType==112 )
@@ -599,6 +619,7 @@ void writeOutputData(Quantities &uQuantities,
                      User_options const &userOptions)
 {
     OutputData output( userOptions.outputFileType );
+    output.copy( userOptions );
 
     if ( userOptions.uField.density )
         output.write( uQuantities.density, userOptions.outputFilename + ".den", "density", userOptions );
@@ -645,6 +666,7 @@ void writeOutputData(Quantities &uQuantities,
         {
             if ( tens.empty() ) return;
             std::vector<Real> trace( tens.size() );
+            #pragma omp parallel for schedule(static)
             for (size_t c=0; c<tens.size(); ++c)
             {
                 Real t = Real(0.);
@@ -761,6 +783,7 @@ void writeOutputData(Quantities &uQuantities,
             // ('--ps-no-diagnostics': not written; '.causticClass' holds it)
             if ( not userOptions.psNoDiagnostics )
             {
+                #pragma omp parallel for schedule(static)
                 for (size_t i = 0; i < src->caustic_bits.size(); ++i)
                     src->caustic_bits[i] = ( (int(src->caustic_bits[i]) & 3) == 3 ) ? Real(1.) : Real(0.);
                 output.write( src->caustic_bits, userOptions.outputFilename + ".caustic", "fold-caustic cell flag", userOptions );
@@ -769,6 +792,8 @@ void writeOutputData(Quantities &uQuantities,
     }
 
 #endif
+
+    if ( output.copies ) gridCopies::waitForGrids( std::move( output.copies ) );
 
     // arbitrary-point evaluation outputs ('<root>.pts_*', both binaries; no-op unless
     // --sample-points was given)
@@ -816,8 +841,8 @@ void writeExtent(User_options const &userOptions)
     text << " \"periodic\": " << ( whole ? "true" : "false" ) << "\n}\n";
     std::fstream f;
     std::string name = userOptions.outputFilename + ".extent.json";
-    openOutputTextFile( f, name );
-    f << text.str();
+    std::string const path = openOutputTextFile( f, name );
+    gridCopies::write( f, path, std::ios::openmode(), [&]() { f << text.str(); } );
     f.close();
     checkFileOperations( f, "write to" );
 }

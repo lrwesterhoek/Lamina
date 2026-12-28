@@ -17,6 +17,8 @@ namespace ScratchAlloc
     // 'dir' must already exist and be writable (validated by the caller).
     bool scratchArm(char const *dir, std::size_t thresholdBytes);
 
+    bool scratchOn();   // is it armed?
+
     // diagnostics for banners/tests: bytes currently mmap'ed, and mappings served in total
     std::int64_t scratchLiveBytes();
     // ... those whose place on the volume is not taken yet, which statvfs reports as free: all of them on macOS (holes of
@@ -40,6 +42,7 @@ namespace ScratchAlloc
         bool on_;
     };
     long scratchZeroFillMoves();   // diagnostics: mappings moved onto their file at a scope's end
+    std::int64_t scratchZeroFillPeak();   // ... and the most bytes of them that were in memory at one time
 
     template <class T> inline bool allZeroBytes(T const &x)
     {

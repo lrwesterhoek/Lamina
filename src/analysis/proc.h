@@ -26,6 +26,7 @@ struct ChildSpec {
     const std::vector<std::string>* env = nullptr;   // 'NAME=value' entries; nullptr: this program's environment
     bool search_path = false;                         // argv[0] looked up in $PATH
     bool pipe_stdin = false, pipe_stdout = false;
+    bool pipe_stderr = false;                         // stderr into a pipe of its own (err_fd())
     int stderr_fd = -1;                               // a file descriptor for the child's stderr (-1: ours)
     bool stderr_to_stdout = false;                    // stderr into the stdout pipe
     bool stdout_devnull = false, stderr_devnull = false;
@@ -44,8 +45,10 @@ public:
     pid_t pid() const { return pid_; }
     int in_fd() const { return in_; }
     int out_fd() const { return out_; }
+    int err_fd() const { return err_; }
     void close_in();
     void close_out();
+    void close_err();
     // Python's returncode: the exit status, or minus the signal that ended it; nullopt while it runs.
     std::optional<int> poll();
     int wait();                                       // throws Interrupted on a Ctrl-C of ours
@@ -63,7 +66,7 @@ public:
 
 private:
     pid_t pid_ = -1;
-    int in_ = -1, out_ = -1;
+    int in_ = -1, out_ = -1, err_ = -1;
     std::optional<int> rc_;
     std::string buf_;
     size_t pos_ = 0;

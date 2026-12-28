@@ -85,6 +85,31 @@ bits="$(merged_bits "$TMP/sk3.runlog.checkpoint" 2>/dev/null)"
 LAMINA_MERGE_SPILL=1 LAMINA_SPILL_MIN_GB=2 OMP_NUM_THREADS=4 "$BIN" "$SNAP" "$TMP/sk3" "${C[@]}" "${P3[@]}" --resume > "$TMP/sk4.log" 2>&1; rc2=$?
 [ "$rc1" = 137 ] && [ "$bits" = "111111111100000000000000000" ] && [ "$rc2" = 0 ] && same "$TMP/m1" "$TMP/sk3"
 check "R7 spilling run killed after 10 merges (exit $rc1): partitions 0-9 checkpointed (${bits:-none}), resumed byte-identical (exit $rc2)" $?
+# THE ADDS RUN OUTSIDE THE LOCK: partition 0's take 3 s here (LAMINA_TEST_DELAY_MERGE); those that finish meanwhile must park and
+# their threads go on (held through the adds, the lock blocks all three), and must add after it (added before, the last bits differ)
+A=(env OMP_NUM_THREADS=4 LAMINA_FREE_GB=1000 "$BIN" "$SNAP")
+LAMINA_TEST_DELAY_MERGE=0:3 "${A[@]}" "$TMP/dm" "${C[@]}" "${P3[@]}" > "$TMP/dm.log" 2>&1 || { echo "FAIL: dm (see $TMP/dm.log)"; exit 1; }
+read -r _ dma _ <<< "$(mtime "$TMP/dm.log")"; read -r _ dmh <<< "$(mwait "$TMP/dm.log")"
+ndm="$(sed -n 's/.*ordered merge: \([0-9]*\) partition(s) finished before their turn.*/\1/p' "$TMP/dm.log")"
+awk -v a="${dma:-0}" -v h="${dmh:-99}" -v n="${ndm:-0}" 'BEGIN { exit !(a >= 3 && h < 1.5 && n >= 3) }' && same "$TMP/m1" "$TMP/dm"
+check "R7 the adds of partition 0 take ${dma:-?} s: ${ndm:-?} others park meanwhile, ${dmh:-?} s holding a thread (< 1.5); byte-identical" $?
+# ... and in the drain: partition 2 is parked behind the held-back 0 and adds slowly while others finish, park (in memory, on disk) or wait
+i=0
+for v in LAMINA_MERGE_SPILL=0 "LAMINA_MERGE_SPILL=1 LAMINA_SPILL_MIN_GB=2" LAMINA_MERGE_STAGE_GB=0; do
+    i=$((i + 1))
+    # shellcheck disable=SC2086
+    env $v LAMINA_TEST_DELAY_PARTITION=0:1 LAMINA_TEST_DELAY_MERGE=2:2 "${A[@]}" "$TMP/dd$i" "${C[@]}" "${P3[@]}" > "$TMP/dd$i.log" 2>&1 \
+        || { echo "FAIL: dd$i (see $TMP/dd$i.log)"; exit 1; }
+done
+same "$TMP/m1" "$TMP/dd1" && same "$TMP/m1" "$TMP/dd2" && same "$TMP/m1" "$TMP/dd3"
+check "R7 partition 2 adds slowly among parked, spilled and waiting ones: byte-identical" $?
+# ... with a checkpoint at every merge, killed after 6 of them: it holds partitions 0-5 whole and nothing of those waiting meanwhile
+LAMINA_CHECKPOINT_EVERY=0 LAMINA_TEST_EXIT_AFTER_PARTITIONS=6 LAMINA_MERGE_STAGE_GB=0 LAMINA_TEST_DELAY_MERGE=5:2 \
+    "${A[@]}" "$TMP/dk" "${C[@]}" "${P3[@]}" > "$TMP/dk.log" 2>&1; rc1=$?
+bits="$(merged_bits "$TMP/dk.runlog.checkpoint" 2>/dev/null)"
+LAMINA_TEST_DELAY_MERGE=6:1 "${A[@]}" "$TMP/dk" "${C[@]}" "${P3[@]}" --resume > "$TMP/dk2.log" 2>&1; rc2=$?
+[ "$rc1" = 137 ] && [ "$bits" = "111111000000000000000000000" ] && [ "$rc2" = 0 ] && same "$TMP/m1" "$TMP/dk"
+check "R7 killed after partition 5's slow adds (exit $rc1): partitions 0-5 checkpointed (${bits:-none}), resumed byte-identical (exit $rc2)" $?
 "${R7[@]}" "$TMP/co" "${C[@]}" "${P3[@]}" --ps-merge completion-order > "$TMP/co.log" 2>&1 || { echo "FAIL: co (see $TMP/co.log)"; exit 1; }
 grep -q "partition merge order  : completion order" "$TMP/co.log" && ! grep -q "ordered merge:" "$TMP/co.log" \
     && "$PY" - "$TMP/o1" "$TMP/co" <<'PYEOF'

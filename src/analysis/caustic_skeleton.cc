@@ -17,6 +17,7 @@
 
 #include "expansion.h"
 #include "explore_flow.h"
+#include "free_later.h"
 #include "explore_zoom.h"
 #include "grid.h"
 #include "h5util.h"
@@ -25,6 +26,7 @@
 #include "pointstack.h"
 #include "smooth3d.h"
 #include "spectral.h"
+#include "table_io.h"
 #include "../gb_units.h"
 #include "util.h"
 
@@ -124,6 +126,9 @@ public:
         const uint64_t span = most - first_ + 1;
         direct_ = span <= uint64_t(4) * uint64_t(ic.n) + 1024;
         slots_ = direct_ ? int64_t(span) : ic.n;
+        // (more than 'bytes' where the IDs have gaps)
+        if (const double free = available_memory_bytes(), needs = bytes(slots_) + (direct_ ? 0 : 16.0 * double(ic.n)); free > 0 && needs > free)
+            throw std::runtime_error("needs " + gb::memory(needs) + " of memory, " + gb::memory(free) + " free");
         if (!direct_) id_.resize(size_t(ic.n));
         large_zeros(q_, 3 * slots_);
     }
@@ -486,10 +491,11 @@ std::optional<Inputs> inputs_of(const std::string& snapshot, const std::string& 
         if (const auto w0 = header_value(snapshot, "DarkEnergyW0")) c.de = {*w0, header_value(snapshot, "DarkEnergyWa").value_or(0.0)};
     }
     in.growth = growth_d(*a1, c.Om, c.OL, c.de) / growth_d(*a0, c.Om, c.OL, c.de);
+    in.a = *a1, in.om = c.Om, in.ol = c.OL, in.de = c.de;
     // (remembered per file: the app asks on every change, also while another thread is reading with HDF5)
     auto rows = [](const std::string& file) {
         try {
-            return int64_t(remembered_value(file, "dark-matter-with-ids", [&]() -> std::optional<double> {
+            return int64_t(remembered_value(file, "dark-matter-with-ids", [file]() -> std::optional<double> {
                 h5::quiet();
                 const h5::Id f = h5::open_file(file);
                 if (!h5::exists(f, "PartType1/Coordinates") || !h5::exists(f, "PartType1/ParticleIDs")) return 0.0;
@@ -509,8 +515,9 @@ std::optional<Inputs> inputs_of(const std::string& snapshot, const std::string& 
     return in;
 }
 
-std::optional<Inputs> inputs(const OutputSet& out, const std::string& ics, const std::vector<std::string>& ic_roots,
-                             std::string* why) {
+namespace {
+std::optional<Inputs> look_for_inputs(const OutputSet& out, const std::string& ics, const std::vector<std::string>& ic_roots,
+                                      std::string* why) {
     auto no = [&](const std::string& w) {
         if (why) *why = w;
         return std::nullopt;
@@ -531,6 +538,42 @@ std::optional<Inputs> inputs(const OutputSet& out, const std::string& ics, const
                                     : find_ics(fs::path(snapshot).parent_path().parent_path().generic_string(), ic_roots),
                      L[0], why, o.redshift);
 }
+}  // namespace
+
+std::optional<Inputs> inputs(const OutputSet& out, const std::string& ics, const std::vector<std::string>& ic_roots,
+                             std::string* why) {
+    const OutputSet& o = out.parent ? *out.parent : out;
+    std::string question = "skeleton|" + o.root + "|" + std::to_string(o.n) + "|" + std::to_string(o.dim) + "|" + ics;
+    for (const auto& r : ic_roots) question += "|" + r;
+    using Answer = std::pair<std::optional<Inputs>, std::string>;
+    const Answer a = last_answer<Answer>(question, [&] {
+        Answer x;
+        x.first = look_for_inputs(out, ics, ic_roots, &x.second);
+        return x;
+    }, {});
+    if (why && !a.first) *why = a.second;
+    return a.first;
+}
+
+FoldTimes::FoldTimes(const Inputs& in) {
+    constexpr int kSteps = 600;                         // (over three decades of a: redshifts to a few 1e-5)
+    const double now = growth_d(in.a, in.om, in.ol, in.de), low = std::log(1e-3);
+    for (int i = 0; i <= kSteps; i++) {
+        const double x = std::log(in.a) + low * (1 - double(i) / kSteps);
+        x_.push_back(x), d_.push_back(i == kSteps ? 0.0 : std::log(growth_d(std::exp(x), in.om, in.ol, in.de) / now));
+    }
+}
+
+namespace {
+double between(const std::vector<double>& x, const std::vector<double>& y, double at) {
+    const size_t j = size_t(std::clamp<int64_t>(std::upper_bound(x.begin(), x.end(), at) - x.begin(), 1, int64_t(x.size()) - 1));
+    const double w = std::clamp((at - x[j - 1]) / (x[j] - x[j - 1]), 0.0, 1.0);
+    return y[j - 1] + w * (y[j] - y[j - 1]);
+}
+}  // namespace
+
+double FoldTimes::redshift(double l1) const { return std::exp(-between(d_, x_, -std::log(std::max(1.0, l1)))) - 1; }
+double FoldTimes::l1(double redshift) const { return std::exp(-between(x_, d_, -std::log(1 + redshift))); }
 
 double least_smoothing(const Inputs& in) {
     const double apart = in.box / std::cbrt(double(std::max<int64_t>(1, in.particles)));
@@ -966,24 +1009,6 @@ void touch(const std::string& path) {
     std::error_code ec;
     fs::last_write_time(path, fs::file_time_type::clock::now(), ec);
 }
-// the least recently used files over the cap, never 'keep'
-void prune(const std::string& keep) {
-    std::error_code ec;
-    std::vector<std::tuple<fs::file_time_type, std::string, double>> files;
-    double total = 0;
-    for (const auto& e : fs::directory_iterator(fs::path(keep).parent_path(), ec)) {
-        if (e.path().extension() != ".hdf5") continue;
-        const double size = double(e.file_size(ec));
-        if (ec) continue;
-        total += size;
-        if (e.path().generic_string() != fs::path(keep).generic_string()) files.emplace_back(e.last_write_time(ec), e.path().generic_string(), size);
-    }
-    std::sort(files.begin(), files.end());
-    for (const auto& f : files) {
-        if (total <= kDiskCap) break;
-        if (fs::remove(std::get<1>(f), ec)) total -= std::get<2>(f);
-    }
-}
 }  // namespace
 
 std::string kept_file(const Inputs& in, double smoothing) {
@@ -1037,7 +1062,7 @@ std::shared_ptr<const Skeleton> skeleton(const Inputs& in, double smoothing, Pro
         check(progress);
         try {
             write(*s, in, path);
-            prune(path);
+            prune_kept(path, kDiskCap);
         } catch (const std::exception&) {               // (no room for it: it is in memory)
         }
     }
@@ -1052,7 +1077,8 @@ int64_t drop() {
     std::lock_guard<std::mutex> l(g_lock);
     int64_t b = 0;
     for (const auto& [k, s] : g_memory) b += s->bytes();
-    g_memory.clear(), g_refused.clear();
+    free_later(g_memory);
+    g_refused.clear();
     return b;
 }
 

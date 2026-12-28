@@ -57,13 +57,13 @@ def write(path, x, ids=None, box=BOX, order=None):
     return path
 
 
-def output(name, density=None):
+def output(name, density=None, corner=0.0):
     """The files of an output: its density and the settings that Lamina reads beside it."""
     root = TMP / name
     rng = np.random.default_rng(4)
     (np.exp(rng.normal(size=(G,) * 3)) if density is None else density).astype(np.float32).tofile(f"{root}.a_den")
     root.with_name(name + ".gui.json").write_text(json.dumps(dict(input_file=str(TMP / "none.hdf5"), dim=3, periodic=True, estimator="ps", mpc_unit=1.0,
-                                                                  redshift=0.0, box_mpc=[0, BOX] * 3)))
+                                                                  redshift=0.0, box_mpc=[corner, corner + BOX] * 3)))
     return root
 
 
@@ -150,6 +150,10 @@ again = measured(root, other, kpc, threads=1)
 check("another order, first ID, length unit of the start and 1 thread: the same", again[0] is not None and np.array_equal(again[0], got) and np.array_equal(again[1], grid))
 again = measured(root, snap, start, threads=4)
 check("4 threads: the same", again[0] is not None and np.array_equal(again[0], got) and np.array_equal(again[1], grid))
+moved = measured(output("moved", corner=7 * BOX / G), snap, start)
+near = cKDTree(np.mod(x / BOX - 7 / G, 1.0) % 1.0, boxsize=1.0).query(np.stack(point, -1) % 1.0)[1]
+check("grids that do not start at 0: each cell has the class of the matter in it", np.array_equal(moved[0], got) and (got[near] == moved[1].ravel()).mean() > 0.9995,
+      str((got[near] != moved[1].ravel()).sum()))
 
 # ---- a glass ----
 glass = SITES.reshape(-1, 3) + 0.5 + rng.normal(size=(N ** 3, 3)) * 0.45

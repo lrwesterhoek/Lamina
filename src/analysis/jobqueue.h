@@ -70,6 +70,22 @@ struct CopiesJob {
     std::string summary() const;
 };
 
+// What Explore's presets read besides the grids ('Make missing files…', and 'Missing…' beside a menu of presets): lamina
+// explore tables on one output, and the tessellation kept for its zooms
+struct TablesJob {
+    std::string root, title;           // the output '<dir>/<prefix>'; the run's name for the queue
+    std::string data_root;             // the data folder: the other snapshots of its run
+    std::string tables;                // 'lamina explore tables' words
+    std::string ics;                   // the initial conditions chosen in Explore ('' the output's own)
+    bool tessellation = false;         // lamina explore keep-tessellation, in 'tess_folder' ('' beside the data)
+    std::string tess_folder;
+    static TablesJob from_dict(const json::object& d);
+    json::object to_dict() const;
+    std::vector<jobs::Step> steps() const;
+    jobs::Problems problems() const;
+    std::string summary() const;
+};
+
 // One job of any kind built from its settings.
 class Built {
 public:
@@ -88,6 +104,7 @@ public:
     const ColumnsJob* columns() const { return columns_ ? &*columns_ : nullptr; }
     const MeanFieldJob* meanfield() const { return meanfield_ ? &*meanfield_ : nullptr; }
     const CopiesJob* copies() const { return copies_ ? &*copies_ : nullptr; }
+    const TablesJob* tables() const { return tables_ ? &*tables_ : nullptr; }
     const simjobs::SimJob* sim() const { return sim_.get(); }             // twin, zoom, quijote
 
 private:
@@ -99,6 +116,7 @@ private:
     std::optional<ColumnsJob> columns_;
     std::optional<MeanFieldJob> meanfield_;
     std::optional<CopiesJob> copies_;
+    std::optional<TablesJob> tables_;
     std::shared_ptr<const simjobs::SimJob> sim_;
 };
 

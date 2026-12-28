@@ -665,6 +665,7 @@ int run_skeleton(int argc, char** argv) {
                 t.attr("distinct", int64_t(!keep_overlaps));
                 t.attr("sigma_mpc", sigma_mpc);
                 t.attr("footprint_cells", int64_t(cat.settings.footprint));
+                if (o.sparse) t.attr("rules", rules_name(o));
                 t.attr("cutout_cells", cut);
                 // the random-sphere null: per draw one sphere per void at a random cell (Generator.integers(0, n,
                 // (voids, 3)) in turn), the same metrics, their medians; then the voids' medians against them

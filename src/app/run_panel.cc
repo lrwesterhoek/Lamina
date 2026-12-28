@@ -2,12 +2,14 @@
 #include "run_panel.h"
 
 #include <algorithm>
+#include <chrono>
 #include <csignal>
 #include <filesystem>
 #include <cstdlib>
 #include <map>
 #include <set>
 #include <sstream>
+#include <thread>
 
 #include <QApplication>
 #include <QCheckBox>
@@ -22,6 +24,7 @@
 #include <QLineEdit>
 #include <QListWidget>
 #include <QPlainTextEdit>
+#include <QPointer>
 #include <QProcess>
 #include <QProcessEnvironment>
 #include <QProgressBar>
@@ -39,6 +42,7 @@
 #include <QUrl>
 #include <QVBoxLayout>
 
+#include "../analysis/free_later.h"
 #include "../analysis/machine.h"
 #include "../analysis/proc.h"
 #include "../analysis/runlog.h"
@@ -103,10 +107,9 @@ struct Ended {
     std::vector<int64_t> pids;
     std::optional<std::map<int64_t, std::string>> started;
 };
-Ended end_tree(QProcess* proc) {
-    Ended t{process_tree(proc->processId()), {}};
+Ended end_tree(int64_t pid) {
+    Ended t{process_tree(pid), {}};
     for (auto it = t.pids.rbegin(); it != t.pids.rend(); ++it) ::kill(static_cast<pid_t>(*it), SIGTERM);
-    proc->terminate();
     t.started = start_times(t.pids);
     return t;
 }
@@ -159,9 +162,9 @@ RunPanel::RunPanel(QWidget* parent) : QWidget(parent) {
     cmd_title_ = new QLabel("");
     cmd_title_->setStyleSheet("font-weight: bold");
     head->addWidget(cmd_title_, 1);
-    auto* copy = new QPushButton("Copy");
-    connect(copy, &QPushButton::clicked, this, [this] { if (on_copy_commands) on_copy_commands(); });
-    head->addWidget(copy);
+    copy_btn_ = new QPushButton("Copy");
+    connect(copy_btn_, &QPushButton::clicked, this, [this] { if (on_copy_commands) on_copy_commands(); });
+    head->addWidget(copy_btn_);
     export_btn_ = new QPushButton(QString::fromUtf8("Export\u2026"));
     connect(export_btn_, &QPushButton::clicked, this, [this] { if (on_export) on_export(); });
     head->addWidget(export_btn_);
@@ -275,7 +278,7 @@ void follow_end(QPlainTextEdit* log) {
 RunPanel::~RunPanel() {
     if (!proc_) return;
     proc_->disconnect();
-    const Ended t = end_tree(proc_);
+    const Ended t = end_tree(proc_->processId());
     proc_->waitForFinished(2000);
     kill_leftovers(t.pids, t.started);
 }
@@ -328,8 +331,11 @@ void RunPanel::copy_log() {
 void RunPanel::show_log() { results_->setCurrentWidget(log_page_); }
 
 void RunPanel::log_file_changed() {
-    std::error_code ec;
-    open_log_->setEnabled(!last_log_path_.empty() && std::filesystem::is_regular_file(last_log_path_, ec));
+    if (last_log_path_.empty()) return open_log_->setEnabled(false);
+    looks_.ask("log", [this, path = last_log_path_] {
+        std::error_code ec;
+        return [this, there = std::filesystem::is_regular_file(path, ec)] { open_log_->setEnabled(there); };
+    });
 }
 
 bool RunPanel::find_in_log(const QString& text, bool back) {
@@ -439,7 +445,16 @@ bool RunPanel::start(JobToRun job, QueuedPtr qjob) {
     clock_timer_->start();
     apply();
     if (on_state) on_state();
-    next_step();
+    if (!freeing()) {
+        next_step();
+        return true;
+    }
+    // (the run plans by the memory that is free: what Explore has just let go of is given back first)
+    when_freed([self = QPointer<RunPanel>(this)] {
+        QMetaObject::invokeMethod(qApp, [self] {
+            if (self && self->run_ && !self->proc_) self->next_step();
+        }, Qt::QueuedConnection);
+    });
     return true;
 }
 
@@ -552,14 +567,19 @@ void RunPanel::finish_job() {
 
 void RunPanel::stop() {
     if (!proc_ || !run_) {
-        if (queue_running_ && !run_) pause_queue(false);     // (waiting for another run)
+        if (run_) run_->stop();                              // (its first program is about to start)
+        else if (queue_running_) pause_queue(false);         // (waiting for another run)
         return;
     }
     run_->stop();
-    // after a grace period, force every process of the run that is still there (a pid reused meanwhile is not ours)
-    const Ended t = end_tree(proc_);
-    QTimer::singleShot(5000, this, [t] { kill_leftovers(t.pids, t.started); });
     apply();
+    // in a thread: which processes there are takes a program of its own to say. After a grace period every process of the
+    // run that is still there is forced to end (a pid reused meanwhile is not ours)
+    std::thread([pid = int64_t(proc_->processId())] {
+        const Ended t = end_tree(pid);
+        std::this_thread::sleep_for(std::chrono::seconds(5));
+        kill_leftovers(t.pids, t.started);
+    }).detach();
 }
 
 void RunPanel::stop_shown() {
@@ -569,7 +589,7 @@ void RunPanel::stop_shown() {
 void RunPanel::stop_now() {
     if (run_) {
         run_->stop();
-        const Ended t = proc_ ? end_tree(proc_) : Ended{};
+        const Ended t = proc_ ? end_tree(proc_->processId()) : Ended{};
         apply();
         auto wait = [this, &t](int ms) {
             auto going = [this, &t] {
@@ -772,7 +792,7 @@ void RunPanel::save_queue() {
                                   {"notify", notify_}});
 }
 
-JobToRun RunPanel::job_to_run(const jobqueue::Built& b) const {
+JobToRun RunPanel::job_to_run(const jobqueue::Built& b) {
     JobToRun job;
     job.steps = b.steps();
     job.kind = b.kind();
@@ -783,7 +803,6 @@ JobToRun RunPanel::job_to_run(const jobqueue::Built& b) const {
         job.grids_sim = r.sim;
         job.total_snaps = int64_t(r.snapshots.size());
         job.total_known = true;
-        if (per_snap_estimate) job.per_snap_prior = per_snap_estimate(b);
     } else if (b.kind() == "pipeline") {
         // every simulation's snapshots, for the ETA: the script announces each one when it starts
         const auto& p = static_cast<const jobs::PipelineSpec&>(*b.run_spec());
@@ -858,6 +877,14 @@ void RunPanel::queue_ended(const std::string& single) {
     if (on_state) on_state();
 }
 
+struct RunPanel::Turn {
+    std::string skip;                                  // why it is left out ('': it is not)
+    bool failed = false;                               // ... as one that could not start
+    std::optional<machine::Process> busy;              // the run on this computer that it waits for
+    bool counting = false;                             // the snapshots it will compute are still being counted
+    JobToRun job;
+};
+
 void RunPanel::next_queued() {
     if (paused_ || running()) return;                  // (the end of the job that runs calls this again)
     const auto first = std::find_if(queue_.begin(), queue_.end(), [](const QueuedPtr& j) { return j->state == "waiting"; });
@@ -872,43 +899,43 @@ void RunPanel::next_queued() {
         log_->clear();
         if (on_state) on_state();
     }
-    std::optional<jobqueue::Built> b;
-    try {
-        b = q->build();
-    } catch (const std::exception& e) {
-        skip_queued(q, std::string("unreadable settings: ") + e.what(), true);
+    looks_.ask("next", [this, q, queued = *q, wait = q_wait_->isChecked()] {
+        const auto t = std::make_shared<Turn>();
+        try {
+            const jobqueue::Built b = queued.build();
+            if (wait && jobqueue::heavy_kind(queued.kind))
+                if (const machine::Processes procs = machine::dtfe_processes(0.0); const machine::Process* p = procs.busy()) t->busy = *p;
+            if (!t->busy) t->counting = b.kind() == "pipeline" && static_cast<const jobs::PipelineSpec&>(*b.run_spec()).counting();
+            if (!t->busy && !t->counting) {
+                t->job = job_to_run(b);
+                const jobs::Problems problems = b.problems();
+                const auto stops = std::find_if(problems.begin(), problems.end(), [](const auto& p) { return jobs::stops(p); });
+                if (t->job.steps.empty()) t->skip = "nothing left to do";
+                else if (stops != problems.end()) t->skip = stops->second, t->failed = true;
+            }
+        } catch (const std::exception& e) {
+            t->skip = std::string("unreadable settings: ") + e.what(), t->failed = true;
+        }
+        return [this, q, t] { take_turn(q, *t); };
+    });
+}
+
+void RunPanel::take_turn(const QueuedPtr& q, const Turn& t) {
+    if (paused_ || running()) return;
+    const auto first = std::find_if(queue_.begin(), queue_.end(), [](const QueuedPtr& j) { return j->state == "waiting"; });
+    if (first == queue_.end() || *first != q) return next_queued();        // (moved or removed meanwhile)
+    if (!t.skip.empty()) return skip_queued(q, t.skip, t.failed);
+    if (t.busy) {
+        std::string left;
+        if (wait_eta)
+            if (auto e = wait_eta(t.busy->pid); e && *e >= 0) left = ", ~" + times::duration(*e) + " left";
+        status_->setText(qs("Waiting for " + t.busy->name + " (pid " + std::to_string(t.busy->pid) + ")" + left));
+        queue_timer_->start(wait_poll_ms);
         return;
     }
-    if (jobqueue::heavy_kind(q->kind) && q_wait_->isChecked()) {
-        const machine::Processes procs = machine::dtfe_processes(0.0);
-        if (const machine::Process* busy = procs.busy()) {
-            const auto& r = *busy;
-            std::string left;
-            if (wait_eta)
-                if (auto e = wait_eta(r.pid); e && *e >= 0) left = ", ~" + times::duration(*e) + " left";
-            status_->setText(qs("Waiting for " + r.name + " (pid " + std::to_string(r.pid) + ")" + left));
-            queue_timer_->start(wait_poll_ms);
-            return;
-        }
-    }
-    if (b->kind() == "pipeline" && static_cast<const jobs::PipelineSpec&>(*b->run_spec()).counting()) {
+    if (t.counting) {
         status_->setText(qs("Counting the snapshots of '" + q->title + "'…"));
         queue_timer_->start(100);
-        return;
-    }
-    const std::vector<jobs::Step> steps = b->steps();
-    std::string error;
-    for (const auto& p : b->problems())
-        if (jobs::stops(p)) {
-            error = p.second;
-            break;
-        }
-    if (steps.empty()) {
-        skip_queued(q, "nothing left to do", false);
-        return;
-    }
-    if (!error.empty()) {
-        skip_queued(q, error, true);
         return;
     }
     ran_.push_back(q);
@@ -916,9 +943,7 @@ void RunPanel::next_queued() {
     q->note.clear();
     save_queue();
     refresh_queue();
-    JobToRun job = job_to_run(*b);
-    job.steps = steps;
-    start(std::move(job), q);
+    start(t.job, q);
 }
 
 void RunPanel::skip_queued(const QueuedPtr& q, const std::string& why, bool failed) {
@@ -975,15 +1000,22 @@ void RunPanel::queue_buttons() {
 
 void RunPanel::show_queued(int row) {
     if (row < 0 || row >= int(queue_.size())) {
+        looks_.drop("detail");
         q_detail_->setPlainText(queue_.empty() ? "The queue is empty" : "");
         queue_buttons();
         return;
     }
-    std::vector<jobs::Coming> before;
+    std::vector<std::pair<std::string, json::value>> earlier;      // the jobs that run before it, whose output it will find
     for (int i = 0; i < row; i++)
-        if (const auto& j = queue_[size_t(i)]; j->state == "waiting" || j->state == "running")
-            for (auto& c : jobqueue::will_make(j->kind, j->spec)) before.push_back(std::move(c));
-    q_detail_->setPlainText(qs(jobqueue::queue_detail(*queue_[size_t(row)], before)));
+        if (const auto& j = queue_[size_t(i)]; j->state == "waiting" || j->state == "running") earlier.emplace_back(j->kind, j->spec);
+    looks_.ask("detail", [this, queued = *queue_[size_t(row)], earlier] {
+        std::vector<jobs::Coming> before;
+        for (const auto& e : earlier)
+            for (auto& c : jobqueue::will_make(e.first, e.second)) before.push_back(std::move(c));
+        return [this, text = qs(jobqueue::queue_detail(queued, before))] {
+            if (text != q_detail_->toPlainText()) q_detail_->setPlainText(text);
+        };
+    });
     queue_buttons();
 }
 

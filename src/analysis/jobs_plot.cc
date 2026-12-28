@@ -904,6 +904,7 @@ std::set<std::string> PlotSpec::map_fields() const {
 }
 
 bool PlotSpec::grids_coming() const {
+    if (coming.empty()) return false;
     const std::string sp = sim_path();
     return std::any_of(snapshots.begin(), snapshots.end(), [&](int64_t n) {
         return std::any_of(coming.begin(), coming.end(), [&](const Coming& c) { return c.sim_path == sp && c.what.count("grids") && c.has(n); });

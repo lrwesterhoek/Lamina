@@ -173,7 +173,9 @@ static void dtfePartitionedRun(DTFE_State &state, vector<Sample_point> &samples,
         copySubgridResultsToMain( temp_aQuantities, state.options.gridSize, tempOpt.aField, tempOpt, subgridList, aQuantities );
         auto const tCheckpoint = std::chrono::steady_clock::now();
         // the checkpoint (partition_checkpoint.h): the full grids now hold this partition too
-        PartitionCheckpoint::afterMerge( i, false, *uQuantities, *aQuantities, userOptions.verboseLevel );
+        double const secondsLeft = std::chrono::duration<double>( tCheckpoint - partLoopStart ).count()
+                                   * ( double( totalPartitions - nRestored - nComputed - 1 ) / double( nComputed + 1 ) );
+        PartitionCheckpoint::afterMerge( i, false, secondsLeft, *uQuantities, *aQuantities, userOptions.verboseLevel );
         copySec += std::chrono::duration<double>( tCheckpoint - tCopy ).count();
         copyCheckpointSec += std::chrono::duration<double>( std::chrono::steady_clock::now() - tCheckpoint ).count();
 

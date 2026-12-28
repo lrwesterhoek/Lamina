@@ -113,10 +113,10 @@ inline constexpr Row kRows[] = {
      "annihilation signal within one stream", false, true},
     // 'lamina fold-class' (analysis/tool_foldclass.cc); 3D only
     {"fold_class", kAux, "foldClass", 1, 1, true, -1, "mean", false, "", "lamina fold-class", "",
-     "fold class (0 void, 1 wall, 2 filament, 3 halo)", false, false},
+     "fold class", false, false},
     // 'lamina nexus' (analysis/tool_nexus.cc); 3D only
     {"nexus_class", kAux, "nexusClass", 1, 1, false, -1, "mean", false, "", "lamina nexus", "",
-     "NEXUS+ class (0 void, 1 wall, 2 filament, 3 node)", false, false},
+     "NEXUS+ class", false, false},
     // 'lamina tng-fields' (analysis/tool_tngfields.cc): the values of TNG's own snapshot files; 3D only
     {"tng_potential", kAux, "tngPhi", 1, 1, false, -1, "mean", false, "", "lamina tng-fields", "(km/s)²",
      "TNG's potential φ", true, false},

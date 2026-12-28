@@ -39,9 +39,11 @@
 #include "ps_lattice_cache.h"
 #include "ps_lattice_plan.h"
 #include "ps_particle_store.h"
+#include "std_particle_store.h"
 #include "run_progress.h"
 #include "engine_note.h"
 #include "auto_tune.h"
+#include "grid_copies.h"
 #include "output_staging.h"
 #include "output_plan.h"
 #include "env_knobs.h"
@@ -134,6 +136,7 @@ try
     if ( not userOptions.psServe and not userOptions.autoTuneReport and not userOptions.outputFilename.empty() )
     {
         outputStageCleanStale( userOptions.outputFilename );
+        gridCopies::cleanStale( userOptions.outputFilename );
         std::string const outDir = outputStageDirOf( userOptions.outputFilename );
         if ( not outputStageDirWritable( outDir ) )
         {
@@ -229,6 +232,9 @@ try
     // a list of particles the memory does not hold stays on disk: each partition's share is loaded as its turn comes
     // (ps_particle_store.h)
     if ( not particlesDeferred and psOpenParticleStore( &userOptions ) ) particlesDeferred = true;
+#endif
+#if NO_DIM==3 && !defined(PHASE_SPACE)
+    if ( stdOpenParticleStore( &userOptions ) ) particlesDeferred = true;     // ... or each group of layers' for the sweep (std_particle_store.h)
 #endif
     if ( not particlesDeferred and userOptions.planFromHeader ) planInputHeader( &userOptions );
     else if ( not particlesDeferred )
@@ -364,6 +370,8 @@ try
         }
         writeExtent( userOptions );
         exitStatus = outputStageCommit();   // 3: the outputs are in the rescue folder
+        if ( std::string const copies = gridCopies::place( exitStatus == 0 ); not copies.empty() )
+            MESSAGE::Message( MESSAGE::brief( userOptions.verboseLevel ) ) << copies << "\n" << MESSAGE::Flush;
         if ( exitStatus == 0 )
         {
             dropExtent( userOptions );

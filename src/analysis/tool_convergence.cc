@@ -509,7 +509,7 @@ void write_frame(TableWriter& tw, const OutputInput& in, const CatalogueResult& 
                  double sigma) {
     tw.attr("output", in.root);
     tw.attr("catalogue", cr.file);
-    tw.attr("rules", o.python ? "python" : "default");
+    tw.attr("rules", rules_name(o));
     tw.attr("gate", void_gate(o));
     tw.attr("sigma_mpc", sigma);
     tw.attr("sigma_cells", cr.cat.settings.sigma_cells);

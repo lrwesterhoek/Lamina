@@ -35,6 +35,7 @@
 #include <sys/sysctl.h>
 #endif
 #include "user_options.h"
+#include "grid_copies.h"
 #include "env_knobs.h"
 #include "run_mode.h"
 #ifdef HDF5
@@ -354,6 +355,14 @@ void User_options::addOptions(po::options_description &allOptions,
                     " With '--grid-window' the index counts from the window's first cell."
 #endif
                     )
+            ("coarse-copies", po::value< std::vector<int> >(&(this->coarseCopies))->multitoken(), "with the grids, make the coarse copies that 'lamina coarse' makes for Explore, of this many cells "
+                    "a side each ('--coarse-copies 512 256'): from the memory, so that no file is read again. Those that do not "
+                    "divide the grid are left out. 3D binary files only.")
+            ("fast-read-copies", po::value<std::string>(&(this->fastReadCopies)), "with the grids, make the fast-read copies that 'lamina bricks' makes:\n"
+                    "  main = \tof the density and the velocity.\n"
+                    "  all = \tof every grid.\n"
+                    "They take as much disk as the grids they copy.")
+            ("keep-free-gb", po::value<double>(&(this->keepFreeGb)), "no fast-read copies where they would leave less than this many GB of their disk free.")
             ("reader-options", po::value< std::vector<std::string> >( &(this->additionalOptions) )->multitoken(), "strings for the input readers: the columns of the custom binary reader, or the HI fraction files "
                     "of input format 106.")
             ("particle-fraction", po::value<Real>(&(this->randomSample)), "use a random part of the particles: 0.1 keeps 10%.")
@@ -474,9 +483,13 @@ void User_options::addOptions(po::options_description &allOptions,
             ("scratch-dir", po::value<std::string>(&(this->scratchDir)), "keep every array of 1 GB or more, in practice the full grids, in files in this folder instead of "
                     "in memory. It must be on a local disk; the files go when the run ends, however it ends. "
                     "LAMINA_SCRATCH_MIN_GB changes the 1 GB.")
+#if defined(PHASE_SPACE) || NO_DIM==3
+            ("particle-store", po::value<std::string>(&(this->psParticleStoreMode))->default_value("auto"),
 #ifdef PHASE_SPACE
-            ("particle-store", po::value<std::string>(&(this->psParticleStoreMode))->default_value("auto"), "keep the particles on disk and load each partition's when its turn comes (periodic, partitioned "
-                    "runs of Gadget HDF5 snapshots):\n"
+                    "keep the particles on disk and load each partition's when its turn comes (periodic, partitioned runs of Gadget HDF5 snapshots):\n"
+#else
+                    "keep the particles on disk and load those of a few layers of the box at a time (Exact runs over a whole periodic box, from Gadget HDF5 snapshots):\n"
+#endif
                     "  auto = \twhen the memory budget asks for it (the default).\n"
                     "  off = \tnever.\n"
                     "  DIR = \talways, in this folder on a local disk.\n"
@@ -795,7 +808,7 @@ void User_options::shortHelp( char *progName )
             ("partition", po::value<std::string>(), "partitions per axis (else chosen for the memory)")
             ("max-concurrent", po::value<std::string>(), "most partitions at a time (else chosen)")
             ("scratch-dir", po::value<std::string>(), "keep the full grids in files in this folder")
-#ifdef PHASE_SPACE
+#if defined(PHASE_SPACE) || NO_DIM==3
             ("particle-store", po::value<std::string>(), "auto, off, or a folder to keep the particles in")
 #endif
             ("auto-tune-report", "print the planned split and memory, then stop")
@@ -1671,6 +1684,10 @@ void User_options::resolveRunMode(po::variables_map &vm)
         else return false;
         return true;
     };
+    for (int const level : this->coarseCopies)
+        if ( level < 1 ) throwError( "'--coarse-copies' takes the copies' cells a side: '--coarse-copies 512 256'." );
+    if ( gridCopies::fastReadOf( this->fastReadCopies ) < 0 )
+        throwError( "Unknown value '", this->fastReadCopies, "' for '--fast-read-copies'; use 'main' (the density and the velocity) or 'all'." );
     if ( vm.count("run-mode") )
     {
         std::string const v = vm["run-mode"].as<std::string>();
@@ -2093,7 +2110,7 @@ void User_options::checkDirectoryOptions()
             throwError( "'--scratch-dir ", this->scratchDir, "' is not an existing directory. Create it first (it must be on a local, non-synced volume with enough free space for the full-resolution grids)." );
     }
 
-    // --particle-store DIR (PS-DTFE): the particles by partition (ps_particle_store.h), the same volume rules
+    // --particle-store DIR (both binaries): the particles by partition or by layers (ps_particle_store.h, std_particle_store.h), the same volume rules
     if ( this->psParticleStoreMode != "auto" and this->psParticleStoreMode != "off" )
     {
         std::string const &dir = this->psParticleStoreMode;

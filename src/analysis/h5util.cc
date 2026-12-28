@@ -2,6 +2,7 @@
 
 #include "../h5_rows.h"
 
+#include <atomic>
 #include <cctype>
 
 #include "../hdf5_filters.h"
@@ -15,6 +16,16 @@ herr_t walk_cb(unsigned, const H5E_error2_t* err, void* data) {
     out->push_back(err && err->desc ? err->desc : "");
     return 0;
 }
+
+// a failed read or write in the system's words, without the time, the descriptor and the buffer HDF5 adds
+std::string plain(const std::string& why) {
+    static const std::string kSaid = "error message = '";
+    const size_t at = why.find(kSaid), end = at == std::string::npos ? at : why.find('\'', at + kSaid.size());
+    if (end == std::string::npos || (why.rfind("file write failed", 0) != 0 && why.rfind("file read failed", 0) != 0)) return why;
+    return why.substr(at + kSaid.size(), end - at - kSaid.size());
+}
+
+std::atomic<bool> g_file_lost{false};
 
 void fail(const std::string& what) { throw Error(what + ": " + error_text()); }
 
@@ -44,7 +55,7 @@ std::string error_text() {
     std::string top = descs.back();
     if (!top.empty()) top[0] = char(std::toupper(static_cast<unsigned char>(top[0])));
     if (descs.size() == 1) return top;
-    return top + " (" + descs.front() + ")";
+    return top + " (" + plain(descs.front()) + ")";
 }
 
 void quiet() {
@@ -62,7 +73,10 @@ bool Id::close() {
     if (id_ < 0) return true;
     herr_t rc;
     switch (H5Iget_type(id_)) {
-        case H5I_FILE: rc = H5Fclose(id_); break;
+        case H5I_FILE:
+            rc = H5Fclose(id_);
+            if (rc < 0) g_file_lost = true;
+            break;
         case H5I_GROUP: rc = H5Gclose(id_); break;
         case H5I_DATASET: rc = H5Dclose(id_); break;
         case H5I_DATATYPE: rc = H5Tclose(id_); break;
@@ -74,6 +88,8 @@ bool Id::close() {
     id_ = -1;
     return rc >= 0;
 }
+
+bool Id::file_lost() { return g_file_lost; }
 
 Id open_file(const std::string& path, unsigned flags) {
     const Gate gate;

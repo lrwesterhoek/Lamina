@@ -1,11 +1,13 @@
-/* The shared-face deposit of a lattice's blocks: see lattice_faces.h, and mesh_faces.h for the kernel. */
+/* The shared-face deposit of a lattice's blocks: see lattice_faces.h, and mesh_faces.h and mesh_batch.h for the kernel. */
 
 #include "lattice_faces.h"
 
 #include <algorithm>
 #include <cmath>
 #include <cstring>
+#include <type_traits>
 
+#include "mesh_batch.h"
 #include "mesh_faces.h"
 
 namespace latticeFaces
@@ -21,17 +23,12 @@ using meshFaces::Vec;
 // a tetrahedron's field, times its orientation: the density, 1, and the velocity's gradient
 struct Field { double r, o; };
 struct FieldV { double r, o; Vec d[3]; };        // (dv/dx, dv/dy: SUM_GRADIENT only)
-
-// the faces around an edge, added up (meshFaces::Edge)
-struct EdgeM { Vec m; uint8_t used, open; };
-struct EdgeV { meshFaces::Edge e; bool used; };
-struct EdgeG { meshFaces::Edge e; bool used; meshFaces::EdgeGradient d; };
 #pragma GCC diagnostic pop
 
 template <Sums W> struct Types;
-template <> struct Types<SUM_DENSITY> { static constexpr int S = meshFaces::NO_BITS; using F = Field; using E = EdgeM; };
-template <> struct Types<SUM_VELOCITY> { static constexpr int S = meshFaces::SUM_VELOCITY | meshFaces::NO_BITS; using F = FieldV; using E = EdgeV; };
-template <> struct Types<SUM_GRADIENT> { static constexpr int S = meshFaces::SUM_VELOCITY | meshFaces::SUM_GRADIENT | meshFaces::NO_BITS; using F = FieldV; using E = EdgeG; };
+template <> struct Types<SUM_DENSITY> { static constexpr int S = meshFaces::NO_BITS; using F = Field; };
+template <> struct Types<SUM_VELOCITY> { static constexpr int S = meshFaces::SUM_VELOCITY | meshFaces::NO_BITS; using F = FieldV; };
+template <> struct Types<SUM_GRADIENT> { static constexpr int S = meshFaces::SUM_VELOCITY | meshFaces::SUM_GRADIENT | meshFaces::NO_BITS; using F = FieldV; };
 
 } // namespace
 
@@ -42,18 +39,16 @@ struct Worker::Impl
 #pragma GCC diagnostic push
 #pragma GCC diagnostic ignored "-Wignored-attributes"
     std::vector<Vec> x, v;
+    std::vector<Vec> edge;                            // (Batch::Joined)
 #pragma GCC diagnostic pop
+    std::vector<meshFaces::Rim> rim;                  // (its 'ends' not 0 where a face has come)
     std::vector<Field> field;
     std::vector<FieldV> fieldV;
-    std::vector<EdgeM> edgeM;
-    std::vector<EdgeV> edgeV;
-    std::vector<EdgeG> edgeG;
     meshFaces::Block block;
+    meshFaces::BatchRoom room;
 
     template <Sums W> std::vector<typename Types<W>::F> &fields()
     { if constexpr ( W == SUM_DENSITY ) return field; else return fieldV; }
-    template <Sums W> std::vector<typename Types<W>::E> &edges()
-    { if constexpr ( W == SUM_DENSITY ) return edgeM; else if constexpr ( W == SUM_VELOCITY ) return edgeV; else return edgeG; }
 
     template <Sums W> size_t tetrahedra(Point const *pt, double mass, double thin, std::vector<double> &det);
     template <Sums W> long long deposit(int const n[3], int const *const place[3], Slab const &slab, ColumnLocks &locks);
@@ -145,9 +140,9 @@ long long Worker::Impl::deposit(int const n[3], int const *const place[3], Slab 
 {
     constexpr int S = Types<W>::S;
     constexpr bool VEL = W != SUM_DENSITY, GRA = W == SUM_GRADIENT;
-    using Sweep = meshFaces::Sweep<S>;
+    using Batch = meshFaces::Batch<S>;
     using F = typename Types<W>::F;
-    using E = typename Types<W>::E;
+    using E = typename Batch::Joined;
     size_t const nPts = size_t( np[0] ) * np[1] * np[2];
     int const nc[3] = { np[0] - 1, np[1] - 1, np[2] - 1 };
     int const p1 = np[1] * np[2], p2 = np[2];
@@ -162,10 +157,12 @@ long long Worker::Impl::deposit(int const n[3], int const *const place[3], Slab 
         if ( from[d] == to[d] ) return 0;
     }
     block.only( from[0], to[0], from[1], to[1] );
-    auto &edge = edges<W>();
-    if ( edge.size() < 7 * nPts ) edge.resize( 7 * nPts );
-    std::memset( static_cast<void*>( edge.data() ), 0, 7 * nPts * sizeof( E ) );
-    Sweep sweep( block );
+    rim.assign( 7 * nPts, meshFaces::Rim() );
+    size_t const room4 = 7 * nPts * ( sizeof( E ) / sizeof( Vec ) );
+    if ( edge.size() < room4 ) edge.resize( room4 );
+    std::memset( static_cast<void*>( edge.data() ), 0, room4 * sizeof( Vec ) );
+    E *const edges = reinterpret_cast<E*>( edge.data() );
+    Batch batch( block, room );
     double const heavy = 1e5 * slab.mean;
     meshFaces::Weighted unweighted;
     unweighted.on = false;
@@ -173,47 +170,43 @@ long long Worker::Impl::deposit(int const n[3], int const *const place[3], Slab 
     // One face, its corners a < b < c of the cube at o as they lie in tetrahedra p and q, whose fields it takes with these signs
     auto const face = [&](F const &p, double const s, F const *const q, double const u, size_t const o, int const a, int const b, int const c)
     {
-        meshFaces::Jump J;
-        J.r = s * p.r; J.w = s * p.o;
-        if constexpr ( VEL ) for (int d = GRA ? 0 : 2; d < 3; ++d) J.d[d] = s * p.d[d];
+        // (as Batch::face takes them)
+        Vec A = {}, B = { 0., 0., 0., s * p.o }, D[3] = {};
+        if constexpr ( VEL ) { A = s * p.d[2]; if constexpr ( GRA ) for (int d = 0; d < 3; ++d) D[d] = s * p.d[d]; }
+        A[3] = s * p.r;
         double other = 0.;
         if ( q )
         {
             other = q->o;
-            J.r += u * q->r; J.w += u * q->o;
-            if constexpr ( VEL ) for (int d = GRA ? 0 : 2; d < 3; ++d) J.d[d] += u * q->d[d];
+            if constexpr ( VEL ) { A += u * q->d[2]; if constexpr ( GRA ) for (int d = 0; d < 3; ++d) D[d] += u * q->d[d]; }
+            A[3] = s * p.r + u * q->r;
+            B[3] += u * q->o;
         }
         if ( p.o == 0. && other == 0. ) return;                 // (both went one by one)
-        if constexpr ( VEL ) for (int j = 0; j < 3; ++j) { J.g[j] = J.d[2][j]; J.p[j] = 0.; }
-        J.mask = 0;
-        size_t const A = o + size_t( corner[a] ), B = o + size_t( corner[b] ), C = o + size_t( corner[c] );
-        if ( block.narrow && block.beside( x[A], x[B], x[C] ) ) return;
-        Vec const P[3] = { x[A], x[B], x[C] }, V[3] = { v[A], v[B], v[C] };
-        E &ab = edge[7 * A + size_t( ( a ^ b ) - 1 )], &bc = edge[7 * B + size_t( ( b ^ c ) - 1 )], &ac = edge[7 * A + size_t( ( a ^ c ) - 1 )];
-        ab.used = bc.used = ac.used = 1;
-        meshFaces::Slopes slopes;
-        if ( Sweep::slopes( P, V, J, heavy, slopes ) )
+        size_t const a0 = o + size_t( corner[a] ), b0 = o + size_t( corner[b] ), c0 = o + size_t( corner[c] );
+        if ( block.narrow && block.beside( x[a0], x[b0], x[c0] ) ) return;
+        Vec const P[3] = { x[a0], x[b0], x[c0] }, V[3] = { v[a0], v[b0], v[c0] };
+        size_t const ab = 7 * a0 + size_t( ( a ^ b ) - 1 ), bc = 7 * b0 + size_t( ( b ^ c ) - 1 ), ac = 7 * a0 + size_t( ( a ^ c ) - 1 );
+        rim[ab].ends = rim[bc].ends = rim[ac].ends = 1;
+        auto const cut = [&](auto const open)
         {
-            sweep.face( P, V, J, slopes, unweighted );
-            if constexpr ( W == SUM_DENSITY )
+            constexpr bool OPEN = decltype( open )::value;
+            typename Batch::Turned T;
+            if ( batch.template face<OPEN>( P, V, A, B, 0, heavy, T, D ) )
             {
-                Vec const m = { J.r, J.r * slopes.a, J.w, J.w * slopes.a };
-                ab.m += m; bc.m += m; ac.m -= m;
-                uint8_t const open = J.w != 0.;
-                ab.open |= open; bc.open |= open; ac.open |= open;
+                Batch::template join<OPEN>( edges[ab], rim[ab], 1., T );
+                Batch::template join<OPEN>( edges[bc], rim[bc], 1., T );
+                Batch::template join<OPEN>( edges[ac], rim[ac], -1., T );
+                return;
             }
-            else
-            {
-                Sweep::join( ab.e, 1., J, slopes ); Sweep::join( bc.e, 1., J, slopes ); Sweep::join( ac.e, -1., J, slopes );
-                if constexpr ( GRA ) { Sweep::join( ab.d, 1., J, slopes ); Sweep::join( bc.d, 1., J, slopes ); Sweep::join( ac.d, -1., J, slopes ); }
-            }
-            return;
-        }
-        if ( J.w == 0. ) meshFaces::Cut<S, false>::face( block, P, V, J, unweighted );
-        else meshFaces::Cut<S, true>::face( block, P, V, J, unweighted );
-        // (what the other faces around its edges add up to does not vanish)
-        if constexpr ( W == SUM_DENSITY ) ab.open = bc.open = ac.open = 1;
-        else ab.e.open = bc.e.open = ac.e.open = true;
+            meshFaces::Jump J;
+            J.r = A[3]; J.w = B[3]; J.mask = 0;
+            for (int j = 0; j < 3; ++j) { J.g[j] = A[j]; J.p[j] = 0.; J.d[j] = D[j]; }
+            meshFaces::Cut<S, OPEN>::face( block, P, V, J, unweighted );
+            rim[ab].open = rim[bc].open = rim[ac].open = true;                 // (what the other faces around its edges add up to does not vanish)
+        };
+        if ( B[3] == 0. ) cut( std::false_type() );
+        else cut( std::true_type() );
     };
 
     // Each face with the jump across it: one opposite its tetrahedron's vertex 0 or 2 looks outward in the order given, one opposite
@@ -254,28 +247,10 @@ long long Worker::Impl::deposit(int const n[3], int const *const place[3], Slab 
     for (size_t p = 0; p < nPts; ++p)
         for (int d = 1; d < 8; ++d)
         {
-            E const &e = edge[7 * p + size_t( d - 1 )];
-            if ( !e.used ) continue;
-            size_t const q = p + size_t( corner[d] );
-            if constexpr ( W == SUM_DENSITY )
-            {
-                meshFaces::Edge all;
-                all.m = e.m;
-                all.mask = 0;
-                if ( e.open ) sweep.template edge<true>( x[p], x[q], v[p], v[q], all, unweighted );
-                else sweep.template edge<false>( x[p], x[q], v[p], v[q], all, unweighted );
-            }
-            else if constexpr ( W == SUM_VELOCITY )
-            {
-                if ( e.e.open ) sweep.template edge<true>( x[p], x[q], v[p], v[q], e.e, unweighted );
-                else sweep.template edge<false>( x[p], x[q], v[p], v[q], e.e, unweighted );
-            }
-            else
-            {
-                if ( e.e.open ) sweep.template edge<true>( x[p], x[q], v[p], v[q], e.e, unweighted, e.d );
-                else sweep.template edge<false>( x[p], x[q], v[p], v[q], e.e, unweighted, e.d );
-            }
+            size_t const e = 7 * p + size_t( d - 1 ), q = p + size_t( corner[d] );
+            if ( rim[e].ends != 0 ) batch.edge( x[p], x[q], v[p], v[q], edges[e], rim[e] );
         }
+    batch.end();
 
     long long added = 0;
     double const vol = slab.cellVol;

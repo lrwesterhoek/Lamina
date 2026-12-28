@@ -318,10 +318,15 @@ std::string field(const std::map<std::string, std::string>& fl, const char* k) {
 }  // namespace
 
 std::optional<int64_t> snapshot_particles(const std::string& snapshot) {
-    const auto n = remembered_value(snapshot, "particles", [&]() -> std::optional<double> {
+    const auto n = remembered_value(snapshot, "all particles", [snapshot]() -> std::optional<double> {
+        h5::quiet();
+        h5::Id f;
         try {
-            h5::quiet();
-            h5::Id f = h5::open_file(snapshot);
+            f = h5::open_file(snapshot);
+        } catch (const std::exception&) {
+            throw Unread{};                              // (it cannot be read now: nothing is remembered)
+        }
+        try {
             h5::Id hd = h5::open_group(f, "Header");
             const char* key = h5::has_attr(hd, "NumPart_Total") ? "NumPart_Total" : "NumPart_ThisFile";
             int64_t all = 0;
@@ -484,6 +489,7 @@ Contents contents_of(const std::string& snapshot, const std::string& lagrangian)
     const std::string key = snapshot + "|" + cache_file_stamp(snapshot) + "|" + lagrangian + "|" + cache_file_stamp(lagrangian);
     const std::lock_guard<std::mutex> l(m);
     if (const auto it = known.find(key); it != known.end()) return it->second;
+    if (RememberedOnly::leaves("contents|" + key, [=] { (void)contents_of(snapshot, lagrangian); })) return {};
     Contents c;
     try {
         h5::quiet();

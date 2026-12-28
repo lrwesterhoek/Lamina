@@ -17,7 +17,7 @@ from pathlib import Path
 import numpy as np
 
 from _app_golden import AppGolden, plain_env
-from _harness import REPO, Skip, check, setup, summary
+from _harness import REPO, Skip, check, setup, slow_reads, summary
 
 TMP = Path(setup("lamina_explore_save_", paths=("python", "tests/reference/gui", "tests"), mpl_agg=True))
 LAMINA = Path(os.environ.get("LAMINA_BIN") or REPO / "lamina")
@@ -730,8 +730,8 @@ def t_voids_csv():
     words.say("a map saved with its voids: the message, the table's first line", [d[1]["message"], head])
     rows = list(csv.reader(io.StringIO(body)))
     cols = rows[0]
-    assert cols[:5] == ["void", "x_mpc", "y_mpc", "z_mpc", "r_v_mpc"] and cols[-4:] == ["ell_a_mpc", "ell_b_mpc",
-                                                                                         "ell_c_mpc", "r_ell_mpc"], cols
+    assert cols[:5] == ["void", "x_mpc", "y_mpc", "z_mpc", "r_v_mpc"], cols
+    assert cols[-5:] == ["ell_a_mpc", "ell_b_mpc", "ell_c_mpc", "r_ell_mpc", "r_v_raw08_mpc"], cols
     ov = d[-1]["voids"]["overlay"]
     drawn = sorted({int(o[-1]) for kind in ("circles", "dashed", "ellipses") for o in ov[kind]}
                    | {int(m[2]) for m in ov["marks"]})
@@ -739,7 +739,61 @@ def t_voids_csv():
     cen = np.asarray(res["centres_mpc"], float).reshape(-1, 3)
     for r in rows[1:]:
         assert np.allclose([float(v) for v in r[1:4]], cen[int(r[0])], rtol=1e-5), (r, cen[int(r[0])])
+        raw = res["raw08_mpc"][int(r[0])]
+        assert r[-1] == "" if raw is None else abs(float(r[-1]) / raw - 1) < 1e-5, (r[-1], raw)
     return f"{len(rows) - 1} voids, columns {len(cols)}"
+
+
+def t_colours_wait():
+    """A map saved while its range is still being read, on screen in its plane's own colours: the figure waits for the range."""
+    n, d = 64, TMP / "waits"
+    d.mkdir()
+    a = 1 + 0.2 * np.random.default_rng(2).random((n, n, n)) + 3 * np.abs(np.sin(np.arange(n) * np.pi / n))[:, None, None]
+    for f in ("a_den", "a_streams"):
+        a.astype(np.float32).tofile(d / f"ps_output.{f}")
+    (d / "ps_output.gui.json").write_text(json.dumps({"estimator": "ps", "box_mpc": [0, 50, 0, 50, 0, 50]}))
+    env = {"LAMINA_CUBE_EAGER_BYTES": "1000", "LAMINA_NO_MMAP": "1", "LAMINA_NO_PRELOAD": "1", "LAMINA_NO_QUIET_WORK": "1", "LAMINA_NO_KEPT_RANGES": "1"}
+    f = [TMP / f"waits{k}.png" for k in range(2)]
+    st = {"tab": 5}, {"select": str(d / "ps_output")}, {"set": {"field": "streams"}, "no_wait": True}
+    out = steps(*st, {"sleep": 60000, "until": "provisional", "no_wait": True, "dump": True}, {"save": {"path": str(f[0])}, "no_wait": True}, {"dump": True}, dirs=(d,),
+                env={**env, "LAMINA_PROVISIONAL_BYTES": "0", **slow_reads(TMP, "waits/ps_output.a_streams", 8 * n * n * 4 / 4e6)})
+    first, then = (x for x in out if "outputs" in x)
+    steps(*st, {"dump": True}, {"save": {"path": str(f[1])}}, dirs=(d,), env={**env, "LAMINA_NO_PROVISIONAL": "1"})
+    assert "provisional" in first["title"] and "provisional" not in then["title"], (first["title"], then["title"])
+    assert f[0].read_bytes() == f[1].read_bytes(), "a map saved while its range was read is another figure"
+
+
+def t_meanwhile():
+    """A file is written beside the window: it holds what was on screen when it was saved, whatever is shown since; values
+    saved meanwhile are written too, another figure is refused, and quitting finishes what is under way."""
+    alone, busy = TMP / "alone", TMP / "meanwhile"
+    for d in (alone, busy):
+        d.mkdir(exist_ok=True)
+
+    def save(folder, name, **kw):
+        return {"save": {"path": str(folder / name)}, **kw}
+    names = ("a.png", "a.csv", "b.npy", "b.png")
+    at = {"set": {"index": 3}}
+    said = steps({"tab": 5}, save(alone, "a.png"), save(alone, "a.csv"), at, save(alone, "b.npy"), save(alone, "b.png"))
+    assert [x["message"].startswith("Saved") for x in said if "saved" in x] == [True] * 4, said
+    now = {"no_wait": True}
+    steps({"tab": 5}, save(busy, "a.png", **now), save(busy, "a.csv", **now), save(busy, "c.pdf", **now), {**at, **now},
+          at, save(busy, "b.npy", **now), save(busy, "b.png", **now))
+    for name in names:
+        assert (alone / name).read_bytes() == (busy / name).read_bytes(), name
+    assert not (busy / "c.pdf").exists(), "two figures at once"
+    # what is drawn over the map as well, whatever becomes of it while the file is written
+    root = str(void_run())
+    show = [{"tab": 5}, {"select": root}, {"set": {"void_sigma": 3.2, "voids": True, "crit": True, "contours": True, "index": 9}}]
+    flow = [{"tab": 5}, {"set": {"field": "velocity", "vectors": True, "flow_mode": "stream"}}]
+    off = {"voids": False, "crit": False, "contours": False, "vectors": False, "flow_mode": ""}
+    for k, on in enumerate((show, flow)):
+        name, dirs = f"over{k}.png", (Path(root).parent,)
+        assert steps(*on, save(alone, name), dirs=dirs)[-1]["saved"]
+        for j, then in enumerate((off, {"index": 11})):
+            change = [{"set": {w: v}, **now} for w, v in then.items() if j or w in on[-1]["set"]]
+            steps(*on, save(busy, f"{j}{name}", **now), *change, dirs=dirs, env={"MALLOC_PERTURB_": "165"})
+            assert (alone / name).read_bytes() == (busy / f"{j}{name}").read_bytes(), (name, then)
 
 
 def t_flow_scale():
@@ -822,5 +876,7 @@ check("the velocity's arrows saved of a box with unequal sides, of a part shown,
 check("the figure grid of maps finer than the figure: thin lines, classes, the data matched (the app and the script)", t_fine_grid)
 check("the colour bars of a nested zoom's figure: one for each range", t_ranges)
 words.check("the voids' CSV beside a saved map and on its own", t_voids_csv, windows=None)
+check("a map saved while its range is read: the figure waits for it", t_colours_wait)
+check("files saved while the window goes on: what was on screen when they were saved; quitting finishes them", t_meanwhile)
 check("flow lines the same share of the map in a full-resolution file as in the figure", t_flow_scale)
 raise SystemExit(summary())

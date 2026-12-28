@@ -2,8 +2,6 @@
 #include "explore_rows.h"
 #include "wrap_row.h"
 
-#include "../posix_compat.h"
-
 #include <QCheckBox>
 #include <QComboBox>
 #include <QDateTime>
@@ -13,7 +11,6 @@
 #include <QHBoxLayout>
 #include <QLabel>
 #include <QMessageBox>
-#include <QProcess>
 #include <QProcessEnvironment>
 #include <QPushButton>
 #include <QTimer>
@@ -23,12 +20,16 @@
 #include <set>
 #include <stdexcept>
 #include <chrono>
+#include <thread>
+#include <utility>
 #include <cmath>
 #include <cstdio>
 #include <filesystem>
 
 #include "../analysis/explore_data.h"
+#include "../analysis/free_later.h"
 #include "../analysis/machine.h"
+#include "../analysis/presets3d.h"
 #include "../analysis/util.h"
 #include "../memory_budget.h"
 
@@ -50,13 +51,22 @@ std::string fmt(const char* f, A... a) {
 
 constexpr double kSigmaMinCells = 2.0;      // the smallest smoothing offered: two cells of the shown grid
 constexpr double kSearchAskS = 120.0;       // a search expected to take longer asks first
+constexpr double kStepAheadS = 30.0;        // ... to take longer is not made ahead of the smoothing's next step
+constexpr int64_t kStepAheadCells = 512;    // ... nor on a grid of more cells a side while none has been timed
 constexpr double kManySmall = 170;          // the grid's side over the smoothing from which it finds many small voids
-constexpr double kRestartAheadS = 10;   // a search ahead asked for in its first half: again at the normal priority
+constexpr double kRestartAheadS = 10;       // a search ahead that is asked for: one this long may start again (ahead_lags)
+constexpr double kHurryS = 0.6;             // a search asked for this soon after another: a box or a menu held down
+constexpr int kHurryMs = 400;               // ... starts once nothing else is asked for this long (what is on disk at once)
+constexpr int kMapFirstMs = 3000;           // the search of an output waits this long at most for its map
+constexpr double kNoRoomS = 60;             // no room for a search ahead: tried again after this
 const char* kNotCompared = "not on a comparison";
 constexpr int kSigmaPauseMs = 700;          // the arrows of the smoothing box: a search starts this long after
 
 const char* const kVoidTip = "Click a void on the map for its details";
-const char* const kSizeTip = "R_ell = (a b c)^⅓ of ellipsoids, R_v of spheres";
+const char* const kSizeTip = "R_ell = (a b c)^⅓ of ellipsoids, else the spheres' radius";
+const char* const kLargest = "largest spheres of δ = −0.8";
+const char* const kLargestEarly = "largest spheres of R_ell";       // (most voids are not that empty yet)
+const char* const kLargestTip = "The largest voids that hardly overlap";
 const char* const kReffTip = "R_eff, dashed: (a b c)^⅓ of the catalogue's fit";
 const char* const kDepthTip = "δ_min: the smoothed density contrast at the void's minimum";
 }  // namespace
@@ -66,7 +76,7 @@ const char* const kDepthTip = "δ_min: the smoothed density contrast at the void
 class VoidSigmaBox : public QDoubleSpinBox {
 public:
     double cell = 1.0, production = 10.0;
-    bool stepped = false;
+    int stepped = 0;                                          // the way, while stepBy sets a value
     void set_grid(double c, double prod) {
         cell = c, production = prod;
         setSingleStep(cell);
@@ -76,15 +86,17 @@ public:
         updateGeometry();
     }
     double smallest() const { return std::min(kSigmaMinCells * cell, production); }
+    double step_from(double v, int way) const {               // one step further from v
+        if (way > 0) return std::min(v <= 0 ? production : v + cell, maximum());
+        return v - cell < smallest() - 1e-9 ? 0.0 : v - cell;
+    }
+    double shown(double v) const { return QString::number(v, 'f', decimals()).toDouble(); }      // ... as the box holds it
     void stepBy(int steps) override {
         double v = value();
-        for (int i = 0; i < std::abs(steps); i++) {
-            if (steps > 0) v = v <= 0 ? production : v + cell;
-            else v = v - cell < smallest() - 1e-9 ? 0.0 : v - cell;
-        }
-        stepped = true;
-        setValue(std::min(v, maximum()));
-        stepped = false;
+        for (int i = 0; i < std::abs(steps); i++) v = step_from(v, steps);
+        stepped = steps > 0 ? 1 : -1;
+        setValue(v);
+        stepped = 0;
     }
 };
 
@@ -112,6 +124,8 @@ VoidsPanel::VoidsPanel(QFormLayout* form, QWidget* owner, std::string lamina, st
     shape_ = new QComboBox;
     shape_->addItem("ellipsoids", "ellipsoid");
     shape_->addItem("spheres of R_v", "sphere");
+    shape_->addItem(kLargest, "largest");
+    shape_->setItemData(shape_->count() - 1, qs(kLargestTip), Qt::ToolTipRole);
     shape_->addItem("ellipsoids and R_v", "both");
     shape_->addItem("spheres of R_v and R_eff", "radii");
     shape_->setItemData(shape_->count() - 1, qs(kReffTip), Qt::ToolTipRole);
@@ -185,6 +199,14 @@ VoidsPanel::VoidsPanel(QFormLayout* form, QWidget* owner, std::string lamina, st
     tick_timer_ = new QTimer(this);
     tick_timer_->setInterval(1000);
     connect(tick_timer_, &QTimer::timeout, this, [this] { note(); });
+    map_wait_ = new QTimer(this);
+    map_wait_->setSingleShot(true);
+    connect(map_wait_, &QTimer::timeout, this, [this] {
+        if (std::exchange(map_first_, false)) request();
+        note();
+    });
+    searcher_ = new OverlaySearcher(this);
+    searcher_->ended = [this](const std::shared_ptr<OverlaySearch>& s) { ended(s); };
     pause_ = new QTimer(this);
     pause_->setSingleShot(true);
     pause_->setInterval(kSigmaPauseMs);
@@ -211,6 +233,7 @@ VoidsPanel::VoidsPanel(QFormLayout* form, QWidget* owner, std::string lamina, st
     for (QDoubleSpinBox* w : {rmin_, rmax_, static_cast<QDoubleSpinBox*>(depth_)})
         connect(w, qOverload<double>(&QDoubleSpinBox::valueChanged), this, redraw);
     connect(sigma_, qOverload<double>(&QDoubleSpinBox::valueChanged), this, [this] {
+        sigma_way_ = sigma_->stepped;
         if (sigma_->stepped) {
             pause_->start();
             return;
@@ -225,7 +248,7 @@ VoidsPanel::VoidsPanel(QFormLayout* form, QWidget* owner, std::string lamina, st
     sync();
 }
 
-VoidsPanel::~VoidsPanel() { stop(); }
+VoidsPanel::~VoidsPanel() = default;
 
 QWidget* VoidsPanel::widget(const std::string& name) const {
     if (name == "voids") return tick_;
@@ -260,15 +283,16 @@ const VoidsPanel::Entry* VoidsPanel::entry() const {
 
 bool VoidsPanel::on() const { return wanted_ || tick_->isChecked(); }
 
-void VoidsPanel::want(bool on) {
-    if (on == wanted_) return;
-    wanted_ = on;
+bool VoidsPanel::needed(Needs by) const { return (wanted_ & by) || tick_->isChecked(); }
+
+void VoidsPanel::want(bool on, Needs by) {
+    if (on == bool(wanted_ & by)) return;
+    wanted_ ^= by;
     if (on) try_again();
-    else if (!tick_->isChecked()) unpick();
+    else if (!this->on()) unpick();
     note();
 }
 
-// a search stopped, refused or failed before is made again
 void VoidsPanel::try_again() {
     refused_.clear();
     for (auto it = cache_.begin(); it != cache_.end();) it = it->second.error.empty() ? std::next(it) : cache_.erase(it);
@@ -280,18 +304,33 @@ void VoidsPanel::unpick() {
     show_picked();
 }
 
-bool VoidsPanel::searching() const { return proc_ != nullptr && !ahead_; }
+bool VoidsPanel::searching() const { return map_first_ || (search_ && !ahead_); }
 
 void VoidsPanel::set_output(std::shared_ptr<ex::OutputSet> o) {
     const bool same = out_ && o && out_->root == o->root;
     out_ = std::move(o);
     refused_.clear();
     if (!same) {
+        no_room_.clear();
         picked_.reset();
         show_picked();
     }
     sync();
-    if (on()) request();
+    map_first_ = false;
+    map_wait_->stop();
+    const std::string key = out_ ? key_of(*out_, sigma_now_) : std::string();
+    if (on() && out_ && !compared_ && ex::voids_applicable(out_.get()).empty() && !cache_.count(key)) {
+        if ((search_ && search_key_ == key) || !map_coming || !map_coming()) {
+            request();
+        } else {                                // (the map's own reads first: layer() follows it)
+            if (search_ && !search_queued_) stop();
+            map_first_ = true;
+            t0_ = now_s();
+            est_ = ex::search_time(out_->n, cells_of(*out_, sigma_now_));
+            tick_timer_->start();
+            map_wait_->start(kMapFirstMs);
+        }
+    }
     note();
     count_note();
 }
@@ -355,6 +394,7 @@ void VoidsPanel::sigma_commit() {
     refused_.clear();
     sigma_back_ = sigma_now_;
     sigma_now_ = v;
+    no_room_.clear();
     unpick();
     if (on()) request();
     note();
@@ -364,81 +404,21 @@ void VoidsPanel::sigma_commit() {
 
 std::function<bool(const std::string&, const std::string&)> heavy_ok_test_answer;
 
-// "This needs about 12 GB and 8.4 GB is free"
-static std::string needs_text(double need_gb, double free_gb) {
-    const std::string need = gb::memory(need_gb * gb::kMemory);
-    return "This needs " + (need[0] == '<' ? "" : std::string("about ")) + need + " and " + gb::memory(free_gb * gb::kMemory) + " is free";
-}
-
 bool heavy_ok(QWidget* owner, const std::string& title, std::optional<double> need_gb,
               const std::function<bool(const std::string&, const std::string&)>& confirm) {
-    constexpr double kHeadroomGb = memory_budget::kHeadroom / gb::kMemory;
-    const machine::Processes procs = machine::dtfe_processes();
-    if (procs.runs.empty()) return true;
-    const std::optional<double> free = machine::memory_status().free_gb;
-    if (need_gb && free && *need_gb <= *free - kHeadroomGb) return true;
-    const std::string name = procs.runs.front().name;
-    const std::string text =
-        need_gb && free ? name + " is running. " + needs_text(*need_gb, *free) + "; the run may be killed. Start anyway?"
-                        : name + " is running and may be killed if memory runs out. Start anyway?";
-    if (heavy_ok_test_answer) return heavy_ok_test_answer(title, text);
-    if (confirm) return confirm(title, text);
-    return QMessageBox::question(owner, qs(title), qs(text)) == QMessageBox::Yes;
+    const MemoryNow now = memory_now_with_runs();
+    return now.run.empty() || memory_question(owner, title, need_gb, now, confirm).empty();
 }
 
-std::string memory_refused(QWidget* owner, const std::string& title, std::optional<double> need_gb,
-                           const std::function<bool()>& kept,
-                           const std::function<bool(const std::string&, const std::string&)>& confirm) {
-    const bool beside = !machine::dtfe_processes().runs.empty();
-    const std::optional<double> free = machine::memory_status().free_gb;
-    const bool fits = need_gb && free && *need_gb <= *free - (beside ? memory_budget::kHeadroom / gb::kMemory : 0.0);
-    if (!fits && kept && kept()) return "";
-    if (beside)
-        return heavy_ok(owner, title, need_gb, confirm) ? "" : "not started beside the run: tick again to start";
-    if (fits || !need_gb || !free) return "";
-    const std::string text = needs_text(*need_gb, *free) + ". Start anyway?";
-    const bool ok = heavy_ok_test_answer ? heavy_ok_test_answer(title, text)
-                    : confirm            ? confirm(title, text)
-                                         : QMessageBox::question(owner, qs(title), qs(text)) == QMessageBox::Yes;
-    return ok ? "" : "not started, memory is short: tick again to start";
+bool ahead_lags(double whole_s, double since_s) {
+    // (on a lower priority with four threads at most: about twice as long, less where there are no more cores)
+    const double takes = (std::thread::hardware_concurrency() > 4 ? 2.0 : 1.5) * whole_s;
+    return whole_s >= kRestartAheadS && takes - since_s > whole_s;
 }
 
-bool search_kept(const std::string& lamina, const QStringList& args, const QProcessEnvironment& env) {
-    QProcess p;
-    p.setProcessEnvironment(env);
-    p.start(qs(lamina), args + QStringList{"--status"});
-    return p.waitForFinished(10000) && p.readAllStandardOutput().contains("\"cached\"");
-}
-
-std::string not_started(const QProcess& p) { return "the search did not start: " + ss(p.errorString()); }
-
-std::string last_line(std::string s) {
-    while (!s.empty() && (s.back() == '\n' || s.back() == '\r' || s.back() == ' ')) s.pop_back();
-    const size_t k = s.rfind('\n');
-    return k == std::string::npos ? s : s.substr(k + 1);
-}
-
-std::string search_error(const std::string& command, const std::string& err, int code) {
-    const std::string e = last_line(err), who = "lamina " + command + ": ";
-    if (e.empty()) return "the search failed (code " + std::to_string(code) + ")";
-    return e.rfind(who, 0) == 0 ? e.substr(who.size()) : e;
-}
-
-bool ahead_room(std::optional<double> need_gb) {
-    constexpr double kHeadroomGb = memory_budget::kHeadroom / gb::kMemory;
-    if (!machine::dtfe_processes().runs.empty()) return false;       // (never beside a DTFE run)
-    const std::optional<double> free = machine::memory_status().free_gb;
-    return need_gb && free && *need_gb <= *free - kHeadroomGb;
-}
-
-void nice_child(QProcess* p) {
-#ifdef Q_OS_UNIX
-    p->setChildProcessModifier([] {
-        if (::nice(10) == -1) {}      // (stays at the priority it had)
-    });
-#else
-    (void)p;
-#endif
+std::string preset_words(std::string row) {
+    if (const size_t at = row.find(": tick"); at != std::string::npos) row = row.substr(0, at) + ": choose the preset again";
+    return row;
 }
 
 void VoidsPanel::request() {
@@ -446,45 +426,50 @@ void VoidsPanel::request() {
     request_for(out_, false);
 }
 
+double VoidsPanel::cells_of(const ex::OutputSet& o, double sigma) const {
+    return (sigma > 0 ? sigma : ex::standard_sigma(o)) / (o.length()[0] / double(o.n));
+}
+
 void VoidsPanel::request_for(std::shared_ptr<const ex::OutputSet> op, bool queued) {
     if (!op || !on() || !ex::voids_applicable(op.get()).empty()) return;
     const ex::OutputSet& o = *op;
-    const std::string key = key_of(o, sigma_now_);
-    if (proc_ && ahead_) {              // a search ahead running: now asked for, or in the way of the one asked
-        // early in a long one, started again at the normal priority: a search ahead runs niced at the utility QoS,
-        // which the app cannot raise back, so the one now waited for would stay throttled (on a busy machine 1.5-3x)
-        const double whole = est_ ? est_->seconds : 2 * kRestartAheadS;
-        const bool early = whole >= kRestartAheadS && now_s() - t0_ < 0.5 * whole;
-        if (proc_key_ == key && !early) {
+    const double sigma = sigma_now_;
+    const std::string key = key_of(o, sigma);
+    if (cache_.count(key)) return;
+    if (search_ && ahead_) {            // a search ahead running: now asked for, or in the way of the one asked
+        // (a long one started again at the normal priority where that ends sooner: on macOS its class cannot be raised)
+        if (search_key_ == key && !ahead_lags(est_ ? est_->seconds : 2 * kRestartAheadS, now_s() - t0_)) {
             ahead_ = false;
-            proc_queued_ = queued;
+            search_queued_ = queued;
             tick_timer_->start();
+            if (asked) asked();
             note();
             return;
         }
         stop();
     }
-    if (cache_.count(key) || (proc_ && proc_key_ == key)) return;
-    if (proc_) {
+    if (search_ && search_key_ == key) return;
+    if (search_) {
         if (queued) {                   // a grid panel's: after the search running
             for (const auto& w : queue_)
                 if (key_of(*w, sigma_now_) == key) return;
             queue_.push_back(op);
             return;
         }
-        if (proc_queued_ && proc_out_) queue_.insert(queue_.begin(), proc_out_);   // a grid panel's search stopped for
-                                                                                   // the map's: it comes back
+        if (search_queued_ && search_out_) queue_.insert(queue_.begin(), search_out_);   // a grid panel's search stopped
+                                                                                         // for the map's: it comes back
     }
-    const double cell = o.length()[0] / double(o.n);
-    const double cells = (sigma_now_ > 0 ? sigma_now_ : ex::standard_sigma(o)) / cell;
-    if (sigma_now_ > 0 && !queued) {
+    const double cells = cells_of(o, sigma);
+    if (sigma > 0 && !queued) {
         const auto t = ex::search_time(o.n, cells);
         const bool many = double(o.n) / cells > kManySmall;
         if (t ? t->seconds > kSearchAskS : many) {
-            const std::string b = fmt("Finding the voids at %.3g Mpc ", sigma_now_) + (t ? "takes " + times::about(*t) : "") +
+            const std::string b = fmt("Finding the voids at %.3g Mpc ", sigma) + (t ? "takes " + times::about(*t) : "") +
                                   (t && many ? " and " : "") + (many ? "gives thousands of small ones" : "") + ". Start?";
+            asking_ = true;
             const bool ok = confirm ? confirm(b)
                                     : QMessageBox::question(owner_, "Find the voids", qs(b)) == QMessageBox::Yes;
+            asking_ = false;
             if (!ok) {          // declined: the box and the committed smoothing back to the value before
                 const double back = std::fabs(sigma_back_ - sigma_now_) > 1e-9 ? sigma_back_ : 0.0;
                 const std::string r = fmt("Smoothing back to %.3g Mpc", back > 0 ? back : sigma_->production);
@@ -501,93 +486,108 @@ void VoidsPanel::request_for(std::shared_ptr<const ex::OutputSet> op, bool queue
         }
     }
     stop();
-    const ex::FieldFile* f = o.file("density");
-    if (!f) return;
-    const std::string why =
-        memory_refused(owner_, "Find the voids", ex::void_build_gb(o.n, cells),
-                       [&] { return search_kept(lamina_, search_args(o), search_env(o)); }, confirm_heavy);
-    if (!why.empty()) {
-        cache_[key] = Entry{nullptr, why};
-        for (const auto& w : queue_)    // the grid's panels waiting: not asked one by one
-            cache_[key_of(*w, sigma_now_)] = Entry{nullptr, why};
-        queue_.clear();
-        note();
-        return;
-    }
-    start_search(op, key, queued, cells);
+    if (!o.file("density")) return;
+    start_search(op, key, queued, sigma);
 }
 
-QStringList VoidsPanel::search_args(const ex::OutputSet& o) const {
-    QStringList args = {"voids", qs(o.file("density")->path), "--json"};
-    if (sigma_now_ > 0) args << "--smooth-mpc" << QString::number(sigma_now_, 'g', 17);
-    return args << "--cache-dir" << qs(cache_dir_);
-}
-
-QProcessEnvironment VoidsPanel::search_env(const ex::OutputSet& o) const {
+void VoidsPanel::start_search(std::shared_ptr<const ex::OutputSet> op, const std::string& key, bool queued, double sigma,
+                              bool agreed) {
+    const ex::OutputSet& o = *op;
+    const double cells = cells_of(o, sigma);
+    auto s = std::make_shared<OverlaySearch>();
+    s->command = "voids";
+    s->argv = {lamina_, "voids", o.file("density")->path, "--json"};
+    if (sigma > 0) s->argv.insert(s->argv.end(), {"--smooth-mpc", ss(QString::number(sigma, 'g', 17))});
+    s->argv.insert(s->argv.end(), {"--cache-dir", cache_dir_});
     QProcessEnvironment env = QProcessEnvironment::systemEnvironment();
     env.remove("LAMINA_SMOOTH_MPC");          // the smoothing is the --smooth-mpc, never the shell's
     env.remove("CLICOLOR_FORCE");
     if (!o.sim.empty()) env.insert("LAMINA_SIM", qs(o.sim));
     env.insert("LAMINA_DATA_ROOT", qs(std::filesystem::path(o.dir).parent_path().parent_path().generic_string()));
-    return env;
-}
-
-void VoidsPanel::start_search(std::shared_ptr<const ex::OutputSet> op, const std::string& key, bool queued,
-                              double cells) {
-    const ex::OutputSet& o = *op;
-    proc_ = new QProcess(this);
-    if (ahead_) nice_child(proc_);
-    QProcessEnvironment env = search_env(o);
-    if (ahead_) env.insert("LAMINA_BACKGROUND", "1");   // (macOS: the utility QoS class, util.h)
-    proc_->setProcessEnvironment(env);
-    proc_key_ = key;
-    proc_out_ = op;
-    proc_queued_ = queued;
-    t0_ = now_s();
-    est_ = ex::search_time(o.n, cells);
-    QProcess* p = proc_;
-    connect(p, &QProcess::finished, this, [this, p](int code, QProcess::ExitStatus) {
-        if (p == proc_) done(code);
-        else p->deleteLater();
-    });
-    connect(p, &QProcess::errorOccurred, this, [this, p](QProcess::ProcessError err) {
-        if (err != QProcess::FailedToStart || p != proc_) return;
-        cache_[proc_key_] = Entry{nullptr, not_started(*p)};
-        proc_ = nullptr;
-        ahead_ = false;
-        p->deleteLater();
-        tick_timer_->stop();
-        note();
-    });
-    p->start(qs(lamina_), search_args(o));
-    if (ahead_) return;                       // (said once it is asked for)
-    tick_timer_->start();
-    note();
+    if (ahead_) env.insert("LAMINA_BACKGROUND", "1");         // (a few threads on a lower priority, util.h)
+    for (const QString& e : env.toStringList()) s->env.push_back(ss(e));
+    s->need_gb = ex::void_build_gb(o.n, cells);
+    s->ahead = ahead_;
+    s->agreed = agreed;
+    auto e = std::make_shared<Entry>();
+    s->read = [e, op](const std::string& line) {              // (on the search's thread)
+        try {
+            const auto c = std::make_shared<ex::VoidCatalogue>(ex::read_catalogue(lamina::parse_json(line).as_object()));
+            ex::presets::add_largest(*c);
+            e->cat = c;
+        } catch (const std::exception&) {
+            throw std::runtime_error(ex::kUnreadable);
+        }
+        e->bytes = 2.0 * double(line.size());
+        const std::string why = ex::frame_mismatch(*e->cat, *op);
+        if (!why.empty()) throw std::runtime_error(why);
+    };
+    search_ = s;
+    search_key_ = key;
+    search_out_ = op;
+    search_sigma_ = sigma;
+    search_queued_ = queued;
+    found_ = e;
+    if (!agreed) {
+        t0_ = now_s();
+        est_ = ex::search_time(o.n, cells);
+    }
+    if (!ahead_) {
+        if (t0_ - last_asked_ < kHurryS) s->rest_ms = kHurryMs;
+        last_asked_ = now_s();
+        if (asked) asked();
+        tick_timer_->start();
+    }
+    searcher_->start(std::move(s));
+    if (!ahead_) note();                      // (one ahead is said once it is asked for)
 }
 
 // Luuk's choice of 16 Dec (item 4): the shown output's catalogue at the committed smoothing found while the voids are
-// not ticked, on a lower priority, so that ticking them draws at once (lamina voids keeps it on disk too). Only when
-// nothing else searches, no DTFE run is going, it fits the free memory with room to spare and is not a long search.
-bool VoidsPanel::ahead() {
-    if (proc_ || !out_ || compared_ || tick_->isChecked() || !ex::voids_applicable(out_.get()).empty() ||
-        std::getenv("LAMINA_NO_OVERLAYS_AHEAD"))
-        return false;
-    const ex::OutputSet& o = *out_;
-    const ex::FieldFile* f = o.file("density");
-    const std::string key = key_of(o, sigma_now_);
-    if (!f || cache_.count(key) || ahead_failed_.count(key)) return false;
-    const double cell = o.length()[0] / double(o.n);
-    const double cells = (sigma_now_ > 0 ? sigma_now_ : sigma_->production) / cell;
-    const auto t = ex::search_time(o.n, cells);
-    if (t ? t->seconds > kSearchAskS : o.n > 1024 || double(o.n) / cells > kManySmall) return false;
-    if (!ahead_room(ex::void_build_gb(o.n, cells))) return false;
-    ahead_ = true;
-    start_search(out_, key, false, cells);
-    return true;
+// not ticked, so that ticking them draws at once (lamina voids keeps it on disk too); while they are ticked, that of the
+// next smoothing the way it was last stepped (a short search only) and of the output the next step of the Redshift menu
+// shows. On a lower priority, only when nothing else searches, no DTFE run is going, it fits the free memory with room to
+// spare and is not a long search.
+bool VoidsPanel::ahead(std::shared_ptr<const ex::OutputSet> next) {
+    if (compared_ || asking_ || std::getenv("LAMINA_NO_OVERLAYS_AHEAD")) return false;
+    struct Want {
+        std::shared_ptr<const ex::OutputSet> o;
+        double sigma;
+        std::string key;
+    };
+    std::vector<Want> wanted;
+    const auto add = [&](std::shared_ptr<const ex::OutputSet> o, double sigma, bool step) {
+        if (!o || !ex::voids_applicable(o.get()).empty() || !o->file("density")) return;
+        const double cells = cells_of(*o, sigma);
+        const bool many = double(o->n) / cells > kManySmall;
+        auto t = ex::search_time(o->n, cells);
+        if (step && !t) t = ex::search_time(o->n, 8);        // (times are kept for each whole number of cells below 8)
+        if (step ? many || (t ? t->seconds > kStepAheadS : o->n > kStepAheadCells) : t ? t->seconds > kSearchAskS : o->n > 1024 || many) return;
+        std::string key = key_of(*o, sigma);
+        wanted.push_back({std::move(o), sigma, std::move(key)});
+    };
+    if (!tick_->isChecked()) {
+        add(out_, sigma_now_, false);
+    } else {
+        if (const double s = sigma_way_ ? sigma_->shown(sigma_->step_from(sigma_now_, sigma_way_)) : sigma_now_; s != sigma_now_)
+            add(out_, s, true);
+        add(std::move(next), sigma_now_, false);
+    }
+    if (search_) {
+        if (!ahead_ || std::any_of(wanted.begin(), wanted.end(), [&](const Want& w) { return w.key == search_key_; })) return ahead_;
+        stop();                               // (one ahead that is not likely any more)
+    }
+    for (const Want& w : wanted) {
+        if (cache_.count(w.key) || no_room_.count(w.key)) continue;
+        if (const auto it = ahead_not_.find(w.key); it != ahead_not_.end() && now_s() < it->second) continue;
+        ahead_ = true;
+        start_search(w.o, w.key, false, w.sigma);
+        return true;
+    }
+    return false;
 }
 
 void VoidsPanel::next() {
-    while (!proc_ && !queue_.empty() && tick_->isChecked()) {
+    while (!search_ && !queue_.empty() && tick_->isChecked()) {
         auto o = queue_.front();
         queue_.erase(queue_.begin());
         if (!cache_.count(key_of(*o, sigma_now_))) request_for(o, true);
@@ -602,61 +602,106 @@ std::shared_ptr<const ex::VoidSet> VoidsPanel::panel_set(std::shared_ptr<const e
         return nullptr;
     }
     if (!it->second.cat) return nullptr;
+    it->second.used = ++uses_;
     const ex::VoidCatalogue& c = *it->second.cat;
-    return std::make_shared<const ex::VoidSet>(ex::void_set(c, rows(c), ellipsoids() ? "ellipsoid" : "sphere", dashed()));
+    return std::make_shared<const ex::VoidSet>(ex::void_set(c, rows(c), drawn_as(), dashed()));
 }
 
 void VoidsPanel::stop_search() {
-    const bool mine = proc_ && out_ && proc_key_ == key_of(*out_, sigma_now_);
+    const bool mine = map_first_ || (search_ && out_ && search_key_ == key_of(*out_, sigma_now_));
     queue_.clear();
     stop();
     if (mine) refused_ = "Stopped for the job: tick Voids again to find them";
     note();
 }
 
-void VoidsPanel::stop() {
-    ahead_ = false;
-    if (!proc_) return;
-    QProcess* p = proc_;
-    proc_ = nullptr;
-    proc_key_.clear();
-    proc_out_.reset();
-    tick_timer_->stop();
-    p->disconnect(this);
-    p->kill();
-    p->waitForFinished(2000);
-    p->deleteLater();
+void VoidsPanel::stop_ahead(bool memory) {
+    if (!search_ || !ahead_) return;
+    if (memory) ahead_not_[search_key_] = now_s() + kNoRoomS;
+    stop();
 }
 
-void VoidsPanel::done(int code) {
-    const bool quiet = ahead_;                // a search ahead: kept, said nowhere
+void VoidsPanel::stop() {
     ahead_ = false;
-    QProcess* p = proc_;
-    const std::string key = proc_key_;
-    auto o = proc_out_;
-    proc_ = nullptr;
-    proc_key_.clear();
-    proc_out_.reset();
+    map_first_ = false;
+    map_wait_->stop();
     tick_timer_->stop();
-    const std::string out = p->readAllStandardOutput().toStdString(), err = p->readAllStandardError().toStdString();
-    p->deleteLater();
-    try {
-        if (code != 0 || last_line(out).empty()) throw std::runtime_error(search_error("voids", err, code));
-        std::shared_ptr<ex::VoidCatalogue> cat;
-        try {
-            cat = std::make_shared<ex::VoidCatalogue>(ex::read_catalogue(lamina::parse_json(last_line(out)).as_object()));
-        } catch (const std::exception&) {
-            throw std::runtime_error(ex::kUnreadable);
+    if (!search_) return;
+    search_->stop = true;                     // (its thread ends the program and waits until its memory is given back)
+    search_.reset();
+    search_key_.clear();
+    search_out_.reset();
+    found_.reset();
+}
+
+// a catalogue or an error found; the catalogues over the limit go, the one shown longest ago first
+void VoidsPanel::keep(const std::string& key, Entry e) {
+    e.used = ++uses_;
+    cache_[key] = std::move(e);
+    const std::string shown = out_ ? key_of(*out_, sigma_now_) : std::string();
+    double all = 0;
+    for (const auto& [k, v] : cache_) all += v.bytes;
+    while (all > kKeptSearchBytes) {
+        auto old = cache_.end();
+        for (auto it = cache_.begin(); it != cache_.end(); ++it)
+            if (it->second.cat && it->first != shown && it->first != key && (old == cache_.end() || it->second.used < old->second.used)) old = it;
+        if (old == cache_.end()) break;
+        all -= old->second.bytes;
+        no_room_.insert(old->first);              // (else two found ahead could push each other out for ever)
+        cache_.erase(old);
+    }
+}
+
+int64_t VoidsPanel::let_go() {
+    const std::string shown = out_ ? key_of(*out_, sigma_now_) : std::string();
+    double freed = 0;
+    std::vector<std::shared_ptr<const void>> gone;
+    for (auto it = cache_.begin(); it != cache_.end();) {
+        if (!it->second.cat || it->first == shown) {
+            ++it;
+            continue;
         }
-        if (o) {
-            const std::string why = ex::frame_mismatch(*cat, *o);
-            if (!why.empty()) throw std::runtime_error(why);
+        freed += it->second.bytes;
+        gone.push_back(it->second.cat);
+        it = cache_.erase(it);
+    }
+    free_later(gone);
+    return int64_t(freed);
+}
+
+void VoidsPanel::ended(const std::shared_ptr<OverlaySearch>& s) {
+    if (s != search_) return;
+    const std::string key = search_key_;
+    const auto o = search_out_;
+    if (!ahead_ && s->end == OverlaySearch::End::no_room) {      // asked for since: the person may be asked
+        start_search(o, key, search_queued_, search_sigma_);
+        return;
+    }
+    if (s->end == OverlaySearch::End::memory_short) {
+        const std::string why = memory_question(owner_, "Find the voids", s->need_gb, s->memory, confirm_heavy);
+        if (s != search_) return;             // (something else was asked for meanwhile)
+        if (why.empty()) {
+            start_search(o, key, search_queued_, search_sigma_, true);
+            return;
         }
-        cache_[key] = Entry{cat, ""};
+        keep(key, Entry{nullptr, why});
+        for (const auto& w : queue_) keep(key_of(*w, sigma_now_), Entry{nullptr, why});    // the grid's panels waiting: not
+        queue_.clear();                                                                     // asked one by one
+        stop();
+        note();
+        if (changed) changed();
+        return;
+    }
+    const bool quiet = ahead_;                // a search ahead: kept, said nowhere
+    const auto found = found_;
+    stop();
+    if (s->end == OverlaySearch::End::read) {
+        keep(key, *found);
         if (key.size() > 9 && key.substr(key.size() - 9) == "|0.000000") sync();     // production: now known in Mpc
-    } catch (const std::exception& e) {
-        if (quiet) cache_.erase(key), ahead_failed_.insert(key);        // (asked for later: tried again, and said then)
-        else cache_[key] = Entry{nullptr, e.what()};
+    } else if (!quiet) {
+        keep(key, Entry{nullptr, s->error});
+    } else {                                  // (asked for later: tried again, and said then)
+        ahead_not_[key] = s->end == OverlaySearch::End::no_room ? now_s() + kNoRoomS : std::numeric_limits<double>::infinity();
     }
     note();
     count_note();
@@ -667,7 +712,7 @@ void VoidsPanel::done(int code) {
 }
 
 std::vector<int64_t> VoidsPanel::rows(const ex::VoidCatalogue& c) const {
-    std::vector<int64_t> r = ex::void_rows(c, ellipsoids() ? "_r_ell" : "_r_v", rmin_->value(), rmax_->value());
+    std::vector<int64_t> r = ex::void_rows(c, ellipsoids() ? "_r_ell" : largest() ? "largest" : "_r_v", rmin_->value(), rmax_->value());
     const double depth = depth_->value();
     if (depth < 0) {        // choice 28: only voids at least this deep
         std::vector<int64_t> keep;
@@ -679,14 +724,16 @@ std::vector<int64_t> VoidsPanel::rows(const ex::VoidCatalogue& c) const {
 }
 
 std::optional<VoidLayer> VoidsPanel::layer(const SliceGeom& g) {
+    if (map_first_) map_wait_->start(0);       // the output's map is drawn: its search now
     geom_ = g;
     shown_ = ex::Overlay{};
     shown_w_ = int64_t(std::max(g.n0, g.n1));
     const Entry* e = entry();
+    if (e) cache_[key_of(*out_, sigma_now_)].used = ++uses_;
     std::optional<VoidLayer> out;
-    if (e && e->cat && !g.compared) {
+    if (e && e->cat && !g.compared && !hidden_) {
         const ex::VoidCatalogue& c = *e->cat;
-        const ex::VoidSet v = ex::void_set(c, rows(c), ellipsoids() ? "ellipsoid" : "sphere", dashed());
+        const ex::VoidSet v = ex::void_set(c, rows(c), drawn_as(), dashed());
         shown_ = ex::void_overlay(&v, g.axis, g.position, g.rest, g.lo, g.hi, g.n0, g.n1, g.half, v.periodic);
         VoidLayer L;
         for (const auto& k : shown_.circles) L.outlines.push_back({k.x, k.y, k.rx, k.ry, 0.0, false});
@@ -698,7 +745,7 @@ std::optional<VoidLayer> VoidsPanel::layer(const SliceGeom& g) {
             for (const auto& k : x->regions) L.regions.push_back({k.x, k.y, k.rx, k.ry, 0.0, false});
             for (const auto& m : x->points) L.points.push_back({m.x, m.y, m.own});
         }
-        out = std::move(L);
+        if (tick_->isChecked()) out = std::move(L);              // (else a preset's: a click finds them, none is drawn)
     }
     note();
     return out;
@@ -721,17 +768,17 @@ std::string VoidsPanel::hover_text(double x, double y) const {
 
 bool VoidsPanel::click(double x, double y) {
     const Entry* e = entry();
-    if (!e || !e->cat) return false;
+    if (!e || !e->cat || hidden_) return false;
     auto k = pick(x, y);
     if (k) pick_row(*k);
-    else if (picked_) unpick();
+    else if (picked_ && !(wanted_ & map)) unpick();              // (a map about one void keeps it)
     return k.has_value();
 }
 
 std::string VoidsPanel::line() const {
     const auto row = picked_row();
     const Entry* e = row ? entry() : nullptr;
-    return e && e->cat ? ex::void_line(*e->cat, *row, ellipsoids(), dashed()) : "";
+    return e && e->cat ? ex::void_line(*e->cat, *row, drawn_as(), dashed()) : "";
 }
 
 std::optional<std::array<double, 3>> VoidsPanel::picked_centre() const {
@@ -792,9 +839,9 @@ std::vector<int64_t> VoidsPanel::shown_rows() const {
     return e && e->cat ? rows(*e->cat) : std::vector<int64_t>{};
 }
 
-bool VoidsPanel::ellipsoids() const {
+std::string VoidsPanel::drawn_as() const {
     const QString s = shape_->currentData().toString();
-    return s != "sphere" && s != "radii";
+    return s == "largest" ? "largest" : s == "sphere" || s == "radii" ? "sphere" : "ellipsoid";
 }
 
 bool VoidsPanel::dashed() const {
@@ -825,14 +872,19 @@ std::string VoidsPanel::info(int64_t row, bool short_text) const {
     return ex::void_info(*e->cat, row, short_text);
 }
 
+const std::vector<bool>& VoidsPanel::sample(const ex::VoidCatalogue& c) const {
+    return ellipsoids() ? c.shown_ell : largest() ? c.shown_largest : c.shown;
+}
+
 void VoidsPanel::count_note() {
     const Entry* e = entry();
+    shape_->setItemText(shape_->findData("largest"), qs(e && e->cat && e->cat->early ? kLargestEarly : kLargest));
     if (!e || !e->cat) {
         count_->clear();
         return;
     }
     const ex::VoidCatalogue& c = *e->cat;
-    const auto& base = ellipsoids() ? c.shown_ell : c.shown;
+    const auto& base = sample(c);
     int64_t n = 0;
     for (bool b : base) n += b;
     const int64_t kept = int64_t(rows(c).size());
@@ -847,16 +899,20 @@ std::string VoidsPanel::state_text() const {
     if (!e) return refused_.empty() ? "finding the voids…" : refused_;
     if (!e->cat) return "no voids: " + e->error;
     if (!rows(*e->cat).empty()) return "";
-    const auto& base = ellipsoids() ? e->cat->shown_ell : e->cat->shown;
+    const auto& base = sample(*e->cat);
     return std::find(base.begin(), base.end(), true) == base.end() ? "no voids at this smoothing"
                                                                    : "no voids of this size and depth";
+}
+
+std::string VoidsPanel::search_text() const {
+    return searching() ? fmt("Finding the voids: %.0f s ", now_s() - t0_) + (est_ ? "of " + times::about(*est_) : "so far") : "";
 }
 
 void VoidsPanel::note() {
     std::string t;
     if (tick_->isChecked() && out_ && why_not().empty()) {
-        if (proc_) {
-            t = fmt("Finding the voids: %.0f s ", now_s() - t0_) + (est_ ? "of " + times::about(*est_) : "so far");
+        if (searching()) {
+            t = search_text();
         } else if (const Entry* e = entry()) {
             if (!e->cat) t = "No voids: " + e->error;
             else {
@@ -890,6 +946,7 @@ json::object VoidsPanel::dump() const {
     d["ticked"] = tick_->isChecked();
     d["enabled"] = tick_->isEnabled();
     d["tip"] = ss(tick_->toolTip());
+    d["shape"] = ss(shape_->currentText());
     d["sigma_text"] = ss(sigma_->text());
     d["depth_text"] = ss(depth_->text());
     d["searching"] = searching();
@@ -926,7 +983,7 @@ json::object VoidsPanel::dump() const {
 namespace lamina::app {
 
 bool VoidsPanel::outlines_shown() const {
-    return !(shown_.circles.empty() && shown_.ellipses.empty() && shown_.dashed.empty() && shown_.marks.empty());
+    return tick_->isChecked() && !(shown_.circles.empty() && shown_.ellipses.empty() && shown_.dashed.empty() && shown_.marks.empty());
 }
 
 // tools/void_outlines.write_csv with explore_voids._void_csv_columns: one row per void drawn (the outlines and the
@@ -969,10 +1026,13 @@ std::string VoidsPanel::write_csv(const std::string& path) const {
             "^3 cells, sigma " + jnum(res.if_contains("sigma_mpc")) +
             " Mpc; centres = cell centres; R_v = first up-crossing of the mean, R_eff = (a b c)^(1/3) of the "
             "catalogue's resolved ellipsoid; ell_a/b/c = the semi-axes of the ellipsoid drawn, where the quadratic fit "
-            "around the minimum reaches half its depth (sqrt(|delta| / lambda)), r_ell = (a b c)^(1/3) of it\n";
+            "around the minimum reaches half its depth (sqrt(|delta| / lambda)), r_ell = (a b c)^(1/3) of it; r_v_raw08 = "
+            "where the mean of the unsmoothed density inside rises through a fifth of the cosmic mean\n";
     std::string cols = "void,x_mpc,y_mpc,z_mpc,r_v_mpc";
     for (const auto& [d, _a] : defs) cols += ",r_v_" + d + "_mpc";
-    cols += ",r_eff_mpc,delta,resolved,distinct,ell_a_mpc,ell_b_mpc,ell_c_mpc,r_ell_mpc\r\n";
+    cols += ",r_eff_mpc,delta,resolved,distinct,ell_a_mpc,ell_b_mpc,ell_c_mpc,r_ell_mpc,r_v_raw08_mpc\r\n";
+    const json::value* raw = res.if_contains("raw08_mpc");
+    const json::array* fifth = raw && raw->is_array() ? &raw->as_array() : nullptr;
     std::string body = head + cols;
     auto at = [](const std::vector<double>& v, int64_t k) {
         return k >= 0 && size_t(k) < v.size() ? v[size_t(k)] : std::numeric_limits<double>::quiet_NaN();
@@ -989,7 +1049,7 @@ std::string VoidsPanel::write_csv(const std::string& path) const {
         for (int j = 0; j < 3; j++)
             line += "," + num(size_t(k) < c.drawn.semi.size() ? c.drawn.semi[size_t(k)][size_t(j)]
                                                                : std::numeric_limits<double>::quiet_NaN());
-        line += "," + num(at(c.drawn.r, k)) + "\r\n";
+        line += "," + num(at(c.drawn.r, k)) + "," + (fifth && size_t(k) < fifth->size() ? jnum(&(*fifth)[size_t(k)]) : std::string()) + "\r\n";
         body += line;
     }
     const bool ok = std::fwrite(body.data(), 1, body.size(), f) == body.size();

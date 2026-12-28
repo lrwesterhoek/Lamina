@@ -27,7 +27,7 @@ from pathlib import Path
 import numpy as np
 
 from _app_golden import only_programs
-from _harness import REPO, Skip, check, setup, summary
+from _harness import REPO, Skip, check, gpu_env, setup, summary
 
 TMP = Path(setup("lamina_presets3d_", paths=("python", "tests"), mpl_agg=True))
 LAMINA = Path(os.environ.get("LAMINA_BIN") or REPO / "lamina")
@@ -44,7 +44,7 @@ NAMES = ["Caustic skeleton", "Walls, filaments, nodes", "Multi-stream web", "Voi
 CORNER = np.dtype([("x", "<f4", 3), ("n", "u1", 4), ("c", "u1", 4)])
 LINE = np.dtype([("a", "<f4", 3), ("b", "<f4", 3), ("ca", "u1", 4), ("cb", "u1", 4)])
 BALL = np.dtype([("x", "<f4", 3), ("r", "<f4"), ("c", "u1", 4)])
-_XVFB = []
+_trapz = getattr(np, "trapezoid", None) or np.trapz          # (numpy 1.26 has only trapz)
 
 
 # ------------------------------------------------------------------------------------------------- the box
@@ -225,10 +225,10 @@ def t_waves():
     assert (one | two).all() and area[off > 0.1].sum() < 0.02 * area.sum(), area[off > 0.1].sum() / area.sum()
     # the wall at the first crest is whole, folded onto itself along y as the matter is (its area with the folds)
     y = np.linspace(-BOX / 2, BOX / 2, 200001)
-    whole = BOX * np.trapezoid(np.abs(1 - B * np.cos(K * y)), y)
+    whole = BOX * _trapz(np.abs(1 - B * np.cos(K * y)), y)
     ends = np.arccos(b / a) / K                                # a cos(k x) = b there
     y = np.linspace(ends, BOX - ends, 200001)
-    part = BOX * np.trapezoid(np.abs(1 - A * np.cos(K * y)), y)
+    part = BOX * _trapz(np.abs(1 - A * np.cos(K * y)), y)
     assert abs(area[one].sum() / whole - 1) < 0.03, (area[one].sum(), whole)
     assert abs(area[two].sum() / part - 1) < 0.04, (area[two].sum(), part)
     l1 = s["Lambda1"]
@@ -257,6 +257,21 @@ def t_threads_and_missing():
     assert j["matched"] == 1.0 and np.array_equal(r["Triangles"], s["Triangles"]), j
     d = near((r["Corners"] - s["Corners"]) * BOX)
     assert np.percentile(np.abs(d), 99) < 0.5 * BOX / N, np.percentile(np.abs(d), 99)
+
+
+def t_corner():
+    """Grids that do not start at 0 (a run's own --box): the skeleton stays on the matter, wherever the window begins."""
+    from scipy.spatial import cKDTree
+    off, root = 10.0, TMP / "data_off" / "Off-Dark" / "snapdir_000" / "ps_output"
+    root.parent.mkdir(parents=True)
+    shutil.copy(ROOT.with_name("ps_output.a_den"), root.with_name("ps_output.a_den"))
+    shutil.copy(SIM / "snapdir_000" / "combined_000.hdf5", root.with_name("combined_000.hdf5"))
+    shutil.copy(SIM / "combined_ics.hdf5", root.parent.parent / "combined_ics.hdf5")
+    root.with_name("ps_output.gui.json").write_text(json.dumps({"estimator": "ps", "box_mpc": [off, off + BOX] * 3, "redshift": 0.0}))
+    one, two = shapes("skeleton")[1]["x"], shapes("skeleton", root=root, lo=[off] * 3, hi=[off + BOX] * 3)[1]["x"]
+    assert one.min() > -1e-3 and two.min() > -1e-3 and max(one.max(), two.max()) < BOX + 1e-3
+    far = cKDTree(np.mod(one.astype(float), BOX), boxsize=BOX * (1 + 1e-12)).query(np.mod(two.astype(float) + off, BOX))[0]
+    assert len(two) > 1000 and (far < 1e-3).mean() > 0.9, (len(one), len(two), (far < 1e-3).mean(), np.percentile(far, [50, 90, 99]))     # (else cut at a face)
 
 
 def t_swallowtail():
@@ -511,23 +526,6 @@ def t_why_not():
 
 
 # ------------------------------------------------------------------------------------------------- the app
-def gpu_env():
-    """A window system the GPU can draw in: macOS offscreen (Metal), else an X display (Xvfb: Vulkan)."""
-    env = {"LC_ALL": "C.UTF-8"}
-    if sys.platform in ("darwin", "win32"):
-        return dict(env, QT_QPA_PLATFORM="offscreen")
-    if os.environ.get("DISPLAY"):
-        return dict(env, QT_QPA_PLATFORM="xcb")
-    if not shutil.which("Xvfb"):
-        return None
-    if not _XVFB:
-        disp = f":{90 + os.getpid() % 9}"
-        _XVFB.append((disp, subprocess.Popen(["Xvfb", disp, "-screen", "0", "1600x1000x24"],
-                                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)))
-        time.sleep(1.0)
-    return dict(env, DISPLAY=_XVFB[0][0], QT_QPA_PLATFORM="xcb")
-
-
 RUNNING = []                                # (the stand-in of t_beside_a_run: no other run of this computer counts)
 
 
@@ -550,8 +548,9 @@ def t_gpu():
            "cam": {"yaw": -35, "pitch": 25, "width": 360, "height": 300}, "fit": 0.92, "width": 360, "height": 300,
            "back": [0.1, 0.1, 0.12], "out": str(TMP / f"{p}.gpu"), "quick": quick} for p in IDS for quick in (False, True)]
     f.write_text(json.dumps({"scenes": rs}))
+    first = ""
     for backend in ("", "opengl"):
-        if backend and not sys.platform.startswith("linux"):
+        if backend and (not sys.platform.startswith("linux") or "OpenGL" in first):          # (that is what it was drawn with already)
             continue
         p = app(["--volume-check", f], dict(env, **({"LAMINA_RHI": backend} if backend else {})))
         if "no GPU" in p.stdout + p.stderr or "no RHI" in p.stdout + p.stderr:
@@ -562,9 +561,11 @@ def t_gpu():
             if backend:
                 continue                     # (no OpenGL here)
             raise Skip(str(j)[:200])
+        first = j["gpu"]
         assert len(j["scenes"]) == len(rs), len(j["scenes"])
         for s in j["scenes"]:
             assert "error" not in s and s["mean"] < 0.5 and s["over2"] < 0.02 and s["over24"] < 2e-3, (j["gpu"], s)
+            assert s["strips_same"], (j["gpu"], s)      # (drawn in shorter frames, and after one given up)
 
 
 def steps(*st, env=None, root=ROOT, home="none", dirs=()):
@@ -588,7 +589,7 @@ def t_menu():
         st += [{"set": {"view3d_preset": n}}, {"wait3d": 120000, "dump": True}]
     st += [{"press": "view3d_back"}, {"wait3d": 60000, "dump": True}]
     d = dumps(steps(*st, env={"LAMINA_RHI": "none"}))
-    assert d[0]["presets"] == ["The map's field"] + NAMES, d[0]["presets"]
+    assert d[0]["presets"][:9] == ["The map's field"] + NAMES, d[0]["presets"]               # (the later ones: tests of their own)
     assert d[0]["preset"] == "" and "built" not in d[0], d[0]
     for v, pid, name in zip(d[1:9], IDS, NAMES):
         assert v["preset"] == pid and v["built"]["id"] == pid and v["settled"] and name in v["title"], (pid, v)
@@ -601,6 +602,11 @@ def t_menu():
     assert np.abs(near(np.array(middle) - big[:3])).max() < 2.5 and 1.0 < half / big[3] < 2.0, (middle, half)
     last = d[9]
     assert last["preset"] == "" and not last["close"] and last["tf"] == d[0]["tf"], (last["tf"], d[0]["tf"])
+    # with Voids ticked: the void that it chose by itself is no longer chosen after it, one chosen before still is
+    one = [{"set": {"view3d_preset": "Inside one void"}}, {"wait3d": 120000, "dump": True}, {"press": "view3d_back"}, {"wait3d": 60000, "dump": True}]
+    d = steps({"set": {"voids": True, "view3d_toggle": True}}, {"wait3d": 60000, "dump": True}, *one, {"set": {"view3d_void": 1}}, *one, env={"LAMINA_RHI": "none"})
+    before, on, off, chosen, after = [x["void_chosen"]["line"].split("</b>")[0] for x in d if "outputs" in x]
+    assert before == off == "" and on == chosen == after != "", (before, on, off, chosen, after)
 
 
 def t_own_look_and_state():
@@ -665,8 +671,9 @@ def t_follows():
 
 
 def t_beside_the_map():
-    """What else acts while a preset is on: the Overlays page as it was, the field's keys off; a slider moved before a picture
-    has changed belongs to the picture there; a run the preset cannot show is searched for no voids."""
+    """What else acts while a preset is on: the Overlays page as it was, the field's keys off; a slider belongs to the picture that is
+    there: the field's until the preset's has come, and the field's again at once, for its volume was kept; a run the preset cannot
+    show is searched for no voids."""
     def pick(name, **more):
         return {"set": {"view3d_preset": name, **{f"view3d_{k}": v for k, v in more.items()}}}
     d = steps({"set": {"view3d_toggle": True}}, {"wait3d": 60000}, pick("Flow out of voids"), {"wait3d": 120000}, {"subtab": "Overlays"},
@@ -681,7 +688,9 @@ def t_beside_the_map():
     assert not over["can"]["previous_field"] and not over["can"]["next_field"], over["can"]
     (a, b), tf = back["view3d"]["volume"]["qrange"], back["view3d"]["tf"]
     assert abs(tf["lo"] - (a + 0.4 * (b - a))) < 1e-3 * (b - a) and tf["opacity"] > voids["view3d"]["tf"]["opacity"], (tf, a, b)
-    assert again["view3d"]["tf"] == tf and list(state["vol3d_ranges"].values())[0][0] == tf["lo"] and state["vol3d_opacity"] == 80, (again["view3d"]["tf"], tf)
+    now = again["view3d"]["tf"]
+    assert abs(now["lo"] - (a + 0.9 * (b - a))) < 1e-3 * (b - a) and now["opacity"] == tf["opacity"], (now, tf, a, b)
+    assert list(state["vol3d_ranges"].values())[0][0] == now["lo"] and state["vol3d_opacity"] == 80, (state["vol3d_ranges"], now)
     assert folds["view3d"]["built"]["id"] == "folds" and none["view3d"]["message"] == "Folds in voids: needs PS-DTFE's streams", none["view3d"]
     assert not none["voids"]["searching"] and none["voids"]["note"] == "", none["voids"]
     assert "smoothing" not in field["view3d"] and field["view3d"]["preset"] == "", field["view3d"]
@@ -785,19 +794,15 @@ def t_saved():
 def t_greyed():
     """A run without streams, classes, halos and initial conditions: what needs them is greyed, with the reason."""
     d = dumps(steps({"set": {"view3d_toggle": True}}, {"wait3d": 60000, "dump": True}, env={"LAMINA_RHI": "none"}, root=BARE))[0]
-    assert d["presets"] == ["The map's field", "Caustic skeleton (needs the snapshot)", "Walls, filaments, nodes (needs PS-DTFE's caustic classes)",
-                            "Multi-stream web (needs PS-DTFE's streams)", "Voids", "Folds in voids (needs PS-DTFE's streams)",
-                            "Halos (needs a group catalogue)", "Flow out of voids", "Inside one void"], d["presets"]
+    assert d["presets"][:9] == ["The map's field", "Caustic skeleton (needs the snapshot)", "Walls, filaments, nodes (needs PS-DTFE's caustic classes)",
+                                "Multi-stream web (needs PS-DTFE's streams)", "Voids", "Folds in voids (needs PS-DTFE's streams)",
+                                "Halos (needs a group catalogue)", "Flow out of voids", "Inside one void"], d["presets"]
 
 
 if __name__ == "__main__":
-    try:
-        for t in (t_waves, t_swallowtail, t_threads_and_missing, t_refused, t_wide_smoothing, t_voids, t_halos, t_flow, t_folds_and_classes, t_one_row,
-                  t_nothing_there, t_command, t_why_not, t_gpu, t_menu, t_own_look_and_state, t_follows, t_beside_the_map, t_ics_chosen, t_beside_a_run, t_saved, t_greyed):
-            if len(sys.argv) > 1 and t.__name__ not in sys.argv[1:]:
-                continue
-            check(t.__name__, t)
-    finally:
-        for _, p in _XVFB:
-            p.terminate()
+    for t in (t_waves, t_corner, t_swallowtail, t_threads_and_missing, t_refused, t_wide_smoothing, t_voids, t_halos, t_flow, t_folds_and_classes, t_one_row,
+              t_nothing_there, t_command, t_why_not, t_gpu, t_menu, t_own_look_and_state, t_follows, t_beside_the_map, t_ics_chosen, t_beside_a_run, t_saved, t_greyed):
+        if len(sys.argv) > 1 and t.__name__ not in sys.argv[1:]:
+            continue
+        check(t.__name__, t)
     raise SystemExit(summary())

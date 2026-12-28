@@ -798,11 +798,12 @@ def t_qt_whole_slice():
     for x in (key, button, whole):
         assert not x["map"]["zoomed"] and "shown" not in x["zoom"] and x["view"] == [0, 0, 1, 1], x["view"]
     assert seen["view"] != [0, 0, 1, 1], seen["view"]
-    # pressed while a deeper zoom is evaluated: that one ends
-    deeper = {"drag": [8, 8, 56, 56], "no_wait": True}
-    left = app({"set": SLICE}, {"drag": DRAG}, deeper, {"key": "Ctrl+Shift+O", "no_wait": True}, {"sleep": 4000}, {"dump": True})[-1]
-    assert not left["map"]["zoomed"] and "shown" not in left["zoom"] and not left["zoom"]["running"], left["zoom"]
-    assert left["zoom"]["state"] == "Cancelled" and left["line"]["steps"] == exact and left["line"]["at"] == 0, (left["zoom"], left["line"])
+    # pressed while a deeper zoom is evaluated, or still planned: that one ends
+    for until in (True, "plan"):
+        deeper = {"drag": [8, 8, 56, 56], "no_wait": until}
+        left = app({"set": SLICE}, {"drag": DRAG}, deeper, {"key": "Ctrl+Shift+O", "no_wait": True}, {"sleep": 4000}, {"dump": True})[-1]
+        assert not left["map"]["zoomed"] and "shown" not in left["zoom"] and not left["zoom"]["running"], left["zoom"]
+        assert left["zoom"]["state"] == "Cancelled" and left["line"]["steps"] == exact and left["line"]["at"] == 0, (left["zoom"], left["line"])
 
 
 def t_qt_remembered():
@@ -1208,6 +1209,25 @@ def t_qt_flow_zoom():
     return z["flow"]["key"].split("|")[5:7]
 
 
+def t_qt_light():
+    """Brightness from density in a zoom: its own density's, of the cells or at the points it was evaluated with."""
+    out = {}
+    for kind in ("exact", "point"):
+        b = TMP / f"light-{kind}"
+        b.mkdir(exist_ok=True)
+        whole, z = app({"set": {**SLICE, "field": "divergence", "light": True, f"zoom_kind_{kind}": True}, "dump": True}, {"drag": DRAG, "dump": True},
+                       {"save_bundle": {"dir": str(b)}})
+        s = z["zoom"]["shown"]
+        assert z["map"]["zoomed"] and s["exact"] == (kind == "exact") and z["light"] == whole["light"], (kind, z["light"], whole["light"])
+        rho = (plane(zoom(req("ps_output", a0=s["a0"], a1=s["a1"], res=64, fields=[["density", ""]]))[0], 0) if s["exact"] else
+               mplane(app({"set": {**SLICE, "zoom_kind_point": True}}, {"drag": DRAG, "dump": True})[0]["map"]))
+        t = np.clip((np.log10(np.maximum(rho, 1e-30)) - z["light"]["lo"]) / (z["light"]["hi"] - z["light"]["lo"]), 0, 1)
+        light = np.load(b / json.loads((b / "figure.json").read_text())["panels"][0]["light"])
+        out[kind] = np.abs(light - (0.3 + 0.7 * t ** 0.8).T).max()        # (explore_view.h kLightFloorSigned, kLightPower)
+        assert light.shape == (64, 64) and np.ptp(light) > 0.1 and out[kind] < 1e-6, (kind, light.shape, out[kind])
+    return ", ".join(f"{k}: off by {v:.1e} at most" for k, v in out.items())
+
+
 def t_qt_hires_zoom():
     """A rectangle dragged on a hi-res slice (Luuk, 17 Dec: it said 'already at its own resolution'): the same exact
     zoom as on the grid slice holding the plane, at least the hi-res slice's own side per side (96 here, the zoom
@@ -1267,6 +1287,7 @@ words.check("the Qt tab: the nested zoom evaluated by exact runs (the cells of l
 check("the nested zoom starts with the regions zoomed on the map, their values shown again; it comes back as left", t_qt_nested_from_map)
 check("the figure grid of an evaluated zoom's region: the same part in every panel, saved by the app and the script", t_qt_figure_grid)
 check("the Qt tab: a zoom's flow lines seeded over the zoomed region", t_qt_flow_zoom)
+check("the Qt tab: a zoom's colours as bright as its own density is high", t_qt_light)
 words.check("the Qt tab: a rectangle dragged on a hi-res slice is zoomed with exact cell averages, at least the slice's own "
       "side per side, on the grid slice holding it", t_qt_hires_zoom, windows=None)
 words.check("the Qt tab: a zoom window carried to another output: magnified from its grid when not evaluated, from memory "

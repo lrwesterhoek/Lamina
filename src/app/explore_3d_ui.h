@@ -22,8 +22,10 @@
 #include "../analysis/explore_voids.h"
 #include "../analysis/presets3d.h"
 #include "../analysis/volume3d.h"
+#include "explore_missing.h"
 #include "view3d_ui.h"
 
+class QImage;
 class QCheckBox;
 class QComboBox;
 class QDoubleSpinBox;
@@ -39,10 +41,11 @@ class QWidget;
 namespace lamina::app {
 
 class ExploreView;
+class VoidTables;
 
 // what the map shows, as the 3D view follows it
 struct Ctx3D {
-    std::shared_ptr<explore::OutputSet> out;
+    std::shared_ptr<const explore::OutputSet> out;
     std::string field, component, gradient = "stored", cmap = "viridis";
     bool log = false, symmetric = false, smooth3d = false, contours = false;
     double clip = 0.0, smooth_mpc = 0;
@@ -59,7 +62,7 @@ struct VoidSource3D {
     std::shared_ptr<const explore::VoidCatalogue> cat;
     std::string key;                                      // the catalogue's (output, smoothing)
     std::vector<int64_t> rows;
-    bool ellipsoids = true, dashed = false;
+    bool ellipsoids = true, largest = false, dashed = false;
     std::optional<int64_t> picked;
 };
 
@@ -73,7 +76,13 @@ public:
     std::function<void(bool)> want_voids;                 // a preset needs the void catalogue, ticked or not
     // the initial conditions chosen for this output ('' its own) and the folders to look for them
     std::function<std::pair<std::string, std::vector<std::string>>(const explore::OutputSet&)> ics;
+    std::function<VoidTables*()> tables;                  // the void tables some presets read
+    std::function<std::vector<std::shared_ptr<const explore::OutputSet>>()> outputs;       // all there are
+    std::function<void()> files_wanted;                   // a preset waits for them: files_known() when they are
+    std::function<MissingPresets::Shown()> missing_shown; // the button "Missing…": the output, and the queue
+    std::function<MissingPresets::Queue()> missing_queue;
     std::function<void(int64_t)> pick_void;               // inspect this row (the Overlays rows' inspector)
+    std::function<void(int64_t)> unpick_void;             // ... and no longer
     std::function<std::string(int64_t, bool)> void_text;  // void_info(row, short)
     std::function<void()> opening;                        // about to take the map's place (the figure grid leaves)
     std::function<std::string()> void_state;              // why there are no voids to choose from ('' where there are)
@@ -82,6 +91,9 @@ public:
     std::function<void()> map_back;                       // the map drawn again (the view left)
     std::function<void()> restyled;                       // another style or preset, a close-up begun or ended: other settings act on it
     std::function<void(const std::string&)> status;
+    std::function<std::vector<Ctx3D>()> near;             // the map's field, then what a step of the redshift and the other fields show
+    std::vector<int> preview_levels;                      // the coarse copies a volume is shown from until it is made ...
+    int64_t preview_from = 0;                             // ... where that reads this much from files
 
     bool shown() const { return shown_; }
     bool volume() const { return shown_ && volume_style(); }          // ... as a volume, not planes
@@ -92,10 +104,16 @@ public:
     std::optional<std::pair<Ctx3D, int>> drawn() const;
     std::vector<std::string> preset_drawn() const;        // its name, smoothing and void, for a file name; none: a field
     void show(bool on);
+    void look_ahead();                                    // the map or the volume has settled: what may be asked for next
+    int64_t let_go();                                     // memory is short, or a run starts: what is kept while hidden; bytes freed
     void follow();                                        // the map changed: the planes / volume follow
     void sync();                                          // another output: a 2D one leaves the view
+    void outputs_listed();                                // the outputs that outputs() gives are more than before
+    bool looking() const { return missing_->looking(); }
+    void files_known();                                   // ... the files beside its grids are looked for (files_wanted)
     void voids_changed();
     void voids_noted();                                   // void_state may have changed
+    void tables_stopped();                                // ... for a job: a preset may wait for one
     static std::string applicable(const explore::OutputSet* o);   // '' when the view can show it
     static const char* tip();                             // how the view is turned
 
@@ -106,8 +124,11 @@ public:
     QWidget* widget(const std::string& name) const;       // reset, style, persp, detail, opacity, lo, hi,
                                                           // vol_opacity, shade, void, close, back, axis_x.._z
     bool wait_settled(int ms = 60000);                    // tests: the request served and the picture settled
-    // the view to a PNG: the title, the picture at 'side' pixels on its longer side, the colour bar
-    void save_png(const std::string& path, int side = 0);
+    // the view as it is saved: the title, the picture at 'side' pixels on its longer side, the colour bar. What draws it (on
+    // any thread) is handed out now, with a close-up's contours once those are found (null: the view was left before)
+    std::function<QImage()> picture(int side = 0);
+    void with_picture(std::function<void(std::function<QImage()>)> to);
+    void save_png(const std::string& path, int side = 0);      // (tests)
     bool has_bar() const;                                 // a colour bar under the picture
     std::string save_title(bool html = false) const;      // a saved picture's own title: with the simulation and redshift
     View3D* view() const { return v3_; }
@@ -120,6 +141,16 @@ private:
     void preset_changed();
     void list_presets(const std::shared_ptr<const explore::OutputSet>& o);     // which of them this output can show
     void leave_preset();                                  // the map's field again (nothing asked for)
+    bool finds() const;                                   // the preset chosen finds its own window
+    // why the preset cannot be made of this output: presets3d.h's why_not, and what the run's other outputs lack
+    std::string why_not(const std::string& id, const std::shared_ptr<const explore::OutputSet>& o) const;
+    void find_run(const std::shared_ptr<const explore::OutputSet>& o);      // run_, and the later ones' menu
+    // the preset's void table: true when it is there (q's 'table'), else why not, or what is being done, is said
+    bool table_there(struct Request3D& q);
+    void forget_table();                                  // the one waited for
+    // the voids inside the one of this row (-1: the one with the most); null: being found, and the request comes again
+    const explore::presets::Inside* group_there(const std::string& table, const std::shared_ptr<const explore::OutputSet>& o,
+                                                const std::shared_ptr<const explore::VoidCatalogue>& cat, int64_t row);
     void own_look(bool keep);                             // the volume's settings outside the presets, kept or put back
     bool left_behind() const;
     bool ranged() const;                                  // a volume is there, and the range on the page is its own
@@ -130,6 +161,9 @@ private:
     bool under_way(const std::string& vkey) const;
     void start(std::shared_ptr<struct Request3D> q);
     void drop_request();
+    void clear();
+    void serve_now(std::shared_ptr<struct Result3D> r);
+    static void take_colours(Ctx3D& to, const Ctx3D& now);
     void say_nothing(const std::string& why, const struct Request3D& q);
     std::string void_words() const;
     bool closed_named() const;
@@ -150,15 +184,21 @@ private:
     void tf_whole();
     void apply_tf();
     void shells(std::vector<std::pair<double, QColor>>& marks);
+    void ask_shells();
+    void finish_shells();
+    std::vector<std::function<void()>> with_shells_;      // ... to do once the shells asked for are there
     void state_line();
     void say(std::string t);
     void title(const Ctx3D& c, const std::string& planes);
     std::string title_words(const Ctx3D& c, bool html, bool output) const;
     std::string how_much() const;                         // how much of the volume is seen, and how coarsely
-    void fill_list();
+    void fill_list(bool now = false);                     // the Void menu, where it is on screen ('now': also where it is not)
+    bool eventFilter(QObject* w, QEvent* e) override;
+    bool list_late_ = false;                              // ... it has changed since
     void build_voids();
     void select(int64_t row);
     void whole_box();
+    std::string window_of(int64_t row) const;             // 'inside': what the window around this void is made from
     void hover(double x, double y);
     std::pair<view3d::V3, view3d::V3> window(const explore::OutputSet& o) const;
     // the derivative a volume is made with ("": none can be) and why it is not the map's
@@ -171,19 +211,26 @@ private:
     QWidget* owner_;
     QPushButton *reset_ = nullptr, *default_ = nullptr, *close_btn_ = nullptr, *back_ = nullptr;
     QComboBox *preset_ = nullptr, *style_ = nullptr, *detail_ = nullptr, *void_ = nullptr;
+    MissingPresets* missing_ = nullptr;
     QCheckBox *persp_ = nullptr, *shade_ = nullptr;
     std::array<QCheckBox*, 3> axes_{};
     QSpinBox* plane_opacity_ = nullptr;
     QDoubleSpinBox* smoothing_ = nullptr;
+    QComboBox* cluster_ = nullptr;
+    QWidget* cluster_box_ = nullptr;
+    QComboBox* later_ = nullptr;
+    QWidget* later_box_ = nullptr;
     QWidget *smoothing_box_ = nullptr, *planes_box_ = nullptr, *volume_box_ = nullptr;
     QSlider *lo_ = nullptr, *hi_ = nullptr, *opacity_ = nullptr;
     QLineEdit *lo_box_ = nullptr, *hi_box_ = nullptr;     // the range's ends in the field's unit
     QString lo_said_, hi_said_;                           // ... as last written there: another text was typed
     QLabel *seen_ = nullptr, *opacity_text_ = nullptr, *state_ = nullptr, *gpu_ = nullptr;
     QLabel* detail_label_ = nullptr;
-    QTimer* ticker_ = nullptr;
+    QTimer *ticker_ = nullptr, *ahead_ = nullptr;
 
     bool shown_ = false, refit_ = false;
+    bool resumed_ = false;                                  // shown again: res_ is what was shown before, until asked anew
+    bool used_ = false;                                   // shown in this session
     std::shared_ptr<const explore::OutputSet> out_;       // the output the planes / index are of
     std::array<int64_t, 3> index_{0, 0, 0}, box_index_{0, 0, 0};
     struct Close {
@@ -192,26 +239,28 @@ private:
         double small = 0;                                  // its smallest radius (the drawn ellipsoid's c, else R_v)
         std::string key;                                   // the catalogue 'row' is of
         bool one = false;                                  // the window is the preset's own
+        std::string of;                                    // ... of this void table and place
     };
     std::optional<Close> close_;
+    std::optional<int64_t> chose_;                         // the void a preset chose by itself: none was before it
     struct Tf {
         std::string of;
         double lo = 0, hi = 1;
     };
     std::optional<Tf> tf_;
+    // ... over a first look: each end the look's own, set by hand, or set to the end of the values there are (the volume
+    // itself brings those that were not set)
+    enum class End { own, set, edge };
+    bool tf_first_ = false;
+    std::array<End, 2> tf_ends_{End::own, End::own};
+    void tf_kept(End lo, End hi);                         // the ends that were set just now
     std::map<std::string, std::pair<double, double>> ranges_;      // the volume's ranges set by hand, by field (Tf::of)
     std::shared_ptr<struct Result3D> res_;                // what is shown
     std::string planes_said_;                             // ... its planes' places, as the title gives them
-    // the contour shells (choices 49-51): the plan drawn, and what a close-up's basin needs, kept per volume
+    // the contour shells (choices 49-51): the plan drawn
     std::optional<explore::contours::ShellPlan> shells_;
-    struct ShellCache {
-        const void* prep = nullptr;
-        bool above = false;
-        std::shared_ptr<const explore::vol::BlockLevels> blocks;
-        std::string edge_of;
-        std::optional<double> edge;
-        std::map<double, std::shared_ptr<const explore::vol::BasinBlocks>> basins;   // per bound (null: none)
-    } shell_cache_;
+    std::shared_ptr<const struct Shells3D> shells_found_;      // a close-up's, from the worker
+    std::unique_ptr<struct ShellWork3D> shell_work_;
     bool shell_region_ = false;                           // the shells drawn within a close-up's basin
     // the worker: one request at a time, the latest wins; the next waits for the end of the one told to stop
     uint64_t serial_ = 0;
@@ -224,6 +273,9 @@ private:
     std::shared_ptr<const explore::OutputSet> presets_of_;                    // what the menu's grey entries are for
     std::string presets_ics_;
     bool presets_listed_ = false;
+    std::string preset_why_;                              // why the preset last asked for could not be made ("…": its files are looked for)
+    // the files beside its grids that a preset reads are known as of some look (presets::look)
+    bool files_there(const std::shared_ptr<const explore::OutputSet>& o) const;
     std::string preset_was_;                              // the preset before the one chosen
     int changed_to_ = -1;                                 // the entry just changed to (its 'activated' follows)
     std::pair<std::string, bool> heavy_asked_;            // a skeleton beside a run: what was asked, and the answer
@@ -231,9 +283,21 @@ private:
         int opacity = 0;
         bool shade = false;
         std::optional<Tf> tf;
+        bool first = false;                               // tf_first_, tf_ends_
+        std::array<End, 2> ends{End::own, End::own};
     };
     std::optional<Look> own_;                             // the map's field's settings, while a preset is shown
     std::map<std::string, double> smooth_of_;             // a preset's smoothing where changed, Mpc
+    int cluster_n_ = 0;                                   // the cluster asked for, by mass (0: the heaviest)
+    std::string cluster_of_;                              // the output whose clusters the menu lists
+    QTimer* smooth_later_ = nullptr;                      // a smoothing that needs another table: once it stands still
+    std::vector<std::shared_ptr<const explore::OutputSet>> run_;       // the output shown, then its run's others by redshift, the latest first
+    std::vector<std::shared_ptr<const explore::OutputSet>> run_of(const std::shared_ptr<const explore::OutputSet>& o) const;
+    std::string later_of_;                                // the later one chosen, by its moment ('': the latest)
+    std::string table_asked_;                             // the void table waited for
+    std::map<std::string, explore::presets::Inside> groups_;           // by table and void
+    std::string finding_;                                 // the one being looked for
+    std::thread finder_;
     bool busy_ = false;
     std::string style_note_, style_note_field_;   // why the view went to the Planes style by itself, and for which field
 };

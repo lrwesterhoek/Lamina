@@ -540,10 +540,10 @@ else
         go "$TMP/G8_all" "$PS" "${A8[@]}" "${G8[@]}" --gpu-share 1; r3=$?
         RUN_ENV=(OMP_NUM_THREADS=4 LAMINA_RAM_GB=64 LAMINA_FREE_GB=1000)
         go "$TMP/G8_ref" "$PS" "${A8[@]}" "${G8[@]}" --gpu-share 0.5 --max-concurrent 1; r2=$?
-        read -r P8 O8 R8 OWN8 <<< "$(start_of "$TMP/G8_dyn.log")"
+        read -r P8 O8 R8 OWN8 <<< "$(start_of "$TMP/G8_dyn.log")"; MO8="$(most_of "$TMP/G8_dyn.log")"
         [ "$r1" = 0 ] && [ "${O8:-0}" -gt 0 ] && [ "$O8" -lt "${P8:-0}" ] && has "$TMP/G8_dyn.log" "$STARTED" \
-            && [ "$(most_of "$TMP/G8_dyn.log")" -ge 2 ] 2>/dev/null
-        check "G8 a mixed run: the start check's once part ${O8:-?} B of the partition's ${P8:-?} B, '${STARTED}...', $(most_of "$TMP/G8_dyn.log") partitions in flight (exit $r1)" $?
+            && [ "$MO8" -ge 2 ] 2>/dev/null
+        check "G8 a mixed run: the start check's once part ${O8:-?} B of the partition's ${P8:-?} B, '${STARTED}...', ${MO8:-?} partitions in flight (exit $r1)" $?
         [ "$r1$r2" = 00 ] && same "$TMP/G8_ref" "$TMP/G8_dyn" && no_fallback "$TMP/G8_dyn.log" "$TMP/G8_ref.log"
         check "G8 every grid byte-identical to the --max-concurrent 1 run's, no CPU fallback (exit $r2)" $?
         read -r Pa Oa Ra OWNa <<< "$(start_of "$TMP/G8_all.log")"

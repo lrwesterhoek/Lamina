@@ -1,5 +1,7 @@
 #include "block_reader.h"
 
+#include "cancel.h"
+
 #include "../posix_compat.h"
 
 #include <fcntl.h>
@@ -43,7 +45,7 @@ void BlockReader::forget() {
 
 void BlockReader::read(std::vector<int64_t> offsets, const std::atomic<bool>* cancel) {
     std::lock_guard<std::mutex> one(one_);
-    cancel_ = cancel;
+    cancel_ = cancel ? cancel : cancel_flag();
     for (int64_t& o : offsets) o /= kBlock;
     std::sort(offsets.begin(), offsets.end());
     offsets.erase(std::unique(offsets.begin(), offsets.end()), offsets.end());

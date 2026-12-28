@@ -41,6 +41,20 @@ inline void psPartitionSpans(std::vector<Particle_data> const &p, User_options &
 #ifdef PHASE_SPACE
     if ( p.empty() ) return;
     double const N = double( p.size() );
+    int const threads = dtfeOmpMax();
+    std::mutex one;
+    // the extent of the initial positions, as every thread finds its part of it
+    double low[NO_DIM], high[NO_DIM];
+    for (int d=0; d<NO_DIM; ++d) low[d] = high[d] = double( p[0].lagPos[d] );
+    parallelRanges( p.size(), threads, [&](size_t const i0, size_t const i1)
+    {
+        double a[NO_DIM], z[NO_DIM];
+        for (int d=0; d<NO_DIM; ++d) a[d] = z[d] = double( p[i0].lagPos[d] );
+        for (size_t i = i0; i < i1; ++i)
+            for (int d=0; d<NO_DIM; ++d) { double const v = double( p[i].lagPos[d] ); a[d] = std::min( a[d], v ); z[d] = std::max( z[d], v ); }
+        std::lock_guard<std::mutex> const turn( one );
+        for (int d=0; d<NO_DIM; ++d) { low[d] = std::min( low[d], a[d] ); high[d] = std::max( high[d], z[d] ); }
+    } );
     // bins per axis: about a lattice cell's diagonal of particles each, at most 60
     int const B = std::max( 6, std::min( 60, int( std::pow( N, 1. / double(NO_DIM) ) / std::sqrt( double(NO_DIM) ) ) ) );
     double bbLo[NO_DIM], bbHi[NO_DIM], boxLo[NO_DIM], boxLen[NO_DIM], dx[NO_DIM];
@@ -48,8 +62,7 @@ inline void psPartitionSpans(std::vector<Particle_data> const &p, User_options &
     double vol = 1.;
     for (int d=0; d<NO_DIM; ++d)
     {
-        double lo = double( p[0].lagPos[d] ), hi = lo;
-        for (Particle_data const &q : p) { double const v = double( q.lagPos[d] ); lo = std::min( lo, v ); hi = std::max( hi, v ); }
+        double const lo = low[d], hi = high[d];
         double const eps = ( hi - lo ) * 1.e-6;   // computeLagrangianBoundingBox's margin
         bbLo[d] = lo - eps;
         bbHi[d] = hi + eps;
@@ -86,42 +99,72 @@ inline void psPartitionSpans(std::vector<Particle_data> const &p, User_options &
     };
     size_t nb = 1;
     for (int d=0; d<NO_DIM; ++d) nb *= size_t(B);
-    double const unset = std::numeric_limits<double>::quiet_NaN();
-    std::vector<double> ref;
-    std::vector<float> lo, hi;
+    // per bin: the position of its first particle in the list, and the Eulerian extent of all of them in grid cells, each taken as
+    // the periodic image nearest to that one
+    struct Bin { double ref[NO_DIM]; float lo[NO_DIM], hi[NO_DIM]; };
+    std::vector<Bin> bin( nb );
+    std::vector<char> held( nb );                  // does it hold a particle?
     double binnedLo[NO_DIM];
     bool binned = false;
-    // per bin and axis: the Eulerian extent in grid cells over the Lagrangian domain starting at dLo (length dLen)
+    // ... over the Lagrangian domain starting at dLo (length dLen)
     auto binAll = [&](double const (&dLo)[NO_DIM], double const (&dLen)[NO_DIM]) {
-        ref.assign( nb*NO_DIM, unset );
-        lo.assign( nb*NO_DIM, 0.f );
-        hi.assign( nb*NO_DIM, 0.f );
-        for (Particle_data const &q : p)
+        auto binOf = [&](Particle_data const &q)
         {
             size_t b = 0;
             for (int d=0; d<NO_DIM; ++d)
             {
                 double t = ( double(q.lagPos[d]) - dLo[d] ) / dLen[d];
-                if ( u.periodic ) t -= std::floor( t );   // above the seam: its -L copy
+                if ( u.periodic and not ( t >= 0. and t < 1. ) ) t -= std::floor( t );   // above the seam: its -L copy
                 int const i = std::min( B - 1, std::max( 0, int( t * B ) ) );
                 b = b * size_t(B) + size_t(i);
             }
+            return b;
+        };
+        std::vector<size_t> first( nb, p.size() );
+        parallelRanges( p.size(), threads, [&](size_t const i0, size_t const i1)
+        {
+            std::vector<size_t> mine( nb, p.size() );
+            for (size_t i = i0; i < i1; ++i)
+            {
+                size_t &m = mine[binOf( p[i] )];
+                if ( i < m ) m = i;
+            }
+            std::lock_guard<std::mutex> const turn( one );
+            for (size_t b = 0; b < nb; ++b) first[b] = std::min( first[b], mine[b] );
+        } );
+        for (size_t b = 0; b < nb; ++b)
+        {
+            held[b] = first[b] < p.size();
             for (int d=0; d<NO_DIM; ++d)
             {
-                size_t const k = b*NO_DIM + size_t(d);
-                double x = double( q.pos[d] );
-                if ( std::isnan( ref[k] ) )
-                {   // the bin's first particle: its reference and extent
-                    ref[k] = x;
-                    lo[k] = hi[k] = float( ( x - boxLo[d] ) / dx[d] );
-                    continue;
-                }
-                if ( u.periodic ) x = ref[k] + ( x - ref[k] ) - boxLen[d] * std::round( ( x - ref[k] ) / boxLen[d] );
-                float const c = float( ( x - boxLo[d] ) / dx[d] );
-                lo[k] = std::min( lo[k], c );
-                hi[k] = std::max( hi[k], c );
+                bin[b].ref[d] = held[b] ? double( p[first[b]].pos[d] ) : 0.;
+                bin[b].lo[d] = bin[b].hi[d] = held[b] ? float( ( bin[b].ref[d] - boxLo[d] ) / dx[d] ) : 0.f;
             }
         }
+        parallelRanges( p.size(), threads, [&](size_t const i0, size_t const i1)
+        {
+            std::vector<Bin> mine = bin;
+            for (size_t i = i0; i < i1; ++i)
+            {
+                Bin &m = mine[binOf( p[i] )];
+                for (int d=0; d<NO_DIM; ++d)
+                {
+                    double x = double( p[i].pos[d] );
+                    if ( u.periodic )
+                    {
+                        double const off = x - m.ref[d];
+                        x = m.ref[d] + off;
+                        if ( not ( std::fabs( off ) < 0.499999 * boxLen[d] ) ) x -= boxLen[d] * std::round( off / boxLen[d] );
+                    }
+                    float const c = float( ( x - boxLo[d] ) / dx[d] );
+                    m.lo[d] = std::min( m.lo[d], c );
+                    m.hi[d] = std::max( m.hi[d], c );
+                }
+            }
+            std::lock_guard<std::mutex> const turn( one );
+            for (size_t b = 0; b < nb; ++b)
+                for (int d=0; d<NO_DIM; ++d) { bin[b].lo[d] = std::min( bin[b].lo[d], mine[b].lo[d] ); bin[b].hi[d] = std::max( bin[b].hi[d], mine[b].hi[d] ); }
+        } );
     };
     // a tetrahedron reaches about one particle spacing past the particles it joins: per axis, each bin's extent is widened by a
     // spacing at the bin's own stretch (its Eulerian extent over its Lagrangian width, at least 1) and a cell, inside the
@@ -185,13 +228,12 @@ inline void psPartitionSpans(std::vector<Particle_data> const &p, User_options &
             {
                 size_t b = 0;
                 for (int e=0; e<NO_DIM; ++e) b = b * size_t(B) + size_t(std::min( j[e], B - 1 ));
-                if ( not std::isnan( ref[b*NO_DIM] ) )
+                if ( held[b] )
                     for (int d=0; d<NO_DIM; ++d)
                     {
-                        size_t const kb = b*NO_DIM + size_t(d);
                         double const binCells = dLen[d] / double(B) / dx[d];
-                        double const reach = std::max( double( hi[kb] - lo[kb] ), binCells ) * spacingBins + 1.;
-                        mark( d, double( lo[kb] ) - reach, double( hi[kb] ) + reach );
+                        double const reach = std::max( double( bin[b].hi[d] - bin[b].lo[d] ), binCells ) * spacingBins + 1.;
+                        mark( d, double( bin[b].lo[d] ) - reach, double( bin[b].hi[d] ) + reach );
                     }
                 int e = NO_DIM - 1;
                 while ( e >= 0 and ++j[e] >= b1[e] ) { j[e] = b0[e]; --e; }

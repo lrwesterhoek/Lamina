@@ -53,6 +53,8 @@ public:
     void reset();
     // Close now and say whether that worked (a file's close writes what is left: a full disk shows here).
     bool close();
+    // A file could not be closed (a full disk): HDF5 falls over it as the program ends, which then has to leave by _Exit
+    static bool file_lost();
     hid_t get() const { return id_; }
     operator hid_t() const { return id_; }
     bool ok() const { return id_ >= 0; }

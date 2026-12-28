@@ -44,6 +44,7 @@ namespace po = boost::program_options;
 #include "run_mode.h"
 #include "ps_lattice_sites.h"
 class PSParticleStore;   // ps_particle_store.h
+class StdParticleStore;  // std_particle_store.h
 
 // 'list:', sorted and without repeats; false for anything else than non-negative integers (an empty list is valid: no
 // partition on the GPU)
@@ -231,6 +232,7 @@ struct User_options
     // the particle list, or the record or cache above)
     std::string psParticleStoreMode = "auto";
     std::shared_ptr<PSParticleStore> psParticleStore;
+    std::shared_ptr<StdParticleStore> stdParticleStore;   // ... and standard DTFE's, for its sweep of the box
     bool   psParticlesOnDisk = false;   // the run has (or for '--auto-tune-report' would have) the store
     bool   psStoreNoRoom = false;       // '--particle-store auto' wanted the store and no folder had room: not asked again
     bool   tunePlanOnly = false;        // the tuner plans on these options and nothing runs (psInMemoryPlan's copy, '--auto-tune-plan')
@@ -402,6 +404,9 @@ struct User_options
     double psAnnihilationCap = 1e5;    // --ps-annihilation-cap: the density a stream meets itself with at most, in mean densities (0: any)
     std::string psStackFile;           // PS-DTFE --ps-stack: the stack of the grid's planes to make in one sweep (dtfe/ps_stack_run.cc)
     int    psStackStatus = 0;          // ... and what became of it: the program's exit status
+    std::vector<int> coarseCopies;     // --coarse-copies: cells a side of the coarse copies to make with the grids (grid_copies.h)
+    std::string fastReadCopies;        // --fast-read-copies: 'main' (of the density and the velocity) or 'all' ("": none)
+    double keepFreeGb = 0.;            // --keep-free-gb: no fast-read copies where they would leave less than this of the disk free
     bool   outputsAsMade = false;      // main: only the output files are wanted, so a run may write them as it makes them and return no grids
     bool   outputsWritten = false;     // ... and it did: the outputs are in their (staged) files, main only puts them in place
     bool   sweepOptions() const;       // standard DTFE: whether these options are ones for the sweep of the whole box (dtfe/std_sweep_run.cc)

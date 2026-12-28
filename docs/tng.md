@@ -152,7 +152,8 @@ snapshot whose manifest records the very run a driver would start (the same buil
 its input files unchanged, every file as the run left them, the velocity gradient of the same kind, and no field left out
 that this run would make, such as those a GPU run leaves to the CPU) is not run again: the driver says *Up to date* and
 runs only the steps after it, each of which makes only what is missing (the mean-field grids, the coarse copies, the void
-catalogue, the kept tessellation; a smooth sheet that is not there is left to Explore's first exact zoom). `FORCE=1`
+catalogue, the kept tessellation; a smooth sheet that is not there is left to Explore's first exact zoom). The program
+makes the coarse and the fast-read copies itself, with its grids; the void search runs beside what is left. `FORCE=1`
 runs it again (the app's *Make everything again* tick sets it, with `LAMINA_RESUME=0`); a killed run's checkpoint is
 always taken up; a dry run counts such snapshots as up to date.
 
@@ -198,7 +199,7 @@ The drivers read these environment variables; the command-line options win where
 | `PARTITION`, `MAX_CONCURRENT` | `--partition` and `--max-concurrent` | auto-tuned |
 | `THREADS` | the thread count, exported as `OMP_NUM_THREADS` | unset: the run mode's |
 | `SCRATCH_DIR` | `--scratch-dir`: the full grids as files on a local disk | off |
-| `PARTICLE_STORE` | PS-DTFE: `--particle-store`, passed when not `auto`: `off`, or the local folder that holds the particles of a run too large for the memory | `auto` |
+| `PARTICLE_STORE` | `--particle-store`, passed when not `auto`: `off`, or the local folder that holds the particles of a run too large for the memory | `auto` |
 | `SAMPLE_POINTS`, `PTS_VEL_GRAD` | a `--sample-points` file for the same run; `1` adds `--pts-vel-grad` | off, 0 |
 | `TESSELLATION_CACHE` | a `--tessellation-cache` folder, made if missing | off |
 | `PS_VERTEX_MASS`, `PS_CAUSTICS` | PS-DTFE: `--ps-vertex-mass`; `--ps-caustics` | 1, 1 |
@@ -212,8 +213,9 @@ The drivers read these environment variables; the command-line options win where
 | `MEAN_FIELD_GRIDS` | PS-DTFE: after a run, write the [mean-field derivatives](output-files.md#mean-field-grids) of the velocity that `FIELDS` names and the run did not write itself; `0` = not | 1 |
 | `MEAN_FIELD_EXTRA` | both drivers: the [optional fields](output-files.md#mean-field-grids) written after a run, space- or comma-separated, or `all`. `FIELDS` gains `momentum_a` and `densityGradient_a` where the run can write them itself; a snapshot that is up to date without them is not run again | (none) |
 | `TNG_FIELDS` | both drivers: those of [TNG's own fields](#tngs-own-fields) written after a run, space- or comma-separated, or `all` for those whose columns are there; beside a snapshot that is up to date too. A -Dark simulation is not asked for gas | (none) |
-| `COARSE_GRIDS` | PS-DTFE: after a run of 512³ or more, the [coarse copies](output-files.md#copies-for-explore); `0` = not | 1 |
-| `BRICK_GRIDS` | both drivers: after a run of 512³ or more, the [fast-read copies](output-files.md#copies-for-explore) of the density and velocity grids, not where they would leave less than 100 GB of their disk free; `all` = every grid file, `0` = not | 1 |
+| `EXPLORE_TABLES` | both drivers: the [tables for Explore's presets](output-files.md#tables-for-explores-presets) made after a run, any of `tree skeleton fold_class nexus_class fates`, or `all`; beside a snapshot that is up to date too. The fates come after the last snapshot | (none) |
+| `COARSE_GRIDS` | PS-DTFE: for a run of 512³ or more, the [coarse copies](output-files.md#copies-for-explore); `0` = not | 1 |
+| `BRICK_GRIDS` | both drivers: for a run of 512³ or more, the [fast-read copies](output-files.md#copies-for-explore) of the density and velocity grids, not where they would leave less than 100 GB of their disk free; `all` = every grid file, `0` = not | 1 |
 | `VOIDS` | after a run that wrote the density, its [void catalogue](output-files.md#the-void-catalogue); `0` = not | 1 |
 | `KEEP_TESSELLATION` | `1`: keep the tessellation Explore's point values load (the Grids tab's *Keep a tessellation for zooms*). A split PS-DTFE run writes it itself, `./lamina explore keep-tessellation` builds what is missing; not when that would leave less than 100 GB of its disk free | 0 |
 | `TESSELLATION_FOLDER` | the folder for `KEEP_TESSELLATION`'s tessellations | a hidden folder beside the data |
@@ -500,6 +502,9 @@ was stopped goes on from its restart file instead, see `--restart-minutes`):
   its centre its lowest wall is ([below](#voids-inside-voids-lamina-void-tree)), with binomial errors)
   and the same slab of the density at every snapshot. `python3 python/plot/plot_void_basins.py --table basins.h5 --out
   figures` draws them, one figure per question; without `--table` it makes the table too (`--sim`, `--snaps`).
+- At each snapshot `core_pos_mpc` is the mean place of a void's core, and `basin_r08_mpc` the radius around a basin's minimum
+  inside which the matter has less than a fifth of the mean density. `--cells 256` adds the basin of each cell
+  (`cells_label`) and the smoothed contrast there (`cells_delta`), on a grid of at most that many cells a side.
 
 #### Voids inside voids: `lamina void-tree`
 
@@ -512,7 +517,8 @@ voids stand out from the particles' noise:
 
 - The voids are the basins of `lamina basins`. Raise the density level like water: two basins meet at the lowest pass
   between them, and the one with the shallower minimum becomes part of the deeper one. That pass is its *wall*; what had
-  joined it before lies inside it. ZOBOV and VIDE build their hierarchies this way, on another density field. A parent is
+  joined it before lies inside it. `across` is the basin behind the wall, `beside` the one before it: the void itself, or
+  one that had joined it. ZOBOV and VIDE build their hierarchies this way, on another density field. A parent is
   not the void it will merge into one day. Most voids that merge have a wall only a per cent or so denser than their centre,
   and about six in ten of them join the void right behind it (`across`); voids that stand out from the noise seldom merge.
 - `delta` and `wall` are density contrasts (0 at the mean density), `network_density` and `max_wall` densities in units of
@@ -528,8 +534,10 @@ voids stand out from the particles' noise:
   still in a simulation begun from a lattice or a glass, whose particles are more even than random points. So a void with
   `noise_chance` times `noise_basins` well below 1 is no accident. The deepest void of the box has no wall: `network_density` stands in for it.
 - The particles are counted from the snapshot's header (`--particles` sets another number).
+- `--copies` reads the density off its coarse copy (`lamina coarse`) where that has cells enough, as `lamina basins --copies`
+  does: far less to read of a large grid, the numbers equal to the copy's rounding. `--no-map` leaves the map's slab out.
 - Volumes and masses come for the void alone and with the voids inside it (`*_all_*`). Places are in the box's own
-  coordinates; the map counts from the box's edge, as the other maps do.
+  coordinates; the map counts from the box's edge, as the other maps do. `--cells` is that of `lamina basins`.
 - `python3 python/plot/plot_void_tree.py --table void_tree.h5 --out figures` draws the voids inside voids on a map, one void's
   tree, the number of voids against their walls, how they join into the network, and how they stand out from the noise.
 

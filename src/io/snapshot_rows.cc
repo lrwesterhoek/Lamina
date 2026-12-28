@@ -32,6 +32,7 @@ struct H5Handle
 {
     hid_t id;
     herr_t (*close)(hid_t);
+    mutable h5rows::Chunks chunks;   // (a dataset's: where they lie, for the reads after the first)
     H5Handle(hid_t const i, herr_t (*c)(hid_t)) : id( i ), close( c ) {}
     ~H5Handle() { if ( id >= 0 ) close( id ); }
     H5Handle(H5Handle const &) = delete;
@@ -80,13 +81,13 @@ inline bool snapshotSegments(std::string const &name, User_options const &u, Gad
 
 // rows of one dataset, any type HDF5 converts to T; the float32 and unsigned types on file as they are
 template <typename T>
-void snapshotRows(hid_t const ds, hsize_t const lo, hsize_t const m, hid_t const mem, std::vector<T> &out, size_t const cols,
+void snapshotRows(H5Handle const &ds, hsize_t const lo, hsize_t const m, hid_t const mem, std::vector<T> &out, size_t const cols,
                   SnapshotSegment const &s, char const *name)
 {
     out.resize( size_t( m ) * cols );
-    if ( not h5rows::read( ds, lo, m, mem, out.data() ) )
+    if ( not h5rows::read( ds.id, lo, m, mem, out.data(), &ds.chunks ) )
     {
-        std::string const why = hdf5filters::missing( ds );   // a compression this build has no filter for
+        std::string const why = hdf5filters::missing( ds.id );   // a compression this build has no filter for
         throwError( "HDF5 could not read '" + s.group + "/" + name + "' of '" + s.file + "' (" + ( why.empty() ? "cut short or damaged?" : why ) + ")." );
     }
 }
@@ -220,6 +221,7 @@ private:
     hsize_t lo = 0, step = 0;
     hid_t file = -1;
     std::vector<hid_t> ds;
+    std::vector<h5rows::Chunks> chunks;           // of each
 
     void ask()
     {
@@ -230,6 +232,7 @@ private:
     {
         for (hid_t const d : ds) if ( d >= 0 ) H5Dclose( d );
         ds.clear();
+        chunks.clear();
         if ( file >= 0 ) H5Fclose( file );
         file = -1;
     }
@@ -245,6 +248,7 @@ private:
             file = H5Fopen( g.file.c_str(), H5F_ACC_RDONLY, H5P_DEFAULT );
             if ( file < 0 ) return "HDF5 cannot open '" + g.file + "'.";
             step = rows;
+            chunks.resize( columns.size() );
             for (size_t k = 0; k < columns.size(); ++k)
             {
                 ds.push_back( name[seg][k].empty() ? -1 : H5Dopen2( file, ( g.group + "/" + name[seg][k] ).c_str(), H5P_DEFAULT ) );
@@ -259,7 +263,7 @@ private:
         {
             if ( name[seg][k].empty() ) { b.data[k].clear(); continue; }
             b.data[k].resize( size_t( m ) * size_t( std::max( 1, columns[k].cols ) ) * H5Tget_size( columns[k].mem ) );
-            if ( ds[k] < 0 or not h5rows::read( ds[k], lo, m, columns[k].mem, b.data[k].data() ) )
+            if ( ds[k] < 0 or not h5rows::read( ds[k], lo, m, columns[k].mem, b.data[k].data(), &chunks[k] ) )
                 return "HDF5 cannot read the dataset '" + g.group + "/" + name[seg][k] + "' of '" + g.file
                        + "': the file is damaged (an interrupted download? fetch it again).";
         }
@@ -275,7 +279,9 @@ private:
 
 #ifdef PHASE_SPACE
 /* The initial positions of '--ps-lagrangian-input', found by ParticleID: 12 bytes a particle (float32, as the file is read)
-   where the IDs are N consecutive values, else 20 bytes a particle, sorted. */
+   where the IDs are N consecutive values, else 20 bytes a particle, sorted. The file is read once: a particle's place in the
+   table is its ID modulo N, which N consecutive IDs share out one each whatever the first of them is, and that they are
+   consecutive is checked as they come. Other IDs show it in the first block of rows, as a rule. */
 class InitialPositions
 {
 public:
@@ -300,15 +306,15 @@ public:
         std::vector<SnapshotSegment> segs;
         Gadget_header header;
         bool const hdf5 = snapshotSegments( name, u, header, segs );
-        auto forBlocks = [&](bool const wantX, auto &&take)
+        // (until 'take' returns false)
+        auto forBlocks = [&](auto &&take)
         {
             if ( hdf5 )
             {   // ('LatticeCoordinates': the undisplaced sites, which 'lamina zoom' writes beside its perturbed positions)
-                std::vector<SnapshotReader::Column> c = { { { "ParticleIDs" }, 0, H5T_NATIVE_UINT64 } };
-                if ( wantX ) c.push_back( { { "LatticeCoordinates", "Coordinates" }, NO_DIM, H5T_NATIVE_FLOAT } );
-                SnapshotReader in( segs, c );
+                SnapshotReader in( segs, { { { "ParticleIDs" }, 0, H5T_NATIVE_UINT64 },
+                                           { { "LatticeCoordinates", "Coordinates" }, NO_DIM, H5T_NATIVE_FLOAT } } );
                 while ( SnapshotReader::Block const *b = in.next() )
-                    take( b->at, b->n, b->col<uint64_t>( 0 ), wantX ? b->col<float>( 1 ) : nullptr );
+                    if ( not take( b->at, b->n, b->col<uint64_t>( 0 ), b->col<float>( 1 ) ) ) return;
                 return;
             }
             std::vector<float> x;
@@ -321,16 +327,34 @@ public:
                 x.resize( n * NO_DIM );
                 id.resize( n );
                 readLagrangianFile( fileOf( i ), u, x.data(), id.data(), &zero );
-                take( at, n, id.data(), x.data() );
+                if ( not take( at, n, id.data(), x.data() ) ) return;
                 at += n;
             }
         };
 
         uint64_t a = ~uint64_t( 0 ), z = 0;
-        forBlocks( false, [&](size_t, size_t const n, uint64_t const *id, float const *) {
+        long long twice = 0;
+        count = N;
+        byID.reset( new float[N * NO_DIM] );
+        std::vector<uint64_t> seen( N / 64 + 1, 0 );
+        forBlocks( [&](size_t, size_t const n, uint64_t const *id, float const *x) {
             #pragma omp parallel for schedule(static) reduction(min:a) reduction(max:z)
             for (std::ptrdiff_t i = 0; i < std::ptrdiff_t( n ); ++i) { a = std::min( a, id[i] ); z = std::max( z, id[i] ); }
+            if ( z - a >= N ) return false;                    // (more than N values: not consecutive)
+            uint64_t const turn = a - a % N;                   // (the IDs are in [turn, turn + 2 N))
+            #pragma omp parallel for schedule(static) reduction(+:twice)
+            for (std::ptrdiff_t i = 0; i < std::ptrdiff_t( n ); ++i)
+            {
+                auto placeOf = [&](std::ptrdiff_t const j) { uint64_t const k = id[j] - turn; return size_t( k < N ? k : k - N ); };
+                if ( i + AHEAD < std::ptrdiff_t( n ) ) __builtin_prefetch( byID.get() + placeOf( i + AHEAD ) * NO_DIM, 1 );
+                size_t const slot = placeOf( i );
+                uint64_t const bit = uint64_t( 1 ) << ( slot & 63 );
+                if ( __atomic_fetch_or( &seen[slot >> 6], bit, __ATOMIC_RELAXED ) & bit ) { ++twice; continue; }
+                for (int d = 0; d < NO_DIM; ++d) byID[slot * NO_DIM + size_t( d )] = x[size_t( i ) * NO_DIM + size_t( d )];
+            }
+            return true;
         } );
+        std::vector<uint64_t>().swap( seen );
         minID = a;
         maxID = z;
         contiguous = maxID - minID + 1 == N;
@@ -338,27 +362,16 @@ public:
         {
             message << "\t ID range is contiguous (" << MESSAGE::cMagenta() << minID << ".." << maxID << MESSAGE::cReset()
                     << "), using direct indexing.\n" << MESSAGE::Flush;
-            byID.reset( new float[N * NO_DIM] );
-            std::vector<uint64_t> seen( N / 64 + 1, 0 );
-            long long twice = 0;
-            forBlocks( true, [&](size_t, size_t const n, uint64_t const *id, float const *x) {
-                #pragma omp parallel for schedule(static) reduction(+:twice)
-                for (std::ptrdiff_t i = 0; i < std::ptrdiff_t( n ); ++i)
-                {
-                    size_t const slot = size_t( id[i] - minID );
-                    uint64_t const bit = uint64_t( 1 ) << ( slot & 63 );
-                    if ( __atomic_fetch_or( &seen[slot >> 6], bit, __ATOMIC_RELAXED ) & bit ) { ++twice; continue; }
-                    for (int d = 0; d < NO_DIM; ++d) byID[slot * NO_DIM + size_t( d )] = x[size_t( i ) * NO_DIM + size_t( d )];
-                }
-            } );
             if ( twice > 0 )
                 throwError( twice, " particle(s) of the Lagrangian file '", name, "' repeat an ID another one has." );
+            firstPlace = size_t( minID % N );
         }
         else
         {
             message << "\t IDs are non-contiguous, using sort-based matching.\n" << MESSAGE::Flush;
+            byID.reset();
             sorted.resize( N );
-            forBlocks( true, [&](size_t const at, size_t const n, uint64_t const *id, float const *x) {
+            forBlocks( [&](size_t const at, size_t const n, uint64_t const *id, float const *x) {
                 #pragma omp parallel for schedule(static)
                 for (std::ptrdiff_t i = 0; i < std::ptrdiff_t( n ); ++i)
                 {
@@ -366,14 +379,24 @@ public:
                     r.id = id[i];
                     for (int d = 0; d < NO_DIM; ++d) r.x[d] = x[size_t( i ) * NO_DIM + size_t( d )];
                 }
+                return true;
             } );
-            std::sort( sorted.begin(), sorted.end(), [](Record const &p, Record const &q) { return p.id < q.id; } );
+            #pragma omp parallel
+            #pragma omp single
+            sortByID( sorted.data(), sorted.data() + N );
         }
         message << "\t " << MESSAGE::cGreen() << "Lagrangian positions ready." << MESSAGE::cReset() << "\n" << MESSAGE::Flush;
     }
 
     // the bytes load() held at its peak
-    double bytes() const { return double( contiguous ? maxID - minID + 1 : sorted.size() ) * ( contiguous ? 12.125 : double( sizeof(Record) ) ); }
+    double bytes() const { return double( count ) * ( contiguous ? 12.125 : double( sizeof(Record) ) ); }
+
+    // a hint that 'find' is asked for this ID soon: the places of a snapshot's particles are all over the table
+    static constexpr std::ptrdiff_t AHEAD = 24;
+    void soon(uint64_t const id) const
+    {
+        if ( contiguous and id >= minID and id <= maxID ) __builtin_prefetch( byID.get() + placeOf( id ) * NO_DIM );
+    }
 
     // the initial position of particle 'id' in Mpc (the general reader's arithmetic); false: the file has no such ID
     bool find(uint64_t const id, Real out[NO_DIM]) const
@@ -382,7 +405,7 @@ public:
         if ( contiguous )
         {
             if ( id < minID or id > maxID ) return false;
-            x = byID.get() + size_t( id - minID ) * NO_DIM;
+            x = byID.get() + placeOf( id ) * NO_DIM;
         }
         else
         {
@@ -402,8 +425,28 @@ private:
 #pragma pack(push, 4)
     struct Record { uint64_t id; float x[NO_DIM]; };
 #pragma pack(pop)
+    // (tasks: the halves of a part side by side)
+    static void sortByID(Record *const lo, Record *const hi)
+    {
+        auto const before = [](Record const &p, Record const &q) { return p.id < q.id; };
+        if ( hi - lo < std::ptrdiff_t( 1 ) << 16 ) { std::sort( lo, hi, before ); return; }
+        Record middle[9];
+        for (int i = 0; i < 9; ++i) middle[i] = lo[( hi - lo - 1 ) / 8 * i];
+        std::sort( middle, middle + 9, before );
+        uint64_t const pivot = middle[4].id;
+        Record *const m1 = std::partition( lo, hi, [pivot](Record const &r) { return r.id < pivot; } );
+        Record *const m2 = std::partition( m1, hi, [pivot](Record const &r) { return r.id == pivot; } );
+        #pragma omp task
+        sortByID( lo, m1 );
+        sortByID( m2, hi );
+        #pragma omp taskwait
+    }
+    // the place in the table of an ID in [minID, maxID] (load)
+    size_t placeOf(uint64_t const id) const { size_t const k = size_t( id - minID ) + firstPlace; return k < count ? k : k - count; }
+
     bool contiguous = false;
     uint64_t minID = 0, maxID = 0;
+    size_t count = 0, firstPlace = 0;
     Real unit = Real(1.);
     std::unique_ptr<float[]> byID;
     std::vector<Record> sorted;

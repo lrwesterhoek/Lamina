@@ -9,36 +9,15 @@ and a Vulkan driver, e.g. Mesa's lavapipe).
 Usage:  python3 tests/py_lamina_gpu_sums_test.py      (exit 0 = pass; needs ./lamina-app)"""
 import json
 import os
-import sys
-import shutil
 import subprocess
-import time
 from pathlib import Path
 
 import numpy as np
 
-from _harness import REPO, Skip, check, setup, summary
+from _harness import REPO, Skip, check, gpu_env, setup, summary
 
 TMP = Path(setup("lamina_gpu_sums_", paths=("tests",), mpl_agg=False))
 APP = REPO / "lamina-app"
-_XVFB = []
-
-
-def gpu_env():
-    """A window system the GPU can work in: macOS offscreen (Metal), else an X display (Xvfb: Vulkan)."""
-    env = {"LC_ALL": "C.UTF-8"}
-    if sys.platform in ("darwin", "win32"):     # offscreen: Metal, Direct3D 11
-        return dict(env, QT_QPA_PLATFORM="offscreen")
-    if os.environ.get("DISPLAY"):
-        return dict(env, QT_QPA_PLATFORM="xcb")
-    if not shutil.which("Xvfb"):
-        return None
-    if not _XVFB:
-        disp = f":{70 + os.getpid() % 9}"
-        _XVFB.append((disp, subprocess.Popen(["Xvfb", disp, "-screen", "0", "640x480x24"],
-                                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)))
-        time.sleep(1.0)
-    return dict(env, DISPLAY=_XVFB[0][0], QT_QPA_PLATFORM="xcb")
 
 
 def snapshot(path, box_kpc=35000.0, z=0.5, h=0.6774):
@@ -127,6 +106,4 @@ def t_together():
 
 for t in (t_kept, t_streamed, t_small_slabs, t_together):
     check(t.__name__, t)
-for _, p in _XVFB:
-    p.terminate()
-summary()
+raise SystemExit(summary())

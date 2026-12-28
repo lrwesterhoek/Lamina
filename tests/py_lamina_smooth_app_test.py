@@ -275,4 +275,4 @@ words.check("Smooth on a simulation: the run scripts' knobs, its own prefix, wha
 words.check("Smooth on an own file: the program call, the refusals, the settings kept and read back", t_custom, windows=None)
 words.check("that call run for real: the sheet kept, the run read back as Smooth", t_run, windows=None)
 words.check("the rows that Smooth hides and its own, the prefix that follows the choice", t_tabs)
-summary()
+raise SystemExit(summary())

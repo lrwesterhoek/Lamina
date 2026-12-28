@@ -131,6 +131,7 @@ void JobTabs::load_shared(const std::string& tab) {
     w.brick_grids->setChecked(s.brick_grids);
     set_words(w.mf_extra, s.mean_field_extra);
     set_words(w.tng, s.tng_fields);
+    set_words(w.tables, s.tables);
     set_words(w.twins, s.stream_twins);
     set_words(w.rho, s.density_weighted);
     w.precision->setCurrentIndex(std::max(w.precision->findData(qs(precision_of(s))), 0));
@@ -160,6 +161,7 @@ void JobTabs::read_shared(const std::string& tab) {
     s.mean_field_grids = true;
     s.mean_field_extra = words_of(w.mf_extra);
     s.tng_fields = words_of(w.tng);
+    s.tables = words_of(w.tables);
     s.stream_twins = smooth ? "" : words_of(w.twins);
     s.density_weighted = smooth ? "" : words_of(w.rho);
     json::object o;
@@ -250,7 +252,10 @@ void JobTabs::load_into_widgets() {
     o_extra_->setText(qs(c.extra_args));
     o_outdir_->setText(qs(c.output_dir));
     ow.prefix->setText(qs(c.output_name));
-    own_last_file_ = c.input_file;
+    if (const std::string f = text_of(o_file_); f != own_asked_ || !looks_.asked("own file")) {      // (else its rows are still to come)
+        looks_.drop("own file");
+        own_last_file_ = f;
+    }
     load_plots();
     loading_ = false;
 }
@@ -259,8 +264,7 @@ void JobTabs::read_widgets() {
     spec.data_root = plots.data_root = pipe.data_root = data.data_root = root_;
     share_sim();
     // (not there now, as on a disk that is unplugged, or not listed since it came back: the ticks and the hi-res slice stay)
-    const bool there = listed_ && jobs::detail::is_dir(sim_path());
-    if (there) {
+    if (listed_) {
         std::vector<int64_t>& ticks = snaps_page_ == PLOTS ? plots.snapshots : spec.snapshots;
         ticks.clear();
         for (const auto& v : checked_data(snap_list_)) ticks.push_back(v.to_number<int64_t>());
@@ -296,15 +300,15 @@ void JobTabs::read_widgets() {
     s.output_prefix = text_of(g.prefix);
     jobs::prefix_of_quality(s.output_prefix, s);
     if (ss(g.prefix->text()) != s.output_prefix) g.prefix->setText(qs(s.output_prefix));
-    s.plan_only = dry_run;
+    s.plan_only = dry_run_;
     const QString plane = plane_combo_->currentData().toString();
     if (s.smooth()) s.slice_plane.clear();
-    else if (there || plane == kNewSlice) s.slice_plane = plane == kNewSlice ? "" : ss(plane);
+    else if (listed_ || plane == kNewSlice) s.slice_plane = plane == kNewSlice ? "" : ss(plane);
     s.slice_vel_grad = vg_check_->isChecked();
     // ... as a Pipeline job
     jobs::PipelineSpec& p = pipe;
     static_cast<jobs::JobSpec&>(p) = s;
-    if (no_sims_) std::erase(p.sims, sim);      // (none is there now: the others stay ticked)
+    if (no_sims_ || !sims_) std::erase(p.sims, sim);      // (none is there now, or they are not known yet: the others stay ticked)
     else {
         p.sims.clear();
         for (const auto& v : checked_data(p_sims_)) p.sims.emplace_back(v.as_string());

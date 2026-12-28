@@ -28,8 +28,8 @@
 
 #include <fcntl.h>
 #include <omp.h>
-#include <unistd.h>
 
+#include "../posix_compat.h"
 #include "cli.h"
 #include "fieldset.h"
 #include "grid_input.h"

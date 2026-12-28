@@ -28,6 +28,9 @@ struct Places {
 };
 const Places& places();
 void set_places(Places p);     // once, at start (the app, 'lamina job')
+// once, after set_places: the analysis Python is looked for in a thread (find_analysis_python); analysis_python() waits for it
+void find_python_in_background();
+std::string python_place(bool wait);       // places().python, or the one found so ('' while not, without 'wait')
 
 // ---- tables (runspec.py's constants)
 inline const char* const kQualities[] = {"exact", "smooth", "fast"};
@@ -140,6 +143,9 @@ public:
     std::string mean_field_extra;
     // TNG's own fields written after each snapshot, space-separated lamina tng-fields names (TNG_FIELDS; none by default)
     std::string tng_fields;
+    // the tables Explore's presets read, made after each snapshot and the void fates after the last, space-separated 'lamina
+    // explore tables' words (EXPLORE_TABLES; none by default)
+    std::string tables;
     // the face gradient's stream-average twins, space-separated PS_STREAM_TWINS words (divergence gradient shear
     // vorticity; none by default)
     std::string stream_twins;
@@ -185,6 +191,8 @@ Env smooth_env(const JobSpec& s);                 // ... and the drivers' knobs 
 Problems run_option_problems(const JobSpec& s);
 // Snapshots without the columns of a TNG field that is ticked; 'several': the simulation is named too
 Problems tng_problems(const JobSpec& s, const std::string& sim_path, const std::vector<int64_t>& snapshots, bool several = false);
+// The void fates of a run with one snapshot, or with so many that they take long
+Problems fates_problems(const JobSpec& s, const std::string& sim_path, const std::vector<int64_t>& snapshots, const std::string& prefix, bool several = false);
 Env after_run_env(const JobSpec& s);              // the knobs of the steps after a run
 Env run_option_env(const JobSpec& s);
 Env gpu_pin_env(std::optional<bool> gpu);
@@ -333,7 +341,7 @@ inline const char* const kPipelineOnlyKeys[] = {"SIMS",       "SNAPS",       "NU
                                                 "CENTER",     "PLANES",      "THICKNESS",    "SUPERSAMPLE",
                                                 "PLANE_WINDOW", "GRID_SIZE", "FORCE",        "DRY_RUN", "PYTHON"};
 std::string figures_root();                        // dtfelib.cli.FIGURES_ROOT: $LAMINA_FIGURES_ROOT, else python/figures
-std::string analysis_python();                     // the Python the commands name (places().python, else python3)
+std::string analysis_python();                     // the Python the commands name (python_place, else python3)
 std::vector<std::string> words(const std::string& text);   // a typed list: commas and spaces alike
 Env plot_env(const std::string& data_root, const std::string& sim);
 // [u0, u1, v0, v1] from a 'u0 u1 v0 v1' window (Mpc); nullopt when blank; std::invalid_argument (Python's message)
@@ -434,6 +442,9 @@ std::optional<times::Expected> snapshots_time(const JobSpec& s, const std::vecto
                                               const std::string& sim, const std::string& data_root,
                                               const std::vector<int64_t>& snapshots, int64_t grid, double points);
 std::optional<bool> hdf5_has(const std::string& path, const std::string& dataset);    // nullopt: cannot tell
+// The programs' options for the copies that they make with their grids (../grid_copies.h): the coarse ones, and the fast-read ones as
+// BRICK_GRIDS has them ("0", "1", "all"), not where they would leave less than kKeepFreeBytes of their disk free
+std::vector<std::string> copies_args(bool coarse, const std::string& bricks);
 std::vector<std::string> extra_options(const std::string& text);   // shlex.split, [] when the quotes do not close
 // What a snapshot file says of itself; an empty value: it does not say
 struct FileTells {
@@ -441,6 +452,8 @@ struct FileTells {
     std::optional<int> dim;
     std::optional<double> box;                     // in the file's length unit
     std::optional<bool> initial_positions;
+    bool unread = false;                           // it is there, but cannot be read now
+    bool operator==(const FileTells&) const = default;
 };
 FileTells file_tells(const std::string& path);
 inline constexpr double kSmallBoxMpc = 1, kLargeBoxMpc = 8000;     // a box outside these is most likely in another unit
@@ -560,11 +573,13 @@ struct SnapshotState {
     int64_t of = 0, gc_of = 0;                     // how many the first one says there are (0: it does not say)
     bool merged = false, gc_merged = false;
     bool whole = false, gc_whole = false;          // every chunk is there
+    bool operator==(const SnapshotState&) const = default;
 };
 struct SimState {
     int64_t tree_chunks = 0;                       // (these do not say how many there are)
     bool tree_merged = false, ics_raw = false, ics_converted = false;
     bool ics_whole = false;
+    bool operator==(const SimState&) const = default;
 };
 SnapshotState snapshot_state(const std::string& sim_path, int64_t n);
 SimState sim_state(const std::string& sim_path);
@@ -664,6 +679,7 @@ struct OnDisk {
     int64_t side = 0;                 // its cells per side, the largest where there are several; 0: cannot be told
     bool old = false;                 // the snapshot file has changed since
     std::string text;                 // "512³", "512³, out of date", "512³ stack", "40 of 512 slices"; '' for none
+    bool operator==(const OnDisk&) const = default;
 };
 OnDisk grids_on_disk(const std::string& snapdir, const std::string& prefix, const std::string& estimator);
 OnDisk plot_grids_on_disk(const std::string& snapdir, const std::string& method, const std::string& prefix);    // has_grids
@@ -688,6 +704,7 @@ struct SnapInfo {
     int64_t n = 0;
     std::optional<double> z;
     bool done = false;
+    bool operator==(const SnapInfo&) const = default;
 };
 // a simulation's merged snapshots: number, redshift (header), and whether done(snapdir) (else: has_outputs)
 std::vector<SnapInfo> snapshots(const std::string& sim_path, const std::function<bool(const std::string&)>& done = {},

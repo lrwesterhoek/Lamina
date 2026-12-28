@@ -29,9 +29,10 @@ std::optional<double> earlier_peak_gb(const std::vector<runlog::RunRecord>& runs
 
 // The bytes one snapshot's run writes: 'sure' what the run refuses to start without (its own files, the mean-field grids
 // and the coarse copies), 'extra' the fast-read copies and the tessellation that are ticked, which are left out where they
-// would leave less than kKeepFreeBytes (util.h) free.
+// would leave less than kKeepFreeBytes (util.h) free; 'tables' those of Explore's presets, 'fates' its table of the void
+// fates, once all are done (left out by preset_needs.h's keep_free).
 struct WriteNeed {
-    double sure = 0, extra = 0;
+    double sure = 0, extra = 0, tables = 0, fates = 0;
 };
 WriteNeed write_need(const JobSpec& s, const json::object& plan);
 // what 'n' snapshots fill of a disk with 'free' bytes

@@ -19,6 +19,9 @@ namespace lamina {
 struct CatalogueOptions {
     double smooth_mpc = 0, smooth_cells = 0, memory_gb = 0;
     int coarsen = 0, footprint = 0;
+    // for halos, galaxies and other sparse samples: the "measured" distinct rule and the "sigma" window (voids.h), in a file of
+    // its own ('_sparse')
+    bool sparse = false;
     bool python = false, no_raw = false, no_extrema = false, force = false;
     bool status_only = false;         // find the file and test it, never build (lamina voids --status)
     std::string out, cache_dir;
@@ -36,6 +39,9 @@ struct CatalogueOptions {
 // those whose largest curvature semi-axis passes 10 smoothing lengths or half the box, which left out the largest voids.
 // Under the Python pipeline's rules the default is its own, "ellipsoid".
 inline std::string void_gate(const CatalogueOptions& o) { return !o.gate.empty() ? o.gate : o.python ? "ellipsoid" : "none"; }
+
+// The rules' name in the tables made from the catalogue.
+inline const char* rules_name(const CatalogueOptions& o) { return o.python ? "python" : o.sparse ? "sparse" : "default"; }
 
 struct CatalogueResult {
     VoidCatalogue cat;

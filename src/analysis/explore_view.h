@@ -24,8 +24,27 @@ struct NamedColours {
     std::vector<std::array<uint8_t, 3>> rgb;
     std::pair<double, double> range() const { return {-0.5, double(names.size()) - 0.5}; }
 };
-const NamedColours* named_colours(const std::string& cmap);     // "classes", "classes2d", "flag"
+// "classes", "classes2d", "flag"; the grids of classes: "fold_class", "nexus_class"; "web", "web_halos" (these beside each
+// other and the density: one palette); folded_cmap's
+const NamedColours* named_colours(const std::string& cmap);
+std::string folded_cmap(const std::string& a, const std::string& b);      // folded in neither of two runs (0), in both, in 'a' only, in 'b' only
 std::array<uint8_t, 768> lut_over(const std::string& cmap, double lo, double hi);   // lut, a named value's colour its own
+
+// 'streams' over the count of streams: this range and no other, and the ticks of its colours, 1, 3, 5, 7, 9 and 11 or
+// more (none for another colour map, range or scale)
+inline constexpr std::pair<double, double> kStreamRange{0.0, 12.0};
+bool stream_bands(const std::string& field, const std::string& cmap, bool log);
+std::vector<std::pair<double, std::string>> band_ticks(const std::string& cmap, double lo, double hi, bool log);
+
+// ---- two fields in one map: the colours of one, each as bright as it can be, times a brightness 0 .. 1 that the
+// density of the same cells gives: its log10 from kLightClip % of the cube's cells to all but kLightClip %, from
+// kLightFloor (the hue still to be seen) to 1. Of a signed field from kLightFloorSigned: the colours beside its white are
+// pale, and as dark as kLightFloor a pale red is a brown and a void's black
+inline constexpr double kLightClip = 1.0, kLightFloor = 0.12, kLightFloorSigned = 0.3, kLightPower = 0.8;
+double lightness(double density, double lo, double hi, double floor = kLightFloor);       // lo, hi: log10; no density: the floor
+void full_bright(uint8_t* rgb);                               // the colour with its hue and saturation, at full brightness
+std::array<uint8_t, 768> full_bright(std::array<uint8_t, 768> lut);
+std::vector<std::pair<double, std::string>> light_ticks(double lo, double hi);     // a few densities on its log10 scale
 
 // log10 of the positive values; the others (zero, negative) at the smallest positive one's level ('floor', as
 // grids.py drew them: the bottom of the scale) or NaN (no value on a log scale)

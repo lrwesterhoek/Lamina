@@ -44,7 +44,8 @@ enum { SUM_VELOCITY = 1,   // the volume integral of the velocity
        SUM_SECOND = 32,    // ... and of density times velocity times velocity (with SUM_MOMENTUM)
        SUM_FACE_MOMENTUM = 64,   // ... and over each cell's lower faces the integral of density times (velocity, 1) (with SUM_FACES)
        SUM_GRADIENT = 128,       // ... and the volume integral of each tetrahedron's own velocity gradient (with SUM_VELOCITY)
-       NO_BITS = 256 };          // the caustic bits are not kept
+       NO_BITS = 256,            // the caustic bits are not kept
+       SUM_OPEN = 512 };         // ... and the open faces' share of the streams' own gradient (OpenFace; with SUM_FLUX)
 
 // Four doubles (NEON: two registers). gcc keeps its 32-byte stack slots aligned on every system but Windows: unaligned moves there, and
 // they cost nothing. clang drops 'aligned' from the type on its way through a template: the natural alignment, which Block's scratch has
@@ -91,7 +92,7 @@ MESH_INLINE Pair square(Vec const a) { return Pair{ a * a, a * next( a ) }; }
      [16..31] the same three, then area own, area run, for the plane x = i + 1 ABOVE the cell (the 4th: density x v_x)
      [32..47] ... for the plane y = j + 1 above the cell (the 4th: density x v_y)
      [30] and [48..51] what the faces' level lines give the plane z = k: its area, and the velocity (the 4th: density x v_z)
-                       (Sweep only: the rest of that plane's sums are the running ones)
+                       (the rest of that plane's sums are the running ones)
    Behind them, where they are asked for, the sums weighted by the density:
      momentumAt      own, R0, R1 of density x (v, 1)
      faceMomentumAt  the same three for the plane x = i + 1, for the plane y = j + 1, and what the level lines give the plane z = k
@@ -164,8 +165,8 @@ struct Block
     std::vector<double> volume;         // plain(S): the volume's own and run
     std::vector<int32_t> ends;          // each column's touched layers (reach; first > last: none)
     std::vector<uint16_t> mask;         // the caustic bits of the tetrahedra with a face piece in the cell
-    std::vector<double> folds;          // OpenFace: 12 per cell, by the plane's axis ([4 j + i]: the velocity's component i)
-    std::vector<int32_t> foldLo, foldHi;   // ... each column's layers with any
+    std::vector<double> folds;          // OpenFace: 12 per cell, by the plane's axis ([4 j + i]: the velocity's component i; the 4th: any)
+    std::vector<int32_t> foldEnds;      // ... each column's layers with any, as 'ends'
     std::vector<CellSums> sums;         // flush: one column's
     std::vector<WeightedSums> weighted; // ... with SUM_MOMENTUM
     std::vector<GradientSums> slopes;   // ... with SUM_GRADIENT
@@ -200,19 +201,22 @@ struct Block
     void startFolds()
     {
         size_t const col = size_t( dim[0] ) * size_t( dim[1] ), n = col * size_t( dim[2] );
-        if ( folds.size() < 12 * n ) folds.assign( 12 * n, 0. );     // (else zero: clearFolds)
-        if ( foldLo.size() < col ) { foldLo.resize( col ); foldHi.resize( col ); }
-        std::fill_n( foldLo.begin(), col, dim[2] );
-        std::fill_n( foldHi.begin(), col, -1 );
+        if ( folds.size() < 12 * n + 4 ) folds.assign( 12 * n + 4, 0. );     // (else zero: clearFolds)
+        if ( foldEnds.size() < 2 * col ) foldEnds.resize( 2 * col );
+        for (size_t c = 0; c < col; ++c) { foldEnds[2 * c] = dim[2]; foldEnds[2 * c + 1] = 1; }
     }
-    double *foldColumn(size_t const col) { return folds.data() + col * size_t( dim[2] ) * 12; }
+    double *foldCells() { return aligned( folds ); }
+    double *foldColumn(size_t const col) { return foldCells() + col * size_t( dim[2] ) * 12; }
+    int foldLo(size_t const col) const { return foldEnds[2 * col]; }
+    int foldHi(size_t const col) const { return -foldEnds[2 * col + 1]; }
     void clearFolds(size_t const col)
     {
-        if ( foldHi[col] >= foldLo[col] )
-            std::memset( foldColumn( col ) + 12 * size_t( foldLo[col] ), 0, size_t( foldHi[col] - foldLo[col] + 1 ) * 12 * sizeof( double ) );
+        int const lo = foldLo( col ), hi = foldHi( col );
+        if ( hi >= lo ) std::memset( foldColumn( col ) + 12 * size_t( lo ), 0, size_t( hi - lo + 1 ) * 12 * sizeof( double ) );
     }
 
-    double *cells() { return cell.data() + ( ( 32 - ( reinterpret_cast<uintptr_t>( cell.data() ) & 31u ) ) & 31u ) / sizeof( double ); }
+    static double *aligned(std::vector<double> &v) { return v.data() + ( ( 32 - ( reinterpret_cast<uintptr_t>( v.data() ) & 31u ) ) & 31u ) / sizeof( double ); }
+    double *cells() { return aligned( cell ); }
 
     /* The block's sums: f(i, j, k0, k1, sums, bits) for the touched layers k0 .. k1 of every column (sums and bits by k), then
        the scratch is zero again.
@@ -426,7 +430,7 @@ struct Cut
     MESH_INLINE void chordY(Vec a, Vec b, double const dl, long const col)
     {
         double za = a[2], zb = b[2];
-        if ( za > zb ) { std::swap( a, b ); std::swap( za, zb ); }
+        if ( za > zb ) { Vec const c = a; a = b; b = c; std::swap( za, zb ); }   // (std::swap would forget how a Vec is aligned)
         int const top = int( std::ceil( zb ) ) - 1;
         int k = std::min( int( std::floor( za ) ), top );
         touch( col, k, top );
@@ -467,7 +471,7 @@ struct Cut
         double const dl = b[1] - a[1];
         if ( dl == 0. ) return;
         double za = a[2], zb = b[2];
-        if ( za > zb ) { std::swap( a, b ); std::swap( za, zb ); }
+        if ( za > zb ) { Vec const c = a; a = b; b = c; std::swap( za, zb ); }
         double const ya = a[1], yb = b[1], dy = yb - ya, dz = zb - za;
         int const step = dy > 0. ? 1 : -1;
         int j, jEnd;
@@ -834,8 +838,7 @@ struct OpenFace
         }
         Vec const at = value + ( p[0][a] - ref[a] ) * da + ( p[0][b] - ref[b] ) * db;
         Vec const I = ( 0.5 * A ) * at + ( Ma * ( 1. / 6. ) ) * da + ( Mb * ( 1. / 6. ) ) * db;
-        B.foldLo[col] = std::min( B.foldLo[col], k );
-        B.foldHi[col] = std::max( B.foldHi[col], k );
+        reach( B.foldEnds.data(), long( col ), k, k );
         double *const c = B.foldColumn( col ) + 12 * size_t( k );
         for (int j = 0; j < 3; ++j)
             for (int i = 0; i < 3; ++i) c[4 * j + i] += n[j] * I[i];
@@ -868,7 +871,8 @@ struct OpenFace
         next( p, count, last );
     }
 
-    static void face(Block &B, Vec const (&P)[3], Vec const (&v)[3], double const w)
+    // (only: >= 0, the sums for that axis alone)
+    static void face(Block &B, Vec const (&P)[3], Vec const (&v)[3], double const w, int const only = -1)
     {
         Vec const e = P[1] - P[0], f = P[2] - P[0];
         double const N[3] = { e[1] * f[2] - e[2] * f[1], e[2] * f[0] - e[0] * f[2], e[0] * f[1] - e[1] * f[0] };
@@ -880,7 +884,7 @@ struct OpenFace
         Vec const d1 = v[1] - v[0], d2 = v[2] - v[0];
         F.da = inv * ( f[F.b] * d1 - e[F.b] * d2 );
         F.db = inv * ( e[F.a] * d2 - f[F.a] * d1 );
-        for (int j = 0; j < 3; ++j) F.n[j] = w * N[j] * inv;
+        for (int j = 0; j < 3; ++j) F.n[j] = only < 0 || j == only ? w * N[j] * inv : 0.;
         F.cut<0>( P, 3, 0 );
     }
 };
@@ -892,26 +896,36 @@ struct OpenFace
      - on the side x = i + 1: a stretch of the face's chord in that plane, which the plane's own sums want as well;
      - on a layer's plane z = c: a stretch of the face's level line. The pieces below and above it share it with opposite signs,
        and what is left of the two is a transfer between those two cells alone;
-     - on the face's own edges. The terms are LINEAR in the face's numbers, so an edge's faces are added up first (Edge) and the
+     - on the face's own edges. The terms are LINEAR in the face's numbers, so an edge's faces are added up first (Joined) and the
        edge is followed through the grid ONCE for all of them (some five faces).
    With u the height in the layer, a = dz/dx on the face, V a value on it and b = dV/dx (both slopes at constant y):
        f = 1: x     f = u: x u - a x^2 / 2     f = u^2 / 2: (x u^2 - a x^2 u + a^2 x^3 / 3) / 2
        f = V: x V - b x^2 / 2     f = V u: x V u - x^2 (a V + b u) / 2 + a b x^3 / 3.
-   A steep face (large a) would lose digits to these cancelling terms: it goes to Cut, as does one of a very thin tetrahedron. */
+   A steep face (large a) would lose digits to these cancelling terms: it goes to Cut, as does one of a very thin tetrahedron.
+   mesh_batch.h does this for four lines at a time. Here it is line by line, for the blocks that also want the sums weighted by the
+   density. */
 
-// The faces around one edge, added up with the sign of the edge's direction in each face's outline
-struct Edge
+constexpr double STEEP = 256.;      // the largest slope of a face that the sweep takes
+constexpr double TINY = 1e-8;       // (a stretch this short is rounding or mesh_deposit.h's GENERIC, and marks no cell)
+
+// The faces around one edge, added up with the sign of the edge's direction in each face's outline: with the velocity ...
+template <bool VEL, bool GRA, bool OWN> struct Joined
 {
-    Vec m;               // sums of r, r a, w, w a
-    Vec G0, G1, G2;      // of G, G a, G a^2 (4th lane: the momentum along z)
+    Vec G0, G1, G2;      // of G, G a, G a^2 (4th lane: the momentum along z, or where that is free r and r a)
+    Vec m;               // of r, r a, w, w a
     Vec B, AB;           // of w b (4th: r b_z) and of w a b
-    uint32_t from, to;   // its vertices in the block
-    uint16_t mask;
-    bool open;           // some face with w != 0
+    Vec d[GRA ? 3 : 0], ad[GRA ? 3 : 0];     // of the gradient's jump, and of it times a
+    Vec C[OWN ? 1 : 0];  // (TurnedOpen)
 };
-
-// ... and with SUM_GRADIENT: sums of J.d, and of J.d a
-struct EdgeGradient { Vec r[3], ra[3]; };
+// ... and without
+template <> struct Joined<false, false, false> { Vec m; };
+// Which edge, the caustic bits of its faces, and whether one of these has w != 0, or was left out by the sweep
+struct Rim
+{
+    uint32_t ends = 0;
+    uint16_t mask = 0;
+    bool open = false;
+};
 
 // the slope of a face's height at constant y, and of its velocity: false for a face too steep or too heavy for the sweep
 struct Slopes
@@ -1018,48 +1032,24 @@ constexpr double GAUSS3[3][2] = { { -0.77459666924148337704, 5. / 9. }, { 0., 8.
 template <int S>
 struct Sweep
 {
-    static constexpr bool VEL = ( S & SUM_VELOCITY ) != 0, FAC = ( S & SUM_FACES ) != 0, FLX = ( S & SUM_FLUX ) != 0;
-    static constexpr bool FOUR = FLX || ( S & SUM_LINEAR ) != 0;
-    static constexpr bool MOM = ( S & SUM_MOMENTUM ) != 0, SEC = ( S & SUM_SECOND ) != 0, FMO = ( S & SUM_FACE_MOMENTUM ) != 0;
-    static constexpr bool GRA = ( S & SUM_GRADIENT ) != 0;
+    static constexpr bool FAC = ( S & SUM_FACES ) != 0, FLX = ( S & SUM_FLUX ) != 0, SEC = ( S & SUM_SECOND ) != 0, FMO = ( S & SUM_FACE_MOMENTUM ) != 0;
+    static_assert( ( S & SUM_VELOCITY ) != 0 && ( S & SUM_MOMENTUM ) != 0 && ( S & ( SUM_LINEAR | SUM_GRADIENT | NO_BITS ) ) == 0, "mesh_batch.h does these" );
     static constexpr int N = stride( S );
-    static constexpr double STEEP = 256., TINY = 1e-8;    // (TINY: a stretch this short is rounding or mesh_deposit.h's GENERIC, and marks no cell)
 
-    double *cells, *volume;
+    double *cells;
     uint16_t *bits;
     int32_t *ends;
     long ny, nz;
-    double lo[2], hi[2];             // the wanted columns (Block::only): lines and edges are followed inside them alone, ...
-    bool narrow;                     // ... where they are not all
     Vec base;                        // (the block's velocity, -1: what a velocity less it is, with a 1 behind)
 
-    // (after Block::start and Block::only)
-    explicit Sweep(Block &B) : cells( B.cells() ), volume( B.volume.data() ), bits( B.mask.data() ), ends( B.ends.data() ), ny( B.dim[1] ), nz( B.dim[2] ),
-                               lo{ double( B.from[0] ), double( B.from[1] ) }, hi{ double( B.to[0] ), double( B.to[1] ) }, narrow( B.narrow ),
+    // (after Block::start)
+    explicit Sweep(Block &B) : cells( B.cells() ), bits( B.mask.data() ), ends( B.ends.data() ), ny( B.dim[1] ), nz( B.dim[2] ),
                                base{ B.base[0], B.base[1], B.base[2], -1. } {}
-
-    // a part of the way from p (t = 0) to q (t = 1)
-    struct Part { double from = 0., to = 1.; };
-    // ... the one inside the wanted columns, seen along x (AXES & 1) and y (AXES & 2); false: there is none
-    template <int AXES> MESH_INLINE bool inside(Vec const p, Vec const q, Part &T) const
-    {
-        for (int d = 0; d < 2; ++d)
-        {
-            if ( !( AXES >> d & 1 ) ) continue;
-            double const a = p[d], b = q[d], way = b - a;
-            if ( std::max( a, b ) <= lo[d] || std::min( a, b ) > hi[d] ) return false;   // (on a plane: the cells below it)
-            if ( a < lo[d] ) T.from = std::max( T.from, ( lo[d] - a ) / way );
-            if ( b < lo[d] ) T.to = std::min( T.to, ( lo[d] - a ) / way );
-            if ( a > hi[d] ) T.from = std::max( T.from, ( hi[d] - a ) / way );
-            if ( b > hi[d] ) T.to = std::min( T.to, ( hi[d] - a ) / way );
-        }
-        return T.from < T.to;
-    }
 
     MESH_INLINE void touch(long const col, int const a, int const b) { reach( ends, col, a, b ); }
     MESH_INLINE void mark(long const cell, uint16_t const mask, double const length)
     {
-        if constexpr ( ( S & NO_BITS ) == 0 ) bits[cell] |= length > TINY ? mask : uint16_t( 0 );
+        bits[cell] |= length > TINY ? mask : uint16_t( 0 );
     }
 
     // The cells along one axis of the way from p (t = 0) to q (t = 1): the first one, the crossings and where they lie
@@ -1076,27 +1066,6 @@ struct Sweep
             i = q >= p ? c : -1 - c;
             step = inv;
             at = ( double( c + 1 ) - a ) * inv;
-            t = n > 0 ? at : 2.;
-        }
-        // a part of the way, and its cells among [first, end). (The crossings stay those of the whole way: one almost in a plane would
-        // lose its digits with its ends moved)
-        MESH_INLINE void part(Part const &T)
-        {
-            if ( n > 0 && at <= T.from )
-            {
-                int const passed = std::min( n, int( ( T.from - at ) / step ) + 1 );
-                i += passed * s; n -= passed; at += passed * step;
-            }
-            if ( n > 0 ) n = at < T.to ? std::min( n, int( std::ceil( ( T.to - at ) / step ) ) ) : 0;
-            t = n > 0 ? at : 2.;
-        }
-        MESH_INLINE void part(Part const &T, double const first, double const end)
-        {
-            part( T );
-            int const a = int( first ), b = int( end ) - 1, from = std::max( std::min( i, b ), a ), to = std::max( std::min( i + n * s, b ), a );
-            if ( n > 0 ) at += std::abs( from - i ) * step;
-            i = from;
-            n = std::abs( to - from );
             t = n > 0 ? at : 2.;
         }
         // crosses into the next cell where 'go'
@@ -1133,294 +1102,65 @@ struct Sweep
         v[2] += L * Q.p;
     }
 
-    /* THE ORDINARY FACE (J.w = 0), and any face where no velocity is summed: all its lines in the planes of an axis, four side by side. They
-       are most of a run's time on a grid finer than the particles, of some four stretches each, and one by one the processor would mostly
-       guess wrong where each ends: side by side, a line that is through stands still, its stretches of length 0. The sums are those of
-       chordX, chordY and level below. A: the planes' axis. OPEN: J.w is not 0 */
-    typedef long long Index __attribute__(( vector_size( 32 ), aligned( 8 ), may_alias ));
-    typedef int32_t Small __attribute__(( vector_size( 16 ), aligned( 4 ), may_alias ));
-    static MESH_INLINE Vec all(double const c) { return Vec{ c, c, c, c }; }
-    static MESH_INLINE Vec pick(Index const m, Vec const a, Vec const b) { return m ? a : b; }
-    static MESH_INLINE Vec least4(Vec const a, Vec const b) { return a < b ? a : b; }
-    static MESH_INLINE Vec most4(Vec const a, Vec const b) { return a > b ? a : b; }
-    static MESH_INLINE Vec whole(Vec const v) { return __builtin_convertvector( __builtin_convertvector( v, Small ), Vec ); }   // (v >= 0)
-
-    // the cells along one axis of four lines from p to q (as Way, for coordinates that are not negative)
-    struct Ways
-    {
-        Vec n, at, t, step, s, first;     // crossings left, the next one and where it counts, their distance; +-1; the first cell
-        MESH_INLINE Ways(Vec const p, Vec const q)
-        {
-            Index const up = q >= p;
-            Vec const lo = pick( up, p, q ), hi = pick( up, q, p ), one = all( 1. ), none = {};
-            Vec const a = whole( lo ), top = whole( hi ), e = top - pick( top == hi, one, none );   // (its cells: a .. e)
-            n = pick( e > a, e - a, none );
-            s = pick( up, one, -one );
-            first = pick( up, e - n, a + n );
-            Vec const inv = one / ( q - p );                                                         // (infinite: then n = 0)
-            step = pick( up, inv, -inv );
-            at = ( first + pick( up, one, none ) - p ) * inv;
-            t = pick( n > none, at, all( 2. ) );
-        }
-        // (as Way::part)
-        MESH_INLINE void part(Vec const from, Vec const to)
-        {
-            Vec const one = all( 1. ), none = {};
-            Index const late = ( n > none ) & ( at <= from );
-            Vec const passed = pick( late, least4( n, whole( pick( late, ( from - at ) / step, none ) ) + one ), none );
-            first += passed * s;
-            n -= passed;
-            at += pick( late, passed * step, none );
-            Index const more = ( n > none ) & ( at < to );
-            Vec const left = pick( more, ( to - at ) / step, none ), below = whole( left );
-            n = pick( more, least4( n, below + pick( below < left, one, none ) ), none );
-            t = pick( n > none, at, all( 2. ) );
-        }
-        MESH_INLINE void part(Vec const from, Vec const to, double const cell0, double const cell1)
-        {
-            part( from, to );
-            Vec const none = {}, a = all( cell0 ), b = all( cell1 - 1. );
-            Vec const start = most4( least4( first, b ), a ), end = most4( least4( first + n * s, b ), a ), off = ( start - first ) * s;
-            at += pick( n > none, pick( off < none, -off, off ) * step, none );
-            first = start;
-            n = ( end - start ) * s;
-            t = pick( n > none, at, all( 2. ) );
-        }
-        MESH_INLINE void next(Index const go)
-        {
-            Vec const one = all( 1. ), none = {};
-            at += pick( go, step, none );
-            n -= pick( go, one, none );
-            t = pick( n > none, at, all( 2. ) );
-        }
-    };
-
-    // four lines from p, d long: the part of each with its coordinate between a and b (as inside)
-    static MESH_INLINE void within(Vec const p, Vec const d, double const a, double const b, Vec &from, Vec &to)
-    {
-        Vec const A = all( a ), B = all( b ), q = p + d, atA = ( A - p ) / d, atB = ( B - p ) / d, none = {}, one = all( 1. );
-        from = most4( from, pick( p < A, atA, pick( p > B, atB, none ) ) );
-        to = least4( to, pick( q < A, atA, pick( q > B, atB, one ) ) );
-        to = pick( ( most4( p, q ) <= A ) | ( least4( p, q ) > B ), none, to );
-    }
-
-    template <int A, bool OPEN>
-    MESH_INLINE void lines(Vec const (&P)[3], Jump const &J, double const slope, Vec const (&G)[3])
-    {
-        int a = 0, b = 1, c = 2;
-        bool even = true;
-        if ( P[a][A] > P[b][A] ) { std::swap( a, b ); even = !even; }
-        if ( P[b][A] > P[c][A] ) { std::swap( b, c ); even = !even; }
-        if ( P[a][A] > P[b][A] ) { std::swap( a, b ); even = !even; }
-        double const za = P[a][A], zb = P[b][A], zc = P[c][A];
-        double from = std::ceil( za ), end = zc;
-        if constexpr ( A != 2 )
-            if ( narrow ) { from = std::max( from, lo[A] + 1. ); end = std::min( end, hi[A] + 0.5 ); }   // (a plane goes with the cells below it)
-        if ( !( from < end ) ) return;
-        constexpr int U = A == 1 ? 0 : 1, V = A == 2 ? 0 : 2;       // the plane's own axes: that of the integral, and the height (or x)
-        double const inv = 1. / ( zc - za ), invAB = zb > za ? 1. / ( zb - za ) : 0., invBC = zc > zb ? 1. / ( zc - zb ) : 0.;
-        double const turn = even == ( A != 1 ) ? 1. : -1.;          // (the line goes from the side a b c to the side a c, or back; y = j seen from behind)
-        Vec const Lu = all( ( P[c][U] - P[a][U] ) * inv ), Lv = all( ( P[c][V] - P[a][V] ) * inv );
-        Vec const ABu = all( ( P[b][U] - P[a][U] ) * invAB ), ABv = all( ( P[b][V] - P[a][V] ) * invAB );
-        Vec const BCu = all( ( P[c][U] - P[b][U] ) * invBC ), BCv = all( ( P[c][V] - P[b][V] ) * invBC );
-        Vec const Au = all( P[a][U] ), Av = all( P[a][V] ), Bu = all( P[b][U] ), Bv = all( P[b][V] );
-        for (; from < end; from += 4.)
-        {
-            Vec z = all( from ) + Vec{ 0., 1., 2., 3. };
-            Index real = z < all( end );
-            z = pick( real, z, all( from ) );                       // (the others: the first one's place, with no weight)
-            Vec const zA = z - za, zB = z - zb;
-            Index const low = z < all( zb );
-            Vec const pu = pick( low, Au + zA * ABu, Bu + zB * BCu ), pv = pick( low, Av + zA * ABv, Bv + zB * BCv );
-            Vec const du = Au + zA * Lu - pu, dv = Av + zA * Lv - pv;
-            Vec t0 = {}, t1 = all( 1. );
-            if ( narrow )
-            {
-                within( pu, du, lo[U], hi[U], t0, t1 );
-                if constexpr ( A == 2 ) within( pv, dv, lo[V], hi[V], t0, t1 );
-                real &= t0 < t1;
-                if ( !( real[0] | real[1] | real[2] | real[3] ) ) continue;
-                t0 = pick( real, t0, Vec{} );                       // (the others stand still where they begin)
-                t1 = pick( real, t1, Vec{} );
-            }
-            line<A, OPEN>( z, pu, pv, du, dv, t0, t1, pick( real, all( turn ), Vec{} ), J, slope, G );
-        }
-    }
-
-    template <int A, bool OPEN>
-    MESH_INLINE void line(Vec const z, Vec const pu, Vec const pv, Vec const du, Vec const dv, Vec t0, Vec const end, Vec const weight,
-                          Jump const &J, double const slope, Vec const (&G)[3])
-    {
-        Ways Y( pu, pu + du ), Q( pv, pv + dv );
-        if ( narrow )
-        {
-            Y.part( t0, end, lo[A == 1 ? 0 : 1], hi[A == 1 ? 0 : 1] );
-            if constexpr ( A == 2 ) Q.part( t0, end, lo[0], hi[0] );
-            else Q.part( t0, end );
-        }
-        Vec const none = {}, length = weight * du;
-        // the cell's column and place, as whole numbers
-        Vec const plane = z - 1.;
-        double const NY = double( ny ), NZ = double( nz );
-        Vec column = A == 0 ? plane * NY + Y.first : A == 1 ? Y.first * NY + plane : Q.first * NY + Y.first;
-        Vec place = column * NZ + ( A == 2 ? plane : Q.first );
-        Vec const colY = A == 1 ? Y.s * NY : Y.s, colQ = A == 2 ? Q.s * NY : none, atY = colY * NZ, atQ = A == 2 ? colQ * NZ : Q.s;
-        Vec side = Q.first, v1 = pv + t0 * dv;                        // (of the cell, along V)
-        Vec const count = Y.n + Q.n;
-        for (int left = int( std::max( std::max( count[0], count[1] ), std::max( count[2], count[3] ) ) ); ; --left)
-        {
-            Index const inQ = Q.t < Y.t;
-            Vec const t = pick( inQ, Q.t, Y.t ), t1 = pick( t < end, t, end ), v2 = pv + t1 * dv, part = t1 - t0, L = length * part;
-            Vec const u1 = v1 - side, u2 = v2 - side;
-            Small const at = __builtin_convertvector( place, Small ), col = __builtin_convertvector( column, Small ), K = at - col * int32_t( nz );
-            if constexpr ( A != 2 )
-            {
-                Vec const Lu = ( 0.5 * L ) * ( u1 + u2 ), e = Lu - ( 0.5 * slope ) * L;
-                Vec const Luu = VEL ? ( L * ( 1. / 3. ) ) * ( u1 * ( u1 + u2 ) + u2 * u2 ) : none, up = ( side - 0.5 ) * L;
-                Vec const near = Luu - slope * Lu + ( slope * slope * ( 1. / 3. ) ) * L;
-                for (int l = 0; l < 4; ++l)
-                {
-                    touch( col[l], K[l], K[l] );
-                    double *const c = cells + N * long( at[l] );
-                    if constexpr ( A == 0 )
-                    {
-                        *reinterpret_cast<Half*>( c ) += J.r * Half{ e[l], L[l] };
-                        if constexpr ( OPEN ) *reinterpret_cast<Half*>( volume + 2 * long( at[l] ) ) += J.w * Half{ e[l], L[l] };
-                        if constexpr ( VEL )
-                        {
-                            Vec *const v = reinterpret_cast<Vec*>( c );
-                            v[1] -= ( 0.5 * near[l] ) * G[2];
-                            v[2] -= ( e[l] + up[l] ) * G[2];
-                            v[3] += L[l] * G[2];
-                        }
-                        if constexpr ( GRA ) Cut<S, false>::addGradient( c, e[l], L[l], J.d );
-                    }
-                    if constexpr ( FAC )
-                    {
-                        Vec *const v = reinterpret_cast<Vec*>( c + 16 + 16 * A );
-                        v[0] -= ( 0.5 * Luu[l] ) * G[A];
-                        v[1] -= ( Lu[l] + up[l] ) * G[A];
-                        v[2] += L[l] * G[A];
-                    }
-                }
-            }
-            else
-            {
-                Vec const uu = u1 * u1 + u2 * u2, X2 = ( ( 1. / 6. ) * slope * L ) * ( uu + u1 * u2 ), m = J.r * X2;
-                Vec const X3 = VEL ? ( ( 1. / 24. ) * slope * slope * L ) * ( ( u1 + u2 ) * uu ) : none;
-                for (int l = 0; l < 4; ++l)
-                {
-                    touch( col[l], K[l], K[l] + 1 );
-                    double *const c = cells + N * long( at[l] );
-                    c[0] -= m[l]; c[N] += m[l];
-                    if constexpr ( OPEN ) { double *const o = volume + 2 * long( at[l] ), w = J.w * X2[l]; o[0] -= w; o[2] += w; }
-                    if constexpr ( VEL )
-                    {
-                        Vec *const v = reinterpret_cast<Vec*>( c ), *const above = reinterpret_cast<Vec*>( c + N );
-                        Vec const T = X3[l] * G[2];
-                        v[1] -= T; above[1] += T;
-                        if constexpr ( FAC ) above[12] -= X2[l] * G[2];
-                    }
-                    if constexpr ( GRA )
-                    {
-                        Vec *const g = reinterpret_cast<Vec*>( c + gradientAt( S ) ), *const gAbove = reinterpret_cast<Vec*>( c + N + gradientAt( S ) );
-                        for (int a = 0; a < 3; ++a) { Vec const s = X2[l] * J.d[a]; g[a] -= s; gAbove[a] += s; }
-                    }
-                }
-            }
-            if constexpr ( A != 1 && ( S & NO_BITS ) == 0 )
-            {
-                Vec const size = part * ( pick( du < none, -du, du ) + ( A == 0 ? none : pick( dv < none, -dv, dv ) ) );
-                for (int l = 0; l < 4; ++l)
-                {
-                    uint16_t const bit = size[l] > TINY && weight[l] != 0. ? J.mask : uint16_t( 0 );
-                    bits[at[l]] |= bit;
-                    if constexpr ( A == 2 ) bits[at[l] + 1] |= bit;
-                }
-            }
-            if ( !left ) break;
-            t0 = t1; v1 = v2;
-            Index const goY = ( ~inQ ) & (Index)( Y.n > none );
-            side += pick( inQ, Q.s, none );
-            column += pick( inQ, colQ, pick( goY, colY, none ) );
-            place += pick( inQ, atQ, pick( goY, atY, none ) );
-            Q.next( inQ );
-            Y.next( goY );
-        }
-    }
-
     // the plane x = i + 1: the face's chord from p (where its outline goes up in x) to q, its share of the cells below the plane too
-    MESH_INLINE void chordX(Vec const p, Vec const q, Vec const vp, Vec const vq, Part const &T, int const i, Jump const &J, Slopes const &F,
+    MESH_INLINE void chordX(Vec const p, Vec const q, Vec const vp, Vec const vq, int const i, Jump const &J, Slopes const &F,
                             Vec const (&G)[3], Weighted const &Q)
     {
         double const dl = q[1] - p[1], z0 = p[2], dz = q[2] - p[2], length = std::fabs( dl );
         Way Y( p[1], q[1] ), Z( p[2], q[2] );
-        if ( narrow ) { Y.part( T, lo[1], hi[1] ); Z.part( T ); }
-        Vec V0 = {}, dV = {}, X0 = {}, dX = {}, Bz = {};
-        if constexpr ( VEL )
-        {
-            Vec const d = vq - vp;
-            V0 = J.w * vp; dV = J.w * d; Bz = J.w * F.b;
-            X0 = V0; dX = dV;
-            if constexpr ( FLX )
-            {
-                Vec const only = { 0., 0., 0., J.r };
-                V0 += only * vp[2]; dV += only * d[2]; Bz += only * F.b[2];
-                X0 += only * vp[0]; dX += only * d[0];
-            }
-        }
-        double t0 = T.from, z1 = z0 + t0 * dz;
-        Vec V1 = V0 + t0 * dV, X1 = X0 + t0 * dX;
-        bool const heavy = MOM && Q.on;
         Vec const w0 = vp - base, dw = vq - vp;
-        Vec w1 = w0 + t0 * dw;
+        Vec V0 = J.w * vp, dV = J.w * dw, Bz = J.w * F.b, X0 = V0, dX = dV;
+        if constexpr ( FLX )
+        {
+            Vec const only = { 0., 0., 0., J.r };
+            V0 += only * vp[2]; dV += only * dw[2]; Bz += only * F.b[2];
+            X0 += only * vp[0]; dX += only * dw[0];
+        }
+        double t0 = 0., z1 = z0;
+        Vec V1 = V0, X1 = X0, w1 = w0;
         for (int left = Y.n + Z.n; ; --left)
         {
             bool const inZ = Z.t < Y.t;
-            double const t1 = left ? ( inZ ? Z.t : Y.t ) : T.to, z2 = z0 + t1 * dz;
+            double const t1 = left ? ( inZ ? Z.t : Y.t ) : 1., z2 = z0 + t1 * dz;
             int const K = Z.i;
             long const col = i * ny + Y.i, at = col * nz + K;
             double *const c = cells + at * N;
             double const L = dl * ( t1 - t0 ), u1 = z1 - K, u2 = z2 - K;
             double const Lu = 0.5 * L * ( u1 + u2 ), e = Lu - 0.5 * F.a * L;
             touch( col, K, K );
+            Vec *const v = reinterpret_cast<Vec*>( c );
+            double const Luu = L * ( 1. / 3. ) * ( u1*u1 + u1*u2 + u2*u2 ), sixth = L * ( 1. / 6. );
+            Vec const V2 = V0 + t1 * dV;
+            Vec const LV = ( 0.5 * L ) * ( V1 + V2 ), LVu = ( sixth * ( 2. * u1 + u2 ) ) * V1 + ( sixth * ( 2. * u2 + u1 ) ) * V2;
+            v[0] += Vec{ J.r * e, J.r * L, J.w * e, J.w * L };
+            v[1] += LVu - ( 0.5 * F.a ) * LV + ( F.a * L * ( 1. / 3. ) - 0.5 * Lu ) * Bz
+                    - ( 0.5 * ( Luu - F.a * Lu + F.a * F.a * L * ( 1. / 3. ) ) ) * G[2];
+            v[2] += LV - ( 0.5 * L ) * Bz - ( e + ( K - 0.5 ) * L ) * G[2];
+            v[3] += L * G[2];
+            if constexpr ( FAC )
             {
-                Vec *const v = reinterpret_cast<Vec*>( c );
-                double const Luu = L * ( 1. / 3. ) * ( u1*u1 + u1*u2 + u2*u2 ), sixth = L * ( 1. / 6. );
-                Vec const V2 = V0 + t1 * dV;
-                Vec const LV = ( 0.5 * L ) * ( V1 + V2 ), LVu = ( sixth * ( 2. * u1 + u2 ) ) * V1 + ( sixth * ( 2. * u2 + u1 ) ) * V2;
-                v[0] += Vec{ J.r * e, J.r * L, J.w * e, J.w * L };
-                v[1] += LVu - ( 0.5 * F.a ) * LV + ( F.a * L * ( 1. / 3. ) - 0.5 * Lu ) * Bz
-                        - ( 0.5 * ( Luu - F.a * Lu + F.a * F.a * L * ( 1. / 3. ) ) ) * G[2];
-                v[2] += LV - ( 0.5 * L ) * Bz - ( e + ( K - 0.5 ) * L ) * G[2];
-                v[3] += L * G[2];
-                if constexpr ( GRA ) Cut<S, true>::addGradient( c, e, L, J.d );
-                if constexpr ( FAC )
-                {
-                    Vec const X2 = X0 + t1 * dX;
-                    planeShare( c + 16, J.w, G[0], X1, X2, L, u1, u2, Lu, Luu, K );
-                    X1 = X2;
-                }
-                if constexpr ( MOM )
-                    if ( heavy )
-                    {   // (the strip is the cell's whole width: cubics)
-                        double const h = 0.5 * ( t1 - t0 ), tm = 0.5 * ( t0 + t1 );
-                        Strip<S, true> strip;
-                        for (int g = 0; g < 2; ++g)
-                        {
-                            double const t = tm + h * GAUSS2[g][0];
-                            strip.point( dl * h, 1., z0 + t * dz - K, w0 + t * dw, Q );
-                        }
-                        strip.add( c, Q, K );
-                        if constexpr ( FMO )
-                        {
-                            Vec const w2 = w0 + t1 * dw;
-                            planeWeighted( c + faceMomentumAt( S ), Q, w1, w2, L, u1, u2, Lu, Luu, K );
-                            w1 = w2;
-                        }
-                    }
-                V1 = V2;
+                Vec const X2 = X0 + t1 * dX;
+                planeShare( c + 16, J.w, G[0], X1, X2, L, u1, u2, Lu, Luu, K );
+                X1 = X2;
             }
+            if ( Q.on )
+            {   // (the strip is the cell's whole width: cubics)
+                double const h = 0.5 * ( t1 - t0 ), tm = 0.5 * ( t0 + t1 );
+                Strip<S, true> strip;
+                for (int g = 0; g < 2; ++g)
+                {
+                    double const t = tm + h * GAUSS2[g][0];
+                    strip.point( dl * h, 1., z0 + t * dz - K, w0 + t * dw, Q );
+                }
+                strip.add( c, Q, K );
+                if constexpr ( FMO )
+                {
+                    Vec const w2 = w0 + t1 * dw;
+                    planeWeighted( c + faceMomentumAt( S ), Q, w1, w2, L, u1, u2, Lu, Luu, K );
+                    w1 = w2;
+                }
+            }
+            V1 = V2;
             mark( at, J.mask, length * ( t1 - t0 ) );
             if ( !left ) break;
             t0 = t1; z1 = z2;
@@ -1430,27 +1170,24 @@ struct Sweep
     }
 
     // the plane y = j + 1: its own sums only
-    MESH_INLINE void chordY(Vec const p, Vec const q, Vec const vp, Vec const vq, Part const &T, int const j, Jump const &J, Vec const G,
+    MESH_INLINE void chordY(Vec const p, Vec const q, Vec const vp, Vec const vq, int const j, Jump const &J, Vec const G,
                             Weighted const &Q)
     {
         double const dl = p[0] - q[0], z0 = p[2], dz = q[2] - p[2];
         Way X( p[0], q[0] ), Z( p[2], q[2] );
-        if ( narrow ) { X.part( T, lo[0], hi[0] ); Z.part( T ); }
-        Vec const d = vq - vp;
-        Vec V0 = J.w * vp, dV = J.w * d;
+        Vec const w0 = vp - base, dw = vq - vp;
+        Vec V0 = J.w * vp, dV = J.w * dw;
         if constexpr ( FLX )
         {
             Vec const only = { 0., 0., 0., J.r };
-            V0 += only * vp[1]; dV += only * d[1];
+            V0 += only * vp[1]; dV += only * dw[1];
         }
-        double t0 = T.from, z1 = z0 + t0 * dz;
-        Vec V1 = V0 + t0 * dV;
-        Vec const w0 = vp - base, dw = vq - vp;
-        Vec w1 = w0 + t0 * dw;
+        double t0 = 0., z1 = z0;
+        Vec V1 = V0, w1 = w0;
         for (int left = X.n + Z.n; ; --left)
         {
             bool const inZ = Z.t < X.t;
-            double const t1 = left ? ( inZ ? Z.t : X.t ) : T.to, z2 = z0 + t1 * dz;
+            double const t1 = left ? ( inZ ? Z.t : X.t ) : 1., z2 = z0 + t1 * dz;
             int const K = Z.i;
             long const col = X.i * ny + j;
             double const L = dl * ( t1 - t0 ), u1 = z1 - K, u2 = z2 - K;
@@ -1474,13 +1211,12 @@ struct Sweep
     }
 
     // the plane z = k + 1: the face's level line, what the cell below it (k) gains from the cell above
-    MESH_INLINE void level(Vec const p, Vec const q, Vec const vp, Vec const vq, Part const &T, int const k, Jump const &J, Slopes const &F,
+    MESH_INLINE void level(Vec const p, Vec const q, Vec const vp, Vec const vq, int const k, Jump const &J, Slopes const &F,
                            Vec const G, Weighted const &Q)
     {
         double const y0 = p[1], dy = q[1] - y0, x0 = p[0], dx = q[0] - x0, length = std::fabs( dx ) + std::fabs( dy );
         Way X( p[0], q[0] ), Y( p[1], q[1] );
-        if ( narrow ) { X.part( T, lo[0], hi[0] ); Y.part( T, lo[1], hi[1] ); }
-        double t0 = T.from, x1 = x0 + t0 * dx;
+        double t0 = 0., x1 = x0;
         double const mr = -J.r * F.a, mw = -J.w * F.a, half = -0.5 * F.a * F.a;
         Vec const d = vq - vp, wb = ( J.w * F.a ) * F.b;
         Vec W0 = {}, dW = {}, Wb = {};
@@ -1496,43 +1232,35 @@ struct Sweep
         for (int left = X.n + Y.n; ; --left)
         {
             bool const inX = X.t < Y.t;
-            double const t1 = left ? ( inX ? X.t : Y.t ) : T.to, x2 = x0 + t1 * dx;
+            double const t1 = left ? ( inX ? X.t : Y.t ) : 1., x2 = x0 + t1 * dx;
             long const col = X.i * ny + Y.i, at = col * nz + k;
             double *const c = cells + at * N;
             double const L = dy * ( t1 - t0 ), a = x1 - X.i, b = x2 - X.i;
             double const X2 = L * ( 1. / 6. ) * ( a*a + a*b + b*b );
             touch( col, k, k + 1 );
+            double const X3 = L * ( 1. / 12. ) * ( a + b ) * ( a*a + b*b );
+            Vec T = ( half * X3 ) * G;
+            if ( J.w != 0. )
             {
-                double const X3 = L * ( 1. / 12. ) * ( a + b ) * ( a*a + b*b );
-                Vec T = ( half * X3 ) * G;
-                if ( J.w != 0. )
-                {
-                    double const s = mw * L * ( 1. / 24. );
-                    T += ( s * ( 3.*a*a + 2.*a*b + b*b ) ) * ( vp + t0 * d ) + ( s * ( a*a + 2.*a*b + 3.*b*b ) ) * ( vp + t1 * d ) + X3 * wb;
-                }
-                Vec *const v = reinterpret_cast<Vec*>( c ), *const above = reinterpret_cast<Vec*>( c + N );
-                Vec const m = { mr * X2, 0., mw * X2, 0. };
-                v[0] += m; above[0] -= m;
-                v[1] += T; above[1] -= T;
-                if constexpr ( GRA )
-                {
-                    Vec *const g = reinterpret_cast<Vec*>( c + gradientAt( S ) ), *const gAbove = reinterpret_cast<Vec*>( c + N + gradientAt( S ) );
-                    for (int a = 0; a < 3; ++a) { Vec const s = ( F.a * X2 ) * J.d[a]; g[a] -= s; gAbove[a] += s; }
-                }
-                if constexpr ( FAC )
-                {   // the plane's own sums: the pieces above it end here
-                    Vec P = ( X2 * F.a ) * G;
-                    if ( FLX || J.w != 0. )
-                    {
-                        double const s = L * ( 1. / 6. );
-                        P += ( s * ( 2.*a + b ) ) * ( W0 + t0 * dW ) + ( s * ( a + 2.*b ) ) * ( W0 + t1 * dW ) - X2 * Wb;
-                    }
-                    above[12] -= P;
-                    c[N + 30] -= J.w * L * 0.5 * ( a + b );
-                }
-                if constexpr ( MOM )
-                    if ( Q.on ) levelWeighted( c, t0, t1, vp - base, d, a - t0 * dx, dx, dy, X2, L, F, Q );
+                double const s = mw * L * ( 1. / 24. );
+                T += ( s * ( 3.*a*a + 2.*a*b + b*b ) ) * ( vp + t0 * d ) + ( s * ( a*a + 2.*a*b + 3.*b*b ) ) * ( vp + t1 * d ) + X3 * wb;
             }
+            Vec *const v = reinterpret_cast<Vec*>( c ), *const above = reinterpret_cast<Vec*>( c + N );
+            Vec const m = { mr * X2, 0., mw * X2, 0. };
+            v[0] += m; above[0] -= m;
+            v[1] += T; above[1] -= T;
+            if constexpr ( FAC )
+            {   // the plane's own sums: the pieces above it end here
+                Vec P = ( X2 * F.a ) * G;
+                if ( FLX || J.w != 0. )
+                {
+                    double const s = L * ( 1. / 6. );
+                    P += ( s * ( 2.*a + b ) ) * ( W0 + t0 * dW ) + ( s * ( a + 2.*b ) ) * ( W0 + t1 * dW ) - X2 * Wb;
+                }
+                above[12] -= P;
+                c[N + 30] -= J.w * L * 0.5 * ( a + b );
+            }
+            if ( Q.on ) levelWeighted( c, t0, t1, vp - base, d, a - t0 * dx, dx, dy, X2, L, F, Q );
             mark( at, J.mask, length * ( t1 - t0 ) );
             mark( at + 1, J.mask, length * ( t1 - t0 ) );
             if ( !left ) break;
@@ -1609,24 +1337,12 @@ struct Sweep
     // a face: its chords and level lines
     MESH_INLINE void face(Vec const (&P)[3], Vec const (&v)[3], Jump const &J, Slopes const &F, Weighted const &Q)
     {
-        Vec G[3] = {};
-        if constexpr ( VEL ) for (int d = 0; d < 3; ++d) G[d] = Vec{ J.g[0], J.g[1], J.g[2], FOUR ? J.p[d] : 0. };
-        if constexpr ( !FLX && !MOM )
-            if ( !VEL || J.w == 0. )
-            {
-                if ( J.w == 0. ) { lines<0, false>( P, J, F.a, G ); lines<2, false>( P, J, F.a, G ); }
-                else if constexpr ( !VEL ) { lines<0, true>( P, J, F.a, G ); lines<2, true>( P, J, F.a, G ); }
-                if constexpr ( FAC ) lines<1, false>( P, J, F.a, G );
-                return;
-            }
-        auto const wanted = [&](int const d, int const c) { return !narrow || ( double( c ) > lo[d] && double( c ) <= hi[d] ); };
-        planes<0>( P, v, [&](Vec const p, Vec const q, Vec const vp, Vec const vq, int const c)
-                   { Part T; if ( wanted( 0, c ) && ( !narrow || inside<2>( p, q, T ) ) ) chordX( p, q, vp, vq, T, c - 1, J, F, G, Q ); } );
-        planes<2>( P, v, [&](Vec const p, Vec const q, Vec const vp, Vec const vq, int const c)
-                   { Part T; if ( !narrow || inside<3>( p, q, T ) ) level( p, q, vp, vq, T, c - 1, J, F, G[2], Q ); } );
+        Vec G[3];
+        for (int d = 0; d < 3; ++d) G[d] = Vec{ J.g[0], J.g[1], J.g[2], FLX ? J.p[d] : 0. };
+        planes<0>( P, v, [&](Vec const p, Vec const q, Vec const vp, Vec const vq, int const c) { chordX( p, q, vp, vq, c - 1, J, F, G, Q ); } );
+        planes<2>( P, v, [&](Vec const p, Vec const q, Vec const vp, Vec const vq, int const c) { level( p, q, vp, vq, c - 1, J, F, G[2], Q ); } );
         if constexpr ( FAC )
-            planes<1>( P, v, [&](Vec const p, Vec const q, Vec const vp, Vec const vq, int const c)
-                       { Part T; if ( wanted( 1, c ) && ( !narrow || inside<1>( p, q, T ) ) ) chordY( p, q, vp, vq, T, c - 1, J, G[1], Q ); } );
+            planes<1>( P, v, [&](Vec const p, Vec const q, Vec const vp, Vec const vq, int const c) { chordY( p, q, vp, vq, c - 1, J, G[1], Q ); } );
     }
 
     // the face's slopes; false: it goes to Cut
@@ -1638,32 +1354,21 @@ struct Sweep
         double const inv = 1. / det;
         F.a = n * inv;
         if ( std::fabs( J.r ) * ( 1. + std::fabs( F.a ) ) > heavy ) return false;
-        // (the sweep's terms are as large as the density's change along the face, whatever its area)
-        if constexpr ( ( S & SUM_LINEAR ) != 0 )
-            if ( std::fabs( J.p[0] ) * ( std::fabs( e[0] ) + std::fabs( e[1] ) + std::fabs( f[0] ) + std::fabs( f[1] ) ) * ( 1. + std::fabs( F.a ) ) > heavy ) return false;
-        if constexpr ( VEL ) F.b = ( f[1] * inv ) * ( v[1] - v[0] ) - ( e[1] * inv ) * ( v[2] - v[0] );
+        F.b = ( f[1] * inv ) * ( v[1] - v[0] ) - ( e[1] * inv ) * ( v[2] - v[0] );
         return true;
     }
 
     // adds a face to one of its edges ('sign': the edge's direction in its outline)
-    static MESH_INLINE void join(Edge &E, double const sign, Jump const &J, Slopes const &F)
+    static MESH_INLINE void join(Joined<true, false, false> &E, Rim &rim, double const sign, Jump const &J, Slopes const &F)
     {
         double const r = sign * J.r, w = sign * J.w, a = F.a;
         E.m += Vec{ r, r * a, w, w * a };
-        if constexpr ( VEL )
-        {
-            Vec const G = Vec{ sign * J.g[0], sign * J.g[1], sign * J.g[2], FOUR ? sign * J.p[2] : 0. }, Ga = a * G;
-            E.G0 += G; E.G1 += Ga; E.G2 += a * Ga;
-            if constexpr ( FLX ) E.B += Vec{ 0., 0., 0., r * F.b[2] };
-            if ( J.w != 0. ) { E.B += w * F.b; E.AB += ( w * a ) * F.b; }
-        }
-        E.mask |= J.mask;
-        E.open |= J.w != 0.;
-    }
-
-    static MESH_INLINE void join(EdgeGradient &E, double const sign, Jump const &J, Slopes const &F)
-    {
-        for (int a = 0; a < 3; ++a) { E.r[a] += sign * J.d[a]; E.ra[a] += ( sign * F.a ) * J.d[a]; }
+        Vec const G = Vec{ sign * J.g[0], sign * J.g[1], sign * J.g[2], FLX ? sign * J.p[2] : 0. }, Ga = a * G;
+        E.G0 += G; E.G1 += Ga; E.G2 += a * Ga;
+        if constexpr ( FLX ) E.B += Vec{ 0., 0., 0., r * F.b[2] };
+        if ( J.w != 0. ) { E.B += w * F.b; E.AB += ( w * a ) * F.b; }
+        rim.mask |= J.mask;
+        rim.open |= J.w != 0.;
     }
 
     static MESH_INLINE void join(Weighted &E, double const sign, Weighted const &Q)
@@ -1678,16 +1383,13 @@ struct Sweep
     // an edge through the grid. OPEN: a face with w != 0 around it; else its sums of r, w and G are 0 (each tetrahedron around it
     // gives two of its faces with opposite signs)
     template <bool OPEN>
-    MESH_INLINE void edge(Vec const p, Vec const q, Vec const vp, Vec const vq, Edge const &E, Weighted const &Q, EdgeGradient const &D = EdgeGradient())
+    MESH_INLINE void edge(Vec const p, Vec const q, Vec const vp, Vec const vq, Joined<true, false, false> const &E, uint16_t const mask, Weighted const &Q)
     {
-        Part T;
-        if ( narrow && !inside<3>( p, q, T ) ) return;
         double const dy = q[1] - p[1], dx = q[0] - p[0], dz = q[2] - p[2], length = std::fabs( dx ) + std::fabs( dy ) + std::fabs( dz );
         Way X( p[0], q[0] ), Y( p[1], q[1] ), Z( p[2], q[2] );
-        if ( narrow ) { X.part( T, lo[0], hi[0] ); Y.part( T, lo[1], hi[1] ); Z.part( T ); }
         Vec V0 = {}, dV = {};
         double const Rr = OPEN ? E.m[0] : 0., Ra = E.m[1], Ww = OPEN ? E.m[2] : 0., Wa = OPEN ? E.m[3] : 0.;
-        if constexpr ( OPEN && VEL )
+        if constexpr ( OPEN )
         {
             Vec const d = vq - vp;
             V0 = Ww * vp; dV = Ww * d;
@@ -1697,16 +1399,16 @@ struct Sweep
                 V0 += only * vp[2]; dV += only * d[2];
             }
         }
-        double t0 = T.from;
+        double t0 = 0.;
         for (int left = X.n + Y.n + Z.n; ; --left)
         {
             bool const inZ = Z.t < X.t && Z.t < Y.t, inX = !inZ && X.t < Y.t;
-            double const t1 = left ? ( inZ ? Z.t : inX ? X.t : Y.t ) : T.to;
+            double const t1 = left ? ( inZ ? Z.t : inX ? X.t : Y.t ) : 1.;
             int const K = Z.i;
             long const col = X.i * ny + Y.i, at = col * nz + K;
             double *const c = cells + at * N;
             touch( col, K, K );
-            mark( at, E.mask, length * ( t1 - t0 ) );
+            mark( at, mask, length * ( t1 - t0 ) );
             // two Gauss points: exact for the cubics here
             double const h = 0.5 * ( t1 - t0 ), tm = 0.5 * ( t0 + t1 ), W = dy * h, off = h * 0.57735026918962576451;
             double const g1 = tm - off, g2 = tm + off;
@@ -1715,55 +1417,33 @@ struct Sweep
             double const XX = 0.5 * W * ( xxa + xxb );
             double X1 = 0., XU = 0.;
             if constexpr ( OPEN ) { X1 = W * ( xa + xb ); XU = W * ( xa * ua + xb * ub ); }
-            if constexpr ( !VEL )
+            Vec *const v = reinterpret_cast<Vec*>( c );
+            double const XXU = 0.5 * W * ( xxa * ua + xxb * ub ), XXX = W * ( 1. / 3. ) * ( xxa * xa + xxb * xb );
+            if constexpr ( OPEN )
             {
-                if constexpr ( OPEN )
-                {
-                    *reinterpret_cast<Half*>( c ) += Half{ Rr * XU - Ra * XX, Rr * X1 };
-                    *reinterpret_cast<Half*>( volume + 2 * at ) += Half{ Ww * XU - Wa * XX, Ww * X1 };
-                }
-                else c[0] -= Ra * XX;
+                double const XUU = 0.5 * W * ( xa * ua * ua + xb * ub * ub );
+                double const XT = W * ( xa * g1 + xb * g2 ), TU = W * ( xa * ua * g1 + xb * ub * g2 ), TX = 0.5 * W * ( xxa * g1 + xxb * g2 );
+                v[0] += Vec{ Rr * XU - Ra * XX, Rr * X1, Ww * XU - Wa * XX, Ww * X1 };
+                v[1] += ( Ww * XU - Wa * XX ) * vp + ( Ww * TU - Wa * TX ) * ( vq - vp ) - XXU * E.B + XXX * E.AB
+                        - XUU * E.G0 + XXU * E.G1 - ( 0.5 * XXX ) * E.G2;
+                v[2] += X1 * V0 + XT * dV - XX * E.B + XX * E.G1 - ( XU + ( K - 0.5 ) * X1 ) * E.G0;
+                v[3] += X1 * E.G0;
             }
             else
             {
-                Vec *const v = reinterpret_cast<Vec*>( c );
-                double const XXU = 0.5 * W * ( xxa * ua + xxb * ub ), XXX = W * ( 1. / 3. ) * ( xxa * xa + xxb * xb );
-                if constexpr ( OPEN )
+                c[0] -= Ra * XX;
+                v[1] += XXU * E.G1 - ( 0.5 * XXX ) * E.G2;
+                v[2] += XX * ( E.G1 - E.B );
+            }
+            if ( Q.on )
+            {
+                Strip<S, OPEN> strip;
+                for (int g = 0; g < ( SEC ? 3 : 2 ); ++g)
                 {
-                    double const XUU = 0.5 * W * ( xa * ua * ua + xb * ub * ub );
-                    double const XT = W * ( xa * g1 + xb * g2 ), TU = W * ( xa * ua * g1 + xb * ub * g2 ), TX = 0.5 * W * ( xxa * g1 + xxb * g2 );
-                    v[0] += Vec{ Rr * XU - Ra * XX, Rr * X1, Ww * XU - Wa * XX, Ww * X1 };
-                    v[1] += ( Ww * XU - Wa * XX ) * vp + ( Ww * TU - Wa * TX ) * ( vq - vp ) - XXU * E.B + XXX * E.AB
-                            - XUU * E.G0 + XXU * E.G1 - ( 0.5 * XXX ) * E.G2;
-                    v[2] += X1 * V0 + XT * dV - XX * E.B + XX * E.G1 - ( XU + ( K - 0.5 ) * X1 ) * E.G0;
-                    v[3] += X1 * E.G0;
+                    double const t = tm + h * ( SEC ? GAUSS3[g][0] : GAUSS2[g < 2 ? g : 1][0] );
+                    strip.point( W * ( SEC ? GAUSS3[g][1] : 1. ), p[0] + t * dx - X.i, p[2] + t * dz - K, vp - base + t * ( vq - vp ), Q );
                 }
-                else
-                {
-                    c[0] -= Ra * XX;
-                    v[1] += XXU * E.G1 - ( 0.5 * XXX ) * E.G2;
-                    v[2] += XX * ( E.G1 - E.B );
-                }
-                if constexpr ( GRA )
-                {
-                    Vec *const g = reinterpret_cast<Vec*>( c + gradientAt( S ) );
-                    for (int a = 0; a < 3; ++a)
-                    {
-                        g[a] -= XX * D.ra[a];
-                        if constexpr ( OPEN ) { g[a] += XU * D.r[a]; g[3 + a] += X1 * D.r[a]; }
-                    }
-                }
-                if constexpr ( MOM )
-                    if ( Q.on )
-                    {
-                        Strip<S, OPEN> strip;
-                        for (int g = 0; g < ( SEC ? 3 : 2 ); ++g)
-                        {
-                            double const t = tm + h * ( SEC ? GAUSS3[g][0] : GAUSS2[g < 2 ? g : 1][0] );
-                            strip.point( W * ( SEC ? GAUSS3[g][1] : 1. ), p[0] + t * dx - X.i, p[2] + t * dz - K, vp - base + t * ( vq - vp ), Q );
-                        }
-                        strip.add( c, Q, K );
-                    }
+                strip.add( c, Q, K );
             }
             if ( !left ) break;
             t0 = t1;

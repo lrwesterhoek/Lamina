@@ -10,6 +10,7 @@
 #include <QWidget>
 
 #include "../analysis/machine.h"
+#include "looks.h"
 
 class QLabel;
 class QPushButton;
@@ -46,6 +47,7 @@ private:
     void sync();
     void stop();
 
+    Looks looks_{this};
     std::vector<machine::RunningEntry> entries_;
     bool busy_ = false;
     QTableWidget* table_;

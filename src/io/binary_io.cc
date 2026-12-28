@@ -177,20 +177,23 @@ void writeBinaryFile(T const &dataToWrite,
             << " to the binary file '" << MESSAGE::cBlue() << filename << MESSAGE::cReset() << "' ...  " << MESSAGE::Flush;
 
     std::fstream outputFile;
-    openOutputBinaryFile( outputFile, filename );
+    std::string const path = openOutputBinaryFile( outputFile, filename );
 
 
     // write in blocks of at most 256^3 elements; a single huge write() can fail on large data sets
-    size_t maxSize = 256*256*256;
-    size_t noRepeats = size_t( dataToWrite.size() / maxSize ), currentPosition = 0;
-    size_t tempBuffer = maxSize * sizeof(dataToWrite[0]);
-    for (size_t i=0; i<noRepeats; ++i)
+    gridCopies::write( outputFile, path, std::ios::binary, [&]()
     {
+        size_t maxSize = 256*256*256;
+        size_t noRepeats = size_t( dataToWrite.size() / maxSize ), currentPosition = 0;
+        size_t tempBuffer = maxSize * sizeof(dataToWrite[0]);
+        for (size_t i=0; i<noRepeats; ++i)
+        {
+            outputFile.write( reinterpret_cast<char const *>(&(dataToWrite[currentPosition])), tempBuffer );
+            currentPosition += maxSize;
+        }
+        tempBuffer = (dataToWrite.size() - currentPosition) * sizeof(dataToWrite[0]);    // write the remainder
         outputFile.write( reinterpret_cast<char const *>(&(dataToWrite[currentPosition])), tempBuffer );
-        currentPosition += maxSize;
-    }
-    tempBuffer = (dataToWrite.size() - currentPosition) * sizeof(dataToWrite[0]);    // write the remainder
-    outputFile.write( reinterpret_cast<char const *>(&(dataToWrite[currentPosition])), tempBuffer );
+    } );
 
     checkFileOperations( outputFile, "write to" );
     outputFile.close();

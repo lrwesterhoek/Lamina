@@ -25,15 +25,17 @@
    the summed weighted moments into means. */
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <cstring>
+#include <functional>
 #include <string>
 
 #include "quantities.h"
 #include "scratch_alloc.h"
 #include "message.h"
-#ifdef PHASE_SPACE
 #include "thread_count.h"
+#ifdef PHASE_SPACE
 #include "web_fields.h"
 #endif
 
@@ -52,14 +54,6 @@ void copyField(T const &subgridResults,
     if ( not toCopy )
         return;
     
-    size_t start[NO_DIM], end[NO_DIM];
-    for (size_t i=0; i<NO_DIM; ++i)
-    {
-        start[i] = subgridOffset[i];
-        end[i] = subgridOffset[i] + subgrid[i];
-    }
-    
-    
     size_t totalSubgrid = 1;
     for (size_t d=0; d<NO_DIM; ++d) totalSubgrid *= subgrid[d];
     // a selected field that the interpolation did not compute leaves an empty grid, which the copy would read past
@@ -67,23 +61,24 @@ void copyField(T const &subgridResults,
         throwError( "A selected field holds ", subgridResults.size(), " values for a sub-grid of ", totalSubgrid,
                     " cells: the chosen interpolation method does not compute it (see '--field' in the help)." );
 
-    for (size_t flatIdx=0; flatIdx<totalSubgrid; ++flatIdx)
+    // row by row (each cell is written once, whatever the threads)
+    size_t const rowLength = subgrid[NO_DIM-1];
+    if ( totalSubgrid == 0 ) return;
+    poolRanges( totalSubgrid / rowLength, std::max<size_t>( 1, ( size_t(1) << 16 ) / rowLength ), CorePool::total(), [&](size_t const r0, size_t const r1)
     {
-        size_t subIdx[NO_DIM], rem = flatIdx;
-        for (int d=NO_DIM-1; d>=0; --d)
+        for (size_t row=r0; row<r1; ++row)
         {
-            subIdx[d] = rem % subgrid[d];
-            rem /= subgrid[d];
+            size_t at[NO_DIM] = {}, rem = row;
+            for (int d=NO_DIM-2; d>=0; --d)
+            {
+                at[d] = rem % subgrid[d];
+                rem /= subgrid[d];
+            }
+            size_t indexMain = 0;
+            for (int d=0; d<NO_DIM; ++d) indexMain = indexMain * mainGrid[d] + at[d] + subgridOffset[d];
+            std::copy_n( subgridResults.begin() + std::ptrdiff_t( row * rowLength ), rowLength, mainGridResults->begin() + std::ptrdiff_t( indexMain ) );
         }
-        size_t indexMain = 0, indexSub = 0;
-        for (int d=0; d<NO_DIM; ++d)
-        {
-            if (d > 0) { indexMain *= mainGrid[d]; indexSub *= subgrid[d]; }
-            indexMain += subIdx[d] + start[d];
-            indexSub += subIdx[d];
-        }
-        (*mainGridResults)[indexMain] = subgridResults[indexSub];
-    }
+    } );
 }
 
 // Copies '--partition' subgrid results into the full-grid results ('subgrid', 'subgridOffset' from subpartition.h).
@@ -217,6 +212,22 @@ void Quantities::addFrom(Quantities const &other)
     } );
 }
 
+/* zeroResize for a grid of the whole box. Most of the time that takes is the system's, which makes and clears the pages as they are
+   first written: the free cores do that first, side by side, and the vector's own fill then finds them there. (Not with '--scratch-dir',
+   whose large grids are files.) */
+template <typename T>
+void zeroGrid(std::vector<T> &v, size_t const n)
+{
+    size_t const page = 4096, bytes = n * sizeof(T);
+    if ( v.empty() and bytes >= size_t(1) << 26 and not ScratchAlloc::scratchOn() )
+    {
+        v.reserve( n );
+        char volatile *const p = reinterpret_cast<char volatile *>( v.data() );
+        poolRanges( bytes / page, 4096, CorePool::total(), [&](size_t const lo, size_t const hi) { for (size_t k = lo; k < hi; ++k) p[k * page] = 0; } );
+    }
+    ScratchAlloc::zeroResize( v, n, T() );
+}
+
 #ifdef PHASE_SPACE
 // '.hidden_streams' bit 1 is marked per partition from the geometry alone (a flipped tet overlaps the
 // cell); whether the SAMPLES missed it is only known once every partition's samples are summed
@@ -225,6 +236,7 @@ void Quantities::addFrom(Quantities const &other)
 void Quantities::finalizeHiddenStreams()
 {
     if ( hidden_streams.empty() || stream_count.size() != hidden_streams.size() ) return;
+    #pragma omp parallel for schedule(static)
     for (size_t i = 0; i < hidden_streams.size(); ++i)
     {
         int const bits = int(hidden_streams[i]);
@@ -534,8 +546,7 @@ void Quantities::addFromSubgrid(Quantities const &other, size_t const *fullGrid,
         if constexpr ( decltype( merge )::value == FIELD_SUM || decltype( merge )::value == FIELD_OR )
         {
             auto &dst = this->*member;
-            using T = typename std::decay<decltype( dst )>::type::value_type;
-            if ( !( other.*member ).empty() && dst.size() < map.dstTotal ) ScratchAlloc::zeroResize( dst, map.dstTotal, T() );
+            if ( !( other.*member ).empty() && dst.size() < map.dstTotal ) zeroGrid( dst, map.dstTotal );
         }
     } );
     // the summed grids '+=', the masks OR (bit masks stored as Real: small exact integers, see orField)
@@ -590,6 +601,7 @@ void Quantities::reserveMemory(size_t *gridSize, Field &field, User_options cons
     bool const anyField = field.selected();
     (void)psRun;
     (void)anyField;
+    std::vector<std::function<void()>> sized;
 
     forEachField( [&](FieldInfo const &fi, auto, auto member)
     {
@@ -616,10 +628,17 @@ void Quantities::reserveMemory(size_t *gridSize, Field &field, User_options cons
         if ( want )
         {
             auto &v = this->*member;
-            using T = typename std::decay<decltype( v )>::type::value_type;
-            ScratchAlloc::zeroResize( v, totalSize, T() );   // (scratch: an empty vector's zeros write nothing)
+            sized.push_back( [&v, totalSize]() { zeroGrid( v, totalSize ); } );
         }
     } );
+    // each grid by a thread of its own (std::vector fills on one), beside the others while there are free cores. With '--scratch-dir'
+    // one after the other: on macOS a grid is in memory until its zeros are all written (ScratchAlloc::ZeroFillScope), and the
+    // memory plans count one such grid, the largest
+    int const extra = sized.size() > 1 and not ScratchAlloc::scratchOn() ? CorePool::take( int( sized.size() ) - 1 ) : 0;
+    std::atomic<size_t> next( 0 );
+    try { parallelRanges( size_t( extra ) + 1, extra + 1, [&](size_t, size_t) { for (size_t k; ( k = next.fetch_add( 1 ) ) < sized.size(); ) sized[k](); } ); }
+    catch (...) { CorePool::give( extra ); throw; }
+    CorePool::give( extra );
 }
 
 

@@ -17,8 +17,12 @@
 #include <QStringList>
 #include <QWidget>
 
+#include "../analysis/jobqueue.h"
 #include "../analysis/jobs.h"
 #include "../analysis/runlog.h"
+#include "job_lists.h"
+#include "looks.h"
+#include "shown_job.h"
 #include "shown_slice.h"
 
 class QCheckBox;
@@ -39,6 +43,7 @@ class QStackedWidget;
 class QTabBar;
 class QTabWidget;
 class QTableWidget;
+class QTimer;
 class QToolButton;
 
 namespace lamina::app {
@@ -53,11 +58,7 @@ class WrapRow;
 
 namespace json = boost::json;
 
-// the pages (OWN: the Grids tab on a snapshot file of one's own, the same tab on the bar as GRIDS)
-enum Tab { DATA = 0, GRIDS, OWN, PLOTS, EXPLORE };
 extern const char* const kTabNames[5];
-// what JobTabs::shown_job gives for GRIDS when its job is a Pipeline job (not a page)
-inline constexpr int PIPELINE = 100;
 
 inline constexpr const char* kNewSlice = "new";            // the Slice menu's value of a new one
 inline constexpr const char* kSliceMaps = "pointeval";     // the figure set of hi-res slice maps
@@ -68,11 +69,6 @@ std::string precision_of(const jobs::JobSpec& s);                      // "singl
 struct FieldsBox {
     QGroupBox* box = nullptr;
     std::map<std::string, QCheckBox*> checks;
-};
-
-// What a job needs, from the memory checks or plans and earlier runs (0: no estimate)
-struct JobNeeds {
-    double memory_gb = 0, seconds = 0;
 };
 
 // The widgets that the two run pages ("grids", "custom") share; null where the page has none.
@@ -90,12 +86,26 @@ struct RunTabWidgets {
     QLayout* grid_row = nullptr;
     QFormLayout* quality_form = nullptr;
     Collapsible* more = nullptr;
-    QWidget *extra_box = nullptr, *tng_box = nullptr, *twins_box = nullptr, *rho_box = nullptr;      // the rows of the four lists of ticks below
+    QWidget *extra_box = nullptr, *tng_box = nullptr, *tables_box = nullptr, *twins_box = nullptr, *rho_box = nullptr;      // the rows of the five lists of ticks below
     std::vector<std::pair<std::string, AutoRow*>> machine;      // More's number rows, per key of jobs::kAdvancedKeys
     std::vector<std::pair<std::string, QCheckBox*>> mf_extra;   // the extra mean-field grids (MEAN_FIELD_EXTRA)
     std::vector<std::pair<std::string, QCheckBox*>> tng;        // TNG's own fields (TNG_FIELDS)
+    std::vector<std::pair<std::string, QCheckBox*>> tables;     // the tables of Explore's presets (EXPLORE_TABLES)
     std::vector<std::pair<std::string, QCheckBox*>> twins;      // the stream-averaged derivatives (PS_STREAM_TWINS)
     std::vector<std::pair<std::string, QCheckBox*>> rho;        // the density-weighted fields (PS_DENSITY_WEIGHTED)
+};
+
+// While one lives, the list of an editable combo box is filled anew: what is being typed there stays, other than 'chosen'
+class KeepTyped {
+public:
+    KeepTyped(QComboBox* box, const QString& chosen);
+    ~KeepTyped();
+
+private:
+    QComboBox* box_;                           // (null: nothing is being typed)
+    QString text_;
+    int from_ = 0, marked_ = 0;                // the cursor, and the characters marked from there (< 0: before it)
+    bool modified_ = false;
 };
 
 class JobTabs : public QWidget {
@@ -106,15 +116,25 @@ public:
 
     void load_into_widgets();          // the jobs into the widgets (then read_widgets: the shared data in every job)
     void read_widgets();               // the widgets into the jobs
-    void refresh();                    // what the active job allows, and its checks, commands and estimate
+    void refresh();                    // what the active job allows; its checks, commands and estimate follow from a thread
     void start();                      // the first fill: the jobs into the widgets, the tab, a refresh
     int current_tab() const;           // the page (Tab): GRIDS or OWN for the Grids tab, by its input
     int shown_job() const;             // ... or PIPELINE, for the Grids page's Pipeline job
-    std::pair<std::vector<jobs::Step>, jobs::Problems> shown_steps() const;      // its commands and checks
-    bool dry_run = false;              // read_widgets: a Grids job only says what it would do
+    ShownJob shown();                  // a copy of it, to be looked at in a thread
+    // ... as it stands at a click, with a field that is still being written: what a button that acts on it takes
+    // (dry: a Grids job that only says what it would do)
+    ShownJob take(bool dry = false);
+    void as_of_now(ShownJob& j);       // what is no setting of it: the runs, the plans, what runs and waits
+    // 'then' once what the window has asked of the disk is known (Looks)
+    void when_known(std::function<void()> then) {
+        looks_.ask("", [then = std::move(then)] { return then; });
+    }
+    Looks& looks() { return looks_; }
+    bool settled() const { return looks_.idle() && run_looks_.idle(); }      // nothing is being asked
     bool can_dry_run(bool queue) const { return dry_ready_[queue]; }     // the shown job, now or in the queue
     bool load_pipeline(const json::object& d);             // its saved settings; true for those of a version that had a Pipeline tab
-    void job_taken();                  // ... it runs or is queued: what is for one run only is unticked
+    void job_taken(const ShownJob& j);       // it is to run or to wait: its page's tick for one run only is taken off
+    void job_left(const ShownJob& j);        // ... it did not start: ticked again, where the page still says that job
     void set_current_tab(int tab);
     static int bar_of_page(int page);  // the tab bar's index of a page
 
@@ -136,7 +156,8 @@ public:
     std::function<void()> run_twin;                    // the Data tab's New simulation... (twin_dialog.cc)
     void use_twin_snapshot(const std::string& snapshot, const std::string& output_dir);   // ... its snapshots here
     void show_figure_set(const std::string& key);      // that set's options on the Plots tab
-    bool use_zoom(const std::string& folder);          // ... a zoom's last snapshot, around its cluster (zoom_dialog.cc)
+    // ... a zoom's last snapshot, around its cluster (zoom_dialog.cc); done: whether it has one
+    void use_zoom(const std::string& folder, const std::function<void(bool)>& done = {});
     std::function<void()> run_zoom;                    // the Data tab's Zoom in on a cluster... (zoom_dialog.cc)
     std::function<void()> open_zoom;                   // Explore's Zoom page
     std::function<void()> run_quijote;                 // the Data tab's Quijote box... (quijote_dialog.cc)
@@ -146,17 +167,11 @@ public:
     std::function<void()> on_refreshed;                // after each refresh (the Run menu follows the buttons)
     std::function<ShownSlice()> explore_slice;         // what the Explore tab's map shows (From Explore)
     std::function<bool(const QString& title, const QString& text, const QString& yes)> ask;       // a question before a preset goes
-    // Export's note: earlier CPU runs of the Grids job's settings, (median seconds per snapshot, runs); nothing on
-    // another tab
-    std::optional<times::Expected> cpu_time_estimate();
-    // Export's SLURM job on the shown tab: its kind (a slice stack is one of its own), a name for it and what it needs
-    std::string job_kind() const;
-    std::string job_name() const;
-    JobNeeds job_needs();
 
     // the Runs tab's Load settings (job_tabs_advanced.cc): a TNG run's options into the Grids tab, a custom run's sidecar into
     // its own-file page
     void load_run_settings(const runlog::RunRecord& rec);
+    std::optional<jobqueue::Built> run_again(const runlog::RunRecord& rec, const std::vector<std::string>& more, std::string& why) const;
     // a failure banner's button (app_run._banner_action): job_kind is the kind of the job that failed
     void banner_action(const std::string& job_kind, const std::string& action);
     // a check line's link (check_list.h): the place it leads to, with the row or the tick the line is about; nothing starts
@@ -193,6 +208,11 @@ public:
     QWidget* data_panel() const { return data_box_; }
 
 private:
+    // side: the settings file beside the run's log, nullopt: none, or not of this run
+    void load_run_settings(const runlog::RunRecord& rec, const std::optional<json::object>& side);
+    std::optional<std::pair<std::string, json::object>> settings_of_run(const runlog::RunRecord& rec, const std::optional<json::object>& side,
+                                                                        const jobs::RunSpec& on, std::string& why) const;
+    void use_twin_snapshot(const std::string& snapshot, const std::string& output_dir, const std::string& ics, double unit);
     // ---- building (job_tabs_build.cc)
     QWidget* build_data_panel();
     QWidget* build_data_tab();
@@ -213,14 +233,22 @@ private:
     std::string more_summary(const std::string& tab) const;
     // ---- reactions (job_tabs.cc)
     void changed();
+    // settings that come from the disk: nothing to run by, and nothing to copy, until they are in the widgets
+    void fetch(Looks::Look look);
+    QCheckBox* once_only(int job) const;     // the tick of that job's page for one run only (null: none)
     void counted();                    // the driver has said which snapshots are up to date
+    // ---- the lists: filled from what the disk last said, while a thread asks it again
+    void look(bool again);             // ask for what a list lacks; again: for all that the tab shows
+    void taken(const DiskAnswers::Answers& a);
+    void list_again();                 // all of them: something else is on the disk now
+    std::optional<lists::Data> data_known();
+    std::vector<std::string> slice_files() const;
     void fill_sims();
     void fill_more_sims();             // the other simulations of the data folder, those of 'pipe' ticked
     void fill_slices();                // the hi-res slices to choose from
     void fill_sim_dependent();
     void fill_snaps();
     void fill_data_table();
-    std::string sim_path() const;      // '' when no simulation
     void select_snaps(const std::string& mode);
     void select_data(const std::string& mode);
     void add_data_snapshots();
@@ -252,14 +280,22 @@ private:
     void browse_file(QLineEdit* edit, const QString& title);
     void settings_at(int page, const std::string& row = "");
     void show_root_row();
-    std::pair<std::function<jobs::OnDisk(const std::string&)>, std::string> marks() const;
+    struct Marked {
+        std::string question;          // the words that tell it from others (DiskAnswers)
+        std::function<jobs::OnDisk(const std::string&)> of;       // what of its output a snapshot has, by its folder
+        std::string button;            // the button that ticks by it
+    };
+    Marked marks() const;
     bool each_its_own() const;         // the simulations of the shown job run what each one lacks, not the ticked snapshots
     void sync_from_explore();
     void from_explore();               // the new hi-res slice: that of Explore's map (job_tabs_advanced.cc)
     void show_row(QWidget* row);       // a row of a run page, in view and with the focus
     std::string marks_key() const;
-    std::string estimate(int tab, const std::vector<jobs::Step>& steps);
-    const std::vector<runlog::RunRecord>& runs();
+    RunRecords runs();                 // the run logs as last read; a thread reads them again when that was half a minute ago
+    void ask_checks(bool by_poll);     // the shown job looked at in a thread (ShownJob::check), then show_checks
+    void show_checks();                // checked_, in the run panel
+    static std::vector<std::string> levels(const jobs::Problems& lines);
+    void checks_wait(bool wait);       // the checks are being worked out for longer than the eye takes them for these
     jobs::JobSpec& tab_spec(const std::string& tab);
     const jobs::JobSpec& tab_spec(const std::string& tab) const;
     const jobs::JobSpec& job_spec(int job) const;      // GRIDS's, OWN's or PIPELINE's
@@ -271,37 +307,10 @@ private:
         void operator()(Planner* p) const;
     };
     std::unique_ptr<Planner, PlannerDelete> planner_;
-    struct Planned {                                   // one plan to make: the steps to run, and the snapshot they plan
-        std::string key;
-        int64_t snap = 0;
-        std::vector<jobs::Step> steps;
-    };
-    struct MemoryFit {
-        double need = 0, room = 0;                     // GB
-        bool fits = false, alone = false;              // alone: with the other programs ended
-        bool sure = true;                              // from the memory check or an earlier run, not the quick plan
-        double scratch = 0, scratch_free = 0;          // bytes for a scratch folder that is short of them, and its room
-    };
-    struct DiskNeed {
-        double first = 0, all = 0, free = 0;           // bytes: one snapshot's run, all of them, the disk's room
-        int64_t snapshots = 0;                         // ... of how many
-        bool known = true;                             // false: 'all' may miss snapshots the pipeline has not judged
-    };
-    std::string plan_key(const jobs::JobSpec& s, const std::string& sim, std::optional<int64_t> nu) const;
-    const json::object* plan_of(const std::string& key) const;
-    std::vector<Planned> to_plan(int tab);
-    int64_t plane_size(const std::string& sim, int64_t snap) const;
-    double memory_room(const jobs::JobSpec& s) const;
-    void plan_soon();
+    std::shared_ptr<const ShownJob::Plans> plans_made() const;
+    void plan_soon(std::vector<ShownJob::Planned> plans, double room);
     void plan_next();
     void plan_step();
-    MemoryFit memory_fit(const jobs::JobSpec& s, const json::object& plan, const std::string& sim, int64_t grid,
-                         const std::string& points);
-    std::vector<std::pair<std::string, std::string>> memory_lines(int tab);
-    std::vector<std::string> memory_levels_;           // of the lines shown
-    std::optional<DiskNeed> disk_need(int tab);
-    std::string disk_text(int tab);
-    void disk_problem(int tab, jobs::Problems& problems);
     void sync_sizes(const std::string& tab);
     // ---- the memory check (job_tabs_check.cc)
     struct MemCheck;
@@ -310,17 +319,18 @@ private:
     };
     using MemCheckPtr = std::unique_ptr<MemCheck, MemCheckDelete>;
     MemCheckPtr mcheck_;
+    // (of: a Pipeline job's simulations and the snapshots each will compute)
+    void check_memory_of(const ShownJob& job, const std::vector<std::pair<std::string, std::vector<int64_t>>>& of);
     void next_check();
     void check_pass_done(QProcess* proc, int code);
     void finish_check();
-    bool custom_checkable() const;
     // ---- the jobs <-> widgets (job_tabs_specs.cc)
     // ---- the Plots tab (plots_tab.cc)
     void load_plots();
     void read_plots();
     void fill_plot_choices();
     void fill_other_snaps();
-    std::pair<double, double> plot_cells();
+    lists::Cells plot_cells();
     int usual_snapshot(const QComboBox* c, const jobs::FigureOpt& o) const;
     std::string figure_summary(const std::string& set_key) const;
     void sync_plots();
@@ -336,10 +346,15 @@ private:
     bool loading_ = false;
     bool dry_ready_[2] = {false, false};               // (now, in the queue)
     int panel_tab_ = GRIDS;
-    std::string own_last_file_;
-    std::vector<runlog::RunRecord> runs_cache_;
-    double runs_scanned_ = -1e9;
-    std::string runs_root_;
+    std::string own_last_file_, own_asked_;            // the file that the own-file page's rows are of, and the one being looked at
+    int fetching_ = 0;                                 // the answers that fetch() waits for
+    bool dry_run_ = false;                             // read_widgets: a Grids job only says what it would do
+    Looks looks_{this}, run_looks_{this};              // the lists and the checks; the run logs
+    DiskAnswers disk_;
+    ShownJob::Checked checked_;                        // the last answer about the shown job
+    std::vector<std::string> memory_levels_;           // of the memory's lines shown
+    std::string own_told_;                             // the file of one's own that it tells of
+    QTimer* wait_timer_;
 
     QTabBar* tab_bar_;
     QTabWidget* tabs_;
@@ -352,16 +367,20 @@ private:
     QLabel* own_tng_note_;
     std::optional<std::pair<std::string, int64_t>> own_tng_snap_;      // (simulation, snapshot) of that note
     bool own_page_ = false;            // the Grids tab shows the OWN page
-    std::string own_tng_key_ = "\x1e";    // (the file and data folder detect_tng_file looked at)
     std::string root_;                 // the data folder
-    bool no_sims_ = true;              // ... has no simulation
+    std::optional<lists::Sims> sims_;  // ... its simulations (nullopt: not known yet)
+    bool no_sims_ = false;             // ... it has none
+    std::optional<lists::Slices> slices_;      // the chosen simulation's hi-res slices
+    bool follow_root_ = false, ics_due_ = false, first_tab_ = false;     // to be decided once the disk has said what is there: the
+                                       // simulation in another data folder, the tick for the initial conditions, the first tab
     std::map<std::string, std::vector<int64_t>> kept_ticks_[3];      // the snapshots ticked for the other simulations: Grids, Plots, Data
     ElidedLabel* root_name_;
     QPushButton *all_btn_, *none_btn_, *mark_btn_;
     QComboBox *sim_combo_, *d_sim_;    // the simulation: those of the data folder, on the Data tab every one that can be had
     QListWidget* snap_list_;
     int snaps_page_ = GRIDS;           // whose ticks it shows: GRIDS or PLOTS
-    bool listed_ = true;               // ... and whether the simulation's folder was there for it
+    bool listed_ = false;              // ... and whether the simulation's folder was there for it
+    bool marked_ = false;              // ... and whether its rows say what each snapshot has
     // Data tab
     QLabel* d_target_;
     QTableWidget* d_table_;
@@ -376,6 +395,7 @@ private:
         QComboBox* combo;
         QPushButton* del;
         QLabel* about;
+        json::object before, by;             // what a built-in preset switched on that the others do not name: as it was, as it set it
     };
     std::map<std::string, PresetWidgets> presets_;
     // Grids tab
@@ -437,6 +457,7 @@ private:
         QLayout* line;
         std::vector<QWidget*> parts;   // the control and its label on a shared row
         bool shown = true, hides = true;    // (without an effect: hidden, or grey where what rules it out stands below)
+        bool waits = false;            // its choices are not known yet: the job's own value stays
         QString tip, why;
     };
     std::vector<OptWidget> opt_widgets_;
@@ -444,9 +465,8 @@ private:
     std::map<std::string, bool> fig_open_;             // the groups of the list: unfolded
     std::vector<Collapsible*> fig_more_;
     std::string choices_root_, other_sim_ = "\x1f";
-    std::string cells_key_ = "\x1f", on_disk_key_ = "\x1f";             // (what the two below were looked up for)
-    std::pair<double, double> cells_;
-    std::set<std::string> on_disk_, map_fields_;
+    std::string cells_of_;             // the simulation and output of the cells below
+    lists::Cells cells_;
 };
 
 }  // namespace lamina::app

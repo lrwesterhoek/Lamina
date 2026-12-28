@@ -97,8 +97,14 @@ Chunks chunks_in(const std::string& dir, const std::string& prefix, const char* 
     Chunks c;
     c.there = int64_t(files.size());
     std::sort(files.begin(), files.end());         // (a folder lists them in another order on another disk)
-    for (size_t k = 0; k < files.size() && c.of == 0; k++)
-        if (const auto v = h5_attr(files[k], "Header", count); v && !v->empty()) c.of = int64_t((*v)[0]);
+    for (size_t k = 0; k < files.size() && c.of == 0; k++) {
+        c.of = int64_t(remembered_value(files[k], std::string("header-chunks:") + count, [file = files[k], count]() -> std::optional<double> {
+                           const auto v = h5_attr(file, "Header", count);
+                           if (!v && !h5_opens(file)) throw Unread{};
+                           return v && !v->empty() ? std::optional(v->at(0)) : std::nullopt;
+                       }).value_or(0));
+        if (RememberedOnly::left()) break;         // (its header is still to be read)
+    }
     c.whole = c.of > 0 && c.there >= c.of;
     if (c.whole) {                                 // (a stopped download leaves only the last ones it wrote short)
         std::vector<std::pair<int64_t, std::string>> last;
@@ -106,7 +112,7 @@ Chunks chunks_in(const std::string& dir, const std::string& prefix, const char* 
         std::sort(last.begin(), last.end());
         for (size_t k = 0; k < std::min<size_t>(last.size(), 64) && c.whole; k++) c.whole = !cut_short(last[k].second);
     }
-    kept[key] = {now, changed, c};
+    if (c.of > 0) kept[key] = {now, changed, c};
     return c;
 }
 
@@ -223,6 +229,9 @@ std::set<std::string> tng_fields_there(const std::string& sim_path, int64_t n, b
     const std::lock_guard<std::mutex> lock(m);
     auto& [of, there] = kept[{sd, raw_gas, glance}];
     if (of == files) return there;
+    if (RememberedOnly::leaves("columns|" + sd + (raw_gas ? "|gas" : "|") + (glance ? "|glance" : "|"),
+                               [=] { (void)tng_fields_there(sim_path, n, raw_gas, glance); }))
+        return {};
     of = files;
     there.clear();
     for (const int type : {0, 1}) {

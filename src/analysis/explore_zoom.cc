@@ -170,14 +170,16 @@ std::string find_ics(const std::string& sim_dir, const std::vector<std::string>&
 
 std::optional<bool> has_initial_coordinates(const std::string& snapshot) {
     try {
-        h5::quiet();
-        h5::Id f = h5::open_file(snapshot);
-        bool found = false;
-        for (int t = 0; t < 6 && !found; t++) {
-            const std::string g = "PartType" + std::to_string(t);
-            if (h5::is_group(f, g) && h5::exists(f, g + "/InitialCoordinates")) found = true;
-        }
-        return found;
+        const auto found = remembered_value(snapshot, "initial-coordinates", [snapshot]() -> std::optional<double> {
+            h5::quiet();
+            h5::Id f = h5::open_file(snapshot);      // (one that does not open now is asked again: nothing remembered)
+            for (int t = 0; t < 6; t++) {
+                const std::string g = "PartType" + std::to_string(t);
+                if (h5::is_group(f, g) && h5::exists(f, g + "/InitialCoordinates")) return 1;
+            }
+            return 0;
+        });
+        return found ? std::optional<bool>(*found != 0) : std::nullopt;
     } catch (...) {
         return std::nullopt;
     }
@@ -825,7 +827,8 @@ ZoomFields load_exact_fields(const std::string& root, const std::vector<int64_t>
                 std::vector<float> t(static_cast<size_t>(m));
                 in.read(reinterpret_cast<char*>(t.data()), std::streamsize(m * 4));
                 if (!in) continue;
-                std::copy(t.begin(), t.end(), v.begin());
+#pragma omp parallel for schedule(static) if (m > (1 << 16))
+                for (int64_t i = 0; i < m; i++) v[size_t(i)] = double(t[size_t(i)]);
             } else {
                 in.read(reinterpret_cast<char*>(v.data()), std::streamsize(m * 8));
                 if (!in) continue;
@@ -833,7 +836,8 @@ ZoomFields load_exact_fields(const std::string& root, const std::vector<int64_t>
             if (redshift)
                 if (auto e = scale_exp(fd.name)) {
                     const double s = std::pow(1.0 / (1.0 + *redshift), *e);
-                    for (auto& x : v) x *= s;
+#pragma omp parallel for schedule(static) if (m > (1 << 16))
+                    for (int64_t i = 0; i < m; i++) v[size_t(i)] *= s;
                 }
             f.data[fd.name] = std::move(v);
             f.ncomp[fd.name] = nc;
@@ -843,30 +847,23 @@ ZoomFields load_exact_fields(const std::string& root, const std::vector<int64_t>
     return f;
 }
 
-std::optional<Plane> zoom_plane(const ZoomFields& f, const std::string& name, const std::string& component, int axis,
-                                int64_t center) {
-    const int dim = f.dim;
-    const int ax = dim == 2 ? 2 : axis;
-    int r0 = 0, r1 = 1;
-    if (dim == 3) {
-        r0 = ax == 0 ? 1 : 0;
-        r1 = ax == 2 ? 1 : 2;
-    }
-    const int64_t n0 = f.shape[size_t(r0)], n1 = f.shape[size_t(r1)], k = dim == 3 ? f.shape[size_t(ax)] : 1;
-    auto cell = [&](int64_t r, int64_t c, int64_t t) -> int64_t {    // the flat index of plane (r, c), slab cell t
-        int64_t x[3] = {0, 0, 0};
-        x[r0] = r, x[r1] = c;
-        if (dim == 3) x[ax] = t;
-        return dim == 3 ? (x[0] * f.shape[1] + x[1]) * f.shape[2] + x[2] : x[0] * f.shape[1] + x[1];
-    };
+namespace {
+// a field's value at a flat cell index; the velocity's is its slab's mean: its 'nc' components in 'd' instead
+struct CellValues {
+    std::function<double(int64_t)> q;
+    const std::vector<double>* d = nullptr;
+    int nc = 1;
+};
+// (nullopt: not in the zoom)
+std::optional<CellValues> cell_values(const ZoomFields& f, const std::string& name, const std::string& component) {
     auto data = [&](const char* n) -> const std::vector<double>* {
         auto it = f.data.find(n);
         return it == f.data.end() ? nullptr : &it->second;
     };
-    // the per-cell value of the field (nullopt: not in the zoom)
-    std::function<double(int64_t)> q;
-    const std::vector<double>* d = nullptr;
-    int nc = 1;
+    CellValues v;
+    std::function<double(int64_t)>& q = v.q;
+    const std::vector<double>*& d = v.d;
+    int& nc = v.nc;
     if (name == "density" || name == "streams" || name == "scalar") {
         if (!(d = data(name.c_str()))) return std::nullopt;
         q = [d](int64_t i) { return (*d)[size_t(i)]; };
@@ -970,12 +967,43 @@ std::optional<Plane> zoom_plane(const ZoomFields& f, const std::string& name, co
     } else {
         return std::nullopt;
     }
+    return v;
+}
+}  // namespace
+
+bool zoom_has_plane(const ZoomFields& f, const std::string& name, const std::string& component) {
+    return cell_values(f, name, component).has_value();
+}
+
+std::optional<Plane> zoom_plane(const ZoomFields& f, const std::string& name, const std::string& component, int axis,
+                                int64_t center) {
+    const int dim = f.dim;
+    const int ax = dim == 2 ? 2 : axis;
+    int r0 = 0, r1 = 1;
+    if (dim == 3) {
+        r0 = ax == 0 ? 1 : 0;
+        r1 = ax == 2 ? 1 : 2;
+    }
+    const int64_t n0 = f.shape[size_t(r0)], n1 = f.shape[size_t(r1)], k = dim == 3 ? f.shape[size_t(ax)] : 1;
+    auto cell = [&](int64_t r, int64_t c, int64_t t) -> int64_t {    // the flat index of plane (r, c), slab cell t
+        int64_t x[3] = {0, 0, 0};
+        x[r0] = r, x[r1] = c;
+        if (dim == 3) x[ax] = t;
+        return dim == 3 ? (x[0] * f.shape[1] + x[1]) * f.shape[2] + x[2] : x[0] * f.shape[1] + x[1];
+    };
+    const auto values = cell_values(f, name, component);
+    if (!values) return std::nullopt;
+    const std::function<double(int64_t)>& q = values->q;
+    const std::vector<double>* d = values->d;
+    const int nc = values->nc;
     Plane out = make_plane(n0, n1);
     const bool single = !average_why_not(name).empty() || k == 1;
     const int64_t mid = std::min(std::max<int64_t>(0, center), k - 1);
     if (name == "velocity") {
-        const auto* rho = data("density");
+        const auto rho_at = f.data.find("density");
+        const std::vector<double>* rho = rho_at == f.data.end() ? nullptr : &rho_at->second;
         const int ci = component == "x" ? 0 : component == "y" ? 1 : component == "z" ? 2 : -1;
+#pragma omp parallel for schedule(static) if (n0 * n1 * k > (1 << 16))
         for (int64_t r = 0; r < n0; r++)
             for (int64_t c = 0; c < n1; c++) {
                 double v[3] = {0, 0, 0}, plain[3] = {0, 0, 0}, w = 0;
@@ -994,6 +1022,7 @@ std::optional<Plane> zoom_plane(const ZoomFields& f, const std::string& name, co
             }
         return out;
     }
+#pragma omp parallel for schedule(static) if (n0 * n1 * k > (1 << 16))
     for (int64_t r = 0; r < n0; r++)
         for (int64_t c = 0; c < n1; c++) {
             if (single) {

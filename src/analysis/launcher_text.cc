@@ -7,6 +7,7 @@
 
 #include "../field_table.h"
 #include "jobs_detail.h"
+#include "preset_needs.h"
 
 namespace lamina::texts {
 
@@ -114,7 +115,7 @@ const std::vector<std::string>& preset_keys() {
         // a new hi-res slice (jobs::PipelineSpec, as JobTabs::preset_dict names them)
         "slice_nu", "slice_adaptive", "slice_axis", "slice_center", "slice_planes", "slice_thickness", "slice_supersample", "slice_window", "slice_render",
         "stack_fields", "stack_columns", "stack_method",
-        "keep_tess", "brick_grids", "mean_field_extra", "tng_fields", "stream_twins", "density_weighted", "precision", "nsub", "smooth_sites",
+        "keep_tess", "brick_grids", "mean_field_extra", "tng_fields", "tables", "stream_twins", "density_weighted", "precision", "nsub", "smooth_sites",
         // a file of one's own
         "window", "halo_release", "elements", "subdivide", "lattice_sites", "cell_streams", "flat_tets", "pts_vel_grad", "per_stream",
         "per_stream_ids", "extra_args"};
@@ -166,6 +167,7 @@ std::string preset_text(const json::object& p) {
         if (extra) parts.push_back(std::to_string(extra) + " extra grid" + (extra > 1 ? "s" : ""));
         if (text("precision") == "double") parts.push_back("double precision");
         if (on("keep_tess")) parts.push_back("a tessellation for zooms");
+        if (const size_t n = jobs::words(explore::needs::without(text("tables"), "")).size(); n) parts.push_back(std::to_string(n) + (n > 1 ? " tables" : " table") + " for Explore");
     }
     std::string out;
     for (const auto& h : head) out += (out.empty() ? "" : " ") + h;
@@ -190,7 +192,11 @@ const std::vector<std::pair<std::string, Preset>>& builtin_presets() {
         quick["grid"] = 128, quick["quality"] = "fast", quick["fields"] = json::array{"density_a", "velocity_a"};
         quick["caustics"] = false;
         publication["slice_plane"] = "largest", publication["slice_vel_grad"] = true;
-        for (const auto& [name, set] : {std::pair{"Quick look", quick}, {"Standard", standard}, {"Publication", publication}})
+        // (what the presets of Explore and the 3D view read, for all of them)
+        json::object folds = standard;
+        folds["estimator"] = "ps", folds["output"] = "grids", folds["caustics"] = true, folds["keep_tess"] = true;
+        folds["tables"] = explore::needs::without("all", "");
+        for (const auto& [name, set] : {std::pair{"Quick look", quick}, {"Standard", standard}, {"Publication", publication}, {"Voids and folds", folds}})
             v.push_back({name, {preset_text(set), set}});
         return v;
     }();

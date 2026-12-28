@@ -4,6 +4,8 @@
 #include "../posix_compat.h"
 
 #include <algorithm>
+#include <atomic>
+#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
@@ -11,14 +13,17 @@
 #include <fstream>
 #include <regex>
 #include <limits>
+#include <mutex>
 #include <set>
 #include <sstream>
 
 #include "../field_table.h"
 #include "ascii.h"
+#include "cancel.h"
 #include "explore_view.h"
 #include "fieldset.h"
 #include "h5util.h"
+#include "manifest.h"
 #include "runlog.h"
 #include "util.h"
 
@@ -135,8 +140,10 @@ const std::map<std::string, std::string> kQualifier = {{"mean", "mean field ∇�
                                                        {"stream", "stream average ⟨∇v⟩"}};
 
 bool is_file(const std::string& p) {
-    std::error_code ec;
-    return fs::is_regular_file(p, ec);
+    return OneLook::once<bool>("file|", p, [&] {
+        std::error_code ec;
+        return fs::is_regular_file(p, ec);
+    });
 }
 bool is_dir(const std::string& p) {
     std::error_code ec;
@@ -240,10 +247,19 @@ std::string read_text(const std::string& path, bool& ok) {
     return ss.str();
 }
 
-std::optional<double> header_attr_read(const std::string& file, const std::string& attr) {
+// (a file that cannot be opened now: Unread, nothing of it is remembered)
+h5::Id opened(const std::string& file) {
+    h5::quiet();
     try {
-        h5::quiet();
-        h5::Id f = h5::open_file(file);
+        return h5::open_file(file);
+    } catch (const std::exception&) {
+        throw Unread{};
+    }
+}
+
+std::optional<double> header_attr_read(const std::string& file, const std::string& attr) {
+    const h5::Id f = opened(file);
+    try {
         if (const auto s = h5::swift_header_value(f, attr)) return s;
         h5::Id g = h5::open_group(f, "Header");
         if (!h5::has_attr(g, attr)) return std::nullopt;
@@ -257,7 +273,7 @@ std::optional<double> header_attr_read(const std::string& file, const std::strin
 
 // Header attributes of an HDF5 file (nullopt: unreadable or absent), remembered between scans and launches
 std::optional<double> header_attr(const std::string& file, const std::string& attr) {
-    return remembered_value(file, "header-first:" + attr, [&] { return header_attr_read(file, attr); });
+    return remembered_value(file, "header-first2:" + attr, [=] { return header_attr_read(file, attr); });
 }
 
 std::vector<std::string> combined_files(const std::string& dir) {
@@ -275,27 +291,10 @@ std::vector<std::string> combined_files(const std::string& dir) {
 std::pair<std::optional<Box>, std::optional<double>> tng_box(const std::string& snapdir) {
     const auto files = combined_files(snapdir);
     if (files.empty()) return {std::nullopt, std::nullopt};
-    const auto b = header_attr(files[0], "BoxSize");
+    const auto b = header_attr(files[0], "BoxSize"), z = header_attr(files[0], "Redshift");
     if (!b) return {std::nullopt, std::nullopt};
     const double box = *b / 1000.0;
-    const auto z = header_attr(files[0], "Redshift");
     return {Box{{0.0, 0.0, 0.0}, {box, box, box}}, z ? *z : 0.0};
-}
-
-// the dark matter particles of a snapshot (all its files')
-std::optional<double> header_particles(const std::string& file) {
-    try {
-        h5::quiet();
-        h5::Id f = h5::open_file(file);
-        h5::Id g = h5::open_group(f, "Header");
-        for (const char* a : {"NumPart_Total", "NumPart_ThisFile"}) {
-            if (!h5::has_attr(g, a)) continue;
-            const auto v = h5::attr_doubles(g, a);
-            if (v.size() > 1 && v[1] > 0) return v[1];
-        }
-    } catch (...) {
-    }
-    return std::nullopt;
 }
 
 // a folder as the outputs' roots name it: absolute paths stay as given but for doubled and trailing slashes
@@ -419,20 +418,15 @@ int ambiguous_dim(const std::string& root, std::pair<int64_t, int> plane, std::p
     const int64_t n = plane.first, m = cube.first;
     if (path.empty() || n <= m) return 3;
     // (a 1024^3 density alone is one: 8 MB read and two medians, remembered between scans and launches)
-    struct Unread {};                    // (a file that cannot be read now: nothing is remembered)
-    try {
-        const auto dim = remembered_value(path, "plane-or-cube2:" + std::to_string(plane.second), [&]() -> std::optional<double> {
-            const auto x = read_values(path, plane.second, size_t(std::min(n * n, 64 * n)));
-            if (int64_t(x.size()) <= n) throw Unread{};
-            bool fc = false, fp = false;
-            const double d_cube = nanmedian_abs_diff(x, size_t(m), fc);
-            const double d_plane = nanmedian_abs_diff(x, size_t(n), fp);
-            return d_plane < 0.8 * d_cube ? 2.0 : 3.0;
-        });
-        return dim && *dim == 2.0 ? 2 : 3;
-    } catch (const Unread&) {
-        return 3;
-    }
+    const auto dim = remembered_value(path, "plane-or-cube2:" + std::to_string(plane.second), [=]() -> std::optional<double> {
+        const auto x = read_values(path, plane.second, size_t(std::min(n * n, 64 * n)));
+        if (int64_t(x.size()) <= n) throw Unread{};   // (it cannot be read now: nothing is remembered)
+        bool fc = false, fp = false;
+        const double d_cube = nanmedian_abs_diff(x, size_t(m), fc);
+        const double d_plane = nanmedian_abs_diff(x, size_t(n), fp);
+        return d_plane < 0.8 * d_cube ? 2.0 : 3.0;
+    }, false);
+    return dim && *dim == 2.0 ? 2 : 3;
 }
 
 }  // namespace
@@ -527,14 +521,16 @@ double class_part(double flags, const std::string& component) {
     return m & (component == "umbilic" ? 64 : component == "cusp" ? 128 : 256) ? 1 : 0;
 }
 bool is_class_field(const std::string& name) { return name == "fold_class" || name == "nexus_class"; }
-std::string class_cmap(const std::string& component, int dim) {
+std::string class_cmap(const std::string& field, const std::string& component, int dim) {
+    if (is_class_field(field)) return field;
     return !is_class_part(component) ? "" : component != "class" ? "flag" : dim == 2 ? "classes2d" : "classes";
 }
-std::string class_words(double value, const std::string& component, int dim) {
-    const NamedColours* c = named_colours(class_cmap(component, dim));
+std::string class_words(double value, const std::string& field, const std::string& component, int dim) {
+    const NamedColours* c = named_colours(class_cmap(field, component, dim));
     if (!c || !std::isfinite(value)) return "no value";
     const size_t k = size_t(std::clamp(std::lround(value), 0L, long(c->names.size()) - 1));
-    return (component == "class" ? component_text(component) : component) + ": " + c->names[k];
+    const std::string what = is_class_field(field) ? field_label_base(field) : component == "class" ? component_text(component) : component;
+    return what + ": " + c->names[k];
 }
 std::string colourbar_label(const std::string& label, const std::string& field, const std::string& component, bool log) {
     const std::string unit = field_unit(field);
@@ -547,11 +543,56 @@ std::optional<std::pair<int64_t, int>> grid_shape(const std::string& path, int n
 }
 
 // ------------------------------------------------------------------------------------------------ OutputSet
+namespace {
+std::atomic<int> g_searches{0};                  // how often the outputs were looked for
+}
+
+// One map asks for the settings and the manifest beside its grids a dozen times, and each look can wait for the disk. So
+// they are kept as read; whether the files are still the same is looked at once a second, and after every search
+struct OutputSet::Beside {
+    template <class T>
+    struct Kept {
+        T value{};
+        std::vector<FileStamp> stamps;
+        std::chrono::steady_clock::time_point at;
+        int search = -1;                         // (never read)
+    };
+    Kept<std::optional<json::object>> settings;
+    Kept<std::map<std::string, std::string>> mean_field;
+
+    template <class T, class Read>
+    T get(Kept<T>& kept, const std::vector<std::string>& files, const Read& read) {
+        const auto now = std::chrono::steady_clock::now();
+        const int search = g_searches.load();
+        {
+            std::lock_guard<std::mutex> l(lock);
+            if (kept.search == search && now - kept.at < std::chrono::seconds(1)) return kept.value;
+        }
+        std::vector<FileStamp> stamps;           // (taken before the read: a change meanwhile is seen the next time)
+        for (const auto& f : files) stamps.push_back(file_stamp(f));
+        {
+            std::lock_guard<std::mutex> l(lock);
+            if (kept.search >= 0 && kept.stamps == stamps) {
+                kept.at = now;
+                kept.search = search;
+                return kept.value;
+            }
+        }
+        T value = read();
+        std::lock_guard<std::mutex> l(lock);
+        kept = {value, std::move(stamps), now, search};
+        return value;
+    }
+
+private:
+    std::mutex lock;                             // (never held while the disk is read)
+};
+
 OutputSet::OutputSet(const std::string& root_, std::optional<Box> box_, std::optional<double> redshift_,
                      const std::string& title_, std::optional<int> dim_, const std::string& sim_,
                      std::optional<int64_t> snap_)
     : root(root_), dir(parent_of(root_)), prefix(name_of(root_)), sim(sim_), snap(snap_), box(std::move(box_)),
-      redshift(redshift_) {
+      redshift(redshift_), beside_(std::make_shared<Beside>()) {
     title = title_.empty() ? name_of(dir) + "/" + prefix : title_;
     std::vector<FieldFile> found;
     for (const auto& f : fields()) {
@@ -606,15 +647,24 @@ const FieldFile* OutputSet::file(const std::string& name) const {
     return nullptr;
 }
 
+std::shared_ptr<OutputSet> OutputSet::with(const std::vector<std::string>& more) const {
+    auto o = std::make_shared<OutputSet>(*this);
+    for (const std::string& name : more)
+        if (const Field* f = field(name); f && !has(name)) o->files.push_back({name, root + ".a_" + f->suffix, ncomp_of(name, dim), true});
+    o->derived_.reset(), o->mf_reason_.reset();
+    return o;
+}
+
 std::vector<std::pair<std::string, int>> OutputSet::derived_fields() const {
-    if (!derived_) {
-        std::vector<std::pair<std::string, int>> d;
-        if (!parent && !files.empty() && n && is_ps() && mean_field_reason().empty())
-            for (const char* nm : kDerived)
-                if (!has(nm)) d.emplace_back(nm, ncomp_of(nm, dim));
-        derived_ = d;
-    }
-    return *derived_;
+    if (auto known = derived_.get()) return *known;
+    std::vector<std::pair<std::string, int>> d;
+    if (!parent && !files.empty() && n && is_ps() && mean_field_reason().empty())
+        for (const char* nm : kDerived)
+            if (!has(nm)) d.emplace_back(nm, ncomp_of(nm, dim));
+    if (parent && has("velocity"))                  // (a coarse copy: its output's, from the coarse velocity)
+        for (const auto& f : parent->derived_fields())
+            if (!has(f.first)) d.push_back(f);
+    return derived_.keep(d);
 }
 
 std::vector<std::string> OutputSet::field_names() const {
@@ -668,24 +718,41 @@ bool OutputSet::equal_sides() const {
 double OutputSet::smooth_cells(double mpc, int64_t m) const { return mpc > 0 && equal_sides() ? mpc / cell(0, m) : 0.0; }
 
 std::optional<json::object> OutputSet::sidecar() const {
-    if (auto s = explore::sidecar(root)) return s;
+    if (auto s = beside_->get(beside_->settings, {root + ".gui.json"}, [&] { return explore::sidecar(root); })) return s;
     if (implied.empty()) return std::nullopt;
     return implied;
 }
 
+std::mutex& memo_lock() {
+    static std::mutex& m = *new std::mutex;      // (never destroyed: workers may ask at exit)
+    return m;
+}
+
+void OutputSet::learn_headers() const {
+    (void)hubble();
+    (void)header_hubble();
+    if (has("scalar")) (void)scalar_units();
+}
+
+void OutputSet::learn() const {
+    (void)derived_fields();
+    (void)face_gradient();
+    (void)elements();
+    (void)scalar_dataset();
+    (void)mean_field_file("divergence");
+}
+
 bool OutputSet::is_ps() const {
     if (parent) return parent->is_ps();
-    if (!ps_) {
-        std::string est;
-        if (auto s = sidecar()) {
-            if (const json::value* e = s->if_contains("estimator"); e && e->is_string() &&
-                                                                    (e->as_string() == "ps" || e->as_string() == "dtfe"))
-                est = std::string(e->as_string());
-        }
-        if (est.empty()) est = has("streams") || prefix.rfind("ps", 0) == 0 ? "ps" : "dtfe";
-        ps_ = est == "ps";
+    if (const auto known = ps_.get()) return *known;
+    std::string est;
+    if (auto s = sidecar()) {
+        if (const json::value* e = s->if_contains("estimator"); e && e->is_string() &&
+                                                                (e->as_string() == "ps" || e->as_string() == "dtfe"))
+            est = std::string(e->as_string());
     }
-    return *ps_;
+    if (est.empty()) est = has("streams") || prefix.rfind("ps", 0) == 0 ? "ps" : "dtfe";
+    return ps_.keep(est == "ps");
 }
 
 std::string OutputSet::estimator_label() const { return is_ps() ? "PS-DTFE" : "DTFE"; }
@@ -698,22 +765,20 @@ std::string OutputSet::type_label() const {
 
 std::string OutputSet::mean_field_reason() const {
     if (parent) return parent->mean_field_reason();
-    if (!mf_reason_) {
-        const auto side = sidecar().value_or(json::object{});
-        const json::value* periodic = side.if_contains("periodic");
-        const auto len = length();
-        const double mx = *std::max_element(len.begin(), len.end());
-        const double ptp = mx - *std::min_element(len.begin(), len.end());
-        mf_reason_ = !is_ps() ? "standard DTFE stores the mean field"
-                     : dim != 3                     ? "a 2D grid"
-                     : !has("velocity")             ? "no velocity grid to compute it from"
-                     : (periodic && !truthy(periodic)) ? "not a periodic box"
-                     : truthy(side.if_contains("window")) ? "a window of the grid, not the whole periodic box"
-                     : !box                                ? "the box is not known"
-                     : ptp > 1e-9 * mx                     ? "the box is not a cube"
-                                                           : "";
-    }
-    return *mf_reason_;
+    if (const auto known = mf_reason_.get()) return *known;
+    const auto side = sidecar().value_or(json::object{});
+    const json::value* periodic = side.if_contains("periodic");
+    const auto len = length();
+    const double mx = *std::max_element(len.begin(), len.end());
+    const double ptp = mx - *std::min_element(len.begin(), len.end());
+    return mf_reason_.keep(!is_ps() ? "standard DTFE stores the mean field"
+                           : dim != 3                     ? "a 2D grid"
+                           : !has("velocity")             ? "no velocity grid to compute it from"
+                           : (periodic && !truthy(periodic)) ? "not a periodic box"
+                           : truthy(side.if_contains("window")) ? "a window of the grid, not the whole periodic box"
+                           : !box                                ? "the box is not known"
+                           : ptp > 1e-9 * mx                     ? "the box is not a cube"
+                                                                 : "");
 }
 
 bool OutputSet::wraps() const {
@@ -733,22 +798,20 @@ int64_t OutputSet::slab_first(int64_t index, int64_t k, int64_t m) const {
 // left it out: PS_STREAM_TWINS, PS_MASS_FLUX), else its run log's 'velocity gradient' line (fieldset run_face_gradient)
 bool OutputSet::face_gradient() const {
     if (parent) return parent->face_gradient();
-    if (!face_)
-        face_ = is_ps() &&
-                (has("divergence_streams") || has("mass_flux_divergence") || run_face_gradient(root + ".runlog"));
-    return *face_;
+    if (const auto known = face_.get()) return *known;
+    return face_.keep(is_ps() && (has("divergence_streams") || has("mass_flux_divergence") || run_face_gradient(root + ".runlog")));
 }
 
 // the cells a run was made with: its sidecar's (a Grids-tab run on a file), else the program call at the top of its run
 // log ('RUNNING: ... --ps-elements X ...': the batch drivers')
 std::string OutputSet::elements() const {
     if (parent) return parent->elements();
-    if (elements_) return *elements_;
-    elements_ = "";
-    if (estimator_label() != "PS-DTFE") return *elements_;
+    if (const auto known = elements_.get()) return *known;
+    std::string of;
+    if (estimator_label() != "PS-DTFE") return elements_.keep(of);
     if (const auto side = sidecar()) {
         const json::value* e = side->if_contains("elements");
-        if (e && e->is_string()) elements_ = std::string(e->as_string());
+        if (e && e->is_string()) of = std::string(e->as_string());
     } else {
         std::ifstream in(root + ".runlog");
         std::string line;
@@ -756,12 +819,11 @@ std::string OutputSet::elements() const {
             if (line.find("RUNNING:") == std::string::npos) continue;
             static const std::regex el(R"(\s--ps-elements\s+(\S+))");
             std::smatch m;
-            if (std::regex_search(line, m, el)) elements_ = m[1].str();
+            if (std::regex_search(line, m, el)) of = m[1].str();
             break;
         }
     }
-    if (*elements_ == "delaunay") elements_ = "";
-    return *elements_;
+    return elements_.keep(of == "delaunay" ? "" : of);
 }
 
 std::string OutputSet::gradient_family(const std::string& name, const std::string& gradient) const {
@@ -784,14 +846,22 @@ bool OutputSet::from_velocity(const std::string& name, const std::string& gradie
            !face_gradient();
 }
 
-std::string OutputSet::mean_field_file(const std::string& name) const {
-    if (parent || dim != 3 || !box || !n) return "";
+std::string OutputSet::mean_field_file(const std::string& name) const { return parent ? std::string() : written_mean_field(name); }
+
+std::string OutputSet::written_mean_field(const std::string& name) const {
+    if (dim != 3 || !box || !n) return "";
     const FieldFile* vel = file("velocity");
     if (!vel) return "";
-    const auto written = mean_field_files(vel->path, length()[0]);
+    std::vector<std::string> from{manifest_path(root_of_grid(vel->path)), vel->path, dir};       // (the folder: a grid taken away)
+    for (const char* of : {"density", "gradient"})       // (which some of them are made from)
+        if (const FieldFile* f = file(of)) from.push_back(f->path);
+    const auto written = beside_->get(beside_->mean_field, from, [&] {
+        auto files = mean_field_files(vel->path, length()[0]);
+        std::erase_if(files, [&](const auto& f) { return file_size(f.second) != n * n * n * ncomp_of(f.first, 3) * bytes; });
+        return files;
+    });
     const auto it = written.find(name);
-    if (it == written.end() || file_size(it->second) != n * n * n * ncomp_of(name, 3) * bytes) return "";
-    return it->second;
+    return it == written.end() ? "" : it->second;
 }
 
 bool OutputSet::computes_mean_field(const std::string& name, const std::string& gradient) const {
@@ -823,7 +893,7 @@ std::optional<std::string> OutputSet::snapshot_file() const {
 }
 
 std::string OutputSet::scalar_dataset() const {
-    if (scalar_ds_) return *scalar_ds_;
+    if (const auto known = scalar_ds_.get()) return *known;
     std::string name;
     if (auto s = sidecar())
         if (const json::value* v = s->if_contains("scalar_dataset"); v && truthy(v))
@@ -864,12 +934,11 @@ std::string OutputSet::scalar_dataset() const {
             }
         }
     }
-    scalar_ds_ = name;
-    return name;
+    return scalar_ds_.keep(name);
 }
 
 std::pair<double, std::string> OutputSet::scalar_units() const {
-    if (scalar_units_) return *scalar_units_;
+    if (const auto known = scalar_units_.get()) return *known;
     std::pair<double, std::string> out{1.0, ""};
     const std::string name = scalar_dataset();
     const auto src = name.empty() ? std::nullopt : snapshot_file();
@@ -899,15 +968,14 @@ std::pair<double, std::string> OutputSet::scalar_units() const {
             return {1.0, ""};       // (not kept: the next look tries again, as grids.scalar_units)
         }
     }
-    scalar_units_ = out;
-    return out;
+    return scalar_units_.keep(out);
 }
 
 std::optional<double> OutputSet::hubble() const {
-    if (hubble_) return *hubble_;
+    if (const auto known = hubble_.get()) return *known;
     std::optional<double> h;
+    std::optional<std::string> src;
     if (box) {
-        std::optional<std::string> src;
         bool need_mark = false;
         const auto files = sim.empty() ? std::vector<std::string>{} : combined_files(dir);
         if (!files.empty()) {
@@ -928,18 +996,16 @@ std::optional<double> OutputSet::hubble() const {
             }
         }
     }
-    hubble_ = h;
-    return h;
+    return h || !src ? hubble_.keep(h) : h;       // (a header without it, or not readable now: remembered_value knows which)
 }
 
 std::optional<double> OutputSet::header_hubble() const {
-    if (header_h_) return *header_h_;
+    if (const auto known = header_h_.get()) return *known;
     std::optional<double> h;
     if (const auto src = snapshot_file())
         if (const auto v = header_attr(*src, "HubbleParam"); v && *v > 0) h = v;
     if (!h && run && run->marked && run->h > 0) h = run->h;
-    header_h_ = h;
-    return h;
+    return h ? header_h_.keep(h) : h;
 }
 
 std::string OutputSet::field_key(const std::string& name) const {
@@ -994,9 +1060,25 @@ bool OutputSet::log_default(const std::string& name, const std::string& componen
 
 // ------------------------------------------------------------------------------------------------ discovery
 std::optional<json::object> sidecar(const std::string& root) {
-    auto v = read_json_file(root + ".gui.json");
-    if (!v || !v->is_object()) return std::nullopt;
-    return v->as_object();
+    // (asked for a hundred times when a preset is chosen: read again only when the file is another)
+    struct Seen {
+        FileStamp at;
+        std::optional<json::object> what;
+    };
+    static std::mutex& lock = *new std::mutex;                       // (never destroyed: workers may ask at exit)
+    static auto& seen = *new std::map<std::string, Seen>;
+    const std::string path = root + ".gui.json";
+    const FileStamp at = file_stamp(path);
+    if (!at.ok()) return std::nullopt;
+    {
+        std::lock_guard<std::mutex> l(lock);
+        if (const auto it = seen.find(path); it != seen.end() && it->second.at == at) return it->second.what;
+    }
+    std::optional<json::object> what;
+    if (const auto v = read_json_file(path); v && v->is_object()) what = v->as_object();
+    std::lock_guard<std::mutex> l(lock);
+    seen[path] = Seen{at, what};
+    return what;
 }
 
 std::optional<Box> custom_box(const json::object& s) {
@@ -1075,8 +1157,11 @@ std::string output_root_of(const std::string& file) {
 std::vector<std::string> output_roots_in(const std::string& folder) {
     std::set<std::string> roots;
     std::error_code ec;
-    for (const auto& e : std::filesystem::directory_iterator(runlog::expand_user(folder), ec)) {
-        if (!e.is_regular_file(ec)) continue;
+    // (a disk that fails on the way: what was found till then)
+    for (std::filesystem::directory_iterator it(runlog::expand_user(folder), ec), end; !ec && it != end; it.increment(ec)) {
+        const auto& e = *it;
+        std::error_code not_one;
+        if (!e.is_regular_file(not_one)) continue;
         const std::string name = e.path().filename().generic_string();
         for (const auto& f : fields()) {
             bool hit = false;
@@ -1224,6 +1309,7 @@ std::optional<int> own_snapshot(const Hit& h, const runs::Run& run, const json::
 
 class Finder {
 public:
+    explicit Finder(const std::set<std::string>& only) : only_(only) {}
     std::vector<std::pair<std::string, std::shared_ptr<OutputSet>>> out;
 
     // every density grid under 'top': the TNG layout's in the order of tests/reference/gui/grids.py, then the others
@@ -1234,7 +1320,10 @@ public:
             return (h.averaged ? 0 : 2) + (h.level == 2 ? 0 : 1);
         };
         std::stable_sort(hits.begin(), hits.end(), [&](const Hit& a, const Hit& b) { return rank(a) < rank(b); });
-        for (const auto& h : hits) simulation(h, top);
+        for (const auto& h : hits) {
+            stop_if_cancelled();
+            simulation(h, top);
+        }
     }
 
     // a custom output folder: its own grids are custom snapshots', those of the runs below it belong to the runs
@@ -1260,16 +1349,28 @@ public:
     }
 
 private:
+    const std::set<std::string>& only_;
     std::set<std::string> seen_;
     std::map<std::string, std::shared_ptr<runs::Run>> runs_;
     std::map<std::string, std::pair<std::optional<Box>, std::optional<double>>> boxes_;
 
-    static std::vector<Hit> density_grids(const std::string& top, int depth) {
+    std::vector<Hit> density_grids(const std::string& top, int depth) const {
         std::vector<Hit> hits;
-        for (const auto& f : runs::search(top, depth, density_file))
-            for (const bool averaged : {true, false})
-                for (const auto& name : f.files)
-                    if (has_suffix(name, ".a_den") == averaged) hits.push_back({f, stem(name), averaged});
+        auto take = [&](const std::vector<runs::Found>& found) {
+            for (const auto& f : found)
+                for (const bool averaged : {true, false})
+                    for (const auto& name : f.files)
+                        if (has_suffix(name, ".a_den") == averaged && (only_.empty() || only_.count(lamina_in(f.dir, stem(name)))))
+                            hits.push_back({f, stem(name), averaged});
+        };
+        if (only_.empty()) take(runs::search(top, depth, density_file));
+        std::set<std::string> folders;
+        for (const auto& root : only_)
+            if (const std::string dir = parent_of(root); folders.insert(dir).second && (dir + "/").rfind(lamina_in(top, ""), 0) == 0) {
+                auto found = runs::search(top, depth, density_file, dir);
+                std::erase_if(found, [&](const auto& f) { return f.dir != dir; });      // (one on the way to it)
+                take(found);
+            }
         return hits;
     }
 
@@ -1326,9 +1427,7 @@ private:
         if (run->box <= 0 && box && box->second.size() == 3) run->box = box->second[0] - box->first[0];
         if (run->particles <= 0 && h.snapdir) {
             const auto files = combined_files(h.dir);
-            if (!files.empty())
-                if (const auto n = remembered_value(files[0], "particles", [&] { return header_particles(files[0]); }))
-                    run->particles = std::llround(std::cbrt(*n));
+            if (!files.empty()) run->particles = std::llround(std::cbrt(dark_particles(files[0])));
         }
         if (snap && number.empty()) {
             char b[32];
@@ -1351,20 +1450,50 @@ private:
 };
 }  // namespace
 
-void remember_headers(const std::string& snapdir) {
-    (void)tng_box(snapdir);
-    if (const auto files = combined_files(snapdir); !files.empty())
-        (void)remembered_value(files[0], "particles", [&] { return header_particles(files[0]); });
+bool same_output(const OutputSet& a, const OutputSet& b) {
+    if (a.root != b.root || a.title != b.title || a.group != b.group || a.sim != b.sim || a.snap != b.snap || a.dim != b.dim ||
+        a.n != b.n || a.bytes != b.bytes || a.box != b.box || a.redshift != b.redshift || a.implied != b.implied || !a.run != !b.run ||
+        a.sidecar() != b.sidecar())
+        return false;
+    if (a.run && (a.run->folder != b.run->folder || a.run->name != b.run->name || a.run->kind != b.run->kind || a.run->box != b.run->box ||
+                  a.run->particles != b.run->particles))
+        return false;
+    return std::equal(a.files.begin(), a.files.end(), b.files.begin(), b.files.end(),
+                      [](const FieldFile& x, const FieldFile& y) { return x.name == y.name && x.path == y.path && x.ncomp == y.ncomp; });
+}
+
+double dark_particles(const std::string& snapshot) {
+    return remembered_value(snapshot, "dark particles", [snapshot]() -> std::optional<double> {
+        const h5::Gate gate;
+        const h5::Id f = opened(snapshot);
+        try {
+            const h5::Id g = h5::open_group(f, "Header");
+            const auto count = [&](const char* name) {
+                const auto v = h5::has_attr(g, name) ? h5::attr_doubles(g, name) : std::vector<double>();
+                return v.size() > 1 ? v[1] : 0.;
+            };
+            if (const double all = count("NumPart_Total") + 4294967296. * count("NumPart_Total_HighWord"); all > 0) return all;
+            if (const double here = count("NumPart_ThisFile"); here > 0) return here;
+        } catch (const std::exception&) {              // (its program says what is wrong with it)
+        }
+        return std::nullopt;
+    }).value_or(0);
 }
 
 std::vector<std::pair<std::string, std::shared_ptr<OutputSet>>> find_outputs(const std::string& data_root,
-                                                                             const std::vector<std::string>& extra_dirs) {
-    Finder f;
-    std::error_code ec;
+                                                                             const std::vector<std::string>& extra_dirs,
+                                                                             const std::set<std::string>& only) {
+    g_searches++;
+    Finder f(only);
+    // (a folder that can hold none of 'only' is not even looked for: its disk may be asleep)
+    const auto holds = [&](const std::string& top) {
+        const std::string in = lamina_in(clean_path(top), "");
+        return only.empty() || std::any_of(only.begin(), only.end(), [&](const std::string& r) { return r.rfind(in, 0) == 0; });
+    };
     const std::string root = runlog::expand_user(data_root);
-    if (!runlog::py_strip(data_root).empty() && is_dir(root)) f.data_root(clean_path(root));
+    if (!runlog::py_strip(data_root).empty() && holds(root) && is_dir(root)) f.data_root(clean_path(root));
     for (const auto& d : extra_dirs)
-        if (is_dir(d)) f.custom_dir(clean_path(d));
+        if (holds(d) && is_dir(d)) f.custom_dir(clean_path(d));
     f.tell_apart();
     return std::move(f.out);
 }

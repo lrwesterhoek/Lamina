@@ -177,6 +177,26 @@ def t_cost():
     return f"{n} cases"
 
 
+def t_gas():
+    """A run with gas: a tessellation counts all its particles, its name in the lists the dark matter alone, whichever is
+    asked first (each number is remembered)."""
+    import h5py
+    for first in ("cost", "list"):
+        run = TMP / f"gas_{first}" / "GasRun" / "snapdir_000"
+        run.mkdir(parents=True)
+        snap = run / "combined_000.hdf5"
+        with h5py.File(snap, "w") as h:
+            g = h.create_group("Header")
+            g.attrs.update(NumPart_Total=np.array([8 ** 3, 8 ** 3, 0, 0, 0, 0], np.uint32), BoxSize=25000.0, Redshift=0.0)
+        np.ones(8 ** 3, np.float32).tofile(run / "ps_output.a_den")
+        for what in (first, "cost", "list"):
+            if what == "cost":
+                assert tess({"op": "cost", "snapshot": str(snap)})[0]["particles"] == 2 * 8 ** 3, (first, what)
+            else:
+                p = subprocess.run([str(LAMINA), "runs", "list", "--root", str(run.parents[1]), "--json"], capture_output=True, text=True, timeout=300)
+                assert [o["particles"] for o in json.loads(p.stdout)] == [8], (first, what, p.stdout)
+
+
 def t_sets_state_globals():
     """cached_partition_sets, tessellation_state, globals_recorded over made-up folders."""
     import grids as G
@@ -247,6 +267,7 @@ def t_touches():
 
 
 check("server_cost: a query server's particles as grids.py; its memory, budget, split and cache size as the program reckons", t_cost)
+check("a run with gas: all particles for its tessellation, the dark matter for its name", t_gas)
 check("cached_partition_sets (twins of another padding once, a precision filter), tessellation_state, globals_recorded and "
       "read_occupancy on made-up cache folders, as grids.py", t_sets_state_globals,
       windows="grids.py (the launcher's Python reference) records and compares the snapshot's path as Windows' Python spells it")

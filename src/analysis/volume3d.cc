@@ -21,9 +21,16 @@
 #include <sstream>
 #include <thread>
 
+#ifdef _OPENMP
+#include <omp.h>
+#endif
+
+#include "cancel.h"
 #include "explore_slice.h"
 #include "fieldset.h"
+#include "free_later.h"
 #include "numpy_ops.h"
+#include "util.h"
 
 namespace lamina::explore::vol {
 
@@ -34,6 +41,7 @@ const std::array<std::array<int, 2>, 6> kTensorIJ{{{0, 0}, {0, 1}, {0, 2}, {1, 1
 constexpr int64_t kChunkCells = int64_t(1) << 20;
 constexpr int64_t kSlopeSamples = 2000000;
 constexpr int kBasinCells = 64;
+constexpr int64_t kLinesAtOnce = 32;         // lines of a grid's row read at a time
 
 bool is_gas_average(const std::string& n) { return n == "gas_temperature" || n == "gas_metallicity"; }
 bool is_mass_field(const std::string& n) { return n == "dispersion" || n == "dispersion_tensor" || is_gas_average(n); }
@@ -75,20 +83,39 @@ struct RowReader {
     RowReader& operator=(const RowReader&) = delete;
     void read(int64_t row, std::vector<double>& out, std::vector<char>& buf) const {
         out.resize(static_cast<size_t>(per));
-        const char* src = stored(row, buf);
-        if (bytes == 4) {
-            for (int64_t i = 0; i < per; i++) {
-                float f;
-                std::memcpy(&f, src + i * 4, 4);
-                out[size_t(i)] = f;
+        widen(stored(row, 0, per, buf), per, out.data());
+        check();
+    }
+    void widen(const char* src, int64_t count, double* out) const {
+        if (bytes == 8) {
+            std::memcpy(out, src, size_t(count * 8));
+            return;
+        }
+        for (int64_t i = 0; i < count; i++) {
+            float f;
+            std::memcpy(&f, src + i * 4, 4);
+            out[i] = f;
+        }
+    }
+    // the cells of the row's lines i1 (axis 1), taken at i2 along them (nc components a cell, kept): only those lines are read
+    void window(int64_t row, int64_t n, int nc, const std::vector<int64_t>& i1, const std::vector<int64_t>& i2,
+                std::vector<double>& out, std::vector<double>& line, std::vector<char>& buf) const {
+        out.resize(i1.size() * i2.size() * size_t(nc));
+        line.resize(size_t(n * nc));
+        double* to = out.data();
+        for (size_t a = 0; a < i1.size();) {
+            size_t b = a + 1;                    // the lines [a, b) follow each other in the file
+            while (b < i1.size() && i1[b] == i1[b - 1] + 1 && b - a < size_t(kLinesAtOnce)) b++;
+            const char* src = stored(row, i1[a] * n * nc, int64_t(b - a) * n * nc, buf);
+            for (; a < b; a++, src += n * nc * bytes) {
+                widen(src, n * nc, line.data());
+                for (const int64_t c : i2)
+                    for (int k = 0; k < nc; k++) *to++ = line[size_t(c * nc + k)];
             }
-        } else {
-            std::memcpy(out.data(), src, size_t(per * bytes));
         }
         check();
     }
-    // the row's bytes, or 'count' of its values from 'first' on: the cube cache's own, or read into buf
-    const char* stored(int64_t row, std::vector<char>& buf) const { return stored(row, 0, per, buf); }
+    // the bytes of 'count' of the row's values from 'first' on: the cube cache's own, or read into buf
     const char* stored(int64_t row, int64_t first, int64_t count, std::vector<char>& buf) const {
         const int64_t nb = count * bytes, off = (row * per + first) * bytes;
         const char* src;
@@ -116,18 +143,6 @@ struct RowReader {
             throw std::runtime_error("the disk with " + name() + " stopped answering: is it unplugged?");
     }
 };
-
-// a row's cells taken at idx1 x idx2 (components kept): 'full' axes in order need no take
-void take2(const std::vector<double>& row, int64_t n, int nc, const std::vector<int64_t>& i1, const std::vector<int64_t>& i2,
-           std::vector<double>& out) {
-    out.resize(i1.size() * i2.size() * size_t(nc));
-    size_t k = 0;
-    for (int64_t a : i1)
-        for (int64_t b : i2) {
-            const size_t at = size_t((a * n + b) * nc);
-            for (int c = 0; c < nc; c++) out[k++] = row[at + size_t(c)];
-        }
-}
 
 // a (m1', m2') plane's block sums: reduceat along the columns (axis 2) then the rows (axis 1)
 void block_sums2(const double* v, int64_t m1, int64_t m2, const std::vector<int64_t>& e1, const std::vector<int64_t>& e2,
@@ -207,8 +222,6 @@ private:
     std::vector<double> first_, rest_;
 };
 
-constexpr int64_t kLinesAtOnce = 32;       // lines of a grid's row read at a time
-
 // one map value a cell of a float32 grid: a scalar, a vector's or tensor's component, the length of all of them, or the
 // shear tensor's magnitude
 // (component_values' arithmetic; nullopt: a field it makes another way)
@@ -262,7 +275,11 @@ int64_t volumes_bytes_locked() {
 
 int workers() {
     const unsigned c = unsigned(machine_limits::usable_cpus(int(std::thread::hardware_concurrency())));
-    return std::max(2, std::min(8, int(c ? c : 4) - 2));
+    const int all = std::max(2, std::min(8, int(c ? c : 4) - 2));
+#ifdef _OPENMP
+    if (background_thread()) return std::min(all, std::max(1, omp_get_max_threads()));       // (work ahead: as few as its OpenMP threads)
+#endif
+    return all;
 }
 
 void parallel_for(int64_t n, const std::function<void(int64_t)>& fn, Progress* progress, bool count) {
@@ -270,9 +287,10 @@ void parallel_for(int64_t n, const std::function<void(int64_t)>& fn, Progress* p
     std::atomic<int64_t> next{0};
     std::exception_ptr err;
     std::mutex err_lock;
+    const std::atomic<bool>* const stop = cancel_flag();
     auto work = [&] {
         for (;;) {
-            if (progress && progress->cancel.load()) {
+            if ((progress && progress->cancel.load()) || is_cancelled(stop)) {
                 std::lock_guard<std::mutex> l(err_lock);
                 if (!err) err = std::make_exception_ptr(Cancelled());
                 return;
@@ -294,8 +312,13 @@ void parallel_for(int64_t n, const std::function<void(int64_t)>& fn, Progress* p
         }
     };
     const int w = int(std::min<int64_t>(workers(), n));
+    const bool quiet = background_thread();
     std::vector<std::thread> ts;
-    for (int t = 1; t < w; t++) ts.emplace_back(work);
+    for (int t = 1; t < w; t++)
+        ts.emplace_back([&] {
+            if (quiet) (void)lower_thread_qos();
+            work();
+        });
     work();
     for (auto& t : ts) t.join();
     if (err) std::rethrow_exception(err);
@@ -526,7 +549,7 @@ int64_t drop_computed() {
     std::lock_guard<std::mutex> l(g_computed_lock);
     // (the bytes go back only where nothing else holds the cube: a 3D view averaging from it keeps it until it is done)
     const int64_t n = g_computed.second && g_computed.second.use_count() == 1 ? int64_t(g_computed.second->size()) : 0;
-    g_computed = {};
+    free_later(g_computed);
     return n;
 }
 
@@ -562,8 +585,7 @@ int64_t drop_volumes() {
         std::lock_guard<std::mutex> l(g_cache);
         n = volumes_bytes_locked();
         for (const auto& e : g_prepared) n += e.second->bytes();
-        g_volumes.clear();
-        g_prepared.clear();
+        free_later(g_volumes, g_prepared);
     }
     return n + drop_computed();   // ... and the computed field's whole grid (4 B a cell: 4.3 GB at 1024^3)
 }
@@ -600,7 +622,10 @@ Average average_window(const std::shared_ptr<const OutputSet>& op, const std::st
     }
     const auto srcs = sources(o, name);
     std::shared_ptr<const std::vector<char>> mem;
-    if (computed) mem = computed_cube(o, name, component, progress);
+    // (a part of the box, of a mean field the pipeline wrote: its own cells are read, nothing of the rest)
+    const std::string written = computed && !(full[0] && full[1] && full[2]) && !computed_kept(o, name, component)
+                                    ? o.mean_field_file(name) : "";
+    if (computed && written.empty()) mem = computed_cube(o, name, component, progress);
     else
         for (const auto& s : srcs)
             if (!o.has(s)) throw std::runtime_error("this output has no " + s + " grid");
@@ -649,7 +674,8 @@ Average average_window(const std::shared_ptr<const OutputSet>& op, const std::st
         diagonal = ci == cj;
     }
     std::vector<std::unique_ptr<RowReader>> readers;
-    if (computed) readers.push_back(std::make_unique<RowReader>(mem, 4, n * n));
+    if (!written.empty()) readers.push_back(std::make_unique<RowReader>(written, o.bytes, n * n * o.ncomp(name)));
+    else if (computed) readers.push_back(std::make_unique<RowReader>(mem, 4, n * n));
     else
         for (const auto& s : srcs) readers.push_back(std::make_unique<RowReader>(o.file(s)->path, o.bytes, n * n * o.file(s)->ncomp));
     if (progress && computed) progress->set_stage("averaging"), progress->done = 0;
@@ -663,14 +689,17 @@ Average average_window(const std::shared_ptr<const OutputSet>& op, const std::st
     auto one = [&](int64_t j) {
         const int64_t r0 = edges[0][size_t(j)], r1 = edges[0][size_t(j + 1)];
         const int64_t rows = r1 - r0;
-        std::vector<double> raw, taken, vals, sums(static_cast<size_t>(b1 * b2)), acc(static_cast<size_t>(b1 * b2), 0.0), tmp;
+        std::vector<double> raw, taken, vals, line_of, sums(static_cast<size_t>(b1 * b2)), acc(static_cast<size_t>(b1 * b2), 0.0), tmp;
         std::vector<char> buf;
         float* dst = out->data() + j * b1 * b2;
         auto row_of = [&](size_t src, int64_t r, std::vector<double>& into) {
-            readers[src]->read(w.idx[0][size_t(r)], raw, buf);
-            const int nc = computed ? 1 : o.file(srcs[src])->ncomp;
-            if (full[1] && full[2]) into.swap(raw);
-            else take2(raw, n, nc, w.idx[1], w.idx[2], into);
+            const int nc = !written.empty() ? o.ncomp(name) : computed ? 1 : o.file(srcs[src])->ncomp;
+            if (full[1] && full[2]) {
+                readers[src]->read(w.idx[0][size_t(r)], raw, buf);
+                into.swap(raw);
+            } else {
+                readers[src]->window(w.idx[0][size_t(r)], n, nc, w.idx[1], w.idx[2], into, line_of, buf);
+            }
         };
         if (mass) {
             // sum rho (sigma^2 + (v - V)(v - V)) / sum rho, V the block's density-weighted velocity
@@ -792,7 +821,10 @@ Average average_window(const std::shared_ptr<const OutputSet>& op, const std::st
                 }
             } else {
                 row_of(0, r, taken);
-                if (plain) vals.swap(taken);
+                if (!written.empty()) {          // (as computed_cube holds them: the map's values in float32)
+                    vals = component_values(o, name, taken, m1 * m2, component);
+                    for (double& v : vals) v = float(v);
+                } else if (plain) vals.swap(taken);
                 else vals = component_values(o, name, taken, m1 * m2, component);
             }
             if (plain && unit) {
@@ -816,10 +848,44 @@ Average average_window(const std::shared_ptr<const OutputSet>& op, const std::st
     if (!key.empty()) {
         const int64_t budget = g_capped ? 0 : kVolumeCacheBytes;
         std::lock_guard<std::mutex> l(g_cache);
-        if (res.size() * 4 <= budget) g_volumes.emplace_back(key, res);
+        // (one made ahead goes first when the room is short)
+        if (res.size() * 4 <= budget) g_volumes.emplace(background_thread() ? g_volumes.begin() : g_volumes.end(), key, res);
         while (!g_volumes.empty() && volumes_bytes_locked() > budget) g_volumes.pop_front();
     }
     return res;
+}
+
+double read_bytes(const std::shared_ptr<const OutputSet>& op, const std::string& name, const std::string& component,
+                  const V3& lo, const V3& hi, int detail, const std::string& gradient) {
+    const bool computed = computed_field(*op, name, gradient);
+    const auto coarse = computed ? nullptr : coarse_for_volume(op, name, lo, hi, detail);
+    const OutputSet& o = coarse ? *coarse : *op;
+    const auto w = window_of(o, lo, hi);
+    const std::string key = volume_key(o, name, component, w, detail, gradient);
+    if (key.empty()) return kInf;
+    {
+        std::lock_guard<std::mutex> l(g_cache);
+        for (const auto& e : g_volumes)
+            if (e.first == key) return 0;
+    }
+    const double rows = double(w.idx[0].size()), lines = double(w.idx[1].size()), n = double(o.n);
+    if (computed) {
+        if (computed_kept(o, name, component)) return 0;
+        const std::string file = o.mean_field_file(name);
+        return file.empty() ? kInf : (rows < n || lines < n ? rows * lines * n : n * n * n) * o.ncomp(name) * o.bytes;
+    }
+    double sum = 0;
+    for (const auto& src : sources(o, name))
+        if (const FieldFile* f = o.file(src); f && !kept_cube(f->path)) sum += rows * lines * n * f->ncomp * o.bytes;
+    return sum;
+}
+
+std::shared_ptr<const OutputSet> first_look(const std::shared_ptr<const OutputSet>& o, const std::string& name,
+                                            const std::string& gradient, std::vector<int> levels) {
+    std::sort(levels.begin(), levels.end());
+    for (const int level : levels)
+        if (auto c = preview_output(o, name, gradient, {level})) return c;
+    return nullptr;
 }
 
 std::optional<std::vector<float>> shrink(const float* v, const std::array<int64_t, 3>& shape, int most,
@@ -1100,9 +1166,11 @@ namespace {
 std::string prep_key(const std::string& k, bool log, bool fitted) { return k.empty() ? "" : k + (log ? "|log" : fitted ? "|fitted" : "|lin"); }
 }  // namespace
 
-std::shared_ptr<const Prepared> prepared_hit(const OutputSet& o, const std::string& name, const std::string& component,
-                                             const V3& lo, const V3& hi, int detail, bool log,
+std::shared_ptr<const Prepared> prepared_hit(const std::shared_ptr<const OutputSet>& op, const std::string& name,
+                                             const std::string& component, const V3& lo, const V3& hi, int detail, bool log,
                                              const std::string& gradient, bool fitted) {
+    const auto coarse = computed_field(*op, name, gradient) ? nullptr : coarse_for_volume(op, name, lo, hi, detail);
+    const OutputSet& o = coarse ? *coarse : *op;             // (whose grid average_window reads)
     const std::string key = prep_key(volume_key(o, name, component, window_of(o, lo, hi), detail, gradient), log, fitted);
     if (key.empty()) return nullptr;
     std::lock_guard<std::mutex> l(g_cache);

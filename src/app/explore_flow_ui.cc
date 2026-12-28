@@ -1,5 +1,6 @@
 #include "explore_flow_ui.h"
 #include "explore_rows.h"
+#include "explore_save.h"
 #include "wrap_row.h"
 
 #include <QColor>
@@ -17,6 +18,8 @@
 #include <cstring>
 #include <map>
 
+#include "quiet_work.h"
+#include "../analysis/cancel.h"
 #include "../analysis/explore_data.h"
 #include "../analysis/explore_slice.h"
 #include "../analysis/explore_view.h"
@@ -41,13 +44,13 @@ std::string fmt(const char* f, A... a) {
     return b;
 }
 
-// a redshift in words, 0.00 for one a rounding below it
-std::string z_text(double z) { return fmt("%.2f", std::round(100 * z) / 100 + 0.0); }
-
 constexpr int kDefaultCount = 32;          // lines a side, any whole number from kMinCount to kMaxCount (Luuk 17 Dec)
 constexpr int kMinCount = 1, kMaxCount = 128;
 constexpr int kMaxParticleCount = 256;  // particle paths: each line one particle's track (Luuk 17 Dec)
 constexpr int kColourBins = 32;            // a coloured line's pieces: this many colours over the key's range
+constexpr int64_t kPointsNow = 20000;      // kept lines of up to this many points are coloured at once (~ms), else by the worker
+constexpr int kSlicesAhead = 2;            // streamlines: of this many slices the way stepped; path lines and streaklines
+constexpr double kAheadSeconds = 3;        // of the next one, where this slice's took no longer
 const char* const kModes[][2] = {{"off", ""}, {"streamlines", "stream"}, {"path lines", "path"},
                                  {"streaklines", "streak"}, {"particle paths", "particles"}};
 
@@ -89,11 +92,24 @@ struct FlowPanel::Job {
     fl::Request req;
     std::string key, place;                // the whole request, and all of it but the slice's place
     std::string kind;                      // ... and but the part of the plane shown (lo, hi): lines of the same kind
+    std::string colour;                    // what the lines' colour shows
+    std::shared_ptr<const fl::Result> res; // the lines (there already: only coloured anew)
+    std::shared_ptr<const FlowLayer> layer;
+    double seconds = -1;                   // that making the lines took (-1: they were there already)
     fl::Progress prog;
     std::mutex m;
     std::string said = "computing";
     double t0 = 0;
 };
+
+namespace {
+std::shared_ptr<const FlowLayer> flow_layer(const fl::Result& r, const fl::Request& q, const std::string& colour);
+int64_t points_of(const fl::Result& r) {
+    int64_t n = 0;
+    for (const auto& l : r.lines) n += int64_t(l.size());
+    return n;
+}
+}  // namespace
 
 FlowPanel::FlowPanel(QFormLayout* form, QWidget* owner) : QObject(owner), form_(form) {
     auto* row = new WrapRow;
@@ -173,6 +189,7 @@ FlowPanel::FlowPanel(QFormLayout* form, QWidget* owner) : QObject(owner), form_(
 }
 
 FlowPanel::~FlowPanel() {
+    QuietWork::app().want("flow", {}, 1);
     {
         std::lock_guard<std::mutex> l(m_);
         stop_ = true;
@@ -197,7 +214,7 @@ void FlowPanel::set_output(std::shared_ptr<const ex::OutputSet> o, const fl::Out
     outputs_ = outputs;
     chain_ = out_ ? fl::series(out_, outputs_) : fl::Outputs{};
     gap_ = out_ && chain_.size() < 2 ? fl::series_gap(out_, outputs_) : "";
-    pwhy_ = out_ ? fl::particles_why(*out_) : "";
+    pwhy_.reset();
     const QSignalBlocker bl(from_);
     from_->clear();
     const double zo = !chain_.empty() && out_->redshift ? *out_->redshift : 0.0;
@@ -205,7 +222,7 @@ void FlowPanel::set_output(std::shared_ptr<const ex::OutputSet> o, const fl::Out
         if (b == out_ || b->root == out_->root) continue;
         const double z = *b->redshift;
         const std::string other = b->prefix == out_->prefix ? "" : " · " + b->type_label();
-        from_->addItem(qs(fmt("%s z = ", z > zo ? "from" : "to") + z_text(z) + other), qs(b->root));
+        from_->addItem(qs((z > zo ? "from " : "to ") + save::at_redshift(z) + other), qs(b->root));
     }
     int j = -1;
     if (z_pref_)
@@ -228,17 +245,30 @@ void FlowPanel::set_output(std::shared_ptr<const ex::OutputSet> o, const fl::Out
         const bool d3 = !out_ || out_->dim == 3;
         for (int64_t L : levels) {
             if (L > quick && (!out_ || L > top)) break;
-            const double bytes = out_ ? double(fl::flow_grid_bytes(out_, L)) : 0.0;
             const std::string cube = std::to_string(fl::flow_level(top, L)) + (d3 ? "³" : "²");
-            reso_->addItem(qs(cube + (L >= top ? ", the grid's own" : "") + " · " + gb::memory(bytes) + " per snapshot"),
-                           QVariant(qlonglong(L)));
+            reso_->addItem(qs(cube + (L >= top ? ", the grid's own" : "")), QVariant(qlonglong(L)));
         }
+        reso_sized_ = false;
         int k = 0;
         for (int i = 0; i < reso_->count(); i++)
             if (reso_->itemData(i).toLongLong() <= std::max<int64_t>(reso_pref_, quick)) k = i;
         reso_->setCurrentIndex(k);
     }
     sync();
+}
+
+// the memory each resolution takes a snapshot, looked up on the disk once the menu shows
+void FlowPanel::reso_sizes() {
+    if (std::exchange(reso_sized_, true) || !out_) return;
+    const lamina::OneLook once;
+    for (int i = 0; i < reso_->count(); i++)
+        reso_->setItemText(i, reso_->itemText(i) + qs(" · " + gb::memory(double(fl::flow_grid_bytes(out_, reso_->itemData(i).toLongLong()))) +
+                                                      " per snapshot"));
+}
+
+const std::string& FlowPanel::particles_why() const {
+    if (!pwhy_) pwhy_ = out_ ? fl::particles_why(*out_) : "";
+    return *pwhy_;
 }
 
 void FlowPanel::sync() {
@@ -257,7 +287,9 @@ void FlowPanel::sync() {
         count_->setValue(std::min(count_pref_, top));
     }
     set_use(reso_, on, why3d);
-    form_->setRowVisible(reso_row_, !mode.empty() && mode != "particles" && reso_->count() > 1);
+    const bool several = !mode.empty() && mode != "particles" && reso_->count() > 1;
+    if (several) reso_sizes();
+    form_->setRowVisible(reso_row_, several);
     set_use(colour_, on, why3d);
     {
         const QSignalBlocker quiet(colour_);
@@ -325,6 +357,17 @@ void FlowPanel::restore_state(const json::object& d, bool kind) {
     if (changed) changed();
 }
 
+void FlowPanel::prefer(const json::object& d) {
+    const std::string kind = ss(mode_->currentData().toString()), was = colour(kind);
+    const int lines = count_->value();
+    const json::value *n = d.if_contains("count"), *c = d.if_contains("colour");
+    if (n && n->is_number()) count_pref_ = std::clamp(int(n->to_number<double>()), kMinCount, kMaxParticleCount);
+    for (const Colour& k : kColours)
+        if (c && c->is_string() && c->as_string() == k.key) colour_pref_ = k.key;
+    sync();
+    if (changed && !kind.empty() && (colour(kind) != was || count_->value() != lines)) changed();
+}
+
 void FlowPanel::set_away(const std::string& why) {
     if (why == away_) return;
     away_ = why;
@@ -339,7 +382,7 @@ std::shared_ptr<FlowPanel::Job> FlowPanel::request() const {
     fl::Request& q = j->req;
     q.mode = mode;
     q.output = out_;
-    if (mode == "particles" && !pwhy_.empty()) return nullptr;
+    if (mode == "particles" && !particles_why().empty()) return nullptr;
     if (mode != "stream") {
         const std::string root = ss(from_->currentData().toString());
         for (const auto& b : chain_)
@@ -356,6 +399,12 @@ std::shared_ptr<FlowPanel::Job> FlowPanel::request() const {
     q.seeding = ss(spread_->currentData().toString());
     q.half_width = 0;                          // particles: half a cell of the output shown
     q.resolution = mode == "particles" || reso_->count() == 0 ? 0 : reso_->currentData().toLongLong();
+    if (mode == "stream" && frame) q.frame = frame();
+    if (q.frame && geom_->seen)                // a void's own flow: the lines spread over the part of the slice on screen, and
+        for (size_t j = 0; j < 2; j++) {       // a little past its edges, where they would end just short of them
+            const double from = geom_->seen->at(0)[j], to = geom_->seen->at(1)[j], past = 0.06 * (to - from);
+            q.lo[j] = std::max(geom_->lo[j], from - past), q.hi[j] = std::min(geom_->hi[j], to + past);
+        }
     q.progress = &j->prog;
     const std::string other = q.other ? q.other->root : "";
     // the files the lines are made from, as they are now
@@ -373,42 +422,97 @@ std::shared_ptr<FlowPanel::Job> FlowPanel::request() const {
     j->place = fmt("%s|%s|%s|%d|%d,%d|%.9g,%.9g|%.9g,%.9g|%d|%lld", mode.c_str(), out_->root.c_str(), other.c_str(),
                    q.axis, q.rest[0], q.rest[1], q.lo[0], q.lo[1], q.hi[0], q.hi[1], q.count,
                    (long long)q.resolution);
-    j->place += "|" + q.seeding + files;
+    const std::string in = !q.frame ? "" : fmt("|%.9g,%.9g,%.9g,%.9g", q.frame->centre[0], q.frame->centre[1], q.frame->centre[2], q.frame->radius);
+    j->place += "|" + q.seeding + in + files;
     j->key = j->place + fmt("|%.9f", q.position);
     j->kind = fmt("%s|%s|%s|%d|%d,%d|%d|%lld", mode.c_str(), out_->root.c_str(), other.c_str(), q.axis, q.rest[0],
                   q.rest[1], q.count, (long long)q.resolution);
-    j->kind += "|" + q.seeding + files;
+    j->kind += "|" + q.seeding + in + files;
+    j->colour = colour(mode);
     return j;
 }
 
-std::optional<FlowLayer> FlowPanel::layer(const std::optional<SliceGeom>& g) {
+std::shared_ptr<const FlowLayer> FlowPanel::layer(const std::optional<SliceGeom>& g,
+                                                  const std::function<std::optional<double>(int)>& slice) {
     geom_ = g;
     sync();
     auto req = request();
     if (!req) {
         clear(false);
+        ahead({});
         const std::string mode = ss(mode_->currentData().toString());
         const std::string name = mode == "path" ? "path lines" : mode == "streak" ? "streaklines" : "particle paths";
-        if (mode == "particles" && out_ && !pwhy_.empty())
-            say("No particle paths: " + pwhy_);
+        if (mode == "particles" && out_ && !particles_why().empty())
+            say("No particle paths: " + particles_why());
         else if (mode != "stream" && !mode.empty() && !gap_.empty() && from_->count() == 0 && out_)
             say("No " + name + ": " + gap_);
-        return std::nullopt;
+        return nullptr;
     }
+    const std::string stack = req->kind;                 // (stepping: another slice of the same)
+    if (last_slice_ && last_slice_->first == stack && last_slice_->second != req->req.position)
+        way_ = req->req.position > last_slice_->second ? 1 : -1;
+    last_slice_ = {stack, req->req.position};
     if (req->key != key_) {
         // another map's lines go; lines of the same kind (the slice scrolled, the view zoomed or moved) stay on
         // screen until their own are made
         if (!key_.empty() && (!res_job_ || res_job_->kind != req->kind)) clear(true);
-        if (job_ && job_->key == req->key) {
-            next_.reset();
-        } else if (job_) {
-            job_->prog.cancel = true;
-            next_ = req;
-        } else {
-            start(req);
-        }
+        req->res = fl::kept_lines(req->key);
+    } else {
+        req->res = res_;
     }
-    return build();
+    if (req->key != key_ || req->colour != res_job_->colour) {
+        if (req->res && points_of(*req->res) <= kPointsNow) {
+            req->layer = flow_layer(*req->res, req->req, req->colour);
+            show(req);
+        } else {
+            ask(req);
+        }
+    } else if (job_) {                                   // (back at the lines on screen before the others were made)
+        job_->prog.cancel = true;
+        next_.reset();
+        say(text(*res_));
+    }
+    ahead(slice);
+    return res_job_ ? res_job_->layer : nullptr;
+}
+
+// the next slices' lines, the way last stepped, made in the quiet: once those on screen are there
+void FlowPanel::ahead(const std::function<std::optional<double>(int)>& slice) {
+    std::vector<QuietWork::Job> jobs;
+    std::vector<std::string> keys;
+    const bool now = slice && !job_ && res_job_ && res_job_->req.mode != "particles";
+    const int most = !now ? 0 : res_job_->req.mode == "stream" ? kSlicesAhead : made_s_ <= kAheadSeconds ? 1 : 0;
+    for (int k = 1; k <= most; k++) {
+        const auto position = slice(k * way_);
+        if (!position) break;
+        fl::Request q = res_job_->req;
+        q.position = *position;
+        const std::string key = res_job_->place + fmt("|%.9f", q.position);
+        if (fl::kept_lines(key)) continue;
+        keys.push_back(key);
+        jobs.push_back({key, [q, key](const std::atomic<bool>& stop) {
+                            if (fl::kept_lines(key)) return;
+                            fl::Request own = q;
+                            fl::Progress prog;
+                            prog.cancel_too = &stop;
+                            own.progress = &prog;
+                            fl::keep_lines(key, std::make_shared<const fl::Result>(fl::compute(own)));
+                        }});
+    }
+    if (keys == ahead_) return;
+    ahead_ = keys;
+    QuietWork::app().want("flow", std::move(jobs), 1);
+}
+
+void FlowPanel::ask(std::shared_ptr<Job> j) {
+    if (job_ && !job_->prog.cancel && job_->key == j->key && job_->colour == j->colour) {
+        next_.reset();
+    } else if (job_) {
+        job_->prog.cancel = true;
+        next_ = std::move(j);
+    } else {
+        start(std::move(j));
+    }
 }
 
 void FlowPanel::start(std::shared_ptr<Job> j) {
@@ -436,20 +540,27 @@ void FlowPanel::loop() {
             j = std::move(pending_);
             pending_.reset();
         }
-        std::shared_ptr<fl::Result> r;
         std::string err;
         try {
-            r = std::make_shared<fl::Result>(fl::compute(j->req));
+            const lamina::CancelScope scope(&j->prog.cancel);
+            if (!j->res) j->res = fl::kept_lines(j->key);          // (made in the quiet meanwhile)
+            if (!j->res) {
+                const double from = now_s();
+                j->res = std::make_shared<const fl::Result>(fl::compute(j->req));
+                j->seconds = now_s() - from;
+                fl::keep_lines(j->key, j->res);
+            }
+            j->layer = flow_layer(*j->res, j->req, j->colour);
         } catch (const fl::Cancelled&) {
         } catch (const std::exception& e) {
             err = e.what();
             if (err.empty()) err = "failed";
         }
-        QMetaObject::invokeMethod(this, [this, j, r, err] { finished(j, r, err); }, Qt::QueuedConnection);
+        QMetaObject::invokeMethod(this, [this, j, err] { finished(j, err); }, Qt::QueuedConnection);
     }
 }
 
-void FlowPanel::finished(std::shared_ptr<Job> j, std::shared_ptr<fl::Result> r, std::string error) {
+void FlowPanel::finished(std::shared_ptr<Job> j, std::string error) {
     if (j == job_) job_.reset();
     auto nxt = std::move(next_);
     next_.reset();
@@ -457,18 +568,25 @@ void FlowPanel::finished(std::shared_ptr<Job> j, std::shared_ptr<fl::Result> r, 
     else if (!job_) tick_->stop();
     auto want = request();
     if (!want || want->key != j->key) return;           // the map moved on meanwhile (its own request follows)
-    if (!r) {
+    if (!j->layer) {
         if (!error.empty()) {
             clear(true);
             say("No flow lines: " + error);
         }
         return;
     }
-    key_ = j->key;
-    res_ = std::move(r);
-    res_job_ = j;
-    say(text(*res_));
+    show(j);
     if (changed) changed();
+}
+
+void FlowPanel::show(std::shared_ptr<Job> j) {
+    if (job_ && job_ != j) job_->prog.cancel = true;
+    next_.reset();
+    key_ = j->key;
+    res_ = j->res;
+    if (j->seconds >= 0) made_s_ = j->seconds;
+    res_job_ = std::move(j);
+    say(text(*res_));
 }
 
 void FlowPanel::progress() {
@@ -510,10 +628,11 @@ std::string FlowPanel::title_words() const {
                     : r.mode == "particles" ? "particle paths"
                                             : r.mode;
     if (r.mode != "stream" && r.z.size() == 2 && r.z[0] && r.z[1])
-        w += " z = " + z_text(*r.z[0]) + "–" + z_text(*r.z[1]);
+        w += " " + save::at_redshift(*r.z[0]) + "–" + save::num(*r.z[1]);
     const int64_t at = res_job_ ? res_job_->req.resolution : 0;
     if (r.mode != "particles" && at > fl::settings().flow_n)
         w += fmt(" (%lld³ flow)", (long long)fl::flow_level(res_job_->req.output->n, at));
+    if (r.motion) w += " in the void's frame";
     return w;
 }
 
@@ -529,19 +648,13 @@ std::string FlowPanel::text(const fl::Result& r) const {
 // ------------------------------------------------------------------------------------------------- the layer
 // explore_flow's bands (the opacity along each line: a path line fades in towards its later end, a streakline out
 // towards its oldest matter) crossed with the colour of each piece (the mean of its two ends' values)
-std::optional<FlowLayer> FlowPanel::build() const {
-    if (!res_ || !res_job_) return std::nullopt;
-    const fl::Result& r = *res_;
-    // placed in the part of the plane on screen now (the last lines stay over a zoomed or moved view until its own
-    // are made)
-    fl::Pt lo = res_job_->req.lo, hi = res_job_->req.hi;
-    if (geom_ && geom_->axis == res_job_->req.axis && geom_->rest == res_job_->req.rest) {
-        lo = {geom_->lo[0], geom_->lo[1]};
-        hi = {geom_->hi[0], geom_->hi[1]};
-    }
-    FlowLayer L;
+namespace {
+std::shared_ptr<const FlowLayer> flow_layer(const fl::Result& r, const fl::Request& q, const std::string& colour) {
+    const fl::Pt lo = q.lo, hi = q.hi;
+    auto layer = std::make_shared<FlowLayer>();
+    FlowLayer& L = *layer;
+    L.part = {lo[0], -hi[1], hi[0], -lo[1]};
     // the colour: its values per point and the key's range
-    const std::string colour = this->colour(r.mode);
     const std::vector<std::vector<double>>* vals = colour == "across" ? &r.across : colour == "speed" ? &r.speed : nullptr;
     if (vals && vals->size() != r.lines.size()) vals = nullptr;      // (a 2D run: nothing across it, its lines white)
     double vlo = 0, vhi = 1;
@@ -554,12 +667,12 @@ std::optional<FlowLayer> FlowPanel::build() const {
         lut = &kCircle;
         L.key_lo = QString::fromUtf8("−180°"), L.key_hi = QString::fromUtf8("180°");
         L.key_label = QString::fromUtf8("direction (0° along %1, 90° along %2)")
-                          .arg(axis_name(res_job_->req.rest[0]), axis_name(res_job_->req.rest[1]));
+                          .arg(axis_name(q.rest[0]), axis_name(q.rest[1]));
     } else if (when) {
         const auto [first, last] = std::minmax_element(when->begin(), when->end());
         vlo = *first, vhi = std::max(*last, vlo + 1e-12);
         lut = &kTimes;
-        L.key_lo = qs(z_text(1 / vlo - 1)), L.key_hi = qs(z_text(1 / vhi - 1));
+        L.key_lo = qs(save::num(1 / vlo - 1)), L.key_hi = qs(save::num(1 / vhi - 1));
         L.key_label = r.mode == "streak" ? "redshift of release, linear in a" : "redshift, linear in a";
     } else if (vals) {
         std::vector<double> mag;
@@ -585,19 +698,21 @@ std::optional<FlowLayer> FlowPanel::build() const {
                 L.key_lo = QString::fromUtf8("−") + num(top);
                 L.key_hi = "+" + num(top) + " " + unit;
                 L.key_label = stream ? QString::fromUtf8("velocity across the slice (+: along %1)")
-                                           .arg(axis_name(res_job_->req.axis))
+                                           .arg(axis_name(q.axis))
                                      : QString::fromUtf8("distance from the slice (+: along %1)")
-                                           .arg(axis_name(res_job_->req.axis));
+                                           .arg(axis_name(q.axis));
             } else {
                 vlo = 0, vhi = top;
                 lut = &ex::lut("viridis");
                 L.key_lo = "0";
                 L.key_hi = num(top) + " " + unit;
-                L.key_label = r.mode == "streak" && r.z.size() == 2 && r.z[1] ? qs("speed at z = " + z_text(*r.z[1])) : "speed";
+                L.key_label = r.mode == "streak" && r.z.size() == 2 && r.z[1] ? qs("speed at " + save::at_redshift(*r.z[1])) : "speed";
             }
         }
     }
     if (lut) L.key_lut = *lut;
+    if (lut && r.motion) L.key_label += " in the void's frame";
+    if (r.motion) L.width = 1.6;                                // (one void's flow: few lines, on a map magnified)
     double a0 = 0.85, a1 = 0.85;
     if (when) a0 = a1 = 0.85;                                   // (the colour tells the time, not a fading line)
     else if (r.mode == "path" || r.mode == "particles") a0 = 0.2, a1 = 1.0;
@@ -614,8 +729,8 @@ std::optional<FlowLayer> FlowPanel::build() const {
             const int64_t b = std::min<int64_t>(nb - 1, (i * nb) / ns);
             int64_t c = 0;
             if (lut) {
-                const auto &p = ln[size_t(i)], &q = ln[size_t(i + 1)];
-                const double x = direction                                ? std::atan2(q[1] - p[1], q[0] - p[0]) * 180 / M_PI
+                const auto &from = ln[size_t(i)], &to = ln[size_t(i + 1)];
+                const double x = direction                                ? std::atan2(to[1] - from[1], to[0] - from[0]) * 180 / M_PI
                                  : when && size_t(i + 1) < when->size() ? 0.5 * ((*when)[size_t(i)] + (*when)[size_t(i + 1)])
                                  : v                                    ? 0.5 * ((*v)[size_t(i)] + (*v)[size_t(i + 1)])
                                                                         : 0.5 * (vlo + vhi);
@@ -641,8 +756,9 @@ std::optional<FlowLayer> FlowPanel::build() const {
     if (r.dots)
         for (const auto& d : fl::to_fractions(fl::Line(r.dots->begin(), r.dots->end()), lo, hi))
             L.dots.emplace_back(d[0], d[1]);
-    return L;
+    return layer;
 }
+}  // namespace
 
 json::object FlowPanel::dump() const {
     json::object d;
@@ -671,6 +787,7 @@ json::object FlowPanel::dump() const {
     d["spread_enabled"] = spread_->isEnabled();
     d["spread_shown"] = form_->isRowVisible(spread_row_);
     d["note"] = ss(note_->text());
+    if (res_ && res_->motion) d["motion"] = json::array{(*res_->motion)[0], (*res_->motion)[1], (*res_->motion)[2]};
     d["busy"] = busy();
     d["key"] = key_;
     if (res_) {
@@ -684,7 +801,7 @@ json::object FlowPanel::dump() const {
         d["heads"] = int64_t(res_->heads.size());
         d["dots"] = res_->dots ? int64_t(res_->dots->size()) : int64_t(0);
     }
-    if (auto L = build()) {
+    if (const auto L = res_job_ ? res_job_->layer : nullptr) {
         int64_t segs = 0;
         json::array groups;
         for (const auto& g : L->groups) {

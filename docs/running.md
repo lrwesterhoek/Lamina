@@ -434,13 +434,14 @@ gradient, the derivatives' stream averages, the momentum, the density gradient, 
 derivatives, the dispersion, the stream counts and the caustics. What a field adds to the time: the momentum about a quarter of
 a run of density and velocity, the dispersion about three quarters.
 
-The other ways to run cut every tetrahedron by itself (engine `cell by cell`), three to eight times slower, with the same
-grids to single-precision rounding: `--gpu` or a GPU share, `--grid-window`, `--per-tet-gradient` with any gradient field,
-a scalar field, `--ps-cell-streams`, `--ps-halo-release`, `--ps-caustic-cusps`, `--ps-tet-touch`, `--ps-map` (a way of its
-own), a box that is not periodic and the `-double` programs. `--tessellation-cache` without `--flat-mesh` and a field without
-`_a` keep CGAL's tessellation and still cut each face once; a partition with a velocity that is not a number goes that way too.
-One whose sums are too small for fixed point (velocities of next to nothing) goes by CGAL and cell by cell, and the log says so.
-Sampled averages (`--sampled`) are the slower choice.
+The other ways to run cut every tetrahedron by itself (engine `cell by cell`), three to eight times slower, with the
+same grids to single-precision rounding: `--gpu` or a GPU share, `--grid-window` (but for [one
+sweep](#phase-space-dtfe-in-one-sweep)), `--per-tet-gradient` with any gradient field, a scalar field,
+`--ps-cell-streams`, `--ps-halo-release`, `--ps-caustic-cusps`, `--ps-tet-touch`, `--ps-map` (a way of its own), a box
+that is not periodic and the `-double` programs. `--tessellation-cache` without `--flat-mesh` and a field without `_a`
+keep CGAL's tessellation and still cut each face once; a partition with a velocity that is not a number goes that way
+too. One whose sums are too small for fixed point (velocities of next to nothing) goes by CGAL and cell by cell, and
+the log says so. Sampled averages (`--sampled`) are the slower choice.
 
 The dispersion is a small difference of large sums. The shared faces take the velocities relative to the mean of the tetrahedra
 nearby, and either way each cell's second moments are taken about its own mean velocity in double precision before the grids are
@@ -454,7 +455,8 @@ For a whole periodic box standard DTFE makes its Exact grids (density, velocity,
 vorticity, or a scalar) in one sweep along x instead of partition by partition: small groups of particles are
 tessellated and cut into the grid side by side, each face between two tetrahedra once for both, and a plane of the
 grid is written as soon as nothing more reaches it. The grids themselves are never in memory: the particles (41 bytes
-each) and the planes in the making are. With little free memory it makes the box's slabs one after the other, in
+each) and the planes in the making are, and where the list of particles is too long for the memory it stays on disk
+([particles on disk](#memory-and-long-runs)). With little free memory it makes the box's slabs one after the other, in
 smaller groups, for half the memory and some 15% more time, and if that is not enough on fewer threads. The result
 equals the partitioned run's to single-precision rounding and does not depend on the number of threads; groups of
 another size repeat it at rounding only. A run that needs more takes the partitions: `--partition`, `--gpu`,
@@ -464,14 +466,24 @@ stopped sweep starts again from the beginning; it has no checkpoints.
 
 ## Phase-space DTFE in one sweep
 
-PS-DTFE has such a sweep for the density and the velocity (`density_a`, `velocity_a`, with the stream counts and
-`--ps-caustics`), with its own tessellation and shared faces. A run takes it by itself where the grid has 8 cells and
-more to a particle: a partitioned run then spends most of its memory on whole grids, one more for every partition at
-work, while the sweep holds only the planes in the making. It takes the same time or a little less, and the grids
-equal the partitioned run's to single-precision rounding. Any other field, `--partition`, `--max-concurrent`,
-`--grid-window`, a tessellation cache, `--scratch-dir`, `--resume` and whatever leaves the shared faces keep the
-partitions; so does a sweep that does not fit the memory budget (the run says so). It has no checkpoints.
-`LAMINA_PS_SWEEP=0` turns it off, `1` takes it on coarser grids too.
+PS-DTFE has such a sweep for the density, the velocity and its gradient, divergence, shear and vorticity (with the stream
+counts, the averages of the streams' own gradients, the mass flux and `--ps-caustics`), with its own tessellation and
+shared faces. A run of a periodic box takes it by itself wherever it fits the memory budget, whatever the number of cells
+a particle: a partitioned run keeps whole grids in memory, and more for every partition at work, while the sweep holds
+the planes in the making and the tetrahedra that wait for theirs. Where all planes together take no more than that, or less
+than a quarter of the budget, it holds them all until the end, which saves cutting the tetrahedra at the ends of the box
+twice. The grids equal the partitioned run's to single-precision rounding, and do not depend on the number of threads.
+
+The run plans its memory before it starts, with `--auto-tune-plan` from the snapshot's header alone. With less of it, the
+sweep holds fewer planes (the last digits can change) and tessellates some partitions at the ends of the box twice (they do
+not). Where the list of particles leaves too little room, they stay [on disk](#memory-and-long-runs) and each partition's
+share is read when the sweep reaches it. A run that does not fit goes in partitions, as does one whose disk has no room for
+the particles beside the growing output files, and one with any other field, `--partition`, `--max-concurrent`, a
+tessellation cache, `--ps-flat-tets` or whatever leaves the shared faces: the log says why. A `--grid-window` is swept with
+`--ps-no-diagnostics` (without its `.tetTouch` file, which only the partitions count). `--scratch-dir` holds the grids of a
+sweep that cannot write its planes straight into the output files (another `--output-format` than 101); every other sweep
+has no large grids to put there. A sweep has no checkpoints: a stopped one starts again from the beginning, and
+`--resume` continues partitioned runs only. `LAMINA_PS_SWEEP=0` turns it off, `1` takes it whatever memory it needs.
 
 ## Run mode
 
@@ -509,19 +521,29 @@ their peak is the memory they use.
 memory-mapped files on a local disk, so a grid larger than the RAM runs with bit-identical results. DIR must be on a
 local, non-synced volume.
 
-**Particles on disk.** A partitioned PS-DTFE run works on a few partitions at a time, but a list of all the particles, 72
-bytes each, would stay in memory beside them. When the
+**Particles on disk.** A PS-DTFE run, in partitions or in one sweep, works on a few partitions at a time, but a list of all
+the particles, 72 bytes each, would stay in memory beside them. When the
 run would go over the memory budget with that list, PS-DTFE keeps the particles on disk instead and loads each partition's
 share as its turn comes (`--particle-store auto`, the default; the run says so). The grids of a given split are
 byte-identical to those of a run with the list in memory; the automatic split itself can differ, because without the list
 more memory is left for the partitions, and because it may go beyond 6 an axis, to 12 for the largest sets, where only that
-fits. It takes 80 to 95 bytes a particle in the `--scratch-dir`,
+fits. It takes 70 to 95 bytes a particle (the initial positions of `--ps-lagrangian-input` stay in memory until each
+partition's particles are written, or go to disk too where the budget has no room for them beside the grids) in the `--scratch-dir`,
 else the output's folder, else `$TMPDIR`: the first with room for all of it beside the run's scratch grids and checkpoint.
 It leaves 20 GB free there (`LAMINA_PARTICLE_STORE_KEEP_GB`); with less room it writes the partitions in rounds, each of
 which reads the snapshot once more. The files have no name in the folder, so they are gone when the run ends, however it
 ends. `--particle-store DIR` always uses the store, in DIR (a local, non-synced volume); `off` never does.
 It serves periodic runs of a Gadget HDF5 snapshot on more than one partition; lattice runs, `--interlace`,
 scalar fields and `--serve` read the particles into memory.
+
+Standard DTFE's sweep does the same, with the same option: it writes the particles by layers of the box, 12 bytes each for
+the density alone and 24 with the velocity (4 more where their masses differ), and reads the layers that its tasks have
+come to. The snapshot is read once, and the grids are byte-identical to those of a run with the list in memory whose tasks
+are as large; the memory left sets their size, and with another one the last digits can change. `auto` takes the disk when
+the list would pass the memory budget, or leave so little of it that the sweep had to go slower. 1250^3 particles on 1024^3
+cells then need some 10 GB of memory for the density and the velocity and 16 GB with the velocity's gradients, beside 47 GB
+of disk; a box with much of its mass in one place needs more. Without the room on disk `auto` says so and reads the particles
+into memory; a folder that `--particle-store` names ends the run instead.
 
 **Tessellation cache.** `--tessellation-cache DIR` writes the tessellation and its vertex densities once; later runs
 on the same inputs load them, whatever their grid, fields or sample points. Any change that would alter them is a
@@ -549,9 +571,10 @@ a float position's rounding. The two builds agree to float rounding. Tessellatio
 (descriptor `format=3`) are built again on first use, and the old files can be deleted.
 
 **Checkpoints and resume.** A partitioned run saves its merged grids and the finished partitions in
-`<output root>.runlog.checkpoint`. After a crash, `--resume` computes only the missing partitions, and refuses,
-naming what differs, when the build, the inputs, the split or the command line changed. A resumed run equals an
-uninterrupted one byte for byte (PS-DTFE merged in index order, standard DTFE at the same thread count).
+`<output root>.runlog.checkpoint`, first after 5 minutes and no more when little is left to compute. After a crash,
+`--resume` computes only the missing partitions, and refuses, naming what differs, when the build, the inputs, the split
+or the command line changed. A resumed run equals an uninterrupted one byte for byte (PS-DTFE merged in index order,
+standard DTFE at the same thread count).
 
 **Reproducibility.** The single-precision Exact grids are fixed-point sums that do not depend on the order of the
 additions: the same at any thread count, and at rounding on the CPU and the GPU. PS-DTFE's shared faces add a small block of

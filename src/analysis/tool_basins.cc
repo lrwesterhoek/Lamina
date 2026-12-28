@@ -22,6 +22,7 @@
 
 #include <omp.h>
 
+#include "basin_cells.h"
 #include "cli.h"
 #include "grid_input.h"
 #include "h5util.h"
@@ -138,7 +139,8 @@ int run_basins(int argc, char** argv) {
     std::vector<std::string> paths;
     std::string out, estimator, ref_snap;
     double smooth_mpc = 0, core = 1., box_mpc = 0;
-    int64_t chunk = 8'000'000;
+    int64_t chunk = 8'000'000, most_cells = 0;
+    bool copies = false, no_map = false;
     int threads = 0;
     po::options_description opts(
         "lamina basins <output> <output> [<output> ...] -o <table.h5> [--ref-snap SNAP] [options]\n\n"
@@ -154,7 +156,10 @@ int run_basins(int argc, char** argv) {
         ("core", po::value(&core), "the core's radius in smoothing lengths (default 1)")
         ("estimator", po::value(&estimator), "a snapshot folder's grids: ps or dtfe (default: PS-DTFE when present)")
         ("box-mpc", po::value(&box_mpc), "the box side in Mpc, when the output does not say it")
+        ("cells", po::value(&most_cells), "also the voids' basins and the smoothed contrast, on a grid of at most this many cells a side")
         ("chunk", po::value(&chunk), "particles read at a time (default 8000000)")
+        ("copies", po::bool_switch(&copies), "read the densities off their coarse copies where those are enough (the numbers change by their rounding)")
+        ("no-map", po::bool_switch(&no_map), "leave out the slabs for the maps (a table for Explore)")
         ("threads", po::value(&threads), "threads (default: all cores)");
     po::options_description hidden;
     hidden.add_options()("paths", po::value(&paths)->multitoken());
@@ -170,6 +175,7 @@ int run_basins(int argc, char** argv) {
     }
     if (out.empty() || paths.size() < 2)
         return say("lamina basins: give two or more outputs and -o <table.h5> ('lamina basins --help')"), 2;
+    if (vm.count("cells") && most_cells < 8) return say("lamina basins: --cells must be 8 or more"), 2;
     if (chunk < 1) return say("lamina basins: --chunk must be positive"), 2;
     if (!(core > 0)) return say("lamina basins: --core must be positive"), 2;
     if (vm.count("smooth-mpc") && !(smooth_mpc > 0)) return say("lamina basins: --smooth-mpc must be positive"), 2;
@@ -202,28 +208,49 @@ int run_basins(int argc, char** argv) {
         if (ref == snaps.size()) throw std::runtime_error("--ref-snap " + ref_snap + " is none of the outputs");
         const double box = snaps[ref].in.frame.box_mpc();
         const double sigma = smooth_mpc > 0 ? smooth_mpc : 10. * box / 512.;
+        const std::array<double, 3> corner = snaps[ref].in.frame.lo_mpc;
+        const auto frac = [](double u) {
+            const double w = u - std::floor(u);
+            return w >= 1. ? 0. : w;
+        };
+        // a particle's place in fractions of its box, from the grids' corner (not at 0 where a run was given '--box')
+        const auto place = [&](const double* x, double wide, double u[3]) {
+            for (size_t d = 0; d < 3; d++) u[d] = frac(x[d] / wide - corner[d] / box);
+        };
 
         // the smoothed contrast's basins, on blocks of cells that keep at least 8 of them (else the grid's own cells)
-        // in a smoothing length. around: also the contrast smoothed over kSurroundings of those lengths, at the minima
-        auto basins_of = [&](const Snap& s, std::vector<double>* around = nullptr) {
-            if (std::fabs(s.in.frame.box_mpc() / box - 1.) > 1e-5)
+        // in a smoothing length. around: also the contrast smoothed over kSurroundings of those lengths, at the minima.
+        // r08: the radius (Mpc) about each minimum out to which the matter inside, not smoothed, is under a fifth of the
+        // mean density, as the void catalogue's (NaN: never so empty)
+        auto basins_of = [&](const Snap& s, std::vector<double>& r08, std::vector<double>* around = nullptr) {
+            bool same = std::fabs(s.in.frame.box_mpc() / box - 1.) <= 1e-5;
+            for (size_t d = 0; d < 3; d++) same = same && std::fabs(s.in.frame.lo_mpc[d] - corner[d]) <= 1e-5 * box;
+            if (!same)
                 throw std::runtime_error(s.in.root + ": another box than " + snaps[ref].in.root + "'s");
             int k = 1;
             while (s.in.n % (2 * k) == 0 && sigma / (s.in.frame.cell_mpc * 2 * k) >= 8.) k *= 2;
-            Grid<float> g = read_density(s.in, k);
+            Grid<float> g = read_density(s.in, k, copies);
             density_contrast_inplace(g);
             Frame fr = s.in.frame;
             fr.n = g.n0, fr.cell_mpc *= k;
-            Grid<float> wide;
+            Grid<float> wide, raw = g;
             gaussian_filter_fourier(g, sigma / fr.cell_mpc, kSurroundings * sigma / fr.cell_mpc, around ? &wide : nullptr);
             Basins b = find_basins(std::move(g));
             if (around)
                 for (int64_t c : b.cell) around->push_back(double(wide.v[size_t(c)]));
+#pragma omp parallel for schedule(static)
+            for (size_t i = 0; i < raw.v.size(); i++) raw.v[i] += 1.f;
+            std::vector<Cell> at;
+            for (int64_t c : b.cell) at.push_back({c / (b.n * b.n), (c / b.n) % b.n, c % b.n});
+            VoidSettings about;        // (the catalogue's 256 directions a shell are 3% off for one void in three, 8% for a few)
+            about.raw_dirs = 4096;
+            r08 = raw_radii(raw, at, fr, about).r_cells;
+            for (double& x : r08) x *= fr.cell_mpc;
             return b;
         };
         const double t0 = omp_get_wtime();
-        std::vector<double> around;            // how dense each void's surroundings are
-        const Basins r = basins_of(snaps[ref], &around);
+        std::vector<double> around, r08_ref;   // how dense each void's surroundings are
+        const Basins r = basins_of(snaps[ref], r08_ref, &around);
         const int64_t nv = int64_t(r.size()), n0 = r.n;
         std::vector<std::array<double, 3>> centre(static_cast<size_t>(nv));
         for (int64_t v = 0; v < nv; v++) {
@@ -241,10 +268,6 @@ int run_basins(int argc, char** argv) {
         uint64_t id_min = std::numeric_limits<uint64_t>::max(), id_max = 0;
         std::vector<uint64_t> ids(static_cast<size_t>(chunk));
         std::vector<double> x(static_cast<size_t>(3 * chunk));
-        auto frac = [](double p, double b) {
-            const double u = p / b, w = u - std::floor(u);
-            return w >= 1. ? 0. : w;
-        };
         auto cell_at = [](const double* u, int64_t n) {
             int64_t c = 0;
             for (int d = 0; d < 3; d++) c = c * n + std::min(n - 1, int64_t(u[d] * double(n)));
@@ -295,7 +318,7 @@ int run_basins(int argc, char** argv) {
 #pragma omp for schedule(static)
                         for (int64_t i = 0; i < m; i++) {
                             double u[3], r2 = 0;
-                            for (int d = 0; d < 3; d++) u[d] = frac(x[size_t(3 * i + d)], p.box);
+                            place(&x[size_t(3 * i)], p.box, u);
                             const uint32_t v = uint32_t(r.label[cell_at(u, n0)]);
                             for (int d = 0; d < 3; d++) {
                                 double e = u[d] - centre[v][size_t(d)];
@@ -423,7 +446,8 @@ int run_basins(int argc, char** argv) {
         for (size_t s : order) {
             const double t1 = omp_get_wtime();
             Basins other;
-            if (s != ref) other = basins_of(snaps[s]);
+            std::vector<double> r08;
+            if (s != ref) other = basins_of(snaps[s], r08);
             const Basins& b = s == ref ? r : other;
             const uint64_t nb = b.size();
             std::vector<PairCounts> cores(static_cast<size_t>(nt)), matter(static_cast<size_t>(nt));
@@ -457,7 +481,7 @@ int run_basins(int argc, char** argv) {
                         }
                         const uint64_t v = w & ~kCore;
                         double u[3];
-                        for (int d = 0; d < 3; d++) u[d] = frac(x[size_t(3 * i + d)], p.box);
+                        place(&x[size_t(3 * i)], p.box, u);
                         const uint64_t l = uint64_t(b.label[cell_at(u, b.n)]);
                         matter[t].add(v * nb + l, 1);
                         if (!(w & kCore)) continue;
@@ -495,6 +519,7 @@ int run_basins(int argc, char** argv) {
             const double vol_b = std::pow(box / double(b.n), 3.);
             const bool later = snaps[s].a > snaps[ref].a;
             std::vector<double> ratio(size_t(nv), std::nan("")), core_volume(ratio), there(ratio), shift(ratio), share(ratio), kept(ratio);
+            std::vector<double> core_pos(3 * size_t(nv), std::nan(""));
             std::vector<int64_t> cls(size_t(nv), kNone), into(size_t(nv), -1);
             for (size_t v = 0; v < size_t(nv); v++) {
                 if (heir[v] < 0) continue;     // no particle in its core
@@ -506,7 +531,7 @@ int run_basins(int argc, char** argv) {
                 if (s == ref) det_ref[v] = det;
                 if (n_core[v] >= kMinCore && det_ref[v] > 0) core_volume[v] = std::sqrt(std::max(det, 0.) / det_ref[v]);
                 double at[3];
-                for (int d = 0; d < 3; d++) at[d] = frac(centre[v][size_t(d)] + q[size_t(d)], 1.);
+                for (int d = 0; d < 3; d++) core_pos[3 * v + size_t(d)] = box * (at[d] = frac(centre[v][size_t(d)] + q[size_t(d)]));
                 there[v] = double(b.field.v[cell_at(at, b.n)]);
                 shift[v] = std::sqrt(q[0] * q[0] + q[1] * q[1] + q[2] * q[2]) * box;
                 share[v] = double(held[v]) / c;
@@ -527,6 +552,7 @@ int run_basins(int argc, char** argv) {
             tw.f64(pre + "matter_share", kept);    // of the void's matter, in the heir
             tw.f64(pre + "core_delta", there);
             tw.f64(pre + "core_shift_mpc", shift);
+            tw.f64(pre + "core_pos_mpc", core_pos, {hsize_t(nv), 3});   // its mean place, wrapped into the box
             std::vector<double> bpos, bvol;
             for (size_t l = 0; l < nb; l++) {
                 const int64_t c = b.cell[l];
@@ -536,6 +562,7 @@ int run_basins(int argc, char** argv) {
             tw.f64(pre + "basin_pos_mpc", bpos, {hsize_t(nb), 3});
             tw.f64(pre + "basin_volume_mpc3", bvol);
             tw.f64(pre + "basin_delta", std::vector<double>(b.delta.begin(), b.delta.end()));
+            tw.f64(pre + "basin_r08_mpc", s == ref ? r08_ref : r08);
             // the census: only the voids that were underdense at the reference snapshot
             if (s == last) cls_last = cls;
             if (!voids.empty()) {
@@ -565,7 +592,7 @@ int run_basins(int argc, char** argv) {
         }
         // the same slab across the first axis at every snapshot, two smoothing lengths deep, where most of the voids that
         // are gone at the last one had their minimum; and the basins in its middle plane at the reference snapshot
-        {
+        if (!no_map) {
             const double depth = std::min(2. * sigma, box);
             double at = 0.5 * depth;
             int64_t most = -1;
@@ -589,6 +616,7 @@ int run_basins(int argc, char** argv) {
             for (int64_t c = 0; c < n0 * n0; c++) plane[size_t(c)] = r.label[size_t(mid * n0 * n0 + c)];
             tw.i64("map_basin", clean_region_map(std::move(plane), n0, disc_cells(sigma, box, n0)), {hsize_t(n0), hsize_t(n0)});
         }
+        if (most_cells) write_cells(tw, r, most_cells);
         tw.close();
         say("lamina basins: -> " + out + " (" + gfmt(omp_get_wtime() - t0, 3) + " s)");
         return 0;

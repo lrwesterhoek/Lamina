@@ -13,12 +13,16 @@
 // is complete:
 //   {"format": "lamina-bricks-1", "prefix": P, "n": n, "brick": B,
 //    "files": {suffix: {"size": grid bytes, "mtime_ns": grid mtime, "ncomp": c, "itemsize": i, "bytes": copy bytes}}}
+// A run that makes the copies itself ('--fast-read-copies', ../grid_copies.h) writes the same record as '<dir>/bricks/<prefix>.bricks.json';
+// 'lamina bricks' moves it into the manifest.
 #pragma once
 #include <cstdint>
 #include <memory>
 #include <optional>
 #include <string>
 #include <vector>
+
+#include <boost/json.hpp>
 
 namespace lamina {
 
@@ -27,6 +31,9 @@ inline constexpr const char* kBricksFormat = "lamina-bricks-1";
 
 std::string bricks_dir(const std::string& root);                                // '<dir>/bricks'
 std::string bricks_path(const std::string& root, const std::string& suffix);    // '<dir>/bricks/<prefix>.<suffix>'
+std::string bricks_stamp_path(const std::string& root);                         // '<dir>/bricks/<prefix>.bricks.json'
+// the record: the manifest's section, with a run's own over it where there is one
+std::optional<boost::json::object> bricks_record(const std::string& root);
 // The bytes the copy of an n^3 grid of 'cell_bytes' a cell takes (the padded bricks).
 int64_t bricks_bytes(int64_t n, int64_t cell_bytes, int brick = kBrick);
 // The grids BRICK_GRIDS=1 copies: the density and the velocity, of both passes where written ('a_den', 'a_vel', 'den',
@@ -75,6 +82,8 @@ std::optional<BrickedGrid> bricked_grid(const std::string& root, const std::stri
 // 'keep_free_bytes' the same for a fixed amount (0: no rule; with both, the larger).
 std::string write_bricks(const std::string& root, const std::vector<std::string>& suffixes, bool force,
                          double keep_free = 0.0, double keep_free_bytes = 0.0);
+// ... and whether it has any to write
+bool bricks_missing(const std::string& root, const std::vector<std::string>& suffixes, double keep_free_bytes);
 
 // 'lamina bricks <output>... [--all | --suffixes LIST] [--force] [--keep-free PCT] [--keep-free-gb GB]'
 int run_bricks(int argc, char** argv);

@@ -6,13 +6,17 @@
 #include <cstdint>
 #include <map>
 #include <memory>
+#include <mutex>
 #include <optional>
+#include <set>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include <boost/json.hpp>
 
 #include "run_layout.h"
+#include "util.h"
 
 namespace lamina::explore {
 
@@ -69,10 +73,12 @@ std::string component_suffix(const std::string& component);     // ... after the
 // axes have collapsed at most; "umbilic", "cusp", "swallowtail", 1 where flagged, else 0. NaN: a cell without a class
 bool is_class_part(const std::string& component);
 double class_part(double flags, const std::string& component);
-std::string class_cmap(const std::string& component, int dim);   // its colours (named_colours); "" for any other component
+// the colours (named_colours) of a class or flag, or of a grid of classes; "" for a quantity
+std::string class_cmap(const std::string& field, const std::string& component, int dim);
 // a cell of 'fold_class' or 'nexus_class' holds the number of a class: shown as stored, never averaged or smoothed
 bool is_class_field(const std::string& name);
-std::string class_words(double value, const std::string& component, int dim);   // "axes collapsed: 2 (filament)"
+// "axes collapsed: 2 (filament)", "fold class: wall"
+std::string class_words(double value, const std::string& field, const std::string& component, int dim);
 std::string colourbar_label(const std::string& label, const std::string& field, const std::string& component, bool log);
 inline constexpr const char* kPsPrefix = "ps_output";
 inline constexpr const char* kDtfePrefix = "output";
@@ -84,6 +90,36 @@ struct FieldFile {
     std::string name, path;
     int ncomp = 1;
     bool averaged = true;
+};
+
+std::mutex& memo_lock();                         // held while any Memo is copied
+// What an output works out once and keeps, whichever thread asks first (two at once: both work it out, the same). An answer
+// that still lacks a header (util.h RememberedOnly) is not kept
+template <class T>
+class Memo {
+public:
+    Memo() = default;
+    Memo(const Memo& o) : v_(o.get()) {}
+    Memo& operator=(const Memo& o) {
+        put(o.get());
+        return *this;
+    }
+    std::optional<T> get() const {
+        const std::lock_guard<std::mutex> l(memo_lock());
+        return v_;
+    }
+    T keep(T x) const {
+        if (!RememberedOnly::left()) put(x);
+        return x;
+    }
+    void reset() { put(std::nullopt); }
+
+private:
+    void put(std::optional<T> x) const {
+        const std::lock_guard<std::mutex> l(memo_lock());
+        v_ = std::move(x);
+    }
+    mutable std::optional<T> v_;
 };
 
 using Box = std::pair<std::vector<double>, std::vector<double>>;    // (lo, hi) corners in Mpc, 2 or 3 entries each
@@ -115,6 +151,8 @@ public:
     int64_t level = 0;
 
     const FieldFile* file(const std::string& name) const;
+    // this output as it would be with these fields too, their files not made yet
+    std::shared_ptr<OutputSet> with(const std::vector<std::string>& more) const;
     bool has(const std::string& name) const { return file(name) != nullptr; }
     std::vector<std::string> field_names() const;         // fields(): stored + derived, FIELD_LABELS order
     std::vector<std::pair<std::string, int>> derived_fields() const;
@@ -145,6 +183,7 @@ public:
     // the mean-field grid of 'name' the pipeline ('lamina meanfield') wrote for this velocity grid, when it did (its
     // stamp vouches for it and the file has the grid's size); empty otherwise
     std::string mean_field_file(const std::string& name) const;
+    std::string written_mean_field(const std::string& name) const;       // ... beside these grids, for a parent's coarse copy too
     // from_velocity and no such grid written: the map is computed from the velocity grid, plane by plane
     bool computes_mean_field(const std::string& name, const std::string& gradient = "stored") const;
     double velocity_factor(const std::string& name) const;
@@ -159,14 +198,18 @@ public:
     bool diverging(const std::string& name, const std::string& component = "") const;
     bool log_default(const std::string& name, const std::string& component = "") const;
     std::optional<json::object> sidecar() const;
+    // what the menus and a map ask of the small files beside the grids, read now (the search's thread does it for all)
+    void learn() const;
+    void learn_headers() const;                           // ... and of the snapshot's header
 
 private:
-    mutable std::optional<bool> ps_;
-    mutable std::optional<std::string> mf_reason_, scalar_ds_, elements_;
-    mutable std::optional<std::pair<double, std::string>> scalar_units_;
-    mutable std::optional<std::optional<double>> hubble_, header_h_;
-    mutable std::optional<std::vector<std::pair<std::string, int>>> derived_;
-    mutable std::optional<bool> face_;
+    struct Beside;                                        // the small files beside the grids, as last read
+    std::shared_ptr<Beside> beside_;
+    Memo<bool> ps_, face_;
+    Memo<std::string> mf_reason_, scalar_ds_, elements_;
+    Memo<std::pair<double, std::string>> scalar_units_;
+    Memo<std::optional<double>> hubble_, header_h_;
+    Memo<std::vector<std::pair<std::string, int>>> derived_;
 };
 
 // the label of what a comparison of 'a' with 'b' shows, with each side's definition where the two differ
@@ -208,10 +251,14 @@ std::vector<std::shared_ptr<const OutputSet>> output_sims(const std::vector<std:
 // one number or place per snapshot of a run: the snapshot's number, else its redshift, else its folder
 std::string output_moment(const OutputSet& o);
 // (menu title, run) for every run with grids: every simulation under the data root, wherever in it its grids are, then
-// the custom output folders and the runs in them
+// the custom output folders and the runs in them. 'only': of these outputs (their roots) alone, looked for in their own
+// folders
 std::vector<std::pair<std::string, std::shared_ptr<OutputSet>>> find_outputs(const std::string& data_root,
-                                                                             const std::vector<std::string>& extra_dirs);
-void remember_headers(const std::string& snapdir);         // what it takes from the headers in this folder, read now (remembered_value)
+                                                                             const std::vector<std::string>& extra_dirs,
+                                                                             const std::set<std::string>& only = {});
+// two searches found the same output, described the same way (its files, box, redshift, title, run)
+bool same_output(const OutputSet& a, const OutputSet& b);
+double dark_particles(const std::string& snapshot);        // of all its files, by its header (remembered); 0: not known
 bool sim_less(const std::string& a, const std::string& b);                  // sim_sort_key order
 
 }  // namespace lamina::explore

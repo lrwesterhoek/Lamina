@@ -151,9 +151,11 @@ std::vector<Column> columns_of(const VoidCatalogue& cat) {
               ? "radius of the maximum of the spherically averaged smoothed delta (the compensation ridge) within the R_v search range (NaN when the maximum is the outermost shell)"
               : "radius of the first maximum of the spherically averaged smoothed delta beyond R_v (the compensation ridge; NaN without one within the R_v search range)",
           r_v_mpc_of(cat, "ridge"));
+    const bool measured = s.distinct_rule == "measured";
+    if (measured) add_f("r_half_mpc", "Mpc", "where the spherically averaged smoothed delta around the minimum first rises to half its value there", per([&](size_t r) { return cat.r_half_cells[r] * cell; }));
     std::vector<uint8_t> with_rv(n);
     for (size_t r = 0; r < n; r++) with_rv[r] = resolved[r] && std::isfinite(r_v[r]);
-    add_b("distinct", "well resolved, with an R_v, and no deeper well-resolved void holds its centre inside the sphere of min(R_v, R_eff) that void claims (deepest first; a void without R_v claims its R_eff but is never flagged): the profile / abundance sample", distinct_mask(cat, with_rv));
+    add_b("distinct", "well resolved, with an R_v, and no deeper well-resolved void holds its centre inside the sphere of " + std::string(measured ? "min(R_eff, r_half)" : "min(R_v, R_eff)") + " that void claims (deepest first; a void without R_v claims its R_eff but is never flagged): the profile / abundance sample", distinct_mask(cat, with_rv));
     add_f("ellipticity_fit", "", "1 - c/a of the ellipsoid fit", per([&](size_t r) { return double(cat.ellipticity[r]) * nanfit[r]; }));
     add_f("prolateness_fit", "", "(a^2 - b^2) / (a^2 - c^2) of the ellipsoid fit", per([&](size_t r) { return double(cat.prolateness[r]) * nanfit[r]; }));
     const char* comp = "xyz";
@@ -214,12 +216,14 @@ std::vector<Prov> provenance(const OutputInput& in, const CatalogueResult& cr, c
     num("sigma_mpc", s.sigma_cells * cell);
     ent("footprint_cells", s.footprint);
     str("criterion", s.criterion);
-    str("rules", o.python ? "python" : "default");
+    str("rules", rules_name(o));
     str("size_rule", s.size_rule);
     str("gate_rule", s.gate_rule);
     str("ridge_rule", s.ridge_rule);
     str("hessian", s.hessian);
     if (s.smoothing != "real") str("smoothing", s.smoothing);
+    if (s.window_rule != "cells") str("window_rule", s.window_rule);
+    if (s.distinct_rule != "fit") str("distinct_rule", s.distinct_rule);
     ent("underdense_only", s.underdense_only ? 1 : 0);
     num("deep_void_threshold", s.deep_threshold);
     num("cut_min_axis_mpc", s.min_axis_cells * cell);

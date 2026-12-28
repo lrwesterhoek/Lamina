@@ -328,6 +328,7 @@ int run_track(int argc, char** argv) {
             "('lamina track --help')");
         return 2;
     }
+    if (o.sparse) return say("lamina track: no --sparse: it follows the voids of 'lamina fate', found in the simulation's own density"), 2;
     if (link != "trees" && link != "particles") return say("lamina track: --link is trees or particles"), 2;
     if (exclusive && link != "particles")
         return say("lamina track: --exclusive goes with --link particles (the merger-tree tracers have no member "

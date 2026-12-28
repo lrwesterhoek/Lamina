@@ -22,6 +22,7 @@ from pathlib import Path
 
 from _app_golden import AppGolden, outline, plain_env
 from _harness import REPO, Skip, check, setup, summary
+from _slow_disk import SlowDisk
 
 TMP = Path(setup("lamina_runs_", paths=("python", "tests/reference/gui", "tests"), mpl_agg=True))
 LAMINA = Path(os.environ.get("LAMINA_BIN") or REPO / "lamina")
@@ -357,7 +358,7 @@ def t_app_windows():
     if not APP.is_file():
         raise Skip(f"{APP} is not built (make lamina-app)")
     steps = TMP / "windows.json"
-    steps.write_text(json.dumps({"steps": [{"rescan": True}, *(
+    steps.write_text(json.dumps({"steps": [{"rescan": "voids"}, *(
         {"results": "Runs", "row": 0, "button": b, "dialog": str(TMP / "window.png")} for b in ("Make missing files…", "Move to Trash…"))]}))
     pr = subprocess.run([str(APP), "--root", str(ROOT), "--explore-steps", str(steps)], capture_output=True, text=True, timeout=120,
                         env=plain_env(TMP, [LIVE.pid], HOME=TMP / "home"))
@@ -366,6 +367,48 @@ def t_app_windows():
     assert len(tips) == 1 and re.match(r"A later run failed on .* \(Out of memory\)", tips[0]), tips
     words.say("the Runs tab: the windows of its buttons",      # (a question's icon and Yes / No are the system's)
               [x for d in json.loads(pr.stdout)[1:] for x in outline(d["dialog"]) if not re.match(r"text $|button &?(Yes|No)$", x)])
+
+
+def t_app_rows_again():
+    """The runs looked for again, in threads, with snapshot headers that no earlier session has read (and some that cannot be read): the
+    rows of --dump-runs; a row stays in the table where its run is still there, and says what is new of it; the filter's go and come."""
+    import h5py
+    need_lamina()
+    if not APP.is_file():
+        raise Skip(f"{APP} is not built (make lamina-app)")
+    root = TMP / "rows again"
+    now = time.time()
+    for n, z in ((33, 2.0), (50, 1.0), (99, 0.0)):
+        d = root / "TNG" / "TNG50-3-Dark" / f"snapdir_{n:03d}"
+        d.mkdir(parents=True)
+        if n == 50:
+            write(d / f"combined_{n:03d}.hdf5", "x")
+        else:
+            with h5py.File(d / f"combined_{n:03d}.hdf5", "w") as h:
+                h.create_group("Header").attrs.update(BoxSize=35000.0, HubbleParam=0.6774, Redshift=z)
+        write(d / "ps_output.a_den", "g" * 100, now - 700)
+        write(d / "ps_output.runlog", f"RUNNING: ./PS-DTFE {d}/combined_{n:03d}.hdf5 {d}/ps_output --grid 64 --exact\n  run mode : balanced\n"
+              f"  total wall time: {n}s\n", now - 600 - n)
+    log = root / "TNG" / "TNG50-3-Dark" / "snapdir_099" / "ps_output.runlog"
+    slower = TMP / "slower.runlog"
+    slower.write_text(log.read_text().replace("99s", "7m 5s"))
+
+    def env(name):
+        return plain_env(TMP, HOME=TMP / "home", LAMINA_CACHE_DIR=TMP / name)
+    pr = subprocess.run([str(APP), "--dump-runs", "--root", str(root)], capture_output=True, text=True, timeout=120, env=env("rows at once"))
+    assert pr.returncode == 0, pr.stderr
+    want = [ln.split("\t")[1:] for ln in pr.stdout.splitlines() if ln.startswith("row\t")]
+    steps = TMP / "rows.json"
+    steps.write_text(json.dumps({"steps": [{"runs_tab": ""}, {"runs_tab": ""}, {"copy": [[str(slower), str(log)]]}, {"runs_tab": ""},
+                                           {"runs_tab": "snapdir_033"}, {"runs_tab": ""}]}))
+    pr = subprocess.run([str(APP), "--root", str(root), "--explore-steps", str(steps)], capture_output=True, text=True, timeout=120, env=env("rows in threads"))
+    assert pr.returncode == 0, pr.stderr[-500:]
+    first, again, changed, few, all_ = json.loads(pr.stdout)
+    assert [r[:-1] for r in first["rows"]] == want and len(want) == 3 and {r[3] for r in want} == {"0.00", "2.00", "\u2014"}, (first, want)
+    assert (again["rows"], again["kept"]) == (first["rows"], 3), again
+    other = [(a, b) for x, y in zip(sorted(first["rows"]), sorted(changed["rows"]), strict=True) for a, b in zip(x, y) if a != b and ":" not in a]
+    assert other == [("1 min 39 s", "7 min 05 s")] and changed["kept"] == 3, (other, changed)
+    assert [r[4] for r in few["rows"]] == ["033"] and few["kept"] == 1 and all_["rows"] == changed["rows"] and all_["kept"] == 3, (few, all_)
 
 
 def t_app_quits():
@@ -447,7 +490,7 @@ def t_app_voids_column():
     words.say("the Runs tab: its Voids column", [*said, f"a catalogue of an older grid: {cells['033']}"])
     # its missing files on a nearly full disk: the copies that keep 100 GB free are not offered
     steps = TMP / "missing.json"
-    steps.write_text(json.dumps({"steps": [{"rescan": True}, {"results": "Runs"}, {"sleep": 3000},      # (the voids are asked for)
+    steps.write_text(json.dumps({"steps": [{"rescan": "voids"}, {"results": "Runs"},
                                            {"results": "Runs", "row": 1, "button": "Make missing files…", "dialog": str(TMP / "window.png")}]}))
     pr = subprocess.run([str(APP), "--root", str(root), "--explore-steps", str(steps)], capture_output=True, text=True, timeout=120,
                         env={**env, "LAMINA_FREE_DISK_GB": "50"})
@@ -463,7 +506,7 @@ def t_app_voids_column():
         os.utime(f, (time.time() - ago, time.time() - ago))
     (d2 / "ps_output.a_vel").write_bytes(bytes(3 * 4 * 32**3))
     several = {"results": "Runs", "rows": [0, 1, 2], "button": "Make missing files…", "dialog": str(TMP / "window.png")}
-    steps.write_text(json.dumps({"steps": [{"rescan": True}, {"results": "Runs"}, {"sleep": 3000}, several,
+    steps.write_text(json.dumps({"steps": [{"rescan": "voids"}, {"results": "Runs"}, several,
                                            {**several, "tick": ["Void catalogue", "Divergence, shear, vorticity and gradient", "potential φ",
                                                                                 "Q-criterion"]}]}))
     pr = subprocess.run([str(APP), "--root", str(root), "--explore-steps", str(steps)], capture_output=True, text=True, timeout=120,
@@ -498,7 +541,7 @@ def t_app_tng_fields():
     window = {"results": "Runs", "button": "Make missing files…", "dialog": str(TMP / "window.png")}
 
     def ask(*rest):
-        steps.write_text(json.dumps({"steps": [{"rescan": True}, {"results": "Runs"}, *rest]}))
+        steps.write_text(json.dumps({"steps": [{"rescan": "voids"}, {"results": "Runs"}, *rest]}))
         pr = subprocess.run([str(APP), "--root", str(root), "--explore-steps", str(steps)], capture_output=True, text=True, timeout=120,
                             env=plain_env(TMP, HOME=TMP / "home", LAMINA_CACHE_DIR=TMP / "tng cache", LAMINA_FREE_DISK_GB="2000"))
         assert pr.returncode == 0, pr.stderr[-500:]
@@ -515,6 +558,26 @@ def t_app_tng_fields():
     words.say("the Runs tab: TNG's own fields among the missing files", [*lines[0], *one["queue"]])
 
 
+def t_app_asleep():
+    """A run chosen while the data disk sleeps: its details are there at once, and the window asks the disk nothing, nor before Move to
+    Trash asks."""
+    disk = SlowDisk(TMP / "asleep", ROOT, longest=3)
+    steps, sleep = TMP / "asleep.json", {"job_tabs": [disk.sleep()], "no_wait": True}
+
+    def session(*rest):
+        disk.reset()
+        steps.write_text(json.dumps({"steps": [{"rescan": True}, {"results": "Runs"}, *rest]}))
+        pr = subprocess.run([str(APP), "--root", str(ROOT), "--explore-steps", str(steps)], capture_output=True, text=True, timeout=120,
+                            env=disk.env(plain_env(TMP, HOME=TMP / "home", LAMINA_CACHE_DIR=TMP / "asleep cache")))
+        assert pr.returncode == 0, pr.stderr[-500:]
+        assert not disk.noted(), disk.noted()[:5]
+        return pr.stdout
+    said = session(sleep, {"results": "Runs", "row": 0}, {"widgets": True})
+    assert re.search(r"Outputs\\t\d+ files?, < 0.1 GB", said), re.findall("Outputs.{60}", said)
+    said = session({"results": "Runs", "row": 0}, sleep, {"results": "Runs", "button": "Move to Trash…", "dialog": str(TMP / "asleep.png")})
+    assert "to the Trash?" in said, said[-800:]
+
+
 try:
     ROOT, CUSTOM, LIVE = build_root()
     words = AppGolden("py_lamina_runs_test", TMP, mask=[(r"(?<!built )\d{4}-\d\d-\d\d \d\d:\d\d", "<time>")])
@@ -529,7 +592,9 @@ try:
     words.check("lamina-app's Runs tab: the runs of lamina runs scan, and what the tab and the table say of them", t_app_runs_tab)
     words.check("lamina-app's Runs tab: the windows it asks in", t_app_windows)
     words.check("lamina-app's Runs tab: TNG's own fields among the missing files", t_app_tng_fields, windows=None)
+    check("lamina-app's Runs tab: looked for again in threads: a row changes only where its run has, headers read once", t_app_rows_again)
     check("lamina-app quits while it looks for runs", t_app_quits)
+    check("lamina-app's Runs tab on a data disk that sleeps: a run chosen, Move to Trash asked for", t_app_asleep, windows=None)
     words.check("lamina-app's Voids column: lamina's catalogue absent, cached, stale after a rewrite, an unreadable grid",
                 t_app_voids_column, windows=None)
 finally:

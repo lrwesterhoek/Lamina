@@ -2,12 +2,11 @@
 // tests/reference/gui/app.py and app_tabs.py do them.
 #include "job_tabs.h"
 
-#include "../posix_compat.h"
-
 #include <algorithm>
-#include <chrono>
+#include <cmath>
 #include <filesystem>
 #include <set>
+#include <utility>
 
 #include <QApplication>
 #include <QCheckBox>
@@ -41,14 +40,15 @@
 #include <QTimer>
 #include <QVBoxLayout>
 
-#include "../analysis/ascii.h"
 #include "../analysis/jobqueue.h"
 #include "../analysis/jobs_detail.h"
 #include "../analysis/launcher_text.h"
+#include "../analysis/preset_needs.h"
 #include "../analysis/run_layout.h"
 #include "../analysis/tng_columns.h"
 #include "../analysis/util.h"
 #include "folders.h"
+#include "run_logs.h"
 #include "run_panel.h"
 #include "setup_dialog.h"
 #include "widgets.h"
@@ -56,6 +56,7 @@
 namespace lamina::app {
 
 namespace tx = texts;
+using jobs::detail::join;
 const char* const kTabNames[5] = {"data", "grids", "custom", "plots", "explore"};
 
 namespace {
@@ -70,8 +71,13 @@ const QColor kOkColor("#2e7d32"), kMergedColor("#2e7d32"), kChunksColor("#b26a00
 
 std::string n3(int64_t n) { return jobs::detail::snap3(n); }
 std::string plural(int64_t n) { return n != 1 ? "s" : ""; }
-double now_s() {
-    return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();
+// the lists filled from the disk (DiskAnswers), those of the Plots tab apart
+const std::vector<std::string> kLists = {"sims", "snaps", "slices", "data", "own"}, kPlotLists = {"choices", "cells", "figures", "other"};
+// the words of a question to the disk (DiskAnswers)
+std::string words(std::initializer_list<std::string> parts) {
+    std::string out;
+    for (const auto& p : parts) out += p + '\x1f';
+    return out;
 }
 
 }  // namespace
@@ -128,6 +134,10 @@ JobTabs::JobTabs(RunPanel* panel, QSettings* settings, QWidget* parent)
     source_->on_changed.push_back([this] { tabs_->setCurrentIndex(source_->value() == "file" ? OWN : GRIDS); });
     lv->addWidget(tabs_, 1);
     // (all pages share one narrow column: long rows and ticks wrap, wrap_row.h)
+    wait_timer_ = new QTimer(this);
+    wait_timer_->setSingleShot(true);
+    wait_timer_->setInterval(200);
+    connect(wait_timer_, &QTimer::timeout, this, [this] { checks_wait(true); });
 }
 
 
@@ -143,11 +153,24 @@ bool JobTabs::pipelined() const {
     return spec.estimator() == "ps" && !spec.is_stack() && (pipe.slice || (spec.slice_plane.empty() && pipe.sims.size() > 1));
 }
 
-void JobTabs::job_taken() {
-    const int tab = tabs_->currentIndex();
-    if (tab == PLOTS) pl_redraw_->setChecked(false);
-    if (tab != GRIDS && tab != OWN) return;
-    shared_[tab == GRIDS ? "grids" : "custom"].start_over->setChecked(false);
+QCheckBox* JobTabs::once_only(int job) const {
+    if (job == PLOTS) return pl_redraw_;
+    return job == GRIDS || job == PIPELINE ? shared_.at("grids").start_over : job == OWN ? shared_.at("custom").start_over : nullptr;
+}
+
+void JobTabs::job_taken(const ShownJob& j) {
+    if (QCheckBox* tick = once_only(j.job)) tick->setChecked(false);
+}
+
+void JobTabs::job_left(const ShownJob& j) {
+    const char* key = j.job == PLOTS ? "redraw" : "start_over";
+    const json::object was = j.settings();
+    const json::value* on = was.if_contains(key);
+    ShownJob is = j;
+    is.spec = spec, is.pipe = pipe, is.custom = custom, is.plots = plots;
+    json::object now = is.settings();
+    now[key] = true;
+    if (QCheckBox* tick = once_only(j.job); tick && on && *on == json::value(true) && now == was) tick->setChecked(true);
 }
 
 bool JobTabs::each_its_own() const { return pipe.own_snapshots && shown_job() == PIPELINE; }
@@ -176,7 +199,8 @@ void JobTabs::start() {
     int tab = GRIDS;
     for (int i = 0; i <= EXPLORE; i++)
         if (name == kTabNames[i]) tab = i;
-    if (tab != OWN && tab != EXPLORE && jobs::simulations(root_).empty()) tab = DATA;
+    first_tab_ = !sims_ && (tab == GRIDS || tab == PLOTS);
+    if (no_sims_ && tab != OWN && tab != EXPLORE) tab = DATA;
     tabs_->setCurrentIndex(tab);
     if (tabs_->currentIndex() != EXPLORE) panel_tab_ = tabs_->currentIndex();
     connect(tabs_, &QTabWidget::currentChanged, this, [this](int i) { tab_changed(i); });
@@ -190,7 +214,10 @@ void JobTabs::start() {
     checkable(fig_list_);
     fit_forms(this);
     grow_fields(this);
+    snap_list_->addItem("099");                              // (room for eight like it, until the disk has said which there are)
+    fit_rows(snap_list_, 8, 8);
     fill_snaps();
+    if (!Looks::at_once) checks_wait(true);                  // (nothing to run by until the first checks are there)
     refresh();
 }
 
@@ -206,12 +233,97 @@ const jobs::JobSpec& JobTabs::job_spec(int job) const {
 }
 
 // ================================================================ discovery
+void JobTabs::look(bool again) {
+    if (Looks::at_once) return;
+    const int tab = tabs_->currentIndex();
+    // (of those a thread is asked again what the tab shows; the rest when its own tab is shown)
+    const std::vector<std::string> seen = tab == DATA ? std::vector<std::string>{"sims", "data"} : tab == GRIDS ? std::vector<std::string>{"sims", "snaps", "slices"}
+                                          : tab == OWN ? std::vector<std::string>{"sims", "own"} : tab == PLOTS ? std::vector<std::string>{"sims", "snaps"} : std::vector<std::string>{};
+    for (const bool plots_tab : {false, true}) {
+        auto ask = again && (!plots_tab || tab == PLOTS) ? disk_.questions(plots_tab ? kPlotLists : seen, true) : DiskAnswers::Questions{};
+        for (auto& due : disk_.questions(plots_tab ? kPlotLists : kLists, false)) ask.push_back(std::move(due));
+        if (ask.empty()) continue;
+        // (a redshift that is still to be read from its header may come later, but not into what the Plots tab chooses by it)
+        looks_.ask("", [this, ask] {
+            const auto told = DiskAnswers::answers(ask);
+            return [this, told] { taken(told); };
+        }, !plots_tab);
+    }
+}
+
+namespace {
+// a line of text in 'of' that is being written: read when it is finished
+QLineEdit* being_written(const QWidget* of) {
+    QWidget* w = of->window()->focusWidget();                 // (also while another program is in front)
+    auto* e = qobject_cast<QLineEdit*>(w);
+    if (const auto* box = qobject_cast<const QComboBox*>(w)) e = box->lineEdit();      // (it has the focus of its field)
+    return e && of->isAncestorOf(e) && e->isModified() ? e : nullptr;
+}
+}  // namespace
+
+KeepTyped::KeepTyped(QComboBox* box, const QString& chosen)
+    : box_(box->window()->focusWidget() == box && box->currentText() != chosen ? box : nullptr) {
+    if (!box_) return;
+    const QLineEdit* e = box_->lineEdit();
+    text_ = e->text();
+    from_ = e->cursorPosition();
+    if (e->hasSelectedText()) {
+        const bool before = from_ != e->selectionStart();
+        marked_ = int(e->selectedText().size()) * (before ? -1 : 1);
+    }
+    modified_ = e->isModified();
+}
+
+KeepTyped::~KeepTyped() {
+    if (!box_) return;
+    const QSignalBlocker quiet(box_);
+    QLineEdit* e = box_->lineEdit();
+    e->setText(text_);
+    // (the cursor stands where a selection ends)
+    if (marked_) e->setSelection(from_ + marked_, -marked_);
+    else e->setCursorPosition(from_);
+    e->setModified(modified_);
+}
+
+// the disk has answered: the lists that change are filled again, and the job checked once more
+void JobTabs::taken(const DiskAnswers::Answers& a) {
+    const std::set<std::string> other = disk_.take(a);
+    const auto has = [&other](const char* list) { return other.count(list) > 0; };
+    const bool was = loading_;
+    loading_ = true;
+    if (has("sims")) fill_sims();                 // (and all that hangs on the simulation)
+    else {
+        if (has("snaps")) fill_snaps();
+        if (has("slices")) fill_slices();
+        if (has("data")) fill_data_table();
+        if (has("choices")) fill_plot_choices();
+    }
+    if (has("other")) other_sim_ = "\x1f";
+    const bool ics = d_ics_->isChecked();
+    if (has("data") || ics_due_) tick_ics();
+    loading_ = was;
+    if (first_tab_ && sims_) {
+        first_tab_ = false;
+        if (no_sims_) set_current_tab(DATA);
+    }
+    if (other.empty() && ics == d_ics_->isChecked()) return look(false);
+    show_root_row();
+    if (!being_written(this)) read_widgets();
+    refresh();
+    if (on_save) on_save();
+}
+
 void JobTabs::fill_sims() {
     const bool was = loading_;
     loading_ = true;
-    const std::vector<std::string> sims = jobs::simulations(root_);
-    no_sims_ = sims.empty();
-    if (sim.empty() && !sims.empty()) sim = sims[0];
+    const KeepTyped typed(d_sim_, qs(sim));
+    disk_.begin("sims");
+    sims_ = disk_.of<lists::Sims>("sims", words({"sims", root_}), [root = root_] { return lists::sims(root); });
+    no_sims_ = sims_ && sims_->names.empty();
+    if (sims_ && std::exchange(follow_root_, false) && !no_sims_ && !jobs::detail::contains(sims_->names, sim)) sim = sims_->names[0], pipe.sims.clear();
+    if (sim.empty() && sims_ && !no_sims_) sim = sims_->names[0];
+    // (until the disk has said what is there: the chosen one)
+    const std::vector<std::string> sims = sims_ ? sims_->names : sim.empty() ? std::vector<std::string>{} : std::vector<std::string>{sim};
     share_sim();
     sim_combo_->clear();
     for (const auto& s : sims) sim_combo_->addItem(qs(s));
@@ -219,7 +331,7 @@ void JobTabs::fill_sims() {
     d_sim_->clear();
     std::vector<std::string> here = sims, others;             // those on the disk, a line, the rest
     for (const auto& s : jobs::tng_simulations())
-        if (!jobs::detail::contains(sims, s)) (jobs::root_ok(root_) && jobs::detail::is_dir(jobs::sim_dir(s, root_)) ? here : others).push_back(s);
+        if (!jobs::detail::contains(sims, s)) (sims_ && jobs::detail::contains(sims_->begun, s) ? here : others).push_back(s);
     for (auto* part : {&here, &others}) {
         std::sort(part->begin(), part->end(), jobs::sim_less);
         if (part == &others && !here.empty() && !others.empty()) d_sim_->insertSeparator(d_sim_->count());
@@ -235,7 +347,7 @@ void JobTabs::fill_sims() {
 void JobTabs::fill_more_sims() {
     const bool was = loading_;
     loading_ = true;
-    const std::vector<std::string> sims = jobs::simulations(root_);
+    const std::vector<std::string> sims = sims_ ? sims_->names : std::vector<std::string>{};
     p_sims_->clear();
     std::vector<std::string> order;
     for (const auto& s : pipe.sims)
@@ -284,9 +396,12 @@ void JobTabs::share_sim() {
 
 // a TNG simulation without its initial conditions: ticked, unless unticked by hand for it
 void JobTabs::tick_ics() {
+    const auto there = data_known();
+    ics_due_ = !there;                       // (as soon as its folder has been looked at)
+    if (!there) return;
     const bool was = loading_;
     loading_ = true;
-    const bool lacks = !jobs::sim_state(jobs::sim_dir(sim, root_)).ics_converted;
+    const bool lacks = !there->whole.ics_converted;
     data.download_ics = data.convert_ics = lacks && jobs::detail::contains(jobs::tng_simulations(), sim) && !no_ics_.contains(qs(sim));
     d_ics_->setChecked(data.convert_ics);
     loading_ = was;
@@ -308,14 +423,11 @@ void JobTabs::show_sim() {
     loading_ = was;
 }
 
-std::string JobTabs::sim_path() const { return sim.empty() ? "" : jobs::sim_dir(sim, root_); }
-
 void JobTabs::fill_sim_dependent() {
     const bool was = loading_;
     loading_ = true;
     fill_snaps();
     fill_slices();
-    const std::string path = sim_path();
     fill_plot_choices();
     loading_ = was;
 }
@@ -323,13 +435,15 @@ void JobTabs::fill_sim_dependent() {
 void JobTabs::fill_slices() {
     const bool was = loading_;
     loading_ = true;
-    const std::string path = sim_path();
+    disk_.begin("slices");
+    slices_ = disk_.of<lists::Slices>("slices", words({"slices", sim, root_}), [sim = sim, root = root_] { return lists::slices(sim, root); });
     const QString before = plane_combo_->currentData().toString();
     plane_combo_->clear();
     plane_combo_->addItem("none", QString(""));
     if (spec.estimator() == "ps") plane_combo_->addItem("New slice", kNewSlice);
-    for (const auto& p : path.empty() ? std::vector<std::string>{} : jobs::planes(path))
-        plane_combo_->addItem(qs(jobs::detail::name_of(p) + "  (" + jobs::plane_shape(p) + ")"), qs(p));
+    if (slices_)
+        for (const auto& [file, text] : *slices_) plane_combo_->addItem(qs(text), qs(file));
+    else if (!spec.slice_plane.empty()) plane_combo_->addItem(qs(jobs::detail::name_of(spec.slice_plane)), qs(spec.slice_plane));      // (the chosen one, until then)
     const int made = plane_combo_->findData(kNewSlice), chosen = plane_combo_->findData(spec.smooth() ? before : qs(spec.slice_plane));
     // (Smooth hides the row: its choice comes back with another quality)
     plane_combo_->setCurrentIndex(pipe.slice && made >= 0 ? made : std::max(chosen, 0));
@@ -337,37 +451,42 @@ void JobTabs::fill_slices() {
 }
 
 // what of its output a snapshot has, and the button that ticks by it
-std::pair<std::function<jobs::OnDisk(const std::string&)>, std::string> JobTabs::marks() const {
+JobTabs::Marked JobTabs::marks() const {
     const int tab = tabs_->currentIndex();
-    if (tab != GRIDS && tab != PLOTS) return {[](const std::string&) { return jobs::OnDisk(); }, "—"};     // (no snapshot list)
+    if (tab != GRIDS && tab != PLOTS) return {"none", [](const std::string&) { return jobs::OnDisk(); }, "—"};     // (no snapshot list)
     if (tab == PLOTS)
-        return {[method = plots.method, prefix = plots.prefix](const std::string& sd) { return jobs::plot_grids_on_disk(sd, method, prefix); },
-                tx::ui("select_with_grids")};
+        return {words({"plots", plots.method, plots.prefix}),
+                [method = plots.method, prefix = plots.prefix](const std::string& sd) { return jobs::plot_grids_on_disk(sd, method, prefix); }, tx::ui("select_with_grids")};
     if (spec.is_stack())
-        return {[method = spec.stack_method, grid = spec.grid](const std::string& sd) { return jobs::stack_on_disk(sd, method, grid); },
-                tx::ui("select_not_run")};
+        return {words({"stack", spec.stack_method, std::to_string(spec.grid)}),
+                [method = spec.stack_method, grid = spec.grid](const std::string& sd) { return jobs::stack_on_disk(sd, method, grid); }, tx::ui("select_not_run")};
     const std::string prefix = spec.output_prefix.empty() ? "ps_output" : spec.output_prefix;
-    return {[prefix, est = spec.estimator()](const std::string& sd) { return jobs::grids_on_disk(sd, prefix, est); }, tx::ui("select_not_run")};
+    return {words({"grids", prefix, spec.estimator()}), [prefix, est = spec.estimator()](const std::string& sd) { return jobs::grids_on_disk(sd, prefix, est); },
+            tx::ui("select_not_run")};
 }
 
 void JobTabs::fill_snaps() {
-    on_disk_key_ = cells_key_ = "\x1f";
     const bool was = loading_;
     loading_ = true;
     snaps_page_ = tabs_->currentIndex() == PLOTS ? PLOTS : GRIDS;
     std::vector<int64_t>& ticks = snaps_page_ == PLOTS ? plots.snapshots : spec.snapshots;
     const std::set<int64_t> wanted(ticks.begin(), ticks.end());
-    const auto [there, button] = marks();
-    mark_btn_->setText(qs(button));
-    const std::string path = sim_path();
-    const auto snaps = path.empty() ? std::vector<jobs::SnapInfo>{} : jobs::snapshots(path, [](const std::string&) { return false; });
+    const Marked mark = marks();
+    mark_btn_->setText(qs(mark.button));
+    disk_.begin("snaps");
+    const auto folder = disk_.of<lists::Snaps>("snaps", words({"snaps", sim, root_}), [sim = sim, root = root_] { return lists::snaps(sim, root); });
+    const auto there = disk_.of<lists::Marks>("snaps", words({"marks", sim, root_, mark.question}),
+                                              [sim = sim, root = root_, of = mark.of] { return lists::marks(sim, root, of); });
+    marked_ = there.has_value();
+    const std::vector<jobs::SnapInfo> snaps = folder ? folder->snaps : std::vector<jobs::SnapInfo>{};
     // (the same snapshots: their rows stay, also under the click that ended the typing of a prefix)
     bool same = size_t(snap_list_->count()) == snaps.size();
     for (size_t i = 0; same && i < snaps.size(); i++) same = snap_list_->item(int(i))->data(Qt::UserRole).toLongLong() == snaps[i].n;
     if (!same) snap_list_->clear();
     std::set<int64_t> here;
     for (const auto& s : snaps) {
-        const jobs::OnDisk d = there(jobs::detail::join(path, "snapdir_" + n3(s.n)));
+        const auto of = there ? there->find(s.n) : lists::Marks::const_iterator();
+        const jobs::OnDisk d = there && of != there->end() ? of->second : jobs::OnDisk();
         char z[32];
         if (s.z) std::snprintf(z, sizeof z, "z = %5.2f", *s.z);
         else std::snprintf(z, sizeof z, "z =   ?  ");
@@ -385,13 +504,13 @@ void JobTabs::fill_snaps() {
         if (!same) snap_list_->addItem(it);
         here.insert(s.n);
     }
-    listed_ = jobs::detail::is_dir(path);
+    listed_ = folder && folder->there;
     if (listed_) {                                           // (one that has gone meanwhile runs no more)
         const auto gone = [&](int64_t n) { return !here.count(n); };
         std::erase_if(ticks, gone);
         if (snaps_page_ == GRIDS) std::erase_if(pipe.snapshots, gone);
     }
-    fit_rows(snap_list_, 3, 8);
+    if (folder) fit_rows(snap_list_, 3, 8);                  // (its height stays until the disk has said how many there are)
     loading_ = was;
 }
 
@@ -408,47 +527,53 @@ void JobTabs::select_snaps(const std::string& mode) {
 }
 
 // ================================================================ the Data tab's table
+std::optional<lists::Data> JobTabs::data_known() {
+    return disk_.of<lists::Data>("data", words({"data", sim, root_}), [sim = sim, root = root_] { return lists::data(sim, root); });
+}
+
 void JobTabs::fill_data_table() {
     const bool was = loading_;
     loading_ = true;
-    const std::string root = root_;
     const std::set<int64_t> wanted(data.snapshots.begin(), data.snapshots.end());
     d_table_->setRowCount(0);
     d_target_->setText("");
     for (QLabel* state : {d_snap_state_, d_fields_state_, d_gc_state_, d_tree_state_, d_ics_state_}) state->setText("—");
-    if (!sim.empty() && jobs::root_ok(root)) {
-        const std::string sp = jobs::sim_dir(sim, root);
+    disk_.begin("data");
+    const auto there = data_known();
+    if (there && there->root) {
+        const std::string& sp = there->path;
         const auto n_part = jobs::dm_particles(sim);
         std::string size;
         if (n_part && *n_part)
             size = "\n" + std::to_string(int64_t(std::llround(std::cbrt(double(*n_part))))) + "³ particles, " +
                    gb::disk(double(*n_part) * jobs::kMergedBytesPerParticle) + " per snapshot";
         std::string where = sp;
-        const std::string r = jobs::detail::expanded(root);
+        const std::string r = jobs::detail::expanded(root_);
         // Path.relative_to: the path below the root, else the whole path
         if (sp.size() > r.size() && sp.compare(0, r.size(), r) == 0 && (r.back() == '/' || sp[r.size()] == '/'))
             where = sp.substr(r.size() + (r.back() == '/' ? 0 : 1));
         else if (sp == r)
             where = ".";
-        d_target_->setText(qs(where + (!jobs::detail::is_dir(sp) ? "  (new folder)" : "") + size));
+        d_target_->setText(qs(where + (!there->there ? "  (new folder)" : "") + size));
         d_target_->setToolTip(n_part && *n_part
                                   ? qs(sp + "\n~" + gb::disk(double(*n_part) * jobs::kRawBytesPerParticle) +
                                        " to download, " + gb::disk(double(*n_part) * jobs::kMergedBytesPerParticle) +
                                        " merged, per snapshot")
                                   : qs(sp));
-        std::set<int64_t> ns(wanted);
-        for (int64_t n : jobs::data_snapshots(sp)) ns.insert(n);
+        std::map<int64_t, const lists::Data::Row*> of;        // (nullptr: nothing of it on the disk)
+        for (const int64_t n : wanted) of[n] = nullptr;
+        for (const auto& row : there->rows) of[row.n] = &row;
         int64_t merged = 0, gc_merged = 0, fields = 0;
         const bool tng = sim.rfind("TNG", 0) == 0;           // (the ladder of snapshots and redshifts is TNG's)
-        for (int64_t n : ns) {
-            const jobs::SnapshotState st = jobs::snapshot_state(sp, n);
+        for (const auto& at : of) {
+            const int64_t n = at.first;
+            const jobs::SnapshotState st = at.second ? at.second->state : jobs::SnapshotState();
             if (!tng && !wanted.count(n) && !st.merged && !st.chunks && !st.gc_merged && !st.gc_chunks) continue;
-            merged += st.merged, gc_merged += st.gc_merged, fields += tng && jobs::all_tng_fields_there(sp, sim, n);
+            merged += st.merged, gc_merged += st.gc_merged, fields += at.second && at.second->fields;
             std::optional<double> z;
             for (const auto& [k, v] : jobs::snapshot_ladder())
                 if (tng && k == n) z = v;
-            if (!z && st.merged)
-                z = jobs::hdf5_redshift(jobs::detail::join(jobs::detail::join(sp, "snapdir_" + n3(n)), "combined_" + n3(n) + ".hdf5"));
+            if (!z && at.second) z = at.second->z;
             const int row = d_table_->rowCount();
             d_table_->insertRow(row);
             auto* first = new QTableWidgetItem(qs(n3(n)));
@@ -472,7 +597,7 @@ void JobTabs::fill_data_table() {
                 d_table_->setItem(row, c, cells[size_t(c)]);
             }
         }
-        const jobs::SimState w = jobs::sim_state(sp);
+        const jobs::SimState& w = there->whole;
         const auto count = [](int64_t n) { return n ? qs(std::to_string(n) + " merged") : QString("—"); };
         d_snap_state_->setText(count(merged));
         if (fields) d_fields_state_->setText(qs(std::to_string(fields) + " there"));
@@ -481,10 +606,11 @@ void JobTabs::fill_data_table() {
         d_ics_state_->setText(w.ics_converted ? "merged" : w.ics_raw ? "not merged"
                               : n_part && *n_part ? qs("≈ " + gb::disk(double(*n_part) * jobs::kIcsBytesPerParticle)) : "—");
     }
-    // every row at once (at least 4): the page scrolls, not a table inside it
+    // every row at once (at least 4): the page scrolls, not a table inside it (not known yet: its height stays)
     const int rows = std::max(4, d_table_->rowCount());
-    d_table_->setFixedHeight(rows * d_table_->verticalHeader()->defaultSectionSize() +
-                             d_table_->horizontalHeader()->sizeHint().height() + 2 * d_table_->frameWidth() + 2);
+    if (there)
+        d_table_->setFixedHeight(rows * d_table_->verticalHeader()->defaultSectionSize() + d_table_->horizontalHeader()->sizeHint().height() +
+                                 2 * d_table_->frameWidth() + 2);
     loading_ = was;
 }
 
@@ -522,7 +648,7 @@ void JobTabs::add_data_snapshots() {
 // ================================================================ reactions
 void JobTabs::root_changed() {
     spec.data_root = root_;
-    if (const auto sims = jobs::simulations(root_); !sims.empty() && !jobs::detail::contains(sims, sim)) sim = sims[0], pipe.sims.clear();
+    follow_root_ = true;
     fill_sims();
     tick_ics();
     show_root_row();
@@ -532,8 +658,10 @@ void JobTabs::root_changed() {
 
 void JobTabs::tab_changed(int i) {
     if (i != EXPLORE) panel_tab_ = i;
+    first_tab_ = false;
     fill_snaps();
     tab_view(i);
+    look(true);
     refresh();
     if (on_save) on_save();
 }
@@ -562,61 +690,41 @@ void JobTabs::show_root_row() {
 
 void JobTabs::own_file_changed() {
     const std::string f = ss(o_file_->text().trimmed());
-    if (f.empty() || f == own_last_file_) return;
-    const std::string before = own_last_file_;
-    own_last_file_ = f;
-    // pathlib's suffix: the part from the last dot of the name ('' for a name with none or a leading dot only)
-    const std::string name = jobs::detail::name_of(f), path = jobs::detail::expanded(f);
-    const size_t dot = name.rfind('.');
-    std::string suffix = dot == std::string::npos || dot == 0 || dot + 1 == name.size() ? "" : name.substr(dot);
-    suffix = ascii::lower(suffix);
-    const jobs::FileTells tells = jobs::file_tells(path);
-    std::optional<int64_t> type = tells.input_type;
-    if (!type && (suffix == ".hdf5" || suffix == ".h5" || suffix == ".hdf")) type = 105;
-    else if (!type && (suffix == ".txt" || suffix == ".dat" || suffix == ".csv")) type = 111;
-    if (type) o_type_->setCurrentIndex(std::max(o_type_->findData(qlonglong(*type)), 0));
-    const auto dim = tells.dim ? tells.dim : type ? jobs::snapshot_dim(path, *type) : std::nullopt;
-    if (dim) o_dim_->setCurrentIndex(std::max(o_dim_->findData(*dim), 0));
-    if (tells.initial_positions) (*tells.initial_positions ? o_lag_file_ : o_lag_sep_)->setChecked(true);
-    // the output folder follows the file while nobody chose one: the snapshot's own run, else the folder for one's own
-    // files, where Explore looks
-    const auto places = jobs::own_files_places(data_root_text());
-    const std::string mine = jobs::own_files_folder(data_root_text());
-    const std::string typed = ss(o_outdir_->text().trimmed()), out = jobs::detail::expanded(typed);
-    if (typed.empty() || std::find(places.begin(), places.end(), out) != places.end() ||
-        (!before.empty() && out == runs::grids_folder_of(jobs::detail::expanded(before)))) {
-        const std::string run = runs::grids_folder_of(jobs::detail::expanded(f));
-        o_outdir_->setText(qs(run.empty() ? mine : run));
-    }
-    changed();
+    if (f.empty() || f == own_last_file_ || (f == own_asked_ && looks_.asked("own file"))) return;
+    own_asked_ = f;
+    looks_.ask("own file", [this, f, before = own_last_file_, root = data_root_text()] {
+        return [this, f, t = lists::own_file(f, before, root)] {
+            if (ss(o_file_->text().trimmed()) != f) return;            // (another one was chosen meanwhile)
+            if (t.tells.unread) {                    // (asked again at the next click)
+                if (status_message) status_message("Cannot read " + jobs::detail::name_of(f));
+                return;
+            }
+            own_last_file_ = f;
+            read_widgets();
+            t.into(custom);
+            const bool was = loading_;
+            loading_ = true;
+            o_type_->setCurrentIndex(std::max(o_type_->findData(qlonglong(custom.input_type)), 0));
+            o_dim_->setCurrentIndex(std::max(o_dim_->findData(int(custom.dim_)), 0));
+            (custom.lagrangian == "separate" ? o_lag_sep_ : o_lag_file_)->setChecked(true);
+            if (const QString out = qs(custom.output_dir); out != o_outdir_->text().trimmed()) o_outdir_->setText(out);
+            loading_ = was;
+            changed();
+        };
+    });
+    if (Looks::at_once) return;
+    read_widgets();
+    refresh();
 }
 
 // A file of one's own inside the data folder's layout (<simulation>/snapdir_NNN/...) of a simulation listed there: the
 // note says which, and its button runs it as that simulation's snapshot (stacks and hi-res slices then apply).
-// Looked at again only when the file or the data folder changed.
 void JobTabs::detect_tng_file() {
-    const std::string f = ss(o_file_->text().trimmed()), root = root_;
-    const std::string key = f + '\x1f' + root;
-    if (key == own_tng_key_) return;
-    own_tng_key_ = key;
+    const std::string f = ss(o_file_->text().trimmed());
+    disk_.begin("own");
     own_tng_snap_.reset();
-    namespace fs = std::filesystem;
-    std::error_code ec;
-    if (!f.empty() && !root.empty()) {
-        const fs::path file = fs::weakly_canonical(fs::path(jobs::detail::expanded(f)), ec);
-        const std::string dir = file.parent_path().filename().generic_string();
-        int64_t n = -1;
-        if (!ec && dir.rfind("snapdir_", 0) == 0 && dir.size() > 8 &&
-            std::all_of(dir.begin() + 8, dir.end(), [](char c) { return c >= '0' && c <= '9'; }))
-            n = std::stoll(dir.substr(8));
-        for (const auto& sim : n < 0 ? std::vector<std::string>{} : jobs::simulations(root)) {
-            std::error_code e2;
-            if (fs::weakly_canonical(fs::path(jobs::sim_dir(sim, root)), e2) == file.parent_path().parent_path() && !e2) {
-                own_tng_snap_ = std::pair{sim, n};
-                break;
-            }
-        }
-    }
+    if (!f.empty() && !root_.empty())
+        own_tng_snap_ = disk_.of<lists::OwnTng>("own", words({"own", f, root_}), [f, root = root_] { return lists::tng_of(f, root); }).value_or(std::nullopt);
     if (own_tng_snap_)
         own_tng_note_->setText(qs("Snapshot " + n3(own_tng_snap_->second) + " of " + own_tng_snap_->first));
     data_form_->setRowVisible(own_tng_, tabs_->currentIndex() == OWN && own_tng_snap_.has_value());
@@ -631,14 +739,18 @@ void JobTabs::run_as_tng() {
 }
 
 void JobTabs::use_simulation(const std::string& name) {
-    fill_sims();
-    const auto snaps = jobs::snapshots(jobs::sim_dir(name, data_root_text()), {}, "", "ps");
-    if (snaps.empty()) return;
-    choose_sim(name);
-    spec.snapshots = plots.snapshots = {snaps.back().n};
-    fill_snaps();
-    set_current_tab(GRIDS);
-    changed();
+    list_again();
+    fetch([this, name, root = data_root_text()]() -> Looks::Then {
+        const auto snaps = jobs::snapshots(jobs::sim_dir(name, root), {}, "", "ps");
+        return [this, name, snaps] {
+            if (snaps.empty()) return;
+            choose_sim(name);
+            spec.snapshots = plots.snapshots = {snaps.back().n};
+            fill_snaps();
+            set_current_tab(GRIDS);
+            changed();
+        };
+    });
 }
 
 void JobTabs::use_box_set(const std::string& folder) {
@@ -669,9 +781,23 @@ void JobTabs::load_demo(const jobs::CustomSpec& demo) {
     refresh();
 }
 
+// something else is on the disk now
+void JobTabs::list_again() {
+    if (Looks::at_once) return fill_sims();
+    for (const auto* lists : {&kLists, &kPlotLists}) {
+        // (the lists of the other tabs too: they are filled when their tab is shown)
+        const auto ask = disk_.questions(*lists, true);
+        looks_.ask("", [this, ask] {
+            const auto told = DiskAnswers::answers(ask);
+            return [this, told] { taken(told); };
+        }, lists == &kLists);
+    }
+}
+
 void JobTabs::after_job(const std::string& job_kind) {
-    if (job_kind == "data" || job_kind == "quijote") fill_sims(), tick_ics();
-    fill_sim_dependent();
+    ics_due_ = ics_due_ || job_kind == "data" || job_kind == "quijote";
+    list_again();
+    if (Looks::at_once && ics_due_) tick_ics();
 }
 
 void JobTabs::banner_action(const std::string& job_kind, const std::string& action) {
@@ -682,7 +808,7 @@ void JobTabs::banner_action(const std::string& job_kind, const std::string& acti
     const bool run_tab = tab == GRIDS || tab == OWN;
     if (action == "check_memory") {
         set_current_tab(run_tab ? tab : GRIDS);
-        if (panel_->memory_button()->isEnabled()) check_memory();
+        check_memory();
     } else if (action == "scratch") {
         settings_at(SetupDialog::FOLDERS, "scratch_folder");
     } else if (action == "choose_root") {
@@ -807,7 +933,10 @@ void JobTabs::changed() {
     const std::string key = marks_key();
     const std::string estimator = spec.estimator();
     read_widgets();
-    if (!listed_ && jobs::detail::is_dir(sim_path())) fill_sims(), tick_ics();      // (on a disk that came back)
+    if (QLineEdit* e = being_written(this); e && e != d_sim_->lineEdit()) e->setModified(false);      // (it is read)
+    const bool again = !listed_ && !looks_.asked("");        // (on a disk that came back?)
+    if (again) list_again();
+    if (again && listed_) tick_ics();
     else if (marks_key() != key) fill_snaps();
     if (spec.estimator() != estimator) fill_slices();
     for (const char* target : {"grids", "custom"}) leave_preset(target);
@@ -842,6 +971,7 @@ json::object JobTabs::preset_dict(const std::string& target) const {
     d["keep_tess"] = s.keep_tess;
     d["brick_grids"] = s.brick_grids;
     d["mean_field_extra"] = s.mean_field_extra;
+    d["tables"] = s.tables;
     d["stream_twins"] = s.stream_twins;
     d["density_weighted"] = s.density_weighted;
     if (target != "grids") {
@@ -907,16 +1037,28 @@ void JobTabs::apply_preset(const std::string& target) {
     const std::string name = ss(p.combo->currentData().toString());
     const auto found = name.empty() ? std::nullopt : tx::preset(name, user_presets);
     if (!found) return;
+    if (!slices_ && looks_.asked("")) return fetch([this, target] { return [this, target] { apply_preset(target); }; });       // (which of them is the largest)
     read_widgets();
-    const std::string sp = target == "grids" ? sim_path() : "";
-    const std::vector<std::string> planes = sp.empty() ? std::vector<std::string>{} : jobs::planes(sp);
+    const std::vector<std::string> planes = target == "grids" ? slice_files() : std::vector<std::string>{};
     json::object d = preset_dict(target);
+    // (what a built-in preset switched on and this one does not name goes back to what it was, unless one changed it since)
+    json::object before;
+    for (const char* key : {"tables", "keep_tess", "estimator", "output"}) {
+        if (!d.contains(key)) continue;
+        const bool as_set = p.before.contains(key) && d[key] == p.by[key];
+        if (found->settings.contains(key)) {
+            if (tx::is_builtin(name)) before[key] = as_set ? p.before[key] : d[key];
+        } else if (as_set)
+            d[key] = p.before[key];
+    }
+    p.before = std::move(before);
     const auto changed_keys = tx::apply_preset(d, found->settings, planes);
     take_preset_dict(target, std::move(d));
     const json::value* sl = found->settings.if_contains("slice_plane");
     if (target == "grids" && sl && sl->is_string() && sl->as_string() == "largest" && planes.empty())
         p.about->setText(qs(found->about + " (none yet)"));
     load_into_widgets();
+    p.by = preset_dict(target);
     changed();
     if (status_message)
         status_message("Preset '" + name + "': " + std::to_string(changed_keys.size()) + " setting" +
@@ -927,13 +1069,19 @@ void JobTabs::leave_preset(const std::string& target) {
     PresetWidgets& p = presets_.at(target);
     const std::string name = ss(p.combo->currentData().toString());
     const auto chosen = name.empty() ? std::nullopt : tx::preset(name, user_presets);
-    if (!chosen) return;
-    const std::string sp = target == "grids" ? sim_path() : "";
+    if (!chosen || !slices_) return;
     json::object d = preset_dict(target);
-    if (tx::apply_preset(d, chosen->settings, sp.empty() ? std::vector<std::string>{} : jobs::planes(sp)).empty()) return;
+    if (tx::apply_preset(d, chosen->settings, target == "grids" ? slice_files() : std::vector<std::string>{}).empty()) return;
     p.combo->setCurrentIndex(0);                 // (no 'activated': nothing is applied)
     p.del->setEnabled(false);
     p.about->hide();
+}
+
+std::vector<std::string> JobTabs::slice_files() const {
+    std::vector<std::string> out;
+    if (slices_)
+        for (const auto& s : *slices_) out.push_back(s.first);
+    return out;
 }
 
 void JobTabs::choose_preset(const std::string& target, const std::string& name) {
@@ -1028,12 +1176,13 @@ void JobTabs::sync_own_page() {
     const jobs::CustomSpec& c = custom;
     const bool ps = c.estimator() == "ps", flat = c.dim() == 2, points = !c.sample_points.empty(), smooth = c.smooth();
     RunTabWidgets& o = shared_["custom"];
-    // the snapshot: what the file itself says needs no row, unless the job says otherwise
-    const jobs::FileTells tells = jobs::file_tells(c.input_file);
-    o_snap_form_->setRowVisible(o_type_, tells.input_type != std::optional<int64_t>(c.input_type));
-    o_snap_form_->setRowVisible(o_dim_, tells.dim != std::optional<int>(c.dim()));
-    const double box = c.box_mpc();
-    o_box_size_->setText(box > 0 ? qs("box " + jobs::mpc_text(box)) : QString());
+    // the snapshot: what the file itself says needs no row, unless the job says otherwise (as far as it has been read)
+    if (own_told_ == c.input_file) {
+        const jobs::FileTells& tells = checked_.tells;
+        o_snap_form_->setRowVisible(o_type_, tells.input_type != std::optional<int64_t>(c.input_type));
+        o_snap_form_->setRowVisible(o_dim_, tells.dim != std::optional<int>(c.dim()));
+        o_box_size_->setText(checked_.box_mpc > 0 ? qs("box " + jobs::mpc_text(checked_.box_mpc)) : QString());
+    }
     o_box_->setToolTip(qs(std::string("xlo xhi ylo yhi") + (flat ? "" : " zlo zhi") + " in the file's units, ≥ 0"));
     o_snap_form_->setRowVisible(o_alpha_, ps && !c.periodic);
     o_snap_form_->setRowVisible(o_init_pos_, ps && !smooth);
@@ -1094,6 +1243,15 @@ void JobTabs::sync_more(const std::string& tab) {
             w.tng[i].second->setProperty("tip", none ? "A -Dark run has no gas" : "");      // (sync_sizes writes it)
         }
     }
+    f->setRowVisible(w.tables_box, grids);
+    for (size_t i = 0; i < w.tables.size(); i++) {
+        const std::string& t = w.tables[i].first;
+        const std::string none = !three ? "Needs a 3D grid" : !whole ? "Needs the whole periodic box"
+                                 : t == "fold_class" && !ps ? "Standard DTFE has no streams"
+                                 : t == explore::needs::kFates && own ? "Needs the snapshots of a simulation" : "";
+        w.tables[i].second->setEnabled(none.empty());
+        w.tables[i].second->setProperty("tip", qs(none.empty() ? explore::needs::tables()[i].about : none));      // (sync_sizes writes it)
+    }
     for (QWidget* box : {w.twins_box, w.rho_box}) f->setRowVisible(box, grids && ps && three && !lattice && !s.smooth());
     const bool built = jobs::binary_built(s.estimator(), "double", s.dim()), twice = w.precision->currentData().toString() == "double";
     f->setRowVisible(w.precision, grids && (built || twice));
@@ -1124,6 +1282,8 @@ std::string JobTabs::more_summary(const std::string& tab) const {
         const bool ps = s.estimator() == "ps";
         if (const size_t n = jobs::words(s.mean_field_extra + " " + s.tng_fields + (ps ? " " + s.stream_twins + " " + s.density_weighted : "")).size(); n)
             parts.push_back(std::to_string(n) + " extra grid" + plural(int64_t(n)));
+        if (const auto n = std::count_if(sh.tables.begin(), sh.tables.end(), [](const auto& t) { return t.second->isChecked() && t.second->isEnabled(); }); n)
+            parts.push_back(std::to_string(n) + " table" + plural(int64_t(n)) + " for Explore");
         if (s.own_precision() == std::optional<std::string>("double")) parts.push_back("Precision: double");
     }
     if (const std::string set = jobs::advanced_text(s); !set.empty()) parts.push_back(set);
@@ -1134,62 +1294,71 @@ std::string JobTabs::more_summary(const std::string& tab) const {
 }
 
 // ================================================================ refresh
-const std::vector<runlog::RunRecord>& JobTabs::runs() {
+RunRecords JobTabs::runs() {
+    constexpr double kHalfMinute = 30;
     const std::string root = root_;
-    if (now_s() - runs_scanned_ > 30 || root != runs_root_) {
-        runs_cache_ = runlog::scan_runs(root, custom_output_dirs ? custom_output_dirs() : std::vector<std::string>{});
-        runs_scanned_ = now_s();
-        runs_root_ = root;
-    }
-    return runs_cache_;
+    const std::vector<std::string> dirs = custom_output_dirs ? custom_output_dirs() : std::vector<std::string>{};
+    if (Looks::at_once) return RunLogs::read(root, dirs, kHalfMinute);
+    const RunRecords last = RunLogs::last(root, dirs);
+    if (RunLogs::age(root, dirs) > kHalfMinute && run_looks_.idle())
+        run_looks_.ask("", [this, root, dirs, last] {
+            const bool other = RunLogs::differ(last, RunLogs::read(root, dirs, kHalfMinute));
+            return [this, other] {
+                if (other) refresh();
+            };
+        });
+    return last;
 }
 
-std::pair<std::vector<jobs::Step>, jobs::Problems> JobTabs::shown_steps() const {
-    std::vector<jobs::Step> steps;
-    jobs::Problems problems;
-    const auto overwrites = [&](const std::string& of, const std::string& prefix, const jobs::ToCompute& c, bool named) {
-        for (auto& p : jobs::overwrite_problems(of, root_, prefix, c, named)) problems.push_back(p);
-    };
-    switch (shown_job()) {
-        case DATA:
-            if (!data.sim.empty() && jobs::root_ok(data.data_root)) steps = data.steps();
-            problems = data.problems();
-            break;
-        case GRIDS:
-            if (!spec.sim.empty() && jobs::root_ok(spec.data_root)) steps = spec.steps();
-            problems = spec.problems();
-            if (!spec.is_stack() && !spec.plan_only && !steps.empty())
-                overwrites(spec.sim, spec.estimator() == "ps" ? spec.output_prefix : "output", spec.to_compute(), false);
-            break;
-        case OWN:
-            if (!custom.input_file.empty()) steps = custom.steps();
-            problems = custom.problems();
-            break;
-        case PIPELINE:
-            if (spec.snapshots.empty() && !pipe.own_snapshots) {       // (none named is all of them to the driver)
-                problems = spec.problems();
-                break;
-            }
-            if (jobs::root_ok(pipe.data_root)) steps = pipe.steps();
-            problems = pipe.problems();
-            for (const auto& s : pipe.plan_only ? std::vector<std::string>{} : pipe.sims) overwrites(s, pipe.output_prefix, pipe.to_compute(s), pipe.sims.size() > 1);
-            break;
-        case PLOTS:
-            if (!plots.sim.empty() && jobs::root_ok(plots.data_root)) steps = plots.steps();
-            problems = plots.problems();
-            if (panel_ && !panel_->running() && !plots.coming.empty()) {       // (Run would draw before the jobs that wait)
-                jobs::PlotSpec now = plots;
-                now.coming.clear();
-                if (now.problems() != problems) problems.emplace_back("warning", "What these need is still in the queue: use Add to queue");
-            }
-            break;
-        default: break;
-    }
-    return {steps, problems};
+ShownJob JobTabs::shown() {
+    ShownJob j;
+    j.job = shown_job(), j.root = root_;
+    j.spec = spec, j.pipe = pipe, j.plots = plots, j.data = data, j.custom = custom;
+    j.mem_results = mem_results;
+    j.plans = plans_made();
+    j.runs = runs();
+    j.panel = panel_ != nullptr, j.running = panel_ && panel_->running();
+    if (!custom.input_file.empty() && custom.input_file != own_last_file_) j.own_before = own_last_file_;
+    return j;
+}
+
+ShownJob JobTabs::take(bool dry) {
+    if (tabs_->currentIndex() == OWN) own_file_changed();
+    if (const std::string typed = ss(d_sim_->currentText().trimmed()); tabs_->currentIndex() == DATA && typed != sim) choose_sim(typed);
+    dry_run_ = dry;
+    read_widgets();
+    ShownJob j = shown();
+    dry_run_ = false;
+    if (dry) read_widgets();
+    return j;
+}
+
+void JobTabs::as_of_now(ShownJob& j) {
+    j.plans = plans_made();
+    j.runs = runs();
+    j.running = panel_ && panel_->running();
+    if (j.job == PLOTS) j.plots.coming = coming();
+}
+
+void JobTabs::fetch(Looks::Look look) {
+    fetching_++;
+    if (!Looks::at_once) checks_wait(true);
+    looks_.ask("", [this, look = std::move(look)]() -> Looks::Then {
+        Looks::Then then;
+        try {
+            then = look();
+        } catch (const std::exception&) {          // (a folder that went while it was read)
+        }
+        return [this, then] {
+            fetching_--;
+            if (then) then();
+            if (!Looks::at_once) refresh();
+        };
+    });
 }
 
 void JobTabs::refresh() {
-    const int tab = tabs_->currentIndex(), job = shown_job();
+    const int tab = tabs_->currentIndex();
     detect_tng_file();
     sync_grids_page();
     sync_own_page();
@@ -1203,35 +1372,76 @@ void JobTabs::refresh() {
                              : each_its_own()                         ? "Each simulation runs its own missing snapshots"
                                                                       : "";
     for (QWidget* w : std::vector<QWidget*>{snap_list_, all_btn_, none_btn_, mark_btn_})
-        w->setEnabled((tab == GRIDS || tab == PLOTS) && no_snaps.isEmpty());
+        w->setEnabled((tab == GRIDS || tab == PLOTS) && no_snaps.isEmpty() && (w != mark_btn_ || marked_));
     snap_list_->setToolTip(no_snaps);
-    dry_ready_[0] = dry_ready_[1] = false;
+    look(false);
     if (!panel_) return;
+    panel_->stop_button()->setEnabled(panel_->running() || panel_->queue_running() || checking());
     if (tab == EXPLORE) {
-        panel_->stop_button()->setEnabled(panel_->running() || panel_->queue_running() || checking());
+        dry_ready_[0] = dry_ready_[1] = false;
+        looks_.drop("check");
+        wait_timer_->stop();
         if (on_refreshed) on_refreshed();
         return;
     }
-    auto [steps, problems] = shown_steps();
-    if (tab == GRIDS && !spec.is_stack() && !steps.empty()) {      // (what is overwritten, and the disk: nothing to a dry run)
-        dry_ready_[0] = !panel_->running() && !checking() && std::none_of(problems.begin(), problems.end(), jobs::stops);
-        dry_ready_[1] = std::none_of(problems.begin(), problems.end(), jobs::stops_queue);
-    }
-    disk_problem(job, problems);
+    if (panel_->running() || fetching_) panel_->run_button()->setEnabled(false);
+    ask_checks(false);
+}
+
+void JobTabs::ask_checks(bool by_poll) {
+    if (by_poll && looks_.asked("check")) return;
+    if (!by_poll && !Looks::at_once && !wait_timer_->isActive()) wait_timer_->start();
+    looks_.ask("check", [this, by_poll, job = std::make_shared<const ShownJob>(shown())] {
+        const auto c = std::make_shared<const ShownJob::Checked>(ShownJob(*job).check());      // (a copy: it keeps what it counts)
+        return [this, by_poll, c, file = job->custom.input_file] {
+            if (by_poll && levels(c->memory) == memory_levels_) return plan_soon(c->to_plan, c->room);
+            checked_ = *c;
+            own_told_ = file;
+            show_checks();
+        };
+    });
+}
+
+std::vector<std::string> JobTabs::levels(const jobs::Problems& lines) {
+    std::vector<std::string> out;
+    for (const auto& l : lines) out.push_back(l.first);
+    return out;
+}
+
+// (the checks of an earlier moment stay for as long as the eye takes to see them go: grey after that, and nothing to run by them)
+void JobTabs::checks_wait(bool wait) {
+    wait_timer_->stop();
+    if (!panel_) return;
+    for (QWidget* w : std::initializer_list<QWidget*>{panel_->checks(), panel_->estimate(), panel_->command_view()}) w->setEnabled(!wait);
+    if (!wait) return;
+    dry_ready_[0] = dry_ready_[1] = false;
+    for (QWidget* w : std::initializer_list<QWidget*>{panel_->run_button(), panel_->queue_button(), panel_->memory_button(), panel_->copy_button(), panel_->export_button()})
+        w->setEnabled(false);
+    if (on_refreshed) on_refreshed();
+}
+
+void JobTabs::show_checks() {
+    const int tab = tabs_->currentIndex();
+    if (!panel_ || tab == EXPLORE || fetching_) return;
+    checks_wait(false);
+    if (tab == OWN) sync_own_page();
+    for (const char* t : {"grids", "custom"}) sync_sizes(t);
+    const std::vector<jobs::Step>& steps = checked_.steps;
+    dry_ready_[0] = !panel_->running() && !checking() && checked_.clear;
+    dry_ready_[1] = checked_.clear_queue;
     const size_t n = steps.size();
     panel_->command_title()->setText(n <= 1 ? QString("Command") : QString("Commands (%1)").arg(n));
-    panel_->command_view()->setPlainText(!steps.empty() ? qs(jobs::script_text(steps))
-                                         : tab == OWN   ? QString("(choose a snapshot file)")
-                                                        : QString("(choose a simulation)"));
-    panel_->export_button()->setEnabled(!steps.empty());
-    panel_->checks()->clear();
-    if (steps.empty() && std::none_of(problems.begin(), problems.end(), jobs::stops)) problems.emplace_back("hint", "Nothing to run");
-    const bool blocked = std::any_of(problems.begin(), problems.end(), jobs::stops);
-    const bool queue_blocked = std::any_of(problems.begin(), problems.end(), jobs::stops_queue);
-    jobs::Problems lines = problems;
-    memory_levels_.clear();
-    for (const auto& l : memory_lines(job)) lines.push_back(l), memory_levels_.push_back(l.first);
+    if (const QString text = !steps.empty() ? qs(jobs::script_text(steps)) : tab == OWN ? QString("(choose a snapshot file)") : QString("(choose a simulation)");
+        text != panel_->command_view()->toPlainText())
+        panel_->command_view()->setPlainText(text);
+    for (QPushButton* b : {panel_->copy_button(), panel_->export_button()}) b->setEnabled(!steps.empty());
+    const bool blocked = std::any_of(checked_.problems.begin(), checked_.problems.end(), jobs::stops);
+    const bool queue_blocked = std::any_of(checked_.problems.begin(), checked_.problems.end(), jobs::stops_queue);
+    jobs::Problems lines = checked_.problems;
+    lines.insert(lines.end(), checked_.memory.begin(), checked_.memory.end());
+    memory_levels_ = levels(checked_.memory);
     const bool prefix_row = !shared_.at(tab == OWN ? "custom" : "grids").prefix->isHidden();
+    panel_->checks()->clear();
     for (const auto& [level, msg] : lines) {
         const QString text = qs(jobqueue::check_icon(level) + msg);
         auto link = check_link(text);
@@ -1241,154 +1451,15 @@ void JobTabs::refresh() {
     if (std::none_of(lines.begin(), lines.end(), [](auto& l) { return jobs::stops(l) || l.first == "warning"; })) {
         panel_->checks()->add(QString::fromUtf8("✔  Ready to run"), kOkColor);
     }
-    panel_->estimate()->setText(qs(estimate(job, steps)));
+    panel_->estimate()->setText(qs(checked_.estimate));
     panel_->run_button()->setEnabled(!panel_->running() && !blocked && !checking());
     panel_->queue_button()->setEnabled(!queue_blocked);
-    bool checkable_now = false;
-    if (tab == GRIDS) checkable_now = (!spec.snapshots.empty() || each_its_own()) && !spec.sim.empty() && jobs::root_ok(spec.data_root);
-    else if (tab == OWN) checkable_now = custom_checkable();
     panel_->memory_button()->setVisible((tab == GRIDS || tab == OWN) && !(tab == GRIDS && spec.is_stack()));
-    panel_->memory_button()->setEnabled(checkable_now && !panel_->running() && !checking());
+    panel_->memory_button()->setEnabled(checked_.checkable && !panel_->running() && !checking());
     panel_->memory_button()->setToolTip(checking() ? "Running: Stop ends it" : "Predicts each snapshot's memory without running it");
     panel_->stop_button()->setEnabled(panel_->running() || panel_->queue_running() || checking());
-    plan_soon();
+    plan_soon(checked_.to_plan, checked_.room);
     if (on_refreshed) on_refreshed();
-}
-
-std::optional<times::Expected> JobTabs::cpu_time_estimate() {
-    if (shown_job() != GRIDS || spec.is_stack()) return std::nullopt;
-    auto q = jobs::earlier_runs_query(spec, spec.sim, spec.grid, double(jobs::plane_points(spec.slice_plane)));
-    q.gpu = false;
-    q.sliced = !spec.slice_plane.empty();
-    q.run_mode = "";
-    return runlog::time_estimate(runs(), q);
-}
-
-std::string JobTabs::job_kind() const {
-    static const std::map<int, std::string> kKinds = {{DATA, "data"}, {OWN, "custom"}, {PIPELINE, "pipeline"}, {PLOTS, "plots"}};
-    const auto it = kKinds.find(shown_job());
-    return it != kKinds.end() ? it->second : spec.is_stack() ? "stack" : "grids";
-}
-
-std::string JobTabs::job_name() const {
-    std::string name;
-    switch (shown_job()) {
-        case DATA: name = data.sim + "-data"; break;
-        case OWN: name = jobs::detail::name_of(custom.output_root()) + "-" + std::to_string(custom.grid); break;
-        case PIPELINE: name = (pipe.sims.empty() ? "" : pipe.sims[0]) + "-" + std::to_string(pipe.grid); break;
-        case PLOTS: name = plots.sim + "-figures"; break;
-        default: name = spec.sim + "-" + std::to_string(spec.grid);
-    }
-    for (char& c : name)
-        if (ascii::space(c) || c == '"' || c == '\'' || c == '\\' || c == '/') c = '-';
-    return name[0] == '-' ? "lamina" + name : name;
-}
-
-namespace {
-// the time of n snapshots: "≈ 12 min per snapshot, 1.5 h in all"; rough: "~12 min per snapshot, 1.5 h in all, rough"
-std::string time_text(const times::Expected& all, int64_t n) {
-    if (n < 2) return times::about(all, "≈ ");
-    return (all.rough ? "~" : "≈ ") + times::duration(all.seconds / double(n)) + " per snapshot, " + times::duration(all.seconds) +
-           " in all" + (all.rough ? ", rough" : "");
-}
-std::string to_compute_text(const jobs::ToCompute& c) {
-    if (c.asking) return "counting the snapshots to compute…";
-    const int64_t n = int64_t(c.todo.size());
-    if (n == c.total && c.unsure.empty()) return std::to_string(n) + " snapshot" + plural(n);
-    return (c.unsure.empty() ? "" : "at most ") + std::to_string(n) +
-           (n == c.total && !c.unsure.empty() ? "" : " of " + std::to_string(c.total)) + " snapshot" + plural(c.total) + " to compute";
-}
-std::string joined(const std::vector<std::string>& parts) {
-    std::string out;
-    for (const auto& p : parts) out += (out.empty() ? "" : "   ·   ") + p;
-    return out;
-}
-}  // namespace
-
-std::string JobTabs::estimate(int job, const std::vector<jobs::Step>& steps) {
-    if (job == DATA) {
-        if (data.sim.empty() || !jobs::root_ok(data.data_root) || steps.empty()) return "";
-        const auto [raw, merged] = data.download_bytes();
-        std::string free;
-        if (const double b = disk_free_bytes(data.data_root); b > 0)
-            free = "   ·   " + gb::disk(b) + " free";
-        const auto np = jobs::dm_particles(data.sim);
-        std::string size;
-        if (np && *np && raw) size = "   ·   ≈ " + gb::disk(double(raw)) + " to download" + (merged ? ", " + gb::disk(double(merged)) + " merged" : "");
-        else if (np && *np && merged) size = "   ·   ≈ " + gb::disk(double(merged)) + " merged";
-        return std::to_string(steps.size()) + " step" + plural(int64_t(steps.size())) + size + free;
-    }
-    if ((job == GRIDS || job == PIPELINE) && spec.snapshots.empty() && !each_its_own()) return "";
-    if (job == GRIDS && spec.is_stack()) return spec.stack_estimate();
-    if (job == GRIDS) {
-        const auto c = spec.to_compute();
-        std::vector<std::string> parts;
-        if (const std::string d = disk_text(job); !d.empty()) parts.push_back(d);
-        const double points = spec.slice_plane.empty() ? 0 : double(jobs::plane_points(spec.slice_plane));
-        if (points > 0) parts.push_back("hi-res slice " + jobs::plane_shape(spec.slice_plane));
-        const auto t = c.unsure.empty() && !spec.plan_only ? jobs::snapshots_time(spec, runs(), spec.sim, spec.data_root, c.todo, spec.grid, points) : std::nullopt;
-        if (t) parts.push_back(time_text(*t, int64_t(c.todo.size())));
-        parts.push_back(to_compute_text(c));
-        return joined(parts);
-    }
-    if (job == OWN) {
-        std::vector<std::string> parts;
-        if (const std::string d = disk_text(job); !d.empty()) parts.push_back(d);
-        const std::string input = jobs::detail::expanded(custom.input_file);
-        auto q = runlog::query_of(custom.command(), custom.run_mode, custom.mode().gpu);
-        q.sim = input;
-        if (jobs::detail::is_file(input)) q.particles = jobs::particles_in(input);
-        if (q.sliced) q.points = double(jobs::plane_points(custom.sample_points));
-        if (const auto t = custom.grid > 0 ? runlog::time_estimate(runs(), q) : std::nullopt) parts.push_back(times::about(*t, "≈ "));
-        parts.push_back(custom.output_root() + ".*");
-        return joined(parts);
-    }
-    if (job == PIPELINE) {
-        std::vector<std::string> counts, slices;
-        times::Expected all;
-        size_t snapshots = 0;
-        bool known = !pipe.plan_only;                          // (every simulation has a time)
-        const bool several = pipe.sims.size() > 1;
-        for (const auto& sim : pipe.sims) {
-            if (!jobs::detail::is_dir(jobs::sim_dir(sim, pipe.data_root))) continue;
-            const auto c = pipe.to_compute(sim);
-            std::map<int64_t, std::vector<int64_t>> sized;      // (each slice size's snapshots)
-            for (const auto snap : c.todo) sized[plane_size(sim, snap)].push_back(snap);
-            known = known && c.unsure.empty();
-            for (const auto& [nu, snaps] : sized) {
-                const auto t = known ? jobs::snapshots_time(pipe, runs(), sim, pipe.data_root, snaps, pipe.grid, nu ? double(pipe.plane_points(nu)) : 0)
-                                     : std::nullopt;
-                known = t.has_value();
-                if (!t) break;
-                all.seconds += t->seconds, all.rough = all.rough || t->rough, snapshots += snaps.size();
-            }
-            counts.push_back((several ? sim + ": " : "") + to_compute_text(c));
-        }
-        if (pipe.planned()) {
-            for (const auto& sim : pipe.sims) {
-                const auto groups = pipe.adaptive_groups(sim);
-                if (groups.empty()) continue;
-                std::string s = several ? sim + ": " : "";
-                for (size_t i = 0; i < groups.size(); i++) {
-                    std::string ns;
-                    for (size_t k = 0; k < groups[i].second.size(); k++) ns += (k ? " " : "") + n3(groups[i].second[k]);
-                    s += (i ? ", " : "") + ns + " at " + std::to_string(groups[i].first) + "²";
-                }
-                slices.push_back(s);
-            }
-        } else if (pipe.slice) {
-            const int64_t samples = pipe.nu * pipe.planes * pipe.supersample * pipe.supersample;
-            const int64_t nv = samples > 0 ? pipe.plane_points() / samples : 0;            // (a window's follows its shape)
-            slices.push_back("hi-res slice " + std::to_string(pipe.nu) + (nv == pipe.nu ? "²" : " × " + std::to_string(nv)) + " pixels");
-        }
-        std::vector<std::string> parts;                        // (in the order of a Grids job's)
-        if (const std::string d = disk_text(job); !d.empty()) parts.push_back(d);
-        parts.insert(parts.end(), slices.begin(), slices.end());
-        if (known && snapshots) parts.push_back(time_text(all, int64_t(snapshots)));
-        parts.insert(parts.end(), counts.begin(), counts.end());
-        return joined(parts);
-    }
-    return "";
 }
 
 }  // namespace lamina::app

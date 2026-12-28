@@ -192,6 +192,28 @@ void GridPanel::open(bool nested, const std::vector<ex::Square>& zoomed) {
     show(true);
 }
 
+GridPanel::NestedLook GridPanel::nested_look() const {
+    return {nested_ ? rows_now() : parked_, zoom_rel_, zoom_axis_, zoom_layout_->currentData().toString().toStdString(), taken_, map_was_};
+}
+
+void GridPanel::set_nested(const NestedLook& l) {
+    zoom_rel_ = l.squares, zoom_axis_ = l.axis, taken_ = l.taken, map_was_ = l.map;
+    gz_note_.clear();
+    const bool hold = hold_;
+    hold_ = true;
+    if (const int i = zoom_layout_->findData(QString::fromStdString(l.layout)); i >= 0) zoom_layout_->setCurrentIndex(i);
+    if (nested_) {
+        for (int i = 0; i < table_->rowCount(); i++) set_row(i, nullptr);
+        kept_ = l.rows;
+        sync_rows();
+    } else {
+        parked_ = l.rows;
+    }
+    hold_ = hold;
+    update_merge();
+    if (shown_ && nested_) show(true);
+}
+
 void GridPanel::zoom_take(const std::vector<ex::Square>& zoomed) {
     const auto same = [&] {
         if (zoomed.size() != taken_.size()) return false;
@@ -498,23 +520,26 @@ void GridPanel::gz_attach(GridRequest& q) {
                 p->evaluated = hit->plane;
                 continue;
             }
-            std::shared_ptr<const ex::VectorField> vectors;
             const auto along = [&](int a) { return std::string(1, "xyz"[s.region.rest[size_t(a)]]); };
-            auto plane = zoom_field_plane(s, p->field, p->vectors ? along(0) : p->component);
-            if (const auto second = plane && p->vectors ? zoom_field_plane(s, p->field, along(1)) : std::nullopt) {
-                const auto rho = ex::mass_weighted(*p->out, p->field) ? zoom_field_plane(s, "density", "") : std::nullopt;
-                vectors = std::make_shared<const ex::VectorField>(ex::vector_field(*plane, *second, rho ? &*rho : nullptr));
-                *plane = vectors->speed();
-            }
-            if (plane) {
+            const std::string first = p->vectors ? along(0) : p->component, second = p->vectors ? along(1) : std::string();
+            if (s.fields && ex::zoom_has_plane(*s.fields, p->field, first)) {
                 const ex::OutputSet& o = *s.out;
                 const auto lo = o.lo(), len = o.length();
                 const auto& r = s.region;
                 auto frac = [&](double v, int a) { return (v - lo[size_t(a)]) / len[size_t(a)]; };
                 auto ev = std::make_shared<GridEvaluated>();
-                ev->n0 = plane->n0, ev->n1 = plane->n1;
-                ev->plane = std::move(plane->v);
-                ev->vectors = std::move(vectors);
+                const auto cells = s.fields->shape;
+                ev->n0 = cells[size_t(s.fields->dim == 2 ? 0 : r.rest[0])], ev->n1 = cells[size_t(s.fields->dim == 2 ? 1 : r.rest[1])];
+                ev->take = [shot = hit->shot, field = p->field, first, second, weighted = p->vectors && ex::mass_weighted(*p->out, p->field)](
+                               const GridEvaluated& to) {
+                    auto plane = zoom_field_plane(*shot, field, first);
+                    if (const auto other = second.empty() ? std::nullopt : zoom_field_plane(*shot, field, second)) {
+                        const auto rho = weighted ? zoom_field_plane(*shot, "density", "") : std::nullopt;
+                        to.vectors = std::make_shared<const ex::VectorField>(ex::vector_field(*plane, *other, rho ? &*rho : nullptr));
+                        *plane = to.vectors->speed();
+                    }
+                    to.plane = std::move(plane->v);
+                };
                 ev->ext = {r.a0[0], r.a0[1], r.a1[0], r.a1[1]};
                 ev->region = {frac(r.a0[0], r.rest[0]), frac(r.a0[1], r.rest[0]), frac(r.a1[0], r.rest[1]),
                               frac(r.a1[1], r.rest[1])};
@@ -564,14 +589,18 @@ double GridPanel::zoom_held() const {
 
 double GridPanel::zoom_let_go(double bytes) {
     double freed = 0;
+    std::vector<std::shared_ptr<const ex::ZoomFields>> gone;
     for (auto it = gz_store_.begin(); it != gz_store_.end() && freed < bytes;) {
         if (gz_shown(*it->second)) {
             ++it;
             continue;
         }
         freed += it->second->bytes;
+        gone.push_back(it->second->shot->fields);
         it = gz_store_.erase(it);
     }
+    // (GB of values: given back on a thread, 0.3 s here)
+    if (freed > 64e6) std::thread([g = std::move(gone)]() mutable { g.clear(); }).detach();
     return freed;
 }
 
@@ -600,18 +629,26 @@ void GridPanel::gz_next() {
         if (j.kind == "exact" && zoom->running()) break;           // after it (zoom_next)
         if (j.kind == "point" && !server->running_for(j.out.get())) {
             QPointer<GridPanel> self(this);
+            const auto not_loaded = [self, o = j.out] {
+                if (!self || !std::exchange(self->gz_load_wait_, false)) return;
+                auto& queue = self->gz_queue_;
+                queue.erase(std::remove_if(queue.begin(), queue.end(), [](const GzJob& x) { return x.kind == "point"; }), queue.end());
+                const std::string b = self->server->remedy(*o).button;
+                const std::string todo = b == ex::kTessLoadText ? "load" : b == ex::kTessBuildText ? "build" : "";
+                self->gz_note_ = "Point values need the tessellation" + (todo.empty() ? "" : ": " + todo + " it first");
+                self->server->open_group();
+            };
+            const auto again = [self] {
+                if (!self) return;
+                self->gz_next();
+                self->gz_again();
+            };
             gz_load_wait_ = true;
-            if (server->load_then(j.out, [self] {
-                    if (!self || !std::exchange(self->gz_load_wait_, false)) return;
-                    self->gz_next();
-                    self->gz_again();
-                }))
+            if (server->load_then(j.out, [self, again] {
+                    if (self && std::exchange(self->gz_load_wait_, false)) again();
+                }, [not_loaded, again] { not_loaded(), again(); }, true))
                 break;                           // (loaded first; its failure or end: zoom_load_ended)
-            gz_load_wait_ = false;
-            gz_queue_.erase(std::remove_if(gz_queue_.begin(), gz_queue_.end(), [](const GzJob& x) { return x.kind == "point"; }), gz_queue_.end());
-            const std::string todo = server->why_not(*j.out).empty() ? server->to_do(*j.out) : "";
-            gz_note_ = "Point values need the tessellation" + (todo.empty() ? "" : ": " + todo + " it first");
-            server->open_group();
+            not_loaded();
             continue;
         }
         gz_queue_.erase(gz_queue_.begin());
@@ -664,49 +701,71 @@ bool GridPanel::gz_start_point(const GzJob& j) {
     return true;
 }
 
+// an exact square: its plan first, off the window's thread (gz_planned then)
 bool GridPanel::gz_start_exact(const GzJob& j) {
+    gz_running_ = GzRun{j, clk::now(), std::nullopt, std::nullopt, std::nullopt, true};
+    gz_join();
+    gz_exact_ = std::make_shared<ex::ExactRun>();
+    gz_thread_ = std::thread([this, j, options = server->plan_finder(j.out), agreed = gz_agreed_.count(j.key) > 0, run = gz_exact_] {
+        const auto question = [&] { return !agreed && !run->cancel; };
+        const auto a = std::make_shared<ExactAsk>(ask_exact(*j.out, j.region(), options, {}, question, false));
+        QMetaObject::invokeMethod(this, [this, key = j.key, a] {
+            if (gz_running_ && gz_running_->job.key == key) gz_planned(std::move(*a));
+        }, Qt::QueuedConnection);
+    });
+    return true;
+}
+
+void GridPanel::gz_planned(ExactAsk a) {
+    if (gz_exact_->cancel) {
+        gz_failed("exact", ex::kCancelled);
+        return;
+    }
+    const GzJob j = gz_running_->job;
+    gz_running_.reset();
+    gz_join();
     const auto o = j.out;
     const ex::ZoomRegion zr = j.region();
-    ex::PlanOptions po = server->plan_options(*o);
-    po.make_dir = false;                         // first the plan alone (the question before a long one)
-    ex::ExactPlan plan;
-    try {
-        plan = ex::exact_zoom_plan(*o, zr, po);
-    } catch (const std::exception& e) {
-        plan.note = e.what();
-    }
+    if (a.missed) a = ask_exact(*o, zr, server->plan_finder(o), {}, [&] { return !gz_agreed_.count(j.key); }, true);
+    const ex::ExactPlan& plan = a.plan;
+    const auto not_run = [this](const std::string& why) {
+        gz_note_ = why;
+        gz_next();
+        gz_again();
+    };
     if (plan.cmd.empty()) {
-        gz_note_ = "⚠ " + plan.note;
         if (plan.note == server->why_not(*o)) server->open_group();
-        return false;
+        not_run("⚠ " + plan.note);
+        return;
     }
     std::vector<GzJob> same{j};
     for (const auto& q : gz_queue_)
         if (q.kind == "exact" && q.out->root == o->root) same.push_back(q);
     QWidget* owner = qobject_cast<QWidget*>(parent());
-    const auto est = ex::exact_zoom_estimate(plan);
+    const auto& est = a.estimate;
     const ex::Takes takes = est ? ex::exact_zoom_takes(*est, int(same.size())) : ex::Takes();
     gz_asking_ = true;                           // (events go on under the question)
     const bool go = gz_agreed_.count(j.key) ||   // (asked once for all its squares)
-                    start_ok(owner, kZoomExactText, takes, takes.is_long(), [&] { return ex::exact_zoom_memory_gb(plan); });
+                    start_ok(owner, kZoomExactText, takes, takes.is_long(), [&] { return a.memory_gb; });
     gz_asking_ = false;
     if (!go) {
         gz_queue_.erase(std::remove_if(gz_queue_.begin(), gz_queue_.end(), [&](const GzJob& q) { return q.kind == "exact" && q.out->root == o->root; }),
                         gz_queue_.end());
-        gz_note_ = "Not started";
-        return false;
+        not_run("Not started");
+        return;
     }
     for (const auto& s : same) gz_agreed_.insert(s.key);
+    // (its folder made with the run; where the window's thread had to look, it plans that too)
+    ex::PlanOptions po = a.options;
     po.make_dir = true;
-    try {
-        plan = ex::exact_zoom_plan(*o, zr, po);
-    } catch (const std::exception& e) {
-        plan.cmd.clear();
-        plan.note = e.what();
-    }
-    if (plan.cmd.empty()) {
-        gz_note_ = "⚠ " + plan.note;
-        return false;
+    std::optional<ex::ExactPlan> whole;
+    if (a.missed) {
+        try {
+            whole = ex::exact_zoom_plan(*o, zr, po);
+        } catch (const std::exception& e) {
+            not_run(std::string("⚠ ") + e.what());
+            return;
+        }
     }
     auto shot = std::make_shared<ZoomShot>();
     shot->out = o;
@@ -722,9 +781,17 @@ bool GridPanel::gz_start_exact(const GzJob& j) {
     gz_exact_ = std::make_shared<ex::ExactRun>();
     auto run = gz_exact_;
     const std::string key = j.key, place = j.place;
-    gz_thread_ = std::thread([this, plan, run, shot, key, place] {
+    gz_thread_ = std::thread([this, whole, zr, po, run, shot, key, place] {
         std::string why;
+        ex::ExactPlan plan;
         try {
+            if (whole) {
+                plan = *whole;
+            } else {
+                const RememberedOnly known;
+                plan = ex::exact_zoom_plan(*shot->out, zr, po);
+            }
+            if (plan.cmd.empty()) throw std::runtime_error(plan.note);
             ex::run_exact(plan, *run, [this](const ex::ExactStep& s) {
                 QMetaObject::invokeMethod(this, [this, s] { gz_progress(s); }, Qt::QueuedConnection);
             });
@@ -733,7 +800,7 @@ bool GridPanel::gz_start_exact(const GzJob& j) {
             why = e.what();
         }
         std::error_code ec;
-        fs::remove_all(plan.out_dir, ec);
+        if (!plan.out_dir.empty()) fs::remove_all(plan.out_dir, ec);
         if (why.empty()) {
             auto kept = std::make_shared<GzKept>();
             kept->bytes = shot_bytes(*shot);
@@ -745,7 +812,8 @@ bool GridPanel::gz_start_exact(const GzJob& j) {
             }, Qt::QueuedConnection);
         }
     });
-    return true;
+    gz_tick_->start();
+    gz_say();
 }
 
 void GridPanel::gz_done(const std::string& key, std::shared_ptr<GzKept> kept) {

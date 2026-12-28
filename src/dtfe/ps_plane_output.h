@@ -63,6 +63,9 @@ struct PlaneSums
     // the orientations seen (bit 0 positive, 1 folded: '--ps-caustics')
     double *grad = nullptr, *dW = nullptr, *dM = nullptr, *dS = nullptr;
     uint32_t *caus = nullptr;
+    // the Delaunay sweep's from the cells' faces, as they are: the mean flow's gradient (9) in place of 'grad'; the streams' own (9), or
+    // its trace alone; the mass flux's divergence
+    double *mean = nullptr, *streams = nullptr, *trace = nullptr, *flux = nullptr;
     double cellVol = 1.;
 };
 
@@ -76,13 +79,23 @@ public:
     // whose planes: the lattice elements' averages; the Delaunay tetrahedra's, with the diagnostics that their deposit writes (the hidden
     // streams, the caustic strata); the values at the cell centres ('--point-values'), in the plain fields' files
     enum Kind { ELEMENTS, DELAUNAY, CENTRES };
-    // bytes of a cell of its grids, or of the plane that each thread has of them ('toFiles'): size() below
+    // bytes of a cell of its grids, or of what each thread has of them at a time ('toFiles'): size() below
     static double bytes(User_options const &u, Field const &f, Kind const kind, bool const toFiles)
     {
         bool const grad = f.velocity_gradient || f.velocity_divergence || f.velocity_shear || f.velocity_vorticity;
+        unsigned const t = kind == DELAUNAY ? twins( u, f ) : 0u;
         return sizeof( Real ) * ( 2. + 3. * f.velocity + 9. * grad + 6. * f.velocity_dispersion + 1. * u.psCaustics
-                                  + 1. * ( kind == DELAUNAY && !u.psNoDiagnostics ) + ( toFiles ? 1. * f.velocity_dispersion : 0. ) )
+                                  + 1. * ( kind == DELAUNAY && !u.psNoDiagnostics ) + ( toFiles ? 1. * f.velocity_dispersion : 0. )
+                                  + 9. * ( ( t & 1u ) != 0 ) + 5. * ( ( t & 2u ) != 0 ) + 3. * ( ( t & 4u ) != 0 ) + 1. * ( ( t & 8u ) != 0 )
+                                  + 1. * ( kind == DELAUNAY && grad && !u.psNoMassFlux ) )
                + ( toFiles ? derivedBytes( f ) : 0. );
+    }
+    // the averages of the streams' own gradients that a run with these fields writes: bits 0 to 3, the gradient, shear, vorticity
+    // and divergence (writeOutputData; User_options::psStreamsTwins has the first three)
+    static unsigned twins(User_options const &u, Field const &f)
+    {
+        if ( u.psNoStreamAverage || !( f.velocity_gradient || f.velocity_divergence || f.velocity_shear || f.velocity_vorticity ) ) return 0u;
+        return ( ( f.velocity_gradient ? 1u : 0u ) | ( f.velocity_shear ? 2u : 0u ) | ( f.velocity_vorticity ? 4u : 0u ) | 8u ) & u.psStreamTwinsAllowed;
     }
     // ... and of those made from the gradient: of grids in memory at the end, when the sums are gone
     static double derivedBytes(Field const &f) { return sizeof( Real ) * ( 1. * f.velocity_divergence + 5. * f.velocity_shear + 3. * f.velocity_vorticity ); }
@@ -90,10 +103,11 @@ public:
     PlaneOutput(User_options const &options, Field const &fields, Kind const kind, Quantities &grids, bool const toFiles, size_t const planes,
                 size_t const cells, int const threads)
         : u( options ), a( fields ), all( grids ), direct( toFiles ), counted( fields.density || kind != ELEMENTS ), nCells( cells ), mass( planes, 0. ), own( toFiles ? size_t( std::max( 1, threads ) ) : 0 ),
-          hidden( kind == DELAUNAY && !options.psNoDiagnostics ), told( planes )
+          hidden( kind == DELAUNAY && !options.psNoDiagnostics ), own4( kind == DELAUNAY ? twins( options, fields ) : 0u ), told( planes )
     {
         bool const plain = kind == CENTRES;
         gradient = a.velocity_gradient || a.selectedVelocityDerivatives();
+        massFlux = kind == DELAUNAY && gradient && !u.psNoMassFlux;
         if ( !direct ) { size( all, planes * cells ); return; }
         for (Own &o : own) size( o.q, 0 );
         files.plane = cells;
@@ -112,29 +126,39 @@ public:
         vort = file( a.velocity_vorticity, "velVort", "velocity vorticity", noVortComp );
         trace = file( a.velocity_dispersion, "velDisp", "velocity dispersion (trace sigma^2)", 1 );
         tensor = file( a.velocity_dispersion, "velDispTensor", "velocity dispersion tensor", noDispComp );
-        auto const one = [&](bool const wanted, char const *const name, char const *const what)
+        auto const one = [&](bool const wanted, char const *const name, char const *const what, size_t const values = 1)
         {
-            if ( wanted ) files.add( u.outputFilename + name, what, sizeof( Real ) );
+            if ( wanted ) files.add( u.outputFilename + name, what, values * sizeof( Real ) );
             return wanted ? long( files.file.size() ) - 1 : -1l;
         };
         streams = one( counted, plain ? ".streams" : ".a_streams", plain ? "stream count" : "averaged stream count" );
         missed = one( hidden, ".a_hidden_streams", "averaged-grid hidden-stream flags" );
+        ownDiv = one( ( own4 & 8u ) != 0, ".a_velDivStreams", "stream-averaged velocity divergence (--face-gradient: the streams' own; the mean flow's is '.a_velDiv')" );
+        ownGrad = one( ( own4 & 1u ) != 0, ".a_velGradStreams", "stream-averaged velocity gradient (--face-gradient: the streams' own; the mean flow's is '.a_velGrad')", noGradComp );
+        ownShear = one( ( own4 & 2u ) != 0, ".a_velShearStreams", "stream-averaged velocity shear (--face-gradient: the streams' own; the mean flow's is '.a_velShear')", noShearComp );
+        ownVort = one( ( own4 & 4u ) != 0, ".a_velVortStreams", "stream-averaged velocity vorticity (--face-gradient: the streams' own; the mean flow's is '.a_velVort')", noVortComp );
+        fluxDiv = one( massFlux, ".a_massFluxDiv", "mass flux divergence div(sum rho_s v_s) (--face-gradient; rho/rho_bar x velocity / length)" );
         strata = one( u.psCaustics && kind == DELAUNAY, ".causticClass", "caustic stratification mask" );
         fold = one( u.psCaustics && !u.psNoDiagnostics, ".caustic", "fold-caustic cell flag" );
         if ( !files.open() ) throwError( "The output files '", u.outputFilename, ".*' could not be opened for writing: ", std::strerror( errno ), "." );
     }
 
-    // plane p of the window, its sums from cell c0 on; by thread 'thread'
-    void plane(size_t const p, PlaneSums const &S, size_t const c0, int const thread)
+    // the coarse and the fast-read copies with them ('--coarse-copies', '--fast-read-copies'), in 'room' bytes
+    void copy(double const room) { if ( direct ) files.copy( u, int( own.size() ), room ); }
+
+    // plane p of the window, or of it the 'some' cells from cell 'first' on, their sums from cell c0 on; by thread 'thread' (a plane's
+    // parts one after the other)
+    void plane(size_t const p, PlaneSums const &S, size_t const c0, int const thread, size_t const first = 0, size_t const some = 0)
     {
+        size_t const nPart = some ? some : nCells;
         Own *const mine = direct ? &own[size_t( thread )] : nullptr;
         Quantities &q = direct ? mine->q : all;
-        size_t const at = direct ? 0 : p * nCells;
-        if ( direct && mine->q.density.size() < nCells ) size( mine->q, nCells );
+        size_t const at = direct ? 0 : p * nCells + first;
+        if ( direct && mine->q.density.size() < nPart ) size( mine->q, nPart );
         bool const velocity = a.velocity, dispersion = a.velocity_dispersion;
         double total = 0.;
         Told &t = told[p];
-        for (size_t i = 0; i < nCells; ++i)
+        for (size_t i = 0; i < nPart; ++i)
         {
             size_t const c = c0 + i, g = at + i;
             double const vol = S.sum[2*c+1];
@@ -150,8 +174,21 @@ public:
             if ( velocity )
                 for (int j = 0; j < 3; ++j) q.velocity[g][j] = vol > 0. ? Real( S.mv[3*c + j] / vol ) : Real( 0. );
             // the gradient volume-weighted, as the velocity ([j*3 + i] = d v_j / d x_i)
-            if ( gradient )
+            if ( S.mean )
+                for (int k = 0; k < 9; ++k) q.velocity_gradient[g][k] = Real( S.mean[9*c + k] );
+            else if ( gradient )
                 for (int k = 0; k < 9; ++k) q.velocity_gradient[g][k] = vol > 0. ? Real( S.grad[9*c + k] / vol ) : Real( 0. );
+            if ( own4 & 7u )
+            {   // (the derivations of web_fields.cc, as Quantities::psStreamsTwinsCell has them)
+                Pvector<Real,noGradComp> e;
+                for (int k = 0; k < 9; ++k) e[k] = Real( S.streams[9*c + k] );
+                if ( own4 & 1u ) q.velocity_gradient_streams[g] = e;
+                if ( own4 & 2u ) q.velocity_shear_streams[g] = velocityShear( e );
+                if ( own4 & 4u ) q.velocity_vorticity_streams[g] = velocityVorticity( e );
+                if ( own4 & 8u ) q.velocity_divergence_streams[g] = velocityDivergence( e );
+            }
+            else if ( own4 ) q.velocity_divergence_streams[g] = Real( S.trace[c] );
+            if ( massFlux ) q.mass_flux_divergence[g] = Real( S.flux[c] );
             // the dispersion about the mass-weighted mean, as the Delaunay path's: <v v^T>_m - mu mu^T, the diagonal >= 0
             if ( dispersion )
             {
@@ -169,30 +206,30 @@ public:
             }
             if ( u.psCaustics ) { q.caustic_bits[g] = Real( S.caus[c] ); t.bits |= S.caus[c]; }
         }
-        mass[p] = total;
+        mass[p] = first ? mass[p] + total : total;
         if ( !direct ) return;
         // the files
-        auto const put = [&](long const file, void const *const data) { if ( file >= 0 ) files.write( size_t( file ), p, 0, nCells, data ); };
+        auto const put = [&](long const file, void const *const data) { if ( file >= 0 ) files.write( size_t( file ), p, first, nPart, data ); };
         put( den, q.density.data() ); put( streams, q.stream_count.data() ); put( vel, q.velocity.data() ); put( grad, q.velocity_gradient.data() );
         if ( div >= 0 )
         {
-            for (size_t i = 0; i < nCells; ++i) q.velocity_divergence[i] = velocityDivergence( q.velocity_gradient[i] );
+            for (size_t i = 0; i < nPart; ++i) q.velocity_divergence[i] = velocityDivergence( q.velocity_gradient[i] );
             put( div, q.velocity_divergence.data() );
         }
         if ( shear >= 0 )
         {
-            for (size_t i = 0; i < nCells; ++i) q.velocity_shear[i] = velocityShear( q.velocity_gradient[i] );
+            for (size_t i = 0; i < nPart; ++i) q.velocity_shear[i] = velocityShear( q.velocity_gradient[i] );
             put( shear, q.velocity_shear.data() );
         }
         if ( vort >= 0 )
         {
-            for (size_t i = 0; i < nCells; ++i) q.velocity_vorticity[i] = velocityVorticity( q.velocity_gradient[i] );
+            for (size_t i = 0; i < nPart; ++i) q.velocity_vorticity[i] = velocityVorticity( q.velocity_gradient[i] );
             put( vort, q.velocity_vorticity.data() );
         }
         if ( dispersion )
         {
-            mine->trace.resize( nCells );
-            for (size_t i = 0; i < nCells; ++i)
+            mine->trace.resize( nPart );
+            for (size_t i = 0; i < nPart; ++i)
             {
                 Pvector<Real,noDispComp> const &t = q.velocity_dispersion[i];
                 Real sum = Real( 0. );
@@ -202,10 +239,14 @@ public:
             put( trace, mine->trace.data() );
             put( tensor, q.velocity_dispersion.data() );
         }
-        put( missed, q.hidden_streams.data() ); put( strata, q.caustic_bits.data() );
+        put( missed, q.hidden_streams.data() );
+        put( ownDiv, q.velocity_divergence_streams.data() ); put( ownGrad, q.velocity_gradient_streams.data() );
+        put( ownShear, q.velocity_shear_streams.data() ); put( ownVort, q.velocity_vorticity_streams.data() );
+        put( fluxDiv, q.mass_flux_divergence.data() );
+        put( strata, q.caustic_bits.data() );
         if ( fold >= 0 )
         {
-            for (size_t i = 0; i < nCells; ++i) q.caustic_bits[i] = ( int( q.caustic_bits[i] ) & 3 ) == 3 ? Real( 1. ) : Real( 0. );
+            for (size_t i = 0; i < nPart; ++i) q.caustic_bits[i] = ( int( q.caustic_bits[i] ) & 3 ) == 3 ? Real( 1. ) : Real( 0. );
             put( fold, q.caustic_bits.data() );
         }
     }
@@ -252,8 +293,11 @@ private:
     std::vector<double> mass;                 // the density summed over each plane
     std::vector<Own> own;
     bool const hidden;
+    unsigned const own4;                      // twins()
+    bool massFlux = false;
     std::vector<Told> told;                   // plane by plane
     OutputPlanes files;
+    long ownDiv = -1, ownGrad = -1, ownShear = -1, ownVort = -1, fluxDiv = -1;
     long missed = -1, strata = -1, den = -1, vel = -1, grad = -1, div = -1, shear = -1, vort = -1, trace = -1, tensor = -1, streams = -1, fold = -1;
 
     void size(Quantities &q, size_t const n) const
@@ -265,6 +309,11 @@ private:
         if ( a.velocity_dispersion ) q.velocity_dispersion.assign( n, Pvector<Real,noDispComp>::zero() );
         if ( u.psCaustics ) q.caustic_bits.assign( n, Real(0.) );
         if ( hidden ) q.hidden_streams.assign( n, Real(0.) );
+        if ( own4 & 1u ) q.velocity_gradient_streams.assign( n, Pvector<Real,noGradComp>::zero() );
+        if ( own4 & 2u ) q.velocity_shear_streams.assign( n, Pvector<Real,noShearComp>::zero() );
+        if ( own4 & 4u ) q.velocity_vorticity_streams.assign( n, Pvector<Real,noVortComp>::zero() );
+        if ( own4 & 8u ) q.velocity_divergence_streams.assign( n, Real(0.) );
+        if ( massFlux ) q.mass_flux_divergence.assign( n, Real(0.) );
         if ( !direct ) return;                // (web_fields.cc makes these)
         if ( a.velocity_divergence ) q.velocity_divergence.assign( n, Real(0.) );
         if ( a.velocity_shear ) q.velocity_shear.assign( n, Pvector<Real,noShearComp>::zero() );

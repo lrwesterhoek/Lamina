@@ -560,6 +560,8 @@ interlacing.deps              = interlacing.cc interlacing.h define.h
 random.deps                   = random.cc define.h user_options.h
 # the derived velocity fields (divergence, shear, vorticity)
 web_fields.deps               = web_fields.cc web_fields.h define.h user_options.h quantities.h message.h fftw_plans64.h
+# the coarse and the fast-read copies made with the grids (it includes the sums of 'lamina coarse')
+grid_copies.deps              = grid_copies.cc grid_copies.h field_table.h env_knobs.h output_staging.h analysis/copy_kernels.cc analysis/copy_kernels.h
 # the auto-tuner's model (auto_tune.h is its interface: an edit of the model rebuilds this object only)
 auto_tune.deps                = auto_tune.cc $(AUTO_TUNE_PARTS) auto_tune.h user_options.h define.h
 # --scratch-dir out-of-core backing replaces the global operator new/delete, so it goes into the programs only;
@@ -569,19 +571,19 @@ scratch_alloc_stub.deps       = scratch_alloc_stub.cc scratch_alloc.h
 unaveraged_interpolation.deps = CGAL_triangulation/unaveraged_interpolation.cc $(TRIANG_HEADERS)
 averaged_interpolation_1.deps = CGAL_triangulation/averaged_interpolation_1.cc CGAL_triangulation/gpu_host.h $(TRIANG_HEADERS)
 averaged_interpolation_2.deps = CGAL_triangulation/averaged_interpolation_2.cc $(TRIANG_HEADERS)
-ps_interpolation.deps         = CGAL_triangulation/ps_interpolation.cc $(PS_INTERP_PARTS) CGAL_triangulation/gpu_host.h CGAL_triangulation/mesh_deposit.h CGAL_triangulation/flat_delaunay.h CGAL_triangulation/ps_flat_partition.h $(TRIANG_HEADERS)
+ps_interpolation.deps         = CGAL_triangulation/ps_interpolation.cc $(PS_INTERP_PARTS) CGAL_triangulation/gpu_host.h CGAL_triangulation/mesh_deposit.h CGAL_triangulation/flat_delaunay.h CGAL_triangulation/flat_vectors.h CGAL_triangulation/ps_flat_partition.h $(TRIANG_HEADERS)
 # the shared-face deposit (its driver and kernel: no CGAL)
-mesh_deposit.deps             = CGAL_triangulation/mesh_deposit.cc CGAL_triangulation/mesh_deposit.h CGAL_triangulation/mesh_faces.h thread_count.h
+mesh_deposit.deps             = CGAL_triangulation/mesh_deposit.cc CGAL_triangulation/mesh_deposit.h CGAL_triangulation/mesh_batch.h CGAL_triangulation/mesh_faces.h thread_count.h
 # ... and a lattice's
-lattice_faces.deps            = CGAL_triangulation/lattice_faces.cc CGAL_triangulation/lattice_faces.h CGAL_triangulation/mesh_faces.h
+lattice_faces.deps            = CGAL_triangulation/lattice_faces.cc CGAL_triangulation/lattice_faces.h CGAL_triangulation/mesh_batch.h CGAL_triangulation/mesh_faces.h
 # the values at the cell centres
 point_raster.deps             = CGAL_triangulation/point_raster.cc CGAL_triangulation/point_raster.h CGAL_triangulation/lattice_faces.h CGAL_triangulation/mesh_deposit.h
 # the annihilation signal's sums over pairs of streams (no CGAL)
 pair_sums.deps                = CGAL_triangulation/pair_sums.cc CGAL_triangulation/pair_sums.h CGAL_triangulation/exact_proj.h
 # standard DTFE in one sweep
 std_sweep.deps                = CGAL_triangulation/std_sweep.cc CGAL_triangulation/std_sweep.h CGAL_triangulation/mesh_deposit.h CGAL_triangulation/flat_delaunay.h gb_units.h thread_count.h
-# the flat Delaunay tessellation, and CGAL's exact predicates for it
-flat_delaunay.deps            = CGAL_triangulation/flat_delaunay.cc CGAL_triangulation/flat_delaunay.h
+# the flat Delaunay tessellation, and its exact predicates
+flat_delaunay.deps            = CGAL_triangulation/flat_delaunay.cc CGAL_triangulation/flat_delaunay.h CGAL_triangulation/flat_vectors.h
 flat_predicates.deps          = CGAL_triangulation/flat_predicates.cc CGAL_triangulation/flat_delaunay.h
 ps_point_eval.deps            = CGAL_triangulation/ps_point_eval.cc CGAL_triangulation/ps_point_eval_detail.h CGAL_triangulation/ps_point_flat.h $(TRIANG_HEADERS)
 ps_serve.deps                 = CGAL_triangulation/ps_serve.cc CGAL_triangulation/ps_point_eval_detail.h CGAL_triangulation/ps_point_flat.h $(TRIANG_HEADERS)
@@ -590,7 +592,7 @@ ps_mean_streams.deps          = CGAL_triangulation/ps_mean_streams.cc $(TRIANG_H
 smooth_sheet.deps             = smooth_sheet.cc smooth_sheet.h env_knobs.h analysis/batch_fft.cc analysis/batch_fft.h
 
 # The objects in link order (the order fixes the binaries' layout). build_info, kdtree2 and r3d have rules of their own.
-CC_STEMS     = user_options quantities NGP_interpolation CIC_interpolation TSC_interpolation PCS_interpolation SPH_interpolation interlacing random web_fields
+CC_STEMS     = user_options quantities NGP_interpolation CIC_interpolation TSC_interpolation PCS_interpolation SPH_interpolation interlacing random web_fields grid_copies
 TRIANG_STEMS = unaveraged_interpolation averaged_interpolation_1 averaged_interpolation_2 ps_interpolation mesh_deposit lattice_faces point_raster flat_delaunay flat_predicates std_sweep pair_sums ps_point_eval ps_serve ps_mean_streams smooth_sheet
 PROGRAM_HEAD = DTFE triangulation main kdtree2 r3d
 PROGRAM_TAIL = $(CC_STEMS) scratch_alloc auto_tune input_output $(TRIANG_STEMS)
@@ -616,6 +618,10 @@ FAST_FLOAT = -ffp-contract=fast -fno-rounding-math -fno-math-errno
 FAST_FLOAT += $(if $(filter windows,$(PLATFORM)),-mno-avx)
 $(foreach n,mesh_deposit lattice_faces point_raster flat_delaunay std_sweep pair_sums smooth_sheet,$(OBJ_DIR)/$(n)$(OBJ_EXT) $(OBJ_DIR)/$(n)_l$(OBJ_EXT)): COMPILE_FLAGS += $(FAST_FLOAT)
 $(foreach n,mesh_deposit lattice_faces point_raster flat_delaunay std_sweep pair_sums smooth_sheet,$(OBJ_DIR_PS)/$(n)$(OBJ_EXT)): COMPILE_FLAGS_PS += $(FAST_FLOAT)
+
+# the copies' sums as lamina's own (LAMINA_FLAGS): the same bytes
+$(OBJ_DIR)/grid_copies$(OBJ_EXT) $(OBJ_DIR)/grid_copies_l$(OBJ_EXT): COMPILE_FLAGS += -ffp-contract=off
+$(OBJ_DIR_PS)/grid_copies$(OBJ_EXT): COMPILE_FLAGS_PS += -ffp-contract=off
 
 # c-blosc (BLOSC, above): its flag for the snapshot reader only; the stamp, named by the mode, rebuilds it on a toggle
 $(OBJ_DIR)/input_output$(OBJ_EXT) $(OBJ_DIR)/input_output_l$(OBJ_EXT) $(OBJ_DIR_PS)/input_output$(OBJ_EXT): DTFE_INC += $(BLOSC_FLAGS)
@@ -695,7 +701,7 @@ library-build: set_directories set_directories_2 copy_headers $(LIBRARY_OBJS) $(
 # C++20, separate from the DTFE objects. -ffp-contract=off with every compiler: the smoothing and the sums keep
 # numpy/scipy's own rounding, so 'lamina voids --python' rebuilds the Python pipeline's catalogues.
 LAMINA_OBJ_DIR = ./o_lamina
-LAMINA_NAMES = lamina_main run_times voids extrema spectral smooth3d spectrum3d catalogue_io grid_input json_impl util fieldset pointstack tool_coarse bricks tool_bricks disk_plan run_plan manifest tool_manifest tool_field_table tool_columns tool_plane h5util tool_merge tool_demo tool_meanfield tool_meanfield_write tool_compare tool_stack query_client proc npstats void_stats void_source table_io tool_profiles tool_environment theory tool_population tool_shapes tool_fieldstats tool_skeleton tool_pointmaps tool_redshifts figstats tool_convergence tool_fate watershed tool_basins tool_voidtree tool_fields tool_correlation tool_phivoids tool_veldiv tool_spectrum tool_shear sublink groupcat tool_track tool_halos halocat tool_voidhalos halo_env halo_branches splashback tool_haloassembly tool_phasehalos tool_tidaltorque tool_satellites tool_slices tool_export tool_run runlog machine jobs jobs_up_to_date jobs_pipeline jobs_custom jobs_data jobs_plot tool_runs tool_runs_grids tool_job critical tool_critical jobrun jobqueue sim_jobs launcher_text jobs_find jobs_setup run_layout explore_data explore_view explore_slice explore_voids explore_contours explore_flow explore_zoom explore_server explore_hires explore_nested view3d volume3d caustic_skeleton tool_skeleton_mesh scene3d presets3d tool_view3d tess_cache tool_explore tool_twin tool_box_set box_set_pairs set_model expansion twin_pm pm_force batch_fft derived_cube line_sums half_smooth block_reader particle_rows fof tool_antihalos tool_streams tool_stream_velocities nearest_grid tool_foldclass void_shares sheet_count tool_multistream quijote tool_quijote treepm treepm_gpu treepm_gpu_tree treepm_run zoom_ics halo_so point_env tool_zoom nexus_scales nexus tool_nexus tng_columns tool_tngfields $(LAMINA_SWEEP)
+LAMINA_NAMES = lamina_main run_times voids extrema spectral smooth3d spectrum3d catalogue_io grid_input json_impl util fieldset pointstack tool_coarse copy_kernels bricks tool_bricks disk_plan run_plan manifest tool_manifest tool_field_table tool_columns tool_plane h5util tool_merge tool_demo tool_meanfield tool_meanfield_write tool_compare tool_stack query_client proc npstats void_stats void_source table_io tool_profiles tool_environment theory tool_population tool_shapes tool_fieldstats tool_skeleton tool_pointmaps tool_redshifts figstats tool_convergence tool_fate watershed tool_basins tool_voidtree void_tables void_bodies slice_marks void_targets phase_line tool_fields tool_correlation tool_phivoids tool_veldiv tool_spectrum tool_shear sublink groupcat tool_track tool_halos halocat tool_voidhalos halo_env halo_branches splashback tool_haloassembly tool_phasehalos tool_tidaltorque tool_satellites tool_slices tool_export tool_run runlog machine jobs jobs_up_to_date jobs_pipeline jobs_custom jobs_data jobs_plot tool_runs tool_runs_grids tool_job critical tool_critical jobrun jobqueue sim_jobs launcher_text jobs_find jobs_setup run_layout explore_data explore_view explore_slice explore_voids explore_contours explore_flow explore_zoom explore_server explore_hires explore_nested view3d volume3d caustic_skeleton tool_skeleton_mesh scene3d presets3d tool_view3d tess_cache tool_explore preset_needs tool_tables tool_twin tool_box_set box_set_pairs set_model expansion twin_match twin_pm pm_force batch_fft derived_cube line_sums half_smooth block_reader particle_rows fof tool_antihalos tool_streams tool_stream_velocities nearest_grid tool_foldclass void_shares sheet_count tool_multistream quijote tool_quijote treepm treepm_gpu treepm_gpu_tree treepm_run zoom_ics halo_so point_env tool_zoom nexus_scales nexus tool_nexus tng_columns tool_tngfields $(LAMINA_SWEEP)
 # (DTFE's sweep over the whole box, for the values at the particles: lamina tng-fields)
 LAMINA_SWEEP = std_sweep mesh_deposit flat_delaunay flat_predicates
 LAMINA_OBJS = $(addprefix $(LAMINA_OBJ_DIR)/,$(addsuffix $(OBJ_EXT),$(LAMINA_NAMES)))
@@ -760,8 +766,8 @@ $(LAMINA_OBJ_DIR)/lamina_res$(OBJ_EXT): $(SRC)/win/lamina.rc $(SRC)/win/lamina.m
 # Built on lamina's library objects. Qt comes from pkg-config (Homebrew: brew install qt; Debian/Ubuntu:
 # qt6-base-dev). No moc: the app's classes use lambdas and plain callbacks, not Qt's signal macros.
 APP_OBJ_DIR = ./o_app
-APP_NAMES = app_main app_icon runs_tab running_tab run_panel widgets widget_dump job_tabs job_tabs_build job_tabs_specs job_tabs_advanced job_tabs_check job_tabs_plan figures_tab figure_export setup_dialog stroke_fill stroke_check explore_canvas vector_arrows explore_tab explore_voids_ui explore_critical_ui explore_flow_ui explore_grid_ui explore_nested_ui explore_runs explore_save figure_draw explore_zoom_ui explore_server_ui explore_answer_ui volume_rhi scene_rhi volume_check gpu_sums view3d_ui explore_3d_ui view_line explore_steps wrap_row sim_window twin_dialog quijote_dialog zoom_dialog plots_tab
-APP_LAMINA = runlog run_times machine jobs jobs_up_to_date jobs_pipeline jobs_custom jobs_data jobs_plot jobrun jobqueue sim_jobs launcher_text jobs_find jobs_setup run_plan tng_columns h5util util proc json_impl run_layout explore_data explore_view explore_slice batch_fft derived_cube line_sums half_smooth block_reader particle_rows explore_contours explore_voids explore_flow explore_zoom explore_server explore_hires explore_nested view3d volume3d caustic_skeleton scene3d presets3d smooth3d halocat groupcat sublink tool_meanfield spectral tess_cache query_client fieldset manifest npstats pointstack bricks expansion set_model quijote
+APP_NAMES = app_main app_icon runs_tab running_tab run_panel widgets widget_dump job_tabs job_tabs_build job_tabs_specs job_tabs_advanced job_tabs_check job_tabs_plan job_lists shown_job run_logs looks figures_tab figure_export setup_dialog stroke_fill stroke_check explore_canvas vector_arrows explore_tab overlay_search explore_voids_ui explore_critical_ui explore_flow_ui explore_grid_ui explore_nested_ui explore_runs explore_save figure_draw explore_zoom_ui explore_server_ui explore_answer_ui volume_rhi scene_rhi volume_check gpu_sums view3d_draw view3d_painter view3d_ui explore_3d_ui view_line explore_steps explore_tables explore_missing explore_presets_ui explore_preset_overlays explore_preset_maps explore_preset_zooms explore_preset_phase phase_chart explore_preset_grids explore_preset_pages wrap_row sim_window twin_dialog quijote_dialog zoom_dialog plots_tab quiet_work
+APP_LAMINA = runlog run_times machine jobs jobs_up_to_date jobs_pipeline jobs_custom jobs_data jobs_plot jobrun jobqueue sim_jobs launcher_text jobs_find jobs_setup run_plan tng_columns h5util util proc json_impl run_layout explore_data explore_view explore_slice batch_fft derived_cube line_sums half_smooth block_reader particle_rows explore_contours explore_voids explore_flow explore_zoom explore_server explore_hires explore_nested view3d volume3d caustic_skeleton scene3d presets3d void_tables preset_needs void_bodies slice_marks void_targets phase_line table_io smooth3d halocat groupcat sublink tool_meanfield spectral tess_cache query_client fieldset manifest npstats pointstack copy_kernels bricks expansion twin_match set_model quijote
 APP_OBJS = $(addprefix $(APP_OBJ_DIR)/,$(addsuffix $(OBJ_EXT),$(APP_NAMES)))
 QT_PKG = Qt6Widgets
 QT_PKG_CONFIG = pkg-config

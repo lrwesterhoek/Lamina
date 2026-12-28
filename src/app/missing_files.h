@@ -16,7 +16,9 @@
 #include <QPushButton>
 #include <QVBoxLayout>
 
+#include "../analysis/explore_zoom.h"
 #include "../analysis/jobqueue.h"
+#include "../analysis/preset_needs.h"
 #include "../analysis/run_plan.h"
 #include "../analysis/runlog.h"
 #include "../analysis/tng_columns.h"
@@ -26,8 +28,8 @@
 namespace lamina::app {
 
 struct MissingFile {
-    enum What { voids, mean_field, extra_field, tng_field, coarse, bricks } what;
-    std::string option;                        // of an extra field: 'lamina meanfield --extra'; one of TNG's own: its name
+    enum What { voids, mean_field, extra_field, tng_field, table, coarse, bricks } what;
+    std::string option;                        // of an extra field: 'lamina meanfield --extra'; one of TNG's own, a table: its name
     QString label, tip;
     jobs::NewFiles files;                      // (0 bytes: not known before)
 
@@ -35,6 +37,8 @@ struct MissingFile {
         size_t k = 0;
         if (what == tng_field)
             while (k < tng_fields().size() && tng_fields()[k].name != option) k++;
+        else if (what == table)
+            while (k < explore::needs::tables().size() && explore::needs::tables()[k].name != option) k++;
         else
             while (k < std::size(kMeanFieldExtras) && kMeanFieldExtras[k].option != option) k++;
         return {int(what), k};
@@ -64,6 +68,21 @@ inline std::vector<MissingFile> missing_files(const runlog::RunRecord& r, const 
     if (any && !out.empty()) return out;
     for (const auto& [field, files] : jobs::tng_fields_to_make(r))
         add({MissingFile::tng_field, field, QString::fromStdString(texts::tng_label(field)), "", files});
+    return out;
+}
+
+// The tables of Explore's presets (preset_needs.h) that an output lacks and that can be made; all: the outputs listed
+inline std::vector<MissingFile> missing_tables(const explore::needs::Output& o, const std::vector<explore::needs::Output>& all,
+                                               const std::string& data_root, bool any = false) {
+    std::vector<MissingFile> out;
+    if (!o || !*o || o->dim != 3) return out;
+    const explore::needs::Places at{"", explore::ic_search_roots(data_root), {}};
+    for (const auto& t : explore::needs::tables()) {
+        const auto s = explore::needs::state_of(t.name, o, all, at);
+        if (s.why.empty() && !s.todo.empty())
+            out.push_back({MissingFile::table, t.name, QString::fromUtf8(t.label), QString::fromUtf8(t.about), {int(s.todo.size()), s.bytes}});
+        if (any && !out.empty()) break;
+    }
     return out;
 }
 
@@ -104,8 +123,8 @@ public:
                 }
                 auto* tick = new QCheckBox(m.label);
                 tick->setToolTip(m.tip);
-                const double keep = kKeepFreeBytes;       // (else the job writes none)
-                if (m.what == MissingFile::bricks && free - m.files.bytes < keep) {
+                const double keep = m.what == MissingFile::table ? explore::needs::keep_free(m.files.bytes) : kKeepFreeBytes;       // (else the job writes none)
+                if ((m.what == MissingFile::bricks || m.what == MissingFile::table) && free - m.files.bytes < keep) {
                     tick->setEnabled(false);
                     tick->setToolTip(QString::fromStdString("Would leave less than " + gb::disk(keep) + " free"));
                 }
@@ -122,6 +141,7 @@ public:
         part("", [](MissingFile::What w) { return w == MissingFile::voids; });
         part("Mean-field grids", [](MissingFile::What w) { return w == MissingFile::mean_field || w == MissingFile::extra_field; });
         part("TNG's own fields", [](MissingFile::What w) { return w == MissingFile::tng_field; });
+        part("For Explore's presets", [](MissingFile::What w) { return w == MissingFile::table; });
         part("Copies for Explore", [](MissingFile::What w) { return w == MissingFile::coarse || w == MissingFile::bricks; });
         free_ = free;
         total_ = new QLabel;

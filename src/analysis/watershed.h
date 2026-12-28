@@ -35,12 +35,14 @@ struct Basins {
 // no number has then spread to every cell, and is refused.
 Basins find_basins(Grid<float>&& d);
 
-// The tree of the basins, a row each. The deepest basin of the box has no pass: parent, across and pass -1, order the last.
+// The tree of the basins, a row each. The deepest basin of the box has no pass: parent, across, beside and pass -1, order the last.
 struct BasinTree {
     std::vector<int32_t> parent;         // the deeper void it becomes part of
     // the basin on the pass's other side (in the parent, not always the parent itself): the pass's own where that is on
     // the other side, else the first of those that touch it there
     std::vector<int32_t> across;
+    // ... and the one on its own side: the void itself, or one that had become part of it before
+    std::vector<int32_t> beside;
     std::vector<int64_t> pass;           // the pass's cell (flat)
     std::vector<int32_t> neighbours;     // basins that touch it (its own cells, not those inside it)
     std::vector<int32_t> order;          // the basins by the height of their pass, lowest first

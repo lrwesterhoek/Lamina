@@ -183,6 +183,7 @@ std::string fields_table(const FieldsRequest& r) {
     const CatalogueOptions& o = r.o;
     const double grad_threshold = r.grad_threshold;
     const bool tidal = r.tidal;
+    if (o.sparse) throw std::runtime_error("no --sparse for the fields' own table: its extrema are of a box of whole cells");
     InputOverrides ov = r.ov;
     if (r.box_mpc > 0) ov.box_mpc = r.box_mpc;
     ov.estimator = r.estimator;

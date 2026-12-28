@@ -1,0 +1,205 @@
+// Explore's presets for the map (explore_presets_ui.h): two fields in one map (the colour one, the brightness the density's)
+// and the flow in and around one void.
+#include "explore_presets_ui.h"
+
+#include <QComboBox>
+#include <QSpinBox>
+
+#include <algorithm>
+#include <cmath>
+#include <memory>
+#include <numbers>
+#include <utility>
+
+#include "../analysis/explore_data.h"
+#include "../analysis/explore_flow.h"
+#include "../analysis/explore_voids.h"
+#include "../analysis/presets3d.h"
+#include "explore_canvas.h"
+#include "explore_tab.h"
+#include "explore_voids_ui.h"
+#include "explore_zoom_ui.h"
+#include "widgets.h"
+
+namespace lamina::app {
+
+namespace json = boost::json;
+namespace ex = lamina::explore;
+
+namespace {
+constexpr double kFlowReach = 2.0;               // the flow in a void: this many radii from its centre to the picture's edges
+constexpr int kFlowLines = 24;                   // ... the lines along a side of it
+
+std::string without(const ex::OutputSet& o, const char* field, const char* why) {
+    if (o.dim != 3) return "needs a 3D output";
+    if (!o.box) return "needs the box's size";
+    const auto names = o.field_names();
+    const auto has = [&](const char* f) { return std::find(names.begin(), names.end(), f) != names.end(); };
+    return !has(field) ? why : !has("density") ? "needs the density" : "";
+}
+
+// the slice and the part of it shown before the flow in a void, and the slice it was shown in
+struct Before {
+    std::function<void(bool)> back;              // puts them back; with false the part alone
+    bool placed = false;
+};
+
+// a smoothing of one of the grid's cells, in Mpc as the box for it takes it
+double one_cell(const ex::OutputSet& o) { return std::max(0.01, std::round(100 * o.length()[0] / double(o.n)) / 100); }
+
+// the void whose flow is shown when none is chosen: the largest with the whole picture around it inside the box
+std::optional<int64_t> clear_void(const ex::OutputSet& o, const ex::VoidCatalogue& c, int axis) {
+    const auto rows = ex::presets::largest_voids(c, 24);
+    const auto lo = o.lo(), box = o.length();
+    for (const int64_t k : rows) {
+        const double reach = kFlowReach * ex::presets::void_radius(c, k);
+        const auto inside = [&](int a) {
+            const double at = c.centres[size_t(k)][size_t(a)] - lo[size_t(a)];
+            return at >= reach && at <= box[size_t(a)] - reach;
+        };
+        const auto rest = ex::rest_axes(axis);
+        if (inside(rest[0]) && inside(rest[1])) return k;
+    }
+    return rows.empty() ? std::nullopt : std::optional<int64_t>(rows.front());
+}
+
+// a sphere's circle in this slice, as the figure grid's pages draw their void on white: in fractions of the picture, on the
+// periodic sides too
+std::optional<MarkLayer> sphere_mark(const ex::OutputSet& o, const SliceGeom& g, const std::array<double, 3>& centre, double r) {
+    const auto box = o.length();
+    const auto away = [&](double d, int a) { return o.wraps() ? d - box[size_t(a)] * std::round(d / box[size_t(a)]) : d; };
+    const double off = away(g.position - centre[size_t(g.axis)], g.axis);
+    if (!(std::fabs(off) < r)) return std::nullopt;
+    const double rho = std::sqrt(r * r - off * off), w = g.hi[0] - g.lo[0], h = g.hi[1] - g.lo[1];
+    MarkLayer::Lines ring{.colour = Qt::black, .width_pt = 1.8, .dashed = false, .edge = false, .segs = {}};
+    constexpr int kParts = 180;
+    for (int i = -1; i <= 1; i++)
+        for (int j = -1; j <= 1; j++) {
+            if ((i || j) && !o.wraps()) continue;
+            const double x = centre[size_t(g.rest[0])] + i * box[size_t(g.rest[0])], y = centre[size_t(g.rest[1])] + j * box[size_t(g.rest[1])];
+            if (x + rho < g.lo[0] || x - rho > g.hi[0] || y + rho < g.lo[1] || y - rho > g.hi[1]) continue;
+            const auto at = [&](int k) {
+                const double t = 2 * std::numbers::pi * (k % kParts) / kParts;
+                return QPointF((x + rho * std::cos(t) - g.lo[0]) / w, 1 - (y + rho * std::sin(t) - g.lo[1]) / h);
+            };
+            for (int k = 0; k < kParts; k++) ring.segs.push_back({at(k), at(k + 1)});
+        }
+    MarkLayer m;
+    m.lines.push_back(std::move(ring));
+    return m;
+}
+}  // namespace
+
+bool ExploreControls::cosmology_read(bool place) {
+    const std::string file = current_->snapshot_file().value_or("");
+    if (file.empty() || file == cosmology_of_ || ex::flow::cosmology_known(file)) return true;
+    preset_read([file] { ex::flow::read_cosmology(file); }, [this, file, place] {
+        cosmology_of_ = file;
+        if (place) preset_place();
+    });
+    return false;
+}
+
+// the top of a divergence's colours: what a void tends to as it empties
+std::string ExploreControls::divergence_reach() {
+    return std::to_string(std::lround(cosmology_read(true) ? emptied_divergence(*current_).value_or(60) : 60));
+}
+
+void ExploreControls::add_map_presets(std::vector<ViewPreset>& all) {
+    all.push_back({
+        .id = "expansion",
+        .name = "Expanding and collapsing",
+        .menu = "map",
+        .needs = {"velocity", "density"},
+        .why = [this] { return without(*current_, "divergence", "needs the divergence"); },
+        .settings = [this] {
+            // (one cell's smoothing takes the noise out of the walls and haloes)
+            const std::string top = divergence_reach();
+            return json::object{{"compare", ""}, {"field", "divergence"}, {"~ps_gradient", "mean-field"}, {"light", true}, {"~cmap", "RdBu_r"},
+                                {"~log", false}, {"~range_mode", "fixed"}, {"~vmin", "-" + top}, {"~vmax", top},
+                                {"~smooth", one_cell(*current_)}};
+        },
+        .place = [this]() -> ViewPreset::Placed {        // another redshift: its own reach, unless another was typed
+            const std::string top = divergence_reach();
+            for (const auto& [key, text] : {std::pair{"vmin", "-" + top}, {"vmax", top}})
+                preset_again(key, json::value(text));
+            return "";
+        },
+        .leave = {},
+    });
+    all.push_back({
+        .id = "density_streams",
+        .name = "Density and streams",
+        .menu = "map",
+        .needs = {"streams", "density"},
+        .why = [this] { return without(*current_, "streams", "needs PS-DTFE's streams"); },
+        .settings = [] {
+            return json::object{{"compare", ""}, {"field", "streams"}, {"light", true}, {"~cmap", "streams"}, {"~log", false}, {"~smooth", 0.0}};
+        },
+        .place = {},
+        .leave = {},
+    });
+    auto before = std::make_shared<Before>();
+    // it was on when the last session ended: the void it showed then
+    const auto last = [this](const ex::VoidCatalogue& c) -> std::optional<int64_t> {
+        const json::value* v = preset_on_->restored ? preset_on_->set.if_contains("void") : nullptr;
+        if (!v || !v->is_object() || v->as_object().at("root") != json::value(current_->root)) return std::nullopt;
+        const json::array& at = v->as_object().at("at").as_array();
+        for (size_t k = 0; k < c.size(); k++) {
+            double off = 0;
+            for (size_t a = 0; a < 3; a++) off = std::max(off, std::fabs(at[a].to_number<double>() - c.centres[k][a]));
+            if (off < 1e-6 * c.box) return int64_t(k);
+        }
+        return std::nullopt;
+    };
+    all.push_back({
+        .id = "void_flow",
+        .name = "Flow in a void",
+        .menu = "map",
+        .voids = true,
+        .needs = {"density", "velocity"},
+        .why = [this] { return without(*current_, "velocity", "needs the velocity"); },
+        .settings = [this, before] {
+            *before = {.back = slice_kept()};
+            return json::object{{"compare", ""}, {"~field", "density"}, {"~cmap", "gray_r"}, {"~log", true}, {"~range_mode", "cube"}, {"~clip", 0.1},
+                                {"~smooth", one_cell(*current_)}, {"~voids", false}, {"flow_mode", "stream"},
+                                {"~flow_colour", "speed"}, {"~flow_spread", "area"}, {"~flow_count", kFlowLines}, {"frame", "void"}};
+        },
+        .place = [this, before, last]() -> ViewPreset::Placed {
+            const auto cat = voids_->shown_catalogue();
+            const auto row = !cat ? std::nullopt : voids_->picked_row() ? voids_->picked_row() : last(*cat) ? last(*cat) : clear_void(*current_, *cat, axis_->currentIndex());
+            const double r = row ? ex::presets::void_radius(*cat, *row) : 0;
+            if (!(r > 0)) return "no voids here";
+            if (voids_->picked_row() != row) voids_->pick_row(*row);
+            const auto& at = cat->centres[size_t(*row)];
+            preset_on_->set["void"] = json::object{{"at", json::array{at[0], at[1], at[2]}}, {"root", current_->root}};
+            mark_sources_["void_flow"] = [this](const SliceGeom& g) -> std::optional<MarkLayer> {
+                const auto voids = voids_->shown_catalogue();
+                const auto k = voids ? voids_->picked_row() : std::nullopt;
+                const double radius = k ? ex::presets::void_radius(*voids, *k) : 0;
+                if (!current_ || !(radius > 0)) return std::nullopt;
+                return sphere_mark(*current_, g, voids->centres[size_t(*k)], radius);
+            };
+            std::array<double, 3> from = cat->centres[size_t(*row)], to = from;
+            for (size_t a = 0; a < 3; a++) from[a] -= kFlowReach * r, to[a] += kFlowReach * r;
+            if (stack_coming()) {                    // (its frame is its plane's)
+                place_when_drawn_ = true;
+                return {"", true};
+            }
+            if (!before->back) before->back = slice_kept();           // (it was on when the last session ended)
+            void_window(from, to);
+            before->placed = true;
+            preset_on_->axis_set = keep_axis_, preset_on_->as_set["axis"] = axis_->currentIndex();      // (turned by hand: it goes along, and back)
+            preset_on_->turned = preset_on_->squares_over = false;
+            voids_redraw();
+            return "";
+        },
+        .leave = [this, before] {
+            mark_sources_.erase("void_flow");
+            const Before was = std::exchange(*before, {});
+            if (was.placed && preset_back_ && current_) was.back(preset_slice_);
+        },
+    });
+}
+
+}  // namespace lamina::app

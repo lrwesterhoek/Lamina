@@ -8,9 +8,11 @@
 #include <chrono>
 #include <cmath>
 #include <condition_variable>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <ctime>
+#include <deque>
 #include <exception>
 #include <limits>
 #include <memory>
@@ -25,6 +27,35 @@
 
 namespace stdSweep
 {
+Cells::Cells(double const (&from)[3], double const (&length)[3], double const particles)
+{
+    double const spacing = std::cbrt( length[0] * length[1] * length[2] / particles );
+    unit = std::ldexp( 1., std::ilogb( std::max( length[0], std::max( length[1], length[2] ) ) ) - 41 );
+    per = 1. / unit;
+    for (int d = 0; d < 3; ++d)
+    {
+        lo[d] = from[d];
+        period[d] = std::nearbyint( length[d] * per ) * unit;
+        n[d] = std::max( 1L, std::min( 1024L, std::lround( length[d] / ( 1.6 * spacing ) ) ) );
+        width[d] = length[d] / double( n[d] );
+    }
+}
+
+inline double Cells::place(float const p, int const d) const
+{
+    double const x = std::nearbyint( ( double( p ) - lo[d] ) * per ) * unit;
+    return x < 0. ? x + period[d] : x >= period[d] ? x - period[d] : x;
+}
+
+void Cells::of(char const *const x, size_t const stride, size_t const m, uint32_t *const to) const
+{
+    for (size_t i = 0; i < m; ++i)
+    {
+        float const *const p = reinterpret_cast<float const*>( x + i * stride );
+        to[i] = uint32_t( cell( cellOf( place( p[0], 0 ), 0 ), cellOf( place( p[1], 1 ), 1 ), cellOf( place( p[2], 2 ), 2 ) ) );
+    }
+}
+
 namespace
 {
 double wallNow() { return std::chrono::duration<double>( std::chrono::steady_clock::now().time_since_epoch() ).count(); }
@@ -40,32 +71,149 @@ double now()
 
 struct Particle { double x[3]; float v[3], w; };   // (x from the box's corner, in the box)
 
-// The particles by the cells of a grid of about four to a cell, in their own order within each
-struct Bins
+// Where the particles of one layer of cells lie: the q-th of all in the order of the cells
+struct Records
+{
+    char const *first;
+    size_t stride, before;          // (the particles before the first one)
+    uint32_t const *index;          // null: they lie in that order
+    char const *at(size_t const q) const { return first + ( index ? size_t( index[q] ) : q - before ) * stride; }
+};
+
+/* The groups of a Source that are in memory, sorted by cells: those used last, within in.sourceBytes, and one ahead of the tasks, read by a
+   thread of its own */
+class Window
+{
+public:
+    struct Group
+    {
+        std::unique_ptr<char[]> records;
+        size_t before = 0;
+        long from = 0, to = 0;      // its layers
+    };
+    using Held = std::shared_ptr<Group const>;
+
+    Window(Input const &i, Cells const &c) : in( i ), cells( c ), source( *i.source ), slot( i.source->layers.size() - 1 ), groupOf( size_t( c.n[0] ) )
+    {
+        for (size_t g = 0; g < slot.size(); ++g)
+            for (long l = source.layers[g]; l < source.layers[g + 1]; ++l) groupOf[size_t( l )] = g;
+        reader = std::thread( [this] { readAhead(); } );
+    }
+    ~Window()
+    {
+        { std::lock_guard<std::mutex> const lock( m ); ends = true; }
+        cv.notify_all();
+        reader.join();
+    }
+    double readBytes() { std::lock_guard<std::mutex> const lock( m ); return all; }
+    Held layer(long const l)
+    {
+        size_t const g = groupOf[size_t( l )];
+        std::unique_lock<std::mutex> lock( m );
+        if ( g == front && g + 1 < slot.size() ) { ++front; cv.notify_all(); }
+        for (;;)
+        {
+            if ( error ) std::rethrow_exception( error );
+            Slot &s = slot[g];
+            if ( s.held ) { s.used = ++clock; return s.held; }
+            if ( s.reading ) cv.wait( lock ); else read( g, lock );
+        }
+    }
+
+private:
+    struct Slot { Held held; uint64_t used = 0; bool reading = false; };
+    Input const &in;
+    Cells const &cells;
+    Source const &source;
+    std::vector<Slot> slot;
+    std::vector<size_t> groupOf;    // by layer
+    std::mutex m;
+    std::condition_variable cv;
+    uint64_t clock = 0;
+    double bytes = 0.;              // of the groups held, and in the reading
+    double all = 0.;                // ... and of every one that was read, again and again
+    size_t front = 0, ahead = 0;    // the group that is read ahead of the tasks; the last one that was
+    bool ends = false;
+    std::exception_ptr error;
+    std::thread reader;
+
+    size_t firstOf(size_t const g) const { return source.start[size_t( source.layers[g] ) * cells.layer()]; }
+    double bytesOf(size_t const g) const { return double( firstOf( g + 1 ) - firstOf( g ) ) * double( in.stride ); }
+    void readAhead()
+    {
+        std::unique_lock<std::mutex> lock( m );
+        for (;;)
+        {
+            cv.wait( lock, [this] { return ends || error || ahead < front; } );
+            if ( ends || error ) return;
+            ahead = front;
+            if ( !slot[ahead].held && !slot[ahead].reading ) read( ahead, lock );
+        }
+    }
+    void read(size_t const g, std::unique_lock<std::mutex> &lock)
+    {
+        slot[g].reading = true;
+        bytes += bytesOf( g );
+        all += bytesOf( g );
+        while ( bytes > in.sourceBytes )
+        {   // (not one that a task still looks at: nothing is won by letting go of it, and the next task would read it again)
+            size_t old = slot.size();
+            for (size_t k = 0; k < slot.size(); ++k)
+                if ( slot[k].held && slot[k].held.use_count() == 1 && ( old == slot.size() || slot[k].used < slot[old].used ) ) old = k;
+            if ( old == slot.size() ) break;
+            slot[old].held.reset();
+            bytes -= bytesOf( old );
+        }
+        lock.unlock();
+        Held made;
+        std::exception_ptr bad;
+        try { made = sorted( g ); }
+        catch (...) { bad = std::current_exception(); }
+        lock.lock();
+        slot[g].held = made;
+        slot[g].used = ++clock;
+        slot[g].reading = false;
+        if ( bad && !error ) error = bad;
+        cv.notify_all();
+    }
+    Held sorted(size_t const g) const
+    {
+        std::shared_ptr<Group> const G = std::make_shared<Group>();
+        G->from = source.layers[g]; G->to = source.layers[g + 1];
+        G->before = firstOf( g );
+        size_t const n = firstOf( g + 1 ) - G->before, c0 = size_t( G->from ) * cells.layer(), c1 = size_t( G->to ) * cells.layer();
+        std::unique_ptr<char[]> const raw( new char[n * in.stride + 1] );
+        G->records.reset( new char[n * in.stride + 1] );
+        source.read( g, raw.get() );
+        std::vector<uint32_t> cell( n ), next( source.start.begin() + long( c0 ), source.start.begin() + long( c1 ) );
+        cells.of( raw.get() + in.position, in.stride, n, cell.data() );
+        for (size_t i = 0; i < n; ++i)
+        {
+            size_t const c = cell[i];
+            if ( c < c0 || c >= c1 || next[c - c0] >= source.start[c + 1] ) throw std::runtime_error( "the particles on disk are not those that were written" );
+            std::memcpy( G->records.get() + ( next[c - c0]++ - G->before ) * in.stride, raw.get() + i * in.stride, in.stride );
+        }
+        return G;
+    }
+};
+
+// The particles by those cells, in their own order within each
+struct Bins : Cells
 {
     Input const &in;
-    long n[3];
-    double width[3];
-    std::vector<uint32_t> start, index;
+    std::vector<uint32_t> first, index;
+    uint32_t const *start = nullptr;        // by cell the number of its first particle, and that of all
+    std::unique_ptr<Window> window;         // (the particles on disk)
 
-    double unit, per, period[3];       // positions in whole numbers of a power of two (some 10^-13 of the box): a move by the
-                                       // box's side, itself such a number, is exact, and ties are ties in every task
-
-    explicit Bins(Input const &i) : in( i )
-    {
-        unit = std::ldexp( 1., std::ilogb( std::max( in.length[0], std::max( in.length[1], in.length[2] ) ) ) - 41 );
-        per = 1. / unit;
-        for (int d = 0; d < 3; ++d) period[d] = std::nearbyint( in.length[d] * per ) * unit;
-    }
+    explicit Bins(Input const &i) : Cells( i.lo, i.length, double( i.n ) ), in( i ) {}
     float const *at(size_t const i, size_t const what) const { return reinterpret_cast<float const*>( in.first + i * in.stride + what ); }
-    // a position from the box's corner, in the box
-    double place(float const p, int const d) const
+    // those of layer l; 'held' keeps them in memory
+    Records records(long const l, Window::Held &held) const
     {
-        double const x = std::nearbyint( ( double( p ) - in.lo[d] ) * per ) * unit;
-        return x < 0. ? x + period[d] : x >= period[d] ? x - period[d] : x;
+        if ( !window ) return Records{ in.first, in.stride, 0, index.data() };
+        if ( !held || l < held->from || l >= held->to ) held = window->layer( l );
+        return Records{ held->records.get(), in.stride, held->before, nullptr };
     }
-    long cellOf(double const x, int const d) const { return std::max( 0L, std::min( n[d] - 1, long( x / width[d] ) ) ); }
-    size_t cell(long const i, long const j, long const k) const { return ( size_t( i ) * size_t( n[1] ) + size_t( j ) ) * size_t( n[2] ) + size_t( k ); }
 
     template <class F> static void ranges(size_t const m, int const threads, F const &f)
     {
@@ -75,14 +223,15 @@ struct Bins
         for (std::thread &t : pool) t.join();
     }
 
-    void build(double const spacing)
+    void build()
     {
-        for (int d = 0; d < 3; ++d)
+        if ( in.source )
         {
-            n[d] = std::max( 1L, std::min( 1024L, std::lround( in.length[d] / ( 1.6 * spacing ) ) ) );
-            width[d] = in.length[d] / double( n[d] );
+            window.reset( new Window( in, *this ) );
+            start = in.source->start.data();
+            return;
         }
-        size_t const nc = size_t( n[0] ) * size_t( n[1] ) * size_t( n[2] ), layer = size_t( n[1] ) * size_t( n[2] ), nl = size_t( n[0] );
+        size_t const nc = count(), layer = this->layer(), nl = size_t( n[0] );
         int const T = std::max( 1, in.threads );
         // by layers along x first, each thread a stretch of the particles, then each layer by its cells: every step keeps their order
         struct Item { uint32_t particle, cell; };
@@ -102,8 +251,8 @@ struct Bins
             for (size_t l = 0; l < nl; ++l) to[l * size_t( T ) + t + 1] = count[l];
         } );
         for (size_t k = 0; k + 1 < to.size(); ++k) to[k + 1] += to[k];
-        std::vector<size_t> first( nl + 1 );
-        for (size_t l = 0; l <= nl; ++l) first[l] = to[l * size_t( T )];
+        std::vector<size_t> layerFirst( nl + 1 );
+        for (size_t l = 0; l <= nl; ++l) layerFirst[l] = to[l * size_t( T )];
         stretches( [&](size_t const t, size_t const a, size_t const b)
         {
             std::vector<size_t> next( nl );
@@ -115,8 +264,9 @@ struct Bins
                 item[next[l]++] = Item{ uint32_t( i ), uint32_t( size_t( cellOf( place( p[1], 1 ), 1 ) ) * size_t( n[2] ) + size_t( cellOf( place( p[2], 2 ), 2 ) ) ) };
             }
         } );
-        start.resize( nc + 1 );
-        start[nc] = uint32_t( in.n );
+        first.resize( nc + 1 );
+        first[nc] = uint32_t( in.n );
+        start = first.data();
         index.resize( in.n );
         std::atomic<size_t> layers{ 0 };
         stretches( [&](size_t, size_t, size_t)
@@ -125,10 +275,10 @@ struct Bins
             for (size_t l; ( l = layers.fetch_add( 1 ) ) < nl; )
             {
                 std::fill( next.begin(), next.end(), 0u );
-                for (size_t k = first[l]; k < first[l + 1]; ++k) ++next[item[k].cell];
-                uint32_t sum = uint32_t( first[l] );
-                for (size_t c = 0; c < layer; ++c) { uint32_t const m = next[c]; start[l * layer + c] = next[c] = sum; sum += m; }
-                for (size_t k = first[l]; k < first[l + 1]; ++k) index[next[item[k].cell]++] = item[k].particle;
+                for (size_t k = layerFirst[l]; k < layerFirst[l + 1]; ++k) ++next[item[k].cell];
+                uint32_t sum = uint32_t( layerFirst[l] );
+                for (size_t c = 0; c < layer; ++c) { uint32_t const m = next[c]; first[l * layer + c] = next[c] = sum; sum += m; }
+                for (size_t k = layerFirst[l]; k < layerFirst[l + 1]; ++k) index[next[item[k].cell]++] = item[k].particle;
             }
         } );
     }
@@ -214,60 +364,101 @@ long firstPlane(std::vector<Task> const &tasks, size_t const t, Bins const &B, d
     return std::max( 0L, long( std::floor( double( tasks[t].lo[0] ) * B.width[0] * perLength - 1e-6 ) ) );
 }
 
-// How many particles lie in the bins that meet the box of task t with 'margin' around it, their periodic copies too
-size_t shellPoints(Bins const &B, Task const &t, double const margin)
+// A bin with more particles than this is a crowded one: a task beside it begins with its rim, the particles within three of the
+// spacings that they themselves have, and not with all of the bin
+uint32_t const crowded = 48;
+double rimOf(Bins const &B, uint32_t const m) { return 3. * std::cbrt( B.width[0] * B.width[1] * B.width[2] / double( std::max( 1u, m ) ) ); }
+
+// About how many particles task t begins with besides its own: those of the bins that meet its box with 'margin' around it, their
+// periodic copies too; with 'rims' only the rims of the crowded ones. No need to go on beyond 'most'
+size_t shellPoints(Bins const &B, Task const &t, double const margin, bool const rims, size_t const most)
 {
     long lo[3], hi[3];
-    for (int d = 0; d < 3; ++d)
-    {
-        long const m = long( std::ceil( margin / B.width[d] ) );
-        lo[d] = t.lo[d] - m; hi[d] = t.hi[d] + m;
-    }
+    for (int d = 0; d < 3; ++d) { long const m = long( std::ceil( margin / B.width[d] ) ); lo[d] = t.lo[d] - m; hi[d] = t.hi[d] + m; }
     auto const at = [](long const i, long const n) { long const r = i % n; return r < 0 ? r + n : r; };
-    size_t sum = 0;
-    for (long i = lo[0]; i < hi[0]; ++i)
-        for (long j = lo[1]; j < hi[1]; ++j)
+    // how much of the bins i along axis d lies within r of the box
+    auto const part = [&](long const i, int const d, double const r)
+    {
+        double const gap = i < t.lo[d] ? double( t.lo[d] - i - 1 ) : i >= t.hi[d] ? double( i - t.hi[d] ) : -1.;
+        return gap < 0. ? 1. : std::max( 0., std::min( 1., r / B.width[d] - gap ) );
+    };
+    double sum = 0.;
+    for (long i = lo[0]; i < hi[0] && sum <= double( most ); ++i)
+        for (long j = lo[1]; j < hi[1] && sum <= double( most ); ++j)
         {
+            bool const own = i >= t.lo[0] && i < t.hi[0] && j >= t.lo[1] && j < t.hi[1];
             size_t const row = B.cell( at( i, B.n[0] ), at( j, B.n[1] ), 0 );
-            long const n = hi[2] - lo[2], whole = n / B.n[2], rest = n % B.n[2], from = at( lo[2], B.n[2] );
-            sum += size_t( whole ) * ( B.start[row + size_t( B.n[2] )] - B.start[row] );
-            long const first = std::min( rest, B.n[2] - from );
-            sum += B.start[row + size_t( from + first )] - B.start[row + size_t( from )] + B.start[row + size_t( rest - first )] - B.start[row];
+            long k = at( lo[2], B.n[2] );
+            for (long u = lo[2]; u < hi[2]; ++u, k = k + 1 < B.n[2] ? k + 1 : 0)
+            {
+                if ( own && u >= t.lo[2] && u < t.hi[2] ) continue;
+                uint32_t const m = B.start[row + size_t( k ) + 1] - B.start[row + size_t( k )];
+                if ( !rims || m <= crowded ) { sum += double( m ); continue; }
+                double const r = std::min( margin, rimOf( B, m ) );
+                sum += double( m ) * part( i, 0, r ) * part( j, 1, r ) * part( u, 2, r );
+            }
         }
-    return sum;
+    return size_t( std::min( sum, double( most ) + 1. ) );
 }
 
-// the most of them to begin with
-size_t shellMost(Task const &t) { return std::max( 4 * t.n, size_t( 20000 ) ); }
+// the most of them
+size_t shellMost(Task const &t) { return std::max( 3 * t.n, size_t( 20000 ) ); }
 
 // The particles around a task, a bin at a time as they are asked for: in a finer grid of their own where the bin is a crowded one
 struct Shell
 {
     Bins const &B;
-    struct Place { size_t at; uint32_t n; int s; size_t sub; };   // its particles, and s^3 smaller cells (s = 1: none)
-    long corner[3], dim[3];                           // the bins near the task have their places' numbers in an array,
-    std::vector<uint32_t> close;
-    std::unordered_map<uint64_t, uint32_t> number;    // the ones far off by their names
+    // Its particles, and s^3 smaller cells (s = 1: none) of side 'step' from 'corner' on: where each begins, and the place that one is
+    // of its own where it is crowded in turn, as the core of a steep halo (0: none)
+    struct Place { size_t at; uint32_t n; int s; size_t sub; double corner[3], step[3]; };
+    long corner[3], dim[3];                           // the bins near the task have their places' numbers in an array, and how many
+    struct Near { uint32_t place, left; };            // of their particles are not in the tessellation yet;
+    std::vector<Near> close;
+    std::unordered_map<uint64_t, uint32_t> number;    // the ones far off have them by their names
     std::vector<Place> place;
     std::vector<Particle> particle;
     std::vector<unsigned char> taken;
-    std::vector<uint32_t> sub;
+    std::vector<uint32_t> home;                       // the particle's bin in 'close' (~0: a far one)
+    std::vector<uint32_t> sub, inner;
     std::vector<uint32_t> key;
     std::vector<Particle> sorted;
+    Window::Held held;                                // (particles on disk: the group of the layer looked at last)
 
     explicit Shell(Bins const &b) : B( b ) {}
     void clear(Task const &t)
     {
-        number.clear(); place.clear(); particle.clear(); taken.clear(); sub.clear();
+        number.clear(); place.clear(); particle.clear(); taken.clear(); home.clear(); sub.clear(); inner.clear();
         for (int d = 0; d < 3; ++d) { corner[d] = t.lo[d] - 12; dim[d] = t.hi[d] - t.lo[d] + 24; }
-        close.assign( size_t( dim[0] ) * size_t( dim[1] ) * size_t( dim[2] ), ~0u );
+        close.resize( size_t( dim[0] ) * size_t( dim[1] ) * size_t( dim[2] ) );
+        Near *to = close.data();
+        for (long i = corner[0]; i < corner[0] + dim[0]; ++i)
+            for (long j = corner[1]; j < corner[1] + dim[1]; ++j)
+            {
+                long period;
+                size_t const row = B.cell( wrap( i, B.n[0], period ), wrap( j, B.n[1], period ), 0 );
+                bool const own = i >= t.lo[0] && i < t.hi[0] && j >= t.lo[1] && j < t.hi[1];
+                long k = wrap( corner[2], B.n[2], period );
+                for (long u = corner[2]; u < corner[2] + dim[2]; ++u, ++to)
+                {
+                    to->place = ~0u;
+                    to->left = own && u >= t.lo[2] && u < t.hi[2] ? 0u : B.start[row + size_t( k ) + 1] - B.start[row + size_t( k )];
+                    k = k + 1 < B.n[2] ? k + 1 : 0;
+                }
+            }
     }
-
-    static void fetch(Bins const &B, size_t const i, double const (&shift)[3], Particle &p)
+    // the bin's place in 'close', or -1
+    long near(long const i, long const j, long const k) const
     {
-        float const *const x = B.at( i, B.in.position ), *const v = B.at( i, B.in.velocity );
+        long const u = i - corner[0], v = j - corner[1], w = k - corner[2];
+        return u >= 0 && u < dim[0] && v >= 0 && v < dim[1] && w >= 0 && w < dim[2] ? ( u * dim[1] + v ) * dim[2] + w : -1;
+    }
+    void take(size_t const q) { taken[q] = 1; if ( home[q] != ~0u ) --close[home[q]].left; }
+
+    static void fetch(Bins const &B, char const *const record, double const (&shift)[3], Particle &p)
+    {
+        float const *const x = reinterpret_cast<float const*>( record + B.in.position ), *const v = reinterpret_cast<float const*>( record + B.in.velocity );
         for (int d = 0; d < 3; ++d) { p.x[d] = B.place( x[d], d ) + shift[d]; p.v[d] = d < B.in.components ? v[d] : 0.f; }
-        p.w = *B.at( i, B.in.weight );
+        p.w = B.in.weightOfAll > 0.f ? B.in.weightOfAll : *reinterpret_cast<float const*>( record + B.in.weight );
     }
     static long wrap(long const i, long const n, long &period)
     {
@@ -275,151 +466,303 @@ struct Shell
         return i - period * n;
     }
 
-    // the bin i, j, k (of the unwrapped grid)
-    Place const &bin(long const i, long const j, long const k)
+    // the number of the place that is the bin i, j, k (of the unwrapped grid)
+    uint32_t bin(long const i, long const j, long const k)
     {
-        long const u[3] = { i - corner[0], j - corner[1], k - corner[2] };
-        if ( u[0] >= 0 && u[0] < dim[0] && u[1] >= 0 && u[1] < dim[1] && u[2] >= 0 && u[2] < dim[2] )
+        long const by = near( i, j, k );
+        if ( by >= 0 )
         {
-            uint32_t &h = close[size_t( ( u[0] * dim[1] + u[1] ) * dim[2] + u[2] )];
-            if ( h != ~0u ) return place[h];
+            uint32_t &h = close[size_t( by )].place;
+            if ( h != ~0u ) return h;
             h = uint32_t( place.size() );
         }
         else
         {
             uint64_t const name = uint64_t( i + ( 1L << 20 ) ) << 42 | uint64_t( j + ( 1L << 20 ) ) << 21 | uint64_t( k + ( 1L << 20 ) );
             auto const made = number.emplace( name, uint32_t( place.size() ) );
-            if ( !made.second ) return place[made.first->second];
+            if ( !made.second ) return made.first->second;
         }
         long period[3];
         long const at[3] = { wrap( i, B.n[0], period[0] ), wrap( j, B.n[1], period[1] ), wrap( k, B.n[2], period[2] ) };
         double const shift[3] = { double( period[0] ) * B.period[0], double( period[1] ) * B.period[1], double( period[2] ) * B.period[2] };
         size_t const c = B.cell( at[0], at[1], at[2] ), a = B.start[c], m = B.start[c + 1] - a;
+        uint32_t const its = uint32_t( place.size() );
         Place P;
         P.at = particle.size();
         P.n = uint32_t( m );
-        P.s = m > 48 ? std::min( 64, int( std::cbrt( double( m ) / 6. ) ) ) : 1;
-        P.sub = sub.size();
+        P.s = 1;
+        P.sub = 0;
+        for (int d = 0; d < 3; ++d) { P.step[d] = B.width[d]; P.corner[d] = double( d == 0 ? i : d == 1 ? j : k ) * B.width[d]; }
         particle.resize( P.at + m );
         taken.resize( P.at + m, 0 );
+        home.resize( P.at + m, by >= 0 ? uint32_t( by ) : ~0u );
         Particle *const to = particle.data() + P.at;
-        for (size_t q = 0; q < m; ++q)
+        if ( m > 0 )
         {
-            if ( q + 8 < m ) __builtin_prefetch( B.at( B.index[a + q + 8], B.in.position ) );
-            fetch( B, B.index[a + q], shift, to[q] );
-        }
-        if ( P.s > 1 )
-        {
-            long const cells[3] = { i, j, k };
-            size_t const s = size_t( P.s ), s3 = s * s * s;
-            sub.resize( P.sub + s3 + 1, 0 );
-            uint32_t *const first = &sub[P.sub];
-            key.resize( m );
+            Records const R = B.records( at[0], held );
             for (size_t q = 0; q < m; ++q)
             {
-                size_t h = 0;
-                for (int d = 0; d < 3; ++d)
-                    h = h * s + size_t( std::max( 0L, std::min( long( s ) - 1, long( ( to[q].x[d] / B.width[d] - double( cells[d] ) ) * double( s ) ) ) ) );
-                key[q] = uint32_t( h );
-                ++first[h + 1];
+                if ( q + 8 < m ) __builtin_prefetch( R.at( a + q + 8 ) + B.in.position );
+                fetch( B, R.at( a + q ), shift, to[q] );
             }
-            for (size_t h = 0; h < s3; ++h) first[h + 1] += first[h];
-            sorted.assign( to, to + m );
-            std::vector<uint32_t> &next = order;
-            next.assign( first, first + s3 );
-            for (size_t q = 0; q < m; ++q) to[next[key[q]]++] = sorted[q];
         }
         place.push_back( P );
-        return place.back();
+        if ( m > crowded ) split( its );
+        return its;
+    }
+
+    // The particles of a crowded place into smaller cells, some six to each if they were spread evenly
+    void split(uint32_t const which)
+    {
+        Place P = place[which];
+        Particle *const to = particle.data() + P.at;
+        P.s = std::min( 64, int( std::cbrt( double( P.n ) / 6. ) ) );
+        P.sub = sub.size();
+        for (double &l : P.step) l /= P.s;
+        place[which] = P;
+        size_t const s = size_t( P.s ), s3 = s * s * s;
+        sub.resize( P.sub + s3 + 1, 0 );
+        inner.resize( P.sub + s3 + 1, 0 );
+        uint32_t *const first = &sub[P.sub];
+        key.resize( P.n );
+        for (size_t q = 0; q < P.n; ++q)
+        {
+            size_t h = 0;
+            for (int d = 0; d < 3; ++d) h = h * s + size_t( std::max( 0L, std::min( long( s ) - 1, long( ( to[q].x[d] - P.corner[d] ) / P.step[d] ) ) ) );
+            key[q] = uint32_t( h );
+            ++first[h + 1];
+        }
+        for (size_t h = 0; h < s3; ++h) first[h + 1] += first[h];
+        sorted.assign( to, to + P.n );
+        order.assign( first, first + s3 );
+        for (size_t q = 0; q < P.n; ++q) to[order[key[q]]++] = sorted[q];
+        // (not on and on: particles at one place cannot be told apart)
+        if ( P.step[0] < 1e-4 * B.width[0] ) return;
+        for (size_t h = 0; h < s3; ++h)
+        {
+            uint32_t const from = sub[P.sub + h], m = sub[P.sub + h + 1] - from;
+            if ( m <= crowded ) continue;
+            Place Q = P;
+            Q.at += from;
+            Q.n = m;
+            size_t const c[3] = { h / ( s * s ), h / s % s, h % s };
+            for (int d = 0; d < 3; ++d) Q.corner[d] += double( c[d] ) * P.step[d];
+            uint32_t const its = inner[P.sub + h] = uint32_t( place.size() );
+            place.push_back( Q );
+            split( its );
+        }
     }
     std::vector<uint32_t> order;
+    size_t tried = 0;                                 // particles that the searches looked at, over all tasks
 
-    // f(particle's number) for the shell's particles in the box lo .. hi and, with r2 >= 0, in the sphere, that are not taken (1) yet.
-    // The bins of the task's own box (own) are passed over, and those within the box seenLo .. seenHi, which holds none that f wants
-    template <class F> void find(double const (&lo)[3], double const (&hi)[3], double const (&centre)[3], double const r2, Task const &own,
-                                 double const (&seenLo)[3], double const (&seenHi)[3], F &&f)
+    // f(particle's number) for the particles to begin with: the bins within 'margin' of the task's box lo .. hi, and of the crowded ones
+    // their rims. Whole bins: a sphere that meets no bin with particles left is free without a look at any
+    template <class F> void around(Task const &t, double const margin, double const (&lo)[3], double const (&hi)[3], F &&f)
     {
         long a[3], b[3];
-        double const r = r2 >= 0. ? std::sqrt( r2 ) : 0.;
+        for (int d = 0; d < 3; ++d) { long const m = long( std::ceil( margin / B.width[d] ) ); a[d] = t.lo[d] - m; b[d] = t.hi[d] + m; }
+        auto const gap = [&](long const i, int const d) { return i < t.lo[d] ? double( t.lo[d] - i - 1 ) * B.width[d] : i >= t.hi[d] ? double( i - t.hi[d] ) * B.width[d] : 0.; };
+        for (long i = a[0]; i < b[0]; ++i) for (long j = a[1]; j < b[1]; ++j)
+        {
+            double const p = gap( i, 0 ), q = gap( j, 1 ), pq = p * p + q * q;
+            if ( pq > margin * margin ) continue;
+            long period;
+            size_t const row = B.cell( wrap( i, B.n[0], period ), wrap( j, B.n[1], period ), 0 );
+            bool const own = i >= t.lo[0] && i < t.hi[0] && j >= t.lo[1] && j < t.hi[1];
+            long at = wrap( a[2], B.n[2], period );
+            for (long k = a[2]; k < b[2]; ++k, at = at + 1 < B.n[2] ? at + 1 : 0)
+            {
+                if ( own && k >= t.lo[2] && k < t.hi[2] ) continue;
+                uint32_t const m = B.start[row + size_t( at ) + 1] - B.start[row + size_t( at )];
+                double const w = gap( k, 2 ), far = m > crowded ? std::min( margin, rimOf( B, m ) ) : margin, far2 = far * far;
+                if ( m == 0 || pq + w * w > far2 ) continue;
+                Place const P = place[bin( i, j, k )];
+                for (size_t q = P.at; q < P.at + P.n; ++q)
+                {
+                    double const *const x = particle[q].x;
+                    double s = 0.;
+                    if ( m > crowded ) for (int d = 0; d < 3; ++d) { double const g = std::max( 0., std::max( lo[d] - x[d], x[d] - hi[d] ) ); s += g * g; }
+                    if ( s <= far2 ) f( q );
+                }
+            }
+        }
+    }
+
+    // The steps a .. b along an axis, the nearest to a place p first (all in steps; step i reaches from i to i + 1), and the squares of
+    // their distances from it, in the unit in which a step is 'side'. A step counts as 'slack' wider than it is, for the rounding
+    struct Steps
+    {
+        int n;
+        long at[64];
+        double far[64];
+        void set(long const a, long const b, double const p, double const side, double const slack)
+        {
+            auto const off = [&](long const i) { return std::max( 0., std::max( double( i ) - p, p - double( i + 1 ) ) - slack ); };
+            n = 0;
+            long down = p < double( a ) ? a : p >= double( b ) ? b : long( std::floor( p ) ), up = down + 1;
+            while ( down >= a || up <= b )
+            {
+                double const l = down >= a ? off( down ) : 1e300, h = up <= b ? off( up ) : 1e300, g = std::min( l, h ) * side;
+                far[n] = g * g;
+                at[n++] = l <= h ? down-- : up++;
+            }
+        }
+    };
+
+    // What a search asks of a particle, and of a cell (its corner and its sides), besides the distance: nothing ...
+    struct Any
+    {
+        bool operator()(double const *) const { return true; }
+        bool meets(double const (&)[3], double const (&)[3]) const { return true; }
+    };
+    // ... or to lie in a sphere and in the box lo .. hi
+    struct Inside
+    {
+        double const (&centre)[3], r2, (&lo)[3], (&hi)[3];
+        bool operator()(double const *const x) const
+        {
+            double const p = x[0] - centre[0], s = x[1] - centre[1], t = x[2] - centre[2];
+            return p * p + s * s + t * t <= r2 && x[0] >= lo[0] && x[0] <= hi[0] && x[1] >= lo[1] && x[1] <= hi[1] && x[2] >= lo[2] && x[2] <= hi[2];
+        }
+        bool meets(double const (&corner)[3], double const (&side)[3]) const
+        {
+            double s = 0.;
+            for (int d = 0; d < 3; ++d)
+            {
+                double const slack = 1e-6 * side[d], a = corner[d] - slack, b = corner[d] + side[d] + slack, g = std::max( 0., std::max( a - centre[d], centre[d] - b ) );
+                if ( b < lo[d] || a > hi[d] ) return false;
+                s += g * g;
+            }
+            return s <= r2;
+        }
+    };
+
+    // The particles of a place that are not in the tessellation yet and lie no farther from a point than 'reach' (a square, as all
+    // distances here), the smaller cells of a crowded one from the nearest on: f(its number, its distance) for each one that 'in'
+    // takes. f may lower 'reach', and so only a few cells are looked into for the nearest one
+    template <class In, class F> void inPlace(uint32_t const which, double const (&from)[3], double &reach, In const &in, F &&f)
+    {
+        Place const &P = place[which];
+        auto const test = [&](size_t const a, size_t const b)
+        {
+            tried += b - a;
+            for (size_t q = a; q < b; ++q)
+            {
+                double const *const x = particle[q].x, u = x[0] - from[0], v = x[1] - from[1], w = x[2] - from[2], far = u * u + v * v + w * w;
+                if ( far <= reach && taken[q] != 1 && in( x ) ) f( q, far );
+            }
+        };
+        if ( P.s == 1 ) { test( P.at, P.at + P.n ); return; }
+        double const r = std::sqrt( reach );
+        Steps to[3];
         for (int d = 0; d < 3; ++d)
         {
-            double const l = r2 >= 0. ? std::max( lo[d], centre[d] - r ) : lo[d], h = r2 >= 0. ? std::min( hi[d], centre[d] + r ) : hi[d];
+            double const p = ( from[d] - P.corner[d] ) / P.step[d], e = r / P.step[d] + 1e-6;
+            long const a = long( std::max( 0., std::floor( std::min( p - e, 64. ) ) ) ), b = long( std::min( double( P.s - 1 ), std::floor( std::max( p + e, -1. ) ) ) );
+            if ( a > b ) return;
+            to[d].set( a, b, p, P.step[d], 1e-6 );
+        }
+        for (int p = 0; p < to[0].n && to[0].far[p] <= reach; ++p)
+            for (int q = 0; q < to[1].n && to[0].far[p] + to[1].far[q] <= reach; ++q)
+                for (int t = 0; t < to[2].n && to[0].far[p] + to[1].far[q] + to[2].far[t] <= reach; ++t)
+                {
+                    double const corner[3] = { P.corner[0] + double( to[0].at[p] ) * P.step[0], P.corner[1] + double( to[1].at[q] ) * P.step[1], P.corner[2] + double( to[2].at[t] ) * P.step[2] };
+                    if ( !in.meets( corner, P.step ) ) continue;
+                    size_t const h = P.sub + ( size_t( to[0].at[p] ) * size_t( P.s ) + size_t( to[1].at[q] ) ) * size_t( P.s ) + size_t( to[2].at[t] );
+                    if ( inner[h] ) inPlace( inner[h], from, reach, in, f ); else test( P.at + sub[h], P.at + sub[h + 1] );
+                }
+    }
+
+    // The same for all bins that a sphere of radius r, no more than a few of them across, meets, with the distances from its centre and
+    // its square to begin with. False: the sphere reaches over the bins near the task
+    template <class F> bool inSphere(double const (&centre)[3], double const r, double &reach, F &&f)
+    {
+        long a[3], b[3];
+        double at[3];
+        for (int d = 0; d < 3; ++d)
+        {
+            at[d] = centre[d] / B.width[d] - double( corner[d] );       // (in bins, from the first one near the task)
+            double const s = r / B.width[d] + 1e-9, l = at[d] - s, h = at[d] + s;
+            if ( !( l >= 0. && h < double( dim[d] ) ) ) return false;
+            a[d] = long( l ); b[d] = long( h );
+        }
+        // nothing left in any of them, as a rule
+        uint32_t any = 0;
+        for (long i = a[0]; i <= b[0]; ++i)
+            for (long j = a[1]; j <= b[1]; ++j)
+            {
+                Near const *const row = &close[size_t( ( i * dim[1] + j ) * dim[2] )];
+                for (long k = a[2]; k <= b[2]; ++k) any |= row[k].left;
+            }
+        if ( any == 0 ) return true;
+        Steps to[3];
+        for (int d = 0; d < 3; ++d) to[d].set( a[d], b[d], at[d], B.width[d], 1e-9 );
+        for (int p = 0; p < to[0].n && to[0].far[p] <= reach; ++p)
+            for (int q = 0; q < to[1].n && to[0].far[p] + to[1].far[q] <= reach; ++q)
+            {
+                Near const *const row = &close[size_t( ( to[0].at[p] * dim[1] + to[1].at[q] ) * dim[2] )];
+                for (int t = 0; t < to[2].n && to[0].far[p] + to[1].far[q] + to[2].far[t] <= reach; ++t)
+                    if ( row[to[2].at[t]].left )
+                        inPlace( bin( corner[0] + to[0].at[p], corner[1] + to[1].at[q], corner[2] + to[2].at[t] ), centre, reach, Any(), f );
+            }
+        return true;
+    }
+
+    // ... for the particles in the sphere and the box lo .. hi, however far off, with the distances from a place 'from' in the box;
+    // the bins within the box seenLo .. seenHi are passed over
+    template <class F> void inBox(double const (&lo)[3], double const (&hi)[3], double const (&centre)[3], double const r2,
+                                  double const (&seenLo)[3], double const (&seenHi)[3], double const (&from)[3], double &reach, F &&f)
+    {
+        long a[3], b[3], c[3], e[3];        // (the bins seen: c .. e - 1)
+        double const r = std::sqrt( r2 ), most = r2 * ( 1. + 1e-9 );
+        for (int d = 0; d < 3; ++d)
+        {
+            double const l = std::max( lo[d], centre[d] - r ), h = std::min( hi[d], centre[d] + r );
             if ( !( l <= h ) ) return;
             a[d] = long( std::floor( l / B.width[d] - 1e-9 ) );
             b[d] = long( std::floor( h / B.width[d] + 1e-9 ) );
+            c[d] = long( std::ceil( seenLo[d] / B.width[d] + 1e-9 ) );
+            e[d] = long( std::floor( seenHi[d] / B.width[d] - 1e-9 ) );
         }
-        long c[3], e[3];                    // the bins seen: c .. e - 1
-        for (int d = 0; d < 3; ++d) { c[d] = long( std::ceil( seenLo[d] / B.width[d] + 1e-9 ) ); e[d] = long( std::floor( seenHi[d] / B.width[d] - 1e-9 ) ); }
-        auto const apart = [&](double const (&cl)[3], double const (&cs)[3])   // is the cell (corner, side) out of the sphere?
-        {
-            double s = 0.;
-            for (int d = 0; d < 3; ++d) { double const g = std::max( 0., std::max( cl[d] - centre[d], centre[d] - cl[d] - cs[d] ) ); s += g * g; }
-            return s > r2 * ( 1. + 1e-9 );
-        };
-        double const most = r2 * ( 1. + 1e-9 );
-        auto const off = [&](long const i, int const d)      // how far the bins i along axis d are from the sphere's centre
-        { return std::max( 0., std::max( double( i ) * B.width[d] - centre[d], centre[d] - double( i + 1 ) * B.width[d] ) ); };
+        auto const off = [&](long const i, int const d, double const (&p)[3])      // how far the bins i along axis d are from the place p
+        { return std::max( 0., std::max( double( i ) * B.width[d] - p[d], p[d] - double( i + 1 ) * B.width[d] ) - 1e-9 * B.width[d] ); };
+        Inside const in{ centre, r2, lo, hi };
         for (long i = a[0]; i <= b[0]; ++i) for (long j = a[1]; j <= b[1]; ++j)
         {
-            long from = a[2], to = b[2];
-            if ( r2 >= 0. )
+            double const p = off( i, 0, centre ), q = off( j, 1, centre ), rest = most - p * p - q * q, u = off( i, 0, from ), v = off( j, 1, from );
+            if ( rest < 0. || u * u + v * v > reach ) continue;
+            double const h = std::sqrt( rest );
+            long const first = std::max( a[2], long( std::floor( ( centre[2] - h ) / B.width[2] - 1e-9 ) ) );
+            long const last = std::min( b[2], long( std::floor( ( centre[2] + h ) / B.width[2] + 1e-9 ) ) );
+            if ( last < first ) continue;
+            // (a box that is empty over long stretches: past them a row, or a bin, at a time)
+            long period;
+            size_t const row = B.cell( wrap( i, B.n[0], period ), wrap( j, B.n[1], period ), 0 );
+            auto const none = [&](long const k, long const n) { return B.start[row + size_t( k )] == B.start[row + size_t( k + n )]; };
+            long const start = wrap( first, B.n[2], period ), n = std::min( last - first + 1, B.n[2] ), one = std::min( n, B.n[2] - start );
+            if ( none( start, one ) && none( 0, n - one ) ) continue;
+            bool const through = i >= c[0] && i < e[0] && j >= c[1] && j < e[1];
+            long at = start;
+            for (long k = first; k <= last; ++k, at = at + 1 < B.n[2] ? at + 1 : 0)
             {
-                double const p = off( i, 0 ), q = off( j, 1 ), rest = most - p * p - q * q;
-                if ( rest < 0. ) continue;
-                double const h = std::sqrt( rest );
-                from = std::max( from, long( std::floor( ( centre[2] - h ) / B.width[2] - 1e-9 ) ) );
-                to = std::min( to, long( std::floor( ( centre[2] + h ) / B.width[2] + 1e-9 ) ) );
+                if ( through && k >= c[2] && k < e[2] ) { k = e[2] - 1; at = wrap( k, B.n[2], period ); continue; }
+                if ( none( at, 1 ) ) continue;
+                double const w = off( k, 2, from );
+                if ( u * u + v * v + w * w > reach ) continue;
+                if ( long const by = near( i, j, k ); by >= 0 && close[size_t( by )].left == 0 ) continue;
+                inPlace( bin( i, j, k ), from, reach, in, f );
             }
-            bool const through = i >= c[0] && i < e[0] && j >= c[1] && j < e[1], owned = i >= own.lo[0] && i < own.hi[0] && j >= own.lo[1] && j < own.hi[1];
-        for (long k = from; k <= to; ++k)
-        {
-            if ( through && k >= c[2] && k < e[2] ) { k = e[2] - 1; continue; }
-            if ( owned && k >= own.lo[2] && k < own.hi[2] ) { k = own.hi[2] - 1; continue; }
-            double const corner[3] = { double( i ) * B.width[0], double( j ) * B.width[1], double( k ) * B.width[2] };
-            double const side[3] = { B.width[0], B.width[1], B.width[2] };
-            Place const P = bin( i, j, k );
-            auto const test = [&](size_t const from, size_t const to)
-            {
-                for (size_t q = from; q < to; ++q)
-                {
-                    if ( taken[q] == 1 ) continue;
-                    double const *const x = particle[q].x;
-                    if ( x[0] < lo[0] || x[0] > hi[0] || x[1] < lo[1] || x[1] > hi[1] || x[2] < lo[2] || x[2] > hi[2] ) continue;
-                    if ( r2 >= 0. )
-                    {
-                        double const p = x[0] - centre[0], s = x[1] - centre[1], t = x[2] - centre[2];
-                        if ( p * p + s * s + t * t > r2 ) continue;
-                    }
-                    f( q );
-                }
-            };
-            if ( P.s == 1 ) { test( P.at, P.at + P.n ); continue; }
-            double const small[3] = { side[0] / P.s, side[1] / P.s, side[2] / P.s };
-            long u[3], v[3];
-            for (int d = 0; d < 3; ++d)
-            {
-                double const l = r2 >= 0. ? std::max( lo[d], centre[d] - r ) : lo[d], h = r2 >= 0. ? std::min( hi[d], centre[d] + r ) : hi[d];
-                u[d] = std::max( 0L, std::min( long( P.s ) - 1, long( std::floor( ( l - corner[d] ) / small[d] - 1e-6 ) ) ) );
-                v[d] = std::max( 0L, std::min( long( P.s ) - 1, long( std::floor( ( h - corner[d] ) / small[d] + 1e-6 ) ) ) );
-            }
-            for (long p = u[0]; p <= v[0]; ++p) for (long q = u[1]; q <= v[1]; ++q) for (long t = u[2]; t <= v[2]; ++t)
-            {
-                if ( r2 >= 0. )
-                {
-                    double const c[3] = { corner[0] + ( double( p ) - 1e-6 ) * small[0], corner[1] + ( double( q ) - 1e-6 ) * small[1], corner[2] + ( double( t ) - 1e-6 ) * small[2] };
-                    double const w[3] = { small[0] * ( 1. + 2e-6 ), small[1] * ( 1. + 2e-6 ), small[2] * ( 1. + 2e-6 ) };
-                    if ( apart( c, w ) ) continue;
-                }
-                size_t const h = ( size_t( p ) * size_t( P.s ) + size_t( q ) ) * size_t( P.s ) + size_t( t );
-                test( P.at + sub[P.sub + h], P.at + sub[P.sub + h + 1] );
-            }
-        }
         }
     }
 };
 
 // What one thread keeps from task to task
-struct Maker
+struct Counts
+{
+    size_t points = 0, cells = 0, tets = 0, looked = 0, rounds = 0, merged = 0, flat = 0;
+    double selectSec = 0., delaunaySec = 0., certifySec = 0., densitySec = 0., depositSec = 0., rowSec = 0.;
+};
+struct Maker : Counts
 {
     Bins const &B;
     double const spacing;
@@ -433,11 +776,9 @@ struct Maker
     std::vector<size_t> waiting;            // the shell's particles that go into the tessellation next
     std::vector<double> star;
     std::vector<float> along;               // the points' x, in single precision
-    std::vector<uint32_t> again;            // cells that wait for new points
+    std::vector<uint32_t> again, later;     // cells that wait for new points; the first round's that hold none of the task's own
     std::vector<double> det;                // of the mesh's tetrahedra: six times the volume
     meshDeposit::Mesh mesh;
-    size_t points = 0, cells = 0, tets = 0, looked = 0, rounds = 0, merged = 0, flat = 0;
-    double selectSec = 0., delaunaySec = 0., certifySec = 0., densitySec = 0., depositSec = 0., rowSec = 0.;
     std::vector<float> rowDensity, rowVelocity, rowGradient;
 
     Maker(Bins const &b, double const s) : B( b ), spacing( s ), shell( b ) {}
@@ -473,57 +814,73 @@ struct Maker
             along.push_back( float( p.x[0] ) );
         };
         for (long i = t.lo[0]; i < t.hi[0]; ++i)
+        {
+            Records const R = B.records( i, shell.held );
             for (long j = t.lo[1]; j < t.hi[1]; ++j)
             {
                 size_t const a = B.start[B.cell( i, j, t.lo[2] )], b = B.start[B.cell( i, j, t.hi[2] - 1 ) + 1];
                 for (size_t q = a; q < b; ++q)
                 {
-                    if ( q + 12 < b ) __builtin_prefetch( B.at( B.index[q + 12], B.in.position ) );
+                    if ( q + 12 < b ) __builtin_prefetch( R.at( q + 12 ) + B.in.position );
                     Particle p;
-                    Shell::fetch( B, B.index[q], none, p );
+                    Shell::fetch( B, R.at( q ), none, p );
                     push( p );
                 }
             }
+        }
         int32_t const own = int32_t( w.size() );
         double lo[3], hi[3], size = 1.;
         for (int d = 0; d < 3; ++d) { lo[d] = double( t.lo[d] ) * B.width[d]; hi[d] = double( t.hi[d] ) * B.width[d]; size *= hi[d] - lo[d]; }
         double const local = std::cbrt( size / double( t.n ) );
         double margin = 2.5 * local;
         // (a sparse task beside a crowd: a thinner shell to begin with, and the certificate asks for what it needs of the crowd)
-        while ( margin > 0.01 * local && shellPoints( B, t, margin ) > shellMost( t ) ) margin *= 0.7;
-        double inner[3], outer[3];           // the box all of whose particles are in
-        auto const widen = [&](double const m, double (&l)[3], double (&h)[3]) { for (int d = 0; d < 3; ++d) { l[d] = lo[d] - m; h[d] = hi[d] + m; } };
-        widen( margin, inner, outer );
-        shell.find( inner, outer, none, -1., t, hi, lo, [&](size_t const q) { shell.taken[q] = 1; push( shell.particle[q] ); } );
+        while ( margin > 0.01 * local && shellPoints( B, t, margin, true, shellMost( t ) ) > shellMost( t ) ) margin *= 0.7;
+        shell.around( t, margin, lo, hi, [&](size_t const q) { shell.take( q ); push( shell.particle[q] ); } );
         double const most = *std::max_element( B.in.length, B.in.length + 3 );
         double box[6];
         for (int d = 0; d < 3; ++d) { box[d] = lo[d] - most; box[3 + d] = hi[d] + most; }
         t1 = now(); selectSec += t1 - t0; t0 = t1;
 
         T.build( x.data(), w.size(), box );
+        flatDelaunay::Tessellation::Walls const home = T.walls( lo, hi );
         // (the outer tetrahedron's four numbers)
         for (int k = 0; k < 4; ++k) { x.insert( x.end(), none, none + 3 ); v.insert( v.end(), 3, 0.f ); w.push_back( 0.f ); along.push_back( 0.f ); }
         t1 = now(); delaunaySec += t1 - t0; t0 = t1;
 
-        // THE CERTIFICATE. Of the tetrahedra around the wanted vertices each one's sphere must be free of particles
+        /* THE CERTIFICATE. Of the tetrahedra around the wanted vertices each one's sphere must be free of particles. One whose sphere is
+           stays, and is counted at once: its volume in the stars of its vertices, itself in the mesh if it is the task's own, whose
+           vertices are then wanted ones, with all the cells around them */
         need.assign( w.size(), 0 );
         std::fill_n( need.begin(), size_t( own ), 1 );
-        auto const owned = [&](flatDelaunay::Cell const &C)
-        {
-            return ( C.v[0] < own || C.v[1] < own || C.v[2] < own || C.v[3] < own ) && !atOuter( C ) && lowest( C ) < own;
-        };
+        star.assign( w.size(), 0. );
+        mesh.tet.clear();
+        det.clear();
+        double sum = 0.;
+        auto const mine = [&](flatDelaunay::Cell const &C) { return C.v[0] < own || C.v[1] < own || C.v[2] < own || C.v[3] < own; };
         auto const wanted = [&](flatDelaunay::Cell const &C) { return ( need[size_t( C.v[0] )] | need[size_t( C.v[1] )] | need[size_t( C.v[2] )] | need[size_t( C.v[3] )] ) != 0; };
-        // a cell whose sphere is found free stays. One of the task's own makes its vertices wanted ones, with all the cells around them
+        bool first = true;                   // the first round goes through all cells in their order, twice; the later ones from cell to cell
         auto const settle = [&](uint32_t const c)
         {
             T.note( c ) = 1;
             flatDelaunay::Cell const &C = T.at( c );
-            if ( !owned( C ) ) return;
+            if ( atOuter( C ) ) return;
+            size_t const i0 = size_t( C.v[0] ), i1 = size_t( C.v[1] ), i2 = size_t( C.v[2] ), i3 = size_t( C.v[3] );
+            double const *const p = &x[3 * i0], *const q = &x[3 * i1], *const r = &x[3 * i2], *const s = &x[3 * i3];
+            double const ax = q[0] - p[0], ay = q[1] - p[1], az = q[2] - p[2], bx = r[0] - p[0], by = r[1] - p[1], bz = r[2] - p[2];
+            double const cx = s[0] - p[0], cy = s[1] - p[1], cz = s[2] - p[2];
+            double const D = ax * ( by * cz - bz * cy ) + ay * ( bz * cx - bx * cz ) + az * ( bx * cy - by * cx );
+            star[i0] += D; star[i1] += D; star[i2] += D; star[i3] += D;
+            if ( !mine( C ) || lowest( C ) >= own ) return;
+            sum += D;
+            det.push_back( D );
+            uint32_t const tet[4] = { uint32_t( i0 ), uint32_t( i1 ), uint32_t( i2 ), uint32_t( i3 ) };
+            mesh.tet.insert( mesh.tet.end(), tet, tet + 4 );
             for (int k = 0; k < 4; ++k)
             {
                 int32_t const p = C.v[k];
                 if ( need[size_t( p )] ) continue;
                 need[size_t( p )] = 1;
+                if ( first ) continue;
                 around.assign( 1, int32_t( c ) );
                 for (size_t a = 0; a < around.size(); ++a)
                 {
@@ -534,103 +891,110 @@ struct Maker
                 }
             }
         };
-        stack.clear();
-        for (size_t c = 0, nc = T.cells(); c < nc; ++c) if ( T.at( c ).v[0] >= 0 && wanted( T.at( c ) ) ) stack.push_back( uint32_t( c ) );
-        for (;;)
+        auto const ask = [&](size_t const q)
         {
-            ++rounds;
-            again.clear();
-            more.clear();
-            waiting.clear();
+            if ( shell.taken[q] ) return;        // (another sphere's already)
+            shell.taken[q] = 2;
+            waiting.push_back( q );
+            more.insert( more.end(), shell.particle[q].x, shell.particle[q].x + 3 );
+            push( shell.particle[q] );
+        };
+        auto const check = [&](uint32_t const c)
+        {
+            flatDelaunay::Cell const &C = T.at( c );
+            // (within the task's box, all of whose particles are in the tessellation)
+            if ( flatDelaunay::Tessellation::within( C, home ) ) { settle( c ); return; }
+            double centre[3], r2;
+            T.sphereBound( c, centre, r2 );
+            if ( !( C.out < 1.001f * C.in ) )
+            {
+                double r, e;
+                vagueSphere( c, centre, r, e );
+                if ( !( e < 1e-3 * r ) )
+                {   // a sliver, its four points all but on one circle: its sphere lies in those of its neighbours. (Should one of
+                    // their particles do away with it, what it has added is some 10^-12 of its size, and it goes no further)
+                    settle( c );
+                    for (int k = 0; k < 4; ++k) if ( C.n[k] >= 4 && T.note( size_t( C.n[k] >> 2 ) ) != 1 ) stack.push_back( uint32_t( C.n[k] >> 2 ) );
+                    return;
+                }
+                r2 = ( r + 2. * e ) * ( r + 2. * e );
+            }
+            /* One particle for a sphere: the deepest one inside (or all of those on its surface, where they are on a lattice). A sphere
+               far larger than the bins is one of the tessellation's hull: of those in it one near the cell, looked for in a box around
+               the cell that grows by steps */
+            bool found = false;
+            double const r = std::sqrt( r2 );
+            size_t which = 0;
+            double best = 1e300;
+            ++looked;
+            double reach = r2;
+            if ( !( r < 3. * B.width[0] && shell.inSphere( centre, r, reach, [&](size_t const q, double const far)
+            {
+                if ( far < best ) { best = far; which = q; }
+                if ( far > r2 * ( 1. - 1e-6 ) ) ask( q ); else reach = best;
+                found = true;
+            } ) ) )
+            {
+                double g[3] = { 0., 0., 0. }, k = 0., seen[2][3], l[3], h[3];
+                for (int32_t const v : C.v)
+                    if ( !T.isOuter( v ) ) { for (int d = 0; d < 3; ++d) g[d] += x[3 * size_t( v ) + size_t( d )]; k += 1.; }
+                for (double &a : g) a /= k;
+                std::copy( g, g + 3, seen[0] ); std::copy( g, g + 3, seen[1] );
+                bool all = false;
+                for (double m = 2. * B.width[0]; !all && !found; m *= 2.)
+                {
+                    for (int d = 0; d < 3; ++d) { l[d] = g[d] - m; h[d] = g[d] + m; }
+                    reach = 4. * m * m;                  // (all of the box)
+                    shell.inBox( l, h, centre, r2, seen[0], seen[1], g, reach, [&](size_t const q, double const far) { reach = far; which = q; found = true; } );
+                    all = true;
+                    for (int d = 0; d < 3; ++d) { all = all && centre[d] - r > l[d] && centre[d] + r < h[d]; seen[0][d] = l[d]; seen[1][d] = h[d]; }
+                    if ( m > 4. * most ) { if ( !found ) throw std::runtime_error( "a tetrahedron as large as the box" ); break; }
+                }
+            }
+            if ( found ) ask( which );
+            if ( found ) again.push_back( c ); else settle( c );
+        };
+        auto const drain = [&]
+        {
             while ( !stack.empty() )
             {
                 uint32_t const c = stack.back();
                 stack.pop_back();
-                flatDelaunay::Cell const &C = T.at( c );
-                if ( C.v[0] < 0 || T.note( c ) == 1 ) continue;
-                double centre[3], r2;
-                T.sphereBound( c, centre, r2 );
-                bool const vague = !std::isfinite( r2 );
-                if ( vague )
-                {
-                    double r, e;
-                    vagueSphere( c, centre, r, e );
-                    if ( !( e < 1e-3 * r ) )
-                    {   // a sliver, its four points all but on one circle: its sphere lies in those of its neighbours
-                        settle( c );
-                        for (int k = 0; k < 4; ++k) if ( C.n[k] >= 4 && T.note( size_t( C.n[k] >> 2 ) ) != 1 ) stack.push_back( uint32_t( C.n[k] >> 2 ) );
-                        continue;
-                    }
-                    r2 = ( r + 2. * e ) * ( r + 2. * e );
-                }
-                bool in = true;
-                for (int d = 0; d < 3; ++d)
-                {
-                    double const a = centre[d] - inner[d], b = outer[d] - centre[d];
-                    in = in && a > 0. && b > 0. && a * a > r2 && b * b > r2;
-                }
-                // a box around the task that grows by steps: the sphere's nearest particles are enough to do away with it
-                bool found = false;
-                double m = margin, seen[2][3];
-                std::copy( inner, inner + 3, seen[0] ); std::copy( outer, outer + 3, seen[1] );
-                double const r = std::sqrt( r2 );
-                while ( !in && !found )
-                {
-                    m *= 1.5;
-                    double l[3], h[3];
-                    widen( m, l, h );
-                    ++looked;
-                    shell.find( l, h, centre, r2, t, seen[0], seen[1], [&](size_t const q)
-                    {
-                        found = true;
-                        if ( shell.taken[q] ) return;        // (another sphere's already)
-                        shell.taken[q] = 2;
-                        waiting.push_back( q );
-                        more.insert( more.end(), shell.particle[q].x, shell.particle[q].x + 3 );
-                        push( shell.particle[q] );
-                    } );
-                    in = true;
-                    for (int d = 0; d < 3; ++d) { in = in && centre[d] - r > l[d] && centre[d] + r < h[d]; seen[0][d] = l[d]; seen[1][d] = h[d]; }
-                    if ( m > 2. * most ) { if ( !found ) throw std::runtime_error( "a tetrahedron as large as the box" ); break; }
-                }
-                if ( found ) again.push_back( c ); else settle( c );
+                if ( T.at( c ).v[0] >= 0 && T.note( c ) != 1 ) check( c );
             }
-            if ( more.empty() ) break;
-            for (size_t const q : waiting) shell.taken[q] = 1;
-            t1 = now(); certifySec += t1 - t0; t0 = t1;
-            T.add( more.data(), more.size() / 3 );
-            t1 = now(); delaunaySec += t1 - t0; t0 = t1;
-            need.resize( w.size(), 0 );
-            stack.clear();
-            for (uint32_t const c : again) if ( T.at( c ).v[0] >= 0 && wanted( T.at( c ) ) ) stack.push_back( c );   // (it may be another cell now)
-            for (int32_t const c : T.made) if ( T.at( size_t( c ) ).v[0] >= 0 && wanted( T.at( size_t( c ) ) ) ) stack.push_back( uint32_t( c ) );
-        }
-        t1 = now(); certifySec += t1 - t0; t0 = t1;
-        if ( !T.left.empty() ) merge();
-
-        // THE DENSITIES of the wanted vertices, and the task's own tetrahedra
-        size_t const nc = T.cells(), np = w.size();
-        star.assign( np, 0. );
-        mesh.tet.clear();
-        det.clear();
-        double sum = 0.;
-        for (size_t c = 0; c < nc; ++c)
+        };
+        stack.clear(); again.clear(); more.clear(); waiting.clear(); later.clear();
+        ++rounds;
+        for (size_t c = 0, nc = T.cells(); c < nc; ++c)
         {
             flatDelaunay::Cell const &C = T.at( c );
             if ( C.v[0] < 0 ) continue;
-            size_t const i0 = size_t( C.v[0] ), i1 = size_t( C.v[1] ), i2 = size_t( C.v[2] ), i3 = size_t( C.v[3] );
-            if ( !( need[i0] | need[i1] | need[i2] | need[i3] ) || atOuter( C ) ) continue;
-            double const *const p = &x[3 * i0], *const q = &x[3 * i1], *const r = &x[3 * i2], *const s = &x[3 * i3];
-            double const ax = q[0] - p[0], ay = q[1] - p[1], az = q[2] - p[2], bx = r[0] - p[0], by = r[1] - p[1], bz = r[2] - p[2];
-            double const cx = s[0] - p[0], cy = s[1] - p[1], cz = s[2] - p[2];
-            double const D = ax * ( by * cz - bz * cy ) + ay * ( bz * cx - bx * cz ) + az * ( bx * cy - by * cx );
-            star[i0] += D; star[i1] += D; star[i2] += D; star[i3] += D;
-            if ( !owned( C ) ) continue;
-            sum += D;
-            det.push_back( D );
-            uint32_t const tet[4] = { uint32_t( i0 ), uint32_t( i1 ), uint32_t( i2 ), uint32_t( i3 ) };
-            mesh.tet.insert( mesh.tet.end(), tet, tet + 4 );
+            if ( mine( C ) ) check( uint32_t( c ) ); else later.push_back( uint32_t( c ) );
         }
+        for (uint32_t const c : later) if ( wanted( T.at( c ) ) ) check( c );
+        first = false;
+        drain();
+        while ( !more.empty() )
+        {
+            for (size_t const q : waiting) shell.take( q );
+            t1 = now(); certifySec += t1 - t0; t0 = t1;
+            T.add( more.data(), more.size() / 3 );
+            t1 = now(); delaunaySec += t1 - t0; t0 = t1;
+            ++rounds;
+            need.resize( w.size(), 0 );
+            star.resize( w.size(), 0. );
+            more.clear(); waiting.clear();
+            for (uint32_t const c : again) if ( T.at( c ).v[0] >= 0 && T.note( c ) != 1 && wanted( T.at( c ) ) ) stack.push_back( c );   // (it may be another cell now)
+            again.clear();
+            for (int32_t const c : T.made) if ( T.at( size_t( c ) ).v[0] >= 0 && wanted( T.at( size_t( c ) ) ) ) stack.push_back( uint32_t( c ) );
+            drain();
+        }
+        t1 = now(); certifySec += t1 - t0; t0 = t1;
+        shell.held.reset();
+        if ( !T.left.empty() ) merge();
+
+        // THE DENSITIES of the wanted vertices
+        size_t const nc = T.cells(), np = w.size();
         volume = sum / 6.;
         double const factor = 24. / B.in.meanDensity;      // (4 m / the star's volume, det / 6 each)
         mesh.rho.resize( np );
@@ -670,11 +1034,9 @@ struct Maker
     {
         T.circumsphere( c, centre, r );
         int32_t const *const q = T.at( c ).v;
-        double const *const p = &x[3 * size_t( q[0] )];
         double L2 = 0., t[3][3];
         for (int a = 0; a < 3; ++a)
             for (int d = 0; d < 3; ++d) { t[a][d] = T.point( size_t( q[a + 1] ) )[d] - T.point( size_t( q[0] ) )[d]; L2 += 3. * t[a][d] * t[a][d]; }
-        (void)p;
         double const det = std::fabs( t[0][0] * ( t[1][1] * t[2][2] - t[1][2] * t[2][1] ) + t[0][1] * ( t[1][2] * t[2][0] - t[1][0] * t[2][2] )
                                       + t[0][2] * ( t[1][0] * t[2][1] - t[1][1] * t[2][0] ) );
         double const L = std::sqrt( L2 );
@@ -780,6 +1142,8 @@ bool run(Input const &in, Row const &row, Progress const &progress, Report &R, s
 
     // what the particles add up to; a weight of zero or a number that is none is not for the sweep
     double massSum = 0., vMost = 0.;
+    if ( in.source ) { massSum = in.source->mass; vMost = in.source->fastest; }     // (looked at when they were written)
+    else
     {
         std::mutex m;
         bool good = true;
@@ -789,7 +1153,7 @@ bool run(Input const &in, Row const &row, Progress const &progress, Report &R, s
             bool ok = true;
             for (size_t i = a; i < b; ++i)
             {
-                float const *const p = B.at( i, in.position ), *const u = B.at( i, in.velocity ), q = *B.at( i, in.weight );
+                float const *const p = B.at( i, in.position ), *const u = B.at( i, in.velocity ), q = in.weightOfAll > 0.f ? in.weightOfAll : *B.at( i, in.weight );
                 double s = 0.;
                 for (int d = 0; d < 3; ++d)
                 {
@@ -805,15 +1169,16 @@ bool run(Input const &in, Row const &row, Progress const &progress, Report &R, s
             vMost = std::max( vMost, top );
         } );
         if ( !good ) { why = "a particle without weight, outside the box or with a value that is not a number"; return false; }
-        for (size_t i = 0; i < in.n; ++i) massSum += double( *B.at( i, in.weight ) );
+        for (size_t i = 0; i < in.n; ++i) massSum += double( in.weightOfAll > 0.f ? in.weightOfAll : *B.at( i, in.weight ) );
     }
-    B.build( spacing );
+    B.build();
     std::vector<Task> tasks;
     makeTasks( B, spacing, in.taskPoints ? in.taskPoints : size_t( 200000 ), threads, tasks );
     R.tasks = tasks.size();
-    if ( in.taskBytes > 0. )
-    {   // the largest tasks side by side: some 700 bytes to a particle, its tetrahedra and what they ask for
-        std::vector<size_t> with( tasks.size() );
+    std::vector<double> taskBytes( tasks.size(), 0. );
+    double room = in.taskBytes;
+    if ( room > 0. )
+    {   // some 700 bytes to a particle, its tetrahedra and what they ask for
         Bins::ranges( tasks.size(), threads, [&](size_t const a, size_t const b)
         {
             for (size_t k = a; k < b; ++k)
@@ -821,16 +1186,16 @@ bool run(Input const &in, Row const &row, Progress const &progress, Report &R, s
                 Task const &t = tasks[k];
                 double size = 1.;
                 for (int d = 0; d < 3; ++d) size *= double( t.hi[d] - t.lo[d] ) * B.width[d];
-                with[k] = std::min( shellPoints( B, t, 2.5 * std::cbrt( size / double( t.n ) ) ), shellMost( t ) );
+                taskBytes[k] = 700. * double( t.n + std::min( shellPoints( B, t, 2.5 * std::cbrt( size / double( t.n ) ), false, shellMost( t ) ), shellMost( t ) ) );
             }
         } );
-        size_t const side = std::min( with.size(), size_t( threads ) );
-        std::partial_sort( with.begin(), with.begin() + long( side ), with.end(), std::greater<size_t>() );
-        double bytes = 0.;
-        for (size_t k = 0; k < side; ++k) bytes += 700. * double( with[k] );
-        if ( bytes > in.taskBytes )
+        double const largest = *std::max_element( taskBytes.begin(), taskBytes.end() );
+        if ( largest > room and in.moreRoom ) room = in.moreRoom();
+        if ( largest > room and not in.onlyWay )
         {
-            why = "its unevenly spread particles want " + std::to_string( long( bytes / gb::kMemory + 0.5 ) ) + " GB of tessellations at once, more than the memory budget leaves";
+            char some[32];
+            std::snprintf( some, sizeof some, "%.2g", largest / gb::kMemory );
+            why = "its unevenly spread particles want a tessellation of " + std::string( some ) + " GB, more than the memory budget leaves";
             return false;
         }
     }
@@ -846,7 +1211,7 @@ bool run(Input const &in, Row const &row, Progress const &progress, Report &R, s
     S.uses.assign( S.planes.at.size(), 0 );
     {
         size_t crowd = 0;
-        for (size_t c = 0; c + 1 < B.start.size(); ++c) crowd = std::max( crowd, size_t( B.start[c + 1] - B.start[c] ) );
+        for (size_t c = 0; c < B.count(); ++c) crowd = std::max( crowd, size_t( B.start[c + 1] - B.start[c] ) );
         double const cellVolume = volume / ( double( nx ) * double( ny ) * double( nz ) );
         double const top = 256. * double( crowd ) * ( massSum / double( in.n ) ) / ( in.meanDensity * cellVolume );
         S.planes.densityScale = std::ldexp( 1., 61 - std::max( 0, int( std::ceil( std::log2( std::max( 1., top ) ) ) ) ) );
@@ -869,10 +1234,12 @@ bool run(Input const &in, Row const &row, Progress const &progress, Report &R, s
     size_t next = 0, front = 0, finished = 0;
     long out = early, gone = early;            // the next plane to hand out; ... when the last task was done
     size_t running = 0;                        // tasks being made
+    std::vector<double> holds( size_t( threads ), 0. );      // the bytes of each thread's tessellation, which stay with it for the next one ...
+    double inTasks = 0.;                       // ... and of all
     size_t const mostPlanes = in.mostPlanes ? in.mostPlanes : 2 * S.planes.at.size();
     long const slabs = slabsOf( B, spacing );
     size_t const slabPlanes = size_t( nx / slabs + 1 );
-    std::vector<long> ready;
+    std::deque<long> ready;                    // (from the first on: the copies of the grids are made of planes that lie together, grid_copies.h)
     size_t inHand = 0;                         // rows being handed out
     std::exception_ptr error;
     std::atomic<uint64_t> full{ 0 };
@@ -916,15 +1283,31 @@ bool run(Input const &in, Row const &row, Progress const &progress, Report &R, s
     };
     auto const work = [&](int const id)
     {
-        Maker &M = *makers[size_t( id )];
+        std::unique_ptr<Maker> &maker = makers[size_t( id )];
+        double &mine = holds[size_t( id )];
         std::unique_lock<std::mutex> lock( m );
+        auto const besides = [&](size_t const t) { return room <= 0. || inTasks - mine + std::max( mine, taskBytes[t] ) <= room; };
+        auto const afresh = [&]()              // the thread's memory given back; the lock is held
+        {
+            lock.unlock();
+            Counts const sofar = *maker;
+            size_t const tried = maker->shell.tried;
+            maker.reset();
+            maker.reset( new Maker( B, spacing ) );
+            static_cast<Counts &>( *maker ) = sofar;
+            maker->shell.tried = tried;
+            lock.lock();
+            inTasks -= mine;
+            mine = 0.;
+        };
         for (;;)
         {
             if ( error ) return;
+            Maker &M = *maker;
             if ( !ready.empty() )
             {
-                long const u = ready.back();
-                ready.pop_back();
+                long const u = ready.front();
+                ready.pop_front();
                 ++inHand;
                 int64_t const *const at = S.planes.at[size_t( u )], *const above = S.planes.at[size_t( u + 1 < nx ? u + 1 : 0 )];
                 lock.unlock();
@@ -942,12 +1325,17 @@ bool run(Input const &in, Row const &row, Progress const &progress, Report &R, s
                 cv.notify_all();
                 continue;
             }
-            // (no task of a further slab while the planes that wait for a slow one leave no room for that slab's)
-            if ( phase == SWEEP && next < tasks.size() && ( S.held + slabPlanes <= mostPlanes || running == 0
-                                                            || slabAt( B, slabs, tasks[next].lo[0] ) == slabAt( B, slabs, tasks[front].lo[0] ) ) )
+            // (no task of a further slab while the planes that wait for a slow one leave no room for that slab's, and none beside
+            // others that leave its tessellation no room: around a large halo's core fewer threads work, and those that wait keep nothing)
+            if ( phase == SWEEP && next < tasks.size()
+                 && ( running == 0 || ( ( S.held + slabPlanes <= mostPlanes || slabAt( B, slabs, tasks[next].lo[0] ) == slabAt( B, slabs, tasks[front].lo[0] ) )
+                                        && besides( next ) ) ) )
             {
                 size_t const t = next++;
                 ++running;
+                inTasks += std::max( mine, taskBytes[t] ) - mine;
+                mine = std::max( mine, taskBytes[t] );
+                if ( room > 0. && inTasks > room ) cv.notify_all();      // (alone: the others give up theirs)
                 lock.unlock();
                 try
                 {
@@ -968,6 +1356,7 @@ bool run(Input const &in, Row const &row, Progress const &progress, Report &R, s
                     M.mesh.v.swap( M.v );
                     M.depositSec += now() - t1;
                     lock.lock();
+                    if ( room > 0. && taskBytes[t] * double( threads ) > room ) afresh();      // (a large one's is not kept for the next)
                 }
                 catch (...)
                 {
@@ -1023,6 +1412,12 @@ bool run(Input const &in, Row const &row, Progress const &progress, Report &R, s
                 continue;
             }
             if ( phase == END && ready.empty() && inHand == 0 ) return;
+            if ( room > 0. && mine > 0. && ( inTasks > room || ( phase == SWEEP && next < tasks.size() && !besides( next ) ) ) )
+            {
+                afresh();
+                cv.notify_all();
+                continue;
+            }
             cv.wait( lock );
         }
     };
@@ -1035,12 +1430,13 @@ bool run(Input const &in, Row const &row, Progress const &progress, Report &R, s
     }
     for (auto const &M : makers)
     {
-        R.points += M->points; R.cells += M->cells; R.tets += M->tets; R.looked += M->looked; R.rounds += M->rounds; R.merged += M->merged; R.flat += M->flat;
+        R.points += M->points; R.cells += M->cells; R.tets += M->tets; R.looked += M->looked; R.tried += M->shell.tried; R.rounds += M->rounds; R.merged += M->merged; R.flat += M->flat;
         R.selectSec += M->selectSec; R.delaunaySec += M->delaunaySec; R.certifySec += M->certifySec; R.densitySec += M->densitySec;
         R.depositSec += M->depositSec; R.rowSec += M->rowSec;
     }
     R.deposit = deposit.report();
     R.planesHeld = S.most;
+    if ( B.window ) R.readBack = B.window->readBytes() / ( double( in.n ) * double( in.stride ) );
     R.planeBytes = double( S.words ) * sizeof( int64_t );
     if ( error )
     {

@@ -186,4 +186,4 @@ check("the record: up to date, a changed grid rewritten, --suffixes, --force, a 
       t_record)
 check("--keep-free and --keep-free-gb write nothing (a note); no density: nothing to do", t_keep_free)
 check("a batch: one output failing leaves the others copied (exit 1, the failure named)", t_batch)
-summary()
+raise SystemExit(summary())

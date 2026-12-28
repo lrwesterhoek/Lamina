@@ -2,6 +2,7 @@
 #include "explore_server.h"
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <csignal>
 #include <cstdio>
@@ -183,9 +184,10 @@ TessState tess_state(const ServerPlan& p) {
     return tessellation_state(p.cache_dir, tess_run(*p.kw));
 }
 
-bool tess_quick(const ServerPlan& p, double ram_bytes) {
+bool tess_quick(const ServerPlan& p, double ram_bytes) { return p.ok() && tess_quick(p, tess_state(p), ram_bytes); }
+bool tess_quick(const ServerPlan& p, const TessState& now, double ram_bytes) {
     if (!p.ok()) return false;
-    if (tess_state(p).ready) return true;
+    if (now.ready) return true;
     const auto cost = server_cost(p.kw->snapshot, p.kw->phase_space, ram_bytes);
     return cost && !cost->split;
 }
@@ -219,10 +221,10 @@ double cache_need_gb(const ServerPlan& p, const ServerCost& cost) {
     return cost.disk_bytes(p.opts.flat_mesh, compact(p)) / gb::kDisk;
 }
 
-std::string tessellation_text(const ServerPlan& p, double ram_bytes) {
+std::string tessellation_text(const ServerPlan& p, double ram_bytes) { return tessellation_text(p, p.ok() ? tess_state(p) : TessState{}, ram_bytes); }
+std::string tessellation_text(const ServerPlan& p, const TessState& st, double ram_bytes) {
     if (!p.kw) return kNoSnapshotText;
     if (!p.problem.empty()) return p.problem;
-    const TessState st = tess_state(p);
     const std::string size = gb::disk(double(st.bytes));
     if (st.ready) return "Ready, " + size;
     if (st.complete) return "Built, " + size + "; the first load takes longer";
@@ -395,8 +397,18 @@ PointZoomPlan point_zoom_plan(const OutputSet& o, const ZoomRegion& z, int sub) 
     return p;
 }
 
-ZoomFields point_zoom_eval(const PointZoomPlan& p, QueryServer& s,
-                           const std::function<bool(uint64_t, uint64_t)>& progress) {
+namespace {
+// Pixels of a point zoom that go to the server together: every one of these rows in every one of these columns, whose points
+// so make a grid (what the server answers fastest)
+struct ZoomPart {
+    std::vector<int32_t> rows, cols;
+    std::vector<double> points;                      // point order: pixel, slab cell, then the sub-rows and sub-columns
+    int64_t pixels() const { return int64_t(rows.size() * cols.size()); }
+    std::array<int32_t, 2> pixel(int64_t i) const { return {rows[size_t(i) / cols.size()], cols[size_t(i) % cols.size()]}; }
+};
+}  // namespace
+
+ZoomFields point_zoom_eval(const PointZoomPlan& p, QueryServer& s, const PointZoomCalls& calls) {
     if (!p.note.empty()) throw std::runtime_error(p.note);
     if (s.dim != p.dim) throw std::runtime_error("the loaded tessellation is " + std::to_string(s.dim) + "D, the output " +
                                                  std::to_string(p.dim) + "D");
@@ -405,12 +417,13 @@ ZoomFields point_zoom_eval(const PointZoomPlan& p, QueryServer& s,
     const int nd = d * (d + 1) / 2;
     ZoomFields f;
     f.dim = d;
-    if (d == 2) {
-        f.shape = {n0, n1};
-    } else {
-        f.shape.assign(3, 1);
-        f.shape[size_t(p.rest[0])] = n0, f.shape[size_t(p.rest[1])] = n1, f.shape[size_t(p.axis)] = k;
-    }
+    const auto shape = [&](int64_t rows, int64_t cols) {
+        if (d == 2) return std::vector<int64_t>{rows, cols};
+        std::vector<int64_t> n(3, 1);
+        n[size_t(p.rest[0])] = rows, n[size_t(p.rest[1])] = cols, n[size_t(p.axis)] = k;
+        return n;
+    };
+    f.shape = shape(n0, n1);
     const size_t cells = size_t(n0 * n1 * k);
     // the sub-points along each plane axis: pixel i's j-th at lo + (i*sub + j + 0.5) / (n*sub) * (hi - lo)
     auto coords = [](const std::array<double, 2>& e, int64_t n) {
@@ -419,11 +432,11 @@ ZoomFields point_zoom_eval(const PointZoomPlan& p, QueryServer& s,
         return c;
     };
     const std::vector<double> P0 = coords(p.e0, n0 * sub), P1 = coords(p.e1, n1 * sub);
-    auto flat_index = [&](int64_t r, int64_t c, int64_t t) -> size_t {
-        if (d == 2) return size_t(r * n1 + c);
+    const auto flat_index = [&p, d](const std::vector<int64_t>& shape, int64_t r, int64_t c, int64_t t) -> size_t {
+        if (d == 2) return size_t(r * shape[1] + c);
         int64_t x[3] = {0, 0, 0};
         x[p.rest[0]] = r, x[p.rest[1]] = c, x[p.axis] = t;
-        return size_t((x[0] * f.shape[1] + x[1]) * f.shape[2] + x[2]);
+        return size_t((x[0] * shape[1] + x[1]) * shape[2] + x[2]);
     };
     std::vector<double>& den = f.data["density"];
     std::vector<double>& str = f.data["streams"];
@@ -435,32 +448,33 @@ ZoomFields point_zoom_eval(const PointZoomPlan& p, QueryServer& s,
     std::vector<double>* cls = nullptr;
     std::vector<double>* sca = nullptr;
     const double w = 1.0 / double(sub * sub);
-    const int64_t per_row = n1 * sub * sub * k;     // points per pixel row
-    const int64_t rows = std::max<int64_t>(1, (int64_t(1) << 20) / std::max<int64_t>(1, per_row));
+    const int64_t of_pixel = int64_t(sub) * sub * k;     // its points
     const uint64_t total = p.points();
-    uint64_t done = 0;
-    std::vector<double> pts;
-    for (int64_t r0 = 0; r0 < n0; r0 += rows) {
-        const int64_t r1 = std::min(n0, r0 + rows);
-        pts.clear();
-        pts.reserve(size_t((r1 - r0) * per_row * d));
-        // point order: pixel row, column, slab cell, then the sub-rows and sub-columns
-        for (int64_t r = r0; r < r1; r++)
-            for (int64_t c = 0; c < n1; c++)
-                for (int64_t t = 0; t < k; t++)
-                    for (int a = 0; a < sub; a++)
-                        for (int b = 0; b < sub; b++) {
-                            double x[3] = {0, 0, 0};
-                            if (d == 2) {
-                                x[0] = P0[size_t(r * sub + a)], x[1] = P1[size_t(c * sub + b)];
-                            } else {
-                                x[p.rest[0]] = P0[size_t(r * sub + a)];
-                                x[p.rest[1]] = P1[size_t(c * sub + b)];
-                                x[p.axis] = p.along[size_t(t)];
-                            }
-                            pts.insert(pts.end(), x, x + d);
+
+    // a part's points
+    const auto place = [&](ZoomPart& part) {
+        const int64_t m = part.pixels();
+        part.points.resize(size_t(m * of_pixel * d));
+#pragma omp parallel for schedule(static) if (m * of_pixel >= 65536)
+        for (int64_t i = 0; i < m; i++) {
+            double* x = part.points.data() + i * of_pixel * d;
+            const auto pixel = part.pixel(i);
+            const int64_t r = pixel[0], c = pixel[1];
+            for (int64_t t = 0; t < k; t++)
+                for (int a = 0; a < sub; a++)
+                    for (int b = 0; b < sub; b++, x += d) {
+                        if (d == 2) {
+                            x[0] = P0[size_t(r * sub + a)], x[1] = P1[size_t(c * sub + b)];
+                        } else {
+                            x[p.rest[0]] = P0[size_t(r * sub + a)];
+                            x[p.rest[1]] = P1[size_t(c * sub + b)];
+                            x[p.axis] = p.along[size_t(t)];
                         }
-        const PointFields q = s.evaluate(pts);
+                    }
+        }
+    };
+    // ... their answer, into the fields: each pixel from its own points alone
+    const auto take = [&](const ZoomPart& part, const PointFields& q) {
         if (q.has_velocity_gradient && !grad) {
             grad = &f.data["gradient"];
             grad->assign(cells * size_t(d * d), 0);
@@ -476,17 +490,21 @@ ZoomFields point_zoom_eval(const PointZoomPlan& p, QueryServer& s,
             sca->assign(cells, 0);
             f.ncomp["scalar"] = 1;
         }
-        size_t i = 0;                               // the point
-        std::vector<double> V(size_t(sub * sub) * 3);   // a pixel's points' mass-weighted velocities
-        for (int64_t r = r0; r < r1; r++)
-            for (int64_t c = 0; c < n1; c++)
+        const int64_t m = part.pixels();
+#pragma omp parallel if (m * of_pixel >= 16384)
+        {
+            std::vector<double> V(size_t(sub * sub) * 3);   // a pixel's points' mass-weighted velocities
+#pragma omp for schedule(static)
+            for (int64_t px = 0; px < m; px++) {
+                size_t i = size_t(px * of_pixel);           // the point
+                const auto pixel = part.pixel(px);
                 for (int64_t t = 0; t < k; t++) {
-                    const size_t at = flat_index(r, c, t);
+                    const size_t at = flat_index(f.shape, pixel[0], pixel[1], t);
                     int32_t klass = 0;
                     // choice 45: the velocity mass-weighted, the dispersion about that mean (two passes over the pixel)
                     const size_t first = i;
                     double M = 0;
-                    std::array<double, 3> P{0, 0, 0};
+                    double P[3] = {0, 0, 0};
                     for (int s2 = 0; s2 < sub * sub; s2++) {
                         const size_t pi = first + size_t(s2);
                         double* v = &V[size_t(s2) * 3];
@@ -494,7 +512,7 @@ ZoomFields point_zoom_eval(const PointZoomPlan& p, QueryServer& s,
                             for (int j = 0; j < d; j++) v[j] = q.velocity[pi * size_t(d) + size_t(j)];
                         const double rho = std::max(q.density[pi], 0.0);
                         M += rho;
-                        for (int j = 0; j < d; j++) P[size_t(j)] += rho * v[j];
+                        for (int j = 0; j < d; j++) P[j] += rho * v[j];
                     }
                     if (sub == 1 || !(M > 0)) {     // one point (its own values), or no mass: the plain means
                         for (int s2 = 0; s2 < sub * sub; s2++) {
@@ -505,7 +523,7 @@ ZoomFields point_zoom_eval(const PointZoomPlan& p, QueryServer& s,
                         }
                     } else {
                         double mean[3] = {0, 0, 0};
-                        for (int j = 0; j < d; j++) mean[j] = P[size_t(j)] / M;
+                        for (int j = 0; j < d; j++) mean[j] = P[j] / M;
                         for (int j = 0; j < d; j++) vel[at * size_t(d) + size_t(j)] = mean[j];
                         for (int s2 = 0; s2 < sub * sub; s2++) {
                             const size_t pi = first + size_t(s2);
@@ -532,8 +550,104 @@ ZoomFields point_zoom_eval(const PointZoomPlan& p, QueryServer& s,
                     }
                     if (cls) (*cls)[at] = double(klass);
                 }
-        done += uint64_t((r1 - r0) * per_row);
-        if (progress && !progress(done, total)) throw std::runtime_error(kCancelled);
+            }
+        }
+    };
+
+    // The first pass: every step-th pixel along each side (the fewest that keep it within kCoarsePoints), spread evenly. Then
+    // the rows it has none of, then its own rows' other pixels
+    const auto all_but = [](int64_t n, const std::vector<int32_t>& gone) {
+        std::vector<int32_t> left;
+        for (int32_t i = 0; i < int32_t(n); i++)
+            if (!std::binary_search(gone.begin(), gone.end(), i)) left.push_back(i);
+        return left;
+    };
+    std::vector<int32_t> R, C;                       // the first pass's rows and columns
+    // (not where the partitions don't all fit in memory: it would read them all from the disk once more)
+    if (calls.coarse && total >= 4 * kCoarsePoints && s.resident >= s.n_partitions) {
+        int64_t step = 4;
+        while (uint64_t((n0 / step + 1) * (n1 / step + 1) * of_pixel) > kCoarsePoints && step < std::max(n0, n1)) step *= 2;
+        const auto spread = [step](int64_t n) {
+            const int64_t m = std::max<int64_t>(1, (n + step / 2) / step);
+            std::vector<int32_t> at;
+            for (int64_t i = 0; i < m; i++) at.push_back(int32_t(std::min<int64_t>(n - 1, (2 * i + 1) * n / (2 * m))));
+            return at;
+        };
+        R = spread(n0), C = spread(n1);
+    }
+    std::vector<ZoomPart> blocks;
+    if (!R.empty()) blocks.push_back({R, C, {}});
+    blocks.push_back({all_but(n0, R), all_but(n1, {}), {}});
+    if (!R.empty()) blocks.push_back({R, all_but(n1, C), {}});
+    // Requests: the first pass, then as many rows (of a wide slab: columns of a row) as take about kPartSeconds. While the server
+    // works on one, the answer of the one before is taken and the points of the next are made
+    constexpr uint64_t kLargest = uint64_t(1) << 20;
+    size_t block = 0, row = 0, col = 0;
+    // (partitions that do not all fit in memory: each request reads its own from the disk, so few large ones)
+    uint64_t least = s.resident < s.n_partitions ? kLargest : uint64_t(1) << 16;
+    uint64_t most = least;                           // points of the next request
+    const auto next_part = [&] {
+        ZoomPart part;
+        while (block < blocks.size() && !blocks[block].pixels()) block++;
+        if (block == blocks.size()) return part;
+        const ZoomPart& of = blocks[block];
+        const size_t room = !R.empty() && block == 0 ? size_t(of.pixels()) : size_t(std::max<uint64_t>(1, most / uint64_t(of_pixel)));
+        const size_t rows = std::min(std::max<size_t>(1, room / of.cols.size()), col ? 1 : of.rows.size() - row);
+        const size_t cols = std::min(rows > 1 ? of.cols.size() : room, of.cols.size() - col);
+        part.rows.assign(of.rows.begin() + std::ptrdiff_t(row), of.rows.begin() + std::ptrdiff_t(row + rows));
+        part.cols.assign(of.cols.begin() + std::ptrdiff_t(col), of.cols.begin() + std::ptrdiff_t(col + cols));
+        col += cols;
+        if (col == of.cols.size()) col = 0, row += rows;
+        if (row == of.rows.size()) row = 0, block++;
+        place(part);
+        return part;
+    };
+    // Points of a request that takes kPartSeconds. Where the smallest take longer, one of four times as many is tried: where that
+    // serves clearly more points a second, none is smaller from then on
+    double least_rate = 0;
+    bool tried = false;
+    const auto measured = [&](uint64_t points, double seconds) {
+        const double rate = double(points) / std::max(seconds, 1e-4);
+        if (tried && points > 2 * least && rate > 1.4 * least_rate && seconds > kPartSeconds) least = points, least_rate = rate, tried = false;
+        else if (points <= least && points > least / 2) least_rate = rate;
+        most = std::clamp(uint64_t(rate * kPartSeconds), least, kLargest);
+        if (!tried && least < kLargest && seconds > 2 * kPartSeconds && points <= least) most = std::min(4 * least, kLargest), tried = true;
+    };
+    // (the first pass's picture as a zoom of its own)
+    const auto coarse_picture = [&] {
+        ZoomFields c;
+        c.dim = d, c.shape = shape(int64_t(R.size()), int64_t(C.size())), c.ncomp = f.ncomp;
+        for (const auto& field : f.data) {
+            const size_t nc = size_t(f.ncomp.at(field.first));
+            std::vector<double>& to = c.data[field.first];
+            to.resize(R.size() * C.size() * size_t(k) * nc);
+            for (size_t i = 0; i < R.size(); i++)
+                for (size_t j = 0; j < C.size(); j++)
+                    for (int64_t t = 0; t < k; t++)
+                        std::copy_n(field.second.begin() + std::ptrdiff_t(flat_index(f.shape, R[i], C[j], t) * nc), nc,
+                                    to.begin() + std::ptrdiff_t(flat_index(c.shape, int64_t(i), int64_t(j), t) * nc));
+        }
+        return c;
+    };
+    uint64_t done = 0;
+    ZoomPart now = next_part();
+    auto t0 = std::chrono::steady_clock::now();
+    s.ask(now.points);
+    ZoomPart next = next_part();
+    for (bool first = !R.empty(); now.pixels() > 0; first = false) {
+        const PointFields q = s.answer();
+        const auto t1 = std::chrono::steady_clock::now();
+        const uint64_t points = uint64_t(now.pixels() * of_pixel);
+        measured(points, std::chrono::duration<double>(t1 - t0).count());
+        done += points;
+        if (calls.between) calls.between();
+        if (calls.progress && !calls.progress(done, total)) throw std::runtime_error(kCancelled);
+        t0 = std::chrono::steady_clock::now();
+        s.ask(next.points);
+        take(now, q);
+        if (first) calls.coarse(coarse_picture());
+        now = std::move(next);
+        next = next_part();
     }
     return f;
 }

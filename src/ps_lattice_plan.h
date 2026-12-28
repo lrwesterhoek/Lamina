@@ -30,6 +30,7 @@ struct PSLatticePlan
     double sites = 0.;       // bytes: the sites' positions (or displacements) and velocities
     double spans = 0.;       // the elements' x spans
     double grids = 0.;       // the full output grids of the lattice run ...
+    double copies = 0.;      // ... with, of them, the coarse and the fast-read copies in the making (output_planes.h)
     double derived = 0.;     // the grids made from the gradient after it (divergence, shear, vorticity)
     bool   files = false;    // ... or none: each x layer goes into the output files as it is done (output_planes.h), and
                              // 'grids' is a layer of them for each thread
@@ -158,6 +159,8 @@ inline PSLatticePlan psLatticePlan(User_options const &u, double const N, double
         while ( P.layers > 1 and P.perLayer * double( P.layers + 1 ) > P.room ) P.layers /= 2;
         return P;
     }
+    if ( P.files )           // (a quarter of what is left at most: the sums need it more)
+        P.grids += P.copies = outputCopiesRoom( u, dtfeOmpMax(), 0.25 * ( P.budget - P.sites - P.spans - P.grids ) );
     P.slab = Env::real( "LAMINA_LATTICE_SLAB_GB", 0. ) * gb::kMemory;
     if ( not ( P.slab > 0. ) )
         P.slab = std::max( 1e9, std::min( 0.5 * ram, P.budget - P.sites - P.spans - P.grids ) );

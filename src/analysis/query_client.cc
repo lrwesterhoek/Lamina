@@ -7,6 +7,7 @@
 #include <cstring>
 #include "../posix_compat.h"
 #include <filesystem>
+#include <utility>
 
 #include "h5util.h"
 #include "util.h"
@@ -307,21 +308,32 @@ void QueryServer::query(uint64_t n, const std::function<void(uint64_t, uint64_t,
 }
 
 PointFields QueryServer::evaluate(const std::vector<double>& pts) {
+    ask(pts);
+    return answer();
+}
+
+void QueryServer::ask(const std::vector<double>& pts) {
     const int d = dim;
     const uint64_t n = pts.size() / uint64_t(d);
+    if (asked_) answer();                      // (nobody wanted it)
+    if (n == 0) return;
+    if (closed_) throw std::runtime_error("the Estimator is closed");
+    bool ok = proc_.write_all(&n, 8);
+    for (uint64_t i0 = 0; ok && i0 < n; i0 += kChunk) {
+        const uint64_t c = std::min(kChunk, n - i0);
+        ok = proc_.write_all(pts.data() + i0 * uint64_t(d), size_t(8 * uint64_t(d) * c));
+    }
+    if (!ok) throw failure("is not accepting requests");
+    asked_ = n;
+}
+
+PointFields QueryServer::answer() {
+    const int d = dim;
+    const uint64_t n = std::exchange(asked_, 0);
     PointFields out;
     out.dim = d;
     out.n = n;
     if (n == 0) return out;
-    if (closed_) throw std::runtime_error("the Estimator is closed");
-    {
-        bool ok = proc_.write_all(&n, 8);
-        for (uint64_t i0 = 0; ok && i0 < n; i0 += kChunk) {
-            const uint64_t c = std::min(kChunk, n - i0);
-            ok = proc_.write_all(pts.data() + i0 * uint64_t(d), size_t(8 * uint64_t(d) * c));
-        }
-        if (!ok) throw failure("is not accepting requests");
-    }
     std::string magic(8, '\0');
     read_or_fail(magic.data(), 8, "closed its output unexpectedly");
     if (magic == kError) {

@@ -106,17 +106,30 @@ def t_old_stamps():
     vel = SNAPDIR / "ps_output.a_vel"
     assert len(IO.mean_field_files(vel, box())) == 4 and "a_den" in IO.coarse_files(ROOT, 8)
     assert IO.mean_field_stamp_path(vel).name == "ps_output.meanfield.json"
-    assert "up to date" in lam("meanfield", ROOT).stdout and "up to date" in lam("coarse", ROOT, "--levels", "8").stdout
+    assert "up to date" in lam("meanfield", ROOT).stdout
     shown = json.loads(lam("manifest", ROOT).stdout)
     assert shown["meanfield"]["(read from)"].endswith("ps_output.meanfield.json"), shown
     assert shown["coarse"]["8"]["(read from)"].endswith("coarse8/ps_output.coarse.json"), shown
-    # a step that writes again moves its record into the manifest and drops the old stamp
+    # the coarse copies' step moves the record of copies that are up to date into the manifest; the mean-field one its own when it writes
+    copy = SNAPDIR / "coarse8" / "ps_output.a_den"
+    t = copy.stat().st_mtime_ns
+    assert IO.coarse_stamp_path(ROOT, 8) == SNAPDIR / "coarse8" / "ps_output.coarse.json"
+    assert "up to date" in lam("coarse", ROOT, "--levels", "8").stdout and copy.stat().st_mtime_ns == t
+    assert not (SNAPDIR / "coarse8" / "ps_output.coarse.json").exists() and manifest()["coarse"] == {"8": m["coarse"]["8"]}
+    assert IO.coarse_stamp_path(ROOT, 8) == IO.manifest_path(ROOT) and (SNAPDIR / "ps_output.meanfield.json").exists()
     lam("meanfield", ROOT, "--extra", "helicity")
     assert not (SNAPDIR / "ps_output.meanfield.json").exists() and "helicity" in manifest()["meanfield"]["fields"]
-    assert (SNAPDIR / "coarse8" / "ps_output.coarse.json").exists() and "coarse" not in manifest()
+    # a stamp beside the manifest is the later one, file by file: a run's, whose copies replaced those of the same grids
+    record = manifest()["coarse"]["8"]
     os.utime(SNAPDIR / "ps_output.a_streams")
-    lam("coarse", ROOT, "--levels", "8")
-    assert not (SNAPDIR / "coarse8" / "ps_output.coarse.json").exists() and "8" in manifest()["coarse"]
+    assert "a_streams" not in IO.coarse_files(ROOT, 8)
+    st = (SNAPDIR / "ps_output.a_streams").stat()
+    later = {**record, "files": {"a_streams": {**record["files"]["a_streams"], "size": st.st_size, "mtime_ns": st.st_mtime_ns}}}
+    (SNAPDIR / "coarse8" / "ps_output.coarse.json").write_text(json.dumps(later))
+    assert set(IO.coarse_files(ROOT, 8)) == set(record["files"])
+    assert "up to date" in lam("coarse", ROOT, "--levels", "8").stdout
+    assert not (SNAPDIR / "coarse8" / "ps_output.coarse.json").exists()
+    assert manifest()["coarse"]["8"] == {**record, "files": {**record["files"], **later["files"]}}
 
 
 def t_concurrent_steps():

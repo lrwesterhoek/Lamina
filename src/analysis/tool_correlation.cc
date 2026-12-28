@@ -340,7 +340,7 @@ int run_correlation(int argc, char** argv) {
         tw.attr("format", kFormat);
         tw.attr("output", in.root);
         tw.attr("catalogue", cr.file);
-        tw.attr("rules", o.python ? "python" : "default");
+        tw.attr("rules", rules_name(o));
         tw.attr("redshift", in.redshift);
         tw.attr("method", in.method);
         tw.attr("prefix", in.prefix);

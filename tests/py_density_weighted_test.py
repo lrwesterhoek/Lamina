@@ -253,4 +253,4 @@ check("uniform density, one stream: velRho = velocity_a, the derivatives = the v
 check("refusals and --exact-extras-cpu-only's notes", t_refusals)
 check("lamina run: PS_DENSITY_WEIGHTED=all writes the four grids", t_driver)
 check("lamina run: the four that a run on the GPU left out are made by the same command on the CPU", t_driver_left_out)
-summary()
+raise SystemExit(summary())

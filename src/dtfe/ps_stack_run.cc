@@ -301,7 +301,7 @@ static int psStackRun(DTFE_State &state, User_options &userOptions, Box &lagBoxG
                    wall, setup, S.tessSec, S.depositSec, S.writeSec, S.waitSec, double( S.nTets ), S.nPieces, S.peakBytes / gb::kMemory );
     message << MESSAGE::cBold() << "PS-DTFE:" << MESSAGE::cReset() << line << MESSAGE::Flush;
     // the partitions' own tetrahedra fill the period once (their Lagrangian volumes), where the sweep took them all
-    if ( req.slices.size() == 1 and req.slices[0].second - req.slices[0].first == S.n[req.axis] )
+    if ( req.slices.size() == 1 and req.slices[0].second - req.slices[0].first == S.n[req.axis] and S.aside == 0 )
     {
         double const period = double( plan.eulerLen[0] ) * double( plan.eulerLen[1] ) * double( plan.eulerLen[2] );
         if ( not ( std::fabs( S.volumeSum / period - 1. ) < 1e-9 ) )

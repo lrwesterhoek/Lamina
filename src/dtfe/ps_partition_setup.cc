@@ -49,22 +49,10 @@ static void psCloudNormalization(DTFE_State &state, User_options &userOptions)
         // (box mean N*m/L^3 undercounts a cloud filling part of the box; --region keeps the box mean)
         if ( not state.particles.empty() )
         {
-            Box lagBoxNP;
-            for (int d = 0; d < NO_DIM; ++d)
-            { lagBoxNP[2*d] = state.particles[0].lagPos[d]; lagBoxNP[2*d+1] = state.particles[0].lagPos[d]; }
-            double totalMass = 0.;
-            for (size_t i = 0; i < state.particles.size(); ++i)
-            {
-                totalMass += double(state.particles[i].weight());
-                for (int d = 0; d < NO_DIM; ++d)
-                {
-                    Real q = state.particles[i].lagPos[d];
-                    if (q < lagBoxNP[2*d])   lagBoxNP[2*d]   = q;
-                    if (q > lagBoxNP[2*d+1]) lagBoxNP[2*d+1] = q;
-                }
-            }
+            ParticleFacts const &facts = psParticleFacts( state );
+            double const totalMass = facts.totalMass;
             double vLag = 1.;
-            for (int d = 0; d < NO_DIM; ++d) vLag *= double(lagBoxNP[2*d+1] - lagBoxNP[2*d]);
+            for (int d = 0; d < NO_DIM; ++d) vLag *= double(facts.lagExtent[2*d+1] - facts.lagExtent[2*d]);
             if ( vLag > 0. )
             {
                 state.options.averageDensity = Real( totalMass / vLag );
@@ -100,7 +88,7 @@ static void psLagrangianPeriodicSetup(DTFE_State &state, User_options &userOptio
         MESSAGE::Message msg( userOptions.verboseLevel );
 
         if ( store ) lagBoxGlobal = userOptions.psPresetLagBox;
-        else computeLagrangianBoundingBox( state.particles, lagBoxGlobal );
+        else computeLagrangianBoundingBox( state, lagBoxGlobal );
 
         // Eulerian box length per axis, used both for unwrapping and for shifting periodic copies
         Real eulerLen[NO_DIM];
@@ -128,7 +116,7 @@ static void psLagrangianPeriodicSetup(DTFE_State &state, User_options &userOptio
 
         // unwrap Eulerian positions so each displacement s = pos - lagPos lies in [-L/2, L/2];
         // otherwise boundary particles get displacements near L and huge spurious simplices
-        psUnwrapEulerian( state.particles, state.options );
+        psUnwrapEulerian( state.particles, state.options, dtfeOmpMax() );
 
         // the globals a later --grid-window run can start from without reading the particles
         // (ps_globals_record.h): written by every partitioned run with a grid and a tessellation cache whose
@@ -195,6 +183,8 @@ static void psLagrangianPeriodicSetup(DTFE_State &state, User_options &userOptio
             size_t const noOriginal = state.particles.size();
             size_t const noOffsets = (NO_DIM == 2 ? 9 : 27);
             size_t const centerIdx = (NO_DIM == 2 ? 4 : 13);
+            ParticleFacts const extent = psParticleFacts( state );
+            std::vector<std::vector<size_t>> found( static_cast<size_t>( dtfeOmpMax() ) );
 
             for (size_t n = 0; n < noOffsets; ++n)
             {
@@ -212,16 +202,33 @@ static void psLagrangianPeriodicSetup(DTFE_State &state, User_options &userOptio
                     rem /= 3;
                 }
 
-                for (size_t i = 0; i < noOriginal; ++i)
+                bool reaches = true;           // (an image no particle of which can fall inside)
+                for (int d = 0; d < NO_DIM and extent.lagOrdered; ++d)
+                    reaches = reaches and not ( extent.lagExtent[2*d+1] + lagOffset[d] < lagPaddedGlobal[2*d]
+                                                or extent.lagExtent[2*d] + lagOffset[d] > lagPaddedGlobal[2*d+1] );
+                if ( not reaches ) continue;
+
+                // the ones inside, found by every thread and appended in the list's order
+                parallelRanges( found.size(), int( found.size() ), [&](size_t const c0, size_t const c1)
                 {
-                    bool inside = true;
-                    for (int d = 0; d < NO_DIM; ++d)
+                    for (size_t c = c0; c < c1; ++c)
                     {
-                        Real shiftedLag = state.particles[i].lagPos[d] + lagOffset[d];
-                        if (shiftedLag < lagPaddedGlobal[2*d] || shiftedLag > lagPaddedGlobal[2*d+1])
-                        { inside = false; break; }
+                        found[c].clear();
+                        for (size_t i = noOriginal * c / found.size(); i < noOriginal * (c + 1) / found.size(); ++i)
+                        {
+                            bool inside = true;
+                            for (int d = 0; d < NO_DIM; ++d)
+                            {
+                                Real shiftedLag = state.particles[i].lagPos[d] + lagOffset[d];
+                                if (shiftedLag < lagPaddedGlobal[2*d] || shiftedLag > lagPaddedGlobal[2*d+1])
+                                { inside = false; break; }
+                            }
+                            if (inside) found[c].push_back( i );
+                        }
                     }
-                    if (inside)
+                } );
+                for (std::vector<size_t> const &part : found)
+                    for (size_t const i : part)
                     {
                         Particle_data copy = state.particles[i];
                         for (int d = 0; d < NO_DIM; ++d)
@@ -231,7 +238,6 @@ static void psLagrangianPeriodicSetup(DTFE_State &state, User_options &userOptio
                         }
                         state.particles.push_back(copy);
                     }
-                }
             }
 
             msg << MESSAGE::cBold() << "PS-DTFE:" << MESSAGE::cReset() << " Lagrangian bounding box = "
@@ -452,7 +458,7 @@ static void psReadDeferredParticles(DTFE_State &state, User_options &userOptions
                 state.options.psParticleStore = userOptions.psParticleStore = readOpts.psParticleStore;
             else
             {
-                psUnwrapEulerian( state.particles, state.options );
+                psUnwrapEulerian( state.particles, state.options, dtfeOmpMax() );
                 state.options.psParticlesDeferred = false;
             }
         }

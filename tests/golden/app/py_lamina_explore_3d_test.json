@@ -3,6 +3,16 @@
   "<b>density ρ/ρ̄</b> · 3D",
   ""
  ],
+ "3D view, a range that will not do": [
+  "abc: ['Type a number', '']",
+  "-1: ['Type a number above 0: the scale is logarithmic', '']",
+  "from 5000: ['Must be below the high end', '']",
+  "divergence from -1: ['Type 0 or more: |value| is shown', '']"
+ ],
+ "3D view, the line under the range": [
+  "#% of the volume above the low end",
+  "#% of the volume above the low end · each cell averages 2³ grid cells"
+ ],
  "3D view, a volume computed from the velocity": [
   "<b>shear (mean field ∇⟨v⟩), magnitude</b> · 3D"
  ],
@@ -16,6 +26,11 @@
   "3D volume: PS-DTFE is running. This needs < 0.1 GB and 4.0 GB is free; the run may be killed. Start anyway?",
   "Planes only: not computed beside the run"
  ],
+ "3D view, another field picked while a volume is computed": [
+  "computing: <b>density ρ/ρ̄</b> · 3D | Computing the field: #%",
+  "the volume before still shown: <b>density ρ/ρ̄</b> · 3D | ",
+  "the other field's: <b>stream count</b> · 3D | "
+ ],
  "a saved 3D view": [
   "Saved <TMP>/save_same.png",
   "Saved <TMP>/save_named.pdf.png",
@@ -28,20 +43,23 @@
   "Saved <TMP>/save_grid.png as on screen",
   "Saved <TMP>/save_map.png as on screen"
  ],
+ "a saved 3D view, its own title": [
+  "density ρ/ρ̄ · run3d · z = 0.00 · 3D",
+  "density ρ/ρ̄ · run3d · z = 0.00 · 3D · x = 25.78, y = 25.78, z = 25.78 Mpc"
+ ],
  "3D view, the list of voids, its first line": [
   "no voids: tick Voids under Overlays",
   "finding the voids…",
   "no voids of this size and depth",
   "11 voids: choose one"
  ],
- "3D view, three planes: without a box, with one": [
-  "<b>density ρ/ρ̄</b> · 3D · x = 16.50, y = 16.50, z = 16.50 cells",
-  "<b>density ρ/ρ̄</b> · 3D · x = 25.78, y = 25.78, z = 25.78 Mpc"
+ "3D view, a first look": [
+  "<b>velocity, norm</b> · 3D · <i>coarse preview</i> | Reading the grid: #%",
+  "<b>velocity, norm</b> · 3D | "
  ],
- "3D view, another field picked while a volume is computed": [
-  "computing: <b>density ρ/ρ̄</b> · 3D | Computing the field: #%",
-  "the volume before still shown: <b>density ρ/ρ̄</b> · 3D | ",
-  "the other field's: <b>stream count</b> · 3D | "
+ "3D view, a preset's first picture": [
+  "<b>Flow out of voids</b> · 3D | Reading the velocity…",
+  "<b>Flow out of voids</b> · 3D | The largest void"
  ],
  "3D view, contour shells: the key's head": [
   "density: contours, ρ/ρ̄ =",
@@ -66,6 +84,7 @@
   "a volume: number 32/side  (1 to 128)  (grey) · tip: Not in 3D",
   "a volume: list velocity across the slice  (grey) · tip: Not in 3D",
   "a volume: list uniform  (grey) · tip: Not in 3D",
+  "a volume: [ ] Tides  (grey) · tip: Not in 3D",
   "a volume: list off  (grey) · tip: Not in 3D",
   "a volume: (o) Magnify  (grey) · tip: Not in 3D",
   "a volume: ( ) Point values  (grey) · tip: Not in 3D",
@@ -76,6 +95,7 @@
   "planes: number 32/side  (1 to 128)  (grey) · tip: Not in 3D",
   "planes: list velocity across the slice  (grey) · tip: Not in 3D",
   "planes: list uniform  (grey) · tip: Not in 3D",
+  "planes: [ ] Tides  (grey) · tip: Not in 3D",
   "planes: list off  (grey) · tip: Not in 3D",
   "planes: (o) Magnify  (grey) · tip: Not in 3D",
   "planes: ( ) Point values  (grey) · tip: Not in 3D",
@@ -89,6 +109,7 @@
   "a close-up's planes: number 32/side  (1 to 128)  (grey) · tip: Not in 3D",
   "a close-up's planes: list velocity across the slice  (grey) · tip: Not in 3D",
   "a close-up's planes: list uniform  (grey) · tip: Not in 3D",
+  "a close-up's planes: [ ] Tides  (grey) · tip: Not in 3D",
   "a close-up's planes: list off  (grey) · tip: Not in 3D",
   "a close-up's planes: (o) Magnify  (grey) · tip: Not in 3D",
   "a close-up's planes: ( ) Point values  (grey) · tip: Not in 3D",
@@ -108,24 +129,15 @@
   "the density's volume: number 32/side  (1 to 128)  (grey) · tip: Not in 3D",
   "the density's volume: list velocity across the slice  (grey) · tip: Not in 3D",
   "the density's volume: list uniform  (grey) · tip: Not in 3D",
+  "the density's volume: [ ] Tides  (grey) · tip: Not in 3D",
   "the density's volume: list off  (grey) · tip: Not in 3D",
   "the density's volume: (o) Magnify  (grey) · tip: Not in 3D",
   "the density's volume: ( ) Point values  (grey) · tip: Not in 3D",
   "the density's volume: ( ) Exact cell averages  (grey) · tip: Not in 3D",
   "the density's volume: button Go to its centre  (grey) · tip: Not in a volume"
  ],
- "3D view, a range that will not do": [
-  "abc: ['Type a number', '']",
-  "-1: ['Type a number above 0: the scale is logarithmic', '']",
-  "from 5000: ['Must be below the high end', '']",
-  "divergence from -1: ['Type 0 or more: |value| is shown', '']"
- ],
- "3D view, the line under the range": [
-  "#% of the volume above the low end",
-  "#% of the volume above the low end · each cell averages 2³ grid cells"
- ],
- "a saved 3D view, its own title": [
-  "density ρ/ρ̄ · run3d · z = 0.00 · 3D",
-  "density ρ/ρ̄ · run3d · z = 0.00 · 3D · x = 25.78, y = 25.78, z = 25.78 Mpc"
+ "3D view, three planes: without a box, with one": [
+  "<b>density ρ/ρ̄</b> · 3D · x = 16.50, y = 16.50, z = 16.50 cells",
+  "<b>density ρ/ρ̄</b> · 3D · x = 25.78, y = 25.78, z = 25.78 Mpc"
  ]
 }

@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Resume of a killed partitioned PS-DTFE run (src/partition_checkpoint.h), on a synthetic snapshot split into 64 partitions.
-# Checks C1-C17 are labelled by their own output lines.
+# Checks C1-C18 are labelled by their own output lines.
 # Usage: tests/ps_resume_check.sh [--no-build]   (--no-build is accepted and ignored)
 set -uo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -31,7 +31,7 @@ grep -a "checkpoints: " "$TMP/ref.log" | sed 's/^/   /'
 
 echo ">> C2: killed after 20 partitions"
 OMP_NUM_THREADS=4 LAMINA_TEST_EXIT_AFTER_PARTITIONS=20 "$BIN" "$SNAP" "$TMP/k" "${C[@]}" --verbose 2 --max-concurrent 4 --ps-merge index-order \
-    > "$TMP/k.log" 2>&1; rc=$?
+    --coarse-copies 24 > "$TMP/k.log" 2>&1; rc=$?
 CK="$TMP/k.runlog.checkpoint"
 n="$(merged_count "$CK" 2>/dev/null || echo 0)"
 [ -s "$CK/checkpoint" ] || no_checkpoint_why "$TMP/k.log" "$TMP"
@@ -44,16 +44,19 @@ echo ">> C3: --resume with another --grid refuses"
     && [ -s "$CK/checkpoint" ] && [ ! -e "$TMP/k.den" ]
 check "C3 refused, naming the differing line, and the checkpoint is kept" $?
 
-echo ">> C4: --resume (with --no-overlap --tessellation-cache)"
+echo ">> C4: --resume (with --no-overlap --tessellation-cache, and other copies of the grids)"
 sleep 0 & DEAD=$!; wait "$DEAD"   # a pid that no longer runs
 echo torn > "$CK/checkpoint.tmp.$DEAD"
 mkdir -p "$TMP/tc"
 OMP_NUM_THREADS=4 "$BIN" "$SNAP" "$TMP/k" "${C[@]}" --max-concurrent 4 --resume --verbose 2 --no-overlap \
-    --tessellation-cache "$TMP/tc" > "$TMP/k4.log" 2>&1; rc=$?
+    --tessellation-cache "$TMP/tc" --coarse-copies 16 --fast-read-copies main --keep-free-gb 1 > "$TMP/k4.log" 2>&1; rc=$?
 [ "$rc" = 0 ] && grep -q -- "--resume: $n of 64 partitions are already in the checkpoint" "$TMP/k4.log" \
     && grep -q "partitions $((64 - n))/$((64 - n))" "$TMP/k4.log"
 check "C4 the resume computed only the $((64 - n)) partitions the checkpoint lacked" $?
 same "$TMP/ref" "$TMP/k"; check "C4 every output byte-identical to the uninterrupted --ps-merge index-order run" $?
+"$PY" -c "import os, sys; t = sys.argv[1]; r = int(os.environ.get('LAMINA_TEST_REAL', 'float32') == 'float64') * 4 + 4
+sys.exit(not (os.path.getsize(t + '/coarse16/k.a_den') == 16 ** 3 * r and os.path.getsize(t + '/bricks/k.a_den') == 64 ** 3 * r and not os.path.exists(t + '/coarse24/k.a_den')))" "$TMP"
+check "C4 ... and the copies that the resumed run was asked for, no others" $?
 [ ! -e "$CK" ]; check "C4 the checkpoint (and the dead writer's temp file) removed on success" $?
 
 echo ">> C5: --resume with nothing to resume"
@@ -88,8 +91,8 @@ SCR="$TMP/scratch"; mkdir -p "$SCR"
 SCK="$(ps_checkpoint_dir "$TMP/s" "$SCR")"
 OMP_NUM_THREADS=4 LAMINA_TEST_EXIT_AFTER_PARTITIONS=10 "$BIN" "$SNAP" "$TMP/s" "${C[@]}" --verbose 2 --max-concurrent 4 --ps-merge index-order \
     --scratch-dir "$SCR" > "$TMP/s.log" 2>&1; rc1=$?
-[ "$rc1" = 137 ] && [ -s "$SCK/checkpoint" ] && [ ! -e "$TMP/s.runlog.checkpoint" ]
-check "C7 the checkpoint is in the scratch folder, where tests/lib.sh ps_checkpoint_dir says ($(basename "$SCK"))" $?
+[ "$rc1" = 137 ] && [ -s "$SCK/checkpoint" ] && [ ! -e "$TMP/s.runlog.checkpoint" ]; ok=$?
+check "C7 the checkpoint is in the scratch folder, where tests/lib.sh ps_checkpoint_dir says ($(basename "$SCK"))" $ok
 OMP_NUM_THREADS=4 "$BIN" "$SNAP" "$TMP/s" "${C[@]}" --verbose 2 --max-concurrent 4 --scratch-dir "$SCR" --resume > "$TMP/s2.log" 2>&1; rc2=$?
 [ "$rc2" = 0 ] && [ ! -e "$SCK" ] && same "$TMP/ref" "$TMP/s"
 check "C7 resumed from the scratch folder: byte-identical, checkpoint removed" $?
@@ -239,6 +242,12 @@ for t in held spilled; do
     check "C17 $t: killed (exit $rc1) with the records of $kept of 8 partitions, resumed (exit $rc2), nothing left behind" $?
     same "$TMP/sref_$t" "$TMP/s_$t"; check "C17 $t: every output byte-identical to the uninterrupted run, the streams' files too" $?
 done
+
+echo ">> C18: near the end of a run no checkpoint is worth its writing"
+# two partitions of several seconds, each worth a checkpoint by its time: the second leaves nothing to compute
+OMP_NUM_THREADS=1 "$BIN" "$SNAP" "$TMP/two" "${C[@]:0:${#C[@]}-4}" --partition 2 1 1 --verbose 2 --max-concurrent 1 > "$TMP/two.log" 2>&1; rc=$?
+[ "$rc" = 0 ] && grep -q "checkpoints: 1 written" "$TMP/two.log"; rc=$?
+check "C18 one checkpoint for two partitions, after the first ($(grep -ao 'checkpoints: [0-9]* written' "$TMP/two.log"))" $rc
 
 echo ">> C8: a killed --gpu run, resumed"
 OBJ="$PS_OBJ"

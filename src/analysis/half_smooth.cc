@@ -8,6 +8,7 @@
 #include <stdexcept>
 #include <string>
 
+#include "cancel.h"
 #include "explore_slice.h"
 #include "line_sums.h"
 
@@ -39,11 +40,13 @@ int64_t inside(int64_t j, int64_t m, bool wrap) {
     return q < m ? q : 2 * m - 1 - q;
 }
 
-// body(i, own) for i in [0, n) on every core; the first exception is thrown again here
+// body(i, own) for i in [0, n) on every core; the first exception is thrown again here (Cancelled among them, once the
+// caller's work is given up)
 template <class Own, class F>
 void on_cores(int64_t n, const F& body) {
     std::exception_ptr err;
     std::atomic<bool> failed{false};
+    const std::atomic<bool>* flag = cancel_flag();
 #pragma omp parallel
     {
         Own own;
@@ -51,6 +54,7 @@ void on_cores(int64_t n, const F& body) {
         for (int64_t i = 0; i < n; i++) {
             if (failed.load(std::memory_order_relaxed)) continue;
             try {
+                if (is_cancelled(flag)) throw Cancelled();
                 body(i, own);
             } catch (...) {
 #pragma omp critical(lamina_half_smooth)

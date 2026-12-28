@@ -18,7 +18,11 @@ namespace lamina {
 
 namespace {
 
-constexpr const char* kFormat = "lamina-voids-1";
+const VoidSettings kPlain;   // (the rules of a file that does not name its own)
+// "-2": by other rules than those (a program from before them would take the file for its own)
+std::string format_of(const VoidSettings& s) {
+    return s.window_rule == kPlain.window_rule && s.distinct_rule == kPlain.distinct_rule ? "lamina-voids-1" : "lamina-voids-2";
+}
 
 template <class T>
 hid_t h5type() {
@@ -221,7 +225,7 @@ void write_catalogue(const std::string& path, const VoidCatalogue& cat, const Ca
         if (f.id < 0) throw std::runtime_error("cannot create " + tmp);
         const hid_t r = f.id;
         const Frame& fr = cat.frame;
-        write_attr_str(r, "format", kFormat);
+        write_attr_str(r, "format", format_of(cat.settings));
         write_attr_str(r, "grid", src.grid_path);
         write_attr(r, "grid_stamp", src.stamp.empty() ? std::vector<int64_t>{0, 0} : src.stamp);
         write_attr(r, "coarsen", src.coarsen);
@@ -243,6 +247,8 @@ void write_catalogue(const std::string& path, const VoidCatalogue& cat, const Ca
         write_attr_str(r, "gate_rule", cat.settings.gate_rule);
         write_attr_str(r, "hessian", cat.settings.hessian);
         write_attr_str(r, "smoothing", cat.settings.smoothing);
+        if (cat.settings.window_rule != kPlain.window_rule) write_attr_str(r, "window_rule", cat.settings.window_rule);
+        if (cat.settings.distinct_rule != kPlain.distinct_rule) write_attr_str(r, "distinct_rule", cat.settings.distinct_rule);
         write_attr(r, "reach_cells", cat.reach_cells);
         write_attr(r, "extrema_searched", int(src.extrema));
         char when[32];
@@ -272,6 +278,7 @@ void write_catalogue(const std::string& path, const VoidCatalogue& cat, const Ca
         write_vec(g.id, "r_v_ridge_cells", cat.r_v_ridge_cells);
         write_vec(g.id, "r_eff_mpc", cat.r_eff_mpc);
         write_vec(g.id, "distinct", cat.distinct);
+        if (cat.settings.distinct_rule == "measured") write_vec(g.id, "r_half_cells", cat.r_half_cells);
         write_vec(g.id, "raw08_measured", cat.raw_measured);
         write_vec(g.id, "raw08_r_cells", cat.raw_r_cells);
         write_vec(g.id, "raw08_never_below", cat.raw_never_below);
@@ -322,8 +329,9 @@ bool read_catalogue(const std::string& path, const VoidSettings& want, const Cat
             return false;
         }
         const hid_t r = f.id;
-        if (read_attr_str(r, "format") != kFormat) {
-            why = "another format";
+        const std::string format = read_attr_str(r, "format");
+        if (format != format_of(want)) {
+            why = format == "lamina-voids-1" || format == "lamina-voids-2" ? "built with other settings" : "another format";
             return false;
         }
         src.grid_path = read_attr_str(r, "grid");
@@ -344,9 +352,11 @@ bool read_catalogue(const std::string& path, const VoidSettings& want, const Cat
         const std::vector<double> rec = read_attr_vec<double>(r, "settings");
         std::string smoothing = read_attr_str(r, "smoothing");
         if (smoothing.empty()) smoothing = "real";   // (a catalogue from before the Fourier smoothing)
+        const auto rule = [&](const char* name, const std::string& plain) { return has_attr(r, name) ? read_attr_str(r, name) : plain; };
         if (rec != settings_record(want) || smoothing != want.smoothing || read_attr_str(r, "criterion") != want.criterion ||
             read_attr_str(r, "size_rule") != want.size_rule || read_attr_str(r, "ridge_rule") != want.ridge_rule ||
-            read_attr_str(r, "gate_rule") != want.gate_rule || read_attr_str(r, "hessian") != want.hessian) {
+            read_attr_str(r, "gate_rule") != want.gate_rule || read_attr_str(r, "hessian") != want.hessian ||
+            rule("window_rule", kPlain.window_rule) != want.window_rule || rule("distinct_rule", kPlain.distinct_rule) != want.distinct_rule) {
             why = "built with other settings";
             return false;
         }
@@ -400,6 +410,8 @@ bool read_catalogue(const std::string& path, const VoidSettings& want, const Cat
         cat.r_v_ridge_cells = read_ds<double>(g.id, "r_v_ridge_cells");
         cat.r_eff_mpc = read_ds<float>(g.id, "r_eff_mpc");
         cat.distinct = read_ds<uint8_t>(g.id, "distinct");
+        cat.r_half_cells.clear();
+        if (want.distinct_rule == "measured") cat.r_half_cells = read_ds<double>(g.id, "r_half_cells");
         cat.raw_measured = read_ds<uint8_t>(g.id, "raw08_measured");
         cat.raw_r_cells = read_ds<double>(g.id, "raw08_r_cells");
         cat.raw_never_below = read_ds<uint8_t>(g.id, "raw08_never_below");
@@ -545,6 +557,14 @@ std::string outlines_json(const VoidCatalogue& cat, const CatalogueSource& src, 
     if (s.smoothing != "real") {
         key(o, "smoothing");
         str(o, s.smoothing);
+    }
+    if (s.window_rule != kPlain.window_rule) {
+        key(o, "window_rule");
+        str(o, s.window_rule);
+    }
+    if (s.distinct_rule != kPlain.distinct_rule) {
+        key(o, "distinct_rule");
+        str(o, s.distinct_rule);
     }
     key(o, "centres_mpc");
     o += '[';

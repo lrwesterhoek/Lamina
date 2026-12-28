@@ -24,9 +24,11 @@
 #include <omp.h>
 
 #include "block_reader.h"
+#include "cancel.h"
 #include "explore_slice.h"
 #include "h5util.h"
 #include "numpy_ops.h"
+#include "free_later.h"
 #include "particle_rows.h"
 #include "pointstack.h"
 #include "util.h"
@@ -48,7 +50,11 @@ Settings& settings() {
 namespace {
 
 void check(Progress* p) {
-    if (p && (p->cancel.load() || (p->cancel_too && p->cancel_too->load()))) throw Cancelled();
+    if (is_cancelled(cancel_flag()) || (p && (p->cancel.load() || (p->cancel_too && p->cancel_too->load())))) throw Cancelled();
+}
+// the flag for a pass that reads one: another job's, else the request's own, else the thread's
+const std::atomic<bool>* stop_of(const Progress* p) {
+    return p ? (p->cancel_too ? p->cancel_too : &p->cancel) : cancel_flag();
 }
 void say(Progress* p, const std::string& t) {
     if (p && p->say) p->say(t);
@@ -395,6 +401,15 @@ std::string fixed2(double v) {
 }  // namespace
 
 // ---------------------------------------------------------------------- the cosmology
+void read_cosmology(const std::string& snapshot) {
+    for (const char* v : {"HubbleParam", "Omega0", "OmegaLambda", "DarkEnergyW0", "DarkEnergyWa", "OmegaCurvature"}) (void)header_value(snapshot, v);
+}
+bool cosmology_known(const std::string& snapshot) {
+    const RememberedOnly known;
+    read_cosmology(snapshot);
+    return !known.missed();
+}
+
 Cosmology cosmology(const OutputSet& o) {
     const auto src = o.snapshot_file();
     if (src) {
@@ -580,6 +595,38 @@ std::vector<double> FlowGrid::sample(const std::vector<double>& x) const { retur
 
 void FlowGrid::sample_one(const double* x, double* v) const { trilinear_at(*this, vp_, d, x, scale_, v); }
 
+std::array<double, 3> mean_motion(const FlowGrid& g, const std::array<double, 3>& centre, double radius) {
+    std::array<int64_t, 3> i0{0, 0, 0}, n{1, 1, 1};
+    const size_t d = size_t(g.d);
+    for (size_t a = 0; a < d; a++) {              // the cells whose centres may lie within it, each once
+        i0[a] = int64_t(std::floor((centre[a] - radius - g.lo[a]) / g.h[a]));
+        n[a] = std::min(g.m, int64_t(std::ceil((centre[a] + radius - g.lo[a]) / g.h[a])) + 1 - i0[a]);
+    }
+    std::vector<double> x;
+    for (int64_t i = 0; i < n[0]; i++)
+        for (int64_t j = 0; j < n[1]; j++)
+            for (int64_t k = 0; k < n[2]; k++) {
+                const std::array<int64_t, 3> at{i0[0] + i, i0[1] + j, i0[2] + k};
+                double r2 = 0;
+                std::array<double, 3> p{};
+                bool in = true;
+                for (size_t a = 0; a < d; a++) {
+                    p[a] = g.lo[a] + (double(at[a]) + 0.5) * g.h[a];
+                    r2 += (p[a] - centre[a]) * (p[a] - centre[a]);
+                    in = in && (g.periodic || (at[a] >= 0 && at[a] < g.m));
+                }
+                if (in && r2 <= radius * radius) x.insert(x.end(), p.begin(), p.begin() + std::ptrdiff_t(d));
+            }
+    if (x.empty()) x.assign(centre.begin(), centre.begin() + std::ptrdiff_t(d));     // (smaller than a cell)
+    g.prepare(x.data(), int64_t(x.size() / d));
+    const std::vector<double> v = g.sample(x);
+    std::array<double, 3> mean{0, 0, 0}, cells{0, 0, 0};
+    for (size_t i = 0; i < v.size(); i++)
+        if (std::isfinite(v[i])) mean[i % d] += v[i], cells[i % d]++;
+    for (size_t a = 0; a < d; a++) mean[a] /= std::max(1., cells[a]);
+    return mean;
+}
+
 std::vector<double> FlowGrid::sample_rho(const std::vector<double>& x) const {
     return rp_ ? trilinear(*this, rp_, 1, x) : std::vector<double>{};
 }
@@ -711,11 +758,52 @@ int64_t flow_grid_bytes(const std::shared_ptr<const OutputSet>& o, int64_t at_mo
     return cells * (o->dim + (rho ? 1 : 0)) * 4;
 }
 
+namespace {
+// the lines made last, the least recently used first
+struct KeptLines {
+    std::string key;
+    std::shared_ptr<const Result> lines;
+    int64_t bytes;
+};
+std::list<KeptLines>& kept_results = *new std::list<KeptLines>;     // (under memo_mu)
+constexpr int64_t kKeptLineBytes = int64_t(128) << 20;
+
+int64_t lines_bytes(const Result& r) {
+    int64_t points = 0, lists = int64_t(r.lines.size());
+    for (const auto& l : r.lines) points += int64_t(l.size());
+    int64_t b = points * int64_t(sizeof(Pt)) + lists * 24 + int64_t(r.heads.size() * sizeof(Head) + r.when.size() * 8);
+    for (const auto* of : {&r.across, &r.speed})
+        for (const auto& v : *of) b += int64_t(v.size()) * 8 + 24;
+    return b + int64_t(r.dots ? r.dots->size() * sizeof(Pt) : 0);
+}
+}  // namespace
+
+std::shared_ptr<const Result> kept_lines(const std::string& key) {
+    std::lock_guard<std::mutex> lk(memo_mu);
+    const auto it = std::find_if(kept_results.begin(), kept_results.end(), [&](const KeptLines& k) { return k.key == key; });
+    if (it == kept_results.end()) return nullptr;
+    kept_results.splice(kept_results.end(), kept_results, it);
+    return it->lines;
+}
+
+void keep_lines(const std::string& key, std::shared_ptr<const Result> lines) {
+    if (!lines) return;
+    const int64_t bytes = lines_bytes(*lines);
+    std::lock_guard<std::mutex> lk(memo_mu);
+    kept_results.remove_if([&](const KeptLines& k) { return k.key == key; });
+    if (bytes > kKeptLineBytes) return;
+    kept_results.push_back({key, std::move(lines), bytes});
+    int64_t all = 0;
+    for (const auto& k : kept_results) all += k.bytes;
+    for (; all > kKeptLineBytes; kept_results.pop_front()) all -= kept_results.front().bytes;
+}
+
 int64_t drop_flow_grids() {
     std::lock_guard<std::mutex> lk(memo_mu);
     int64_t b = 0;
+    for (const auto& k : kept_results) b += k.bytes;
     for (const auto& [k, g] : memo) b += g->owned_bytes();   // (what the app held: a mapped grid's pages are the file's)
-    memo.clear();
+    free_later(kept_results, memo);
     return b + drop_particle_rows();
 }
 
@@ -827,7 +915,7 @@ std::shared_ptr<const FlowGrid> flow_grid(const std::shared_ptr<const OutputSet>
             mv = unread_grid(path, bytes);
         } else {
             LoadProgress lp;
-            if (prog) lp.cancel_too = &prog->cancel;
+            lp.cancel_too = stop_of(prog);
             try {
                 mv = mapped_grid(path, bytes, &lp);
             } catch (const LoadCancelled&) {
@@ -850,7 +938,7 @@ std::shared_ptr<const FlowGrid> flow_grid(const std::shared_ptr<const OutputSet>
         for (int q = 0; q < d; q++) cells *= m;
         if (int64_t(st.st_size) == cells * d * 4) {
             LoadProgress lp;
-            if (prog) lp.cancel_too = prog->cancel_too ? prog->cancel_too : &prog->cancel;
+            lp.cancel_too = stop_of(prog);
             try {
                 auto mv = mapped_grid(path, cells * d * 4, &lp);
                 std::shared_ptr<const CubeBytes> mr;
@@ -897,7 +985,7 @@ static std::shared_ptr<const FlowGrid> whole_slice(const std::shared_ptr<const O
     const auto g = flow_grid(o, prog, at_most);
     if (!g->fetches() || g->read_through) return g;
     LoadProgress lp;
-    if (prog) lp.cancel_too = &prog->cancel;
+    lp.cancel_too = stop_of(prog);
     try {
         g->read_through = bool(mapped_grid(path, g->nbytes(), &lp));
     } catch (const LoadCancelled&) {
@@ -1342,7 +1430,7 @@ std::vector<double> rates_at(const Flow& flow, const std::vector<double>& x, dou
     for (int64_t i = j; i <= std::min(j + 1, n - 1); i++) {
         if (n > 1 && (i == j ? at >= flow.a[j + 1] : at <= flow.a[j])) continue;       // (of no weight at this time)
         const auto& g = flow.grids[i];
-        if (g && g->fetches()) g->prepare(x.data(), int64_t(x.size()) / flow.d, prog ? &prog->cancel : nullptr);
+        if (g && g->fetches()) g->prepare(x.data(), int64_t(x.size()) / flow.d, stop_of(prog));
     }
     check(prog);
     for (const auto& g : flow.grids) check_lost(g);
@@ -1365,7 +1453,7 @@ Paths path_lines(const Flow& flow, const std::vector<double>& seeds, double a_se
     for (int64_t s = 0; s + 1 < L; s++) {
         check(prog);
         const bool kept = rec.count(s);
-        x = flow.advance(x, st[s], st[s + 1], &alive, prog ? &prog->cancel : nullptr, kept ? &rates : nullptr);
+        x = flow.advance(x, st[s], st[s + 1], &alive, stop_of(prog), kept ? &rates : nullptr);
         if (kept) speed.push_back(speeds_of(flow, rates, st[s]));
         if (rec.count(s + 1)) out.push_back(x), p.a.push_back(st[s + 1]);
     }
@@ -1419,7 +1507,7 @@ Paths streak_lines(const Flow& flow, const std::vector<double>& seeds, double a_
             for (int q = 0; q < d; q++) xm[j * d + q] = x[idx[j] * d + q];
             al[j] = alive[idx[j]];
         }
-        const auto nx = flow.advance(xm, st[s], st[s + 1], &al, prog ? &prog->cancel : nullptr);
+        const auto nx = flow.advance(xm, st[s], st[s + 1], &al, stop_of(prog));
         for (size_t j = 0; j < idx.size(); j++) {
             for (int q = 0; q < d; q++) x[idx[j] * d + q] = nx[j * d + q];
             alive[idx[j]] = al[j];
@@ -1458,12 +1546,14 @@ struct SliceFlow {
     int axis;
     double position;
     std::array<int, 2> rest;
+    std::array<double, 3> motion{0, 0, 0};                   // the frame's, km/s
     std::array<double, 4> at(Pt p) const {
         double x[3] = {0, 0, 0}, v[3] = {0, 0, 0};          // (lift() of one point)
         x[rest[0]] = p[0];
         x[rest[1]] = p[1];
         if (g.d == 3) x[axis] = position;
         g.sample_one(x, v);
+        for (int q = 0; q < g.d; q++) v[q] -= motion[size_t(q)];
         double s2 = 0;
         for (int q = 0; q < g.d; q++) s2 += v[q] * v[q];
         return {v[rest[0]], v[rest[1]], g.d == 3 ? v[axis] : 0.0, std::sqrt(s2)};
@@ -1583,9 +1673,9 @@ private:
 }  // namespace
 
 Streamlines even_streamlines(const FlowGrid& g, int axis, double position, std::array<int, 2> rest, Pt lo, Pt hi,
-                             int count, const FlowGrid* dense) {
+                             int count, const FlowGrid* dense, const std::array<double, 3>& motion) {
     Streamlines out;
-    const SliceFlow fl{g, axis, position, rest};
+    const SliceFlow fl{g, axis, position, rest, motion};
     const double W = hi[0] - lo[0], H = hi[1] - lo[1];
     if (!(W > 0 && H > 0) || count < 1) return out;
     const Spacing spacing(dense, axis, position, rest, lo, hi, count);
@@ -1616,6 +1706,7 @@ Streamlines even_streamlines(const FlowGrid& g, int axis, double position, std::
     int64_t next_id = 0;
     // one line from a seed, or none (too short); its points go into the hash
     auto grow = [&](Pt seed) -> bool {
+        check(nullptr);
         const int64_t id = next_id++;
         Line fwd{seed}, bwd;
         hash.add({seed, id, 0});
@@ -1868,6 +1959,7 @@ struct PFile {
         h5::read_row_list(dset, list, H5T_NATIVE_DOUBLE, out);
     }
 };
+constexpr int64_t kRowsAlone = 4096;         // so few rows are looked at sooner by one thread
 struct Picked {
     uint64_t key, id;
     int64_t row;
@@ -2037,7 +2129,8 @@ Paths particle_paths(const OutputSet& shown, const std::vector<ParticleSnap>& sn
                     }
                 });
             const Chunk& c = cur;
-#pragma omp parallel num_threads(nt)
+            const bool many = c.m > kRowsAlone;
+#pragma omp parallel num_threads(nt) if (many)
             {
                 std::vector<Picked>& h = heaps[size_t(omp_get_thread_num())];
 #pragma omp for schedule(static)
@@ -2120,7 +2213,7 @@ Paths particle_paths(const OutputSet& shown, const std::vector<ParticleSnap>& sn
                     note_ids_too_large(snaps[s].file);
                 }
                 // (the IDs are unique: each slot of rows is written by one row at most)
-#pragma omp parallel for schedule(static)
+#pragma omp parallel for schedule(static) if (m > kRowsAlone)
                 for (int64_t i = 0; i < m; i++) {
                     const auto it = std::lower_bound(ids.begin(), ids.end(), id[size_t(i)]);
                     if (it != ids.end() && *it == id[size_t(i)]) rows[size_t(it - ids.begin())] = r0 + i;
@@ -2263,9 +2356,39 @@ std::string at_snapshot(const OutputSet& b, size_t i, size_t n) {
 }
 }  // namespace
 
+std::array<double, 3> frame_motion(const std::shared_ptr<const OutputSet>& o, const Frame& f, Progress* prog) {
+    if (flow_in_place(o, o->n)) {
+        const Source s = flow_source(o, o->n);
+        const std::string path = s.src->file("velocity")->path;
+        const int64_t bytes = s.src->n * s.src->n * s.src->n * 12;
+        auto grid = o->dim == 3 ? unread_grid(path, bytes) : nullptr;
+        if (auto reader = grid ? BlockReader::open(path, bytes) : nullptr) {
+            const FlowGrid g(std::move(grid), float(o->velocity_factor("velocity")), nullptr, o->dim, s.src->n, o->lo(), o->length(),
+                             1.0, o->wraps(), o->redshift, s.words, std::move(reader), 0.0);
+            const auto v = mean_motion(g, f.centre, f.radius);
+            check_lost(&g);
+            return v;
+        }
+    }
+    const auto g = flow_grid(o, prog);
+    const auto v = mean_motion(*g, f.centre, f.radius);
+    check_lost(g);
+    return v;
+}
+
 std::string own_seeding(const std::string& mode) { return mode == "path" || mode == "particles" ? "mass" : "area"; }
 
+static Result made(const Request& req);
+
 Result compute(const Request& req) {
+    try {
+        return made(req);
+    } catch (const lamina::Cancelled&) {          // (a read or pass that knows the thread's flag only)
+        throw Cancelled();
+    }
+}
+
+static Result made(const Request& req) {
     Result res;
     res.mode = req.mode;
     Progress* prog = req.progress;
@@ -2279,8 +2402,9 @@ Result compute(const Request& req) {
         // spread by mass: a grid at the cells' own size has no density, the quick grid's then
         const auto dense = !by_mass || g->has_rho() ? g : flow_grid(o, prog);
         if (!dense->has_rho()) res.seeding = "area";
+        if (req.frame) res.motion = frame_motion(o, *req.frame, prog);
         Streamlines sl = even_streamlines(*g, req.axis, req.position, req.rest, req.lo, req.hi, req.count,
-                                          by_mass ? dense.get() : nullptr);
+                                          by_mass ? dense.get() : nullptr, res.motion.value_or(std::array<double, 3>{}));
         check_lost(g);
         check_lost(dense);
         res.lines = std::move(sl.lines);

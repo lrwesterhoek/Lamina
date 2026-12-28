@@ -26,7 +26,8 @@ struct User_options;
 
 struct PSFlatPartition
 {
-    // the points: every particle, periodic copies as exact shifts, whose Lagrangian position lies in [padLo, padHi)
+    // the points: every particle, periodic copies as exact shifts, whose Lagrangian position lies in [padLo, padHi).
+    // psFlatTessellate puts them in the tessellation's order, in which neighbours in space are neighbours in memory
     size_t n = 0;
     double padLo[3], padHi[3];
     std::vector<double> lag, pos;        // 3 each: the Lagrangian position, the Eulerian one (its image is of no matter)

@@ -38,6 +38,9 @@ struct Processes {
 };
 Processes dtfe_processes(double max_age = 2.0, std::optional<int64_t> me = std::nullopt);
 void forget_processes();          // drop the cached classification
+// They are read every few seconds from now on (the app's Running now): a reading up to 'seconds' old answers everyone who
+// takes a kept one, so that a click starts no pgrep
+void processes_polled(double seconds);
 // What a binary with this parent and command line is: 'run', 'server', 'report' or 'own'.
 std::string process_kind(int64_t ppid, const std::string& args, int64_t me);
 // Of a lamina command line that works for long: its command ('twin') and what follows it; ('', '') for any other.

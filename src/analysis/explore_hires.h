@@ -82,6 +82,7 @@ HiresPlane pts_plane(const OutputSet& o, const std::string& sidecar, const std::
                      const std::string& component, bool central = false, int64_t max_side = kHiresMaxSide,
                      bool python = false);
 std::vector<std::string> pts_fields(const OutputSet& o, const std::string& sidecar);   // Explore fields it holds
+int64_t drop_pts_planes();     // the last planes read let go of (drop_cubes does it); the bytes freed
 
 // ---- slice stacks
 bool is_stack(const std::string& data);

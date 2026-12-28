@@ -18,7 +18,7 @@ from pathlib import Path
 import numpy as np
 
 from _app_golden import AppGolden, outline, plain_env
-from _harness import REPO, Skip, setup, summary
+from _harness import REPO, Skip, gpu_env, setup, slow_reads, summary
 
 TMP = Path(setup("lamina_explore_3d_", paths=("python", "tests/reference/gui", "tests"), mpl_agg=True))
 LAMINA = Path(os.environ.get("LAMINA_BIN") or REPO / "lamina")
@@ -58,24 +58,6 @@ def build():
 
 
 RUN, FLAT = build()
-_XVFB = []
-
-
-def gpu_env():
-    """A window system the GPU can draw in: macOS offscreen (Metal), else an X display (Xvfb: Vulkan)."""
-    env = {"LC_ALL": "C.UTF-8"}
-    if sys.platform in ("darwin", "win32"):     # offscreen: Metal, Direct3D 11
-        return dict(env, QT_QPA_PLATFORM="offscreen")
-    if os.environ.get("DISPLAY"):
-        return dict(env, QT_QPA_PLATFORM="xcb")
-    if not shutil.which("Xvfb"):
-        return None
-    if not _XVFB:
-        disp = f":{80 + os.getpid() % 9}"
-        _XVFB.append((disp, subprocess.Popen(["Xvfb", disp, "-screen", "0", "1600x1000x24"],
-                                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)))
-        time.sleep(1.0)
-    return dict(env, DISPLAY=_XVFB[0][0], QT_QPA_PLATFORM="xcb")
 
 
 def start(st, env=None, dirs=(), pids=()):
@@ -101,42 +83,6 @@ def steps(*st, env=None, dirs=(), pids=()):
     out = json.loads(text)
     assert out[0].get("selected"), out[0]
     return out[1:]
-
-
-def slow_reads(suffix, mb_s):
-    """The environment in which a program reads the files whose names end in 'suffix' at mb_s MB/s."""
-    if not sys.platform.startswith("linux") or not shutil.which("cc"):
-        raise Skip("slow reads: Linux with a C compiler")
-    c, so = TMP / "slow.c", TMP / "slow.so"
-    c.write_text("""#define _GNU_SOURCE
-#include <dlfcn.h>
-#include <pthread.h>
-#include <stdio.h>
-#include <string.h>
-#include <unistd.h>
-static pthread_mutex_t disk = PTHREAD_MUTEX_INITIALIZER;
-static void wait_for(int fd, ssize_t got) {
-    char link[64], path[4096];
-    snprintf(link, sizeof link, "/proc/self/fd/%d", fd);
-    const ssize_t n = got > 0 ? readlink(link, path, sizeof path) : -1, m = sizeof SUFFIX - 1;
-    if (n < m || memcmp(path + n - m, SUFFIX, m)) return;
-    pthread_mutex_lock(&disk);
-    usleep((useconds_t)(got / MB_S));
-    pthread_mutex_unlock(&disk);
-}
-#define SLOW(name, off) \
-    ssize_t name(int fd, void* b, size_t n, off at) { \
-        ssize_t (*f)(int, void*, size_t, off) = (ssize_t (*)(int, void*, size_t, off))dlsym(RTLD_NEXT, #name); \
-        const ssize_t got = f(fd, b, n, at); \
-        wait_for(fd, got); \
-        return got; \
-    }
-SLOW(pread, off_t)
-SLOW(pread64, off64_t)
-""")
-    subprocess.run(["cc", "-shared", "-fPIC", f'-DSUFFIX="{suffix}"', f"-DMB_S={mb_s}", str(c), "-o", str(so), "-ldl",
-                    "-lpthread"], check=True, capture_output=True)
-    return {"LD_PRELOAD": str(so)}
 
 
 def dumps(d):
@@ -391,7 +337,7 @@ def t_change_while_computing():
     (1.5 + vel[..., 0]).tofile(d / "ps_output.a_den")
     (2.0 + vel[..., 0]).tofile(d / "ps_output.a_streams")
     shutil.copy(f"{RUN}.gui.json", d / "ps_output.gui.json")
-    env = {**slow_reads(".a_vel", vel.nbytes / 6e6), "LAMINA_STEP_TIMES": "1", "LAMINA_RHI": "none",
+    env = {**slow_reads(TMP, ".a_vel", vel.nbytes / 6e6), "LAMINA_STEP_TIMES": "1", "LAMINA_RHI": "none",
            "LAMINA_NO_PRELOAD": "1"}
     compute = ({"set": {"field": "divergence"}, "no_wait": True}, {"sleep": 700, "no_wait": True, "dump": True})
     st = ({"select": str(d / "ps_output")}, {"set": {"view3d_toggle": True}}, {"wait3d": 120000},
@@ -572,6 +518,16 @@ def t_voids():
     for row, *xyz in a["void_places"]:
         assert np.all(np.abs(np.array(xyz) - C[edge]) <= BOX / 2 + 1e-9), (row, xyz)
     assert not b["close"] and np.allclose(b["window"], [[0, 0, 0], [BOX] * 3]), b["window"]
+    # another choice of sizes made on the map, as many voids but others: the 3D page's menu has those drawn
+    r = np.asarray(cat["r_v_mpc"], dtype=float)
+    r = np.sort(r[np.isfinite(r)])[::-1]
+    show, menu = ({"set": {"view3d_toggle": True}}, {"wait3d": 120000, "dump": True}), {"popup": "view3d_void"}
+    d = steps({"set": {"voids": True, "void_sigma": SIG, "view3d_style": "planes", "void_shape": "sphere", "void_depth": 0.0,
+                       "void_rmin": (r[1] + r[2]) / 2}}, *show, menu,
+              {"set": {"view3d_toggle": False}}, {"set": {"void_rmin": (r[3] + r[4]) / 2}}, {"set": {"void_rmax": (r[1] + r[2]) / 2}}, *show, menu)
+    drawn = [{p[0] for p in x["view3d"]["void_places"]} for x in dumps(d)]
+    menus = [{int(re.search(r"void (\d+)", t)[1]) for t in x["items"][1:]} for x in d if "items" in x]
+    assert menus == drawn and len(drawn[0]) == len(drawn[1]) == 2 and drawn[0] != drawn[1], (menus, drawn)
     return f"{len(rows)} voids, {images} periodic images; close-up on void {edge}"
 
 
@@ -616,6 +572,133 @@ def t_open_box():
     return f"void {row} at {np.round(c, 1)}: {np.round(lo, 1)} to {np.round(hi, 1)}, {cells} cells"
 
 
+def t_back_to_the_map():
+    """The map shown and 3D again: the same volume or planes stand there at once, nothing is made again; with another field
+    chosen on the map meanwhile the volume is of that one; colours changed on the map are the volume's too."""
+    on, off, wait = {"set": {"view3d_toggle": True}, "dump": True}, {"set": {"view3d_toggle": False}, "dump": True}, {"wait3d": 120000, "dump": True}
+    f = [TMP / f"back{k}.png" for k in range(3)]
+    d = steps(on, wait, {"save3d": {"path": str(f[0]), "side": 400}}, off, on, wait, {"save3d": {"path": str(f[1]), "side": 400}},
+              off, {"set": {"field": "streams"}}, on, wait, off, {"set": {"field": "density", "cmap": "viridis"}}, on, wait,
+              {"set": {"view3d_style": "planes"}}, wait, off, on, wait, env={"LAMINA_RHI": "none", "LAMINA_NO_QUIET_WORK": "1"})
+    v = [x["view3d"] for x in dumps(d)]
+    _, first, hidden, again, same, _, _, streams, _, coloured, seen, planes, _, back, planes2 = v
+    assert not hidden["shown"] and "volume" not in hidden, hidden
+    assert not again["busy"] and again["volume"] == {**first["volume"], "last_ms": again["volume"]["last_ms"]}, (again["busy"], again["volume"])
+    assert again["title"] == first["title"] == same["title"] and again["tf"] == first["tf"], (again["title"], first["title"])
+    assert np.array_equal(png(f[0]), png(f[1])), "3D again is another picture"
+    assert "stream count" in streams["title"] and streams["volume"]["qrange"] != first["volume"]["qrange"], streams["title"]
+    assert not coloured["busy"] and coloured["volume"]["qrange"] == seen["volume"]["qrange"] == first["volume"]["qrange"], coloured["volume"]
+    assert not back["busy"] and back["planes"] == planes["planes"] == planes2["planes"] and back["title"] == planes["title"], back
+
+
+def t_first_look():
+    """|velocity| of a grid whose file takes seconds: a volume of the coarse copy comes first and says so, is not saved, and
+    gives way to the volume itself, whose numbers and range are those of one made without a first look."""
+    n, d = 64, TMP / "first"
+    d.mkdir()
+    x = np.sin(np.arange(n) * 2 * np.pi / n).astype(np.float32)
+    vel = np.repeat((100 * x[:, None, None] * np.ones((n, n, n), np.float32))[..., None], 3, axis=-1)
+    vel[..., 1] = 40 * x[None, :, None]
+    vel[::2, :, :, 2] *= -1                       # (its mean over two cells is nothing, its length is not)
+    vel.astype(np.float32).tofile(d / "ps_output.a_vel")
+    (1.5 + x[:, None, None] * np.ones((n, n, n), np.float32)).astype(np.float32).tofile(d / "ps_output.a_den")
+    shutil.copy(f"{RUN}.gui.json", d / "ps_output.gui.json")
+    subprocess.run([str(LAMINA), "coarse", str(d / "ps_output"), "--levels", "16"], check=True, capture_output=True)
+    env = {"LAMINA_RHI": "none", "LAMINA_NO_PRELOAD": "1", "LAMINA_NO_QUIET_WORK": "1", "LAMINA_NO_RANGE_AHEAD": "1",
+           "LAMINA_GUI_CUBE_GB": "0.00004", "LAMINA_PREVIEW_LEVELS": "16"}      # (nothing else reads the slow file)
+    f = [TMP / f"first{k}.png" for k in range(2)]
+    st = ({"select": str(d / "ps_output")}, {"set": {"view3d_toggle": True}}, {"wait3d": 120000})
+    true = dumps(steps(*st, {"set": {"field": "velocity"}}, {"wait3d": 120000, "dump": True},
+                       {"save3d": {"path": str(f[0]), "side": 400}}, env=env, dirs=(d,)))[0]["view3d"]
+    out = steps(*st, {"set": {"field": "velocity"}, "no_wait": True}, {"sleep": 1500, "no_wait": True, "dump": True},
+                {"save": {"path": str(TMP / "early.png"), "how": "screen"}}, {"wait3d": 120000, "dump": True}, {"save3d": {"path": str(f[1]), "side": 400}},
+                env={**env, **slow_reads(TMP, "first/ps_output.a_vel", vel.nbytes / 6e6), "LAMINA_PREVIEW_MIN_BYTES": "1"}, dirs=(d,))
+    look, end = (x["view3d"] for x in dumps(out))
+    early = next(x for x in out if "message" in x)
+    assert not true["first"] and look["first"] and look["busy"] and look["volume"]["shape"] == [16] * 3, (look["first"], look["volume"])
+    assert "coarse preview" in look["title"] and "coarse preview" not in end["title"], (look["title"], end["title"])
+    assert not early["saved"] and not (TMP / "early.png").exists(), early
+    assert not end["first"] and end["tf"] == true["tf"] and end["volume"]["qrange"] == true["volume"]["qrange"], (end["tf"], true["tf"])
+    assert end["volume"]["shape"] == [n] * 3 and look["volume"]["qrange"] != end["volume"]["qrange"], end["volume"]
+    assert np.array_equal(png(f[0]), png(f[1])), "the volume after a first look is another picture"
+    # an end of the range moved over the first look stays where it was put; the other is the volume's own
+    slow = {**env, **slow_reads(TMP, "first/ps_output.a_vel", vel.nbytes / 6e6), "LAMINA_PREVIEW_MIN_BYTES": "1"}
+    over, moved = (x["view3d"] for x in dumps(steps(*st, {"set": {"field": "velocity"}, "no_wait": True}, {"sleep": 1500, "no_wait": True},
+                   {"set": {"view3d_lo_box": "20"}, "no_wait": True, "dump": True}, {"wait3d": 120000, "dump": True}, env=slow, dirs=(d,))))
+    assert over["first"] and not moved["first"] and np.isclose(moved["tf"]["lo"], over["tf"]["lo"]) and moved["tf"]["hi"] == true["tf"]["hi"], \
+        (over["tf"], moved["tf"], true["tf"])
+    # a preset chosen over the first look: the field's volume after it has its own range, not the first look's
+    begun, _, field = (x["view3d"] for x in dumps(steps(*st, {"set": {"field": "velocity"}, "no_wait": True}, {"sleep": 1500, "no_wait": True, "dump": True},
+                       {"set": {"view3d_preset": "Voids"}}, {"wait3d": 120000, "dump": True}, {"set": {"view3d_preset": 0}}, {"wait3d": 120000, "dump": True}, env=slow, dirs=(d,))))
+    assert begun["first"] and not field["first"] and field["tf"] == true["tf"], (begun["tf"], field["tf"], true["tf"])
+    # a field computed from that velocity: a first look as well
+    soon, then = (x["view3d"] for x in dumps(steps(*st, {"set": {"field": "divergence"}, "no_wait": True}, {"sleep": 1500, "no_wait": True, "dump": True},
+                                                  {"wait3d": 120000, "dump": True}, env=slow, dirs=(d,))))
+    assert soon["first"] and soon["volume"]["shape"] == [16] * 3 and not then["first"] and then["volume"]["shape"] == [n] * 3, (soon["volume"], then["volume"])
+    import h5py
+    # a divergence whose grid was written, from the coarse velocity as well
+    with h5py.File(d / "combined_004.hdf5", "w") as f:
+        c = np.array([0, 4096, 0, 0, 0, 0], np.uint32)
+        f.create_group("Header").attrs.update({"NumPart_ThisFile": c, "NumPart_Total": c, "MassTable": c * 0.01, "Omega0": 0.31, "OmegaLambda": 0.69,
+                                               "BoxSize": 50000.0, "Time": 1.0, "Redshift": 0.0, "HubbleParam": 1.0})
+    subprocess.run([str(LAMINA), "meanfield", str(d / "ps_output")], check=True, capture_output=True)
+    written = {**env, **slow_reads(TMP, "first/ps_output.a_velDivMean", n**3 * 4 / 6e6), "LAMINA_PREVIEW_MIN_BYTES": "1", "LAMINA_NO_MMAP": "1"}
+    soon, then = (x["view3d"] for x in dumps(steps(*st, {"set": {"field": "divergence"}, "no_wait": True}, {"sleep": 1500, "no_wait": True, "dump": True},
+                                                  {"wait3d": 120000, "dump": True}, env=written, dirs=(d,))))
+    assert soon["first"] and soon["busy"] and soon["volume"]["shape"] == [16] * 3 and then["volume"]["shape"] == [n] * 3, (soon["volume"], then["volume"])
+    # a range typed for one output holds for the next one's first look and its volume
+    e = TMP / "second"
+    e.mkdir()
+    (vel * np.float32(1.5)).astype(np.float32).tofile(e / "ps_output.a_vel")
+    for f in ("a_den", "gui.json"):
+        shutil.copy(d / f"ps_output.{f}", e)
+    subprocess.run([str(LAMINA), "coarse", str(e / "ps_output"), "--levels", "16"], check=True, capture_output=True)
+    slow = {**env, **slow_reads(TMP, "second/ps_output.a_vel", vel.nbytes / 6e6), "LAMINA_PREVIEW_MIN_BYTES": "1"}
+    typed = {"set": {"view3d_lo_box": "30", "view3d_hi_box": "90"}}
+    for by_hand in ((typed,), ()):
+        set_, look, end = (x["view3d"] for x in dumps(steps(*st, {"set": {"field": "velocity"}}, {"wait3d": 120000}, *by_hand, {"wait3d": 60000, "dump": True},
+                           {"select": str(e / "ps_output"), "no_wait": True}, {"sleep": 1500, "no_wait": True, "dump": True}, {"wait3d": 120000, "dump": True},
+                           env=slow, dirs=(d, e))))
+        assert look["first"] and not end["first"] and set_["tf"] == look["tf"] == end["tf"], (by_hand, set_["tf"], look["tf"], end["tf"])
+    words.say("3D view, a first look", [f"{x['title']} | {re.sub('[0-9]+%', '#%', x['state'])}" for x in (look, end)])
+
+
+def t_preset_first():
+    """A preset whose velocity takes seconds to read: its density stands there first, without its lines, then all of it;
+    another preset and this one again: at once."""
+    d = TMP / "slowflow"
+    d.mkdir()
+    for f in ("a_den", "a_vel", "a_streams", "gui.json"):
+        shutil.copy(f"{RUN}.{f}", d / f"ps_output.{f}")
+    flow = {"set": {"view3d_preset": "Flow out of voids"}}
+    out = steps({"select": str(d / "ps_output")}, {"set": {"voids": True, "void_sigma": SIG}}, {"set": {"view3d_toggle": True}},
+                {"wait3d": 120000}, {**flow, "no_wait": True}, {"sleep": 1500, "no_wait": True, "dump": True}, {"wait3d": 120000, "dump": True},
+                {"set": {"view3d_preset": "Multi-stream web"}}, {"wait3d": 120000, "dump": True}, {**flow, "dump": True}, {"wait3d": 60000, "dump": True},
+                env={"LAMINA_RHI": "none", "LAMINA_NO_PRELOAD": "1", "LAMINA_NO_QUIET_WORK": "1", "LAMINA_NO_RANGE_AHEAD": "1",
+                     "LAMINA_NO_MMAP": "1", **slow_reads(TMP, ".a_vel", N**3 * 12 / 6e6)}, dirs=(d,))
+    first, whole, other, again, last = (x["view3d"] for x in dumps(out))
+    assert first["first"] and first["busy"] and first["built"]["id"] == "flow" and "shapes" not in first["built"], first
+    assert first["volume"]["qrange"] == whole["volume"]["qrange"] and first["tf"] == whole["tf"], (first["tf"], whole["tf"])
+    assert not whole["first"] and whole["built"]["shapes"][1] > 0 and whole["built"]["bar"], whole["built"]
+    assert other["built"]["id"] == "streams" and not again["busy"] and again["built"] == whole["built"] == last["built"], (again["busy"], again.get("built"))
+    words.say("3D view, a preset's first picture", [f"{x['title']} | {re.sub('[0-9]+%', '#%', x['state'])}" for x in (first, whole)])
+
+
+def t_ahead():
+    """In the quiet the volume of the map's field is made, so 3D has it at once; with 3D on screen those of the other
+    fields are."""
+    d = steps({"sleep": 3600}, {"quiet": 60000}, {"set": {"view3d_toggle": True}, "dump": True}, {"wait3d": 120000, "dump": True},
+              {"sleep": 2600}, {"quiet": 60000}, {"set": {"field": "velocity"}, "dump": True}, {"wait3d": 60000, "dump": True},
+              env={"LAMINA_RHI": "none"})
+    q = [x for x in d if "quiet_made" in x]
+    made = [[m.split("|")[1] for m in x["quiet_made"] if m.startswith("3d:")] for x in q]
+    at_once, first, other, last = (x["view3d"] for x in dumps(d))
+    assert set(made[0]) == {"density"}, q[0]          # (asked for again after each search ahead: kept by then)
+    assert {"velocity", "streams"} <= set(made[1][len(made[0]):]) and "density" not in made[1][len(made[0]):], q[1]
+    for x, y in ((at_once, first), (other, last)):
+        assert not x["busy"] and x["volume"]["qrange"] == y["volume"]["qrange"] and x["title"] == y["title"], (x["busy"], x["title"])
+
+
 def t_shells():
     """Contours on the volume: lit shells of the map's levels on the voids' side (49) -- the density's below the shown
     range, the velocity divergence's above 0 (51), none for the shear (its tick greyed); a close-up draws its void's
@@ -650,9 +733,13 @@ def t_shells():
     big = int(np.argmax(np.asarray(cat["r_v_mpc"] if "r_v_mpc" in cat else cat["r_v"], dtype=float)))
     d = dumps(steps({"set": {"voids": True, "void_sigma": SIG, "contours": True}}, {"set": {"view3d_toggle": True}},
                     {"wait3d": 120000}, {"set": {"view3d_void": {"data": big}}}, {"press": "view3d_close"},
-                    {"wait3d": 120000, "dump": True}, {"press": "view3d_back"}, {"wait3d": 120000, "dump": True}, env=e))
-    a, b = d[0]["view3d"], d[1]["view3d"]
-    s3 = a.get("shells")
+                    {"wait3d": 120000, "dump": True},
+                    # (to and fro before the contours of the first are found)
+                    *({"set": {"view3d_lo": k}, "no_wait": True} for k in (300, 500, 300, 500, 300)), {"wait3d": 120000, "dump": True},
+                    {"press": "view3d_back"}, {"wait3d": 120000, "dump": True}, env=e))
+    a, moved, b = (x["view3d"] for x in d)
+    s3, there = a.get("shells"), moved.get("shells")
+    assert there and all(there["edge"] < x < moved["tf"]["lo"] for x in there["levels"]) and moved["tf"]["lo"] != a["tf"]["lo"], (there, moved["tf"])
     assert a["close"] and s3, a
     assert "edge" in s3 and all(x > s3["edge"] for x in s3["levels"]), s3
     assert s3["region"] and 0 < s3["region_blocks"] < np.prod(s3["region_nb"]), s3
@@ -718,12 +805,9 @@ def t_flat_and_state():
 
 
 if __name__ == "__main__":
-    try:
-        for t in (t_volume, t_gestures, t_range, t_same_range, t_planes, t_computed, t_derivative, t_computed_refused,
-                  t_change_while_computing, t_save, t_voids, t_run_again, t_open_box, t_shells, t_greyed, t_no_box,
-                  t_flat_and_state):
-            words.check(t.__name__, t, windows=None)
-    finally:
-        for _, p in _XVFB:
-            p.terminate()
+    for t in (t_volume, t_gestures, t_range, t_same_range, t_planes, t_computed, t_derivative, t_computed_refused,
+              t_change_while_computing, t_save, t_voids, t_run_again, t_open_box, t_back_to_the_map,
+              t_first_look, t_preset_first, t_ahead, t_shells, t_greyed, t_no_box,
+              t_flat_and_state):
+        words.check(t.__name__, t, windows=None)
     raise SystemExit(summary())

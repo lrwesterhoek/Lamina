@@ -75,6 +75,7 @@ inline double margin(std::string const &scratchDir)
     return scratchDir.empty() ? 16.e9 : 2.e9;
 }
 
+#ifdef PHASE_SPACE   // (above: what the particle stores of both programs ask of a disk)
 // one spilled partition: the open descriptor of its unlinked file (move-only; closing it frees the disk space)
 struct File
 {
@@ -186,6 +187,8 @@ inline bool read(File &f, Quantities &u, Quantities &a, std::string &why)
     f.close();
     return ok;
 }
+
+#endif
 
 }   // namespace PSMergeSpill
 

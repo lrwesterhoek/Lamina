@@ -20,6 +20,7 @@
 
 #include "explore_canvas.h"
 #include "explore_voids_ui.h"
+#include "overlay_search.h"
 
 class QCheckBox;
 class QComboBox;
@@ -27,7 +28,6 @@ class QDoubleSpinBox;
 class QFormLayout;
 class QLabel;
 class QLayout;
-class QProcess;
 class QPushButton;
 class QTimer;
 class QToolButton;
@@ -41,6 +41,9 @@ struct CritPoints {                      // one kind's points
     std::vector<double> nu, persistence;
     std::vector<bool> box;
     std::vector<bool> split;             // one of the grid's split points (critical.h Point::split): not drawn
+    std::array<std::vector<int32_t>, 3> along;     // the points in order of their position along each axis
+    // the points within 'reach' of a plane (periodic in 'box', 0: not), in their own order
+    std::vector<int64_t> within(int axis, double position, double reach, double box) const;
 };
 struct CritResult {
     std::string field, unit;             // unit: 'ln(1+delta)' | 'nu'
@@ -62,14 +65,16 @@ public:
     // the standard one): the points are smoothed as the map unless "the voids" is chosen or the map is not smoothed
     std::optional<CritLayer> layer(std::shared_ptr<const explore::OutputSet> o, const SliceGeom& g, double voids_sigma);
     std::string hover_text(double x, double y) const;          // the point under image (x, y), or ''
-    bool searching() const { return proc_ != nullptr && !ahead_; }     // (not a search ahead)
-    // the shown map's critical points found ahead while they are not ticked (true: started); ahead_done follows it
-    bool ahead();
+    bool searching() const { return search_ && !ahead_; }      // (not a search ahead)
+    // the critical points likely asked for next, found ahead: not ticked, the shown map's; ticked, those one step of the
+    // map's smoothing away ('step', Mpc) and those of 'next' (the output the next step of the Redshift menu shows, null:
+    // none). True: some are searched for; ahead_done follows it
+    bool ahead(std::shared_ptr<const explore::OutputSet> next, double step);
     std::function<void()> ahead_done;
-    bool running() const { return proc_ != nullptr; }          // a search, asked for or ahead
-    void stop_ahead() {                                        // a heavy job starts: a search ahead stops
-        if (proc_ && ahead_) stop();
-    }
+    bool running() const { return search_ != nullptr; }        // a search, asked for or ahead
+    void stop_ahead(bool memory = false);                      // a search ahead stops; 'memory': it is short, not again for a minute
+    std::function<void()> asked;                               // a search the person waits for starts
+    int64_t let_go();                                          // memory is short: the points not shown (bytes)
     void set_away(const std::string& why);                     // another view in the map's place, which draws none ('': the map)
     std::function<void()> changed;
     std::function<bool(const std::string&, const std::string&)> confirm_heavy;   // beside a DTFE run (title, text)
@@ -82,24 +87,33 @@ private:
     struct Entry {
         std::shared_ptr<CritResult> res;
         std::string error;
+        double bytes = 0;
+        int64_t used = 0;                      // when it was shown last (uses_)
     };
-    std::string key_of(const explore::OutputSet& o, const std::string& fld, double sigma) const;
+    struct Target {                            // a search: the grid of an output's field and its smoothing
+        std::shared_ptr<const explore::OutputSet> out;
+        std::string fld, grid;                 // grid: '' for the output's own of the field
+        double sigma = 0;
+        std::string why;                       // why it has no critical points ('' where it can)
+        std::string key;
+    };
+    Target target(std::shared_ptr<const explore::OutputSet> o, double sigma) const;    // the shown map's field in o
     const Entry* entry() const;
     std::string why_not() const;
     void show_rows();                          // the tick; the options' rows: shown, enabled
-    double need_gb(const std::string& fld) const;
-    QStringList search_args(const std::string& fld) const;
+    double need_gb(const Target& t) const;
     void request();
-    void start_search(const std::string& fld, const std::string& key);
-    void done(int code);
+    void start_search(const Target& t, bool agreed = false);
+    void ended(const std::shared_ptr<OverlaySearch>& s);
     void stop();
+    void keep(const std::string& key, Entry e);
     void note();
-    void read_progress();                      // the search's 'lamina critical: progress F step (s)' lines
     std::string progress_text() const;         // '42%, about 12 s left'
     double pick_sigma() const;
     void set_unit(const std::string& fld);     // the persistence limit of the field's unit
-    void pick_grid();                          // grid_, grid_why_ of the map shown
+    bool kept_point(const CritPoints& p, int kind, size_t i) const;    // the rows' filter
     std::vector<int64_t> rows(const CritResult& r, int kind) const;
+    const std::array<int64_t, 4>& counts(const std::shared_ptr<CritResult>& r) const;      // how many rows() has of each kind
     void refresh_dist();
 
     QWidget* owner_;
@@ -121,18 +135,27 @@ private:
     std::shared_ptr<const explore::OutputSet> out_;
     std::optional<SliceGeom> geom_;
     double sigma_ = 0, voids_sigma_ = 0, map_sigma_ = 0;
-    std::string grid_, grid_why_;              // the grid searched ('': the output's own of the field), why there is none
+    int sigma_way_ = 1;                        // the way the map's smoothing was last stepped
+    Target now_;                               // the shown map's, at sigma_
     std::map<std::string, Entry> cache_;
-    std::set<std::string> ahead_failed_;       // keys whose search ahead failed: not tried ahead again
-    QProcess* proc_ = nullptr;
-    bool ahead_ = false;                       // the search running is one ahead (ahead())
-    std::string proc_key_;
-    std::shared_ptr<const explore::OutputSet> proc_out_;
-    std::string err_buf_;                      // the search's stderr so far
-    double prog_ = 0;                          // its last progress (0..1)
-    double read_f_ = -1, read_s_ = 0;          // the share and seconds at the end of the grid's read (the ETA leaves it out)
+    int64_t uses_ = 0;
+    std::map<std::string, double> ahead_not_;  // keys not tried ahead (again) before this time: one that failed never
+    std::shared_ptr<OverlaySearch> search_;    // the search going, what it finds
+    std::shared_ptr<Entry> found_;
+    Target search_for_;
+    bool ahead_ = false;                       // it is one ahead that nobody waits for
+    double last_asked_ = -1e9;                 // when one was last asked for (a box held down asks for many)
+    OverlaySearcher* searcher_ = nullptr;
     std::chrono::steady_clock::time_point t0_;
     std::optional<times::Expected> est_;
+    struct Counted {                           // counts()' last answer and what it was for
+        std::weak_ptr<CritResult> res;
+        double cut = 0;
+        bool box = false;
+        std::array<int64_t, 4> n{};
+    };
+    mutable Counted counted_;
+    std::string dist_of_;                      // what the distributions were last made of
     std::vector<CritLayer::Point> shown_;      // the points drawn (image pixels), with their kind and row
     double reach_ = 3.0;
 };

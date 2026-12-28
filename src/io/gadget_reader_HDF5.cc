@@ -24,6 +24,9 @@
 
 /* Readers for Gadget snapshots stored in HDF5 (standard and HI-mass variants). */
 #ifdef HDF5
+#include <mutex>
+#include <set>
+#include <string>
 #include <vector>
 #include <H5Cpp.h>
 using namespace H5;
@@ -172,6 +175,15 @@ static bool HDF5_isSwift(H5File *file)
 }
 
 
+// Whether a header's warning is to be given: once a run, however often the header is read
+static bool HDF5_firstWarning(std::string const &filename, char const *what)
+{
+    static std::mutex m;
+    static std::set<std::string> said;
+    std::lock_guard<std::mutex> const lock( m );
+    return said.insert( filename + '\n' + what ).second;
+}
+
 // Reads selected entries of the Gadget header from an HDF5 file (particle number, mass array,
 // box length, number of files per snapshot, cosmology), not the full header. SWIFT snapshots are read into the
 // same fields (see HDF5_isSwift): their 7th particle type (neutrinos) is not read.
@@ -202,7 +214,7 @@ void HDF5_readGadgetHeader(std::string filename,
     {
         std::vector<double> n = HDF5_readAttributeWhole<double>( *group, "NumPart_ThisFile", PredType::NATIVE_DOUBLE );
         for (size_t t = 6; t < n.size(); ++t)
-            if ( n[t] > 0 )
+            if ( n[t] > 0 and HDF5_firstWarning( filename, "types" ) )
             {
                 MESSAGE::Warning warning( 1 );
                 warning << "'" << filename << "' holds " << (long long)n[t] << " particles of type " << t << " (SWIFT's neutrinos), which are not read." << MESSAGE::EndWarning;
@@ -248,7 +260,7 @@ void HDF5_readGadgetHeader(std::string filename,
             if ( doesAttributeExist( units.getId(), ul ) )
             {
                 double const mpcPerUnit = HDF5_readAttributeScalar( units, ul ) / (3.08567758e24 / gadgetHeader->HubbleParam);
-                if ( std::fabs( mpcPerUnit - 1. ) > 1e-4 and std::fabs( mpcPerUnit - 1e-3 ) > 1e-7 )
+                if ( std::fabs( mpcPerUnit - 1. ) > 1e-4 and std::fabs( mpcPerUnit - 1e-3 ) > 1e-7 and HDF5_firstWarning( filename, "unit" ) )
                 {
                     MESSAGE::Warning warning( 1 );
                     warning << "The SWIFT snapshot '" << filename << "' gives lengths in units of " << mpcPerUnit << " Mpc/h (not h-scaled). Pass '--mpc-unit " << 1. / mpcPerUnit << "' for Mpc/h scales, or write the snapshots in Mpc/h (Snapshots: UnitLength_in_cgs = 3.08567758e24/h, as lamina twin does)." << MESSAGE::EndWarning;

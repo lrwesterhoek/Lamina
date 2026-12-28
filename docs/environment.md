@@ -23,22 +23,22 @@ exist.
 | `LAMINA_EXACT_AVERAGE` | `1` as `--exact`, `0` as `--sampled` | Exact |
 | `LAMINA_FACE_GRADIENT` | `1` as `--face-gradient`, `0` as `--per-tet-gradient` | the mode's |
 | `LAMINA_RAM_GB` | the RAM the auto-tuner plans with, in GB (it then skips the free-memory cap) | the computer's |
-| `LAMINA_FREE_DISK_GB` | the free disk space that `lamina` and the app see, in GB (tests) | the disk's |
+| `LAMINA_FREE_DISK_GB` | the free disk space that `lamina`, the app and the programs' copies of their grids see, in GB (tests) | the disk's |
 | `LAMINA_FREE_GB` | the free memory every program and the app see, in GB (the void tools otherwise plan with 60% of the RAM, so that their block average does not change with what else is running) | the system's |
 | `LAMINA_MEM_FRACTION` | the auto-tuner's budget as a fraction of the RAM, 0.1 to 0.95 | 0.60 |
 | `LAMINA_MEM_BUDGET_GB` | the budget outright, in GB, still capped by the free memory less 4 GB | unset |
 | `LAMINA_MERGE_STAGE_GB`, `LAMINA_MERGE_SPILL` | PS-DTFE: a cap on the parked partitions in GB; `1` spills them all to disk, `0` none | the free-memory rule |
 | `LAMINA_SPILL_MIN_GB` | the free space a spill leaves on its disk, in GB | 16, 2 in a scratch dir |
 | `LAMINA_SCRATCH_MIN_GB` | the smallest allocation `--scratch-dir` backs with a file, in GB | 1 |
-| `LAMINA_PARTICLE_STORE_KEEP_GB` | PS-DTFE: the free space the particle store (`--particle-store`) leaves on its disk, in GB | 20 |
+| `LAMINA_PARTICLE_STORE_KEEP_GB` | the free space the particle store (`--particle-store`) leaves on its disk, in GB | 20 |
 | `LAMINA_CHECKPOINT`, `LAMINA_PROGRESS` | `0` writes no partition checkpoints; no progress file | on |
 | `LAMINA_CHECKPOINT_EVERY` | seconds between two partition checkpoints at least, and before the first one | 300 |
 | `LAMINA_STD_SWEEP` | standard DTFE's Exact grids of a whole periodic box in one sweep ([running.md](running.md#standard-dtfe-in-one-sweep)): `0` never, `1` also where the memory plan says it does not fit | where it fits |
-| `LAMINA_PS_SWEEP` | PS-DTFE's Exact density and velocity in one sweep of the box ([running.md](running.md#phase-space-dtfe-in-one-sweep)): `0` never, `1` on grids with fewer than 8 cells a particle too | from 8 cells a particle |
+| `LAMINA_PS_SWEEP` | PS-DTFE's Exact density, velocity and velocity gradients in one sweep of the box ([running.md](running.md#phase-space-dtfe-in-one-sweep)): `0` never, `1` also where it does not fit the memory budget | where it fits |
 | `LAMINA_FLAT_PARTITION`, `LAMINA_MESH_DEPOSIT` | `0`: PS-DTFE's Exact runs tessellate with CGAL and cut every tetrahedron by itself (the same grids to float rounding, several times slower) | on |
 | `LAMINA_FLAT_PADDING` | PS-DTFE: the particles its own tessellation copies around a partition at first, in mean spacings; a partition that needs more gets more | 3, with `--flat-mesh` 4 |
 | `LAMINA_STACK_SWEEP` | `0`: `lamina stack --method exact` makes its slices in runs of a few each, as with `--window-runs` | on |
-| `LAMINA_STACK_PLANES`, `LAMINA_STACK_PARTITIONS` | the planes a sweep of PS-DTFE holds (a stack, a whole grid), and a stack's partitions per axis | the memory's (96 to 32); about 72 particles a side |
+| `LAMINA_STACK_PLANES`, `LAMINA_STACK_PARTITIONS` | the planes a sweep of PS-DTFE holds (a stack, a whole grid), and its partitions per axis. A grid's sweep takes at least 16 planes, 24 with the velocity's gradients | what the memory holds, about 96, or all of a small grid; about 72 particles a side, for a grid's sweep about 45 along x and 90 across |
 | `LAMINA_OUTPUT_WAIT` | seconds to wait for a missing output folder before the rescue copy | 300 |
 | `LAMINA_SERVE_BUDGET_GB` | composite `--serve`: the memory for the resident partitions, in GB | the auto-tuner's |
 | `OMP_NUM_THREADS` | the thread count, which the run mode keeps | the run mode's |
@@ -54,7 +54,7 @@ exist.
 |---|---|---|
 | `LAMINA_FIGURES_ROOT` | the folder for the figures; one chosen in the app's Settings comes first | `python/figures` |
 | `LAMINA_ANALYSIS_CACHE` | the analysis cache's folder; while it is set, the app's Settings show it and cannot change it | the one chosen in Settings, else `python/cache` |
-| `LAMINA_CACHE_DIR` | the folder for what `lamina` and Explore keep (void catalogues, flow grids, caustic skeletons, colour ranges) | `~/Library/Caches/lamina`, on Linux `~/.cache/lamina` |
+| `LAMINA_CACHE_DIR` | the folder for what `lamina` and Explore keep (void catalogues and tables, flow grids, caustic skeletons, colour ranges) | `~/Library/Caches/lamina`, on Linux `~/.cache/lamina` |
 | `LAMINA_SMOOTH_MPC` | the voids' smoothing in Mpc | 10 cells of a 512³ grid |
 | `LAMINA_VOID_GATE` | `ellipsoid` leaves the largest voids out of the void samples ([which](output-files.md#the-void-catalogue)) | `none` |
 | `LAMINA_FIGURE_FONTS` | a folder with DejaVu Sans and Serif for the app's figures, when neither the system nor matplotlib has them | |

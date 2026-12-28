@@ -6,18 +6,19 @@
    OPEN (main(), in place of the general reader; io/particle_store.cc). One pass over the snapshot gives what the setup
    takes from the list: the count, the mean density, the extent of the initial positions, and a sample of the particles for
    the planner's and the ETA's estimates. Where the initial positions come from an IC file, its table by ParticleID (12
-   bytes a particle) is in memory for this pass only, before any grid is allocated; each particle's own go to a file in the
-   snapshot's order.
+   bytes a particle) stays in memory until BEGIN is done, if the memory budget holds it beside the full grids. Else it is
+   there for this pass only, before any grid is allocated, and each particle's own go to a file in the snapshot's order.
    BEGIN (psPartitionedRun, once the split and the partitions to compute are known). The snapshot is read again and every
    particle written to the partitions whose padded box selects it, 52 bytes a copy, a block of rows at a time and each block
    sorted by partition. When the disk does not hold all partitions at once they are written in rounds: the next partitions'
-   particles over the ones before, once these have been loaded. The disk is shared: the store leaves the '--scratch-dir'
+   particles over the ones before, once these have been loaded (and the first round writes the file of initial positions
+   for the others, where a table was kept). The disk is shared: the store leaves the '--scratch-dir'
    grids their unwritten pages and, where it can, the checkpoint its place, and takes its own room before it writes.
    LOAD (one partition's 'prepare'). Its originals, in the snapshot's order, as the general reader would have them; the
    selection with periodic images then runs on them as it does on the whole list. Same particles in the same order, so the
    grids are byte-identical to an in-memory run's.
 
-   Both files are unlinked as they are made: any exit gives the space back. */
+   The files are unlinked as they are made: any exit gives the space back. */
 
 #ifndef PS_PARTICLE_STORE_HEADER
 #define PS_PARTICLE_STORE_HEADER
@@ -31,6 +32,7 @@
 #include <vector>
 
 #include "box.h"
+#include "io/store_files.h"
 #include "particle_data.h"
 
 struct User_options;
@@ -59,21 +61,29 @@ public:
     size_t sampleStep = 1;
     std::string refusal;                   // what the disk said to a write 'begin' gave up on, or 'capped' (none: "")
     bool   capped = false;                 // ... it gave up on LAMINA_PARTICLE_STORE_GB, not on the disk
+    // the particles over a coarse grid of their initial positions (modulo the box, z fastest): how many a cell has, and the least and the
+    // most they come to beside it along each axis (empty: not measured; y and z are for a '--grid-window'). What a sweep of the box
+    // asks before it has any of them (dtfe/ps_plane_sweep.cc)
+    static constexpr int COARSE = 128;
+    std::vector<uint32_t> coarseCount;
+    std::vector<float> coarseLow[NO_DIM], coarseHigh[NO_DIM];
+    double fastest = 0.;                   // the largest velocity component of all ('begin'; infinite: one is no number)
     double openPeak = 0.;                  // the memory the pass took: the table of initial positions, the sample, two blocks
+    double tableBytes = 0.;                // ... and what of it stays until 'begin' has written the first round: the table
 
-    // what else a run puts on its disks beside the store: the bytes 'dir' must keep free for it, or should
-    struct Claim { std::string dir; double bytes; bool must; };
+    using Claim = particlestore::Claim;    // (io/store_files.h)
 
     // The split's geometry: 'lo' and 'hi' [axis][slab], the padded box of each slab of partitions (partition = the slabs'
     // indices in C order), and the box lengths the periodic images are shifted by. Counts each partition's copies on the
     // sample; frees the sample.
     void split(std::vector<Real> const (&lo)[NO_DIM], std::vector<Real> const (&hi)[NO_DIM], Real const eulerLen[]);
     // the partitions that will be loaded, in the order they will be: writes the first round. False: no folder has the room,
-    // and the particles must be read into memory after all (a folder named by '--particle-store': the run ends)
-    bool begin(std::vector<int> const &partitions, std::vector<Claim> const &claims, int verboseLevel);
-    // partition pi's originals: those a periodic image of which lies in its padded box. Once a partition, from any thread;
-    // nullptr: they are not needed after all
-    void load(int pi, std::vector<Particle_data> *out);
+    // and the particles must be read into memory after all (a folder named by '--particle-store': the run ends, unless 'otherWay': it
+    // has another that asks less of the disk). A partition may be there twice, for two loads
+    bool begin(std::vector<int> const &partitions, std::vector<Claim> const &claims, int verboseLevel, bool otherWay = false);
+    // partition pi's originals: those a periodic image of which lies in its padded box. Once a partition ('again': its second place in
+    // the order), from any thread; nullptr: they are not needed after all
+    void load(int pi, std::vector<Particle_data> *out, bool again = false);
     void close();                          // gives the files back (the last partition's load does too)
 
     PSParticleStore();

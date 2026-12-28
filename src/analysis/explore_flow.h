@@ -73,6 +73,10 @@ struct Cosmology {
     bool curvature = true;
 };
 Cosmology cosmology(const OutputSet& o);          // the snapshot header's, else IllustrisTNG's Planck 2015
+// whether cosmology() opens no file for this snapshot (read before, util.h's remembered_value), and what makes it so: for a
+// thread other than the screen's, which would wait for whatever else reads with HDF5
+bool cosmology_known(const std::string& snapshot);
+void read_cosmology(const std::string& snapshot);
 double hubble_rate(double a, const Cosmology& c); // km/s/Mpc
 
 // ---- one snapshot's velocity on the flow grid
@@ -142,6 +146,18 @@ private:
     int slab_ = -1;
 };
 
+// a void's own motion (km/s): the mean velocity of the grid's cells within 'radius' of its centre
+std::array<double, 3> mean_motion(const FlowGrid& g, const std::array<double, 3>& centre, double radius);
+
+// a void whose own motion is taken off the velocity: the mean within 'radius' of its centre (Mpc)
+struct Frame {
+    std::array<double, 3> centre{0, 0, 0};
+    double radius = 0;
+    bool operator==(const Frame&) const = default;
+};
+// ... that motion (km/s), of a large grid read off its own cells there, else off the flow grid
+std::array<double, 3> frame_motion(const std::shared_ptr<const OutputSet>& o, const Frame& f, Progress* prog = nullptr);
+
 // the flow grid's cells a side for an n-cell grid: at most 'at_most' (0: settings().flow_n), a divisor of n
 int64_t flow_level(int64_t n, int64_t at_most = 0);
 struct Source {
@@ -164,8 +180,8 @@ std::shared_ptr<const FlowGrid> flow_slice(const std::shared_ptr<const OutputSet
 // the grid's fastest speed (FlowGrid::vmax), kept in the user cache once known (the steps of path lines need every
 // snapshot's speed first; with it, a large grid's file is read only where the lines pass)
 double flow_vmax(const std::shared_ptr<const OutputSet>& o, Progress* prog = nullptr, int64_t at_most = 0);
-int64_t drop_flow_grids();                       // the flow grids and particle rows held: let go; the bytes they held (not
-                                                 // mapped files')
+int64_t drop_flow_grids();                       // the flow grids, particle rows and lines held: let go; the bytes they held
+                                                 // (not mapped files')
 int64_t flow_memo_bytes();
 std::string cache_dir();
 
@@ -232,8 +248,9 @@ struct Streamlines {
     std::vector<std::vector<double>> across, speed;    // per point: the velocity across the slice, the speed (km/s)
 };
 constexpr std::array<double, 2> kSpacing{0.4, 2.0};
+// 'motion' (km/s) is taken off the velocity.
 Streamlines even_streamlines(const FlowGrid& g, int axis, double position, std::array<int, 2> rest, Pt lo, Pt hi,
-                             int count, const FlowGrid* dense = nullptr);
+                             int count, const FlowGrid* dense = nullptr, const std::array<double, 3>& motion = {0, 0, 0});
 std::vector<Pt> seed_points(Pt lo, Pt hi, int count, uint64_t rng_seed = 0);
 std::vector<double> lift(const std::vector<Pt>& seeds, int d, int axis, std::array<int, 2> rest, double position);
 using Head = std::array<double, 5>;      // x, y, dx, dy, length
@@ -287,6 +304,7 @@ struct Request {
     std::string seeding;
     double half_width = 0;                // particle paths: the slab's half width in Mpc (0: half a grid cell)
     int64_t resolution = 0;               // the flow grid's cells a side at most (0: settings().flow_n)
+    std::optional<Frame> frame;           // streamlines of the velocity in a void's own frame
     Progress* progress = nullptr;
 };
 std::string own_seeding(const std::string& mode);      // path lines and particle paths "mass", the others "area"
@@ -306,8 +324,13 @@ struct Result {
     std::vector<std::optional<double>> z;
     std::optional<double> z_other;
     std::optional<double> moved, out_of_plane;
+    std::optional<std::array<double, 3>> motion;      // Request::frame's, taken off the velocity (km/s)
 };
 Result compute(const Request& req);
+// the lines made last, by the caller's key for the request (its files as they are included): kept up to 128 MB, the least
+// recently used let go first, all of them by drop_flow_grids
+std::shared_ptr<const Result> kept_lines(const std::string& key);
+void keep_lines(const std::string& key, std::shared_ptr<const Result> lines);
 
 // ---- for the canvas
 std::vector<Pt> to_fractions(const Line& pts, Pt lo, Pt hi);

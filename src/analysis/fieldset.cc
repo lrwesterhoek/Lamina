@@ -437,8 +437,9 @@ bool deps_unchanged(const std::string& root, const json::object& rec) {
 std::string coarse_dir(const std::string& root, int level) {
     return (fs::path(root).parent_path() / ("coarse" + std::to_string(level))).generic_string();
 }
+bool is_coarse_file(const std::string& path) { return fs::path(path).parent_path().filename().generic_string().rfind("coarse", 0) == 0; }
 
-std::string coarse_old_stamp_path(const std::string& root, int level) {
+std::string coarse_own_stamp_path(const std::string& root, int level) {
     return (fs::path(coarse_dir(root, level)) / (name_of(root) + ".coarse.json")).generic_string();
 }
 
@@ -452,14 +453,32 @@ std::optional<json::object> manifest_coarse_level(const std::string& root, int l
 }  // namespace
 
 std::string coarse_stamp_path(const std::string& root, int level) {
-    return manifest_coarse_level(root, level) ? manifest_path(root) : coarse_old_stamp_path(root, level);
+    const std::string stamp = coarse_own_stamp_path(root, level);
+    return !fs::is_regular_file(stamp) && manifest_coarse_level(root, level) ? manifest_path(root) : stamp;
 }
 
+// A stamp file beside a manifest that has the level too is the later one: a run's, of the grids it made copies of
 std::optional<json::object> coarse_record(const std::string& root, int level) {
-    if (auto l = manifest_coarse_level(root, level)) return l;
-    const auto v = read_json_file(coarse_old_stamp_path(root, level));
-    if (!v || !v->is_object()) return std::nullopt;
-    return v->as_object();
+    auto l = manifest_coarse_level(root, level);
+    const auto v = read_json_file(coarse_own_stamp_path(root, level));
+    if (!v || !v->is_object()) return l;
+    return l ? newer_copies_record(*l, v->as_object()) : v->as_object();
+}
+
+json::object newer_copies_record(const json::object& older, const json::object& newer) {
+    const json::value *was = older.if_contains("files"), *now = newer.if_contains("files");
+    for (const char* key : {"format", "prefix", "level", "n", "itemsize", "brick"}) {
+        const json::value *a = older.if_contains(key), *b = newer.if_contains(key);
+        if (!a != !b || (a && !(*a == *b))) return newer;                  // (of other grids)
+    }
+    if (!was || !was->is_object() || !now || !now->is_object()) return newer;
+    json::object files = was->as_object(), out = newer;
+    for (const auto& kv : now->as_object()) {
+        files.erase(kv.key());
+        files[kv.key()] = kv.value();
+    }
+    out["files"] = files;
+    return out;
 }
 
 void write_coarse_record(const std::string& root, int level, const json::object& record) {
@@ -474,12 +493,12 @@ void write_coarse_record(const std::string& root, int level, const json::object&
         m["coarse"] = sorted;
     });
     std::error_code ec;
-    fs::remove(coarse_old_stamp_path(root, level), ec);   // the manifest holds it now
+    fs::remove(coarse_own_stamp_path(root, level), ec);   // the manifest holds it now
 }
 
 void clear_coarse_record(const std::string& root, int level) {
     std::error_code ec;
-    fs::remove(coarse_old_stamp_path(root, level), ec);
+    fs::remove(coarse_own_stamp_path(root, level), ec);
     if (!manifest_coarse_level(root, level)) return;
     update_manifest(root, [&](json::object& m) {
         if (!m.contains("coarse") || !m.at("coarse").is_object()) return;

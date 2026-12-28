@@ -1,4 +1,4 @@
-// A control that has no effect now: greyed, the reason (with a capital) as its tooltip; its own tooltip comes back with its effect
+// Texts in Explore's rows
 #pragma once
 #include <string>
 
@@ -7,6 +7,13 @@
 
 namespace lamina::app {
 
+// a text with a capital at its front
+inline std::string sentence(std::string t) {
+    if (!t.empty() && t[0] >= 'a' && t[0] <= 'z') t[0] = char(t[0] - 'a' + 'A');
+    return t;
+}
+
+// a control that has no effect now: greyed, the reason (with a capital) as its tooltip; its own tooltip comes back with its effect
 inline void set_use(QWidget* w, bool on, const std::string& why_not = "") {
     const QVariant own = w->property("own_tip");
     if (!why_not.empty()) {

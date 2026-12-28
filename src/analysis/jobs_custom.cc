@@ -8,6 +8,7 @@
 #include <filesystem>
 #include <fstream>
 #include <map>
+#include <mutex>
 #include <set>
 
 #include <hdf5.h>
@@ -19,6 +20,7 @@
 #include "jobs.h"
 #include "jobs_detail.h"
 #include "launcher_text.h"
+#include "preset_needs.h"
 #include "proc.h"
 #include "run_layout.h"
 #include "tess_cache.h"
@@ -109,7 +111,8 @@ std::optional<double> header_attr_read(const std::string& path, const char* name
     const h5::Gate gate;
     try {
         const h5::Id f = open_quiet(path);
-        if (!f.ok() || !has_path(f, "Header")) return std::nullopt;
+        if (!f.ok()) throw Unread{};
+        if (!has_path(f, "Header")) return std::nullopt;
         if (const auto s = h5::swift_header_value(f, name)) return s;     // (SWIFT's BoxSize is a 3-vector)
         const h5::Id g(H5Oopen(f, "Header", H5P_DEFAULT));
         if (!g.ok() || !h5::has_attr(g, name)) return std::nullopt;
@@ -121,7 +124,32 @@ std::optional<double> header_attr_read(const std::string& path, const char* name
     }
 }
 std::optional<double> header_attr(const std::string& path, const char* name) {
-    return remembered_value(path, std::string("header-one:") + name, [&] { return header_attr_read(path, name); });
+    return remembered_value(path, std::string("header-value:") + name, [path, name] { return header_attr_read(path, name); });
+}
+
+// An answer that an HDF5 file gives itself, remembered like its header's numbers; 'ask' gets the open file
+std::optional<double> hdf5_answer(const std::string& path, const std::string& what, const std::function<std::optional<double>(hid_t)>& ask) {
+    return remembered_value(path, what, [path, ask]() -> std::optional<double> {
+        const h5::Gate gate;
+        const h5::Id f = open_quiet(path);
+        if (!f.ok()) throw Unread{};
+        try {
+            return ask(f);
+        } catch (const std::exception&) {
+            return std::nullopt;
+        }
+    });
+}
+// (nullopt: the file cannot be read now)
+std::optional<bool> is_hdf5(const std::string& path) {
+    const auto is = remembered_value(path, "hdf5-file", [path]() -> std::optional<double> {
+        const h5::Gate gate;
+        h5::quiet();
+        const htri_t yes = H5Fis_hdf5(path.c_str());
+        if (yes < 0) throw Unread{};
+        return yes > 0;
+    });
+    return is ? std::optional<bool>(*is > 0) : std::nullopt;
 }
 
 }  // namespace
@@ -164,10 +192,7 @@ std::optional<int> snapshot_dim(const std::string& path, int64_t input_type) {
     const std::string p = expanded(path);
     if (!is_file(p)) return std::nullopt;
     if (input_type == 105) {
-        try {
-            const h5::Gate gate;
-            const h5::Id f = open_quiet(p);
-            if (!f.ok()) return std::nullopt;
+        const auto dim = hdf5_answer(p, "coordinates-dim", [](hid_t f) -> std::optional<double> {
             auto names = root_names(f);
             std::sort(names.begin(), names.end());
             for (const auto& n : names) {
@@ -179,12 +204,11 @@ std::optional<int> snapshot_dim(const std::string& path, int64_t input_type) {
                 if (kind_of(f, c) != H5I_DATASET) return std::nullopt;  // a group named Coordinates has no shape
                 const h5::Id d(H5Dopen2(f, c.c_str(), H5P_DEFAULT));
                 const auto shape = h5::shape_of(d).dims;
-                if (shape.size() == 2 && (shape[1] == 2 || shape[1] == 3)) return int(shape[1]);
+                if (shape.size() == 2 && (shape[1] == 2 || shape[1] == 3)) return double(shape[1]);
             }
-        } catch (const std::exception&) {
             return std::nullopt;
-        }
-        return std::nullopt;
+        });
+        return dim ? std::optional<int>(int(*dim)) : std::nullopt;
     }
     if (input_type == 111 || input_type == 112) {
         std::ifstream f(p, std::ios::binary);
@@ -220,33 +244,26 @@ std::optional<double> hdf5_boxsize(const std::string& path) {
 std::optional<double> hdf5_redshift(const std::string& path) { return header_attr(path, "Redshift"); }
 
 std::optional<bool> hdf5_has(const std::string& path, const std::string& dataset) {
-    const h5::Gate gate;
-    try {
-        const h5::Id f = open_quiet(path);
-        if (!f.ok()) return std::nullopt;
+    const auto has = hdf5_answer(path, "particles-have:" + dataset, [dataset](hid_t f) -> std::optional<double> {
         for (const auto& n : root_names(f)) {
             if (n.rfind("PartType", 0) != 0) continue;
             // h5py's 'in' on a 1D dataset compares the name with its values: never equal
             if (kind_of(f, n) != H5I_GROUP) continue;
             const h5::Id g(H5Oopen(f, n.c_str(), H5P_DEFAULT));
-            if (has_path(g, dataset)) return true;
+            if (has_path(g, dataset)) return 1.0;
         }
-        return false;
-    } catch (const std::exception&) {
-        return std::nullopt;
-    }
+        return 0.0;
+    });
+    return has ? std::optional<bool>(*has > 0) : std::nullopt;
 }
 
 FileTells file_tells(const std::string& path) {
-    static std::string known;
-    static FileTells last;
-    const std::string p = expanded(path), key = p + "|" + file_stamp(p);
-    if (key == known) return last;
+    const std::string p = expanded(path);
     FileTells t;
     if (is_file(p)) {
-        const h5::Gate gate;
-        h5::quiet();
-        if (H5Fis_hdf5(p.c_str()) > 0) {
+        const std::optional<bool> hdf5 = is_hdf5(p);
+        t.unread = !hdf5;
+        if (hdf5 && *hdf5) {
             t.input_type = 105;
             t.dim = snapshot_dim(p);
             t.box = hdf5_boxsize(p);
@@ -263,7 +280,6 @@ FileTells file_tells(const std::string& path) {
             }
         }
     }
-    known = key, last = t;
     return t;
 }
 
@@ -362,6 +378,7 @@ CustomSpec CustomSpec::from_dict(const json::object& d) {
     boolean("keep_tess", s.keep_tess);
     boolean("brick_grids", s.brick_grids);
     str("mean_field_extra", s.mean_field_extra);
+    str("tables", s.tables);
     str("stream_twins", s.stream_twins);
     str("density_weighted", s.density_weighted);
     boolean("start_over", s.start_over);
@@ -440,6 +457,7 @@ json::object CustomSpec::to_dict() const {
     if (keep_tess) d["keep_tess"] = true;
     if (!brick_grids) d["brick_grids"] = false;
     if (!mean_field_extra.empty()) d["mean_field_extra"] = mean_field_extra;
+    if (!tables.empty()) d["tables"] = tables;
     if (!stream_twins.empty()) d["stream_twins"] = stream_twins;
     if (!density_weighted.empty()) d["density_weighted"] = density_weighted;
     if (start_over) d["start_over"] = true;
@@ -454,7 +472,7 @@ json::object CustomSpec::to_dict() const {
 
 std::string CustomSpec::memory_key() const {
     return memory_key_of(*this, {"output_dir", "output_name", "demo_n", "demo_file", "tess_cache", "tess_folder",
-                                "brick_grids", "start_over", "after_steps"});
+                                "brick_grids", "tables", "start_over", "after_steps"});
 }
 
 std::set<std::string> CustomSpec::extra_device_flags() const {
@@ -599,6 +617,16 @@ std::vector<std::string> CustomSpec::own_command() const {
     return a;
 }
 
+std::vector<std::string> copies_args(bool coarse, const std::string& bricks) {
+    std::vector<std::string> a;
+    if (coarse) {
+        a.push_back("--coarse-copies");
+        for (const int lv : kCoarseLevels) a.push_back(std::to_string(lv));
+    }
+    if (bricks != "0") a.insert(a.end(), {"--fast-read-copies", bricks == "all" ? "all" : "main", "--keep-free-gb", keep_free_gb()});
+    return a;
+}
+
 std::vector<std::string> CustomSpec::command() const {
     auto a = own_command();
     const auto e = extra_options(extra_args);
@@ -669,13 +697,23 @@ std::vector<Step> CustomSpec::steps() const {
     auto argv = command();
     if (!start_over && is_file(checkpoint_dir(root, scratch_dir.empty() ? "" : expanded(scratch_dir)) + "/checkpoint"))
         argv.push_back("--resume");
+    // the copies that the step after the run would make of its grids: with them, where no option of the user's own says so
+    const bool copies = !after_driver().empty() && grid >= 512 && (window.empty() || estimator_ != "ps");
+    if (copies && std::none_of(argv.begin(), argv.end(), [](const std::string& a) {
+            const std::string name = option_name(a);
+            return name == "--coarse-copies" || name == "--fast-read-copies" || name == "--keep-free-gb";
+        })) {
+        const auto made = copies_args(estimator_ == "ps", brick_grids ? "1" : "0");
+        argv.insert(argv.end(), made.begin(), made.end());
+    }
     out.push_back(Step{label + ": grids", argv, run_env(), root + ".runlog", ""});
     if (const std::string driver = after_driver(); !driver.empty()) {
         Env env = after_run_env(*this);
-        if (!whole_box()) {                                // (a derivative over the box needs all of it, TNG's own fields too)
+        if (!whole_box()) {                                // (a derivative over the box needs all of it, TNG's own fields and the tables too)
             env.set("MEAN_FIELD_GRIDS", "0");
             env.set("MEAN_FIELD_EXTRA", "");
             env.set("TNG_FIELDS", "");
+            env.set("EXPLORE_TABLES", "");
         }
         const bool part = !window.empty() && estimator_ == "ps";
         env.set("GRID_SIZE", part ? "0" : std::to_string(grid));                                     // (a window: no copies)
@@ -747,11 +785,10 @@ Problems new_method_problems(const CustomSpec& s) {
     }
     if (s.smooth()) {
         const std::string snapshot = expanded(s.input_file), starts = s.lagrangian == "separate" ? expanded(s.lagrangian_file) : "";
-        const h5::Gate gate;
-        const h5::Id f = s.input_type == 105 && is_file(snapshot) ? open_quiet(snapshot) : h5::Id();
         if (s.input_type != 105) out.emplace_back("error", "Smooth needs a Gadget HDF5 snapshot");
-        else if (f.ok() && has_path(f, "Zoom")) out.emplace_back("error", "Smooth takes no zoom simulations: choose Exact");
-        if (is_file(starts) && !(h5::quiet(), H5Fis_hdf5(starts.c_str()) > 0))
+        else if (is_file(snapshot) && hdf5_answer(snapshot, "zoom", [](hid_t f) { return std::optional(has_path(f, "Zoom") ? 1.0 : 0.0); }).value_or(0) > 0)
+            out.emplace_back("error", "Smooth takes no zoom simulations: choose Exact");
+        if (is_file(starts) && is_hdf5(starts) == std::optional<bool>(false))
             out.emplace_back("error", "Smooth needs the initial positions in an HDF5 file");
         double least = 0, most = 0;
         if (s.box.size() == 6)
@@ -948,16 +985,24 @@ Keeps tessellation_to_keep(const std::string& sim_path, const std::string& data_
         const auto when = static_cast<long long>(std::filesystem::last_write_time(d, ec).time_since_epoch().count());
         looked += "|" + d + "|" + (ec ? "" : std::to_string(when));
     }
+    static std::mutex m;
     static std::map<std::string, std::pair<double, bool>> known;
+    const std::string key = input + "|" + file_stamp(input) + "|" + std::to_string(ps) + looked;
+    const std::lock_guard<std::mutex> lock(m);
     if (known.size() > 2000) known.clear();
-    const auto [it, unknown] = known.try_emplace(input + "|" + file_stamp(input) + "|" + std::to_string(ps) + looked);
-    if (unknown) {
+    auto it = known.find(key);
+    if (it == known.end()) {
         TessRun run;
         run.snapshot = input, run.lagrangian = ps ? explore::find_ics(sim_path, roots) : "", run.phase_space = ps;
         const std::string kept = explore::kept_cache_dir(run, folder, {chosen, scratch}, roots);
         const bool ready = tessellation_state(kept, input, run.lagrangian, std::nullopt, ps).ready;
         const auto cost = ready ? std::nullopt : server_cost(input, ps);
-        it->second = {ready ? 0 : cost ? cost->disk_bytes(true, compact_alone(ps, true, 3)) : 1, cost && cost->split};
+        const std::pair<double, bool> found{ready ? 0 : cost ? cost->disk_bytes(true, compact_alone(ps, true, 3)) : 1, cost && cost->split};
+        if (!ready && !cost) {                       // (its header cannot be read, or not yet)
+            out.bytes = found.first;
+            return out;
+        }
+        it = known.emplace(key, found).first;
     }
     out.bytes = it->second.first, out.split = it->second.second;
     return out;
@@ -984,10 +1029,22 @@ std::optional<times::Expected> snapshots_time(const JobSpec& s, const std::vecto
         if (t) all->seconds += t->seconds * double(n);
     };
     times::Timing after, tess;
-    after.like = s.estimator() + ": " + times::steps_after(ps && s.mean_field_grids, s.mean_field_extra, ps && grid >= 512,
-                                                           s.brick_grids && grid >= 512 ? "1" : "0", true, s.tng_fields);
-    after.cells = std::pow(double(grid), 3);
+    after.kind = "after grids", after.what = sim, after.cells = std::pow(double(grid), 3);
+    // (the run makes the copies of its grids with them, and the steps after it those of the grids that they add, if any; the older
+    // times are of steps that made them all)
+    const auto like = [&](const char* coarse, const char* bricks) {
+        return s.estimator() + ": " + times::steps_after(ps && s.mean_field_grids, s.mean_field_extra, ps && grid >= 512 ? coarse : "0",
+                                                         s.brick_grids && grid >= 512 ? bricks : "0", true, s.tng_fields,
+                                                         explore::needs::without(s.tables, explore::needs::kFates));
+    };
+    for (const std::string& way : {like("rest", "0"), like("0", "0"), like("1", "1")})
+        if (after.like = way; times::expect(after)) break;
     add(after, "after grids", snapshots.size());
+    if (snapshots.size() > 1 && explore::needs::has(s.tables, explore::needs::kFates)) {
+        times::Timing fates;                       // (a table a snapshot, each over all of them)
+        fates.cells = after.cells * double(snapshots.size());
+        add(fates, "void fates", snapshots.size());
+    }
     if (s.keep_tess && !s.smooth()) {               // (the smooth sheet: kept by the run itself)
         // (a PS-DTFE run in partitions writes it itself, as it goes: tool_run.cc keep_flat_args; exact averages on the CPU go in
         // partitions from kFlatMinN particles on, the others where the memory asks for it)

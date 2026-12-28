@@ -1,6 +1,6 @@
-// The tables the analysis subcommands write (HDF5): named datasets of float64 / float32 / int64 / uint8 with their shapes, and
-// attributes (numbers and strings) for what defines them. Written to '<path>.partial' and renamed when complete, so a
-// table that exists is whole. The plot scripts read them with h5py and only draw.
+// The tables the analysis subcommands write (HDF5): named datasets of numbers with their shapes, and
+// attributes (numbers and strings) for what defines them. Written to '<path>.<pid>.partial' and renamed when complete, so
+// a table that exists is whole, also where two write the same one. The plot scripts read them with h5py and only draw.
 #pragma once
 #include <cstdint>
 #include <string>
@@ -10,6 +10,12 @@
 
 namespace lamina {
 
+// What writers that were ended on the way left in a folder: '<start>…<pid>.partial' of a program that is gone from this
+// machine, not written for that many hours
+void remove_partials(const std::string& folder, const std::string& start, double older_h = 0);
+// A folder of kept tables: such halves of yesterday, and of its .hdf5 files the least recently used past 'cap' bytes, never 'keep'
+void prune_kept(const std::string& keep, double cap);
+
 class TableWriter {
 public:
     explicit TableWriter(const std::string& path);
@@ -18,6 +24,7 @@ public:
     void f64(const std::string& name, const std::vector<double>& v, std::vector<hsize_t> dims = {});
     void f32(const std::string& name, const std::vector<float>& v, std::vector<hsize_t> dims = {});
     void i64(const std::string& name, const std::vector<int64_t>& v, std::vector<hsize_t> dims = {});
+    void i32(const std::string& name, const std::vector<int32_t>& v, std::vector<hsize_t> dims = {});
     void u8(const std::string& name, const std::vector<uint8_t>& v, std::vector<hsize_t> dims = {});
     void i8(const std::string& name, const std::vector<int8_t>& v, std::vector<hsize_t> dims = {});
     // a group, for datasets named '<group>/<name>' (h5py's create_group)
@@ -40,6 +47,7 @@ private:
     void data(const std::string& name, hid_t type, const void* buf, size_t count, std::vector<hsize_t> dims);
     std::string path_, tmp_;
     h5::Id file_;
+    bool whole_ = false;            // in place under its own name
 };
 
 // A table read back (lamina profiles --restack): whole datasets as float64 / int64, attributes by name.
@@ -50,6 +58,7 @@ public:
     // the dataset's values (row-major) and, when 'dims' is given, its shape; throws when absent
     std::vector<double> f64(const std::string& name, std::vector<hsize_t>* dims = nullptr) const;
     std::vector<int64_t> i64(const std::string& name) const;
+    std::vector<std::string> strings(const std::string& name) const;
     double attr_f64(const std::string& name) const;
     int64_t attr_i64(const std::string& name) const;
     std::string attr_str(const std::string& name) const;

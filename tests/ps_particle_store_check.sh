@@ -145,6 +145,17 @@ for s in one many init kpc; do
     said "${s}-store" "stays on disk, in '" "${s}: the store was used"
     bytes "${s}-memory" "${s}-store" "${s}: the same outputs"
 done
+# the IC file's positions by ID stay in memory until the partitions are written, or go to a file where the budget has no room for
+# them beside the grids
+KEPT="the initial positions stay in memory"; FILED="the initial positions in a file of"
+said many-store "${KEPT}" "many: the initial positions stay in memory"
+silent many-store "${FILED}" "... and go to no file"
+silent init-store "${KEPT}" "init: they are read with the snapshot"
+for s in one many; do
+    LAMINA_MEM_BUDGET_GB=0.0005 run "${s}-filed" "${s}" "${FIELDS[@]}" --partition 2 2 2 --particle-store "${STORE}"
+    said "${s}-filed" "${FILED}" "${s}: a small budget sends them to a file"
+    bytes "${s}-memory" "${s}-filed" "... the same outputs"
+done
 check_rc "$([ -z "$(ls -A "${STORE}")" ] && echo 0 || echo 1)" "its files are gone from the folder"
 
 echo ""
@@ -154,6 +165,10 @@ run ref3 many "${FIELDS[@]}" "${P3[@]}" --particle-store off
 LAMINA_PARTICLE_STORE_GB=0.0012 run rounds many "${FIELDS[@]}" "${P3[@]}" --particle-store "${STORE}"
 check_rc "$([ "$(grep -c 'LAMINA_PARTICLE_STORE_GB allows no more at once' "${OUT}_rounds.log")" -ge 3 ] && echo 0 || echo 1)" "written in at least three rounds"
 bytes ref3 rounds "the same outputs, three partitions in flight"
+said rounds "${KEPT}" "... the later rounds with the initial positions the first one wrote to a file"
+LAMINA_MEM_BUDGET_GB=0.0005 LAMINA_PARTICLE_STORE_GB=0.0012 run rounds-filed many "${FIELDS[@]}" "${P3[@]}" --particle-store "${STORE}"
+said rounds-filed "${FILED}" "... with those on file from the start"
+bytes ref3 rounds-filed "the same outputs"
 LAMINA_PARTICLE_STORE_GB=0.0012 LAMINA_OVERLAP=1 run ahead many "${FIELDS[@]}" "${P3[@]}" --particle-store "${STORE}" --max-concurrent 1
 said ahead "look-ahead on" "one partition at a time, the next prepared beside it"
 bytes ref3 ahead "the same outputs"

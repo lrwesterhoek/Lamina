@@ -36,15 +36,25 @@ public:
     // the first 'nbytes' of the file mapped (none read yet); null when it cannot be mapped. Throws when the file is
     // shorter than that or cannot be opened.
     static std::shared_ptr<CubeBytes> map(const std::string& path, int64_t nbytes);
+    // the same bytes in memory of their own
+    static std::shared_ptr<const CubeBytes> copy_of(const CubeBytes& of);
     const char* data() const { return p_; }
     size_t size() const { return n_; }
     bool mapped() const { return slot_ >= 0; }
     bool lost() const;
+    // a file read through just now, its pages all in the file cache (watch), still has them there: looked at 64 of them,
+    // four times a second at most
+    void watch();
+    bool in_memory() const;
 
 private:
     CubeBytes() = default;
+    double sample() const;
+    bool watched_ = false;
+    mutable std::atomic<int64_t> looked_{0};
     std::vector<char> own_;
     std::shared_ptr<const std::vector<char>> shared_;
+    std::unique_ptr<char[]> copy_;
     const char* p_ = nullptr;
     size_t n_ = 0, len_ = 0;
     int slot_ = -1;
@@ -89,7 +99,7 @@ struct BackgroundWork {
 };
 int64_t cube_budget();                    // LAMINA_GUI_CUBE_GB, else half the RAM (at least 1.5 GB)
 int64_t cube_room();                      // the budget not taken by the grids, components and smoothed cubes kept
-int64_t cube_eager_bytes();               // a z-plane of a file up to this size reads it whole (2 GB, at most the budget)
+int64_t cube_eager_bytes();               // any plane of a file up to this size reads it whole (128 MB, at most the budget)
 // the mapped grid files the last drop_cubes closed (bytes): their pages are the file cache's, which the system takes
 // back as it needs (not counted in what a drop frees)
 int64_t last_closed_mapped();
@@ -136,13 +146,15 @@ private:
 // and plane[k] the velocity of plane k itself, each laid out as gradient_pass lays them out. 'cube' is the whole grid
 // when the cube cache holds it, else null and read(s, e, out) reads x-layers s..e-1 off the file. 'key' names the
 // file's contents (path and identity). false: the CPU makes the sums (no GPU, too large, it failed).
-// sums() may decline (false: the CPU makes the pass), e.g. a map's pass while the GPU is busy or slower
+// sums() may decline (false: the CPU makes the pass), e.g. a map's pass while the GPU is busy or slower. It leaves off
+// (false) soon after given_up() says that nobody waits for the pass any more
 struct GradientSums {
     virtual ~GradientSums() = default;
     virtual bool sums(const std::string& key, const char* cube, int64_t n,
                       const std::function<void(int64_t, int64_t, char*)>& read, const std::vector<int>& axis,
                       const std::vector<int64_t>& index, const std::vector<std::vector<double>>& w,
-                      std::vector<std::vector<double>>& normal, std::vector<std::vector<double>>& plane) = 0;
+                      std::vector<std::vector<double>>& normal, std::vector<std::vector<double>>& plane,
+                      const std::function<bool()>& given_up) = 0;
     virtual void drop() = 0;              // forget every grid kept (drop_cubes)
     // the grid of this key (n^3) is kept whole where the sums are made: a pass reads nothing, so the caller need not
     // load the file into the cube cache for it
@@ -194,6 +206,7 @@ struct LoadProgress {
     std::atomic<bool> background{false};     // a load ahead of the user: it also pauses while a map waits for another
     std::atomic<int64_t> done{0}, total{0};
     std::atomic<int> awaited{0};             // maps waiting for this very load (await_loading): it never pauses for them
+    std::atomic<bool> was_ahead{false};      // ... and it was ahead of the user until they came
     const std::atomic<bool>* cancel_too = nullptr;   // another job's stop flag (flow lines'), read beside 'cancel'
 };
 struct LoadCancelled : std::runtime_error {
@@ -203,6 +216,9 @@ struct LoadCancelled : std::runtime_error {
 // computed from the velocity, grids small enough to be read whole when a plane asks, grids kept already, or no room
 std::optional<FullLoadPlan> full_load_plan(const std::shared_ptr<const OutputSet>& o, const std::string& name,
                                            const std::string& component, const std::string& gradient = "stored");
+// what full_load_plan asks the disk about an output's grids the first time (the record of its fast-read copies), asked now:
+// from another thread, before the window's thread asks for its plans
+void learn_grids(const OutputSet& o);
 // register a load about to start (before any plane can ask): a z-plane of its grid then waits for it; end_loading
 // when it ends either way (load_full does)
 void begin_loading(const FullLoadPlan& plan, const std::shared_ptr<LoadProgress>& progress);
@@ -269,12 +285,32 @@ constexpr int64_t kPreviewBytes = int64_t(1.2e9);     // the copy a preview read
 constexpr int64_t kPreviewMinBytes = int64_t(512e6);  // a z-plane read of fewer bytes is quick enough without one
 // The level-L copies of the 3D output 'o' as an output of their own (parent = o), null when none is vouched for
 std::shared_ptr<const OutputSet> coarse_output(const std::shared_ptr<const OutputSet>& o, int level);
-// the coarse output a map of 'name' is previewed from: the finest level holding all its files within kPreviewBytes
-// (a mean-field derivative's: the velocity)
-// ('levels': io.COARSE_LEVELS unless a test names others)
+// The coarse output that a map of 'name' is previewed from: the finest level holding all its files (within kPreviewBytes)
+// whose plane is there within 'within' seconds -- a copy in memory costs nothing, else the disk's rate says -- and when
+// there is none the one there soonest; null: no level holds them. A mean-field derivative ('gradient') is found from the
+// level's velocity. ('levels': io.COARSE_LEVELS unless a test names others)
 std::shared_ptr<const OutputSet> preview_output(const std::shared_ptr<const OutputSet>& o, const std::string& name,
                                                 const std::string& gradient = "stored",
-                                                const std::vector<int>& levels = kCoarseLevels);
+                                                const std::vector<int>& levels = kCoarseLevels, double within = 0.1);
+// A map as it is asked for: of 'vectors' (the density read too when they are weighted by mass), a slab of 'thickness'
+// planes, smoothed over 'sigma' of its output's cells ('smooth3d': the whole cube)
+struct MapAsk {
+    std::string name = "density", component = "norm", gradient = "stored";
+    int axis = 2;
+    int64_t index = 0, thickness = 1;
+    double sigma = 0;
+    bool smooth3d = false, vectors = false;
+};
+// The coarse copy to draw first when the map itself takes longer than 'within' seconds and the copy's less than half of
+// that, any kind of map (a plane, slab, vectors, smoothed in 3D, a derivative found from the velocity); null: draw the
+// map. The copy's map: index i -> i m / n, thickness k -> max(1, round(k m / n)), sigma s -> s m / n with n and m the two
+// outputs' cells a side
+std::shared_ptr<const OutputSet> quick_output(const std::shared_ptr<const OutputSet>& o, const MapAsk& q,
+                                              const std::vector<int>& levels = kCoarseLevels, double within = 0.1);
+// ... of a comparison of two outputs ('q' in the first one's cells): two copies on the same cells, or none
+std::pair<std::shared_ptr<const OutputSet>, std::shared_ptr<const OutputSet>>
+quick_outputs(const std::shared_ptr<const OutputSet>& a, const std::shared_ptr<const OutputSet>& b, const MapAsk& q,
+              const std::vector<int>& levels = kCoarseLevels, double within = 0.1);
 // is a z-map's preview from 'coarse' sooner there than the map itself: fewer bytes to read than the full grid's (its
 // fast-read copy's bricks, else the whole file), counting nothing for what is in memory
 bool preview_sooner(const OutputSet& o, const OutputSet& coarse, const std::string& name, const std::string& gradient);
@@ -283,6 +319,19 @@ bool preview_sooner(const OutputSet& o, const OutputSet& coarse, const std::stri
 bool plane_ready(const OutputSet& o, const std::string& name, int axis, int64_t index,
                  const std::string& gradient = "stored", int64_t min_bytes = kPreviewMinBytes,
                  const std::string& component = "");
+// what a map costs now: the bytes it reads from files that are not in memory, and whether it goes over a whole grid (a
+// mean-field derivative whose values are still to be found from the velocity, a cube smoothed). Some microseconds to a
+// millisecond (it asks the file system what is in memory)
+struct MapCost {
+    int64_t read = 0;
+    int64_t most = 0;                    // ... and what any number of planes of the same map takes: those files whole
+    bool pass = false;
+};
+MapCost map_cost(const OutputSet& o, const MapAsk& q);
+// the smallest coarse copy that a field's preview can come from read into memory ahead (cancel.h stops it), so that the
+// preview is there at once; false: there is none, or no room for it beside the grids kept
+bool warm_preview(const std::shared_ptr<const OutputSet>& o, const std::string& name, const std::string& component,
+                  const std::string& gradient = "stored", const std::vector<int>& levels = kCoarseLevels);
 
 // ---- the map smoothed in 3D (the whole cube, as the void catalogue smooths it)
 constexpr double kSmooth3dChunk = 32e6;
@@ -379,6 +428,10 @@ std::vector<Plane> slab_planes(const OutputSet& o, const std::string& name, int 
 Plane matched_plane(const OutputSet& fine, int64_t coarse_n, const std::string& name, int axis, int64_t index,
                     const std::string& component, const std::string& gradient = "stored", int64_t thickness = 1,
                     std::optional<bool> wrap = std::nullopt);
+// ... of two outputs that are compared, read and averaged at the same time (matched_plane of each)
+std::pair<Plane, Plane> matched_planes(const OutputSet& a, const OutputSet& b, int64_t coarse_n, const std::string& name, int axis,
+                                       int64_t index, const std::string& component, const std::string& gradient = "stored",
+                                       int64_t thickness = 1, std::optional<bool> wrap = std::nullopt);
 // two outputs whose maps can be differenced once the finer is averaged onto the coarser: the same box (corners), the
 // same field and components, one grid size a whole multiple of the other (equal sizes too)
 bool comparable_across(const OutputSet& a, const OutputSet& b, const std::string& name);
@@ -403,6 +456,7 @@ struct ArrowOptions {
     bool p95 = true;                   // false: scaled to the largest block speed (grids.py)
     std::optional<bool> wrap;          // the smoothing's edges (default: OutputSet::wraps)
     int64_t thickness = 1;             // the mean over slab_plane's planes, by mass for a velocity
+    std::array<double, 3> motion{0, 0, 0};       // taken off the vectors, in the field's unit (a void's own)
 };
 struct Arrows {
     std::vector<double> x, y, dx, dy;          // block centres (image cells from the top-left), scaled vectors

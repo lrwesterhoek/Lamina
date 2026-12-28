@@ -9,6 +9,12 @@
 #include <QtGui/qtguiglobal.h>
 #ifndef LAMINA_NO_RHI
 #include <QOffscreenSurface>
+#include <QThread>
+// (its header needs OpenGL's own, which a machine may lack)
+#if QT_CONFIG(opengl) && (defined(Q_OS_MACOS) || __has_include(<GL/gl.h>))
+#define LAMINA_RHI_GL_CONTEXT 1
+#include <QOpenGLContext>
+#endif
 #include <rhi/qrhi.h>
 #include <rhi/qshaderbaker.h>
 // Vulkan only where its header is on the include path too (Homebrew's Qt has the feature, but QVulkanInstance and
@@ -40,6 +46,8 @@ VolumeGpu* VolumeGpu::get() { return nullptr; }
 bool VolumeGpu::built() { return false; }
 std::string VolumeGpu::why_not() { return "this build's Qt (" QT_VERSION_STR ") has no RHI headers or Shader Tools"; }
 void VolumeGpu::give_up(const std::string&) {}
+void VolumeGpu::prepare() {}
+void VolumeGpu::let_go() {}
 void VolumeGpu::shut() {}
 std::string VolumeGpu::backend() const { return ""; }
 std::string VolumeGpu::device() const { return ""; }
@@ -53,14 +61,16 @@ void VolumeGpu::forget() {}
 int64_t VolumeGpu::held_bytes() const { return 0; }
 void VolumeGpu::set_table(const vol::MarchTable&) {}
 void VolumeGpu::set_surfaces(const vol::Surfaces&) {}
-QImage VolumeGpu::render(const view3d::Camera&, const view3d::V3&, const view3d::V3&, int, int, bool, bool, bool) {
+QImage VolumeGpu::render(const view3d::Camera&, const view3d::V3&, const view3d::V3&, int, int, bool, bool, bool,
+                         const std::atomic<bool>*) {
     return {};
 }
 void VolumeGpu::set_scene(std::shared_ptr<const explore::scene::Scene>) {}
 QImage VolumeGpu::render_scene(const view3d::Camera&, const view3d::V3&, const view3d::V3&, int, int, bool, bool, bool,
-                               const std::array<float, 3>&, bool, int) {
+                               const std::array<float, 3>&, bool, int, const std::atomic<bool>*) {
     return {};
 }
+bool VolumeGpu::warm_scene() { return false; }
 void VolumeGpu::shrink_scene(int, int) {}
 const vol::MarchParams& VolumeGpu::last_params() const {
     static const vol::MarchParams p{};
@@ -288,6 +298,11 @@ QShader bake(const char* src, QShader::Stage stage, std::string& err) {
 
 struct State {
     std::mutex lock;
+#ifdef LAMINA_RHI_VULKAN
+    std::unique_ptr<QVulkanInstance> vk;     // (these two made and freed on the GUI thread)
+#endif
+    std::unique_ptr<QOffscreenSurface> surface;
+    bool prepared = false;
     std::unique_ptr<VolumeGpu> gpu;
     std::string why;
     bool tried = false;
@@ -298,6 +313,8 @@ State& state() {
 }
 
 constexpr int64_t kSlabBytes = 24 << 20;
+constexpr double kStripMs = 15.0;                // a strip of a picture that may be given up between two
+constexpr int kStripRows = 16;                   // ... and its rows at least
 constexpr int kLayers = 14, kQuickLayers = 6;    // a preset's surfaces drawn per pixel: settled, and while turning
 
 struct Level {
@@ -333,10 +350,6 @@ struct Level {
 }  // namespace
 
 struct VolumeGpu::Impl {
-#ifdef LAMINA_RHI_VULKAN
-    std::unique_ptr<QVulkanInstance> vk;
-#endif
-    QOffscreenSurface* fallback = nullptr;
     QRhi* rhi = nullptr;
     QShader vs, fs;
     std::string backend, device;
@@ -352,8 +365,8 @@ struct VolumeGpu::Impl {
     vol::MarchTable table;
     bool lut_dirty = true;
     QRhiTexture* target = nullptr;
-    QRhiTextureRenderTarget* rt = nullptr;
-    QRhiRenderPassDescriptor* rp = nullptr;
+    QRhiTextureRenderTarget *rt = nullptr, *rt_more = nullptr;             // from an empty picture; onto what is there
+    QRhiRenderPassDescriptor *rp = nullptr, *rp_more = nullptr;
     QRhiGraphicsPipeline* pipeline = nullptr;
     QSize size;
 
@@ -373,6 +386,7 @@ struct VolumeGpu::Impl {
     vol::MarchParams last;
     double last_ms = 0;
     std::shared_ptr<const explore::scene::Scene> scene;      // a preset's shapes, and what draws them
+    SceneShaders shaders;
     std::unique_ptr<ScenePass> scenes;
 
     void stop_worker() {
@@ -390,9 +404,11 @@ struct VolumeGpu::Impl {
     void release_target() {
         delete pipeline;
         delete rt;
+        delete rt_more;
         delete rp;
+        delete rp_more;
         delete target;
-        pipeline = nullptr, rt = nullptr, rp = nullptr, target = nullptr;
+        pipeline = nullptr, rt = rt_more = nullptr, rp = rp_more = nullptr, target = nullptr;
         size = QSize();
     }
 
@@ -407,7 +423,6 @@ struct VolumeGpu::Impl {
         delete nearest;
         delete linear;
         delete rhi;
-        delete fallback;
     }
 
     // one offscreen frame that sends 'u' (and draws nothing)
@@ -508,6 +523,13 @@ struct VolumeGpu::Impl {
 
     void make_target(int w, int h, QRhiShaderResourceBindings* srb) {
         if (size == QSize(w, h) && pipeline) return;
+        if (pipeline) {                      // another size: what draws into the picture stays
+            target->setPixelSize(QSize(w, h));
+            if (target->create() && rt->create() && rt_more->create()) {
+                size = QSize(w, h);
+                return;
+            }
+        }
         release_target();
         target = rhi->newTexture(QRhiTexture::RGBA8, QSize(w, h), 1,
                                  QRhiTexture::RenderTarget | QRhiTexture::UsedAsTransferSource);
@@ -516,10 +538,14 @@ struct VolumeGpu::Impl {
         rt = rhi->newTextureRenderTarget({target});
         rp = rt->newCompatibleRenderPassDescriptor();
         rt->setRenderPassDescriptor(rp);
-        if (!rt->create()) throw std::runtime_error("the GPU could not draw into a picture");
+        rt_more = rhi->newTextureRenderTarget({target}, QRhiTextureRenderTarget::PreserveColorContents);
+        rp_more = rt_more->newCompatibleRenderPassDescriptor();
+        rt_more->setRenderPassDescriptor(rp_more);
+        if (!rt->create() || !rt_more->create()) throw std::runtime_error("the GPU could not draw into a picture");
         pipeline = rhi->newGraphicsPipeline();
         pipeline->setShaderStages({{QRhiShaderStage::Vertex, vs}, {QRhiShaderStage::Fragment, fs}});
         pipeline->setVertexInputLayout({});
+        pipeline->setFlags(QRhiGraphicsPipeline::UsesScissor);
         pipeline->setShaderResourceBindings(srb);
         pipeline->setRenderPassDescriptor(rp);
         if (!pipeline->create()) throw std::runtime_error("the GPU could not set up the volume's shader");
@@ -534,10 +560,49 @@ std::string env_rhi() {
     std::transform(s.begin(), s.end(), s.begin(), [](unsigned char c) { return char(std::tolower(c)); });
     return s;
 }
+
+// the backends tried, in turn
+std::vector<std::string> backends() {
+    if (const std::string want = env_rhi(); !want.empty()) return {want};
+#if defined(Q_OS_MACOS)
+    return {"metal"};
+#elif defined(Q_OS_WIN)
+    return {"d3d11", "vulkan", "opengl"};
+#else
+    return {"vulkan", "opengl"};
+#endif
+}
+
+bool on_gui_thread() {
+    const auto* app = QGuiApplication::instance();
+    return app && QThread::currentThread() == app->thread();
+}
 }  // namespace
 
+// a Vulkan instance and OpenGL's hidden surface: the platform's own, for a GPU then used on any one thread
+void VolumeGpu::prepare() {
+    State& s = state();
+    std::lock_guard<std::mutex> l(s.lock);
+    if (s.prepared || !on_gui_thread()) return;
+    s.prepared = true;
+    for (const auto& name : backends()) {
+#ifdef LAMINA_RHI_VULKAN
+        // the offscreen and minimal platforms have no Vulkan: QVulkanInstance::create() would abort the app there
+        const QString platform = QGuiApplication::platformName();
+        if (name == "vulkan" && platform != "offscreen" && platform != "minimal") {
+            s.vk = std::make_unique<QVulkanInstance>();
+            s.vk->setExtensions(QRhiVulkanInitParams::preferredInstanceExtensions());
+            if (!s.vk->create()) s.vk.reset();
+        }
+#endif
+#if QT_CONFIG(opengl)
+        if (name == "opengl") s.surface.reset(QRhiGles2InitParams::newFallbackSurface());
+#endif
+    }
+}
+
 VolumeGpu::VolumeGpu() : d(std::make_unique<Impl>()) {
-    const std::string want = env_rhi();
+    [[maybe_unused]] State& s = state();     // (its lock is held: get())
     std::string tried;
     auto attempt = [&](const std::string& name) -> bool {
 #if defined(Q_OS_MACOS)
@@ -558,51 +623,30 @@ VolumeGpu::VolumeGpu() : d(std::make_unique<Impl>()) {
 #endif
 #ifdef LAMINA_RHI_VULKAN
         if (name == "vulkan") {
-            // the offscreen and minimal platforms have no Vulkan: QVulkanInstance::create() would abort the app there
-            const QString platform = QGuiApplication::platformName();
-            if (platform == "offscreen" || platform == "minimal") return false;
-            d->vk = std::make_unique<QVulkanInstance>();
-            d->vk->setExtensions(QRhiVulkanInitParams::preferredInstanceExtensions());
-            if (!d->vk->create()) {
-                d->vk.reset();
-                return false;
-            }
+            if (!s.vk) return false;
             QRhiVulkanInitParams p;
-            p.inst = d->vk.get();
+            p.inst = s.vk.get();
             d->rhi = QRhi::create(QRhi::Vulkan, &p);
             d->backend = "Vulkan";
-            if (!d->rhi) d->vk.reset();
             return d->rhi != nullptr;
         }
 #endif
 #if QT_CONFIG(opengl)
         if (name == "opengl") {
+            if (!s.surface) return false;
+#ifdef LAMINA_RHI_GL_CONTEXT
+            if (!on_gui_thread() && !QOpenGLContext::supportsThreadedOpenGL()) return false;      // (an old X11 driver)
+#endif
             QRhiGles2InitParams p;
-            d->fallback = QRhiGles2InitParams::newFallbackSurface();
-            p.fallbackSurface = d->fallback;
+            p.fallbackSurface = s.surface.get();
             d->rhi = QRhi::create(QRhi::OpenGLES2, &p);
             d->backend = "OpenGL";
-            if (!d->rhi) {
-                delete d->fallback;
-                d->fallback = nullptr;
-            }
             return d->rhi != nullptr;
         }
 #endif
         return false;
     };
-    std::vector<std::string> order;
-    if (!want.empty()) order = {want};
-    else {
-#if defined(Q_OS_MACOS)
-        order = {"metal"};
-#elif defined(Q_OS_WIN)
-        order = {"d3d11", "vulkan", "opengl"};
-#else
-        order = {"vulkan", "opengl"};
-#endif
-    }
-    for (const auto& name : order) {
+    for (const auto& name : backends()) {
         tried += (tried.empty() ? "" : ", ") + name;
         if (attempt(name)) break;
     }
@@ -627,6 +671,7 @@ VolumeGpu::VolumeGpu() : d(std::make_unique<Impl>()) {
 VolumeGpu::~VolumeGpu() = default;
 
 VolumeGpu* VolumeGpu::get() {
+    prepare();
     State& s = state();
     std::lock_guard<std::mutex> l(s.lock);
     if (s.gpu) return s.gpu.get();
@@ -664,10 +709,20 @@ void VolumeGpu::give_up(const std::string& why) {
     s.why = why;
 }
 
+void VolumeGpu::let_go() {
+    State& s = state();
+    std::lock_guard<std::mutex> l(s.lock);
+    if (s.gpu) s.gpu.reset(), s.tried = false;
+}
+
 void VolumeGpu::shut() {
     State& s = state();
     std::lock_guard<std::mutex> l(s.lock);
     s.gpu.reset();
+#ifdef LAMINA_RHI_VULKAN
+    s.vk.reset();
+#endif
+    s.surface.reset();
     s.tried = true;
     s.why = "the application is closing";
 }
@@ -719,17 +774,29 @@ bool VolumeGpu::upload_step(double budget_s) {
     if (!d->full.q) return false;
     const auto t0 = std::chrono::steady_clock::now();
     auto spent = [&] { return std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count(); };
-    d->make_textures(d->full);
-    while (d->full.sent < d->full.shape[0]) {
-        QRhiResourceUpdateBatch* u = d->rhi->nextResourceUpdateBatch();
-        int64_t bytes = 0;
-        d->send_layers(d->full, u, bytes);
-        d->submit(u);
-        if (spent() > budget_s) return false;
-    }
+    auto send_levels = [&](Level& lv) {      // true: all of them are there
+        d->make_textures(lv);
+        while (lv.sent < lv.shape[0]) {
+            if (spent() > budget_s) return false;
+            QRhiResourceUpdateBatch* u = d->rhi->nextResourceUpdateBatch();
+            int64_t bytes = 0;
+            d->send_layers(lv, u, bytes);
+            d->submit(u);
+        }
+        return true;
+    };
+    bool made;
     {
         std::lock_guard<std::mutex> l(d->made_lock);
-        if (!d->made) return false;
+        made = d->made;
+    }
+    if (!made) {
+        send_levels(d->full);
+        return false;
+    }
+    if (d->worker.joinable()) d->worker.join();
+    {
+        std::lock_guard<std::mutex> l(d->made_lock);
         if (!d->full.occ_sent && d->full.occ.empty()) {
             if (d->made_occ.empty()) throw std::runtime_error("the volume's blocks could not be made");
             d->full.occ = std::move(d->made_occ), d->full.nb = d->made_nb;
@@ -740,33 +807,17 @@ bool VolumeGpu::upload_step(double budget_s) {
             }
         }
     }
-    if (d->worker.joinable()) d->worker.join();
-    if (!d->full.occ_sent) {
-        QRhiResourceUpdateBatch* u = d->rhi->nextResourceUpdateBatch();
-        d->send_blocks(d->full, u);
-        d->submit(u);
-    }
-    if (d->half.q) {
-        d->make_textures(d->half);
-        while (d->half.sent < d->half.shape[0]) {
-            if (spent() > budget_s) return false;
+    for (Level* lv : {&d->full, &d->half})
+        if (lv->q && !lv->occ_sent) {
             QRhiResourceUpdateBatch* u = d->rhi->nextResourceUpdateBatch();
-            int64_t bytes = 0;
-            d->send_layers(d->half, u, bytes);
+            d->send_blocks(*lv, u);
             d->submit(u);
         }
-        if (!d->half.occ_sent) {
-            QRhiResourceUpdateBatch* u = d->rhi->nextResourceUpdateBatch();
-            d->send_blocks(d->half, u);
-            d->submit(u);
-        }
-    }
-    return true;
+    return (!d->half.q || send_levels(d->half)) && send_levels(d->full);
 }
 
 bool VolumeGpu::ready(const std::string& key, bool half) const {
-    if (key != d->key || !d->full.complete()) return false;
-    return !half || d->half.complete();
+    return key == d->key && (half ? d->half : d->full).complete();
 }
 
 void VolumeGpu::forget() {
@@ -807,7 +858,7 @@ const std::vector<uint8_t>* VolumeGpu::blocks_of(bool half) const {
 std::array<int64_t, 3> VolumeGpu::shape_of(bool half) const { return (half ? d->half : d->full).shape; }
 
 QImage VolumeGpu::render(const view3d::Camera& cam, const view3d::V3& lo, const view3d::V3& hi, int width, int height,
-                         bool half, bool shade, bool jitter) {
+                         bool half, bool shade, bool jitter, const std::atomic<bool>* stop) {
     const MetalPool pool;
     const auto t0 = std::chrono::steady_clock::now();
     Level& lv = half && d->half.complete() ? d->half : d->full;
@@ -869,22 +920,36 @@ QImage VolumeGpu::render(const view3d::Camera& cam, const view3d::V3& lo, const 
         for (int c = 0; c < 3; c++) SC[j * 4 + size_t(c)] = p.surfaces[j].rgb[c];
         SC[j * 4 + 3] = p.surfaces[j].alpha;
     }
-    QRhiCommandBuffer* cb = nullptr;
-    if (d->rhi->beginOffscreenFrame(&cb) != QRhi::FrameOpSuccess) throw std::runtime_error("the GPU could not start a frame");
     u->updateDynamicBuffer(d->ubuf, 0, sizeof(U), U);
     u->updateDynamicBuffer(d->ubuf, sizeof(U), sizeof(SL), SL);
     u->updateDynamicBuffer(d->ubuf, sizeof(U) + sizeof(SL), sizeof(SC), SC);
     d->send_colours(u);
-    cb->beginPass(d->rt, QColor(0, 0, 0, 0), {1.0f, 0}, u);
-    cb->setGraphicsPipeline(d->pipeline);
-    cb->setViewport({0, 0, float(width), float(height)});
-    cb->setShaderResources(lv.srb);
-    cb->draw(3);
-    QRhiResourceUpdateBatch* r = d->rhi->nextResourceUpdateBatch();
+    // in one piece, or in strips whose height follows their time: every pixel is drawn once, its ray the same either way
     QRhiReadbackResult rb;
-    r->readBackTexture(QRhiReadbackDescription(d->target), &rb);
-    cb->endPass(r);
-    if (d->rhi->endOffscreenFrame() != QRhi::FrameOpSuccess) throw std::runtime_error("the GPU could not finish a frame");
+    for (int y = 0, rows = stop ? std::max(height / 8, kStripRows) : height; y < height;) {
+        if (stop && *stop && y > 0) throw vol::Cancelled();
+        const auto t = std::chrono::steady_clock::now();
+        const int n = std::min(rows, height - y);
+        const MetalPool strip;
+        QRhiCommandBuffer* cb = nullptr;
+        if (d->rhi->beginOffscreenFrame(&cb) != QRhi::FrameOpSuccess) throw std::runtime_error("the GPU could not start a frame");
+        cb->beginPass(y == 0 ? d->rt : d->rt_more, QColor(0, 0, 0, 0), {1.0f, 0}, y == 0 ? u : nullptr);
+        cb->setGraphicsPipeline(d->pipeline);
+        cb->setViewport({0, 0, float(width), float(height)});
+        cb->setScissor({0, y, width, n});
+        cb->setShaderResources(lv.srb);
+        cb->draw(3);
+        QRhiResourceUpdateBatch* r = nullptr;
+        if (y + n == height) {
+            r = d->rhi->nextResourceUpdateBatch();
+            r->readBackTexture(QRhiReadbackDescription(d->target), &rb);
+        }
+        cb->endPass(r);
+        if (d->rhi->endOffscreenFrame() != QRhi::FrameOpSuccess) throw std::runtime_error("the GPU could not finish a frame");
+        const double ms = 1e3 * std::chrono::duration<double>(std::chrono::steady_clock::now() - t).count();
+        rows = std::max(kStripRows, int(n * std::clamp(kStripMs / std::max(ms, 0.1), 0.25, 4.0)));
+        y += n;
+    }
     const qsizetype bpl = rb.data.size() / height;
     if (bpl < qsizetype(width) * 4) throw std::runtime_error("the GPU's picture could not be read back");
     QImage img(reinterpret_cast<const uchar*>(rb.data.constData()), width, height, bpl, QImage::Format_RGBA8888_Premultiplied);
@@ -900,7 +965,8 @@ void VolumeGpu::set_scene(std::shared_ptr<const explore::scene::Scene> s) {
 }
 
 QImage VolumeGpu::render_scene(const view3d::Camera& cam, const view3d::V3& lo, const view3d::V3& hi, int width, int height,
-                               bool half, bool shade, bool jitter, const std::array<float, 3>& background, bool quick, int layers) {
+                               bool half, bool shade, bool jitter, const std::array<float, 3>& background, bool quick, int layers,
+                               const std::atomic<bool>* stop) {
     const MetalPool pool;
     const auto t0 = std::chrono::steady_clock::now();
     Level& lv = half && d->half.complete() ? d->half : d->full;
@@ -916,20 +982,24 @@ QImage VolumeGpu::render_scene(const view3d::Camera& cam, const view3d::V3& lo, 
     const auto view = explore::scene::view_of(cam, *d->scene, width, height, background);
     try {
         if (!d->scenes) {
-            d->scenes = std::make_unique<ScenePass>(d->rhi);
+            d->scenes = std::make_unique<ScenePass>(d->rhi, d->shaders);
             d->scenes->set(d->scene);
         }
         const QImage img = d->scenes->draw({lv.vol, lv.occt, d->lut, d->linear, d->nearest}, d->last, view, width, height, quick,
-                                           layers > 0 ? layers : quick ? kQuickLayers : kLayers);
+                                           layers > 0 ? layers : quick ? kQuickLayers : kLayers, stop);
         d->last_ms = 1e3 * std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
         return img;
     } catch (const GpuLost&) {
+        throw;
+    } catch (const vol::Cancelled&) {
         throw;
     } catch (const std::exception& e) {
         d->scenes.reset();
         throw PresetFailed(e.what());
     }
 }
+
+bool VolumeGpu::warm_scene() { return d->shaders.compile_one(); }
 
 void VolumeGpu::shrink_scene(int width, int height) {
     const int64_t before = held_bytes();

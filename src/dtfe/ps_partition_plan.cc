@@ -3,22 +3,19 @@
 // padding, the partition plan and its costs (PSPartitionPlan, psPartitionCosts) and the GPU share.
 
 #ifdef PHASE_SPACE
+// What one pass over the run's particles gave (the setup's; made again where the list has changed since)
+static ParticleFacts const &psParticleFacts(DTFE_State &state)
+{
+    if ( state.facts.n != state.particles.size() ) state.facts = ParticleFacts::of( state.particles, dtfeOmpMax() );
+    return state.facts;
+}
+
 // Global Lagrangian bounding box (min/max of lagPos over all particles) with a tiny
 // relative margin so boundary particles are strictly inside.
-static void computeLagrangianBoundingBox(vector<Particle_data> const &particles,
-                                         Box &lagBox)
+static void computeLagrangianBoundingBox(DTFE_State &state, Box &lagBox)
 {
-    for (int d=0; d<NO_DIM; ++d)
-    {
-        lagBox[2*d]   = particles[0].lagPos[d];
-        lagBox[2*d+1] = particles[0].lagPos[d];
-    }
-    for (size_t i=1; i<particles.size(); ++i)
-        for (int d=0; d<NO_DIM; ++d)
-        {
-            if (particles[i].lagPos[d] < lagBox[2*d])   lagBox[2*d]   = particles[i].lagPos[d];
-            if (particles[i].lagPos[d] > lagBox[2*d+1]) lagBox[2*d+1] = particles[i].lagPos[d];
-        }
+    ParticleFacts const &facts = psParticleFacts( state );
+    for (int i=0; i<2*NO_DIM; ++i) lagBox[i] = facts.lagExtent[i];
     psLagrangianBoxMargin( lagBox );   // tiny margin to include boundary particles
 }
 
@@ -28,17 +25,18 @@ static void computeLagrangianBoundingBox(vector<Particle_data> const &particles,
 static void psReportSeam(MESSAGE::Message &message, Real const seam[], bool const exact[], Real const eulerLen[],
                          Real const pad[], std::vector<Particle_data> const &particles)
 {
+    if ( message._verboseLevel < 2 ) return;                   // (nobody reads the line)
+    double from[NO_DIM];
+    size_t rounded[NO_DIM] = {};
+    for (int d=0; d<NO_DIM; ++d) from[d] = double(seam[d]) - double(pad[d]) - 1.e-6 * double(eulerLen[d]);
+    psCountInexactCopies( particles, exact, from, eulerLen, dtfeOmpMax(), rounded );
     message << MESSAGE::cBold() << "PS-DTFE:" << MESSAGE::cReset() << " periodic ownership period per axis:";
     for (int d=0; d<NO_DIM; ++d)
     {
         message << " [" << seam[d] - eulerLen[d] << ", " << seam[d] << ")";
         if ( exact[d] )
         {
-            if ( not particles.empty() )
-            {
-                size_t const n = psCountInexactCopies( particles, d, double(seam[d]) - double(pad[d]) - 1.e-6 * double(eulerLen[d]), eulerLen[d] );
-                if ( n ) message << " (" << n << " Eulerian copies round)";
-            }
+            if ( rounded[d] ) message << " (" << rounded[d] << " Eulerian copies round)";
         }
         else
             message << " (the top particle plane: copies may round, the padding is too wide for an exact seam)";
@@ -104,7 +102,7 @@ struct PSPartitionPlan
         if (!lagBoxGlobal.isNullBox())
             lagBox = lagBoxGlobal;
         else
-            computeLagrangianBoundingBox( state.particles, lagBox );
+            computeLagrangianBoundingBox( state, lagBox );
         message << MESSAGE::cBold() << "PS-DTFE:" << MESSAGE::cReset() << " Lagrangian bounding box = "
                 << MESSAGE::cMagenta() << lagBox.print() << MESSAGE::cReset() << "\n" << MESSAGE::Flush;
 
@@ -122,18 +120,9 @@ struct PSPartitionPlan
         }
         else if ( lagExtentKnown )
         {
-            for (int d=0; d<NO_DIM; ++d)
-                lagExtent[2*d] = lagExtent[2*d+1] = state.particles[0].lagPos[d];
-            bool ordered = true;
-            for (Particle_data const &q : state.particles)
-                for (int d=0; d<NO_DIM; ++d)
-                {
-                    Real const x = q.lagPos[d];
-                    if ( x < lagExtent[2*d] )   lagExtent[2*d]   = x;
-                    if ( x > lagExtent[2*d+1] ) lagExtent[2*d+1] = x;
-                    if ( not ( x == x ) ) ordered = false;
-                }
-            lagExtentKnown = ordered;
+            ParticleFacts const &facts = psParticleFacts( state );
+            for (int i=0; i<2*NO_DIM; ++i) lagExtent[i] = facts.lagExtent[i];
+            lagExtentKnown = facts.lagOrdered;
         }
 
         // Eulerian box length per axis: the period used to shift each partition's deferred copies
@@ -270,7 +259,8 @@ struct PSPartitionPlan
    count says nothing; collapsed structure makes one dearer (folded tets inside a halo span it in Eulerian space). The proxy: each
    particle weighs the number of particles in its cell of a coarse Eulerian count grid (~1.6 Mpc cells, the size of the largest
    haloes; 8..256 cells per axis), i.e. the sum of the local density over the partition's particles. Fitted on one TNG50-3-Dark z=0
-   run of 125 partitions. One O(N) pass; uniform weights when the particles are not in memory. */
+   run of 125 partitions. Counted on one particle of every so many, some 8 million: an estimate of time needs no more. Uniform
+   weights when the particles are not in memory. */
 static std::vector<double> psPartitionCosts(std::vector<Particle_data> const &particles, PSPartitionPlan &plan,
                                             User_options const &options)
 {
@@ -303,19 +293,30 @@ static std::vector<double> psPartitionCosts(std::vector<Particle_data> const &pa
         }
         return c;
     };
-    std::vector<uint32_t> count( cells, 0 );
-    for (auto const &p : particles) ++count[ cellOf( p ) ];
-    std::fill( cost.begin(), cost.end(), 0. );
-    for (auto const &p : particles)
+    size_t const step = 1 + particles.size() / ( size_t(1) << 23 ), n = ( particles.size() - 1 ) / step + 1;
+    int const threads = dtfeOmpMax();
+    std::unique_ptr<std::atomic<uint32_t>[]> const count( new std::atomic<uint32_t>[cells]() );
+    parallelRanges( n, threads, [&](size_t const k0, size_t const k1)
     {
-        int pi = 0;
-        for (int d=0; d<NO_DIM; ++d)
+        for (size_t k = k0; k < k1; ++k) count[ cellOf( particles[k * step] ) ].fetch_add( 1, std::memory_order_relaxed );
+    } );
+    std::vector<uint64_t> sum( cost.size(), 0 );
+    std::mutex one;
+    parallelRanges( n, threads, [&](size_t const k0, size_t const k1)
+    {
+        std::vector<uint64_t> mine( cost.size(), 0 );
+        for (size_t k = k0; k < k1; ++k)
         {
-            int const i = plan.axisIndex( d, p.lagPos[d] );   // the slice regions() puts it in
-            pi = pi * int(plan.grid[d]) + i;
+            Particle_data const &p = particles[k * step];
+            int pi = 0;
+            for (int d=0; d<NO_DIM; ++d) pi = pi * int(plan.grid[d]) + plan.axisIndex( d, p.lagPos[d] );   // the slice regions() puts it in
+            // the particles of its cell: itself, and 'step' for each other one counted there
+            mine[size_t(pi)] += 1 + step * uint64_t( count[ cellOf( p ) ].load( std::memory_order_relaxed ) - 1 );
         }
-        cost[size_t(pi)] += double( count[ cellOf( p ) ] );
-    }
+        std::lock_guard<std::mutex> const turn( one );
+        for (size_t i = 0; i < sum.size(); ++i) sum[i] += mine[i];
+    } );
+    for (size_t i = 0; i < cost.size(); ++i) cost[i] = double( step ) * double( sum[i] );
     for (double &c : cost) c = std::max( c, 1. );   // an empty partition still takes a moment
     return cost;
 }

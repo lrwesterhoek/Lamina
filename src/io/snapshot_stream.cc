@@ -80,8 +80,11 @@ static bool readSnapshotStraight(std::vector<Particle_data> *p, User_options *us
     bool const scale = u.MpcValue != Real(1.);
     long long badPos = 0;
 
-    p->clear();
-    p->resize( N );
+    std::vector<Particle_data>().swap( *p );
+    {
+        Data_structure::Unfilled const unfilled;   // (the loop below writes every record whole)
+        p->resize( N );
+    }
     Particle_data *const out = p->data();
     SnapshotReader in( segs, c.list );
     std::string open;
@@ -110,7 +113,7 @@ static bool readSnapshotStraight(std::vector<Particle_data> *p, User_options *us
         for (std::ptrdiff_t ii = 0; ii < std::ptrdiff_t( b->n ); ++ii)
         {
             size_t const i = size_t( ii );
-            Particle_data &o = out[b->at + i];
+            Particle_data o;
             for (int d = 0; d < NO_DIM; ++d)
             {
                 PosReal y = x[i * NO_DIM + size_t( d )];
@@ -129,13 +132,18 @@ static bool readSnapshotStraight(std::vector<Particle_data> *p, User_options *us
             Real l[NO_DIM];
             if ( q )
                 for (int d = 0; d < NO_DIM; ++d) l[d] = scale ? q[i * NO_DIM + size_t( d )] / lagUnit : q[i * NO_DIM + size_t( d )];
-            else if ( not initial.find( id[i], l ) ) { firstMissing = std::min( firstMissing, std::ptrdiff_t( b->at + i ) ); continue; }
+            else
+            {
+                if ( ii + InitialPositions::AHEAD < std::ptrdiff_t( b->n ) ) initial.soon( id[ii + InitialPositions::AHEAD] );
+                if ( not initial.find( id[i], l ) ) { firstMissing = std::min( firstMissing, std::ptrdiff_t( b->at + i ) ); continue; }
+            }
             for (int d = 0; d < NO_DIM; ++d)
             {
                 badLag += std::isfinite( l[d] ) ? 0 : 1;
                 o.lagrangianPosition( d ) = l[d];
             }
 #endif
+            out[b->at + i] = o;
         }
 #ifdef PHASE_SPACE
         if ( firstMissing < missing ) { missing = firstMissing; missingID = id[size_t( missing ) - b->at]; }

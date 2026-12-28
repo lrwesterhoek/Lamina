@@ -13,6 +13,9 @@
 #include <stdexcept>
 #include <tuple>
 
+#include "explore_slice.h"
+#include "free_later.h"
+#include "side_by_side.h"
 #include "util.h"
 #include "../posix_compat.h"
 #include "../gb_units.h"
@@ -159,53 +162,68 @@ std::vector<double> pts_load(const std::string& root, const json::object& side, 
                   k = int_at(side, "supersample", 1);
     const int64_t NU = nu * k, NV = nv * k, per = NU * NV * s.comps, item = s.ints ? 4 : 8;
     const std::string file = root + s.ext;
-    std::ifstream in(file, std::ios::binary);
-    if (!in) throw std::runtime_error(file + " cannot be read");
+    const int fd = ::open(file.c_str(), O_RDONLY);
+    if (fd < 0) throw std::runtime_error(file + " cannot be read");
+    const struct Close {
+        int fd;
+        ~Close() { ::close(fd); }
+    } closes{fd};
     std::vector<double> acc(size_t(per), 0.0);
     std::vector<int64_t> bits(s.ints ? size_t(per) : 0, 0);
     std::vector<char> buf(size_t(per * item));
-    auto read_plane = [&](int64_t p) {
-        in.clear();
-        in.seekg(std::streamoff(p * per * item));
-        in.read(buf.data(), std::streamsize(buf.size()));
-        if (in.gcount() != std::streamsize(buf.size())) throw std::runtime_error(file + " is incomplete: run the hi-res slice again");
+    const std::atomic<bool>* flag = cancel_flag();
+    auto read_plane = [&](int64_t p) {                   // a megabyte at a time, side by side
+        constexpr int64_t kPiece = int64_t(1) << 20;
+        const int64_t bytes = per * item;
+        side_by_side((bytes + kPiece - 1) / kPiece, 16, [&](int64_t q) {
+            stop_if_cancelled();
+            for (int64_t at = q * kPiece, end = std::min(bytes, at + kPiece); at < end;) {
+                const ssize_t k = ::pread(fd, buf.data() + at, size_t(end - at), off_t(p * bytes + at));
+                if (k <= 0) throw std::runtime_error(file + " is incomplete: run the hi-res slice again");
+                at += k;
+            }
+        });
     };
-    const bool slab = !central;
-    const int64_t first = slab ? 0 : planes / 2, last = slab ? planes : planes / 2 + 1;
+    const bool slab = !central, mask = s.field == std::string("caustic"), ints = s.ints;
+    const int64_t first = slab ? 0 : planes / 2, last = slab ? planes : planes / 2 + 1, row = NU * s.comps;
     for (int64_t p = first; p < last; p++) {
         read_plane(p);
-        if (s.ints) {
-            for (int64_t q = 0; q < per; q++) {
-                int32_t x;
-                std::memcpy(&x, buf.data() + 4 * q, 4);
-                if (s.field == std::string("caustic")) bits[size_t(q)] |= x;
-                else acc[size_t(q)] += double(x);
-            }
-        } else {
-            for (int64_t q = 0; q < per; q++) {
-                double x;
-                std::memcpy(&x, buf.data() + 8 * q, 8);
-                acc[size_t(q)] += x;
+#pragma omp parallel for schedule(static) if (per > (1 << 16))
+        for (int64_t r = 0; r < NV; r++) {
+            if (is_cancelled(flag)) continue;
+            for (int64_t q = r * row; q < (r + 1) * row; q++) {
+                if (ints) {
+                    int32_t x;
+                    std::memcpy(&x, buf.data() + 4 * q, 4);
+                    if (mask) bits[size_t(q)] |= x;
+                    else acc[size_t(q)] += double(x);
+                } else {
+                    double x;
+                    std::memcpy(&x, buf.data() + 8 * q, 8);
+                    acc[size_t(q)] += x;
+                }
             }
         }
     }
-    const bool mask = s.field == std::string("caustic");
+    stop_if_cancelled();
     if (!mask && slab && planes > 1)
         for (auto& x : acc) x /= double(planes);
     // the sub-samples: k x k blocks (a mask: OR)
-    std::vector<double> out(size_t(nu * nv * s.comps), 0.0);
+    const int comps = s.comps;
+    std::vector<double> out(size_t(nu * nv * comps), 0.0);
+#pragma omp parallel for schedule(static) if (per > (1 << 16))
     for (int64_t y = 0; y < nv; y++)
         for (int64_t x = 0; x < nu; x++)
-            for (int c = 0; c < s.comps; c++) {
+            for (int c = 0; c < comps; c++) {
                 double sum = 0;
                 int64_t b = 0;
                 for (int64_t i = 0; i < k; i++)
                     for (int64_t j = 0; j < k; j++) {
-                        const size_t q = size_t(((y * k + i) * NU + (x * k + j)) * s.comps + c);
+                        const size_t q = size_t(((y * k + i) * NU + (x * k + j)) * comps + c);
                         if (mask) b |= bits[q];
                         else sum += acc[q];
                     }
-                out[size_t((y * nu + x) * s.comps + c)] = mask ? double(b) : (k > 1 ? sum / double(k * k) : sum);
+                out[size_t((y * nu + x) * comps + c)] = mask ? double(b) : (k > 1 ? sum / double(k * k) : sum);
             }
     if (s.exp >= 0) {
         const double f = std::pow(1.0 / (1.0 + redshift), s.exp);
@@ -215,10 +233,33 @@ std::vector<double> pts_load(const std::string& root, const json::object& side, 
     return out;
 }
 
+// ... kept for the next component of it: the last two files' (a map of vectors: the velocity and the density) while they
+// are small, by the files as they are
+std::mutex& g_pts_m = *new std::mutex;    // (never destroyed: a thread may still use it at exit)
+using PtsValues = std::shared_ptr<const std::vector<double>>;
+std::vector<std::pair<std::string, PtsValues>>& g_pts = *new std::vector<std::pair<std::string, PtsValues>>;
+PtsValues pts_kept(const OutputSet& o, const std::string& sidecar, const json::object& side, const PtsSpec& s, bool central) {
+    const double redshift = pts_redshift(o, side);
+    const std::string key = file_identity(o.root + s.ext).value_or("") + "|" + file_identity(sidecar).value_or("") + "|" + s.ext +
+                            "|" + std::to_string(s.exp) + (central ? "|central|" : "|") + std::to_string(redshift);
+    {
+        std::lock_guard<std::mutex> l(g_pts_m);
+        for (const auto& [k, v] : g_pts)
+            if (k == key) return v;
+    }
+    auto v = std::make_shared<const std::vector<double>>(pts_load(o.root, side, s, central, redshift));
+    if (v->size() * sizeof(double) > size_t(256) << 20) return v;
+    std::lock_guard<std::mutex> l(g_pts_m);
+    if (g_pts.size() > 1) g_pts.erase(g_pts.begin());
+    g_pts.emplace_back(key, v);
+    return v;
+}
+
 std::vector<double> pts_quantity(const std::vector<double>& raw, const PtsSpec& s, const std::string& component,
                                  int64_t n) {
     std::vector<double> v(static_cast<size_t>(n));
     const std::string f = s.field;
+#pragma omp parallel for schedule(static) if (n > (1 << 16))
     for (int64_t q = 0; q < n; q++) {
         const double* d = raw.data() + q * s.comps;
         double x;
@@ -315,6 +356,14 @@ std::optional<std::string> pts_points_file(const OutputSet& o) {
     return path;
 }
 
+int64_t drop_pts_planes() {
+    std::lock_guard<std::mutex> l(g_pts_m);
+    int64_t freed = 0;
+    for (const auto& kept : g_pts) freed += int64_t(kept.second->size() * sizeof(double));
+    free_later(g_pts);
+    return freed;
+}
+
 std::vector<PtsEntry> find_pts_planes(const OutputSet& o, bool python) {
     const std::string den = o.root + ".pts_den";
     std::error_code ec;
@@ -396,10 +445,10 @@ HiresPlane pts_plane(const OutputSet& o, const std::string& sidecar, const std::
                                       : ""));
     const int64_t nu = int_at(side, "nu", 0), nv = int_at(side, "nv", 0), planes = int_at(side, "planes", 1);
     const bool use_central = python || central || planes <= 1;
-    const auto raw = pts_load(o.root, side, *s, use_central, pts_redshift(o, side));
+    const auto raw = pts_kept(o, sidecar, side, *s, use_central);
     Arr a;
     a.rows = nv, a.cols = nu;
-    a.v = pts_quantity(raw, *s, component, nu * nv);
+    a.v = pts_quantity(*raw, *s, component, nu * nv);
     int factor = 1;
     a = blocked(std::move(a), max_side, field == "caustic", false, false, python, factor);
     HiresPlane h;
@@ -805,6 +854,7 @@ std::optional<std::pair<double, double>> stack_range(const std::string& data, co
     for (size_t i = 0; i < m; i++) pick.push_back(ks[(i * 2 + 1) * ks.size() / (2 * m)]);
     std::vector<double> all;
     for (int64_t k : pick) {
+        stop_if_cancelled();
         const auto h = stack_plane(data, k, field, component, axis_index(st->axis), 512);
         for (double x : h.plane.v)
             if (!std::isnan(x)) all.push_back(x);

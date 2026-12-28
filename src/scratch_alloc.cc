@@ -43,6 +43,7 @@ namespace
     std::atomic<std::uint64_t> g_counter{0};
     std::atomic<bool> g_warnedFallback{false};
     std::atomic<long> g_zeroFillMoves{0};
+    std::atomic<std::int64_t> g_pendingBytes{0}, g_pendingPeak{0};   // zero fills in memory now, and at most
     std::atomic<bool> g_warnedMove{false};
 
     // ZeroFillScope (scratch_alloc.h): the mappings made in this thread while a scope is open, handed out as
@@ -127,7 +128,12 @@ namespace
             return nullptr;
         }
         if ( zeroFill )
+        {
             t_pending[t_nPending++] = Pending{ p, mapSz, fd };
+            std::int64_t const now = g_pendingBytes += std::int64_t(mapSz);
+            std::int64_t most = g_pendingPeak.load();
+            while ( now > most and not g_pendingPeak.compare_exchange_weak( most, now ) ) {}
+        }
         else
             ::close(fd);
 #endif
@@ -158,7 +164,10 @@ namespace
 #else
         ::munmap(p, mapSz);   // table full: extremely unlikely, but stay correct
         if ( zeroFill )
+        {
             ::close( t_pending[--t_nPending].fd );
+            g_pendingBytes -= std::int64_t(mapSz);
+        }
 #endif
         return nullptr;
     }
@@ -171,6 +180,7 @@ namespace
             {
                 ::close( t_pending[i].fd );
                 t_pending[i].p = nullptr;
+                g_pendingBytes -= std::int64_t(t_pending[i].sz);
             }
     }
 
@@ -190,6 +200,7 @@ namespace
                 std::fprintf( stderr, "SCRATCH: could not move a zero-filled %.1f GB grid onto its scratch file "
                                       "(errno %d); it stays in memory.\n", q.sz/1.e9, errno );
             ::close( q.fd );
+            g_pendingBytes -= std::int64_t(q.sz);
         }
         t_nPending = 0;
     }
@@ -280,6 +291,7 @@ namespace ScratchAlloc
         g_enabled.store( true, std::memory_order_release );
         return true;
     }
+    bool scratchOn() { return g_enabled.load( std::memory_order_acquire ); }
     std::int64_t scratchLiveBytes()   { return g_liveBytes.load(); }
 #if defined(__APPLE__)
     std::int64_t scratchUnwrittenBytes() { return g_liveBytes.load(); }
@@ -288,9 +300,11 @@ namespace ScratchAlloc
 #endif
     long scratchTotalAllocs() { return g_totalAllocs.load(); }
     long scratchZeroFillMoves() { return g_zeroFillMoves.load(); }
+    std::int64_t scratchZeroFillPeak() { return g_pendingPeak.load(); }
 
     // macOS only (scratch_alloc.h): on Linux the anonymous zeros would all be resident until the remap
-#if defined(__APPLE__)
+    // (SCRATCH_ZERO_FILL_ANYWHERE: tests/scratch_fill_check.cpp)
+#if defined(__APPLE__) || defined(SCRATCH_ZERO_FILL_ANYWHERE)
     ZeroFillScope::ZeroFillScope(bool on) : on_( on and g_enabled.load(std::memory_order_acquire) )
 #else
     ZeroFillScope::ZeroFillScope(bool on) : on_( false )

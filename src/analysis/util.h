@@ -2,11 +2,13 @@
 // flushing a file to the disk itself before a marker says it is there, sizes and durations in words, the snapshot
 // header, and the memory and disk that are free.
 #pragma once
+#include <any>
 #include <cstdint>
 #include <cstdio>
 #include <functional>
 #include <optional>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 #include <string_view>
@@ -28,8 +30,9 @@ int lower_thread_qos();
 void restore_thread_qos(int before);
 void default_thread_qos();      // macOS: this thread at the default QoS class (a pass ahead the map now waits for)
 // a lamina command started by the app for work ahead (LAMINA_BACKGROUND set): lower_thread_qos() for the process's
-// first thread, before any other is started
+// first thread, before any other is started, and a lower priority; lamina uses kBackgroundThreads at most then
 void background_process_qos();
+constexpr int kBackgroundThreads = 4;
 
 // lamina's cache root: LAMINA_CACHE_DIR, else ~/Library/Caches/lamina (macOS), $XDG_CACHE_HOME/lamina or ~/.cache/lamina
 std::string cache_root();
@@ -41,11 +44,13 @@ std::string legacy_cache_dir();
 // file's path, size and modification time and 'what' (the reader's own tag, no tabs), so a file read again only once
 // it changed. Explore's output list and the Grids tab's redshifts otherwise open every snapshot's HDF5 file once per
 // attribute per scan (on a USB disk that may have to wake). $LAMINA_CACHE_DIR/explore/values-v1.tsv, appended to;
-// LAMINA_NO_VALUE_MEMORY=1: neither. A file that is not there: nullopt, read() not called.
+// LAMINA_NO_VALUE_MEMORY=1: neither. A file that is not there: nullopt, read() not called. read() throws Unread when the
+// file cannot be read at the moment (a disk that fails, or that this app has no access to yet): nullopt, nothing remembered.
+struct Unread {};
 std::optional<double> remembered_value(const std::string& file, const std::string& what,
-                                       const std::function<std::optional<double>()>& read);
-// While one lives, remembered_value reads no file on this thread (HDF5 is for one thread at a time): what is not
-// remembered yet is nullopt, and missed() is true.
+                                       const std::function<std::optional<double>()>& read, bool hdf5 = true);
+// While one lives, remembered_value reads no file on this thread (HDF5 is for one thread at a time; 'hdf5' false: read()
+// opens no such file, and is called): what is not remembered yet is nullopt, and missed() is true.
 class RememberedOnly {
 public:
     RememberedOnly();
@@ -53,7 +58,31 @@ public:
     RememberedOnly(const RememberedOnly&) = delete;
     RememberedOnly& operator=(const RememberedOnly&) = delete;
     bool missed() const;
+    // the reads that were missed, for HDF5's thread: after them the same questions have their answers
+    std::vector<std::function<void()>> missed_reads() const;
+    // for a reader with a memory of its own: true while one lives on this thread, and 'read' is one of the missed ('key': once)
+    static bool leaves(const std::string& key, std::function<void()> read);
+    static bool left();                  // this thread has missed one so far
 };
+// A question about files whose answer this process keeps ('question' holds all that it hangs on): ask() goes to the disk,
+// and its answer is kept, unless a header was left (RememberedOnly). While a thread holds a LastAnswers it gets the answer
+// last had, whatever the files are by now, and never goes to the disk; what was never asked is 'unknown', and missed().
+// For the window's thread, which has another thread ask again.
+class LastAnswers {
+public:
+    LastAnswers();
+    ~LastAnswers();
+    LastAnswers(const LastAnswers&) = delete;
+    LastAnswers& operator=(const LastAnswers&) = delete;
+    bool missed() const;                 // ... since this one was made
+private:
+    bool was_on_, had_missed_;
+};
+std::any last_answer_any(const std::string& question, const std::function<std::any()>& ask, const std::any& unknown);
+template <class T, class Ask>
+T last_answer(const std::string& question, Ask ask, T unknown) {
+    return std::any_cast<T>(last_answer_any(question, [&] { return std::any(T(ask())); }, std::any(std::move(unknown))));
+}
 
 // (size, mtime in ns) of a file; size -1 when it cannot be read.
 struct FileStamp {
@@ -62,6 +91,30 @@ struct FileStamp {
     bool operator==(const FileStamp& o) const { return size == o.size && mtime_ns == o.mtime_ns; }
 };
 FileStamp file_stamp(const std::string& path);
+// While a thread holds one, the disk is asked once for a file's size and time, its real path, whether it is there and a
+// JSON file's text: what one step of the window's thread needs in several places (an output shown, a map asked for)
+// costs one question each on a disk that is busy or slow. For a short step that writes none of these files and runs no
+// event loop; one inside another shares its answers.
+class OneLook {
+public:
+    OneLook();
+    ~OneLook();
+    OneLook(const OneLook&) = delete;
+    OneLook& operator=(const OneLook&) = delete;
+    template <class T, class F>
+    static T once(const char* what, const std::string& path, const F& ask) {
+        auto* known = answers();
+        if (!known) return ask();
+        const std::string key = what + path;
+        if (const auto it = known->find(key); it != known->end()) return std::any_cast<const T&>(it->second);
+        T v = ask();
+        known->emplace(key, v);
+        return v;
+    }
+
+private:
+    static std::unordered_map<std::string, std::any>* answers();     // (none: this thread holds no OneLook)
+};
 // The C++ fileStamp of the programs' caches: '<size>:<mtime seconds>', 'missing' when there is no file.
 std::string cache_file_stamp(const std::string& path);
 // realpath, as the programs' canonical_path.h; the path as given when it cannot be resolved.
@@ -124,6 +177,7 @@ std::string checkpoint_dir(std::string out, std::string scratch);
 // HDF5's error printing.
 std::optional<std::vector<double>> h5_attr(const std::string& file, const std::string& group, const std::string& name);
 bool h5_attr_exists(const std::string& file, const std::string& group, const std::string& name);
+bool h5_opens(const std::string& file);
 // Silence HDF5's automatic error stack printing for the life of the object.
 struct H5Quiet {
     H5Quiet();

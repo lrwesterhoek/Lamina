@@ -39,6 +39,8 @@ struct Pvector
     Pvector() {
         for (size_t i=0; i<N; ++i)
             x[i] = T(0); }
+    struct Unset {};
+    explicit Pvector(Unset) {}   // (no value: whoever makes one so writes it at once)
 
 #if NO_DIM==2
     Pvector(T x1, T x2) {

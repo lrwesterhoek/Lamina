@@ -118,7 +118,7 @@ BasinTree join_basins(const Basins& b) {
     std::sort(passes.begin(), passes.end());
 
     BasinTree t;
-    t.parent.assign(nb, -1), t.across = t.parent;
+    t.parent.assign(nb, -1), t.across = t.beside = t.parent;
     t.pass.assign(nb, -1);
     t.neighbours.assign(nb, 0);
     for (const auto& [v, k] : passes) t.neighbours[k / nb]++, t.neighbours[k % nb]++;
@@ -142,7 +142,7 @@ BasinTree join_basins(const Basins& b) {
         const auto [a, across] = here.front();                   // the others become part of the deepest
         for (size_t h = 1; h < here.size(); h++) {
             const size_t s = size_t(here[h].first);
-            t.parent[s] = pool[s] = a, t.across[s] = across, t.pass[s] = cell;
+            t.parent[s] = pool[s] = a, t.across[s] = across, t.beside[s] = here[h].second, t.pass[s] = cell;
             t.order.push_back(here[h].first);
         }
     }

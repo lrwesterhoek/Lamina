@@ -3,10 +3,13 @@
    the partitioned run's (triangulation.cpp, averaged_interpolation_1.cc) up to rounding, without its padding and its waiting.
 
    The box is cut into TASKS of about as many particles each, in slabs along x. One thread makes a task from beginning to end:
-     - the task's own particles and a thin shell around them are tessellated (flat_delaunay.h). The tetrahedra that count, those
-       around the task's own particles and around the vertices of its own tetrahedra, are CERTIFIED: a tetrahedron belongs to the
-       tessellation of all particles when no particle lies in its circumsphere. Where a sphere reaches out of the shell, the particles
-       in it are looked up and put in, until none is left. So no padding is assumed, and none is wasted;
+     - the task's own particles and a thin shell around them (of a crowd beside them only the rim) are tessellated
+       (flat_delaunay.h). The tetrahedra that count, those around the task's own particles and around the vertices of its own
+       tetrahedra, are CERTIFIED: a tetrahedron belongs to the tessellation of all particles when no particle lies in its
+       circumsphere. A sphere that reaches out of the task's box is looked through for particles that are not in the tessellation
+       yet; the deepest one goes in, which does away with the sphere, and what stands there then is looked at again, until none is
+       left. So no padding is assumed, and little is wasted: some 1.35 times the particles are tessellated, and with fewer than
+       1.2 times no task would have all the tetrahedra it wants;
      - a tetrahedron is the task's own when its lowest vertex (by x, then y, then z) is. Every tetrahedron of the periodic box has one
        owner, and a task's own ones reach no plane below its box;
      - a vertex's density is 4 m / the volume of the tetrahedra around it;
@@ -24,11 +27,66 @@
 #include <cstdint>
 #include <functional>
 #include <string>
+#include <vector>
 
 #include "mesh_deposit.h"
 
 namespace stdSweep
 {
+/* The box in cells of about four particles, by which a sweep finds its particles, x slowest. A position is taken from the box's corner,
+   in the box, in whole numbers of a power of two (some 10^-13 of the box): a move by the box's side, itself such a number, is exact,
+   and ties are ties in every task. */
+struct Cells
+{
+    long n[3];
+    double lo[3], width[3], unit, per, period[3];
+
+    Cells(double const (&from)[3], double const (&length)[3], double particles);
+    inline double place(float p, int d) const;           // (std_sweep.cc)
+    long cellOf(double const x, int const d) const { return std::max( 0L, std::min( n[d] - 1, long( x / width[d] ) ) ); }
+    size_t cell(long const i, long const j, long const k) const { return ( size_t( i ) * size_t( n[1] ) + size_t( j ) ) * size_t( n[2] ) + size_t( k ); }
+    size_t layer() const { return size_t( n[1] ) * size_t( n[2] ); }
+    size_t count() const { return size_t( n[0] ) * layer(); }
+    // the cells of m positions that lie 'stride' bytes apart. (Whoever sorts particles for a sweep asks here: the same arithmetic)
+    void of(char const *x, size_t stride, size_t m, uint32_t *cell) const;
+};
+
+/* Particles that stay on disk: records as Input says, in groups of whole layers of cells along x. The sweep reads a group when the
+   tasks come to it, sorts it by cells, and lets it go when others need its room. */
+struct Source
+{
+    std::vector<long> layers;            // each group's first layer, and n[0]
+    std::vector<uint32_t> start;         // by cell the number of the particles before it, and that of all
+    double mass = 0., fastest = 0.;      // all weights together, and the largest |v_x| + |v_y| + |v_z|
+    virtual ~Source() {}
+    virtual void read(size_t group, char *records) const = 0;      // a group's, from any thread; throws SourceLost where the disk fails
+    // the most particles that 'groups' of them in a row hold (round the box), and a single one
+    size_t most(size_t const groups) const
+    {
+        size_t const G = layers.size() - 1, layer = ( start.size() - 1 ) / size_t( layers.back() );
+        auto const before = [&](size_t const g) { return size_t( start[size_t( layers[g % G] ) * layer] ) + ( g / G ) * size_t( start.back() ); };
+        size_t top = 0;
+        for (size_t g = 0; g < G; ++g) top = std::max( top, before( g + std::min( groups, G ) ) - before( g ) );
+        return top;
+    }
+};
+// The particles cannot be read back: the end of the run, not a sweep that says no
+struct SourceLost { std::string why; };
+// The memory for the groups of n particles that a sweep works on: two slabs of tasks, what lies around them, and one group ahead. Of an
+// evenly filled box, or once the particles are written ('from') as they lie: a large halo's groups hold many times the mean
+constexpr long groupLayers = 8, groupsAtWork = 7;
+inline double sourceBytes(double const n, double const record, long const layers, Source const *const from = nullptr)
+{
+    double const even = 1.1 * n * double( std::min( layers, groupsAtWork * groupLayers ) ) / double( layers );
+    return record * ( from ? std::max( even, double( from->most( size_t( groupsAtWork ) ) ) ) : even );
+}
+// ... with the group being sorted, and 'start'
+inline double sourceMemory(double const n, double const record, Cells const &c, Source const *const from = nullptr)
+{
+    double const even = 1.1 * n * double( groupLayers ) / double( std::max( c.n[0], groupLayers ) );
+    return sourceBytes( n, record, c.n[0], from ) + ( record + 4. ) * ( from ? std::max( even, double( from->most( 1 ) ) ) : even ) + 4. * double( c.count() );
+}
+
 struct Input
 {
     // the particles: records of 'stride' bytes with three floats at the offset position, one at weight, and 'components' (1 .. 3) at
@@ -36,6 +94,9 @@ struct Input
     char const *first = nullptr;
     size_t n = 0, stride = 0, position = 0, velocity = 0, weight = 0;
     int components = 3;
+    float weightOfAll = 0.f;             // (above zero: every particle's, and the records have none)
+    Source const *source = nullptr;      // the particles are here, not at 'first' ...
+    double sourceBytes = 0.;             // ... and the memory for those that are read
     double lo[3], length[3];             // the periodic box
     long grid[3];
     double meanDensity = 1.;             // the unit of the densities
@@ -43,7 +104,10 @@ struct Input
     int threads = 1;
     size_t taskPoints = 0;               // particles to a task (0: the default)
     size_t mostPlanes = 0;               // the planes of the grid in memory: no task of a further slab starts that would pass it (0: no limit)
-    double taskBytes = 0.;               // the memory for the threads' tessellations: a sweep that wants more says no (0: no limit)
+    double taskBytes = 0.;               // the memory for the threads' tessellations: as many tasks at once as it holds. A sweep with one that is
+                                         // larger says no (0: no limit) ...
+    std::function<double()> moreRoom;    // ... after it has asked this, once, for the memory with everything gone that the run can do without
+    bool onlyWay = false;                // ... unless nothing else can make the grids: it makes that one alone, then
 };
 
 // One row (all z) of the plane x = i at y = j, any thread: the mean density, the velocity (3 to a cell; null when not asked for) and
@@ -55,9 +119,11 @@ using Progress = std::function<void(size_t done, size_t of)>;
 struct Report
 {
     size_t tasks = 0, points = 0, cells = 0, tets = 0, looked = 0, rounds = 0, merged = 0, flat = 0;   // points: every task's, its shell's too
+    size_t tried = 0;                           // particles that the 'looked' searches around spheres held against them
     double selectSec = 0., delaunaySec = 0., certifySec = 0., densitySec = 0., depositSec = 0., rowSec = 0., planSec = 0.;
     double volumeError = 0., massError = 0.;   // relative (header: the two sums)
     size_t planesHeld = 0;                      // the most planes at once
+    double readBack = 0.;                       // particles on disk: how many times the lot of them was read
     double planeBytes = 0.;
     meshDeposit::Report deposit;
 };
@@ -71,6 +137,7 @@ struct Share
     int threads = 1;
     size_t taskPoints = 0;
     double tasks = 0., planes = 0.;       // bytes
+    double speed = 0.;                    // (in threads that never wait)
     bool fits = false;
 };
 struct TaskKind { size_t points; double bytes, speed; };
@@ -88,7 +155,7 @@ inline Share share(double const left, double const nx, double const spacing, dou
             if ( rest < least or speed <= best ) continue;
             best = speed;
             P.threads = t; P.taskPoints = k.points; P.tasks = tasks; P.planes = std::min( rest, all );
-            P.fits = true;
+            P.speed = speed; P.fits = true;
         }
     if ( not P.fits ) { P.threads = 1; P.taskPoints = taskKinds[2].points; P.tasks = taskKinds[2].bytes; P.planes = least; }
     return P;

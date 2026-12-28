@@ -38,6 +38,11 @@ struct VoidCatalogue {
     DrawnEllipsoids drawn;
     std::vector<bool> shown;                     // the spheres' sample: the distinct voids
     std::vector<bool> shown_ell;                 // the ellipsoids' sample (ellipsoid_sample)
+    // the largest voids that hardly overlap (presets3d.h add_largest): their spheres, the sample, and whether these are still
+    // the ellipsoids' mean radii
+    std::vector<double> r_largest;
+    std::vector<bool> shown_largest;
+    bool early = false;
     size_t size() const { return centres.size(); }
 };
 
@@ -93,14 +98,17 @@ struct VoidSet {
     std::vector<int64_t> rows;
     std::vector<Vec3> centres;
     double box = 0, cell = 0;
-    std::string shape = "ellipsoid";             // 'ellipsoid' | 'sphere'
+    std::string shape = "ellipsoid";             // 'ellipsoid' | 'sphere' | 'largest'
     bool periodic = true;
-    std::vector<double> r_v;
+    std::vector<double> r_v;                     // the spheres' radii (sphere_radii)
     std::vector<Mat3> M;
     std::vector<Vec3> reach;                     // how far each ellipsoid reaches along each axis
     std::optional<std::vector<double>> other;    // the dashed outline's radii
 };
-// the rows drawn whose radius ('_r_ell' or '_r_v') lies in [lo, hi] (0 = no bound)
+// the spheres of a shape: of R_v, or of the largest voids; and what their radius is called
+const std::vector<double>& sphere_radii(const VoidCatalogue& c, bool largest);
+std::string sphere_name(const VoidCatalogue& c, bool largest);
+// the rows drawn whose radius ('_r_ell', '_r_v' or 'largest') lies in [lo, hi] (0 = no bound)
 std::vector<int64_t> void_rows(const VoidCatalogue& c, const std::string& radius, double lo, double hi);
 VoidSet void_set(const VoidCatalogue& c, const std::vector<int64_t>& rows, const std::string& shape, bool dashed);
 
@@ -137,8 +145,9 @@ std::optional<ExtremaItems> extrema_items(const VoidCatalogue& c, const std::str
 std::string ellipsoid_text(const VoidCatalogue& c, int64_t k);
 std::string void_info(const VoidCatalogue& c, int64_t k, bool short_text = false);
 std::string depth_text(double delta);                          // 'δ_min −0.761'
-// the line of a chosen void (rich text): its number, the radii it is drawn with ('ellipsoids', 'dashed': as void_set) and its depth
-std::string void_line(const VoidCatalogue& c, int64_t k, bool ellipsoids, bool dashed);
+// the line of a chosen void (rich text): its number, the radii it is drawn with (named; or as void_set) and its depth
+std::string void_line(const VoidCatalogue& c, int64_t k, const std::vector<std::pair<std::string, double>>& radii);
+std::string void_line(const VoidCatalogue& c, int64_t k, const std::string& shape, bool dashed);
 std::string voids_applicable(const OutputSet* o);              // '' when lamina voids can find this output's voids
 // the standard smoothing in Mpc: 10 cells of a 512^3 grid of the simulation's box (void_source.cc)
 double standard_sigma(const OutputSet& o);

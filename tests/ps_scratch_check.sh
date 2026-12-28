@@ -2,6 +2,8 @@
 # --scratch-dir (out-of-core mmap accumulators, src/scratch_alloc.cc): outputs must be bit-identical to an in-RAM run.
 # LAMINA_SCRATCH_MIN_GB is set tiny so small grids use the route. Portable to Linux; B (GPU) SKIPs on a CPU build.
 #   C no leftover files in the scratch folder   D an iCloud path and a missing folder are rejected   S staged-merge spill
+#   M the macOS zero-fill route holds one full grid in memory at a time (tests/scratch_fill_check.cpp, on any system)
+#   P a sweep of the box: its grids go to the scratch folder where they cannot go straight into the output files
 # Usage: tests/ps_scratch_check.sh [--no-build]
 
 set -euo pipefail
@@ -64,8 +66,10 @@ LAMINA_SCRATCH_MIN_GB=0.0001 "${BIN}" "${SNAP}" "${TMP}/scr_p_mm" "${BASEARGS[@]
     && check_ok "A scratch partitioned run exits 0" 1 || check_ok "A scratch partitioned run exits 0" 0
 compare_outputs "${TMP}/scr_p_ref" "${TMP}/scr_p_mm" "A partitioned"
 
-"${BIN}" "${SNAP}" "${TMP}/scr_u_ref" "${BASEARGS[@]}" > "${TMP}/scr_u_ref.log" 2>&1
-LAMINA_SCRATCH_MIN_GB=0.0001 "${BIN}" "${SNAP}" "${TMP}/scr_u_mm" "${BASEARGS[@]}" \
+# (the memory named, or the auto-tune cuts one of the two into partitions on a machine that other programs fill)
+ROOMY=(env LAMINA_RAM_GB=64 LAMINA_FREE_GB=1000)
+"${ROOMY[@]}" "${BIN}" "${SNAP}" "${TMP}/scr_u_ref" "${BASEARGS[@]}" > "${TMP}/scr_u_ref.log" 2>&1
+"${ROOMY[@]}" LAMINA_SCRATCH_MIN_GB=0.0001 "${BIN}" "${SNAP}" "${TMP}/scr_u_mm" "${BASEARGS[@]}" \
     --scratch-dir "${SC}" > "${TMP}/scr_u_mm.log" 2>&1
 compare_outputs "${TMP}/scr_u_ref" "${TMP}/scr_u_mm" "A unpartitioned"
 if grep -q "SCRATCH:" "${TMP}/scr_p_mm.log"; then check_ok "A arming banner printed" 1; else check_ok "A arming banner printed" 0; fi
@@ -108,6 +112,33 @@ LAMINA_MERGE_SPILL=1 LAMINA_TEST_DELAY_PARTITION=0:2 LAMINA_SCRATCH_MIN_GB=0.000
 NSP="$(sed -n 's/.*ordered merge: .* \([0-9]*\) spilled to disk.*/\1/p' "${TMP}/scr_s_mm.log")"
 check_ok "S ${NSP:-no} partition(s) spilled to the scratch folder" $([ "${NSP:-0}" -gt 0 ] && echo 1 || echo 0)
 compare_outputs "${TMP}/scr_p_ref" "${TMP}/scr_s_mm" "S spilled"
+
+# ---------- (M) the start-up memory on macOS: the full grids are sized one after the other ----------
+echo ">> M: the grids zero-filled in memory at one time (the macOS route, built in here)"
+if make -s -f Makefile -f tests/scratch_fill_check.mk SCRATCH_FILL_CHECK="${TMP}/scratch_fill_check" "${TMP}/scratch_fill_check" \
+        > "${TMP}/scratch_fill_check.log" 2>&1; then
+    SAID="$(OMP_NUM_THREADS=4 "${TMP}/scratch_fill_check" "${SC}")" && check_ok "M ${SAID}" 1 || check_ok "M ${SAID:-no answer}" 0
+else
+    tail -5 "${TMP}/scratch_fill_check.log"; check_ok "M tests/scratch_fill_check.cpp compiles" 0
+fi
+rm -f "${TMP}/scratch_fill_check"
+
+# ---------- (P) one sweep of the box: '--point-values', and the exact averages ----------
+echo ">> P: a sweep of the box whose grids stay in memory (LAMINA_SWEEP_WRITE=0) has them in the scratch folder"
+for WHAT in "--point-values --field density gradient" "--exact --field density_a velocity_a"; do
+    SWEEP=(--grid 96 ${WHAT} --input-format 105 --mpc-unit 1 --periodic --verbose 2)
+    LAMINA_SWEEP_WRITE=0 "${BIN}" "${SNAP}" "${TMP}/scr_v_ref" "${SWEEP[@]}" > "${TMP}/scr_v_ref.log" 2>&1
+    LAMINA_SWEEP_WRITE=0 LAMINA_SCRATCH_MIN_GB=0.003 "${BIN}" "${SNAP}" "${TMP}/scr_v_mm" "${SWEEP[@]}" --scratch-dir "${SC}" > "${TMP}/scr_v_mm.log" 2>&1
+    planned() { sed -n 's/.* in one sweep of the box: .*; about \([0-9.e+-]*\) GB of .*/\1/p' "$1"; }
+    check_ok "P ${WHAT}: the grids are scratch files, and not in the plan ($(planned "${TMP}/scr_v_ref.log") and $(planned "${TMP}/scr_v_mm.log") GB)" \
+        "$(grep -q "^SCRATCH: allocations" "${TMP}/scr_v_mm.log" && "${PY}" -c 'import sys; a, b = map(float, sys.argv[1:]); sys.exit(not b < a)' \
+           "$(planned "${TMP}/scr_v_ref.log")" "$(planned "${TMP}/scr_v_mm.log")" && echo 1 || echo 0)"
+    compare_outputs "${TMP}/scr_v_ref" "${TMP}/scr_v_mm" "P ${WHAT}:"
+    LAMINA_SCRATCH_MIN_GB=0.003 "${BIN}" "${SNAP}" "${TMP}/scr_v_mm" "${SWEEP[@]}" --scratch-dir "${SC}" > "${TMP}/scr_v_mm.log" 2>&1
+    check_ok "P ... straight into the output files: no scratch file" "$(grep -q "SCRATCH:" "${TMP}/scr_v_mm.log" && echo 0 || echo 1)"
+    compare_outputs "${TMP}/scr_v_ref" "${TMP}/scr_v_mm" "P ${WHAT}:"
+    rm -f "${TMP}"/scr_v_ref.* "${TMP}"/scr_v_mm.*
+done
 
 # ---------- (C) nothing left behind ----------
 NLEFT=$(ls "${SC}" 2>/dev/null | wc -l | tr -d ' ')

@@ -11,12 +11,15 @@
 #include <cstdlib>
 #include <fstream>
 #include <filesystem>
+#include <future>
 #include <map>
 #include <mutex>
 #include <set>
 #include <sstream>
+#include <thread>
 
 #include "ascii.h"
+#include "preset_needs.h"
 #include "proc.h"
 #include "tess_cache.h"
 #include "tng_columns.h"
@@ -127,6 +130,7 @@ using namespace detail;
 namespace {
 Places g_places;
 std::once_flag g_places_once;
+std::shared_future<std::string> g_python;
 }  // namespace
 
 const Places& places() {
@@ -144,6 +148,17 @@ void set_places(Places p) {
     std::call_once(g_places_once, [] {});
     g_places = std::move(p);
     g_places.repo = canonical_path(g_places.repo);
+}
+
+void find_python_in_background() {
+    std::promise<std::string> found;
+    g_python = found.get_future().share();
+    std::thread([found = std::move(found)]() mutable { found.set_value(find_analysis_python()); }).detach();
+}
+std::string python_place(bool wait) {
+    if (!g_python.valid()) return places().python;
+    const std::shared_future<std::string> found = g_python;
+    return wait || found.wait_for(std::chrono::seconds(0)) == std::future_status::ready ? found.get() : "";
 }
 
 std::string quality_name(const std::string& q) { return q == "fast" ? "Sampled" : q == "smooth" ? "Smooth" : "Exact"; }
@@ -699,6 +714,21 @@ Problems tng_problems(const JobSpec& s, const std::string& sim_path, const std::
     return {{"warning", "TNG's own fields: columns missing for " + snapshots_text(lack) + (several ? " of " + sim : "")}};
 }
 
+Problems fates_problems(const JobSpec& s, const std::string& sim_path, const std::vector<int64_t>& snapshots, const std::string& prefix, bool several) {
+    if (!explore::needs::has(s.tables, explore::needs::kFates) || snapshots.empty()) return {};
+    std::set<int64_t> there(snapshots.begin(), snapshots.end());
+    std::error_code ec;
+    for (const auto& e : std::filesystem::directory_iterator(sim_path, ec))
+        if (const std::string d = e.path().filename().generic_string(); d.rfind("snapdir_", 0) == 0 && is_file(join(sim_path, d + "/" + prefix + ".a_den")))
+            there.insert(std::atoll(d.c_str() + 8));
+    const std::string of = several ? " of " + std::filesystem::path(sim_path).filename().generic_string() : "";
+    if (there.size() == 1) return {{"warning", "Void fates: tick a second snapshot" + of}};
+    // (some minutes each at 910^3 particles)
+    if (const size_t passes = snapshots.size() * there.size(); passes >= 100)
+        return {{"info", "Void fates: " + std::to_string(passes) + " passes through the snapshots" + of + ", after the grids"}};
+    return {};
+}
+
 // the steps after a good run: the drivers' knobs
 Env after_run_env(const JobSpec& s) {
     Env env;
@@ -708,6 +738,7 @@ Env after_run_env(const JobSpec& s) {
     if (!s.mean_field_grids) env.set("MEAN_FIELD_GRIDS", "0");                 // (on: the drivers' default)
     if (!s.mean_field_extra.empty()) env.set("MEAN_FIELD_EXTRA", s.mean_field_extra);
     if (!s.tng_fields.empty()) env.set("TNG_FIELDS", s.tng_fields);
+    if (!s.tables.empty()) env.set("EXPLORE_TABLES", s.tables);
     return env;
 }
 
@@ -817,27 +848,10 @@ Problems detail::binary_problems(const std::string& estimator, const std::string
 Problems detail::initial_position_problems(const std::string& sim_path, const std::vector<int64_t>& snaps) {
     const char* file = ::Env::value("PS_LAGRANGIAN_INPUT");      // (the run scripts' own knob)
     if (is_file(file ? std::string(file) : join(sim_path, "combined_ics.hdf5"))) return {};
-    // what a snapshot file holds, kept until the file changes
-    struct Held {
-        time_t time;
-        off_t size;
-        bool missing;
-    };
-    static std::mutex guard;
-    static std::map<std::string, Held> held;
-    const std::lock_guard<std::mutex> lock(guard);
     std::vector<int64_t> missing;
-    for (const auto n : std::set<int64_t>(snaps.begin(), snaps.end())) {
-        const std::string f = join(join(sim_path, "snapdir_" + snap3(n)), "combined_" + snap3(n) + ".hdf5");
-        struct stat st;
-        if (::stat(f.c_str(), &st) != 0) continue;
-        auto it = held.find(f);
-        if (it == held.end() || it->second.time != st.st_mtime || it->second.size != st.st_size) {
-            const bool none = hdf5_has(f, "InitialCoordinates") == std::optional<bool>(false);
-            it = held.insert_or_assign(f, Held{st.st_mtime, st.st_size, none}).first;
-        }
-        if (it->second.missing) missing.push_back(n);
-    }
+    for (const auto n : std::set<int64_t>(snaps.begin(), snaps.end()))
+        if (hdf5_has(join(join(sim_path, "snapdir_" + snap3(n)), "combined_" + snap3(n) + ".hdf5"), "InitialCoordinates") == std::optional<bool>(false))
+            missing.push_back(n);
     if (missing.empty()) return {};
     return {{"later", "No initial positions for " + name_of(sim_path) + " " + snaps_text(missing) +
                           ": download the initial conditions"}};
@@ -880,7 +894,7 @@ std::string q(const std::string& s) {
 }
 
 std::string display_path(const std::string& a) {
-    const std::string py = places().python;
+    const std::string py = python_place(false);
     if (!py.empty() && a == py && which("python3") == a) return "python3";
     if (!lamina_is_abs(a)) return a;
     const std::string p = py_path(a), repo = py_path(places().repo);
@@ -1414,6 +1428,7 @@ RunSpec RunSpec::from_dict(const json::object& d) {
     boolean("mean_field_grids", s.mean_field_grids);
     str("mean_field_extra", s.mean_field_extra);
     str("tng_fields", s.tng_fields);
+    str("tables", s.tables);
     str("stream_twins", s.stream_twins);
     str("density_weighted", s.density_weighted);
     boolean("start_over", s.start_over);
@@ -1453,6 +1468,7 @@ json::object RunSpec::to_dict() const {
     if (!mean_field_grids) d["mean_field_grids"] = false;
     if (!mean_field_extra.empty()) d["mean_field_extra"] = mean_field_extra;   // (written only when set)
     if (!tng_fields.empty()) d["tng_fields"] = tng_fields;                     // (written only when set)
+    if (!tables.empty()) d["tables"] = tables;                                 // (written only when set)
     if (!stream_twins.empty()) d["stream_twins"] = stream_twins;               // (written only when set)
     if (!density_weighted.empty()) d["density_weighted"] = density_weighted;   // (written only when set)
     d["start_over"] = start_over;
@@ -1485,7 +1501,7 @@ std::string memory_key_of(const JobSpec& s, const std::vector<std::string>& igno
 }
 
 std::string RunSpec::memory_key() const {
-    return memory_key_of(*this, {"snapshots", "tess_cache", "tess_folder", "brick_grids", "mean_field_grids", "mean_field_extra", "tng_fields", "start_over",
+    return memory_key_of(*this, {"snapshots", "tess_cache", "tess_folder", "brick_grids", "mean_field_grids", "mean_field_extra", "tng_fields", "tables", "start_over",
                                  "plan_only"});
 }
 
@@ -1540,6 +1556,7 @@ Problems RunSpec::problems() const {
         out.emplace_back("error", "Hi-res slice not found: " + slice_plane);
     }
     add(tng_problems(*this, sim_path(), snapshots));
+    add(fates_problems(*this, sim_path(), snapshots, estimator_ == "ps" ? output_prefix : "output"));
     return out;
 }
 

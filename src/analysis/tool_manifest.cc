@@ -5,6 +5,7 @@
 #include <functional>
 #include <iostream>
 
+#include "bricks.h"
 #include "disk_plan.h"
 #include "fieldset.h"
 #include "manifest.h"
@@ -280,14 +281,20 @@ int run_manifest(int argc, char** argv) {
     std::sort(levels.rbegin(), levels.rend());
     for (int lv : levels) {
         const std::string key = std::to_string(lv);
-        if (coarse.contains(key)) continue;
+        if (coarse_stamp_path(root, lv) == manifest_path(root)) continue;
         if (const auto s = coarse_record(root, lv)) {
             json::object o = *s;
-            o["(read from)"] = coarse_old_stamp_path(root, lv);
+            o["(read from)"] = coarse_own_stamp_path(root, lv);
             coarse[key] = o;
         }
     }
     if (!coarse.empty()) m["coarse"] = coarse;
+    if (fs::is_regular_file(bricks_stamp_path(root), ec))
+        if (const auto s = bricks_record(root)) {
+            json::object o = *s;
+            o["(read from)"] = bricks_stamp_path(root);
+            m["bricks"] = o;
+        }
     if (m.empty()) {
         std::cout << root << ": no manifest and no stamps\n";
         return 1;

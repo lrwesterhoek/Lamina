@@ -676,7 +676,7 @@ int run_void_halos(int argc, char** argv) {
         tw.attr("format", "lamina-void-halos-1");
         tw.attr("output", in.root);
         tw.attr("catalogue", cr.file);
-        tw.attr("rules", o.python ? "python" : "default");
+        tw.attr("rules", rules_name(o));
         tw.attr("sample", sample);
         tw.attr("radius", radius);
         tw.attr("definition", definition);

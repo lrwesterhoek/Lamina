@@ -56,12 +56,13 @@ echo ">> D3: --resume with another --grid refuses"
 check "D3 refused, naming the differing line and LAMINA_RESUME=0; the checkpoint is kept" $?
 
 echo ">> D4: --resume, killed again after 3 more, then resumed to the end"
-LAMINA_TEST_EXIT_AFTER_PARTITIONS=3 "${RUN[@]}" "$TMP/k" "${C[@]}" "${MC[@]}" --resume > "$TMP/k4a.log" 2>&1; rc=$?
+# (the copies that a run makes with its grids are no part of what it computes: another choice of them resumes)
+LAMINA_TEST_EXIT_AFTER_PARTITIONS=3 "${RUN[@]}" "$TMP/k" "${C[@]}" "${MC[@]}" --coarse-copies 20 --fast-read-copies all --keep-free-gb 1 --resume > "$TMP/k4a.log" 2>&1; rc=$?
 n2="$(merged_count "$CK" 2>/dev/null || echo 0)"
 side="$(cat "$TMP/k.runlog.progress" 2>/dev/null)"
 [ "$rc" = 137 ] && grep -q -- "DTFE: --resume: 10 of 27 partitions are already in the checkpoint" "$TMP/k4a.log" \
     && grep -q "partitions 11/27" "$TMP/k4a.log" && [ "${n2:-0}" = 13 ]
-check "D4 the first resume started at partition 11 of 27 and was killed with 13 in the checkpoint (exit $rc)" $?
+check "D4 the first resume, now with '--coarse-copies 20 --fast-read-copies all --keep-free-gb 1', started at partition 11 of 27 and was killed with 13 in the checkpoint (exit $rc)" $?
 "$PY" - "$side" <<'PYEOF'
 import json, sys
 try:
@@ -97,8 +98,8 @@ echo ">> D6: --scratch-dir holds the checkpoint"
 SCR="$TMP/scratch"; mkdir -p "$SCR"
 SCK="$(ps_checkpoint_dir "$TMP/s" "$SCR")"
 LAMINA_TEST_EXIT_AFTER_PARTITIONS=7 "${RUN[@]}" "$TMP/s" "${C[@]}" "${MC[@]}" --scratch-dir "$SCR" > "$TMP/s1.log" 2>&1; rc1=$?
-[ "$rc1" = 137 ] && [ -s "$SCK/checkpoint" ] && [ ! -e "$TMP/s.runlog.checkpoint" ]
-check "D6 the checkpoint is in the scratch folder, where tests/lib.sh ps_checkpoint_dir says ($(basename "$SCK"))" $?
+[ "$rc1" = 137 ] && [ -s "$SCK/checkpoint" ] && [ ! -e "$TMP/s.runlog.checkpoint" ]; ok=$?
+check "D6 the checkpoint is in the scratch folder, where tests/lib.sh ps_checkpoint_dir says ($(basename "$SCK"))" $ok
 "${RUN[@]}" "$TMP/s" "${C[@]}" "${MC[@]}" --scratch-dir "$SCR" --resume > "$TMP/s2.log" 2>&1; rc2=$?
 [ "$rc2" = 0 ] && [ ! -e "$SCK" ] && same "$TMP/ref" "$TMP/s"
 check "D6 resumed from the scratch folder: byte-identical, checkpoint removed" $?
@@ -270,8 +271,8 @@ LAMINA_TEST_EXIT_AFTER_PARTITIONS=10 "${RUN[@]}" "$TMP/p" "${P[@]}" > "$TMP/p1.l
 PK="$TMP/p.runlog.checkpoint"
 n="$(merged_count "$PK" 2>/dev/null || echo 0)"
 [ "$rc" = 137 ] && [ ! -e "$TMP/p.pts_den" ] && [ "${n:-0}" = 10 ] && [ "$(points_list "$PK")" = "$(merged_list "$PK")" ] \
-    && [ -n "$(points_list "$PK")" ]
-check "D13 killed after 10 partitions (exit $rc): a manifest of ${n:-?} of 27 and one points.<i> file for each ($(points_list "$PK"))" $?
+    && [ -n "$(points_list "$PK")" ]; ok=$?
+check "D13 killed after 10 partitions (exit $rc): a manifest of ${n:-?} of 27 and one points.<i> file for each ($(points_list "$PK"))" $ok
 cp -p "$TMP/plane.bin" "$TMP/plane.keep"; cp "$TMP/plane_other.bin" "$TMP/plane.bin"
 "${RUN[@]}" "$TMP/p" "${P[@]}" --resume > "$TMP/p2.log" 2>&1; rc=$?
 cp -p "$TMP/plane.keep" "$TMP/plane.bin"
@@ -362,5 +363,11 @@ n="$(merged_count "$TMP/m.runlog.checkpoint" 2>/dev/null || echo 0)"
     && grep -q -- "--resume: 3 of 8 partitions are already in the checkpoint" "$TMP/m2.log" \
     && [ ! -e "$TMP/m.runlog.checkpoint" ] && same "$TMP/mref" "$TMP/m"
 check "D16 killed after ${n:-?} of 8 partitions (exit $rc1), resumed (exit $rc2): every output byte-identical to the uninterrupted run, the checkpoint removed" $?
+
+echo ">> D17: near the end of a run no checkpoint is worth its writing"
+# two partitions of several seconds, each worth a checkpoint by its time: the second leaves nothing to compute
+env OMP_NUM_THREADS=1 "$BIN" "$SNAP" "$TMP/two" "${C[@]:0:${#C[@]}-4}" --partition 2 1 1 --max-concurrent 1 > "$TMP/two.log" 2>&1; rc=$?
+[ "$rc" = 0 ] && grep -q "checkpoints: 1 written" "$TMP/two.log"; rc=$?
+check "D17 one checkpoint for two partitions, after the first ($(grep -ao 'checkpoints: [0-9]* written' "$TMP/two.log"))" $rc
 
 check_result

@@ -2,19 +2,24 @@
    (mesh_faces.h), each block's sums added to the pass's words cell by cell. */
 
 #include "mesh_deposit.h"
+#include "mesh_batch.h"
 #include "mesh_faces.h"
 
 #include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <cmath>
+#include <cstdlib>
 #include <cstring>
 #include <exception>
 #include <functional>
 #include <limits>
+#include <memory>
+#include <new>
 #include <numeric>
 #include <stdexcept>
 #include <thread>
+#include <type_traits>
 #include <unordered_map>
 
 #include "../thread_count.h"
@@ -26,7 +31,6 @@ namespace
 using meshFaces::Block;
 using meshFaces::CellSums;
 using meshFaces::Cut;
-using meshFaces::Edge;
 using meshFaces::Jump;
 using meshFaces::Slopes;
 using meshFaces::Sweep;
@@ -39,6 +43,10 @@ double now() { return std::chrono::duration<double>( std::chrono::steady_clock::
 
 // the outward faces of a positively oriented tetrahedron, opposite its vertices 0 .. 3
 int const FACE[4][3] = { { 1, 2, 3 }, { 0, 3, 2 }, { 0, 1, 3 }, { 0, 2, 1 } };
+
+// the lower and the higher of two vertices' numbers, which no processor can guess: without a branch
+MESH_INLINE uint32_t lower(uint32_t const a, uint32_t const b) { return b ^ ( ( a ^ b ) & ( 0u - uint32_t( a < b ) ) ); }
+MESH_INLINE uint32_t higher(uint32_t const a, uint32_t const b) { return a ^ ( ( a ^ b ) & ( 0u - uint32_t( a < b ) ) ); }
 
 // one tetrahedron's field, times its orientation in the grid's space (mesh_faces.h, SIGNS)
 struct Field
@@ -93,6 +101,7 @@ struct Limits
     static size_t crowd(int const S) { return S & FACES ? 1000 : 8000; }
     // (the sums over faces keep 200 bytes an edge: a block's fit in the second cache. Timed at 1500 to 16000)
     static size_t tets(int const S) { return S & FACES ? 3000 : 16000; }
+
 };
 
 // The box of tetrahedra t[0 .. n), in cells
@@ -217,6 +226,94 @@ struct Splitter
     }
 };
 
+// a hash table of at least so many slots, all empty: the mask of their numbers
+uint32_t cleared(std::vector<uint64_t> &of, size_t const atLeast)
+{
+    size_t want = 64;
+    while ( want < atLeast ) want *= 2;
+    if ( of.size() < want ) of.assign( want, 0 );
+    else std::memset( of.data(), 0, want * sizeof( uint64_t ) );
+    return uint32_t( want - 1 );
+}
+
+/* The edges of a block, found by their vertices' numbers as its faces name them, with what these add up to (Sum). The vertices' numbers
+   run on from tetrahedron to tetrahedron, so the table goes by the lower one of the two, each vertex with some slots of its own: what is
+   looked up next lies near what was last. Whether an edge is a new one, no processor can guess: 'sum' and 'rim' keep an empty one ready. */
+struct EdgeRoom
+{
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wignored-attributes"   // (a vector's elements have the type's natural alignment: more than asked)
+    std::vector<Vec> sums;
+#pragma GCC diagnostic pop
+    std::vector<meshFaces::Rim> rims;
+    std::vector<uint64_t> table;                  // the vertices in the upper half, the edge's number in the lower
+};
+template <class Sum> struct Edges
+{
+    EdgeRoom &room;
+    Sum *sum = nullptr;
+    meshFaces::Rim *rim = nullptr;
+    uint64_t *at;
+    size_t n = 0, most = 0;
+    uint32_t mask;
+
+    Edges(EdgeRoom &r, size_t const vertices) : room( r )
+    {
+        mask = cleared( room.table, 16 * vertices );
+        at = room.table.data();
+        grow( 3 * vertices );
+    }
+    static MESH_INLINE uint32_t place(uint32_t const ends) { return ends >> 16 << 4 | ( ( ends & 0xffffu ) * 2654435769u >> 28 ); }
+    void grow(size_t const to)
+    {
+        most = std::max( to, size_t( 64 ) );
+        size_t const need = ( most * sizeof( Sum ) + sizeof( Vec ) - 1 ) / sizeof( Vec );
+        if ( room.sums.size() < need ) room.sums.resize( need );
+        if ( room.rims.size() < most ) room.rims.resize( most );
+        sum = reinterpret_cast<Sum*>( room.sums.data() );
+        rim = room.rims.data();
+        sum[n] = Sum();
+        rim[n] = meshFaces::Rim();
+    }
+    void spread()
+    {   // (few vertices, each joined to many)
+        mask = cleared( room.table, 2 * size_t( mask ) + 2 );
+        at = room.table.data();
+        for (size_t e = 0; e < n; ++e)
+        {
+            uint32_t h = place( rim[e].ends ) & mask;
+            while ( at[h] != 0 ) h = ( h + 1 ) & mask;
+            at[h] = uint64_t( rim[e].ends ) << 32 | e;
+        }
+    }
+    // the numbers of the edges from corner to corner of a face
+    MESH_INLINE void around(uint32_t const (&corner)[3], uint32_t (&which)[3])
+    {
+        if ( __builtin_expect( n + 4 > most, 0 ) ) grow( 2 * most );
+        if ( __builtin_expect( 2 * ( n + 3 ) > mask, 0 ) ) spread();
+        uint64_t *const slot = at;
+        meshFaces::Rim *const R = rim;
+        Sum *const S = sum;
+        size_t k = n;
+        uint32_t const all = mask;
+        for (int e = 0; e < 3; ++e)
+        {
+            uint32_t const a = corner[e], b = corner[e == 2 ? 0 : e + 1], ends = lower( a, b ) << 16 | higher( a, b );
+            uint32_t h = place( ends ) & all;
+            while ( __builtin_expect( slot[h] != 0 && uint32_t( slot[h] >> 32 ) != ends, 0 ) ) h = ( h + 1 ) & all;
+            uint64_t const was = slot[h];
+            uint32_t const w = was == 0 ? uint32_t( k ) : uint32_t( was );
+            slot[h] = uint64_t( ends ) << 32 | w;
+            k += was == 0;
+            S[k] = Sum();
+            R[k] = meshFaces::Rim();
+            R[w].ends = ends;
+            which[e] = w;
+        }
+        n = k;
+    }
+};
+
 // The planes of a sweep that are held in memory (StackDeposit): plane k of the grid at k mod 'held' of the sub-box's axis
 struct Ring
 {
@@ -241,29 +338,27 @@ struct Worker
     Block block;
     std::vector<Field> field;
     Splitter splitter;
-    std::vector<uint32_t> verts, order;           // the block's vertices, and its faces that wait for their second tetrahedron
-    struct Slot { uint32_t stamp, value; };       // of a hash table (open addressing): in use where the stamp is the block's
-    std::vector<Slot> table;                      // the faces'
+    std::vector<uint32_t> verts;                  // the block's vertices
 #pragma GCC diagnostic push
 #pragma GCC diagnostic ignored "-Wignored-attributes"   // (a vector's elements have the type's natural alignment: more than asked)
     std::vector<Vec> x, v;                        // the block's vertices, in cells of its box, and their velocities
     std::vector<Dense> dense;                     // (SUM_MOMENTUM: beside 'field')
-    std::vector<Weighted> weightedEdges;          // (... beside 'edges')
+    std::vector<Vec> sides;                       // (without: each tetrahedron's field)
 #pragma GCC diagnostic pop
-    std::vector<Edge> edges;
-    std::vector<Slot> edgeTable;
-    std::vector<Slot> slotV;                      // vertex -> its number in the block
+    // a vertex of the mesh -> its number in the block. calloc: a thread has the pages its own blocks touch, not 2 bytes for every vertex
+    std::unique_ptr<uint16_t[], void (*)(void *)> numberOf{ nullptr, std::free };
+    size_t numbers = 0;
     std::vector<uint16_t> local;                  // 4 per tetrahedron: the vertices' numbers in the block
+    std::vector<signed char> turned;              // each tetrahedron's orientation: 1, -1
     std::vector<unsigned char> one;               // (inOneCell)
-    uint32_t tick = 0;
-    // room for a block's 'want' slots: the mask of their numbers
-    static uint32_t slots(std::vector<Slot> &of, size_t const atLeast)
-    {
-        size_t want = 64;
-        while ( want < atLeast ) want *= 2;
-        if ( of.size() < want ) of.assign( want, Slot{ 0, 0 } );
-        return uint32_t( want - 1 );
-    }
+    struct Pair { uint32_t face, other; };        // a face: 4 times its tetrahedron + the vertex opposite; the tetrahedron on its other side
+    std::vector<Pair> closed, opened;             // (pairUp:)
+    std::vector<uint64_t> faceAt;
+    std::vector<uint32_t> slotOf;
+    EdgeRoom edgeRoom;
+    meshFaces::BatchRoom room;                    // (together:)
+    std::vector<uint16_t> marks;                  // each tetrahedron's caustic bits
+    double cutFrom = 0.;                          // (the time when the cutting began)
     std::vector<long> map[3];                     // the block box's cells -> the sub-box's (< 0: outside)
     Ring ring;
     std::vector<uint32_t> own;                    // (a sweep's block: its tetrahedra)
@@ -298,7 +393,8 @@ struct Worker
             case SECONDS: depositBlock<SECONDS>( t, n, first, cells ); break;
             case SECONDS | FLUXES: depositBlock<SECONDS | FLUXES>( t, n, first, cells ); break;
             case SECONDS | PLANES: depositBlock<SECONDS | PLANES>( t, n, first, cells ); break;
-            default: depositBlock<7>( t, n, first, cells );
+            case 7: depositBlock<7>( t, n, first, cells ); break;
+            default: depositBlock<7 | meshFaces::SUM_OPEN>( t, n, first, cells );
         }
     }
 
@@ -307,26 +403,25 @@ struct Worker
         constexpr bool LINEAR = ( SS & meshFaces::SUM_LINEAR ) != 0, MOM = ( SS & meshFaces::SUM_MOMENTUM ) != 0;
         double const t0 = now();
         // the vertices, numbered in the order the tetrahedra name them
-        uint32_t const vMask = slots( slotV, 8 * n );
-        ++tick;
+        if ( numbers < mesh->x.size() / 3 )
+        {
+            numberOf.reset( static_cast<uint16_t *>( std::calloc( mesh->x.size() / 3, sizeof( uint16_t ) ) ) );
+            if ( !numberOf ) throw std::bad_alloc();
+            numbers = mesh->x.size() / 3;
+        }
         verts.clear();
         local.resize( 4 * n );
         for (size_t i = 0; i < n; ++i)
             for (int c = 0; c < 4; ++c)
-            {
+            {   // (a number left from another block does not lead back to the vertex)
                 uint32_t const v = mesh->tet[4 * size_t( t[i] ) + c];
-                uint32_t h = ( v * 2654435761u >> 13 ) & vMask;
-                for (;; h = ( h + 1 ) & vMask)
+                uint16_t &k = numberOf[v];
+                if ( k >= verts.size() || verts[k] != v )
                 {
-                    if ( slotV[h].stamp != tick )
-                    {
-                        slotV[h] = Slot{ tick, uint32_t( verts.size() ) };
-                        verts.push_back( v );
-                        break;
-                    }
-                    if ( verts[slotV[h].value] == v ) break;
+                    k = uint16_t( verts.size() );
+                    verts.push_back( v );
                 }
-                local[4 * i + c] = uint16_t( slotV[h].value );
+                local[4 * i + c] = k;
             }
         x.resize( verts.size() );
         v.resize( verts.size() );
@@ -339,18 +434,36 @@ struct Worker
                 float const *const u = &mesh->v[3 * size_t( verts[i] )];
                 v[i] = Vec{ double( u[0] ), double( u[1] ), double( u[2] ), LINEAR ? mesh->rho[verts[i]] : 0. };
             }
-            else v[i] = Vec{ 0., 0., 0., 0. };
+            else v[i] = Vec{};
         }
 
         block.start( SS, int( cells[0] ), int( cells[1] ), int( cells[2] ) );
-        bool const folds = ( SS & meshFaces::SUM_FACES ) != 0 && target.openFaces[0].w;
+        bool const folds = ( SS & meshFaces::SUM_FACES ) != 0 && ( target.openFaces[0].w || target.openTrace[0].w );
         if ( folds ) block.startFolds();
         if constexpr ( LINEAR ) n = inOneCell<SS>( n );
-        double spread = 0.;                       // the velocities' mean square from their mean
-        if constexpr ( MOM ) spread = ownVelocity();
+        if constexpr ( MOM ) oneByOne<SS>( t, n, folds );
+        else together<SS>( t, n );
+        if ( !mesh->bits.empty() )
+            for (size_t i = 0; i < n; ++i) insideCells( i, mesh->bits[t[i]], turned[i] );
+        double const t2 = now();
+        rep.gatherSec += cutFrom - t0;
+        rep.cutSec += t2 - cutFrom;
+        flush<SS>( first );
+        if ( folds ) flushFolds();
+        rep.flushSec += now() - t2;
+        ++rep.blocks;
+    }
+
+    // The block's faces and edges one by one, with the sums weighted by the density (mesh_faces.h, Sweep)
+    template <int SS> void oneByOne(uint32_t const *const t, size_t const n, bool const folds)
+    {
+        constexpr bool SEC = ( SS & meshFaces::SUM_SECOND ) != 0;
+        double const spread = ownVelocity();      // the velocities' mean square from their mean
 
         // each tetrahedron's field
         field.resize( n );
+        turned.resize( n + 1 );
+        turned[n] = 0;
         for (size_t i = 0; i < n; ++i)
         {
             uint16_t const *const l = &local[4 * i];
@@ -359,51 +472,38 @@ struct Worker
             double const bc = bx * cy - by * cx, ca = cx * ay - cy * ax, ab = ax * by - ay * bx;
             double const det = az * bc + bz * ca + cz * ab, inv = 1. / det;
             Field &F = field[i];
-            if constexpr ( LINEAR )
-            {
-                Vec const g = ( bc * inv ) * ( v[l[1]] - v[l[0]] ) + ( ca * inv ) * ( v[l[2]] - v[l[0]] ) + ( ab * inv ) * ( v[l[3]] - v[l[0]] );
-                F.r = 0.; F.o = 1.;
-                for (int j = 0; j < 3; ++j) { F.g[j] = g[j]; F.p[j] = g[3]; }
-                continue;
-            }
             F.r = 6. * mesh->mass[t[i]] * inv;
             F.o = det > 0. ? 1. : -1.;
-            if constexpr ( ( SS & meshFaces::SUM_VELOCITY ) != 0 )
-            {
-                Vec const g = ( bc * inv ) * ( v[l[1]] - v[l[0]] ) + ( ca * inv ) * ( v[l[2]] - v[l[0]] ) + ( ab * inv ) * ( v[l[3]] - v[l[0]] );
-                for (int j = 0; j < 3; ++j) { F.g[j] = F.o * g[j]; F.p[j] = F.r * g[j]; }
-            }
+            turned[i] = det > 0. ? 1 : -1;
+            Vec const g = ( bc * inv ) * ( v[l[1]] - v[l[0]] ) + ( ca * inv ) * ( v[l[2]] - v[l[0]] ) + ( ab * inv ) * ( v[l[3]] - v[l[0]] );
+            for (int j = 0; j < 3; ++j) { F.g[j] = F.o * g[j]; F.p[j] = F.r * g[j]; }
         }
-        if constexpr ( MOM ) weigh<SS>( t, n, spread );
+        weigh<SS>( t, n, spread );
 
-        // the block's faces: each one either meets its second tetrahedron here or lies on the block's boundary
-        uint32_t const fMask = slots( table, 6 * n );
-        double const t1 = now();
-        rep.gatherSec += t1 - t0;
-        uint32_t const DONE = 0xffffffffu;
+        cutFrom = now();
+        pairUp( n );
         Sweep<SS> sweep( block );
-        double const heavy = LINEAR ? 1e4 : 1e5 * grid.mean;   // (the linear density is in units of the mean)
-        uint32_t const eMask = slots( edgeTable, 8 * n ), eTick = tick;   // (six edges to a tetrahedron that shares none)
-        edges.clear();
-        weightedEdges.clear();
-        auto const cut = [&](uint32_t const face, Field const *const other, uint16_t const otherBits)
+        double const heavy = 1e5 * grid.mean;
+        struct Sum : meshFaces::Joined<true, false, false> { Weighted dense; };
+        Edges<Sum> edges( edgeRoom, verts.size() );
+        auto const cut = [&](Pair const &pair)
         {
-            size_t const i = face >> 2;
+            size_t const i = pair.face >> 2;
+            bool const two = pair.other != n;
+            Field const *const other = two ? &field[pair.other] : nullptr;
             uint16_t const *const l = &local[4 * i];
-            int const *const f = FACE[face & 3u];
+            int const *const f = FACE[pair.face & 3u];
             uint32_t const at[3] = { l[f[0]], l[f[1]], l[f[2]] };
             Vec const P[3] = { x[at[0]], x[at[1]], x[at[2]] }, V[3] = { v[at[0]], v[at[1]], v[at[2]] };
             Field const &F = field[i];
             Jump J;
-            J.mask = uint16_t( ( mesh->bits.empty() ? 0 : mesh->bits[t[i]] ) | otherBits );
+            J.mask = mesh->bits.empty() ? uint16_t( 0 ) : uint16_t( mesh->bits[t[i]] | ( two ? mesh->bits[t[pair.other]] : 0 ) );
             J.r = F.r; J.w = F.o;
-            if constexpr ( ( SS & meshFaces::SUM_VELOCITY ) != 0 )
-                for (int j = 0; j < 3; ++j) { J.g[j] = F.g[j]; J.p[j] = F.p[j]; }
+            for (int j = 0; j < 3; ++j) { J.g[j] = F.g[j]; J.p[j] = F.p[j]; }
             if ( other )
             {
                 J.r -= other->r; J.w -= other->o;
-                if constexpr ( ( SS & meshFaces::SUM_VELOCITY ) != 0 )
-                    for (int j = 0; j < 3; ++j) { J.g[j] -= other->g[j]; J.p[j] -= other->p[j]; }
+                for (int j = 0; j < 3; ++j) { J.g[j] -= other->g[j]; J.p[j] -= other->p[j]; }
             }
             ++rep.faces;
             rep.open += J.w != 0.;
@@ -411,23 +511,19 @@ struct Worker
             Slopes slopes;
             bool swept = Sweep<SS>::slopes( P, V, J, heavy, slopes );
             Weighted W;
-            W.on = false;
-            if constexpr ( MOM )
+            Dense const &D = dense[i];
+            Dense const *const E = two ? &dense[pair.other] : nullptr;
+            W.on = D.r != 0. || ( E && E->r != 0. );
+            if ( W.on )
             {
-                Dense const &D = dense[i];
-                Dense const *const E = other ? &dense[size_t( other - field.data() )] : nullptr;
-                W.on = D.r != 0. || ( E && E->r != 0. );
-                if ( W.on )
+                W.r = D.r - ( E ? E->r : 0. );
+                W.p = E ? D.p - E->p : D.p;
+                W.h = D.h;
+                if ( E ) W.h.add( -1., E->h );
+                if ( swept )
                 {
-                    W.r = D.r - ( E ? E->r : 0. );
-                    W.p = E ? D.p - E->p : D.p;
-                    W.h = D.h;
-                    if ( E ) W.h.add( -1., E->h );
-                    if ( swept )
-                    {
-                        meshFaces::weigh<SS>( W, slopes.a, slopes.b );
-                        swept = meshFaces::light<SS>( W, P, LARGE * grid.mean * typical<SS>( spread ) );
-                    }
+                    meshFaces::weigh<SS>( W, slopes.a, slopes.b );
+                    swept = meshFaces::light<SS>( W, P, LARGE * grid.mean * ( SEC ? spread : std::sqrt( spread ) ) );
                 }
             }
             if ( swept ) sweep.face( P, V, J, slopes, W );
@@ -437,79 +533,148 @@ struct Worker
                 if ( J.w == 0. ) Cut<SS, false>::face( block, P, V, J, W );
                 else Cut<SS, true>::face( block, P, V, J, W );
             }
+            uint32_t which[3];
+            edges.around( at, which );
             for (int e = 0; e < 3; ++e)
             {
-                uint32_t a = at[e], b = at[e == 2 ? 0 : e + 1];
-                double sign = 1.;
-                if ( a > b ) { std::swap( a, b ); sign = -1.; }
-                uint32_t h = ( ( a << 16 | b ) * 2654435761u >> 12 ) & eMask;
-                while ( edgeTable[h].stamp == eTick && ( edges[edgeTable[h].value].from != a || edges[edgeTable[h].value].to != b ) ) h = ( h + 1 ) & eMask;
-                if ( edgeTable[h].stamp != eTick )
-                {
-                    edgeTable[h] = Slot{ eTick, uint32_t( edges.size() ) };
-                    edges.push_back( Edge() );
-                    edges.back().from = a;
-                    edges.back().to = b;
-                    if constexpr ( MOM ) weightedEdges.push_back( Weighted() );
-                }
-                Edge &E = edges[edgeTable[h].value];
-                if ( swept ) Sweep<SS>::join( E, sign, J, slopes );
-                else E.open = true;   // (what the other faces around it add up to does not vanish)
-                if constexpr ( MOM )
-                    if ( swept ) Sweep<SS>::join( weightedEdges[edgeTable[h].value], sign, W );
+                double const sign = at[e] < at[e == 2 ? 0 : e + 1] ? 1. : -1.;
+                Sum &E = edges.sum[which[e]];
+                if ( !swept ) { edges.rim[which[e]].open = true; continue; }   // (what the other faces around it add up to does not vanish)
+                Sweep<SS>::join( E, edges.rim[which[e]], sign, J, slopes );
+                Sweep<SS>::join( E.dense, sign, W );
             }
         };
-        order.clear();
-        ++tick;
+        for (Pair const &p : closed) cut( p );
+        for (Pair const &p : opened) cut( p );
+        for (size_t e = 0; e < edges.n; ++e)
+        {
+            Sum const &E = edges.sum[e];
+            uint32_t const a = edges.rim[e].ends >> 16, b = edges.rim[e].ends & 0xffffu;
+            if ( edges.rim[e].open ) sweep.template edge<true>( x[a], x[b], v[a], v[b], E, edges.rim[e].mask, E.dense );
+            else sweep.template edge<false>( x[a], x[b], v[a], v[b], E, edges.rim[e].mask, E.dense );
+        }
+        rep.edges += edges.n;
+    }
+
+    /* The block's faces and edges, four side by side (mesh_batch.h): each tetrahedron's numbers in two vectors, (dv/dz, r) and
+       (density x dv/dz or, SUM_LINEAR, the density's d/dz; o), times its orientation; a face's jumps are their differences. */
+    template <int SS> void together(uint32_t const *const t, size_t const n)
+    {
+        constexpr bool LINEAR = ( SS & meshFaces::SUM_LINEAR ) != 0, VEL = ( SS & meshFaces::SUM_VELOCITY ) != 0, FLX = ( SS & meshFaces::SUM_FLUX ) != 0;
+        constexpr bool FOUR = LINEAR || FLX;
+        typedef meshFaces::Batch<SS> Batch;
+        sides.resize( 2 * n + 2 );
+        sides[2 * n] = sides[2 * n + 1] = Vec{};
+        turned.resize( n + 1 );
+        turned[n] = 0;
+        marks.assign( n + 1, 0 );
+        if ( !mesh->bits.empty() ) for (size_t i = 0; i < n; ++i) marks[i] = mesh->bits[t[i]];
+        for (size_t i = 0; i < n; ++i)
+        {
+            uint16_t const *const l = &local[4 * i];
+            Vec const o = x[l[0]], A = x[l[1]] - o, B = x[l[2]] - o, C = x[l[3]] - o;
+            double const bc = B[0] * C[1] - B[1] * C[0], ca = C[0] * A[1] - C[1] * A[0], ab = A[0] * B[1] - A[1] * B[0];
+            double const det = A[2] * bc + B[2] * ca + C[2] * ab, inv = 1. / det, sign = LINEAR || det > 0. ? 1. : -1.;
+            double const r = LINEAR ? 0. : 6. * mesh->mass[t[i]] * inv;
+            Vec g = {};
+            if constexpr ( VEL ) g = ( bc * inv ) * ( v[l[1]] - v[l[0]] ) + ( ca * inv ) * ( v[l[2]] - v[l[0]] ) + ( ab * inv ) * ( v[l[3]] - v[l[0]] );
+            Vec p = {}, q = sign * g;
+            if constexpr ( LINEAR ) p = Vec{ g[3], g[3], g[3], 0. };
+            else if constexpr ( FLX ) p = r * g;
+            p[3] = sign; q[3] = r;
+            sides[2 * i] = q; sides[2 * i + 1] = p;
+            turned[i] = LINEAR || det > 0. ? 1 : -1;
+        }
+        cutFrom = now();
+        pairUp( n );
+        Batch batch( block, room );
+        double const heavy = LINEAR ? 1e4 : 1e5 * grid.mean;   // (the linear density is in units of the mean)
+        Edges<typename Batch::Joined> edges( edgeRoom, verts.size() );
+        auto const cut = [&](std::vector<Pair> const &list, auto const open)
+        {
+            constexpr bool OPEN = decltype( open )::value;
+            for (Pair const &pair : list)
+            {
+                size_t const i = pair.face >> 2, other = pair.other;
+                uint16_t const *const l = &local[4 * i];
+                int const *const f = FACE[pair.face & 3u];
+                uint32_t const at[3] = { l[f[0]], l[f[1]], l[f[2]] };
+                Vec const P[3] = { x[at[0]], x[at[1]], x[at[2]] }, V[3] = { v[at[0]], v[at[1]], v[at[2]] };
+                Vec const A = sides[2 * i] - sides[2 * other], B = sides[2 * i + 1] - sides[2 * other + 1];
+                uint16_t const mask = uint16_t( marks[i] | marks[other] );
+                typename Batch::Turned T;
+                bool const swept = batch.template face<OPEN>( P, V, A, B, mask, heavy, T );
+                if constexpr ( ( SS & meshFaces::SUM_OPEN ) != 0 )
+                    if ( OPEN && ( !swept || T.wall ) ) meshFaces::OpenFace::face( block, P, V, B[3], swept ? 1 : -1 );
+                if ( !swept )
+                {
+                    ++rep.steep;
+                    Jump J;
+                    J.r = A[3]; J.w = B[3]; J.mask = mask;
+                    for (int j = 0; j < 3; ++j) { J.g[j] = A[j]; J.p[j] = FOUR ? B[j] : 0.; }
+                    Weighted W;
+                    W.on = false;
+                    Cut<SS, OPEN>::face( block, P, V, J, W );
+                }
+                uint32_t which[3];
+                edges.around( at, which );
+                typename Batch::Joined *const sum = edges.sum;
+                meshFaces::Rim *const rim = edges.rim;
+                for (int e = 0; e < 3; ++e)
+                    if ( swept ) Batch::template join<OPEN>( sum[which[e]], rim[which[e]], double( int( at[e] < at[e == 2 ? 0 : e + 1] ) * 2 - 1 ), T );
+                    else rim[which[e]].open = true;   // (what the other faces around it add up to does not vanish)
+            }
+        };
+        cut( closed, std::false_type() );
+        cut( opened, std::true_type() );
+        for (size_t e = 0; e < edges.n; ++e)
+        {
+            uint32_t const a = edges.rim[e].ends >> 16, b = edges.rim[e].ends & 0xffffu;
+            batch.edge( x[a], x[b], v[a], v[b], edges.sum[e], edges.rim[e] );
+        }
+        batch.end();
+        rep.faces += closed.size() + opened.size();
+        rep.open += opened.size();
+        rep.edges += edges.n;
+    }
+
+    // The block's faces: those with a tetrahedron of the same orientation on their other side, and the others: a fold's, and those on the
+    // block's own boundary, whose other side is the tetrahedron 'n' with all numbers 0
+    void pairUp(size_t const n)
+    {
+        // a face's place in the table, by its vertices (48 bits); there the numbers of the one or two that have them, exclusive-or-ed: then
+        // each finds the other without a question that no processor can guess. A number: 4 times the tetrahedron, from 1, + the vertex opposite
+        uint32_t const fMask = cleared( faceAt, std::max( 32 * verts.size(), 6 * n ) );
+        if ( slotOf.size() < 4 * n ) slotOf.resize( 4 * n );
         for (size_t i = 0; i < n; ++i)
             for (int f = 0; f < 4; ++f)
             {
                 uint16_t const *const l = &local[4 * i];
-                uint32_t a = l[FACE[f][0]], b = l[FACE[f][1]], c = l[FACE[f][2]];
-                if ( a > b ) std::swap( a, b );
-                if ( b > c ) std::swap( b, c );
-                if ( a > b ) std::swap( a, b );
-                uint32_t h = uint32_t( ( ( uint64_t( a ) << 32 | uint64_t( b ) << 16 | c ) * 0x9E3779B97F4A7C15ull ) >> 40 ) & fMask;
-                for (;; h = ( h + 1 ) & fMask)
-                {
-                    if ( table[h].stamp != tick )
-                    {
-                        table[h] = Slot{ tick, uint32_t( order.size() ) };
-                        order.push_back( uint32_t( i << 2 ) | uint32_t( f ) );
-                        break;
-                    }
-                    uint32_t const e = order[table[h].value];
-                    if ( e == DONE ) continue;
-                    uint16_t const *const m = &local[4 * size_t( e >> 2 )];
-                    int const *const g = FACE[e & 3u];
-                    uint32_t const u0 = m[g[0]], u1 = m[g[1]], u2 = m[g[2]];
-                    if ( u0 + u1 + u2 != a + b + c || std::min( u0, std::min( u1, u2 ) ) != a || std::max( u0, std::max( u1, u2 ) ) != c ) continue;
-                    order[table[h].value] = DONE;
-                    cut( e, &field[i], mesh->bits.empty() ? uint16_t( 0 ) : mesh->bits[t[i]] );
-                    break;
-                }
+                uint32_t const a = l[FACE[f][0]], b = l[FACE[f][1]], c = l[FACE[f][2]];
+                uint32_t const lo = lower( a, lower( b, c ) ), hi = higher( a, higher( b, c ) ), mid = a + b + c - lo - hi;
+                uint64_t const key = uint64_t( lo << 16 | hi ) << 32 | mid << 16;
+                uint32_t h = ( lo << 5 | ( ( hi << 16 | mid ) * 2654435769u >> 27 ) ) & fMask;
+                while ( __builtin_expect( faceAt[h] != 0 && ( faceAt[h] ^ key ) > 0xffffu, 0 ) ) h = ( h + 1 ) & fMask;
+                faceAt[h] = key | ( ( faceAt[h] & 0xffffu ) ^ ( ( i + 1 ) << 2 | size_t( f ) ) );
+                slotOf[4 * i + size_t( f )] = h;
             }
-        for (uint32_t const e : order)
-            if ( e != DONE ) cut( e, nullptr, 0 );
-        Weighted const none = {};
-        for (size_t e = 0; e < edges.size(); ++e)
-        {
-            Edge const &E = edges[e];
-            Weighted const &W = MOM ? weightedEdges[e] : none;
-            if ( E.open ) sweep.template edge<true>( x[E.from], x[E.to], v[E.from], v[E.to], E, W );
-            else sweep.template edge<false>( x[E.from], x[E.to], v[E.from], v[E.to], E, W );
-        }
-        rep.edges += edges.size();
-        if ( !mesh->bits.empty() )
-            for (size_t i = 0; i < n; ++i) insideCells( i, mesh->bits[t[i]] );
-        double const t2 = now();
-        rep.cutSec += t2 - t1;
-        flush<SS>( first );
-        if ( folds ) flushFolds();
-        rep.flushSec += now() - t2;
-        ++rep.blocks;
+        closed.resize( 2 * n + 1 );
+        opened.resize( 4 * n + 1 );
+        size_t nClosed = 0, nOpen = 0;
+        for (size_t i = 0; i < n; ++i)
+            for (int f = 0; f < 4; ++f)
+            {
+                uint32_t const at = slotOf[4 * i + size_t( f )], own = uint32_t( i + 1 ) << 2 | uint32_t( f );
+                uint32_t other = uint32_t( faceAt[at] & 0xffffu ) ^ own, beside = ( other >> 2 ) - 1u;   // (0: none)
+                if ( beside >= n || other == own || slotOf[4 * size_t( beside ) + ( other & 3u )] != at ) { other = 0; beside = uint32_t( n ); }   // (none, or more than two)
+                bool const once = other < own, open = turned[i] != turned[beside];
+                closed[nClosed] = opened[nOpen] = Pair{ own - 4u, beside };
+                nClosed += once && !open;
+                nOpen += once && open;
+            }
+        closed.resize( nClosed );
+        opened.resize( nOpen );
     }
-
     // The velocity the block's density-weighted sums are taken from (Block::base), and its vertices' mean square from it
     double ownVelocity()
     {
@@ -524,7 +689,6 @@ struct Worker
     // The largest term that may go by the shared faces, in the mean mass of a cell times the block's mean square velocity (the second
     // moments; its root for the momentum): some 1e-12 of that is left of it in the cells around, by the arithmetic
     static constexpr double LARGE = 1e4;
-    template <int SS> static double typical(double const spread) { return ( SS & meshFaces::SUM_SECOND ) != 0 ? spread : std::sqrt( spread ); }
 
     // The tetrahedra's part in the sums weighted by the density: those that lie in one cell give it here, and so do those too thin
     // for the faces (LARGE: a halo core's tetrahedra, or one drawn out of it); the others by their faces
@@ -564,7 +728,7 @@ struct Worker
                     slope += s[0] * s[0] + s[1] * s[1] + s[2] * s[2];
                 }
                 slope += F.g[0] * F.g[0] + F.g[1] * F.g[1] + F.g[2] * F.g[2];
-                thin = !( std::fabs( F.r ) * ( SEC ? slope : std::sqrt( slope ) ) * reach[1] <= LARGE * grid.mean * typical<SS>( spread ) );
+                thin = !( std::fabs( F.r ) * ( SEC ? slope : std::sqrt( slope ) ) * reach[1] <= LARGE * grid.mean * ( SEC ? spread : std::sqrt( spread ) ) );
             }
             if ( in || thin )
             {
@@ -631,7 +795,7 @@ struct Worker
 
     // The cells wholly inside tetrahedron i hold no piece of its faces: their caustic bits (only a tetrahedron wider than a
     // cell's diagonal extent on every side can have any)
-    void insideCells(size_t const i, uint16_t const bits)
+    void insideCells(size_t const i, uint16_t const bits, double const o)
     {
         uint16_t const *const l = &local[4 * i];
         double const *p[4];
@@ -644,7 +808,6 @@ struct Worker
             if ( hi[d] - lo[d] < 1.5 ) return;
         }
         // the four planes, n . x <= c inside; a cell lies inside when its farthest corner does
-        double const o = field[i].o;
         double N[4][3], C[4], reach[4];
         for (int f = 0; f < 4; ++f)
         {
@@ -697,7 +860,7 @@ struct Worker
             for (int j = 0; j < block.dim[1]; ++j)
             {
                 size_t const from = size_t( i ) * size_t( block.dim[1] ) + size_t( j );
-                int const k0 = block.foldLo[from], k1 = block.foldHi[from];
+                int const k0 = block.foldLo( from ), k1 = block.foldHi( from );
                 if ( k1 < k0 ) continue;
                 long const a = map[0][size_t( i )], b = map[1][size_t( j )];
                 if ( ( a | b ) >= 0 )
@@ -709,7 +872,9 @@ struct Worker
                     {
                         if ( map[2][size_t( k )] < 0 ) continue;
                         size_t const c = 9 * ( col * nz + size_t( map[2][size_t( k )] ) );
-                        for (size_t f = 0; f < 3; ++f)
+                        if ( target.openTrace[0].w )
+                            for (size_t f = 0; f < 3; ++f) target.openTrace[f].w[c / 9] += fixed( s[12 * size_t( k ) + 5 * f], target.openTrace[f].scale );
+                        else for (size_t f = 0; f < 3; ++f)
                             for (size_t m = 0; m < 3; ++m) target.openFaces[f].w[c + 3 * m + f] += fixed( s[12 * size_t( k ) + 4 * f + m], target.openFaces[f].scale );
                     }
                 }
@@ -790,6 +955,7 @@ struct Worker
         Target const T = target;
         long const *const mapZ = map[2].data();
         size_t const ny = size_t( grid.dims[1] ), nz = size_t( grid.dims[2] );
+        uint64_t seen = 0;                       // (every bit in the words that a sweep watches)
         // the planes x and y are the ones ABOVE the cell: the lower faces of the next column's cells
         auto const planes = [&](int const f, long const a, long const b, int const k0, int const k1, CellSums const *const s)
         {
@@ -805,17 +971,26 @@ struct Worker
                     for (int m = 0; m < 3; ++m) V.w[9 * c + size_t( 3 * f + m )] += fixed( s[k].face[f][m], V.scale );
                 if ( A.w ) A.w[3 * c + size_t( f )] += fixed( s[k].area[f], A.scale );
                 if constexpr ( ( SS & meshFaces::SUM_FLUX ) != 0 )
-                    if ( M.w ) M.w[3 * c + size_t( f )] += fixed( s[k].face[f][3], M.scale );
+                    if ( M.w )
+                    {
+                        int64_t const u = M.w[3 * c + size_t( f )] += fixed( s[k].face[f][3], M.scale );
+                        seen |= uint64_t( u < 0 ? -u : u );
+                    }
                 if constexpr ( ( SS & meshFaces::SUM_FACE_MOMENTUM ) != 0 ) faceWeighted( T, f, c, block.weighted[size_t( k )] );
             }
         };
         if ( ring.axis >= 0 )
-        {   // (a sweep's sums: the mass, the volume, the bits, the velocity)
-            uint64_t seen = 0;
+        {   // (a sweep's sums: the mass, the volume, the bits, the velocity, and over the cells' lower faces those of the gradient)
             uint64_t const bias = uint64_t( 1 ) << 40;   // (a sum of nothing but roundings may be a little below zero)
             block.flush<SS>( [&](int const i, int const j, int const k0, int const k1, CellSums const *const s, uint16_t const *const bits)
             {
                 long const a = map[0][size_t( i )], b = map[1][size_t( j )];
+                if constexpr ( ( SS & meshFaces::SUM_FACES ) != 0 )
+                {   // (the planes x and y above the cell, though the cell itself lies outside; at the box's end no face reaches them)
+                    if ( i + 1 < block.dim[0] ) planes( 0, map[0][size_t( i + 1 )], b, k0, k1, s );
+                    if ( j + 1 < block.dim[1] ) planes( 1, a, map[1][size_t( j + 1 )], k0, k1, s );
+                    planes( 2, a, b, k0, k1, s );
+                }
                 if ( ( a | b ) < 0 ) return;
                 size_t const col = size_t( a ) * ny + size_t( b ), at = col * nz;
                 ColumnLocks::Guard const guard( locks, col );
@@ -828,7 +1003,7 @@ struct Worker
                     seen |= ( uint64_t( m ) + bias ) | ( uint64_t( v ) + bias );
                     if ( T.bits ) T.bits[c] |= bits[k];
                     if constexpr ( ( SS & meshFaces::SUM_VELOCITY ) != 0 )
-                        for (int d = 0; d < 3; ++d)
+                        for (int d = 0; T.velocity.w && d < 3; ++d)
                         {
                             int64_t const u = T.velocity.w[3 * c + size_t( d )] += fixed( s[k].velocity[d], T.velocity.scale );
                             seen |= uint64_t( u < 0 ? -u : u );
@@ -867,7 +1042,7 @@ struct Worker
                             for (int m = 0; m < 6; ++m) T.second.w[6 * c + size_t( m )] += fixed( vv[m], T.second.scale );
                         }
                     }
-                    if ( T.covered && T.covered[c] == 0 && s[k].volume > 1e-9 ) T.covered[c] = 1;
+                    if ( T.covered && T.covered[c] == 0 && s[k].volume > 1e-8 ) T.covered[c] = 1;   // (more than offGrid()'s slivers)
                     if ( bits[k] )
                     {
                         if ( T.bits ) T.bits[c] |= bits[k];
@@ -901,7 +1076,10 @@ struct Worker
 
 // the block's side, in particle spacings: a mean block's box is some twelve cells across, and holds enough tetrahedra that few faces
 // are its boundary
-double blockSide(int const S, double const spacing) { return std::min( 8., std::max( S & meshFaces::SUM_FACES ? 4. : 6., 12. / spacing ) ); }
+double blockSide(int const S, double const spacing)
+{
+    return std::min( 8., std::max( S & meshFaces::SUM_FACES ? 4. : 6., 12. / spacing ) );
+}
 
 void addReport(Report &all, Report const &r)
 {
@@ -944,9 +1122,9 @@ void makeBlocks(Mesh const &mesh, double const side, int const threads, std::vec
     std::vector<size_t> at( start.begin(), start.end() - 1 );
     for (size_t t = 0; t < n; ++t) order[at[key[t]]++] = uint32_t( t );
 }
-} // namespace
 
-Report run(Mesh const &mesh, Grid const &grid, Target const &target, int const maxThreads, bool const grow, std::vector<uint32_t> &far)
+// The sums that a target takes
+int sumsOf(Target const &target)
 {
     int S = 0;
     if ( target.velocity.w ) S |= meshFaces::SUM_VELOCITY;
@@ -959,6 +1137,14 @@ Report run(Mesh const &mesh, Grid const &grid, Target const &target, int const m
         if ( target.faceDensity[0].w || target.faceMomentum[0].w ) S |= PLANES;   // (the momentum through a face has the mass flux in it)
         else if ( faces ) S |= FLUXES;
     }
+    else if ( target.openFaces[0].w || target.openTrace[0].w ) S = FLUXES | meshFaces::SUM_VELOCITY | meshFaces::SUM_OPEN;
+    return S;
+}
+} // namespace
+
+Report run(Mesh const &mesh, Grid const &grid, Target const &target, int const maxThreads, bool const grow, std::vector<uint32_t> &far)
+{
+    int const S = sumsOf( target );
     Report all;
     if ( mesh.tets() == 0 ) return all;
 
@@ -1076,16 +1262,17 @@ void halveTall(Mesh &mesh, int const axis, long const tall)
     }
 }
 
-void sweepBlocks(Mesh &mesh, Grid const &grid, int const axis, long const tall, std::vector<SweepBlock> &blocks)
+void sweepBlocks(Mesh &mesh, Grid const &grid, int const axis, long const tall, std::vector<SweepBlock> &blocks, bool const faces)
 {
+    int const S = faces ? meshFaces::SUM_FACES : 0;
     std::vector<uint32_t> order;
     std::vector<size_t> start;
-    makeBlocks( mesh, blockSide( 0, grid.spacing ), 1, order, start );
+    makeBlocks( mesh, blockSide( S, grid.spacing ), 1, order, start );
     blocks.clear();
     Splitter split;
     for (size_t b = 0; b + 1 < start.size(); ++b)
         if ( start[b+1] > start[b] )
-            split( mesh, 0, axis, tall, order.data() + start[b], start[b+1] - start[b],
+            split( mesh, S, axis, tall, order.data() + start[b], start[b+1] - start[b],
                    [&](uint32_t const *const t, size_t const n, long const (&first)[3], long const (&cells)[3])
             {
                 SweepBlock B;
@@ -1130,7 +1317,7 @@ StackDeposit::StackDeposit(Grid const &grid, Target const &target, int const axi
     I->target = target;
     for (int i = 0; i < threads; ++i)
     {
-        I->workers.emplace_back( new Worker( nullptr, I->grid, I->target, target.velocity.w ? meshFaces::SUM_VELOCITY : 0, I->locks ) );
+        I->workers.emplace_back( new Worker( nullptr, I->grid, I->target, sumsOf( target ), I->locks ) );
         Ring &r = I->workers.back()->ring;
         r.axis = axis; r.held = held; r.lo = lo; r.hi = hi;
     }

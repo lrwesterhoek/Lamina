@@ -8,11 +8,13 @@
 #include <cstdio>
 #include <filesystem>
 #include <iostream>
+#include <map>
 #include <sstream>
 
 #include "../field_table.h"
 #include "bricks.h"
 #include "explore_zoom.h"
+#include "preset_needs.h"
 #include "proc.h"
 #include "tess_cache.h"
 #include "tng_columns.h"
@@ -98,7 +100,7 @@ std::vector<DiskPlan::Need> DiskPlan::needs() const {
     std::vector<Need> out;
     std::vector<dev_t> devs;
     for (const auto& f : files) {
-        if (starts_with(f.step, "bricks") || f.step == "tessellation") continue;
+        if (starts_with(f.step, "bricks") || f.step == "tessellation" || explore::needs::has("all", f.step)) continue;
         const auto [dev, dir] = filesystem_of(fs::path(f.path).parent_path().generic_string());
         size_t k = 0;
         while (k < devs.size() && devs[k] != dev) ++k;
@@ -263,6 +265,27 @@ DiskPlan disk_plan(const std::vector<std::string>& run_cmd, const AfterSteps& af
                                                                   : after.tessellation_dir) + "/tessellation", bytes, false,
                                   "tessellation", "left out when short of disk"});
     }
+    // 'lamina explore tables', of a whole periodic box in 3D
+    const auto option = [&](const char* name) { return std::find(run_cmd.begin(), run_cmd.end(), name) != run_cmd.end(); };
+    if (const BinaryFile* like = den ? den : find(".den"); like && !after.tables.empty() && option("--periodic") && !option("--grid-window")) {
+        const int64_t n = std::llround(std::cbrt(double(like->cells)));
+        const std::string kept = cache_root();
+        const auto unit = std::find(run_cmd.begin(), run_cmd.end(), "--mpc-unit");
+        const double box = explore::header_value(run_cmd[1], "BoxSize").value_or(0) / (run_cmd.end() - unit > 1 ? std::max(1e-9, std::strtod((unit + 1)->c_str(), nullptr)) : 1.);
+        const double particles = explore::dark_particles(run_cmd[1]);
+        const std::map<std::string, std::pair<std::string, double>> made{
+            {"tree", {kept + "/tables/tree", 2 * explore::needs::kRowsBytes + explore::needs::cells_bytes(n)}},
+            {"skeleton", {kept + "/skeleton/skeleton", explore::needs::kSkeletonBytes}},
+            {"fold_class", {root + ".a_foldClass", ps ? explore::needs::class_bytes(n, 4) : 0}},
+            {"nexus_class", {root + ".a_nexusClass", double(like->bytes)}},
+            {explore::needs::kFates, {kept + "/tables/fates", explore::needs::kRowsBytes + explore::needs::cells_bytes(n)}}};
+        for (const std::string& t : n * n * n == like->cells ? after.tables : std::vector<std::string>{})
+            if (const auto& [path, bytes] = made.at(t); bytes > 0) {
+                const double memory = explore::needs::memory_bytes(t, n, box, particles, 2);       // (the fates: at least)
+                if (memory > physical_memory_bytes()) plan.files.push_back({path, 0, false, t, "needs " + gb::memory(memory) + " of memory", memory});
+                else plan.files.push_back({path, int64_t(bytes), false, t, "left out when short of disk"});
+            }
+    }
     return plan;
 }
 
@@ -288,9 +311,9 @@ int run_diskplan(int argc, char** argv) {
         "The files one pipeline step writes, before it runs: the program's own ('--list-outputs'), then what the drivers'\n"
         "after-steps make of them: the mean-field grids and their stage folder (lamina meanfield), the coarse copies\n"
         "(lamina coarse). Tab-separated: one 'DISK-PLAN  <bytes>  <step>  sure|maybe  <path>  <why>' line a file\n"
-        "(step: run, meanfield, meanfield-extra, meanfield-stage, coarse, bricks, bricks-extra, tessellation),\n"
+        "(step: run, meanfield, meanfield-extra, meanfield-stage, coarse, bricks, bricks-extra, tessellation or a table),\n"
         "then one 'DISK-PLAN-NEED  <bytes>  <run>  <meanfield>  <stage>  <coarse>  <folder>' line a file system, the\n"
-        "output folder's first (without the bricks and the tessellation: their steps skip them when the disk is short).\n\n"
+        "output folder's first (without the bricks, the tessellation and the tables: skipped when the disk is short).\n\n"
         "Options\n"
         "  --meanfield 0|1|WORDS  the default four mean-field grids of a PS-DTFE output, or those named (default 0)\n"
         "  --extra WORDS     the optional mean-field fields (MEAN_FIELD_EXTRA)\n"
@@ -300,6 +323,7 @@ int run_diskplan(int argc, char** argv) {
         "  --bricks 0|1|all  the fast-read copies (BRICK_GRIDS for a grid of 512 and up; default 0)\n"
         "  --tessellation 0|1 the tessellation kept for Explore (KEEP_TESSELLATION; default 0)\n"
         "  --tessellation-dir DIR  its folder (TESSELLATION_FOLDER; default: beside the data)\n"
+        "  --tables WORDS    the tables of Explore's presets (EXPLORE_TABLES)\n"
         "  --stage-dir DIR   the mean-field step's stage folder (default: the temporary folder)\n"
         "  --check           print 'DISK-PLAN-OK' and exit 0 when every file system has room, else the drivers'\n"
         "                    '  Error: ...' lines and exit 1; exit 3 when the program gives no plan\n";
@@ -344,6 +368,8 @@ int run_diskplan(int argc, char** argv) {
                 after.tessellation = value() == "1";
             } else if (a == "--tessellation-dir") {
                 after.tessellation_dir = value();
+            } else if (a == "--tables") {
+                after.tables = explore::needs::tables_of(value());
             } else if (a == "--stage-dir") {
                 after.stage_dir = value();
             } else if (a == "--check") {

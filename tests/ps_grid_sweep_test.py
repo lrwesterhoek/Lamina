@@ -3,12 +3,22 @@
   G1  the same files, density, velocity, streams, hidden streams, fold flag and fold classes; a cube, a slab, the
       vertices' masses or not
   G2  the same bytes with other threads and with the grids in memory; the same to rounding with few planes at a time
-  G3  when a run takes it by itself: from 8 cells a particle on, no other field, no partitions asked for, LAMINA_PS_SWEEP
-  G4  runs that it cannot make go in partitions: over the memory budget (which it says), particles that fill no periodic box
+  G3  when a run takes it by itself: any number of cells a particle, no other field, no partitions asked for, LAMINA_PS_SWEEP; and
+      what the log says where it does not
+  G4  runs that it cannot make go in partitions: over the memory budget (which it says), particles that fill no periodic box;
+      an earlier run's checkpoint and '--resume'
   G5  '--list-outputs' and '--auto-tune-report'
   G6  what the sweep has to leave to the partitions or do as they do: '--particle-fraction' where it gives up, before it starts and on
       its way, with '--interlace' and with the grids in memory; '--redshift-cone',
       '--ps-cell-streams', velocities of any size, the velocity alone, a velocity that is no number, the report of a run that does not fit
+  G8  the same for the gradient, divergence, shear and vorticity, with the averages of the streams' own and the mass flux
+  G9  the same for a part of the grid ('--grid-window'), with the particles in memory or on disk
+  G10 the same bytes where partitions are tessellated again at the box's end, and with the particles on disk, at once or in rounds;
+      with more threads than partitions;
+      the plan from a header alone: 625^3 particles on 1024^3 cells fit in 38.4 GB, two fields and six; where neither way fits
+  G11 a whole box whose planes all fit is made in one ring: no more faces cut than in partitions, no tessellation kept or made twice
+  G12 a small disk: a sweep given up on its way leaves it to the partitions' own particles; one that would not fit beside its output
+      files goes in partitions, which write these once the particles are gone
   G7  any other option with it: the same end and the same files as in partitions
 Usage: tests/ps_grid_sweep_test.py [--no-build] [--binary PS-DTFE]"""
 
@@ -57,20 +67,23 @@ def main():
         run([sys.executable, os.path.join(HERE, "generate_ps_test_data.py"), "--out", path, "--box", str(BOX), *map(str, options)], echo=None, quiet=True)
         return path
 
-    def program(snap, tag, *options, sweep=None, periodic=True, **env):
-        """The run's files by their endings (bytes), and what it printed."""
+    def program(snap, tag, *options, sweep=None, periodic=True, before=(), out=None, timeout=None, **env):
+        """The run's files by their endings (bytes), and what it printed. 'before': the command that starts it; 'out': its output folder there."""
         for file in os.listdir(TMP):
-            if file.startswith(tag + "."):
+            if file.startswith(tag + ".") and os.path.isfile(os.path.join(TMP, file)):
                 os.unlink(os.path.join(TMP, file))
         env = {**os.environ, "LAMINA_GPU": "0", **env}
         env.pop("LAMINA_PS_SWEEP", None)
         if sweep is not None:
             env["LAMINA_PS_SWEEP"] = str(sweep)
-        p = subprocess.run([ps, snap, os.path.join(TMP, tag), "--input-format", "105", "--mpc-unit", "1", "--exact", *(["--periodic"] if periodic else []),
-                            *map(str, options)], capture_output=True, text=True, env=env)
+        try:
+            p = subprocess.run([*before, os.path.abspath(ps), snap, os.path.join(out or TMP, tag), "--input-format", "105", "--mpc-unit", "1", "--exact",
+                                *(["--periodic"] if periodic else []), *map(str, options)], capture_output=True, text=True, env=env, timeout=timeout)
+        except subprocess.TimeoutExpired:
+            return {}, f"no end in {timeout} s"
         files = {}
         for file in sorted(os.listdir(TMP)):
-            if file.startswith(tag + "."):
+            if file.startswith(tag + ".") and os.path.isfile(os.path.join(TMP, file)):
                 with open(os.path.join(TMP, file), "rb") as f:
                     files[file[len(tag):]] = f.read()
         text = p.stdout + p.stderr
@@ -85,6 +98,9 @@ def main():
             return check(label, False, f"{SWEEP in said} {sorted(a)} {sorted(b)}")
         ok, told = True, []
         for end in a:
+            if end.endswith(".json"):
+                ok = ok and a[end] == b[end]
+                continue
             x, y = (np.frombuffer(f[end], np.float32).astype(float) for f in (a, b))
             if x.size != y.size:
                 return check(label, False, f"{end} has {x.size} numbers for {y.size}")
@@ -92,6 +108,9 @@ def main():
                 off, limit = np.abs(x / y - 1).max(), 1e-6
             elif end == ".a_vel":
                 off, limit = np.abs(x - y).max() / np.sqrt((y ** 2).mean()), 1e-5
+            elif end.startswith((".a_vel", ".a_massFlux")):
+                off, limit = np.abs(x - y).max() / np.sqrt((y ** 2).mean()), 1e-3        # (differences of the sums over two faces)
+                ok = ok and np.sqrt(((x - y) ** 2).mean() / (y ** 2).mean()) < (1e-4 if end.startswith(".a_velVort") else 1e-5)   # (a flow of waves has little vorticity)
             else:
                 off, limit = (x != y).sum(), 0        # hidden streams, the fold flag and class
             ok = ok and off <= limit
@@ -105,7 +124,9 @@ def main():
                          ("slab", ("--grid", 50, 32, 16, *both, "--ps-caustics")),
                          ("mass", ("--grid", 32, "--field", "density_a", "--ps-vertex-mass", "--ps-caustics"))):
         whole[tag] = program(waves, "g1", *options, sweep=1)
-        alike(f"G1 {' '.join(map(str, options))}", whole[tag], program(waves, "g1", *options, sweep=0))
+        parts = program(waves, "g1", *options, sweep=0)
+        alike(f"G1 {' '.join(map(str, options))}", whole[tag], parts)
+        alike("G1 ... 24 planes at a time", program(waves, "g1", *options, sweep=1, LAMINA_STACK_PLANES="24"), parts)
 
     slab = ("--grid", 50, 32, 16, *both, "--ps-caustics")
     for label, env in (("1 thread", {"OMP_NUM_THREADS": "1", "LAMINA_THREADS": "1"}), ("3 threads", {"OMP_NUM_THREADS": "3", "LAMINA_THREADS": "3"}),
@@ -116,19 +137,127 @@ def main():
     alike("G2 16 planes at a time", few, whole["slab"])
     check("G2 ... which it says", "16 of 50 x planes in memory" in few[1])
 
-    for grid, options, sweep, taken in ((40, both, None, True), (39, both, None, False), (39, both, 1, True), (40, both, 0, False), (40, (*both, "gradient_a"), None, False),
-                                        (40, (*both, "gradient_a"), 1, False), (40, (*both, "--partition", 2, 2, 2), None, False), (40, (*both, "--max-concurrent", 2), None, False),
-                                        (40, (*both, "--ps-elements", "lattice-linear"), None, False),
-                                        (40, (*both, "--grid-window", 0, 50, 0, 50, 0, 50), 1, False)):
-        files, said = program(waves if "--ps-elements" not in options else snapshot("lattice", "--n", 20, "--crossed-waves", "--jitter-frac", 0), "g3", "--grid", grid, *options, sweep=sweep)
+    # the gradients, from the sums over the cells' faces, with what a run writes beside them
+    six = (*both, "gradient_a", "divergence_a", "shear_a", "vorticity_a")
+    folds = ("--grid", 50, 32, 16, *six, "--ps-caustics", "--ps-vertex-mass")
+    for options in (folds, ("--grid", 40, *six), ("--grid", 20, 40, 25, *six, "--ps-no-stream-average"), ("--grid", 32, "--field", "density_a", "divergence_a"),
+                    ("--grid", 32, "--field", "divergence_a", "--ps-no-mass-flux"), ("--grid", 32, "--field", "shear_a", "vorticity_a", "--ps-no-diagnostics"),
+                    ("--grid", 10, "--field", "gradient_a")):
+        files, said = program(waves, "g8", *options, sweep=1)
+        parts = program(waves, "g8", *options, sweep=0)
+        alike(f"G8 {' '.join(map(str, options))}", (files, said), parts)
+        alike("G8 ... 32 planes at a time", program(waves, "g8", *options, sweep=1, LAMINA_STACK_PLANES="32"), parts)
+        if options is folds:
+            whole["folds"] = files, said
+    for label, env in (("1 thread", {"OMP_NUM_THREADS": "1", "LAMINA_THREADS": "1"}), ("3 threads", {"OMP_NUM_THREADS": "3", "LAMINA_THREADS": "3"}),
+                       ("the grids in memory", {"LAMINA_SWEEP_WRITE": "0"})):
+        files, said = program(waves, "g8", *folds, sweep=1, **env)
+        check(f"G8 the same bytes with {label}", SWEEP in said and files == whole["folds"][0])
+    within = ("sh", "-c", 'ulimit -v 8000000 2>/dev/null; exec "$@"', "sh")           # (a block that finds no room halves its tetrahedra for ever)
+    few = {n: program(waves, "g8", *folds, sweep=1, before=within, timeout=120, LAMINA_STACK_PLANES=str(n)) for n in (16, 17, 24)}
+    alike("G8 24 planes at a time", few[24], whole["folds"])
+    check("G8 ... the fewest with gradients, where 16 or 17 are asked for", all("24 of 50 x planes in memory" in said and files == few[24][0] for files, said in few.values()))
+
+    # part of the grid ('--ps-no-diagnostics': without its '.tetTouch', which only the partitions count)
+    for grid, window in ((40, (0, 50, 0, 50, 0, 50)), (32, (75, 125, 25, 100, 50, 150)), (64, (31, 32, 0, 100, 60, 61))):
+        options = ("--grid", grid, *six, "--ps-caustics", "--ps-no-diagnostics", "--grid-window", *window)
+        alike(f"G9 --grid {grid} --grid-window {' '.join(map(str, window))}", program(waves, "g9", *options), program(waves, "g9", *options, sweep=0))
+    # ... narrow along each axis, in a box that moves little: most partitions stay clear of it
+    calm = snapshot("calm", "--n", 48, "--crossed-waves", "--amplitude-factor", 0.4, "--jitter-frac", 0.05)
+    store = os.path.join(TMP, "store")
+    os.makedirs(store)
+    for window in ((0, 100, 60, 66, 0, 100), (0, 100, 0, 100, 60, 66), (60, 66, 0, 100, 0, 100), (0, 100, 88, 94, 20, 26)):
+        options = ("--grid", 32, "--field", "density_a", "--ps-no-diagnostics", "--grid-window", *window)
+        parts = program(calm, "g9", *options, sweep=0)
+        for label, more in (("in memory", ()), ("on disk", ("--particle-store", store))):
+            alike(f"G9 --grid-window {' '.join(map(str, window))}, the particles {label}",
+                  program(calm, "g9", *options, *more, LAMINA_STACK_PARTITIONS="6", LAMINA_PARTICLE_STORE_KEEP_GB="0"), parts)
+
+    # little memory: what the box's end needs of its beginning is tessellated again; the particles from the disk, a partition's at a time
+    options = ("--grid", 40, *both, "gradient_a", "--ps-caustics")
+    planes = {"LAMINA_STACK_PLANES": "40"}
+    tight = {**planes, "LAMINA_RAM_GB": "64", "LAMINA_MEM_BUDGET_GB": "0.01"}
+    first, said = program(waves, "g10", *options, sweep=1, **planes)
+    twice = lambda text: int(text.split(" partitions tessellated twice")[0].split()[-1]) if " partitions tessellated twice" in text else -1
+    check("G10 with room no partition is tessellated twice", SWEEP in said and twice(said) == 0 and ".a_velGrad" in first, f"{twice(said)}")
+    files, said = program(waves, "g10", *options, sweep=1, **tight)
+    check("G10 the same bytes with partitions tessellated twice", SWEEP in said and twice(said) > 0 and files == first, f"{twice(said)} of them")
+    for label, env in (("at once", planes), ("and tessellated twice", tight), ("in rounds, 1 thread", {**tight, "LAMINA_PARTICLE_STORE_GB": "0.0006", "OMP_NUM_THREADS": "1", "LAMINA_THREADS": "1"})):
+        files, said = program(waves, "g10", *options, "--particle-store", store, sweep=1, LAMINA_PARTICLE_STORE_KEEP_GB="0", **env)
+        rounds = " ".join(said.split()).count("particle copies of")
+        check(f"G10 the same bytes with the particles on disk, {label}", SWEEP in said and files == first and "particle store" in said and (twice(said) > 0) == (env is not planes)
+              and (rounds > 1) == ("rounds" in label) and not os.listdir(store), f"{twice(said)} tessellated twice, {rounds} rounds")
+    # ... with more threads than the 8 partitions: the box's end does not ask for one that is still in the making
+    many = {**planes, "OMP_NUM_THREADS": "12", "LAMINA_THREADS": "12"}
+    for label, more in (("in memory", ()), ("on disk", ("--particle-store", store))):
+        runs = [program(waves, "g10", *options, *more, sweep=1, LAMINA_PARTICLE_STORE_KEEP_GB="0", **many) for _ in range(4)]
+        check(f"G10 12 threads, the particles {label}: the same bytes, none tessellated twice", all(SWEEP in said and files == first and twice(said) == 0 for files, said in runs)
+              and not os.listdir(store), " ".join(str(twice(said)) for _, said in runs))
+    files, said = program(waves, "g10", *options, "--particle-store", store, LAMINA_PARTICLE_STORE_KEEP_GB="0")
+    check("G10 a run that names a store takes the sweep, with the bytes of the one in memory", SWEEP in said and "particle store" in said and ".a_den" in files
+          and files == program(waves, "g10", *options)[0])
+
+    header = os.path.join(TMP, "header.hdf5")           # the header of 625^3 particles, no data
+    with h5py.File(header, "w") as f:
+        h, n = f.create_group("Header").attrs, 625 ** 3
+        h["NumPart_ThisFile"] = h["NumPart_Total"] = np.array([0, n, 0, 0, 0, 0], np.int64)
+        h.update({"MassTable": np.array([0, 1., 0, 0, 0, 0]), "BoxSize": 500., "Redshift": 0., "Time": 1., "HubbleParam": .7, "Omega0": .3, "OmegaLambda": .7, "NumFilesPerSnapshot": 1})
+        g = f.create_group("PartType1")
+        for key in ("Coordinates", "Velocities", "InitialCoordinates"):
+            g.create_dataset(key, (n, 3), "f4", chunks=(1 << 20, 3))
+        g.create_dataset("ParticleIDs", (n,), "u8", chunks=(1 << 20,))
+    for fields in (both, six):
+        _, said = program(header, "g10", "--grid", 1024, *fields, "--ps-vertex-mass", "--auto-tune-report", "--auto-tune-plan", LAMINA_RAM_GB="64", LAMINA_MEM_BUDGET_GB="38.4",
+                          OMP_NUM_THREADS="6", LAMINA_THREADS="6")
+        told = [line for line in said.splitlines() if line.startswith("AUTO-TUNE-REPORT")]
+        check(f"G10 625^3 particles on 1024^3 cells in 38.4 GB, {len(fields) - 1} fields", len(told) == 1 and "planes_gb=" in told[0] and "over_budget=0" in told[0], str(told))
+    _, said = program(header, "g10", "--grid", 1024, *six, "--particle-store", "off", "--auto-tune-report", "--auto-tune-plan", LAMINA_RAM_GB="64", LAMINA_MEM_BUDGET_GB="24")
+    told = [line for line in said.splitlines() if line.startswith("AUTO-TUNE-REPORT")]
+    check("G10 over the budget both ways: the one that needs less, with a warning", len(told) == 1 and "planes_gb=" in told[0] and "over_budget=1" in told[0]
+          and "In partitions it would need" in " ".join(said.split()), str(told))
+
+
+    # the whole box in one ring
+    options = ("--grid", 64, *both, "gradient_a", "--ps-caustics")
+    cut = lambda text: int(text.split(" faces cut (")[0].split()[-1]) if " faces cut (" in text else 0
+    ring = program(calm, "g11", *options, LAMINA_CPU_PROFILE="1")
+    turn = program(calm, "g11", *options, LAMINA_CPU_PROFILE="1", LAMINA_STACK_PLANES="64")
+    parts = program(calm, "g11", *options, sweep=0)
+    alike("G11 every plane in one ring", ring, parts)
+    check("G11 ... the same bytes as with a ring that goes round", ring[0] == turn[0] and SWEEP in turn[1])
+    check("G11 ... blocks across the box's end are cut once, nothing is kept for it", 0 < cut(ring[1]) < 0.97 * cut(turn[1]) and "and 0 GB for what the box's end needs" in ring[1]
+          and "64 of 64 x planes in memory" in ring[1], f"{cut(ring[1])} faces, {cut(turn[1])} in a ring that goes round")
+
+    lattice = snapshot("lattice", "--n", 20, "--crossed-waves", "--jitter-frac", 0)
+    WHY = "not in one sweep of the box ("
+    os.makedirs(os.path.join(TMP, "cache"))
+    for grid, options, sweep, taken, why in ((40, both, None, True, ""), (16, both, None, True, ""), (16, both, 0, False, "LAMINA_PS_SWEEP=0"), (40, (*both, "gradient_a"), None, True, ""),
+                                             (40, (*both, "--scratch-dir", TMP), None, True, ""), (40, (*both, "dispersion_a"), None, False, "alone"),
+                                             (40, (*both, "gradient_a", "--per-tet-gradient"), None, False, "option"), (40, (*both, "--ps-flat-tets"), None, False, "--ps-flat-tets"),
+                                             (40, (*both, "--tessellation-cache", os.path.join(TMP, "cache")), None, False, "keeps no tessellation"),
+                                             (40, (*both, "--partition", 2, 2, 2), None, False, ""), (40, (*both, "--max-concurrent", 2), None, False, "--max-concurrent"),
+                                             (40, (*both, "--grid-window", 0, 50, 0, 50, 0, 50), None, False, "tetTouch"), (40, (*both, "--ps-elements", "lattice-linear"), None, False, "")):
+        files, said = program(lattice if "--ps-elements" in options else waves, "g3", "--grid", grid, *options, sweep=sweep)
+        told = said.split(WHY)[1].split("): in partitions")[0] if WHY in said else ""
         check(f"G3 {'one sweep' if taken else 'not the sweep'}: {grid}^3 {' '.join(map(str, options[1:]))}{'' if sweep is None else f', LAMINA_PS_SWEEP={sweep}'}",
-              ".a_den" in files and (SWEEP in said) == taken)
+              ".a_den" in files and (SWEEP in said) == taken and bool(told) == bool(why) and why in told, told)
 
     files, said = program(waves, "g4", "--grid", 40, *both, LAMINA_RAM_GB="64", LAMINA_MEM_BUDGET_GB="0.01")
     parts, _ = program(waves, "g4", "--grid", 40, *both, sweep=0, LAMINA_RAM_GB="64", LAMINA_MEM_BUDGET_GB="0.01")
     check("G4 over the memory budget: in partitions, as if never tried", "not in one sweep of the box (it would take" in said and SWEEP not in said and files == parts and ".a_den" in files)
     files, said = program(waves, "g4", "--grid", 40, *both, sweep=1, periodic=False)
     check("G4 not periodic: in partitions", SWEEP not in said and ".a_den" in files)
+
+    old = os.path.join(TMP, "g4.runlog.checkpoint")
+    for options, stays in (((), False), (("--resume",), True)):         # (an earlier run's, of the same outputs)
+        os.makedirs(old, exist_ok=True)
+        open(os.path.join(old, "checkpoint"), "w").close()
+        files, said = program(waves, "g4", "--grid", 40, *both, *options)
+        check(f"G4 a stopped run's checkpoint {'with --resume: not the sweep' if stays else 'goes with the new files of a sweep'}",
+              os.path.isdir(old) == stays and (SWEEP in said) != stays and (".a_den" in files) != stays)
+    shutil.rmtree(old)
+    files, said = program(waves, "g4", "--grid", 40, *both, "--resume")
+    check("G4 '--resume' after a stopped sweep says that it has no checkpoint", not files and "nothing to resume" in said and "one sweep" in " ".join(said.split()))
 
     _, plan = program(waves, "g5", "--grid", 40, *both, "--ps-caustics", "--list-outputs")
     listed = {line.split()[2] for line in plan.splitlines() if line.startswith("OUTPUT-PLAN ")}
@@ -163,6 +292,25 @@ def main():
         (files, said), (parts, _) = (program(hollow, "g6", "--grid", 32, "--field", "velocity_a", sweep=s, LAMINA_SWEEP_WRITE=write) for s in (1, 0))
         check(f"G6 ... the velocity alone, {'straight to files' if write == '1' else 'the grids in memory'}: the bytes of the partitions",
               "a tetrahedron whose circumsphere" in said and files == parts and ".a_vel" in files)
+    # a disk of its own for the particles (and the outputs): a small tmpfs in a namespace of the run's own, where the system gives one
+    disk = os.path.join(TMP, "disk")
+    os.makedirs(disk)
+    def small_disk(kilobytes):
+        return ("unshare", "-rm", "sh", "-c", f'mount -t tmpfs -o size={kilobytes}k none "$0" && {{ "$@"; code=$?; cp "$0"/g12.* "{TMP}" 2>/dev/null; exit $code; }}', disk)
+    if shutil.which("unshare") is None or subprocess.run([*small_disk(1000), "true"], capture_output=True).returncode:
+        print("   SKIP  G12 (no file system of its own here)")
+    else:
+        env = dict(LAMINA_PARTICLE_STORE_KEEP_GB="0", LAMINA_RAM_GB="64", LAMINA_MEM_BUDGET_GB="0.05")
+        options = ("--grid", 32, "--field", "density_a", "--particle-store", disk)
+        parts, _ = program(hollow, "g12", *options, sweep=0, before=small_disk(3500), **env)
+        for size in (1400, 2000, 3500):
+            files, said = program(hollow, "g12", *options, sweep=1, before=small_disk(size), **env)
+            check(f"G12 given up during the sweep, on a disk of {size} kB: the bytes of the partitions", "a tetrahedron whose circumsphere" in said and files == parts and ".a_den" in files)
+        filled, options = os.path.join(TMP, "h32.hdf5"), ("--grid", 48, *both, "--particle-store", disk)       # (2.5 MB of files)
+        parts, _ = program(filled, "g12", *options, sweep=0, before=small_disk(2900), out=disk, **env)
+        files, said = program(filled, "g12", *options, sweep=1, before=small_disk(2900), out=disk, **env)
+        check("G12 no room for the particles beside the output files: in partitions", "beside the output files" in said and files == parts and ".a_den" in files)
+
     cone = ("--redshift-cone", 0, 50, 0, 90, 0, 90, "--cone-origin", 0, 0, 0)
     (files, said), (parts, other) = (program(waves, "g6", "--grid", 40, *both, *cone, sweep=s) for s in (None, 0))
     check("G6 --redshift-cone is refused as ever", not files and not parts and "redshift cone" in said and "redshift cone" in other)
@@ -198,20 +346,20 @@ def main():
     np.random.default_rng(1).uniform(0, BOX, (50, 3)).tofile(points)
     swept = []
     for options in ("--box 0 50 0 100 0 100", "--face-gradient", "--interlace", "--ps-vertex-mass --mean-density 0.001", "--output-format 100", "--padding 10", "--per-tet-gradient", "--poisson 8",
-                    "--ps-alpha-shape 20", "--ps-caustics --ps-caustic-cusps", "--ps-flat-tets", "--ps-halo-release 100", "--ps-lagrangian-padding 30", "--ps-no-diagnostics",
+                    "--ps-alpha-shape 20", "--ps-caustics --ps-caustic-cusps", "--ps-flat-tets", "--ps-halo-release 100", "--ps-lagrangian-padding 30", "--ps-no-diagnostics", "--ps-no-diagnostics --grid-window 10 70 10 60 0 100",
                     "--ps-no-mass-flux", "--ps-no-stream-average", "--ps-tet-touch", "--region 0 0.5 0 0.5 0 0.5", "--scalar-dataset Masses", "--subsamples 20",
                     f"--sample-points {points}", f"--scratch-dir {TMP}", "--field density", "--field dispersion_a"):
         (a, said), (b, other) = (program(waves, "g7", "--grid", 40, *both, *options.split(), sweep=s) for s in (None, 0))
         ok, off = a.keys() == b.keys() and ("~~~ ERROR ~~~" in said) == ("~~~ ERROR ~~~" in other), 0.
         for end in a if ok else ():
-            if a[end] != b[end]:
+            if a[end] != b[end] and not end.endswith(".json"):
                 x, y = (np.frombuffer(f[end], np.float32).astype(float) for f in (a, b))
                 off = max(off, np.abs(x - y).max() / np.sqrt((y ** 2).mean()) if x.size == y.size else 1.)
         if SWEEP in said:
             swept.append(options)
         if not ok or off > 1e-5:
             check(f"G7 {options}", False, f"{off:.1e} {sorted(a.keys() ^ b.keys())}")
-    check("G7 with every other option the files of the run in partitions", 8 < len(swept) < 20, f"in one sweep still with {len(swept)}: {'; '.join(swept)}")
+    check("G7 with every other option the files of the run in partitions", 10 < len(swept) < 20, f"in one sweep still with {len(swept)}: {'; '.join(swept)}")
 
     print("RESULT: " + ("FAIL" if failed else "OK"))
     sys.exit(1 if failed else 0)

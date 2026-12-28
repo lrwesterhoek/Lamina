@@ -29,6 +29,7 @@
 
 #include <omp.h>
 
+#include "basin_cells.h"
 #include "cli.h"
 #include "grid_input.h"
 #include "h5util.h"
@@ -131,6 +132,8 @@ int run_void_tree(int argc, char** argv) {
     std::string path, out, csv, estimator;
     double smooth_mpc = 0, box_mpc = 0, least = 1., highest = 0, particles = -1;
     int threads = 0;
+    int64_t most_cells = 0;
+    bool copies = false, no_map = false;
     po::options_description opts(
         "lamina void-tree <output> -o <table.h5> [options]\n\n"
         "Which void lies inside which larger one, how dense the wall between them is, and which voids stand out. Every cell of "
@@ -153,6 +156,9 @@ int run_void_tree(int argc, char** argv) {
         ("particles", po::value(&particles), "the particles of the whole box, for the noise (default: from the snapshot's header; 0: no noise)")
         ("estimator", po::value(&estimator), "a snapshot folder's grids: ps or dtfe (default: PS-DTFE when present)")
         ("box-mpc", po::value(&box_mpc), "the box side in Mpc, when the output does not say it")
+        ("cells", po::value(&most_cells), "also the basins and the smoothed contrast, on a grid of at most this many cells a side")
+        ("copies", po::bool_switch(&copies), "read the density off its coarse copy where that is enough (the numbers change by their rounding)")
+        ("no-map", po::bool_switch(&no_map), "leave out the slab for the map (a table for Explore)")
         ("threads", po::value(&threads), "threads (default: all cores)");
     po::options_description hidden;
     hidden.add_options()("path", po::value(&path));
@@ -169,6 +175,7 @@ int run_void_tree(int argc, char** argv) {
     if (out.empty() || path.empty()) return say("lamina void-tree: give an output and -o <table.h5> ('lamina void-tree --help')"), 2;
     if (vm.count("smooth-mpc") && !(smooth_mpc > 0)) return say("lamina void-tree: --smooth-mpc must be positive"), 2;
     if (vm.count("max-wall") && !(highest > 0)) return say("lamina void-tree: --max-wall must be positive"), 2;
+    if (vm.count("cells") && most_cells < 8) return say("lamina void-tree: --cells must be 8 or more"), 2;
     if (!(least >= 1)) return say("lamina void-tree: --min-ratio must be 1 or more"), 2;
     if (vm.count("particles") && !(particles >= 0)) return say("lamina void-tree: --particles must be 0 or more"), 2;
     if (threads > 0) omp_set_num_threads(threads);
@@ -190,7 +197,7 @@ int run_void_tree(int argc, char** argv) {
 
         // the density on blocks of cells that keep at least 8 of them (else the grid's own cells) in a smoothing length
         const int k = blocks_in(in, sigma);
-        const Grid<float> rho = read_density(in, k);
+        const Grid<float> rho = read_density(in, k, copies);
         Frame fr = in.frame;
         fr.n = rho.n0, fr.cell_mpc *= k;
         auto smoothed = [&](double length) {
@@ -256,7 +263,7 @@ int run_void_tree(int argc, char** argv) {
         // a row per basin. Those whose wall is no denser than 'highest' lie inside their parent: their cells and matter count
         // as part of it too
         std::vector<double> at, wall_at, delta, wall, ratio, volume, mass = matter, radius, volume_all, mass_all = matter, radius_all;
-        std::vector<int64_t> parent, across, level(size_t(nb), 0), inside(size_t(nb), 0), neighbours;
+        std::vector<int64_t> parent, across, beside, level(size_t(nb), 0), inside(size_t(nb), 0), neighbours;
         for (size_t v = 0; v < size_t(nb); v++) {
             const bool top = t.parent[v] < 0;
             for (double x : place(b.cell[v])) at.push_back(x);
@@ -266,7 +273,7 @@ int run_void_tree(int argc, char** argv) {
             ratio.push_back(top ? kInf : std::max(1., (1. + wall.back()) / std::max(1. + delta.back(), 1e-6)));
             volume.push_back(double(b.cells[v]) * cell_vol);
             parent.push_back(!top && 1. + wall.back() < highest ? int64_t(t.parent[v]) : -1);
-            across.push_back(t.across[v]), neighbours.push_back(t.neighbours[v]);
+            across.push_back(t.across[v]), beside.push_back(t.beside[v]), neighbours.push_back(t.neighbours[v]);
         }
         volume_all = volume;
         for (int32_t v : t.order)
@@ -358,6 +365,7 @@ int run_void_tree(int argc, char** argv) {
         tw.f64("wall", wall);                   // the smoothed contrast at its lowest pass to a deeper void (NaN: it is the deepest)
         tw.f64("wall_pos_mpc", wall_at, xyz);
         tw.i64("across", across);               // the basin on the wall's other side
+        tw.i64("beside", beside);               // the basin on its own side: itself, or one inside it
         tw.f64("ratio", ratio);                 // the wall's density over the centre's (the deepest: infinite)
         tw.i64("level", level);                 // 0: inside no other
         tw.i64("inside", inside);               // the voids inside it
@@ -386,7 +394,7 @@ int run_void_tree(int argc, char** argv) {
 
         // the slab across the first axis through the centre of the void with the most voids inside, two smoothing lengths deep,
         // and the basins in its middle plane
-        {
+        if (!no_map) {
             const size_t v = size_t(std::max_element(inside.begin(), inside.end()) - inside.begin());
             const int64_t mid = b.cell[v] / (n * n);
             const double depth = std::min(2. * sigma, box), x0 = (double(mid) + 0.5) * cell;   // (from the box's edge)
@@ -400,6 +408,7 @@ int run_void_tree(int argc, char** argv) {
             for (int64_t c = 0; c < n * n; c++) plane[size_t(c)] = b.label[size_t(mid * n * n + c)];
             tw.i64("map_basin", clean_region_map(std::move(plane), n, disc_cells(sigma, box, n)), {hsize_t(n), hsize_t(n)});
         }
+        if (most_cells) write_cells(tw, b, most_cells);
         tw.close();
         if (!csv.empty()) {
             std::ostringstream f;

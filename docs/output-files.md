@@ -134,8 +134,14 @@ one they were made with.
   the same bytes as bricks of 32³ cells, so that a plane across any axis is a few short reads. It takes as much disk as
   the grids it copies; `--keep-free-gb` leaves room.
 
-The drivers make them after a run of 512³ or more, the coarse copies for PS-DTFE only. A copy counts only while its grid
-is unchanged.
+DTFE and PS-DTFE make the same files while they make the grids, from the planes in memory: `--coarse-copies 512 256` and
+`--fast-read-copies main` (the density and the velocity) or `all`. No grid is read again for them. They take their memory
+from the run's budget; with little of it, planes are read back at the end. `--keep-free-gb` leaves the fast-read copies out
+where they would leave less of the disk free. If the disk fills up while the run writes, the copies are deleted and the
+grids get their room. Only whole 3D grids with as many cells along each axis have copies.
+
+The drivers ask for them for a run of 512³ or more, the coarse copies for PS-DTFE only, and make what is missing after it.
+A copy counts only while its grid is unchanged.
 
 ## The manifest
 
@@ -159,8 +165,10 @@ axis is nb² reads of one brick each. The `bricks/` folder can be deleted.
 
 A step that finds its section no longer matching the files makes its part again and rewrites only that section; the
 file is written whole under a folder lock, so steps running side by side keep each other's sections.
-`./lamina manifest <output root>` prints it. Older outputs have `<output root>.meanfield.json` and
-`coarse<L>/<prefix>.coarse.json` instead: these are still read, and removed when the step writes its section.
+`./lamina manifest <output root>` prints it. A run that made the copies itself leaves the record of each folder beside them,
+`coarse<L>/<prefix>.coarse.json` and `bricks/<prefix>.bricks.json`. It counts over the manifest's, and `lamina coarse` and
+`lamina bricks` move it there. Older outputs have `<output root>.meanfield.json` and the coarse copies' file: these are
+still read, and removed when the step writes its section.
 
 ## The void catalogue
 
@@ -182,6 +190,28 @@ largest voids (TNG300-3 at z = 0, 5.9 Mpc: 400 distinct voids, 573 without that 
 `<output root>.voids.h5`, and neither gate's file is read for the other. Explore draws both smoothings, and the figure
 scripts take their voids from it (the void statistics through the `lamina` tables, the shape and field scripts through
 `dtfelib.lamina.voids_of`).
+
+`--sparse` is for a grid of halos, galaxies or other sparse samples (`_sparse` in the name). Two rules change; without it the
+list is as it was.
+
+- `distinct`: from the deepest void on, a void with its centre in the sphere of a deeper one that is kept is not distinct. That
+  sphere has the smaller of `r_v_cells` and the fitted ellipsoid's radius. Few tracers leave regions that are almost empty and flat
+  at the bottom, where the ellipsoid can reach over 10 smoothing lengths and take dozens of other voids. With `--sparse` the sphere
+  reaches at most to where the void's shell-mean contrast has risen to half the depth (`r_half_cells`). Either way a void without
+  an R_v, whose shell mean stays below the mean density as far as it is measured, has its sphere but is not distinct itself.
+- The minima: each is the least of a box of a whole, odd number of cells, about 1.1 smoothing lengths wide. That box steps with the
+  cell size: at 3.63 cells of smoothing (a box of 3) there are 7% more minima of dark matter and 11% more of halos than at 3.64 (a
+  box of 5). With `--sparse` it is the least within half a smoothing length each way, at least a cell, with the field linear between
+  the cells: from 2 cells of smoothing on the number no longer depends on the cells, and at 10 cells it is the box of 11. The
+  other fields' extrema keep the box.
+
+`--sparse` keeps voids apart that a wall separates: in samples of halos the default takes 1 in 6 of the voids it leaves out across a
+wall of over 20% of their depth, `--sparse` hardly any. The price is more pairs with almost no wall between them (21% of the
+distinct voids against 15%). In dark matter most of the voids it adds are such pairs. When `./lamina voids` builds a list without it and
+at least 5 voids, and 5% of the number of distinct ones, lie past the half-depth radius of the void that takes them, it says so.
+The tables made from such a list have `rules` = `sparse`; the list itself has the attributes `window_rule` (`sigma`) and
+`distinct_rule` (`measured`). `--footprint` and `--python` do not go with it, and `lamina fields`, `fieldstats`, `fate` and `track`, which go
+by the simulation's own density and particles, do not take it.
 
 A file with `_light` at the end of its name has the voids without the raw-density radii (`raw08...` are NaN) and without
 the `extrema/`: `lamina convergence` builds it for the block-averaged grids and `lamina shapes --light-catalogue`
@@ -272,6 +302,30 @@ snapshot's own run; under 0.5 nothing is written.
 
 The app keeps these files in `$LAMINA_CACHE_DIR/skeleton` (else `~/Library/Caches/lamina/skeleton`, on Linux
 `~/.cache/lamina/skeleton`), a new one when the snapshot, the initial conditions or the smoothing change.
+
+## Tables for Explore's presets
+
+The presets of Explore and the 3D view read these besides the grids. The Grids tab makes them after the grids of each
+snapshot (*More* > *For Explore's presets*, or the preset *Voids and folds*), the drivers with
+[`EXPLORE_TABLES`](tng.md#knobs), and `./lamina explore tables <output root>...` for grids that are there.
+Without them the app makes the void tables and the skeleton itself when a preset first asks for them.
+
+| Word | On the tab | Holds |
+| --- | --- | --- |
+| `tree` | *Void tree* | [`lamina void-tree`](tng.md#voids-inside-voids-lamina-void-tree) at the void catalogue's smoothing (10 cells of a 512³ grid of the box), and at half of it with the voids' cells |
+| `skeleton` | *Caustic skeleton* | the surfaces above, at about 3 Mpc √(box / 110 Mpc) |
+| `fold_class` | *Fold class* | `.a_foldClass`, beside the grids; PS-DTFE only |
+| `nexus_class` | *NEXUS+ class* | `.a_nexusClass`, beside the grids |
+| `fates` | *Void fates* | [`lamina basins`](tng.md#which-voids-survive-lamina-basins) of the snapshot in all others of the run with the same output prefix, at about 3 Mpc √(box / 110 Mpc), once the last snapshot is done |
+
+The class grids are as large as the density. The rest is in the cache folder, up to 20 GB in `tables` and 4 GB in
+`skeleton`; the least recently used go first. A name holds a hash of the paths, sizes and dates of the files it was made
+from: new grids and a run in another folder get new tables, and after one more snapshot so do the fates of the others.
+`--plan` prints where each is and what is still to make.
+
+A run leaves out what needs the whole periodic box in 3D where it has none, what is short of memory or disk, and the
+fates of a single snapshot; it says so in the log. A table that fails does not stop the run. The fold class holds the
+positions of all particles in memory. Every table of the fates goes through all snapshots, so N snapshots take N² passes.
 
 ## Box sets
 

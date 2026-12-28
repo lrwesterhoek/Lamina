@@ -21,7 +21,7 @@ from pathlib import Path
 import numpy as np
 
 from _app_golden import AppGolden, outline, plain_env
-from _harness import REPO, Skip, check, setup, summary
+from _harness import REPO, Skip, check, setup, slow_reads, summary
 
 TMP = Path(setup("lamina_explore_tab_", paths=("python", "tests/reference/gui", "tests"), mpl_agg=True))
 LAMINA = Path(os.environ.get("LAMINA_BIN") or REPO / "lamina")
@@ -514,6 +514,28 @@ def t_slab_range():
     return f"density {span[0][0]:.3g} .. {span[0][1]:.3g} on every slab of 3 cells"
 
 
+def t_colours_first():
+    """A map whose whole-cube range takes long to read off the disk is drawn at once in the plane's own colours, which
+    the title says, and again in the cube's range once it is found: the same plane and range as without that first
+    picture; with the range known (the next slice) there is none."""
+    def run(cache, **env):
+        shutil.rmtree(TMP / cache, ignore_errors=True)
+        d = steps({"tab": 5}, {"set": {"field": "density", "axis": 0, "index": 3}, "dump": True},
+                  {"scroll": {"widget": "axis", "to": [1], "every": 50}}, {"dump": True},
+                  {"scroll": {"widget": "index", "to": [4], "every": 50}}, {"dump": True},
+                  env={"LAMINA_CACHE_DIR": str(TMP / cache), "LAMINA_NO_KEPT_RANGES": "1", "LAMINA_NO_QUIET_WORK": "1",
+                       "LAMINA_NO_MMAP": "1", "LAMINA_NO_PRELOAD": "1", **env})
+        return [e["scroll"] for e in d if "scroll" in e], [e["map"] for e in d if "map" in e]
+    (axis, index), maps = run("colours_first", LAMINA_PROVISIONAL_BYTES="0")
+    (_, _), plain = run("colours_plain", LAMINA_NO_PROVISIONAL="1")
+    now = ["colours: provisional" in e["title"] for e in axis]
+    assert not now[-1] and not any("provisional" in e["title"] for e in index), (axis, index)
+    for m, p in zip(maps, plain, strict=True):
+        np.testing.assert_array_equal(plane_of(m), plane_of(p))
+        assert (m["lo"], m["hi"], m["cube_range"]) == (p["lo"], p["hi"], True), (m["lo"], m["hi"], p["lo"], p["hi"])
+    return f"{sum(now)} of {len(now)} pictures in colours for now"
+
+
 def t_compare():
     k = 4
     d = steps({"tab": 5}, {"set": {"compare": COARSE}, "dump": True}, {"set": {"compare_mode": "ratio"}, "dump": True},
@@ -650,10 +672,10 @@ def t_files_changed():
     b = grid(new / "ps_output.a_den", 24, rng=rng).copy()
     shutil.copy(f"{root}.gui.json", d / "ps_output.gui.json")
     x = steps({"tab": 5}, {"select": str(d / "ps_output")}, {"set": {"index": 5}}, {"copy": [[str(new / "ps_output.a_den"), str(d / "ps_output.a_den")]]},
-              {"set": {"index": 9}, "dump": True}, {"refresh": True}, {"set": {"index": 9}, "dump": True}, dirs=(d,))
+              {"set": {"index": 15}, "dump": True}, {"refresh": True}, {"set": {"index": 15}, "dump": True}, dirs=(d,))      # (not one made ahead)
     between, after = (e for e in x if "outputs" in e)
     assert between["map"] is None and "a_den was made again" in between["status_bar"], between["status_bar"]
-    np.testing.assert_array_equal(plane_of(after["map"]), b[9].astype(float).ravel())
+    np.testing.assert_array_equal(plane_of(after["map"]), b[15].astype(float).ravel())
     return f"density range {look(old)[0]:.2f} .. {look(old)[1]:.2f}, then {look(now)[0]:.2f} .. {look(now)[1]:.2f}"
 
 
@@ -680,7 +702,7 @@ def t_class_fields():
         assert (m["thickness"], m["smooth_mpc"], m["smooth3d"]) == (1, 0, False) and "contours" not in m, (m["thickness"], m["smooth_mpc"])
         assert {"thickness", "smooth", "smooth3d"} <= set(e["greyed"]), e["greyed"]
     span = {p["field"]: (p["lo"], p["hi"]) for p in figure["grid"]["panels"] if p}
-    assert span["fold_class"] == span["nexus_class"] == (0, 3), span               # (the figure grid beside a smoothed density)
+    assert span["fold_class"] == span["nexus_class"] == (-0.5, 3.5), span               # (the figure grid beside a smoothed density)
     can = [(x["contours_enabled"], x["thickness_enabled"], "smooth" not in x["greyed"]) for x in (alone, beside)]
     assert can == [(False,) * 3, (True,) * 3], can                                 # (what a panel beside it takes)
     assert [p["thickness"] for p in beside["grid"]["panels"]] == [1, 3] and beside["grid"]["contour_layers"] > 0, beside["grid"]["panels"]
@@ -1470,6 +1492,63 @@ def t_overlay_ahead():
     assert not a["critical"]["note"] and "no luck" in b["critical"]["note"], (a["critical"]["note"], b["critical"]["note"])
 
 
+def logged_searches(name, first="exec"):
+    """A folder with a lamina that writes each of its searches ('ahead' or 'asked', then its words) to a log: (its environment,
+    the log)."""
+    if sys.platform == "win32":
+        raise Skip("a shell script stands in for lamina")
+    repo, log = TMP / name, TMP / f"{name}.log"
+    repo.mkdir(exist_ok=True)
+    for f in REPO.iterdir():
+        if f.name != "lamina" and not (repo / f.name).exists():
+            (repo / f.name).symlink_to(f)
+    log.write_text("")
+    (repo / "lamina").write_text(f"#!/bin/sh\ncase $1 in voids|critical) echo ${{LAMINA_BACKGROUND:+ahead}} \"$@\" >> '{log}';; "
+                                 f"esac\n{first} '{LAMINA}' \"$@\"\n")
+    (repo / "lamina").chmod(0o755)
+    return {"LAMINA_REPO": str(repo), "LAMINA_FREE_GB": "16", "LAMINA_CACHE_DIR": str(TMP / f"{name} cache")}, log
+
+
+def t_next_searches():
+    """Critical points ticked: those of the smoothing one step on are found ahead, so that step starts no search and shows
+    the points that a search of its own finds; a value typed over at once starts at most one more."""
+    root = void_run()
+    env, log = logged_searches("next searches")
+    os.environ.pop("LAMINA_NO_OVERLAYS_AHEAD", None)
+    st = [{"tab": 5}, {"select": str(root)}, {"set": {"smooth": 2.0, "crit": True}}, {"set": {"smooth": 2.25}, "dump": True}]
+    d = steps(*st, {"sleep": 9000}, {"set": {"smooth": 2.5}, "dump": True}, dirs=(CUSTOM, root.parent), env=env)
+    before, after = [x["critical"] for x in d if "outputs" in x]
+    searches = lambda: [x.split() for x in log.read_text().splitlines() if "--status" not in x]
+    said = searches()
+    ahead = [x for x in said if x[0] == "ahead"]
+    at = lambda x: float(x[x.index("--smooth-mpc") + 1]) if "--smooth-mpc" in x else 0.0
+    assert [at(x) for x in said if x[0] == "critical"][-1] == 2.25 and 2.5 in [at(x) for x in ahead], said
+    assert not [x for x in said if x[0] == "critical" and at(x) == 2.5], said
+    alone = steps(*st[:2], {"set": {"smooth": 2.5, "crit": True}, "dump": True}, dirs=(CUSTOM, root.parent),
+                  env={**env, "LAMINA_CACHE_DIR": str(TMP / "next alone"), "LAMINA_NO_OVERLAYS_AHEAD": "1"})
+    alone = [x["critical"] for x in alone if "outputs" in x][0]
+    assert after["points"] and after == alone and after != before, (len(after["points"]), len(alone["points"]))
+    log.write_text("")
+    d = steps(*st[:2], *({"set": {"void_sigma": 3 + 0.5 * k, "voids": True}, "no_wait": True} for k in range(6)),
+              {"set": {"void_sigma": 6.0}, "dump": True}, dirs=(CUSTOM, root.parent), env={**env, "LAMINA_NO_OVERLAYS_AHEAD": "1"})
+    v = [x["voids"] for x in d if "outputs" in x][0]
+    said = searches()
+    assert v["rows"] and at(said[-1]) == 6.0 and len(said) <= 2, (said, v["note"])
+    # voids ticked: once their smoothing is stepped, the next one that way is found ahead; after a value typed none is
+    log.write_text("")
+    start = (*st[:2], {"set": {"void_sigma": 3.4, "voids": True}}, {"sleep": 6000}, {"step": {"void_sigma": 1}})
+    d = steps(*start, {"sleep": 9000}, {"step": {"void_sigma": 1}}, {"sleep": 1500}, {"set": {}, "dump": True}, dirs=(CUSTOM, root.parent), env=env)
+    v, dump = [x["voids"] for x in d if "outputs" in x][0], searches()
+    found = [(x[0], at(x)) for x in dump if "voids" in x[:2]]                   # ("ahead", or "voids": asked for)
+    assert [k for k, _ in found[:3]] == ["voids", "voids", "ahead"], found
+    assert np.allclose([q for _, q in found[:3]], 3.4 + 50 / 32 * np.arange(3), rtol=0, atol=1.1e-3), found      # (three decimals)
+    assert ("voids", found[2][1]) not in found and v["rows"], (found, v["note"])
+    alone = steps(*st[:2], {"set": {"void_sigma": found[2][1], "voids": True}, "dump": True}, dirs=(CUSTOM, root.parent),
+                  env={**env, "LAMINA_CACHE_DIR": str(TMP / "voids alone"), "LAMINA_NO_OVERLAYS_AHEAD": "1"})
+    assert v == [x["voids"] for x in alone if "outputs" in x][0], v
+    return f"{len(after['points'])} points shown without a search; {len(said)} search(es) for 7 values"
+
+
 def flow_cpp(req):
     """lamina explore flow's lines for a request (the app must draw the same)."""
     p = subprocess.run([str(LAMINA), "explore", "flow", "--root", str(ROOT), "--dir", str(CUSTOM)],
@@ -1538,6 +1617,20 @@ def t_flow():
     assert pc == [(256, 256), (128, 128), (256, 256), (100, 256)], pc
     words.say("flow lines: the number of particle paths, after it", [f"{d[k]['flow']['count']}{d[k]['flow']['count_suffix']}" for k in range(10, 14)])
     return f"{len(f0['lines'])} streamlines, {len(f2['lines'])} path lines, {len(f4['lines'])} streaklines"
+
+
+def t_flow_next():
+    """Streamlines on: those of the next two slices the way stepped are made in the quiet, and every step shows the lines of
+    its own slice as they are made when nothing is made ahead or kept; new colours keep the lines."""
+    st = [{"tab": 5}, {"set": {"flow_mode": "stream", "index": 5}}, {"key": "Left", "dump": True}, {"quiet": 60000},
+          {"key": "Left", "dump": True}, {"key": "Left", "dump": True}, {"key": "Right", "dump": True},
+          {"set": {"flow_colour": "speed"}, "dump": True}, {"set": {"flow_mode": "path"}, "dump": True}]
+    got, want = steps(*st), steps(*st, env={"LAMINA_NO_QUIET_WORK": "1"})
+    made = {float(k.split("|")[-1]) * N / BOX - 0.5 for x in got for k in x.get("quiet_made", []) if k.startswith("flow:")}
+    assert {3, 2} <= {round(k, 6) for k in made} <= {4, 3, 2}, made
+    got, want = ([x["flow"] for x in y if "outputs" in x] for y in (got, want))
+    assert len(got) == len(want) == 6 and got == want and all(x["lines"] for x in got), [x["note"] for x in got]
+    assert got[0]["lines"] != got[1]["lines"] and got[1]["lines"] == got[3]["lines"] == got[4]["lines"], len(got[0]["lines"])
 
 
 def t_flow_future():
@@ -1864,6 +1957,58 @@ def t_grid():
     return f"panels {[p['index'] for p in g4['panels']]} at {pos:.2f} Mpc"
 
 
+def t_grid_first():
+    """The figure grid while its planes are read: a coarse copy stands in for a panel, marked so and without values, then all of them
+    are there, as without a copy; the next slice the way last stepped is made ahead in the quiet, and is the same picture."""
+    p = subprocess.run([str(LAMINA), "coarse", FINE, "--levels", str(N // 2)], capture_output=True, text=True)
+    assert p.returncode == 0, p.stderr[-1500:]
+    grid = [{"tab": 5}, {"set": {"field": "density", "axis": 0, "index": 3}}, {"set": {"grid_layout": "1x2"}}, {"press": "grid_fill_z", "dump": True}]
+    last = lambda d: [{k: x["grid"][k] for k in ("panels", "labels", "size", "bar", "state")} for x in d if "outputs" in x][-1]
+    try:
+        env = {"LAMINA_GUI_CUBE_GB": "0.00004", "LAMINA_CUBE_EAGER_BYTES": "10000", "LAMINA_SLOW_FULL_LOAD": "1000",
+               "LAMINA_PREVIEW_MIN_BYTES": "1", "LAMINA_PREVIEW_LEVELS": str(N // 2), "LAMINA_NO_PLANE_GATHER": "1"}
+        d = steps(*grid, {"scroll": {"widget": "axis", "to": [2], "every": 50}}, {"dump": True}, env=env)
+        seen = [x["scroll"] for x in d if "scroll" in x][0]
+        assert any("coarse" in e["panels"] for e in seen) and seen[-1]["panels"] == ["", ""], seen
+        plain = steps(*grid, {"set": {"axis": 2}, "dump": True})
+        assert last(d) == last(plain), (last(d), last(plain))
+        # a range fixed while a copy stands in is the figure's own; leaving the grid while it is drawn leaves nothing to wait for
+        own, fix = {"set": {"range_mode": "slice"}}, {"set": {"range_mode": "fixed"}}
+        d = steps(*grid, own, {"set": {"axis": 2}, "no_wait": True}, {"sleep": 400, "no_wait": True}, {**fix, "no_wait": True}, {"dump": True},
+                  env={**env, "LAMINA_NO_QUIET_WORK": "1"})
+        now, then = last(d), last(steps(*grid, own, {"set": {"axis": 2}}, fix, {"dump": True}))
+        now, then = ([[p["lo"], p["hi"]] for p in g["panels"]] for g in (now, then))
+        assert np.allclose(now, then, atol=1e-5), (now, then)            # (to the digits the boxes show)
+        # ... and so while a panel is still being read
+        slow = {"LAMINA_GUI_CUBE_GB": "0.00004", "LAMINA_CUBE_EAGER_BYTES": "1000", "LAMINA_NO_PRELOAD": "1", "LAMINA_NO_PLANE_GATHER": "1", "LAMINA_NO_MMAP": "1",
+                "LAMINA_NO_QUIET_WORK": "1", "LAMINA_NO_BRICKS": "1", **slow_reads(TMP, "snapdir_003/ps_output.a_den", N**3 * 4 / 2.5e6)}
+        at6 = {"set": {"axis": 2, "index": 6}}
+        d = steps(*grid, own, {**at6, "no_wait": True}, {"sleep": 900, "no_wait": True, "dump": True}, {**fix, "no_wait": True}, {"dump": True}, env=slow)
+        half = [x["grid"]["panels"] for x in d if "outputs" in x][-2]
+        now, then = last(d), last(steps(*grid, own, at6, fix, {"dump": True}))
+        now, then = ([[p["lo"], p["hi"]] for p in g["panels"]] for g in (now, then))
+        assert None in half and np.allclose(now, then, atol=1e-5), (half, now, then)
+        ranges = {"set": {"range_mode": "cube", "grid_range_panel": True, "contours": True}}
+        steps(*grid, ranges, *({"set": {"index": k}, "no_wait": True} for k in (4, 5)), {"sleep": 20, "no_wait": True}, {"set": {"view": "map"}}, {"dump": True})
+    finally:
+        shutil.rmtree(Path(FINE).parent / f"coarse{N // 2}", ignore_errors=True)
+    d = steps(*grid, {"set": {"index": 4}}, {"quiet": 60000}, {"set": {"index": 5}, "dump": True}, {"set": {"index": 4}}, {"quiet": 60000})
+    made = [[m for m in x["quiet_made"] if m.startswith("grid:")] for x in d if "quiet_made" in x]
+    assert made[0][:2] == ["grid:5", "grid:3"] and "grid:3" in made[1], made
+    assert last(d) == last(steps(*grid, {"set": {"index": 5}, "dump": True}, env={"LAMINA_NO_QUIET_WORK": "1"}))
+
+
+def t_for_now():
+    """A map drawn in its own colours because the smoothed cube was let go of is not kept so: seen again it is in the cube's range."""
+    look = [{"tab": 5}, {"set": {"smooth": 5.0, "smooth3d": True}}, {"set": {"index": 8}}]
+    other = {"set": {"contours": True}, "dump": True}, {"set": {"index": 9}}, {"set": {"index": 8}, "dump": True}
+    d = steps(*look, {"memory": "critical"}, {"set": {"clip": 5.0}, "dump": True}, *other, env={"LAMINA_NO_QUIET_WORK": "1", "LAMINA_NO_KEPT_RANGES": "1"})
+    lo_hi = lambda x: [x["map"]["lo"], x["map"]["hi"]]
+    got = [lo_hi(x) for x in d if "outputs" in x]
+    own = lo_hi([x for x in steps(*look, {"set": {"clip": 5.0}, "dump": True}) if "outputs" in x][0])
+    assert got[-1] == own, (got, own)
+
+
 def t_from_explore():
     """The Grids tab's From Explore: the shown map's axis, middle, thickness and window for a new hi-res slice; grey with the
     reason where Explore shows no single map of this simulation."""
@@ -2096,6 +2241,18 @@ def t_grid_nested():
     assert (len(mine["panels"]), len(zoomed["panels"]), mine["layout"], zoomed["nested_layout"]) == (4, 3, "2x2", "1x3"), (mine, zoomed)
     assert back["rows"] == mine["rows"] and [p["field"] for p in back["panels"]] == [p["field"] for p in mine["panels"]], back
     return f"tile {T}, gap {gap}; steps {want({1: rel})[1]}"
+
+
+def t_grid_nested_drag():
+    """A square drawn in the nested zoom while its picture is replaced under the mouse (contour lines come after the picture, a picture
+    after the one before it): the square ends where the mouse was let go."""
+    mouse = lambda *e: {"gesture": {"on": "map", "mouse": [list(x) for x in e]}, "no_wait": True}
+    start, end = mouse(("press", 200, 300), ("move", 230, 330)), mouse(("move", 300, 400), ("release", 300, 400))
+    first = [{"window": [1400, 900]}, {"tab": 5}, {"set": {"nested_layout": "1x2", "detail": 3}}, {"set": {"view": "nested"}}, {"sleep": 500}]
+    calm, busy = (steps(*first, start, *between, end, {"dump": True})[-1]["grid"] for between in
+                  ((), ({"set": {"contours": True}}, {"set": {"index": 5}}, {"set": {"index": 6}, "no_wait": True})))
+    assert calm["zoom_rel"]["1"] == busy["zoom_rel"]["1"], (calm["zoom_rel"], busy["zoom_rel"])
+    assert busy["panels"][1]["index"] == 6 and busy["traced"], busy
 
 
 def runs_of_three():
@@ -2354,6 +2511,31 @@ def t_grid_voids():
     return f"{g['panels'][0]['voids']} + {g['panels'][1]['voids']} outlines"
 
 
+def t_first_open():
+    """Explore opened in a new session: the output of last time as it was, in one map, found in its own folder before the
+    others are; then all are listed. One that is asked for meanwhile is shown in its place, in one map too."""
+    st = steps({"tab": 5}, {"set": {"field": "velocity", "axis": 1, "index": 5, "contours": True}},
+               {"set": {"component": "x", "cmap": "cividis"}}, {"set": {"compare": COARSE}}, {"state": True})[-1]["state"]
+    want = steps({"tab": 5}, {"restore": st, "dump": True}, {"state": True})
+    got = steps({"restore": st, "dump": True}, {"state": True})
+    assert got[0]["maps"] == 1 and got[0]["restored"] and want[0]["restored"], (got[0]["maps"], got[0]["output"])
+    assert got[1] == want[1], {k: (v, got[1]["state"].get(k)) for k, v in want[1]["state"].items() if v != got[1]["state"].get(k)}
+    for k in ("outputs", "output", "simulation_menu", "snapshot_menu", "output_menu", "compare", "map", "info", "title"):
+        assert got[0].get(k) == want[0].get(k), k
+    # a session of an older app, its nested zoom on: its rows are the nested zoom's, however the session is opened
+    old = dict(st, grid={**st["grid"], "nested": True}, grid_rows=[{"row": i, "root": o, "field": "density", "component": "value"} for i, o in enumerate((FINE, COARSE))])
+    a, b = (steps(*tab, {"restore": old, "dump": True})[-1]["grid"] for tab in ([{"tab": 5}], []))
+    assert a == b and not any("density" in r for r in a["rows"]), (a["rows"], b["rows"])
+    # the one remembered has gone: the settings for every output, on the output listed first
+    gone = dict(st, root=str(TMP / "gone"), compare=0)
+    a, b = steps({"tab": 5}, {"restore": gone, "dump": True})[-1], steps({"restore": gone, "dump": True})[-1]
+    assert b["maps"] == 1 and (b["output"], b["map"], b["outputs"]) == (a["output"], a["map"], a["outputs"]), (b["maps"], b["output"])
+    # Open in Explore before anything was listed: that output, at the field and the place of last time
+    c = steps({"restore": st, "no_wait": True}, {"explore": COARSE, "dump": True})[-1]
+    d = steps({"tab": 5}, {"restore": st}, {"explore": COARSE, "dump": True})[-1]
+    assert c["maps"] == 1 and c["output"] == COARSE and (c["map"], c["outputs"]) == (d["map"], d["outputs"]), (c["maps"], c["output"])
+
+
 def t_rescan_vanished():
     """A run trashed from outside while Explore shows it: after the Runs tab's rescan the output is no longer listed
     (explore.refresh_if_vanished), the map shows another one."""
@@ -2419,7 +2601,47 @@ def t_open_output():
     assert r["restored"] and r["output"] == fr and before["outputs"] == base + 2, (r, before["outputs"])
     assert after["outputs"] == base + 1 and after["output"] != fr, (after["outputs"], after["output"])
     assert e[-1]["state"]["opened"] == [cube], e[-1]["state"]["opened"]
+    # a folder and then a file before the folder's grids are all found: all of them listed, the file's on screen. Another output
+    # chosen meanwhile stays on screen
+    alone = TMP / "alone"
+    shutil.rmtree(alone, ignore_errors=True)
+    alone.mkdir()
+    for f in CUSTOM.glob("plane.*"):
+        shutil.copy(f, alone / f.name.replace("plane", "solo"))
+        shutil.copy(f, far / f.name.replace("plane", "far"))
+    said, now = steps({"tab": 5}, {"open": [str(far), str(alone / "solo.a_den")]}, {"dump": True})[-2:]
+    assert said["opened"] and now["output"] == str(alone / "solo") and now["outputs"] == base + 3, (said, now["outputs"])
+    said, now = steps({"tab": 5}, {"open": str(far), "meanwhile": COARSE}, {"dump": True})[-2:]
+    assert said["opened"] and now["output"] == COARSE and now["outputs"] == base + 2, (said, now["outputs"])
     return f"file, folder ({len(list(far.glob('cube.*')))} cube files), listed, remembered, dropped once gone"
+
+
+def t_copies_made_since():
+    """Fast-read copies made while Explore lists the output (Runs > Make missing files, or a run in another program): the next
+    z-slice is read off them, not off the grid (what is remembered of an output without copies holds as long as its record). The
+    same for a copy that comes back where its record stayed (its folder was elsewhere)."""
+    d, aside = TMP / "copies_since", TMP / "copies_aside"
+    for x in (d, aside):
+        shutil.rmtree(x, ignore_errors=True)
+        x.mkdir()
+    grid(d / "since.a_den", 40, rng=np.random.default_rng(3))
+    (d / "since.gui.json").write_text(json.dumps({"estimator": "ps", "box_mpc": [0, 20] * 3}))
+    pr = subprocess.run([str(REPO / "lamina"), "bricks", str(d / "since"), "--suffixes", "a_den"], capture_output=True, text=True, timeout=120)
+    assert pr.returncode == 0, pr.stderr[-800:]
+    record, copy = d / "since.manifest.json", d / "bricks" / "since.a_den"
+    copy.write_bytes(np.full(copy.stat().st_size // 4, 7, np.float32).tobytes())        # (what is read shows)
+    env = {"LAMINA_CUBE_EAGER_BYTES": "10000", "LAMINA_NO_PLANE_GATHER": "1", "LAMINA_NO_PRELOAD": "1", "LAMINA_GUI_CUBE_GB": "0.0001",
+           "LAMINA_NO_GRID_AHEAD": "1"}
+    a = np.fromfile(d / "since.a_den", np.float32).reshape(40, 40, 40)
+    for gone in ((copy, record), (copy,)):
+        moves = []
+        for f in gone:
+            shutil.move(f, aside / f.name)
+            moves.append([str(aside / f.name), str(f)])
+        before, after = [x for x in steps({"tab": 5}, {"select": str(d / "since")}, {"set": {"axis": 2, "index": 3}}, {"sleep": 2500}, {"dump": True},
+                                          {"copy": moves}, {"set": {"index": 36}}, {"dump": True}, dirs=(CUSTOM, d), env=env) if "outputs" in x]
+        np.testing.assert_allclose(plane_of(before["map"]), a[:, :, 3].ravel())
+        assert np.all(plane_of(after["map"]) == 7), f"the z-slice was not read off the copy made since ({len(gone)} files)"
 
 
 def t_full_load():
@@ -2570,6 +2792,73 @@ def t_grid_preview():
         shutil.rmtree(Path(FINE).parent / f"coarse{N // 2}", ignore_errors=True)
         Path(FINE + ".manifest.json").unlink(missing_ok=True)    # (its coarse record)
     return f"coarse {N // 2}³ preview at {first_ms} ms, the full plane at {full_ms} ms"
+
+
+def t_compare_preview():
+    """A comparison of two outputs on a slow disk: their coarse copies' difference first, in the difference's own colours and scale."""
+    other = str(Path(FINE).parents[1] / "snapdir_003" / "ps_output")
+    subprocess.run([str(LAMINA), "coarse", FINE, "--levels", str(N // 2)], capture_output=True, check=True)
+    subprocess.run([str(LAMINA), "coarse", other, "--levels", str(N // 2)], capture_output=True, check=True)
+    try:
+        env = {"LAMINA_GUI_CUBE_GB": "0.00004", "LAMINA_CUBE_EAGER_BYTES": "1000", "LAMINA_PREVIEW_MIN_BYTES": "1", "LAMINA_NO_PRELOAD": "1",
+               "LAMINA_PREVIEW_LEVELS": str(N // 2), "LAMINA_NO_PLANE_GATHER": "1", "LAMINA_NO_MMAP": "1", "LAMINA_NO_QUIET_WORK": "1",
+               **slow_reads(TMP, "snapdir_003/ps_output.a_den", N**3 * 4 / 1.5e6)}
+        d = steps({"tab": 5}, {"set": {"field": "density", "axis": 0, "index": 3}}, {"set": {"compare": other}},
+                  {"scroll": {"widget": "axis", "to": [2], "every": 50}}, env=env)
+    finally:
+        for o in (FINE, other):
+            shutil.rmtree(Path(o).parent / f"coarse{N // 2}", ignore_errors=True)
+            Path(o + ".manifest.json").unlink(missing_ok=True)
+    seen = [x["scroll"] for x in d if "scroll" in x][0]
+    bars = [e["bar"] for e in seen if e["previewing"]]
+    assert bars and not seen[-1]["previewing"] and all(np.isclose(lo, -hi) and not log for lo, hi, log in (*bars, seen[-1]["bar"])), seen
+    return f"{len(bars)} pictures of the copies"
+
+
+def t_late_preview():
+    """A map expected at once whose disk turns out to be busy: its coarse copy after a moment, then the map as ever. Slices
+    stepped through come in full all the same, a slab on screen stays there while the range of its colours is read, a slice
+    whose range is asked for while it is read comes in full before that range, and a view zoomed on the copy stays as it is."""
+    level = N // 4
+    subprocess.run([str(LAMINA), "coarse", FINE, "--levels", str(level)], capture_output=True, check=True)
+    env = {"LAMINA_GUI_CUBE_GB": "0.000001", "LAMINA_CUBE_EAGER_BYTES": "1000", "LAMINA_NO_PRELOAD": "1", "LAMINA_PREVIEW_LEVELS": str(level),
+           "LAMINA_NO_PLANE_GATHER": "1", "LAMINA_NO_MMAP": "1", "LAMINA_NO_QUIET_WORK": "1", "LAMINA_NO_KEPT_RANGES": "1"}
+    first = {"tab": 5}, {"set": {"range_mode": "slice", "field": "density", "axis": 0, "index": 3}}
+    z = *first, {"scroll": {"widget": "axis", "to": [2], "every": 50}}, {"dump": True}
+    steps_z = *first, {"set": {"axis": 2}}, {"scroll": {"widget": "index", "to": [4, 5, 6, 7], "every": 260}}
+    slab = *first, {"set": {"thickness": 8}}, {"scroll": {"widget": "range_mode", "to": [0], "every": 50}}
+    ranged = *first, {"set": {"thickness": 8}}, {"set": {"index": 12}, "no_wait": True}, {"sleep": 200, "no_wait": True}, {"scroll": {"widget": "range_mode", "to": [0], "every": 50}}
+    near = *first, {"set": {"thickness": 8}}, {"zoom_view": 2.0}, {"set": {"index": 12}, "no_wait": True}, {"sleep": 300, "no_wait": True}, {"zoom_view": 1.0, "no_wait": True}, {"scroll": {"widget": "index", "to": []}}, {"dump": True}
+    slow = lambda s: slow_reads(TMP, "snapdir_004/ps_output.a_den", N**3 * 4 / (s * 1e6)) if s else {}      # (the grid in s seconds)
+    try:
+        plain, late, *more = (steps(*st, env={**env, **slow(s)}) for st, s in ((z, 0), (z, 1.5), (steps_z, 0.3), (slab, 1.5), (ranged, 1.5), (near, 1.5)))
+    finally:
+        shutil.rmtree(Path(FINE).parent / f"coarse{level}", ignore_errors=True)
+        Path(FINE + ".manifest.json").unlink(missing_ok=True)
+    seen, stepped, kept, asked, close = ([x["scroll"] for x in d if "scroll" in x][0] for d in (late, *more))
+    copy = [e for e in seen if e["previewing"]]
+    assert copy and copy[0]["ms"] >= 150, seen
+    ends = [[x for x in d if "map" in x][-1] for d in (plain, late)]
+    assert ends[0]["title"] == ends[1]["title"] and ends[0]["map"] == ends[1]["map"], ends
+    full = {e["title"] for e in stepped if not e["previewing"]}
+    assert any(e["previewing"] for e in stepped) and len(full) >= 3, stepped
+    assert kept[-1]["ms"] > 150 and not any(e["previewing"] for e in kept), kept
+    whole = [e for e in asked if not e["previewing"]]
+    assert asked[0]["previewing"] and len(whole) == 2 and whole[1]["ms"] - whole[0]["ms"] > 1000 and asked[-2:] == whole, asked
+    view = more[-1][-1]["view"]
+    assert close[0]["previewing"] and not close[-1]["previewing"] and np.allclose(view, [0.25, 0.25, 0.75, 0.75]), (close, view)
+    return f"the coarse copy at {copy[0]['ms']} ms, the map at {seen[-1]['ms']} ms"
+
+
+def t_ahead_reads():
+    """What is read while the view rests: the whole cube's range of the fields computed from the velocity (a pass over that grid)
+    for the output shown alone, and never for a slab, which would take one for every 16 of its planes."""
+    passes = []
+    for k in (1, 4):
+        d = steps({"tab": 5}, {"set": {"field": "velocity", "axis": 0, "index": 3, "thickness": k}}, {"quiet": 60000})
+        passes.append([m for x in d if "quiet_made" in x for m in x["quiet_made"] if m.startswith("map:range|")])
+    assert passes[0] and all(FINE + "|" in m for m in passes[0]) and not passes[1], passes
+    return f"{len(passes[0])} for a slice"
 
 
 def t_copies():
@@ -2746,8 +3035,8 @@ def t_ahead():
     late = steps({"tab": 5}, {"set": {"field": "density", "vectors": True, "axis": 2, "index": 7}, "dump": True},
                  env={"LAMINA_GUI_CUBE_GB": "0.00004", "LAMINA_NO_PRELOAD": "1", "LAMINA_PREVIEW_MIN_BYTES": "1", "LAMINA_NO_GRID_AHEAD": "1"})[-1]
     assert late["map"]["arrows"] == slabs[1][6]["arrows"] and late["arrows_late"] > 0, (late["arrows_late"], late["map"].get("arrows"))
-    hits = on[2]["hires"]["ahead"]["hits"]
-    assert hits >= 1, on[2]["hires"]["ahead"]
+    hits = on[2]["hires"]["ahead"]["hits"] + on[2]["kept_maps"]["hits"]
+    assert hits >= 1, (on[2]["hires"]["ahead"], on[2]["kept_maps"])
     assert on[0]["preload"] or on[0]["full_load"] is None, on[0]["preload"]
     return f"5 maps, then slabs and arrows equal with and without; {hits} plane(s) shown from the ones made ahead"
 
@@ -2788,6 +3077,49 @@ def t_lines_follow():
     return f"{len(got)} maps and their lines equal"
 
 
+def t_next_maps():
+    """The maps one click away are made while the view rests (QuietWork) and those seen before are kept: every map and
+    picture is the one made on demand without either (LAMINA_NO_QUIET_WORK, LAMINA_NO_KEPT_MAPS), and a grid written again
+    meanwhile is read again."""
+    moves = [{"axis": 0}, {"field": "streams"}, {"field": "density"}, {"smooth": 0.5}, {"contours": True}, {"index": 4},
+             {"contours": False}, {"smooth": 0.0}, {"field": "velocity"}, {"component": "x"}, {"axis": 1}, {"index": 9},
+             {"cmap": "magma"}, {"field": "divergence"}, {"field": "velocity"}, {"axis": 0}, {"field": "density"}]
+    st = [{"tab": 5}, {"set": {"field": "density", "axis": 2, "index": 3}}, {"quiet": 20000}]
+    for m in moves:
+        st += [{"set": m, "dump": True}, {"quiet": 20000}]
+    env = {"LAMINA_GPU_SUMS": "never"}
+    got, a = grabbed(st, env, "next")
+    want, b = grabbed(st, {**env, **AFRESH, "LAMINA_NO_QUIET_WORK": "1", "LAMINA_NO_KEPT_MAPS": "1", "LAMINA_NO_GRID_AHEAD": "1",
+                           "LAMINA_NO_RANGE_AHEAD": "1", "LAMINA_NO_PRELOAD": "1"}, "on_demand")
+    assert len(got) == len(want) == len(moves), (len(got), len(want))
+    for m, g, w in zip(moves, got, want):
+        assert g["map"] == w["map"], (m, [k for k in w["map"] if g["map"].get(k) != w["map"][k]])
+    diff = [st[i] for i, (x, y) in enumerate(zip(a, b)) if not same_picture(x, y)]
+    assert not diff, f"pictures differ after steps {diff}"
+    hits = [g["kept_maps"]["hits"] for g in got]
+    ready = sum(y > x for x, y in zip([0, *hits], hits))
+    assert ready >= len(moves) - 4 and want[-1]["kept_maps"] == {"maps": 0, "bytes": 0, "hits": 0}, (hits, want[-1]["kept_maps"])
+    # a grid written again: neither its map nor its colours come from memory
+    root = TMP / "next_maps"
+    shutil.copytree(SNAP4.parent, root / "TNG50-3-Dark")
+    den = root / "TNG50-3-Dark" / "snapdir_004" / "ps_output.a_den"
+    old, seen = np.fromfile(den, np.float32), {}
+    def rewrite():
+        (old * 3 + 1).astype(np.float32).tofile(den)
+    look = [{"tab": 5}, {"set": {"field": "density", "axis": 0, "index": 3}}, {"quiet": 20000}, {"set": {"field": "streams"}}, {"quiet": 20000}]
+    marker = TMP / "next_maps_now.png"
+    def later():
+        while not marker.exists():
+            time.sleep(0.05)
+        rewrite()
+    th = threading.Thread(target=later)
+    th.start()
+    seen = steps(*look, {"grab": str(marker)}, {"sleep": 1500}, {"set": {"field": "density"}, "dump": True}, dirs=(), root=root)[-1]["map"]
+    th.join()
+    np.testing.assert_allclose(plane_of(seen), (old * 3 + 1).astype(np.float32).reshape(N, N, N)[3].ravel(), rtol=1e-6)
+    return f"{len(moves)} maps and {len(a)} pictures equal; {ready} of them ready before they were asked for; a grid written again is read again"
+
+
 AFRESH = {"LAMINA_NO_RECOLOUR": "1", "LAMINA_NO_MAP_AGAIN": "1", "LAMINA_NO_GRID_MEMO": "1", "LAMINA_NO_STROKE_THREAD": "1"}
 
 
@@ -2800,7 +3132,7 @@ def same_picture(x, y):
     return d.max() <= 64 and (d > 8).sum() <= 40
 
 
-def grabbed(st, env, tag):
+def grabbed(st, env, tag, dirs=(CUSTOM,)):
     """The steps run, a picture of the map's part of the window after each: (the dumps, the pictures)."""
     from PIL import Image
     out = TMP / f"grabs_{tag}"
@@ -2808,7 +3140,7 @@ def grabbed(st, env, tag):
     all_steps = []
     for i, x in enumerate(st):
         all_steps += [x, {"grab": str(out / f"{i:02d}.png")}]
-    dumps = [d for d in steps(*all_steps, env=env) if "outputs" in d]
+    dumps = [d for d in steps(*all_steps, env=env, dirs=dirs) if "outputs" in d]
     pics = [np.asarray(Image.open(out / f"{i:02d}.png").convert("RGB")).astype(int) for i in range(len(st))]
     # (not the left panel, nor the status line below: it tells what is loaded ahead)
     return dumps, [p[:-24, 470:] for p in pics]
@@ -2832,6 +3164,34 @@ def t_recoloured_ahead():
     redone = got[-1]["hires"]["ahead"]["redone"]
     assert redone > 0 and want[-1]["hires"]["ahead"]["redone"] == 0, (redone, want[-1]["hires"]["ahead"])
     return f"{len(got)} maps, {len(a)} pictures equal; {redone} planes made ahead drawn again"
+
+
+def t_layers():
+    """Hundreds of critical points and voids, dense flow lines, arrows and contour lines over a map larger than the screen
+    shows: after each step (the view zoomed and back, a slice, an overlay off and on) the picture is the one painted on the
+    window's thread."""
+    n, rng, d = 96, np.random.default_rng(7), TMP / "layers"
+    d.mkdir(exist_ok=True)
+    k = np.fft.fftfreq(n)
+    k2 = k[:, None, None] ** 2 + k[None, :, None] ** 2 + k[None, None, :] ** 2
+    a = [np.fft.ifftn(np.fft.fftn(rng.standard_normal((n,) * 3)) * np.exp(-60 * k2)).real for _ in range(4)]
+    np.exp(4 * a[0] / a[0].std() / 4).astype(np.float32).tofile(d / "ps_output.a_den")
+    (200 * np.stack(a[1:], -1) / a[1].std()).astype(np.float32).tofile(d / "ps_output.a_vel")
+    (d / "ps_output.gui.json").write_text(json.dumps({"estimator": "ps", "box_mpc": [0, 50] * 3, "redshift": 0.5}))
+    st = [{"tab": 5}, {"select": str(d / "ps_output")}, {"set": {"void_sigma": 0.8, "crit": True}}, {"zoom_view": 2.0},
+          {"set": {"voids": True}}, {"zoom_view": 1.6}, {"set": {"flow_mode": "stream", "flow_count": 64}}, {"zoom_view": 0.4},
+          {"key": "Right"}, {"set": {"vectors": True}}, {"zoom_view": 3.0}, {"set": {"crit": False}}, {"set": {"contours": True}},
+          {"set": {"crit": True}}, {"zoom_view": 0.2, "dump": True}, {"window": [1130, 860]}, {"set": {"flow_mode": "off"}},
+          {"set": {"field": "velocity"}}, {"zoom_view": 2.5}, {"key": "Left"}]
+    quiet = {"LAMINA_NO_PRELOAD": "1", "LAMINA_NO_GRID_AHEAD": "1", "LAMINA_NO_OVERLAYS_AHEAD": "1"}
+    dirs = (d,)
+    got, a = grabbed(st, quiet, "layers", dirs)
+    want, b = grabbed(st, {**quiet, "LAMINA_NO_STROKE_THREAD": "1"}, "painted", dirs)
+    diff = [i for i, (x, y) in enumerate(zip(a, b)) if not same_picture(x, y)]
+    assert not diff, f"pictures differ after steps {[(i, st[i]) for i in diff]}"
+    points = len(got[0]["critical"]["points"])
+    assert points == len(want[0]["critical"]["points"]) > 160, points
+    return f"{len(a)} pictures equal, with {points} critical points"
 
 
 def t_grid_kept():
@@ -2866,6 +3226,9 @@ def t_grid_kept():
 
 words.check("the tab opens on the latest run's density, its plane and its whole-cube colours", t_open, windows=None)
 words.check("a z-slice that read a whole grid: Make fast-read copies, queued once", t_copies, windows=None)
+check("a comparison on a slow disk: the coarse copies' difference first, in its own colours and scale", t_compare_preview)
+check("a map whose disk turns out to be busy: its coarse copy after a moment, then the map as ever", t_late_preview)
+check("what is read while the view rests: passes over the velocity for the output shown alone, none for a slab", t_ahead_reads)
 check("the Range menu: only the boxes that apply, a number that is none red, a fixed range for each field", t_range)
 check("Explore's state remembered across sessions (explore.py state / restore_state)", t_state)
 check("the left panel: one width on every tab, dragged once for all, nothing cut off at its narrowest", t_left_panel)
@@ -2880,6 +3243,7 @@ check("the slice's place in Mpc and its cell follow each other", t_place)
 check("the thickness as thick in Mpc on another grid, as it was on the way back", t_thickness)
 check('the Range "this zoom": the colours of the part of the map shown', t_zoom_range)
 words.check("the whole cube's colour range of slab maps and of maps smoothed in 3D", t_slab_range, windows=None)
+words.check("a map in its own colours first where the cube's range takes long to read", t_colours_first, windows=None)
 words.check("a comparison with a coarser run on its cells (difference, log ratio)", t_compare, windows=None)
 words.check("a comparison of a velocity derivative: the mean field on both sides, or each side's named", t_compare_derivatives, windows=None)
 check("a run made again under the same name: Refresh finds its colour range, contour levels and flow lines again", t_files_changed)
@@ -2906,8 +3270,10 @@ check("critical points of the grid the map shows: the mean field or stream avera
 words.check("a voids or critical points search asks for the memory it takes, not for a kept result", t_overlay_memory, windows=None)
 words.check("a search for voids or critical points: the time of the last ones like it, asked first when long", t_search_times, windows=None)
 check("a failed search ahead is not started again until ticked", t_overlay_ahead)
+check("critical points of the next smoothing found ahead; a value typed over starts no search of its own", t_next_searches)
 words.check("flow lines: streamlines, path lines and streaklines as lamina explore flow makes them, "
             "coloured across the slice / by speed, faded along a path, gone when off", t_flow, windows=None)
+check("the next slices' streamlines made ahead, the lines made last kept: the same lines", t_flow_next)
 check("path lines to a snapshot past z = 0 come back in the next session", t_flow_future)
 words.check("a saved map with flow lines: overlay words for the title, thinner lines", t_flow_save, windows=None)
 words.check("flow lines: the colours and the two spreads of every kind, white for all, kept with the view", t_flow_looks, windows=None)
@@ -2915,7 +3281,10 @@ words.check("the Flow resolution menu: levels, sizes, lines at the level chosen"
 words.check("particle paths: the slice's own particles by ID, = lamina explore flow; why not, without particle files", t_flow_particles, windows=None)
 words.check("figure grid: across redshifts / fields / outputs, the same Mpc slice in every panel (choice 26), one range "
             "from all panels' values (choice 27), merged axes, the map's next field in its panels", t_grid, windows=None)
+check("the figure grid while its planes are read: coarse copies first; the next slice made ahead", t_grid_first)
 words.check("figure grid: the map's thickness and colour range in every panel", t_grid_map_settings, windows=None)
+check("the nested zoom: a square drawn while the picture under the mouse is replaced", t_grid_nested_drag)
+check("a map in its own colours for now (the smoothed cube was let go of) is not kept so", t_for_now)
 check("the Grids tab's From Explore: the axis, position, thickness and window of the map shown, why it is grey", t_from_explore)
 words.check("the four views over the picture: one shown, the map kept behind them, their pages, in a narrow window", t_views, windows=None)
 words.check("a zoom's steps over the map: dragged, by the wheel, back and forth; Evaluate and the size on the Zoom page", t_steps, windows=None)
@@ -2926,15 +3295,19 @@ check("figure grid: the map's next field, component, output and simulation in th
 words.check("figure grid: each panel's colour bar, the value under the mouse, the Colour range row", t_grid_panels, windows=None)
 words.check("what the figure grid and the nested zoom do not draw is greyed while they are shown", t_grid_greyed, windows=None)
 check("each grid panel's own voids, clipped to its tile", t_grid_voids)
+check("Explore opened: the output of last time as it was, in one map; one asked for meanwhile in its place", t_first_open)
 check("a run trashed from outside leaves Explore's menus after the Runs tab's rescan", t_rescan_vanished,
       windows="the app holds the grid files open (mapped), and Windows deletes no open file: they cannot vanish under it")
+check("fast-read copies made since the list was read serve the next z-slice", t_copies_made_since)
 words.check("Open Output: any grid file or a folder, 'Opened files', remembered across sessions", t_open_output, windows=None)
 words.check("the map's whole grid loaded in the background (mapped), a z-plane waiting for it, a component cube", t_full_load, windows=None)
 words.check("a z-plane of a grid not in memory previewed from its coarse copy, then the full plane", t_grid_preview, windows=None)
 check("a job's start lets go of Explore's caches and caps them; memory pressure trims them", t_job_memory)
 check("whole-cube colour ranges kept between sessions, found again for a rewritten grid", t_kept_ranges)
 check("preload, slices and colour ranges ahead: the same maps and ranges as without", t_ahead)
+check("the maps one click away made while the view rests, those seen before kept: the same maps as on demand", t_next_maps)
 check("new colours, clip, scale or lines: the planes made ahead are drawn again, the same as made afresh", t_recoloured_ahead)
 check("the figure grid remakes only what a change touches, the same pictures as made afresh", t_grid_kept)
+check("lines, arrows, voids and critical points painted off the window's thread: the same pictures", t_layers)
 check("after a job the output's grids are loaded ahead again (the same kept as before the job)", t_preload_after_job)
 raise SystemExit(summary())

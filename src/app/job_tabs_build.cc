@@ -23,6 +23,7 @@
 
 #include "../analysis/jobs_detail.h"
 #include "../analysis/launcher_text.h"
+#include "../analysis/preset_needs.h"
 #include "../analysis/tng_columns.h"
 #include "job_tabs.h"
 #include "mean_field_extras.h"
@@ -323,6 +324,14 @@ Collapsible* JobTabs::more_group(const std::string& tab, QLineEdit* extra) {
         for (const auto& x : tng_fields()) two_across(sh.tng_box, sh.tng, x.name, tick(qs(tx::tng_label(x.name))));
         f->addRow("TNG's own fields", sh.tng_box);
     }
+    // (what the presets of Explore and the 3D view read besides the grids: preset_needs.h)
+    sh.tables_box = new QWidget;
+    for (const auto& x : explore::needs::tables()) {
+        QCheckBox* cb = tick(QString::fromUtf8(x.label));
+        cb->setObjectName(qs(tab + "_table_" + x.name));
+        two_across(sh.tables_box, sh.tables, x.name, cb);
+    }
+    f->addRow("For Explore's presets", sh.tables_box);
     sh.twins_box = new QWidget;
     auto* trow = new WrapRow(sh.twins_box);
     for (const auto& x : kStreamTwins) {

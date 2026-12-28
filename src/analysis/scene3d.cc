@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <functional>
 #include <limits>
 #include <numeric>
 #include <unordered_map>
@@ -51,8 +52,20 @@ void Builder::images(const double lo[3], const double hi[3], const F& fn) const 
 
 void Builder::surface(const std::vector<double>& x, const std::vector<float>& normal, const std::vector<uint32_t>& tri, Rgba colour,
                       bool glass) {
+    add(x, normal, tri, [&](uint32_t) -> const Rgba& { return colour; }, glass);
+}
+
+void Builder::surface(const std::vector<double>& x, const std::vector<float>& normal, const std::vector<uint32_t>& tri,
+                      const std::vector<Rgba>& colours, bool glass) {
+    blended_ = true;
+    add(x, normal, tri, [&](uint32_t i) -> const Rgba& { return colours[i]; }, glass);
+}
+
+template <class C>
+void Builder::add(const std::vector<double>& x, const std::vector<float>& normal, const std::vector<uint32_t>& tri, const C& colour_of,
+                  bool glass) {
     struct P {
-        double x[3], n[3];
+        double x[3], n[3], c[4];
     };
     Mesh& M = scene.mesh;
     constexpr uint32_t kNone = UINT32_MAX;
@@ -62,7 +75,7 @@ void Builder::surface(const std::vector<double>& x, const std::vector<float>& no
         Corner c;
         for (size_t k = 0; k < 3; k++) c.x[k] = float(std::clamp(p.x[k], 0.0, size_[k]));
         pack_normal(p.n, glass, c.n);
-        std::copy(colour.begin(), colour.end(), c.c);
+        for (size_t k = 0; k < 4; k++) c.c[k] = uint8_t(std::lround(p.c[k]));
         M.corners.push_back(c);
         return uint32_t(M.corners.size() - 1);
     };
@@ -91,6 +104,7 @@ void Builder::surface(const std::vector<double>& x, const std::vector<float>& no
                     q.x[k] = p[j][k] + s[k] - lo_[k];
                     q.n[k] = normal[3 * size_t(tri[t + j]) + k];
                 }
+                std::copy_n(colour_of(tri[t + j]).begin(), 4, q.c);
                 poly.push_back(q);
             }
             if (inside) {
@@ -121,6 +135,7 @@ void Builder::surface(const std::vector<double>& x, const std::vector<float>& no
                         const double w = da / (da - db);
                         P c;
                         for (size_t z = 0; z < 3; z++) c.x[z] = a.x[z] + w * (b.x[z] - a.x[z]), c.n[z] = a.n[z] + w * (b.n[z] - a.n[z]);
+                        for (size_t z = 0; z < 4; z++) c.c[z] = a.c[z] + w * (b.c[z] - a.c[z]);
                         next.push_back(c);
                     }
                 }
@@ -167,11 +182,11 @@ struct Ball0 {                                                      // the unit 
 };
 }  // namespace
 
-void Builder::sphere(const V3& centre, double r, Rgba colour) {
+void Builder::sphere(const V3& centre, double r, Rgba colour, bool glass) {
     static const Ball0 unit;
     std::vector<double> x(unit.x.size());
     for (size_t i = 0; i < x.size(); i++) x[i] = centre[i % 3] + r * unit.x[i];
-    surface(x, std::vector<float>(unit.x.begin(), unit.x.end()), unit.tri, colour, true);
+    surface(x, std::vector<float>(unit.x.begin(), unit.x.end()), unit.tri, colour, glass);
 }
 
 void Builder::line(const V3& a, const V3& b0, Rgba ca, Rgba cb, double pixels) {
@@ -217,11 +232,11 @@ void Builder::ball(const V3& centre, double r, Rgba colour) {
 }
 
 Scene Builder::done(int quick_triangles) {
-    if (scene.mesh.triangles() > quick_triangles * 5 / 4) scene.quick = fewer(scene.mesh, quick_triangles);
+    if (scene.mesh.triangles() > quick_triangles * 5 / 4) scene.quick = fewer(scene.mesh, quick_triangles, blended_);
     return std::move(scene);
 }
 
-Mesh fewer(const Mesh& m, int64_t most) {
+Mesh fewer(const Mesh& m, int64_t most, bool blended) {
     float far = 0;
     for (const Corner& c : m.corners) far = std::max({far, c.x[0], c.x[1], c.x[2]});
     Mesh out;
@@ -240,7 +255,7 @@ Mesh fewer(const Mesh& m, int64_t most) {
             const Corner& c = m.corners[i];
             uint64_t key = c.n[3] ? 1 : 0;                          // (glass and sheets kept apart, and their colours)
             for (size_t k = 0; k < 3; k++) key = key << 11 | uint64_t(c.x[k] / side);
-            key = key << 12 | uint64_t(c.c[0] >> 4) << 8 | uint64_t(c.c[1] >> 4) << 4 | uint64_t(c.c[2] >> 4);
+            if (!blended) key = key << 12 | uint64_t(c.c[0] >> 4) << 8 | uint64_t(c.c[1] >> 4) << 4 | uint64_t(c.c[2] >> 4);
             const auto [it, fresh] = at.try_emplace(key, uint32_t(sums.size()));
             if (fresh) sums.emplace_back();
             Sum& s = sums[to[i] = it->second];
@@ -307,7 +322,11 @@ void smooth(Values& f, double sigma) {
     f.v = std::move(g.v);
 }
 
-void level_surface(const Values& f, double level, std::vector<double>& x, std::vector<float>& normal, std::vector<uint32_t>& tri) {
+void level_surface(const Values& f, double level, std::vector<double>& x, std::vector<float>& normal, std::vector<uint32_t>& tri, bool alone) {
+    auto each = [alone](int64_t n, const std::function<void(int64_t)>& fn) {
+        if (!alone) return vol::parallel_for(n, fn);
+        for (int64_t i = 0; i < n; i++) fn(i);
+    };
     const int64_t n0 = f.shape[0], n1 = f.shape[1], n2 = f.shape[2];
     const V3 h = f.cell();
     x.clear(), normal.clear(), tri.clear();
@@ -319,7 +338,7 @@ void level_surface(const Values& f, double level, std::vector<double>& x, std::v
     // the cells between eight centres, numbered by their lowest: a corner in each that the surface passes
     std::vector<int32_t> id(size_t(n0 * n1 * n2), -1);
     std::vector<std::vector<double>> px(static_cast<size_t>(n0));
-    vol::parallel_for(m0, [&](int64_t a) {
+    each(m0, [&](int64_t a) {
         auto& out = px[size_t(a)];
         for (int64_t b = 0; b < m1; b++)
             for (int64_t c = 0; c < m2; c++) {
@@ -350,7 +369,7 @@ void level_surface(const Values& f, double level, std::vector<double>& x, std::v
     for (int64_t a = 0; a < n0; a++) first[size_t(a) + 1] = first[size_t(a)] + int64_t(px[size_t(a)].size() / 3);
     x.resize(size_t(3 * first.back())), normal.resize(size_t(3 * first.back()));
     std::vector<std::vector<uint32_t>> pt(static_cast<size_t>(n0));
-    vol::parallel_for(n0, [&](int64_t a) {
+    each(n0, [&](int64_t a) {
         std::copy(px[size_t(a)].begin(), px[size_t(a)].end(), x.begin() + 3 * first[size_t(a)]);
         for (int64_t i = first[size_t(a)]; i < first[size_t(a) + 1]; i++) {
             const V3 p{x[size_t(3 * i)], x[size_t(3 * i + 1)], x[size_t(3 * i + 2)]};

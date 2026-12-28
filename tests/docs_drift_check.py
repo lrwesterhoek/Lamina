@@ -25,7 +25,8 @@ drivers read must be documented somewhere a user looks.
      a capital letter or a '_'; no name standard DTFE lists starts with 'ps-' (so every 'ps-' name is PS-only and
      every name both list lacks it); every '-h' name is a '--full-help' name of the same binary (not the other way
      round: '-h' is the short list by design); '-h' stays short, 20 to 35 option names, and carries no date
-     (20dd-dd-dd) and no wall time (a number and then 's' or 'ms' as a word).
+     (20dd-dd-dd) and no wall time (a number and then 's' or 'ms' as a word);
+  H) the cache folders' limits that docs/output-files.md gives are the code's (CAPS).
 The synthetic half (S) feeds the same functions a made-up document with known drift, so a checker that stopped
 finding anything fails too. Standard library only (runs under any python3 >= 3.10, no numpy).
 
@@ -58,6 +59,7 @@ LAMINA_RE = re.compile(r"\bLAMINA_[A-Z0-9_]*[A-Z0-9]\b")
 FOREIGN = {"--install", "--system-site-packages", "--appimage-extract-and-run", "--wait",
            "--ntasks", "--cpus-per-task", "--mpi"}   # (the last three: Slurm's sbatch and srun, in docs/cluster.md)
 KEPT_CAMEL = {"redshiftSpace"}
+CAPS = {"tables": "src/analysis/void_tables.cc", "skeleton": "src/analysis/caustic_skeleton.cc"}     # (their kDiskCap)
 CPP = (".cc", ".cpp", ".h", ".hpp", ".metal")
 
 passed = failed = skipped = 0
@@ -397,6 +399,11 @@ def main():
                   + "".join(f" -- {x}" for x in bad))
             check(not shape, f"{b}: -h is the short list ({len(short)} option names, {SHORT_HELP_NAMES[0]} to "
                   f"{SHORT_HELP_NAMES[1]}), with no date and no wall time" + "".join(f" -- {x}" for x in shape))
+    print("(H) the cache folders' limits")
+    text = docs["docs/output-files.md"]
+    said = {k: re.findall(rf"(\d+) GB in\s+`{k}`", text) for k in CAPS}
+    kept = {k: re.findall(r"kDiskCap = (\d+)e9;", read(f)) for k, f in CAPS.items()}
+    check(all(kept.values()) and said == kept, f"docs/output-files.md gives them as the code has them ({said}, {kept})")
     print("(S) the checker itself finds planted drift (synthetic)")
     fake = ("x\n| knob (environment) | meaning | default |\n|---|---|---|\n"
             "| `GRID_SIZE` (or `-g`) | cells | 512 (`config.sh`) |\n"

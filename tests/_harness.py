@@ -5,6 +5,7 @@ before config is imported). Standard library only."""
 import atexit
 import os
 import shutil
+import subprocess
 import sys
 import tempfile
 import traceback
@@ -70,6 +71,12 @@ def setup(prefix, paths=("python", "python/plot"), mpl_agg=True, figures_sub=Non
         os.environ.setdefault("MPLBACKEND", "Agg")
     atexit.register(shutil.rmtree, tmp, True)
     return tmp
+
+
+def app_layout():
+    """Whether this matplotlib places text as the app does: as 3.11. Before it, titles, names and lines of text lie some pixels off."""
+    from importlib.metadata import version
+    return tuple(int(v) for v in version("matplotlib").split(".")[:2]) >= (3, 11)
 
 
 ORACLE = REPO / "tests" / "oracle"
@@ -140,6 +147,33 @@ def hide_dtfe_runs(tmp) -> None:
     f.write_text("#!/bin/sh\nexit 1\n")
     f.chmod(0o755)
     os.environ["PATH"] = str(d) + os.pathsep + os.environ.get("PATH", "")
+
+
+_XVFB = []
+
+
+def gpu_env():
+    """The environment of a window system the GPU can draw in: offscreen on macOS and Windows (Metal, Direct3D 11), else
+    an X display (Vulkan); without one Xvfb's, on a number that is free, until the suite ends. None: no X display here."""
+    env = {"LC_ALL": "C.UTF-8"}
+    if sys.platform in ("darwin", "win32"):
+        return dict(env, QT_QPA_PLATFORM="offscreen")
+    display = os.environ.get("DISPLAY") or "".join(_XVFB)
+    if not display:
+        if not shutil.which("Xvfb"):
+            return None
+        r, w = os.pipe()
+        xvfb = subprocess.Popen(["Xvfb", "-displayfd", str(w), "-screen", "0", "1600x1000x24"], pass_fds=[w],
+                                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        atexit.register(xvfb.terminate)
+        os.close(w)
+        with os.fdopen(r) as f:
+            number = f.readline().strip()           # (written once it takes windows)
+        if not number:
+            return None
+        display = ":" + number
+        _XVFB.append(display)
+    return dict(env, DISPLAY=display, QT_QPA_PLATFORM="xcb")
 
 
 def data_root():
@@ -214,6 +248,43 @@ def check(name, fn, missing=(), data_backed=False, required=False, crash_traceba
         print(f"  FAIL  {name}: {type(e).__name__}: {e}")
         if crash_traceback:
             print("".join("        " + line for line in traceback.format_exc().splitlines(True)[-6:]), end="")
+
+
+def slow_reads(folder, suffix, mb_s):
+    """The environment in which a program reads the files whose names end in 'suffix' at mb_s MB/s
+    (its small library made in 'folder')."""
+    if not sys.platform.startswith("linux") or not shutil.which("cc"):
+        raise Skip("slow reads: Linux with a C compiler")
+    c, so = Path(folder) / "slow.c", Path(folder) / "slow.so"
+    c.write_text("""#define _GNU_SOURCE
+#include <dlfcn.h>
+#include <pthread.h>
+#include <stdio.h>
+#include <string.h>
+#include <unistd.h>
+static pthread_mutex_t disk = PTHREAD_MUTEX_INITIALIZER;
+static void wait_for(int fd, ssize_t got) {
+    char link[64], path[4096];
+    snprintf(link, sizeof link, "/proc/self/fd/%d", fd);
+    const ssize_t n = got > 0 ? readlink(link, path, sizeof path) : -1, m = sizeof SUFFIX - 1;
+    if (n < m || memcmp(path + n - m, SUFFIX, m)) return;
+    pthread_mutex_lock(&disk);
+    usleep((useconds_t)(got / MB_S));
+    pthread_mutex_unlock(&disk);
+}
+#define SLOW(name, off) \
+    ssize_t name(int fd, void* b, size_t n, off at) { \
+        ssize_t (*f)(int, void*, size_t, off) = (ssize_t (*)(int, void*, size_t, off))dlsym(RTLD_NEXT, #name); \
+        const ssize_t got = f(fd, b, n, at); \
+        wait_for(fd, got); \
+        return got; \
+    }
+SLOW(pread, off_t)
+SLOW(pread64, off64_t)
+""")
+    subprocess.run(["cc", "-shared", "-fPIC", f'-DSUFFIX="{suffix}"', f"-DMB_S={mb_s}", str(c), "-o", str(so), "-ldl",
+                    "-lpthread"], check=True, capture_output=True)
+    return {"LD_PRELOAD": str(so)}
 
 
 def plain_machine_env(env=None):

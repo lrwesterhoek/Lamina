@@ -1,5 +1,5 @@
 /*  Resume for a killed partitioned run (PS-DTFE and standard DTFE): the partition loop CHECKPOINTS its merged
-    accumulators after each merge (under the merge mutex) to <output>.runlog.checkpoint/checkpoint or, with --scratch-dir,
+    accumulators after each merge (before the next one starts) to <output>.runlog.checkpoint/checkpoint or, with --scratch-dir,
     <scratch>/<basename>.<FNV-1a hash of the absolute output path>.runlog.checkpoint/checkpoint (lamina run and tests/lib.sh mirror it). */
 
 // ATOMIC: one file holds the manifest (a text header) and the grids, written as 'checkpoint.tmp.<pid>' and renamed over
@@ -17,7 +17,8 @@
 
 // ROOM: a write needs the grids' bytes + 1 GB free (twice that + 2 GB, counting the old file as free), else it is skipped
 // with one warning; it is also skipped within LAMINA_CHECKPOINT_EVERY seconds (300) of the last one or of the loop's start (a run
-// that short is as soon made again), and while the previous write took over 5% of the time since it. Standard DTFE uses the
+// that short is as soon made again), while the previous write took over 5% of the time since it, and near the loop's end, where
+// the partitions left take less than CHECKPOINT_WORTH writes. Standard DTFE uses the
 // same code: each partition assigns its own sub-grid, so the grids plus the merged list are the whole state.
 // Test hooks: LAMINA_TEST_EXIT_AFTER_PARTITIONS=K (SIGKILL after the K-th merge), LAMINA_TEST_CHECKPOINT_FREE_BYTES.
 #ifndef PARTITION_CHECKPOINT_H
@@ -133,10 +134,11 @@ inline std::string commandKeyLines(std::vector<std::string> const &tokens)
     // '--max-concurrent' it changes no PS-DTFE single-precision byte but through the GPU share, and a run killed in
     // one mode must resume in another (a balanced run of the day overnight in performance). '--gpu-share': the key's
     // own 'gpu-share=' line carries the resolved share
-    // '--flat-mesh': rounding only too, and 'lamina run' gives it by the room on the disk, which changes between two runs
+    // '--flat-mesh': rounding only too, and 'lamina run' gives it by the room on the disk, which changes between two runs.
+    // '--coarse-copies', '--fast-read-copies': files beside the grids
     static char const *const dropFlag[]  = { "--resume", "--no-overlap", "--flat-mesh" };  // ('--no-overlap': both binaries' look-ahead)
     static char const *const dropValue[] = { "--verbose", "-v", "--max-concurrent", "--scratch-dir", "--particle-store", "--tessellation-cache",
-                                             "--ps-merge", "--run-mode", "--gpu-share" };
+                                             "--ps-merge", "--run-mode", "--gpu-share", "--coarse-copies", "--fast-read-copies", "--keep-free-gb" };
     auto isOption = [](std::string const &t)
     {   // '--name' or '-x'; a negative number ('-0.1') is a value
         return t.size() >= 2 and t[0] == '-' and ( t[1] == '-' or std::isalpha( (unsigned char)t[1] ) );
@@ -414,6 +416,15 @@ inline void armRemovalOnSuccess(std::string const &dir)
     std::atexit( removeOnSuccessAtExit );
 }
 
+// the bytes of the merged grids
+inline double gridBytes(Quantities &u, Quantities &a)
+{
+    double bytes = 0.;
+    for (Quantities *const q : { &u, &a })
+        forEachAccumulator( *q, [&](char const *, auto &v) { bytes += double( v.size() ) * double( sizeof( v[0] ) ); } );
+    return bytes;
+}
+
 // writes the grids + manifest atomically; false (and the previous checkpoint stays) on any failure
 inline bool write(Quantities &u, Quantities &a, std::string &why)
 {
@@ -438,13 +449,7 @@ inline bool write(Quantities &u, Quantities &a, std::string &why)
     std::string const header = h.str();
     // room: the new file beside the old one, and the outputs still to come (about the grids' size again: beside
     // the outputs the checkpoint must never be what makes their write fail), plus 2 GB
-    double bytes = double( header.size() );
-    auto addBytes = [&](Quantities &q)
-    {
-        forEachAccumulator( q, [&](char const *, auto &v) { bytes += double( v.size() ) * double( sizeof( v[0] ) ); } );
-    };
-    addBytes( u );
-    addBytes( a );
+    double bytes = double( header.size() ) + gridBytes( u, a );
     // '--sample-points': the records of the partitions merged since the last write (each partition's once)
     if ( c.points )
         bytes += psPointEvalUnsavedBytes( c.merged, c.pointsSaved );
@@ -695,11 +700,15 @@ inline int beginLoop(User_options const &options, int const totalPartitions, Qua
     return nDone;
 }
 
-/* afterMerge: partition pi's grids are now in u/a and hold still (the PS loop: under its merge lock; the standard
+/* afterMerge: partition pi's grids are now in u/a and hold still (the PS loop: in that partition's turn; the standard
    loop is serial). Marks it merged and writes the checkpoint where the last one, or the loop's start, is LAMINA_CHECKPOINT_EVERY
    seconds ago (300: what a killed run can lose) and its write took no more than 5% of the time since it (and at the test hook). A 'skipped' partition (PS --grid-window, or restored)
-   counts for the manifest but not for the hook. The test hook dies right after its write, as a SIGKILL would. */
-inline void afterMerge(int const pi, bool const skipped, Quantities &u, Quantities &a, int const verboseLevel)
+   counts for the manifest but not for the hook. The test hook dies right after its write, as a SIGKILL would.
+   secondsLeft: what the partitions after this one take, as the loop estimates it. The merges stand still during a write, so near the end it
+   costs more of the run than a kill in the time left would likely lose: below CHECKPOINT_WORTH writes there is none. */
+constexpr double CHECKPOINT_WORTH = 3.;
+constexpr double CHECKPOINT_BYTES_PER_SEC = 1.e9;     // (a fast external disk's, until this run has written one)
+inline void afterMerge(int const pi, bool const skipped, double const secondsLeft, Quantities &u, Quantities &a, int const verboseLevel)
 {
     Checkpointer &checkpoint = state();
     checkpoint.merged[size_t(pi)] = 1;
@@ -710,7 +719,8 @@ inline void afterMerge(int const pi, bool const skipped, Quantities &u, Quantiti
         auto const now = std::chrono::steady_clock::now();
         double const since = std::chrono::duration<double>( now - checkpoint.lastWrite ).count();
         static double const writeEvery = Env::real( "LAMINA_CHECKPOINT_EVERY", 300. );
-        if ( hookNow or since >= std::max( writeEvery, 20. * checkpoint.lastWriteSec ) )
+        double const writeSec = checkpoint.lastWriteSec > 0. ? checkpoint.lastWriteSec : gridBytes( u, a ) / CHECKPOINT_BYTES_PER_SEC;
+        if ( hookNow or ( since >= std::max( writeEvery, 20. * checkpoint.lastWriteSec ) and secondsLeft > CHECKPOINT_WORTH * writeSec ) )
         {
             std::string why;
             bool const ok = write( u, a, why );

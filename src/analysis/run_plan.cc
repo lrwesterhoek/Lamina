@@ -14,6 +14,7 @@
 #include "fieldset.h"
 #include "h5util.h"
 #include "jobs_detail.h"
+#include "preset_needs.h"
 #include "tng_columns.h"
 #include "util.h"
 
@@ -42,7 +43,9 @@ std::vector<std::string> tng_columns_beside(const std::string& snapdir) {
     for (const std::string& p : tng_column_places(snapdir, files)) stamp += detail::file_stamp(p) + "|";
     const std::lock_guard<std::mutex> lock(m);
     auto& [of, fields] = kept[snapdir];
-    if (of != stamp) of = stamp, fields = tng_fields_in(snapdir, files);
+    if (of == stamp) return fields;
+    if (RememberedOnly::leaves("columns beside|" + snapdir, [snapdir] { (void)tng_columns_beside(snapdir); })) return {};
+    of = stamp, fields = tng_fields_in(snapdir, files);
     return fields;
 }
 
@@ -66,6 +69,7 @@ std::vector<Step> plan_steps(const JobSpec& s, Step check) {
         if (own.grid >= 512 && (own.window.empty() || own.estimator() != "ps"))
             files.argv.insert(files.argv.end(), {"--coarse", own.estimator() == "ps" ? "1" : "0", "--bricks", "1"});
         files.argv.insert(files.argv.end(), {"--tessellation", "1"});
+        if (own.whole_box()) files.argv.insert(files.argv.end(), {"--tables", explore::needs::without("all", explore::needs::kFates)});
         if (!own.tess_folder.empty()) files.argv.insert(files.argv.end(), {"--tessellation-dir", detail::expanded(own.tess_folder)});
     }
     files.argv.push_back("--");
@@ -107,6 +111,11 @@ json::object plan_answer(const std::string& output, int64_t snap) {
         if (!std::getline(f, bytes, '\t') || !std::getline(f, step, '\t')) continue;
         std::replace(step.begin(), step.end(), '-', '_');
         out[step + "_b"] = value(out, (step + "_b").c_str()) + std::strtod(bytes.c_str(), nullptr);
+        if (const size_t at = line.rfind("\tneeds "); at != std::string::npos) {                 // (a table: too large for the memory)
+            std::string gigabytes = line.substr(at + 7);
+            std::erase(gigabytes, ',');
+            out[step + "_memory"] = std::strtod(gigabytes.c_str(), nullptr) * gb::kMemory;
+        }
     }
     return out;
 }
@@ -155,15 +164,27 @@ WriteNeed write_need(const JobSpec& s, const json::object& plan) {
                              : s.is_custom() ? static_cast<const CustomSpec&>(s).output_root() : static_cast<const RunSpec&>(s).data_root;
     const bool here = s.tess_folder.empty() || same_disk(detail::expanded(s.tess_folder), detail::expanded(root));
     w.extra = (s.brick_grids ? value(plan, "bricks_b") : 0) + (s.keep_tess && here ? value(plan, "tessellation_b") : 0);
+    // (the class grids lie beside the others, the tables in lamina's cache folder)
+    const bool cache = same_disk(cache_root(), detail::expanded(root));
+    for (const auto& t : explore::needs::tables()) {
+        const bool beside = ends_with(t.name, "_class");
+        if (explore::needs::has(s.tables, t.name) && (beside || cache))
+            (std::string(t.name) == explore::needs::kFates ? w.fates : w.tables) += value(plan, (std::string(t.name) + "_b").c_str());
+    }
     return w;
 }
 
 double bytes_to_write(const WriteNeed& w, int64_t n, double free) {
     double total = 0;
+    const auto tables = [&](double bytes) {
+        if (free - total - bytes >= explore::needs::keep_free(bytes)) total += bytes;
+    };
     for (int64_t k = 0; k < n; k++) {
         total += w.sure;
         if (free - total - w.extra >= kKeepFreeBytes) total += w.extra;
+        tables(w.tables);
     }
+    for (int64_t k = 0; k < n; k++) tables(w.fates);
     return total;
 }
 

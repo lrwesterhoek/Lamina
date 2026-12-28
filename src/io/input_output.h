@@ -252,9 +252,9 @@ void openInputBinaryFile(std::fstream & inputFile,
         exit( EXIT_FAILURE );
     }
 }
-// Opens a binary file for output, exiting on failure.
-void openOutputBinaryFile(std::fstream & outputFile,
-                          std::string & fileName)
+// Opens a binary file for output, exiting on failure; returns the path that it is written under.
+std::string openOutputBinaryFile(std::fstream & outputFile,
+                                 std::string & fileName)
 {
     // the write phase stages every output as '<file>.part.<pid>' (or in the rescue folder): output_staging.h
     std::string path = outputStagePath( fileName );
@@ -270,6 +270,7 @@ void openOutputBinaryFile(std::fstream & outputFile,
         std::cout << "~~~ ERROR ~~~ The file '" << fileName << "' could not be opened for writing! The program ended unsuccessfully!\n";
         exit( EXIT_FAILURE );
     }
+    return path;
 }
 // Opens a text file for input, exiting on failure.
 void openInputTextFile(std::fstream & inputFile,
@@ -284,9 +285,9 @@ void openInputTextFile(std::fstream & inputFile,
         exit( EXIT_FAILURE );
     }
 }
-// Opens a text file for output, exiting on failure.
-void openOutputTextFile(std::fstream & outputFile,
-                        std::string & fileName)
+// Opens a text file for output, exiting on failure; returns the path that it is written under.
+std::string openOutputTextFile(std::fstream & outputFile,
+                               std::string & fileName)
 {
     // the write phase stages every output as '<file>.part.<pid>' (or in the rescue folder): output_staging.h
     std::string path = outputStagePath( fileName );
@@ -302,6 +303,7 @@ void openOutputTextFile(std::fstream & outputFile,
         std::cout << "~~~ ERROR ~~~ The file '" << fileName << "' could not be opened for writing! The program ended unsuccessfully!\n";
         exit( EXIT_FAILURE );
     }
+    return path;
 }
 
 

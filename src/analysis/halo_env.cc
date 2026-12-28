@@ -4,10 +4,9 @@
 #include <limits>
 #include <stdexcept>
 
-#include <gsl/gsl_eigen.h>
-#include <gsl/gsl_matrix.h>
 #include <omp.h>
 
+#include "npstats.h"
 #include "point_env.h"
 #include "shells.h"
 #include "spectral.h"
@@ -110,38 +109,6 @@ void nearest_voids(const VoidSpheres& v, const std::vector<std::array<double, 3>
             x[q] = best;
         }
     }
-}
-
-void sym3_eigen(const double* h, double ev[3], double vec[3][3]) {
-    double a[9] = {h[0], h[1], h[2], h[1], h[3], h[4], h[2], h[4], h[5]};
-    bool finite = true;
-    for (double q : a) finite = finite && std::isfinite(q);
-    if (!finite) {
-        for (int k = 0; k < 3; k++) {
-            ev[k] = std::nan("");
-            for (int c = 0; c < 3; c++) vec[k][c] = std::nan("");
-        }
-        return;
-    }
-    gsl_matrix_view m = gsl_matrix_view_array(a, 3, 3);
-    gsl_vector* eval = gsl_vector_alloc(3);
-    gsl_matrix* evec = gsl_matrix_alloc(3, 3);
-    gsl_eigen_symmv_workspace* w = gsl_eigen_symmv_alloc(3);
-    gsl_eigen_symmv(&m.matrix, eval, evec, w);
-    gsl_eigen_symmv_sort(eval, evec, GSL_EIGEN_SORT_VAL_DESC);
-    for (int k = 0; k < 3; k++) {
-        ev[k] = gsl_vector_get(eval, size_t(k));
-        int big = 0;
-        for (int c = 0; c < 3; c++) {
-            vec[k][c] = gsl_matrix_get(evec, size_t(c), size_t(k));
-            if (std::fabs(vec[k][c]) > std::fabs(vec[k][big])) big = c;
-        }
-        if (vec[k][big] < 0)
-            for (int c = 0; c < 3; c++) vec[k][c] = -vec[k][c];
-    }
-    gsl_eigen_symmv_free(w);
-    gsl_matrix_free(evec);
-    gsl_vector_free(eval);
 }
 
 double abs_cos(const double* v, const double* w) {

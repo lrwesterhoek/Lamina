@@ -11,6 +11,7 @@ case is a dry run or stops before running (real runs: tests/run_scripts_check.sh
 Usage:  python3 tests/py_lamina_run_test.py      (exit 0 = pass; ./lamina, ./DTFE and ./PS-DTFE are built)"""
 
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -28,7 +29,7 @@ ROOT = TMP / "data root (x)"
 # every knob the drivers read: cleared, so the caller's environment never leaks into a case
 KNOBS = """LAMINA_DATA_ROOT LAMINA_SIM GRID_SIZE PADDING SPACE_CHECK PARTITION MAX_CONCURRENT SUBSAMPLES THREADS SCRATCH_DIR PARTICLE_STORE
 SAMPLE_POINTS PTS_VEL_GRAD GPU_SHARE PS_MERGE LAMINA_RESUME AUTO_TUNE_REPORT PS_VERTEX_MASS PS_CAUSTICS PS_CAUSTIC_CUSPS
-PS_MASS_FLUX PS_STREAM_AVERAGE PS_STREAM_TWINS PS_DENSITY_WEIGHTED MEAN_FIELD_GRIDS MEAN_FIELD_EXTRA TNG_FIELDS COARSE_GRIDS BRICK_GRIDS VOIDS TESSELLATION_CACHE LAMINA_EXACT_AVERAGE FACE_GRADIENT
+PS_MASS_FLUX PS_STREAM_AVERAGE PS_STREAM_TWINS PS_DENSITY_WEIGHTED MEAN_FIELD_GRIDS MEAN_FIELD_EXTRA TNG_FIELDS EXPLORE_TABLES COARSE_GRIDS BRICK_GRIDS VOIDS TESSELLATION_CACHE LAMINA_EXACT_AVERAGE FACE_GRADIENT
 PARALLEL_TRIANGULATION PS_LAGRANGIAN_PADDING PS_LAGRANGIAN_INPUT PS_ELEMENTS PS_SMOOTH_SITES PS_STARTS_AS_GIVEN OUTPUT_PREFIX DRY_RUN FIELDS SCALAR_DATASET
 LAMINA_PRECISION LAMINA_GPU LAMINA_RUN_MODE OMP_NUM_THREADS CLICOLOR_FORCE SLURM_JOB_ID PBS_JOBID LAMINA_REPO LAMINA_BIN""".split()
 
@@ -84,6 +85,7 @@ snapshot(ODD / "snapdir_099" / "combined_099.hdf5", ic=True)
 SCRIPTS = {"ps": "scripts/run_ps_dtfe.sh", "dtfe": "scripts/run_dtfe.sh"}
 
 
+COPIES = re.compile(r"(?: +--coarse-copies +512 +256)?(?: +--fast-read-copies +main +--keep-free-gb +100)")
 GOLDEN = Golden(REPO / "tests" / "golden" / "lamina_run.json", [(TMP, "<TMP>"), (REPO, "<REPO>")])
 
 
@@ -96,7 +98,9 @@ def run_lamina(driver, env, args, cwd=REPO, script=None):
     script = script or SCRIPTS[driver]
     p = subprocess.run([str(LAMINA), "run", driver, "--as", script, *args], cwd=cwd, env=base,
                        stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=120)
-    return p.returncode, p.stdout.decode("utf-8", "replace")
+    # (the copies that the run makes with its grids: only a program that is built and knows the options is given them, which
+    # run_scripts_check.sh checks)
+    return p.returncode, COPIES.sub("", p.stdout.decode("utf-8", "replace"))
 
 
 def same(driver, env, args, label, rc=None, cwd=REPO, script=None, must=()):
@@ -175,7 +179,8 @@ for drv in ("ps", "dtfe"):
             ({"MEAN_FIELD_EXTRA": "potential, helmholtz"}, "MEAN_FIELD_EXTRA"),
             ({"MEAN_FIELD_EXTRA": "all tweb"}, "an unknown MEAN_FIELD_EXTRA refused"),
             ({"TNG_FIELDS": "gas_density, tng_potential"}, "TNG_FIELDS"),
-            ({"TNG_FIELDS": "all gas"}, "an unknown TNG_FIELDS refused")):
+            ({"TNG_FIELDS": "all gas"}, "an unknown TNG_FIELDS refused"),
+            ({"EXPLORE_TABLES": "walls"}, "an unknown EXPLORE_TABLES refused")):
         same(drv, {**D, **env}, ["-s", "HASIC", "-g", "16", "99"], label)
     assert not (TMP / "tess cache").exists(), "a dry run made the tessellation cache"
     # the resume checkpoint, beside the outputs and in a scratch folder

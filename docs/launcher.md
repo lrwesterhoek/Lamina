@@ -20,7 +20,8 @@ files keep no gas, stars or double-precision positions.
 1. *Input*: a *Simulation* and its snapshots, or your [*Own file*](#own-file). The list shows the size of the grids that
    are there (64³), grey when they are as large as *Grid* asks. *Not yet run* ticks the snapshots without this output.
 2. *Start from a preset*, or keep the settings you had. *Save as preset…* keeps all of yours except the input,
-   the folders, *Output prefix*, *Make everything again* and the memory settings.
+   the folders, *Output prefix*, *Make everything again* and the memory settings. *Voids and folds* makes all that the
+   presets of Explore and the 3D view read.
 3. *Estimator and quality*: the estimator, the *Output* and its *Output prefix* (the files' name), *Quality*, *Grid*
    (cells per side) and *Machine use*.
 4. *Fields*: only the ticked ones are written.
@@ -51,8 +52,9 @@ the Plots tab, *Map options…* opens their settings.
 *Run* there chooses between *the ticked snapshots* and *each one's own missing snapshots*, also those out of date.
 
 *More* has *Make everything again*, *Keep a tessellation for zooms*, the fast-read copies, the extra
-[mean-field grids](output-files.md#mean-field-grids), [TNG's own fields](tng.md#tngs-own-fields), the precision and the
-memory. *Make everything again* holds for one job: it makes finished grids again and drops the progress of a stopped run.
+[mean-field grids](output-files.md#mean-field-grids), [TNG's own fields](tng.md#tngs-own-fields), the
+[tables for Explore's presets](output-files.md#tables-for-explores-presets), the precision and the memory.
+*Make everything again* holds for one job: it makes finished grids again and drops the progress of a stopped run.
 
 ### Own file
 
@@ -79,14 +81,20 @@ skipped, unless *Redraw all* is ticked. The figures go to the Figures folder and
 ## Explore
 
 Choose the *Simulation*, *Redshift* and *Output*. *All runs…* lists every output, and *Open grid file…* in the … menu
-opens grids from elsewhere. New outputs are listed when their job ends; the map stays. The buttons over the picture show the
-*Map*, a *Nested zoom*, the *Figure grid* or *3D*.
+opens grids from elsewhere. Explore opens on the output of last time; the menus are complete once the folders have been
+searched. New outputs are listed when their job ends; the map stays. The buttons over the picture show the *Map*, a
+*Nested zoom*, the *Figure grid* or *3D*.
 
 Under *Field and slice* you choose the field, the slice axis, the slice, by its place in Mpc or its cell, and its
 thickness. A thick slice shows the mean along the axis, for velocities weighted by mass; flags and classes show one plane
 only. On another grid the slice stays as thick in Mpc, to whole cells. *Hi-res slice* shows a slice or stack that was made
 as one; of a slab the *mean of the slab* or its *central plane*.
 *Make column copy* and *Make fast-read copies* appear where slices of a large grid load slowly.
+
+A *Preset* on one of the pages below sets the controls for one picture; *none* (in 3D *The map's field*) puts back what
+was there. A grey one says what it lacks. *Missing…* beside a menu of presets lists the files that Lamina can make for the
+grey ones; *Make* puts those you tick in the queue. A field that only a run writes needs the grids made again: Lamina asks
+first, and the old grids stay until the new ones are done.
 
 *Save image…* saves the map as you see it; *Save options…* sets the look. *Margins*: *None* leaves the map alone, as wide
 as you type. A map with voids also gets a table of them.
@@ -97,11 +105,27 @@ Colours, the range (*whole cube*, *this slice*, *this zoom* on a zoomed map, or 
 σ in Mpc: *in 2D* of the slice, *in 3D* of the cube before the slice is taken. Classes are not smoothed, nor is a box with
 unequal sides. Colours, logarithm, clipping and fixed range are kept for each field.
 
+A map can appear before it is finished: as a *coarse preview*, or, until the range of the whole cube is known, in the *colours*
+of *this slice's range*. Its title says so, the finished map follows by itself, and *Save image…* waits for it.
+
 The velocity is drawn as arrows. Each is the mean velocity in the slice of the matter in a block of cells, with the speed as
 its length and its colour. *Component* has the speed and the velocity along each axis as maps.
 
+*Brightness from density* darkens the colours of another field where there is little matter; the small bar gives the density.
+
 *PS derivatives* chooses between ∇⟨v⟩, the gradient of the mean velocity, and ⟨∇v⟩, the mean of the streams' own gradients
 ([more](output-files.md#mean-field-grids)).
+
+The presets:
+
+- **Caustic skeleton**: the density in greys with the skeleton's walls and filaments.
+- **Expanding and collapsing**: the velocity divergence, red where the matter spreads and blue where it closes in, as bright
+  as the matter is dense.
+- **Density and streams**: one colour for each stream count, as bright as the matter is dense.
+- **Flow in a void**: the slice through the chosen void, else the largest clear of the box's faces, with streamlines in its
+  own rest frame. The circle has the δ = −0.8 radius. A click on another void goes there.
+- **Tides around voids**: the density in greys with the largest voids, as circles, and the axes of tidal compression. The
+  tides are smoothed twice as much as the voids. Both come from the same density, so part of the agreement is built in.
 
 ### Overlays
 
@@ -109,10 +133,13 @@ its length and its colour. *Component* has the speed and the velocity along each
 centre* shows the slice through it and *Close up* also magnifies the map around it.
 
 - **R_v** is the first radius where the mean density on a sphere around the minimum is back at the cosmic mean.
-- **The δ = −0.8 radius** is where the mean density inside the sphere rises through a fifth of the cosmic mean.
+- **The δ = −0.8 radius** is where the mean density inside the sphere rises through a fifth of the cosmic mean: the
+  unsmoothed density for the circles, a void's details also give it for the smoothed one. *Largest spheres of δ = −0.8*
+  leaves out a void that lies for a good part in a larger one. Early on, while most voids are not that empty, R_ell takes its
+  place.
 - **The ellipsoid** has its shape from the curvature of the density at the minimum. It ends where a curve of that shape
-  has risen to half the minimum's depth.
-- **R_eff** is the radius of the sphere with the ellipsoid's volume.
+  has risen to half the minimum's depth. **R_ell** is the radius of the sphere with its volume.
+- **R_eff** is R_ell in the void catalogue, which has it only for ellipsoids that the grid resolves and that are not too long.
 - **Dotted circles** on a map of the streams: the largest ball in each single-stream region.
 
 **Critical points** are the minima, saddles and maxima of the smoothed field.
@@ -132,6 +159,15 @@ centre* shows the slice through it and *Close up* also magnifies the map around 
 
 *Flow colour* is white, or shows the velocity across the slice or the distance from it, the speed, the direction or the
 redshift. *Flow spread* draws more lines where there is more matter (*by mass*), or as many everywhere (*uniform*).
+*Velocity frame*: with *chosen void* the void's own motion, the mean within half its radius, is taken off the velocity of the
+streamlines and arrows.
+
+**Caustic skeleton** draws the skeleton of the 3D view where the middle of the slice cuts it: walls are lines, filaments
+dots. It needs the initial conditions.
+
+**Tides** draws bars along the axis in which the tidal field compresses most: across a wall, towards a void outside it,
+around a halo. A stronger tide has a longer and darker bar; a short dark one points out of the slice. The key's bar has
+the map's scale: its number is the largest eigenvalue of ∂ᵢ∂ⱼφ without its trace, where ∇²φ = δ.
 
 **Arrows** are those of the vector field shown, over any other field those of the velocity.
 
@@ -142,14 +178,34 @@ of the velocity are compared in ∇⟨v⟩; where one has no ∇⟨v⟩, the tit
 
 The panels of the *Figure grid* show fields, redshifts or outputs side by side, each the part of the slice the map was
 zoomed to. Another field, redshift or output chosen above goes to the panels that showed the map's last one. *Colour range*
-gives panels of one field and component the same colours (*per field*) or each its own (*per panel*).
+gives panels of one field and component the same colours (*per field*) or each its own (*per panel*). While panels are
+read, the grid shows the ones that are there, and in place of the others their last picture or a *coarse* one.
+
+The presets fill the grid with one page:
+
+- **Void through time**: the density around one void at redshifts spread over its run, each panel centred on where the
+  void is then.
+  The thin line encloses two streams or more. After it is *merged* or *collapsed*, the panel follows the void's own matter.
+- **One void, six fields**: density, stream count, velocity in the void's own rest frame, divergence, shear and vorticity.
+  At one redshift the colours mean the same for every void; only those of the velocity grow with its radius. Those of the
+  divergence end at that of a void without matter.
+- **Cosmic web definitions**: the density beside its voids, walls, filaments and nodes by three definitions. The *caustic
+  class* counts the axes along which the matter there has collapsed, the *fold class* those along which it has crossed other
+  matter, and the *NEXUS+ class* goes by the shape of the density, so by its smoothing lengths and thresholds
+  ([more](running.md#node-filament-wall-or-void-from-the-density-nexus)). Each title gives the share of the box that is void.
+- **Twins at equal growth**: the output beside one from the same initial conditions with another cosmology, at the redshift
+  where the matter has had as much linear growth. The third column shows the ratio of the smoothed densities, and what has
+  folded (two streams or more) in one of the two only.
+
+The first two show the void chosen on the map, else a large one. Their axes give the distance from its centre in comoving
+Mpc. The circle has the δ = −0.8 radius; a void not yet that empty has none.
 
 ### Zoom
 
 Draw a rectangle on the map. The kind of zoom says what fills it:
 
 - **Magnify** enlarges the picture.
-- **Point values** computes the fields at the pixels, from the tessellation.
+- **Point values** computes the fields at the pixels, from the tessellation. A large zoom shows a coarse preview first.
 - **Exact cell averages** runs the program again on the rectangle, with *per side* cells.
 
 *Evaluate* computes the part of the map on screen. The steps over the map lead back to a zoom, with its values, until you
@@ -163,26 +219,52 @@ Point values and streams need the snapshot's *Tessellation*. A small one is made
 the button here or under the map, and kept in the Tessellation folder. *Keep a tessellation for zooms* on the Grids tab
 builds it with the run. For an output of curved cells, point values and streams come from Delaunay cells.
 
+The presets set the zoom and the map:
+
+- **Lowest wall between voids**: the slice through the lowest point of a wall (the cross), with the centres of the voids at
+  its two sides (the dots). The title compares the smoothed density there with that at the centre of the void whose lowest
+  way to a deeper one it is. *Next* goes to a higher wall. Left out are walls that do not stand out from the particles'
+  noise, and voids that no one slice shows together, as those across the box's edge.
+- **Wall in phase space**: the stream count around a wall of the chosen void, else of the largest. Under it, along the
+  dashed line, the velocity of every stream in the void's own rest frame, in the colour of its density. Grey marks three
+  streams or more. Drag the line to move it.
+- **Box, void, wall, fold**: a nested zoom from the whole slice to the chosen void, else to a large one, to the largest wall
+  inside it by the stream count, and to the densest place at that wall's edge. The circle is the sphere of R_v. *Evaluate*
+  gives the point values. A click on the box or the void chooses the void there.
+
 ### 3D
 
 The box is drawn as a *volume* or as *planes*. *Opacity*, *Range* and *Shading* set the look, *Detail* the
 number of cells. Choose a *Void* for a *Close up*.
 
+A field that takes long to read is shown first from a coarse copy, as a *coarse preview*, and a preset first without its
+surfaces, lines or halos. Such a picture cannot be saved; the whole one follows by itself.
+
 Below the low end of the *Range* the volume is transparent. Type its ends to give two redshifts the same: a number may lie
 outside the values there are, the slider then stays at its end. The grey line gives the share of the volume above the
 low end, and how many grid cells each cell of the volume averages. A saved picture names the simulation and the redshift.
 
-A *Preset* shows one thing instead of the map's field. A grey one says what it lacks.
+The presets show one thing instead of the map's field:
 
 - **Caustic skeleton**: the walls (red) and filaments (blue and green), found in the smoothed initial density and moved
   with the particles to this snapshot.
 - **Walls, filaments, nodes**: the matter that has collapsed along one, two or three directions.
 - **Multi-stream web**: the number of streams.
 - **Voids**: the surfaces where the smoothed density is a fifth of the mean.
-- **Folds in voids**: the streams inside the δ = −0.8 radius of the 24 largest voids.
-- **Halos**: the 2500 heaviest, coloured by their mass.
-- **Flow out of voids**: lines along the velocity from the 24 largest voids, each in its own rest frame.
+- **Folds in voids**: the streams inside the δ = −0.8 radius of the largest voids.
+- **Halos**: the heaviest, coloured by their mass.
+- **Flow out of voids**: lines along the velocity from the largest voids, each in its own rest frame.
 - **Inside one void**: the chosen *Void*, else the largest, with its flow, skeleton and halos.
+- **Formation time of walls**: the skeleton's walls, coloured by the redshift at which their matter first folded in linear
+  theory. The bright edge is folding now.
+- **Fate of voids**: the deep part of every void at this redshift, coloured by what it is at the *Later* one: lives on
+  (blue), merged with a larger void (amber) or collapsed (red); of very many voids the largest.
+- **Voids inside a void**: a large void with the smaller ones inside it that stand out from the particles' noise. A
+  ball marks the lowest point of each wall between them, darker the denser that is next to the void's centre. Shown is the
+  chosen *Void*, else one with many inside.
+- **Around one cluster**: lines along the velocity in the rest frame of the heaviest halo, coloured by the infall speed
+  (peculiar: without the Hubble flow). They end at its R₂₀₀c, the clear sphere. *Cluster* chooses another; without a
+  group catalogue, one of the densest peaks.
 
 ## Run panel and queue
 

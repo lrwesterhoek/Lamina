@@ -19,6 +19,7 @@
 #include <system_error>
 #include <thread>
 
+#include "free_later.h"
 #include "../posix_compat.h"
 #include "explore_slice.h"
 #include "util.h"
@@ -113,12 +114,13 @@ void widen(const char* from, int bytes, int64_t count, T* out) {
         }
     }
 }
-// body(i) for i in [0, n) on the OpenMP threads, the first exception rethrown
+// body(i) for i in [0, n) on the OpenMP threads, the first exception rethrown; what one thread would do alone is done
+// here (a slice's thin slabs are read a few rows at a time: starting and joining the threads takes longer than the rows)
 template <class F>
 void on_threads(int64_t n, int64_t chunk, const F& body) {
     std::exception_ptr err;
     std::atomic<bool> failed{false};
-#pragma omp parallel for schedule(dynamic, chunk)
+#pragma omp parallel for schedule(dynamic, chunk) if (n > chunk)
     for (int64_t i = 0; i < n; i++) {
         if (failed.load(std::memory_order_relaxed)) continue;
         try {
@@ -191,7 +193,7 @@ void RawColumn::read(const std::vector<int64_t>& rows, uint64_t* out) const { li
 bool IdRows::put(const uint64_t* id, int64_t r0, int64_t m) {
     const uint64_t most = uint64_t(row1_.size());
     uint64_t top = 0;
-#pragma omp parallel for schedule(static) reduction(max : top)
+#pragma omp parallel for schedule(static) reduction(max : top) if (m > 4096)
     for (int64_t i = 0; i < m; i++) {
         if (id[i] < most) row1_[int64_t(id[i])] = uint32_t(r0 + i + 1);       // (the IDs are unique)
         top = std::max(top, id[i]);
@@ -465,7 +467,7 @@ int64_t drop_particle_rows() {
         if (k.done()) freed += k.bytes;            // (a sort under way gives its memory back once it has stopped)
         let_go(k);
     }
-    g_rows.clear();
+    free_later(g_rows);
     return freed;
 }
 

@@ -7,6 +7,7 @@
 
 #include "../auto_tune.h"
 #include "../ps_merge_spill.h"
+#include "store_files.h"
 #include "../ps_particle_store.h"
 #include "../scratch_alloc.h"
 
@@ -17,107 +18,9 @@
 namespace particlestore
 {
 
-// the whole buffer at a place in the file; false on any error
-inline bool writeAt(int const fd, char const *p, size_t n, uint64_t at)
-{
-    while ( n > 0 )
-    {
-        ssize_t const w = ::pwrite( fd, p, std::min( n, size_t( 1 ) << 30 ), off_t( at ) );
-        if ( w < 0 and errno == EINTR ) continue;
-        if ( w <= 0 ) return false;
-        p += w; n -= size_t( w ); at += uint64_t( w );
-    }
-    return true;
-}
-inline bool readAt(int const fd, char *p, size_t n, uint64_t at)
-{
-    while ( n > 0 )
-    {
-        ssize_t const r = ::pread( fd, p, std::min( n, size_t( 1 ) << 30 ), off_t( at ) );
-        if ( r < 0 and errno == EINTR ) continue;
-        if ( r <= 0 ) return false;
-        p += r; n -= size_t( r ); at += uint64_t( r );
-    }
-    return true;
-}
-
-// a file of the store, gone from its folder at once: the descriptor keeps it
-inline int makeFile(std::string const &dir)
-{
-    std::string const path = dir + "/lamina_particles_" + std::to_string( long( ::getpid() ) ) + "_XXXXXX";
-    std::vector<char> name( path.begin(), path.end() );
-    name.push_back( '\0' );
-    int const fd = lamina_mkstemp_unlinked( name.data() );
-    if ( fd < 0 ) throwError( "The particle store cannot create a file in '" + dir + "': " + std::strerror( errno ) + "." );
-    return fd;
-}
-
-// bytes as the run log writes them, GB to three digits: on disk, and in memory
-inline std::string gb(double const bytes, double const unit = ::gb::kDisk)
-{
-    char b[32];
-    std::snprintf( b, sizeof(b), "%.3g GB", bytes / unit );
-    return b;
-}
-inline std::string ram(double const bytes) { return gb( bytes, ::gb::kMemory ); }
-// ... and seconds
-inline std::string seconds(std::chrono::steady_clock::time_point const t0)
-{
-    char b[32];
-    std::snprintf( b, sizeof(b), "%.3g s", std::chrono::duration<double>( std::chrono::steady_clock::now() - t0 ).count() );
-    return b;
-}
-
-// the free space the store leaves on its volume, and the most its partitions may take there at a time (a round)
-inline double keepFree() { return 1.e9 * std::max( 0., Env::real( "LAMINA_PARTICLE_STORE_KEEP_GB", 20. ) ); }
-inline double mostBytes()
-{
-    double const cap = Env::real( "LAMINA_PARTICLE_STORE_GB", 0. );
-    return cap > 0. ? cap * 1.e9 : HUGE_VAL;
-}
 inline std::string mostText(double const needed)
 {
     return "LAMINA_PARTICLE_STORE_GB allows the particle store " + gb( mostBytes() ) + " at a time, where the partitions need at least " + gb( needed );
-}
-
-inline bool sameVolume(std::string const &a, std::string const &b)
-{
-    struct stat x, y;
-    return ::stat( a.c_str(), &x ) == 0 and ::stat( b.c_str(), &y ) == 0 and x.st_dev == y.st_dev;
-}
-
-// the bytes the store may still take in 'dir': the volume's free space less what the run's other files must have there and
-// keepFree(), or what they should have where that is more ('polite')
-inline double room(std::string const &dir, std::vector<PSParticleStore::Claim> const &claims, bool const polite)
-{
-    double const f = PSMergeSpill::diskFree( dir );
-    if ( f < 0. ) return 0.;
-    double must = 0., should = 0.;
-    for (auto const &c : claims)
-        if ( sameVolume( c.dir, dir ) ) ( c.must ? must : should ) += c.bytes;
-    return std::max( 0., f - must - std::max( keepFree(), polite ? should : 0. ) );
-}
-
-// takes the blocks of a file from byte 'have' to byte 'want', where the file system can, so that nothing else written
-// meanwhile (a checkpoint, a spilled partition) finds them free
-enum class Taken { yes, full, cannot };   // (full: the disk does not hold them)
-inline Taken preallocate(int const fd, double const have, double const want)
-{
-    if ( want <= have ) return Taken::yes;
-#if defined(__APPLE__)
-    fstore_t s = {};
-    s.fst_flags = F_ALLOCATEALL;
-    s.fst_posmode = F_PEOFPOSMODE;
-    s.fst_length = off_t( want - have );
-    if ( ::fcntl( fd, F_PREALLOCATE, &s ) != -1 ) return Taken::yes;
-    return errno == ENOSPC or errno == EDQUOT ? Taken::full : Taken::cannot;
-#elif defined(__linux__)
-    if ( ::fallocate( fd, FALLOC_FL_KEEP_SIZE, off_t( have ), off_t( want - have ) ) == 0 ) return Taken::yes;
-    return errno == ENOSPC or errno == EDQUOT ? Taken::full : Taken::cannot;
-#else
-    (void)fd;
-    return Taken::cannot;
-#endif
 }
 
 // which particle of the k-th 'step' of them the sample takes: any, so that a snapshot in the order of a lattice gives
@@ -216,7 +119,9 @@ struct PSParticleStore::Impl
     std::vector<Claim> claims;        // what else the run writes, and whether the copies leave room for all of it
     bool polite = true;
     std::string dir;                  // where they go
-    int lagFile = -1;                 // the initial positions (Real, Mpc), in the snapshot's order (-1: the snapshot has them)
+    int lagFile = -1;                 // the initial positions (Real, Mpc), in the snapshot's order (-1: the snapshot or 'initial' has them)
+    std::unique_ptr<InitialPositions> initial;   // ... or their table by ParticleID, kept until the first round is written
+    double lagBytes = 0.;             // what that file takes, where a table is kept and more than one round would need it
 
     // the split
     int slabs[NO_DIM] = {}, total = 0;
@@ -225,7 +130,8 @@ struct PSParticleStore::Impl
 
     // the loop: the partitions in loading order, of which [.., written) are or were on file; 'waiting' of them not loaded yet
     std::vector<int> order;
-    std::vector<size_t> place;        // [partition] its place in 'order'
+    std::vector<size_t> place, again; // [partition] its place in 'order'; its second one
+    std::vector<int> slots;           // [partition] its copies' place in each block of the round on file
     size_t written = 0, waiting = 0;
     bool filling = false;
     std::mutex m;
@@ -240,6 +146,7 @@ struct PSParticleStore::Impl
     std::vector<Block> blocks;
     size_t first = 0;                 // the first partition (in 'order') of the round on file
     int threads = 1, verbose = 0, round = 0;
+    double most = 0.;                 // the largest velocity component (first round)
 
     ~Impl() { closeAll(); }
     void closeAll()
@@ -247,6 +154,7 @@ struct PSParticleStore::Impl
         if ( file >= 0 ) ::close( file );
         if ( lagFile >= 0 ) ::close( lagFile );
         file = lagFile = -1;
+        initial.reset();
         std::vector<Block>().swap( blocks );
     }
 
@@ -277,6 +185,8 @@ struct PSParticleStore::Impl
         return c;
     }
     double bytesOf(int const pi) const { return copies[size_t( pi )] * double( record() ); }
+    // the bytes that place i of the order adds to a round from place 'from' on: none for a partition that is there already
+    double bytesAt(size_t const i, size_t const from) const { size_t const p = place[size_t( order[i] )]; return p < i and p >= from ? 0. : bytesOf( order[i] ); }
     bool chooseFolder();
     bool fill();
     bool writeRound(size_t from, size_t to);
@@ -457,16 +367,18 @@ bool psOpenParticleStore(User_options *userOptions, double const planned, double
         userOptions->psParticleStore = store;
         return true;
     }
-    InitialPositions initial;
+    auto initialTable = std::make_unique<InitialPositions>();
+    InitialPositions &initial = *initialTable;
     userOptions->sayInitialPositions( I.initialInSnapshot );
-    if ( not I.initialInSnapshot )
-    {
-        initial.load( *userOptions, N, message );
-        if ( not u.autoTuneReport ) I.lagFile = particlestore::makeFile( I.dir );   // (a report plans and ends)
-    }
-    double const table = initial.bytes();
-    store->openPeak = listNow + table + double( N / step ) * double( sizeof(Particle_data) )
-                      + 2. * std::min( double( snapshotBlockRows() ), double( N ) ) * double( I.record() );
+    if ( not I.initialInSnapshot ) initial.load( *userOptions, N, message );
+    double const table = initial.bytes(), rows = std::min( double( snapshotBlockRows() ), double( N ) );
+    store->openPeak = listNow + table + double( N / step ) * double( sizeof(Particle_data) ) + 2. * rows * double( I.record() );
+    // The table stays in memory until the copies are written, where it has its place beside the full grids; else each
+    // particle's initial position goes to a file now, in the snapshot's order (not for a report, which plans and ends)
+    double const beside = plan.fullGrids + table + 8. * rows * double( I.record() );
+    bool const keepTable = not I.initialInSnapshot and beside <= plan.budget;
+    if ( keepTable ) { store->openPeak = std::max( store->openPeak, beside ); I.lagBytes = lagBytes; }
+    else if ( not I.initialInSnapshot and not u.autoTuneReport ) I.lagFile = particlestore::makeFile( I.dir );
     { SnapshotReader const shapes( I.segs, I.columns().list ); }   // (all 'begin' will read, checked before the work)
     SnapshotColumns c;
     c.pos = c.add( { "Coordinates" }, NO_DIM, h5PosReal() );
@@ -481,6 +393,20 @@ bool psOpenParticleStore(User_options *userOptions, double const planned, double
     Real lagMin[NO_DIM], lagMax[NO_DIM];
     for (int d = 0; d < NO_DIM; ++d) { lagMin[d] = std::numeric_limits<Real>::max(); lagMax[d] = std::numeric_limits<Real>::lowest(); }
     std::vector<Real> lag;
+    bool const oneMass = not I.masses;   // (every segment's the same)
+#if NO_DIM==3
+    // (each thread's own, put together below)
+    struct Coarse { std::vector<uint32_t> count; std::vector<float> low[3], high[3]; };
+    int const axes = u.psWindowOn ? 3 : 1;
+    size_t const cells = size_t( PSParticleStore::COARSE ) * PSParticleStore::COARSE * PSParticleStore::COARSE;
+#ifdef OPEN_MP
+    std::vector<Coarse> coarse( static_cast<size_t>( std::max( 1, omp_get_max_threads() ) ) );
+#else
+    std::vector<Coarse> coarse( 1 );
+#endif
+    double base[3], length[3];
+    for (int d = 0; d < 3; ++d) { base[d] = double( u.boxCoordinates[2*d] ); length[d] = double( u.boxCoordinates[2*d+1] ) - base[d]; }
+#endif
     {
         SnapshotReader in( I.segs, c.list );
         std::string open;
@@ -504,11 +430,24 @@ bool psOpenParticleStore(User_options *userOptions, double const planned, double
             {
                 Real lo[NO_DIM], hi[NO_DIM];
                 for (int d = 0; d < NO_DIM; ++d) { lo[d] = std::numeric_limits<Real>::max(); hi[d] = std::numeric_limits<Real>::lowest(); }
+#if NO_DIM==3
+#ifdef OPEN_MP
+                Coarse &mine = coarse[size_t( omp_get_thread_num() )];
+#else
+                Coarse &mine = coarse[0];
+#endif
+                if ( mine.count.empty() )
+                {
+                    mine.count.assign( cells, 0u );
+                    for (int d = 0; d < axes; ++d) { mine.low[d].assign( cells, 1e30f ); mine.high[d].assign( cells, -1e30f ); }
+                }
+#endif
                 #pragma omp for schedule(static) reduction(+:badPos) reduction(+:badLag) reduction(min:firstMissing) reduction(min:idLo) reduction(max:idHi)
                 for (std::ptrdiff_t i = 0; i < n; ++i)
                 {
                     idLo = std::min( idLo, id[i] );
                     idHi = std::max( idHi, id[i] );
+                    if ( not q and i + InitialPositions::AHEAD < n ) initial.soon( id[i + InitialPositions::AHEAD] );
                     Real *const l = lag.data() + i * NO_DIM;
                     if ( q )
                         for (int d = 0; d < NO_DIM; ++d) l[d] = scale ? q[i * NO_DIM + d] / I.lagUnit : q[i * NO_DIM + d];
@@ -520,6 +459,25 @@ bool psOpenParticleStore(User_options *userOptions, double const planned, double
                         lo[d] = std::min( lo[d], l[d] );
                         hi[d] = std::max( hi[d], l[d] );
                     }
+#if NO_DIM==3
+                    size_t cell = 0;
+                    double at[3];
+                    for (int d = 0; d < 3; ++d)
+                    {
+                        double t = ( double( l[d] ) - base[d] ) / length[d];
+                        t -= std::floor( t );
+                        at[d] = base[d] + t * length[d];
+                        cell = cell * size_t( PSParticleStore::COARSE ) + size_t( std::max( 0, std::min( PSParticleStore::COARSE - 1, int( t * PSParticleStore::COARSE ) ) ) );
+                    }
+                    ++mine.count[cell];
+                    for (int d = 0; d < axes; ++d)
+                    {
+                        double moved = double( scale ? x[i * 3 + d] / I.unit : x[i * 3 + d] ) - double( l[d] );
+                        moved -= length[d] * std::nearbyint( moved / length[d] );
+                        mine.low[d][cell] = std::min( mine.low[d][cell], float( at[d] + moved ) );
+                        mine.high[d][cell] = std::max( mine.high[d][cell], float( at[d] + moved ) );
+                    }
+#endif
                 }
                 #pragma omp critical(particle_store_extent)
                 for (int d = 0; d < NO_DIM; ++d) { lagMin[d] = std::min( lagMin[d], lo[d] ); lagMax[d] = std::max( lagMax[d], hi[d] ); }
@@ -529,7 +487,8 @@ bool psOpenParticleStore(User_options *userOptions, double const planned, double
             if ( firstMissing < missing ) { missing = firstMissing; missingID = id[size_t( missing ) - b->at]; break; }
             // the mass in the snapshot's order, as averageDensity (subpartition.h) sums the list
             if ( w ) for (std::ptrdiff_t i = 0; i < n; ++i) store->totalMass += double( w[i] );
-            else     for (std::ptrdiff_t i = 0; i < n; ++i) store->totalMass += double( mass );
+            else if ( oneMass ) store->totalMass = sumOfEqual( double( mass ), b->at + b->n );
+            else for (std::ptrdiff_t i = 0; i < n; ++i) store->totalMass += double( mass );
             for (size_t k = b->at / step; k * step < b->at + b->n; ++k)
             {
                 size_t const row = k * step + particlestore::pick( k, step ), i = row - b->at;
@@ -558,6 +517,21 @@ bool psOpenParticleStore(User_options *userOptions, double const planned, double
             }
         }
     }
+#if NO_DIM==3
+    for (Coarse &mine : coarse)
+    {
+        if ( mine.count.empty() ) continue;
+        bool const one = store->coarseCount.empty();
+        if ( one ) store->coarseCount.swap( mine.count );
+        else for (size_t k = 0; k < cells; ++k) store->coarseCount[k] += mine.count[k];
+        for (int d = 0; d < axes; ++d)
+        {
+            std::vector<float> &low = store->coarseLow[d], &high = store->coarseHigh[d];
+            if ( one ) { low.swap( mine.low[d] ); high.swap( mine.high[d] ); continue; }
+            for (size_t k = 0; k < cells; ++k) { low[k] = std::min( low[k], mine.low[d][k] ); high[k] = std::max( high[k], mine.high[d][k] ); }
+        }
+    }
+#endif
     if ( missing < std::numeric_limits<std::ptrdiff_t>::max() )
         throwError( "Particle ID ", missingID, " from main file not found in Lagrangian file." );
     nonFinitePositions( badPos, N, "position", u.inputFilename );
@@ -629,6 +603,12 @@ bool psOpenParticleStore(User_options *userOptions, double const planned, double
     label() << "the snapshot's globals and " << store->sample.size() << " sampled particles in "
             << particlestore::seconds( t0 );
     if ( I.lagFile >= 0 ) message << "; the initial positions in a file of " << particlestore::gb( lagBytes );
+    if ( keepTable )
+    {
+        message << "; the initial positions stay in memory (" << particlestore::ram( table ) << ") until each partition's particles are written";
+        store->tableBytes = table;
+        I.initial = std::move( initialTable );
+    }
     message << ".\n" << MESSAGE::Flush;
     return true;
 }
@@ -677,12 +657,17 @@ void PSParticleStore::split(std::vector<Real> const (&lo)[NO_DIM], std::vector<R
 }
 
 
-bool PSParticleStore::begin(std::vector<int> const &partitions, std::vector<Claim> const &claims, int const verboseLevel)
+bool PSParticleStore::begin(std::vector<int> const &partitions, std::vector<Claim> const &claims, int const verboseLevel, bool const otherWay)
 {
     Impl &I = *impl;
     I.order = partitions;
     I.place.assign( size_t( I.total ), partitions.size() );
-    for (size_t i = 0; i < partitions.size(); ++i) I.place[size_t( partitions[i] )] = i;
+    I.again = I.place;
+    for (size_t i = 0; i < partitions.size(); ++i)
+    {
+        size_t const pi = size_t( partitions[i] );
+        ( I.place[pi] == partitions.size() ? I.place : I.again )[pi] = i;
+    }
 #ifdef OPEN_MP
     I.threads = std::max( 1, omp_get_max_threads() );
 #endif
@@ -692,7 +677,7 @@ bool PSParticleStore::begin(std::vector<int> const &partitions, std::vector<Clai
     if ( partitions.empty() ) { I.closeAll(); return true; }
     while ( I.chooseFolder() )
     {
-        if ( I.fill() ) return true;
+        if ( I.fill() ) { fastest = I.most; return true; }
         if ( I.error ) refusal = "'" + I.dir + "': " + std::strerror( I.error );
         if ( I.file >= 0 ) ::close( I.file );
         I.file = -1;
@@ -702,6 +687,7 @@ bool PSParticleStore::begin(std::vector<int> const &partitions, std::vector<Clai
     I.closeAll();
     capped = I.roomy and not I.error;
     if ( capped ) refusal = particlestore::mostText( I.needed );
+    if ( otherWay ) return false;
     if ( I.named and capped ) throwError( "'--particle-store': " + refusal + "." );
     if ( I.named )
         throwError( "'--particle-store': '" + I.dir + "' has too little room for the partitions' particles, even a few partitions at a time, beyond the "
@@ -716,7 +702,7 @@ bool PSParticleStore::begin(std::vector<int> const &partitions, std::vector<Clai
 bool PSParticleStore::Impl::chooseFolder()
 {
     double all = 0., largest = 0.;
-    for (int const pi : order) { all += bytesOf( pi ); largest = std::max( largest, bytesOf( pi ) ); }
+    for (size_t i = 0; i < order.size(); ++i) { all += bytesAt( i, 0 ); largest = std::max( largest, bytesOf( order[i] ) ); }
     needed = std::max( largest, all / 32. );
     roomy = false;
     for (int const pass : { 0, 1 })
@@ -725,10 +711,10 @@ bool PSParticleStore::Impl::chooseFolder()
         double most = 0.;
         for (std::string const &f : folders)
         {
-            double const free = particlestore::room( f, claims, polite ), r = std::min( free, particlestore::mostBytes() );
+            double const room = particlestore::room( f, claims, polite ), free = std::max( 0., room - lagBytes ), r = std::min( free, particlestore::mostBytes() );
             roomy = roomy or free >= needed;
             if ( r > most ) { most = r; dir = f; }
-            if ( r >= all ) { dir = f; return true; }
+            if ( std::min( room, particlestore::mostBytes() ) >= all ) { dir = f; return true; }   // (one round needs no file of the initial positions)
         }
         if ( most > 0. and most >= ( polite ? std::max( largest, all / 8. ) : needed ) ) return true;
     }
@@ -748,11 +734,17 @@ bool PSParticleStore::Impl::fill()
     if ( file < 0 ) file = particlestore::makeFile( dir );
     while ( true )
     {
-        double const disk = held + particlestore::room( dir, claims, polite ), space = std::min( cap, disk );
-        capped = cap < disk and cap >= particlestore::mostBytes();   // (not halved below)
-        double expected = 0.;
+        double disk = held + particlestore::room( dir, claims, polite ), space = std::min( cap, disk ), expected = 0.;
         size_t to = from;
-        while ( to < order.size() and expected + bytesOf( order[to] ) <= space ) expected += bytesOf( order[to++] );
+        auto const choose = [&]() { expected = 0.; for (to = from; to < order.size() and expected + bytesAt( to, from ) <= space; ++to) expected += bytesAt( to, from ); };
+        choose();
+        if ( to < order.size() and lagBytes > 0. )   // (a later round reads the initial positions from a file, written with this one)
+        {
+            disk = std::max( 0., disk - lagBytes );
+            space = std::min( cap, disk );
+            choose();
+        }
+        capped = cap < disk and cap >= particlestore::mostBytes();   // (not halved below)
         if ( to == from )
         {
             if ( not polite ) return false;
@@ -779,16 +771,20 @@ bool PSParticleStore::Impl::writeRound(size_t const from, size_t const to)
 {
     auto const t0 = std::chrono::steady_clock::now();
     size_t const rec = record();
-    size_t const n = to - from;
+    size_t n = 0;
     std::vector<int> slot( size_t( total ), -1 );
-    for (size_t i = from; i < to; ++i) slot[size_t( order[i] )] = int( i - from );
+    for (size_t i = from; i < to; ++i)
+        if ( slot[size_t( order[i] )] < 0 ) slot[size_t( order[i] )] = int( n++ );
     blocks.clear();
 
     // a block of rows in 'pieces', each counted, then written behind the pieces before it: the copies of a partition stay
     // in the snapshot's order whatever the threads
     int const pieces = 64;
+    std::vector<double> speed( static_cast<size_t>( pieces ), 0. );   // (each one's largest velocity component)
     std::vector<std::vector<uint64_t>> at( static_cast<size_t>( pieces ), std::vector<uint64_t>( n ) );
     std::vector<Real> lag;
+    bool const keepLag = initial and to < order.size();   // (the rounds to come read them back)
+    if ( keepLag and lagFile < 0 ) lagFile = particlestore::makeFile( dir );
     std::vector<char> out[2];
     std::future<int> writing;   // (its errno, 0: written)
     int now = 0;
@@ -806,6 +802,7 @@ bool PSParticleStore::Impl::writeRound(size_t const from, size_t const to)
         in.stop();
         wrote();
         held = std::max( held, double( end ) );
+        if ( keepLag ) { ::close( lagFile ); lagFile = -1; }   // (gives its room back: the next try writes it anew)
         return false;
     };
     while ( SnapshotReader::Block const *b = in.next() )
@@ -820,7 +817,31 @@ bool PSParticleStore::Impl::writeRound(size_t const from, size_t const to)
         {
             Real const *const q = b->col<Real>( size_t( c.lag ) );
             bool const scale = lagUnit != Real(1.);
-            for (size_t i = 0; i < lag.size(); ++i) lag[i] = scale ? q[i] / lagUnit : q[i];
+            #pragma omp parallel for schedule(static) num_threads(threads)
+            for (std::ptrdiff_t i = 0; i < std::ptrdiff_t( lag.size() ); ++i) lag[size_t(i)] = scale ? q[i] / lagUnit : q[i];
+        }
+        else if ( initial )
+        {
+            std::ptrdiff_t const rows = std::ptrdiff_t( b->n );
+            bool all = true;   // (as the first pass found; the snapshot may have changed since)
+            #pragma omp parallel for schedule(static) num_threads(threads) reduction(&&:all)
+            for (std::ptrdiff_t i = 0; i < rows; ++i)
+            {
+                if ( i + InitialPositions::AHEAD < rows ) initial->soon( id[i + InitialPositions::AHEAD] );
+                all = initial->find( id[i], &lag[size_t(i) * NO_DIM] ) and all;
+            }
+            if ( not all )
+            {
+                full();
+                throwError( "The snapshot's ParticleIDs are not those of its first reading: the file was changed during the run." );
+            }
+            if ( keepLag and not particlestore::writeAt( lagFile, reinterpret_cast<char const *>( lag.data() ), lag.size() * sizeof(Real), uint64_t( b->at ) * NO_DIM * sizeof(Real) ) )
+            {
+                int const e = errno ? errno : EIO;
+                full();
+                error = e;
+                return false;
+            }
         }
         else if ( not particlestore::readAt( lagFile, reinterpret_cast<char *>( lag.data() ), lag.size() * sizeof(Real), uint64_t( b->at ) * NO_DIM * sizeof(Real) ) )
         {
@@ -862,6 +883,12 @@ bool PSParticleStore::Impl::writeRound(size_t const from, size_t const to)
             for (int k = 0; k < pieces; ++k)
                 for (size_t i = rowsOf( k ); i < rowsOf( k + 1 ); ++i)
                 {
+                    if ( v and round == 0 )
+                        for (int d = 0; d < NO_DIM; ++d)
+                        {
+                            double const y = std::fabs( double( v[i * NO_DIM + size_t( d )] ) * double( f ) );
+                            if ( not ( y <= speed[size_t(k)] ) ) speed[size_t(k)] = std::isfinite( y ) ? y : std::numeric_limits<double>::infinity();
+                        }
                     bool made = false;
                     forPartitions( &lag[i * NO_DIM], s1, s2, [&](int const pi)
                     {
@@ -898,16 +925,20 @@ bool PSParticleStore::Impl::writeRound(size_t const from, size_t const to)
     }
     if ( not wrote() ) return full();
     held = std::max( held, double( end ) );
+    initial.reset();   // (no round to come, or they are on file)
+    lagBytes = 0.;
     first = from;
+    if ( round == 0 ) most = *std::max_element( speed.begin(), speed.end() );
     ++round;
+    slots.swap( slot );
     {
         std::lock_guard<std::mutex> lock( m );
         written = to;
-        waiting = n;
+        waiting = to - from;
     }
     MESSAGE::Message message( verbose );
     message << MESSAGE::cBold() << "PS-DTFE:" << MESSAGE::cReset() << " particle store: " << end / rec << " particle copies of "
-            << ( n == order.size() ? "the" : "partitions " + std::to_string( from + 1 ) + "-" + std::to_string( to ) + " of the" ) << " "
+            << ( to - from == order.size() ? "the" : "partitions " + std::to_string( from + 1 ) + "-" + std::to_string( to ) + " of the" ) << " "
             << order.size() << " partitions to compute, " << particlestore::gb( double( end ) ) << " in '" << dir << "', in " << particlestore::seconds( t0 )
             << ( to == order.size() ? "" : capped ? " (LAMINA_PARTICLE_STORE_GB allows no more at once; the next ones once these are loaded)"
                                                   : " (the disk holds no more at once; the next ones once these are loaded)" ) << ".\n" << MESSAGE::Flush;
@@ -915,10 +946,10 @@ bool PSParticleStore::Impl::writeRound(size_t const from, size_t const to)
 }
 
 
-void PSParticleStore::load(int const pi, std::vector<Particle_data> *const wanted)
+void PSParticleStore::load(int const pi, std::vector<Particle_data> *const wanted, bool const again)
 {
     Impl &I = *impl;
-    size_t const place = I.place[size_t( pi )];
+    size_t const place = ( again ? I.again : I.place )[size_t( pi )];
     if ( place >= I.order.size() )
     {
         if ( wanted == nullptr ) return;   // (cached when the store was written, and still)
@@ -946,7 +977,7 @@ void PSParticleStore::load(int const pi, std::vector<Particle_data> *const wante
         }
         if ( place < I.first ) throwError( "internal: partition ", pi, "'s particles were taken from the store before." );
     }
-    size_t const s = place - I.first, rec = I.record();
+    size_t const s = size_t( I.slots[size_t( pi )] ), rec = I.record();
     uint64_t n = 0;
     if ( wanted )
         for (Impl::Block const &b : I.blocks) n += b.start[s + 1] - b.start[s];
@@ -1005,7 +1036,7 @@ PSParticleStore::PSParticleStore() {}
 PSParticleStore::~PSParticleStore() = default;
 void PSParticleStore::split(std::vector<Real> const (&)[NO_DIM], std::vector<Real> const (&)[NO_DIM], Real const []) {}
 bool PSParticleStore::begin(std::vector<int> const &, std::vector<Claim> const &, int) { return false; }
-void PSParticleStore::load(int, std::vector<Particle_data> *) {}
+void PSParticleStore::load(int, std::vector<Particle_data> *, bool) {}
 void PSParticleStore::close() {}
 bool psOpenParticleStore(User_options *, double, double) { return false; }
 bool psMoveToStore(User_options *, std::vector<Particle_data> *) { return false; }

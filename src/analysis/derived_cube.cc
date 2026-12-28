@@ -48,8 +48,10 @@ int64_t derived_cube_parts(int64_t n, const DerivedField& field, int64_t most) {
 }
 
 bool derived_cube(const float* vel, int64_t n, double box, const DerivedField& field, int64_t most, float* out,
-                  const std::function<bool()>& go_on, bool* finite) {
+                  const std::function<bool()>& asked, bool* finite, const std::atomic<bool>* flag) {
     if (finite) *finite = true;
+    auto halted = [flag] { return flag && flag->load(std::memory_order_relaxed); };
+    auto go_on = [&] { return !halted() && asked(); };
     // the wave numbers, the Nyquist one left out (as half_wavenumbers of explore_slice.cc)
     std::vector<double> k(static_cast<size_t>(n / 2 + 1));
     for (int64_t m = 0; m <= n / 2; m++) k[size_t(m)] = (2.0 * M_PI / box) * double(m);
@@ -86,6 +88,7 @@ bool derived_cube(const float* vel, int64_t n, double box, const DerivedField& f
 #pragma omp for collapse(2) schedule(dynamic, 1)
                     for (int64_t j = j0; j < j1; j++)
                         for (int64_t b = 0; b < blocks; b++) {
+                            if (halted()) continue;
                             const int64_t kb = k0 + b * kBlock, w = std::min(kBlock, k1 - kb);
                             float nan = 0;
                             for (int64_t i = 0; i < n; i++) {
@@ -137,6 +140,7 @@ bool derived_cube(const float* vel, int64_t n, double box, const DerivedField& f
                 std::vector<double> sum(static_cast<size_t>(nk)), acc(static_cast<size_t>(nk)), trace(static_cast<size_t>(nk));
 #pragma omp for schedule(dynamic, 1)
                 for (int64_t i = i0; i < std::min(n, i0 + group); i++) {
+                    if (halted()) continue;
                     const float* v = vel + i * layer;
                     float nan = 0;
                     float* const c0 = layer_of.data();

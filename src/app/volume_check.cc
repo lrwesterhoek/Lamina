@@ -49,6 +49,20 @@ double seconds_since(std::chrono::steady_clock::time_point t) {
     return std::chrono::duration<double>(std::chrono::steady_clock::now() - t).count();
 }
 
+// drawn in strips the picture is 'whole' byte for byte, also after one that was given up
+template <class Draw>
+bool same_in_strips(const QImage& whole, Draw&& draw) {
+    std::atomic<bool> stop{false};
+    const bool same = draw(&stop) == whole;
+    stop = true;
+    try {
+        draw(&stop);
+    } catch (const vol::Cancelled&) {
+    }
+    stop = false;
+    return same && draw(&stop) == whole;
+}
+
 json::object one_cube(VolumeGpu& gpu, const json::object& c, int index) {
     std::array<int64_t, 3> shape{};
     for (int k = 0; k < 3; k++) shape[size_t(k)] = int64_t(num(c.at("shape").as_array()[size_t(k)]));
@@ -107,6 +121,10 @@ json::object one_cube(VolumeGpu& gpu, const json::object& c, int index) {
         const QImage img = gpu.render(cam, lo, hi, w, h, half, flag(v, "shade"), flag(v, "jitter"));
         const double gpu_ms = gpu.last_ms();
         const auto mp = gpu.last_params();
+        const bool strips = flag(v, "strips");
+        const bool same = strips && same_in_strips(img, [&](const std::atomic<bool>* stop) {
+            return gpu.render(cam, lo, hi, w, h, half, flag(v, "shade"), flag(v, "jitter"), stop);
+        });
         const auto t1 = std::chrono::steady_clock::now();
         const auto ref = vol::raymarch_cpu(gpu.levels_of(half && gpu.ready(p->key, true))->data(),
                                            *gpu.blocks_of(half && gpu.ready(p->key, true)), table, mp, w, h, nullptr,
@@ -131,6 +149,7 @@ json::object one_cube(VolumeGpu& gpu, const json::object& c, int index) {
                        {"cpu_alpha", cpu_alpha / (double(w) * h)}, {"step", mp.step}, {"k", mp.k},
                        {"shape", json::array{mp.shape[0], mp.shape[1], mp.shape[2]}}, {"masked", mp.masked},
                        {"clear", json::array{mp.c0, mp.c1}}};
+        if (strips) o["strips_same"] = same;
         if (mp.debug) {                          // LAMINA_MARCH_DEBUG: where the two marches' counts differ
             int64_t det_less = 0, det_more = 0, drop_less = 0, drop_more = 0, smp_diff = 0;
             json::array ex;
@@ -176,7 +195,8 @@ json::object one_scene(VolumeGpu& gpu, const json::object& r) {
     const auto b = ps::build(q);
     const auto& p = *b->volume;
     auto cam = camera(r.at("cam").as_object());
-    if (r.contains("fit")) cam.fit(q.lo, q.hi, num(r.at("fit")));
+    const bool finds = ps::find(q.id)->finds;    // (its own window)
+    if (r.contains("fit")) cam.fit(finds ? p.lo : q.lo, finds ? p.hi : q.hi, num(r.at("fit")));
     const int w = int(num(r.at("width"))), h = int(num(r.at("height"))), layers = r.contains("layers") ? int(num(r.at("layers"))) : 14;
     std::array<float, 3> back{0, 0, 0};
     for (size_t k = 0; k < 3 && r.contains("back"); k++) back[k] = float(num(r.at("back").as_array()[k]));
@@ -197,6 +217,9 @@ json::object one_scene(VolumeGpu& gpu, const json::object& r) {
     const double turn_ms = gpu.last_ms();
     img = gpu.render_scene(cam, p.lo, p.hi, w, h, half, b->look.shade, flag(r, "jitter"), back, quick, layers);
     const double gpu_ms = gpu.last_ms();
+    const bool same = same_in_strips(img, [&](const std::atomic<bool>* stop) {
+        return gpu.render_scene(cam, p.lo, p.hi, w, h, half, b->look.shade, flag(r, "jitter"), back, quick, layers, stop);
+    });
     const auto t1 = std::chrono::steady_clock::now();
     const auto ref = scene::draw_cpu(*b->scene, {gpu.levels_of(half)->data(), gpu.blocks_of(half), &table}, gpu.last_params(),
                                      scene::view_of(cam, *b->scene, w, h, back), w, h, quick, layers);
@@ -218,7 +241,7 @@ json::object one_scene(VolumeGpu& gpu, const json::object& r) {
         g.write(reinterpret_cast<const char*>(ref.data()), std::streamsize(ref.size() * 4));
     }
     return {{"id", q.id}, {"gpu_ms", gpu_ms}, {"first_ms", first_ms}, {"turn_ms", turn_ms}, {"cpu_ms", cpu_ms}, {"max", most}, {"mean", sum / n},
-            {"over2", double(over2) / n}, {"over24", double(over24) / n}};
+            {"over2", double(over2) / n}, {"over24", double(over24) / n}, {"strips_same", same}};
 }
 }  // namespace
 

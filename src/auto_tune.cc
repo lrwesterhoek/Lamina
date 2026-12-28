@@ -11,6 +11,7 @@
 #include "posix_compat.h"
 #include <fstream>
 #include <map>
+#include <mutex>
 #include <set>
 #include <functional>
 #include <sstream>
@@ -18,6 +19,8 @@
 #include "cache_key_lines.h"
 #include "ps_point_eval.h"
 #include "message.h"
+#include "run_mode.h"
+#include "thread_count.h"
 // real width rather than a literal that would drift the next time a bit is added
 #include "CGAL_triangulation/ps_caustic_class.h"
 #include "CGAL_triangulation/ps_flat_partition.h"

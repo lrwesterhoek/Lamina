@@ -49,13 +49,15 @@ NAMES = {name: re.compile(p) for name, p in {               # the name of the th
     "Halos": r"(?i:\bhaloes\b)",
     "Exact, Sampled": r"\bFast\b(?!-)",
     "this computer": r"(?i:\bmachines?\b)",
+    "why there is no such picture: needs a whole periodic box, the box's size, PS-DTFE's streams, an output":
+        r"needs (?:a|the) whole (?:cubic )?box\b|\bneeds the box size\b|\bneeds the (?:stream count|number of streams)\b|\bno stream counts?\b|^no output$",
 }.items()}
 ALLOWED = {re.compile(p): why for p, why in {
     r"^lamina-app: .*": "the messages of the app's test drivers, on a terminal",
     r"under 0\.1 s|^0\.0 s$|< 0\.1 GB": "the least that a worked out time or size says",
     r"[Tt]wice the memory": "float64 beside float32: a ratio, the same on every computer",
     r"Gadget(?: HDF5)?(?: or|,)?(?: Gadget)? binary|binary file": "the format of a file",
-    r"PS-DTFE \(phase space\)|Halos in phase space": "what PS stands for, and phase space itself as a figure's subject",
+    r"PS-DTFE \(phase space\)|(?:Halos|Wall) in phase space": "what PS stands for, and phase space itself as a figure's subject",
     r"[Ss]ample points (?:file|per pixel)|(?:take no|outputs need) sample points": "points of a file of one's own, or in a pixel",
     r"Gaussian σ|σ8|\(σ\)|σ: the smoothing length|dispersion σ": "the width of a Gaussian, σ8, a number of standard deviations, a field",
     r"^(?:no data root|no data folder|data root not found| sample points from ')$": "words that a program's log is searched for",

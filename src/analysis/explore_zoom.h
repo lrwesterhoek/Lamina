@@ -182,6 +182,7 @@ ZoomFields load_exact_fields(const std::string& root, const std::vector<int64_t>
 // the zoom's plane of a field (rows = rest[0], columns = rest[1]), averaged over the slab as the map averages it
 // (choice 33: velocity by mass, the rest by volume, flags and classes from the middle cell); nullopt when the zoom
 // has no such field. 'center' the slab's cell holding the slice (index - i0).
+bool zoom_has_plane(const ZoomFields& f, const std::string& name, const std::string& component);     // ... is not nullopt
 std::optional<Plane> zoom_plane(const ZoomFields& f, const std::string& name, const std::string& component, int axis,
                                 int64_t center = 0);
 

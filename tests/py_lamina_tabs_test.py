@@ -6,6 +6,7 @@
 Every tab, tooltip, menu and message as the owner reads it: tests/golden/app/py_lamina_tabs_test.json (_app_golden.py).
 Usage:  python3 tests/py_lamina_tabs_test.py      (exit 0 = pass; needs ./lamina, the tab part needs ./lamina-app)"""
 import array
+import difflib
 import json
 import os
 import random
@@ -20,6 +21,7 @@ from pathlib import Path
 
 from _app_golden import AppGolden, outline, plain_env, plain_home, plain_repo
 from _harness import REPO, Skip, check, hide_dtfe_runs, setup, summary
+from _slow_disk import SlowDisk
 
 TMP = Path(setup("lamina_tabs_", paths=("python", "tests/reference/gui", "tests"), mpl_agg=True))
 hide_dtfe_runs(TMP)                      # a run of the machine's own is not part of these checks
@@ -64,7 +66,7 @@ def t_presets():
                         timeout=300, env={**os.environ, "LAMINA_REPO": str(REPO)})
     assert pr.returncode == 0, pr.stderr[-500:]
     got = json.loads(pr.stdout)
-    bad, mine = [], len(P.BUILTIN_PRESETS)                # (the names of the app's own are its texts)
+    bad, mine = [], len(P.BUILTIN_PRESETS)                # (the names of the app's own are its texts; it has one more)
     for c, g in zip(cases, got):
         is_run = "estimator" in c["spec"] and "sim" in c["spec"]
         spec = (rs.RunSpec if is_run else rs.CustomSpec).from_dict(json.loads(json.dumps(c["spec"])))
@@ -72,7 +74,7 @@ def t_presets():
         changed = P.apply_preset(spec, c["settings"], c["planes"])
         want = {"changed": changed, "capture": P.capture((rs.RunSpec if is_run else rs.CustomSpec).from_dict(
                     json.loads(json.dumps(c["spec"])))), "names": P.preset_names(c["settings"])[mine:]}
-        g["names"] = g["names"][mine:]
+        g["names"] = g["names"][mine + 1:]
         g["capture"] = {k: v for k, v in g["capture"].items() if k in want["capture"]}      # (the app keeps more: t_own_presets)
         after = spec.to_dict()
         gspec = g["spec"]
@@ -305,6 +307,41 @@ def t_tabs_words(tmp):
                 beside[i] = key
         mine = _job_reports.as_the_grids_tab(jobs, [4, 33])
         say_tab(f"Grids, a new hi-res slice: {name}", app_tabs(mine, [1], tmp, env=plain_env(TMP), folders=folders)["tabs"][0], beside[1])
+
+
+def t_in_threads(tmp):
+    """A person's window asks the disk in threads and fills its lists as the answers come; the windows of the other tests here read it
+    before they go on. Once all has been answered, the pages, the checks, the commands and the buttons are the same; so too after another
+    simulation was chosen, and with headers that no earlier session has read."""
+    from PySide6.QtCore import QSettings
+    root, own = tab_root(tmp)
+    other = root / "TNG100" / "TNG100-3-Dark" / "snapdir_099"
+    other.mkdir(parents=True, exist_ok=True)
+    shutil.copy(root / "TNG50" / "TNG50-3-Dark" / "snapdir_099" / "combined_099.hdf5", other)
+    pages, steps = list(THEIRS), tmp / "threads.json"
+    for k, (name, jobs) in enumerate(tab_cases(root, own)):
+        ini = [tmp / f"threads {k} {how}.ini" for how in ("at once", "in threads", "at once again")]
+        for f in ini:
+            s = QSettings(str(f), QSettings.IniFormat)
+            for key, d in jobs.items():
+                s.setValue(key, json.dumps(d))
+            s.sync()
+        env = [plain_env(TMP, LAMINA_CACHE_DIR=tmp / f"threads {k} cache {how}") for how in range(2)]
+        there = {"fields": [{"simulation": "TNG100-3-Dark"}]}
+        want = app_tabs(None, pages, tmp, env=env[0], app_args=["--settings", str(ini[0])], plan=True)["tabs"]
+        steps.write_text(json.dumps({"steps": [{"job_pages": pages}, {"tab": 1}, there, {"job_pages": pages}]}))
+        pr = subprocess.run([str(APP), "--settings", str(ini[1]), "--explore-steps", str(steps)], capture_output=True, text=True, timeout=300, env=env[1])
+        assert pr.returncode == 0, pr.stderr[-800:]
+        got = [x["job_pages"] for x in json.loads(pr.stdout) if "job_pages" in x]
+        for what, a, b in [("as it starts", got[0], want)] + ([] if name == "fresh" else [
+                ("another simulation", got[1], app_tabs(None, pages, tmp, env=env[0], app_args=["--settings", str(ini[2])], plan=True,
+                                                          do=[*({"tab": i} for i in (*pages, 1)), {"set": there["fields"]}])["tabs"])]):
+            for x, y in zip(a, b, strict=True):
+                for part in y:
+                    m, n = (outline(z[part]) if part in ("bar", "data_panel", "page") else [f"{k}: {v}" for k, v in z[part].items()] if part == "panel"
+                            else [str(z[part])] for z in (x, y))
+                    assert x[part] == y[part], "\n".join([f"{name}, {what}: {TABS[y['tab']]}, {part}, in threads (-) and at once (+)",
+                                                         *difflib.unified_diff(m, n, lineterm="", n=2)])
 
 
 def t_tng_file(tmp):
@@ -1426,6 +1463,13 @@ def t_expected_time(tmp):
                                 "what": "TNG50-3-Dark", "particles": 540 ** 3 if kind == "tessellation" else 0}) + "\n")
     # a run in partitions writes the tessellation it keeps itself; the server writes the one of a run in one partition after it
     said("two snapshots", 5, 10)                                                # 2 (4 + 1) min
+    # a run that made the copies of its grids itself leaves less to the steps after it: such a time counts over the older ones
+    older = store.read_text()
+    for like, minutes in (("ps: mean-field grids, voids", 3), ("ps: mean-field grids, their coarse copies, voids", 5)):
+        store.write_text(older + json.dumps({**here, "kind": "after grids", "like": like, "cells": 512 ** 3, "seconds": 60 * minutes, "fields": [], "particles": 0,
+                                             "what": "TNG50-3-Dark"}) + "\n")
+        said(f"two snapshots, after steps '{like}'", 4 + minutes, 2 * (4 + minutes))
+    store.write_text(older)
     log("whole box", "density_a velocity_a", "4m 0s", machine(here["machine"]), when=6, more=" --partition 1 1 1")
     whole = {"advanced": {"partition": 1}}
     said("two snapshots in one partition", 7, 14, **whole)                       # 2 (4 + 1 + 2) min: no tessellation is there
@@ -1807,6 +1851,35 @@ def t_figures(qa, A, tmp):
     assert not bad, "figure lists differ (C++, Python): " + "\n".join(repr(b)[:800] for b in bad)
 
 
+def t_figures_shown(tmp):
+    """The figures of a person's window, looked for and decoded in threads: the list, a filter that reads no folder again, each picture at
+    the size of its place, the ones beside it made ahead; one that was drawn again meanwhile is shown as it is now."""
+    from PIL import Image
+    figs = tmp / "shown figures"
+    figs.mkdir()
+    now = time.time()
+    for k, (name, size) in enumerate((("a.png", (400, 200)), ("b.png", (200, 400)), ("c.png", (300, 300)), ("d.png", (300, 100)))):
+        Image.new("RGB", size, (10 * k, 0, 0)).save(figs / name)
+        os.utime(figs / name, (now - k, now - k))
+    (figs / "e.png").write_bytes(b"no picture")
+    os.utime(figs / "e.png", (now - 9, now - 9))
+    wide = tmp / "wide.png"
+    Image.new("RGB", (900, 100)).save(wide)
+    steps = tmp / "shown.json"
+    steps.write_text(json.dumps({"steps": [
+        {"tab": 1}, {"figures_tab": "", "roots": [str(figs)], "row": 0}, {"quiet": 20000}, {"figures_tab": "", "row": 1}, {"figures_tab": "", "row": 4},
+        {"copy": [[str(wide), str(figs / "b.png")]]}, {"figures_tab": "", "row": 1}, {"figures_tab": "D.PNG"}, {"figures_tab": "nothing"}]}))
+    pr = subprocess.run([str(APP), "--explore-steps", str(steps)], capture_output=True, text=True, timeout=300,
+                        env=plain_env(TMP, LAMINA_FIGURES_ROOT=figs))
+    assert pr.returncode == 0, pr.stderr[-500:]
+    first, quiet, second, broken, again, one, none = json.loads(pr.stdout)
+    names = ["a.png", "b.png", "c.png", "d.png", "e.png"]
+    assert [x["figures"] for x in (first, second, broken, again, one, none)] == [names] * 4 + [["d.png"], []], (first, one, none)
+    shape = [x["preview"][0] / x["preview"][1] for x in (first, second, again, one)]          # (in whole pixels)
+    assert all(abs(got / want - 1) < 0.03 for got, want in zip(shape, [2.0, 0.5, 9.0, 3.0])) and broken["preview"] == "No preview" and none["preview"] == "No new figures", (shape, broken, none)
+    assert sum(x.startswith("figures:") for x in quiet["quiet_made"]) == 2, quiet          # (b and c: the next two, and none before a)
+
+
 def t_export(tmp):
     """The Figures tab's export: one figure into a file, some or all of them into a folder, as PNG, PDF or both. A figure
     saved as a PNG and a PDF is one line and keeps its own files; an image alone becomes a PDF page of its size; the
@@ -1885,6 +1958,192 @@ def t_last_folder(tmp):
     assert second == [[str(c)], [str(home)]], second
 
 
+class Asleep:
+    """The app on a data folder whose disk sleeps for some of the steps; the queue is paused, unless it is to run."""
+
+    def __init__(self, tmp, below, jobs, paused=True, **disk):
+        self.disk, self.ini, self.file = SlowDisk(tmp, below, **disk), tmp / "kept.ini", tmp / "steps.json"
+        self.jobs = {**{k: json.dumps(v) for k, v in jobs.items()}, "setup_done": "true"}
+        self.first = [{"results": "Queue", "button": "Pause queue"}] if paused else []
+
+    def go(self, *steps, env=None):
+        """What the steps on the job tabs say. A list: such steps, among them the disk's "sleep" and "wake"; a number: so many
+        milliseconds. Neither waits for what the disk is asked. A session in which an item of the menu was grey is held again: a
+        busy computer has let more than the 200 ms go by that it stays on after a change."""
+        from PySide6.QtCore import QSettings
+        words = {"sleep": self.disk.sleep(), "wake": self.disk.wake()}
+        steps = [{"job_tabs": [words.get(x, x) if isinstance(x, str) else x for x in s], "no_wait": True, "dump": True} if isinstance(s, list)
+                 else {"sleep": s, "no_wait": True} if isinstance(s, int) else s for s in steps]
+        self.file.write_text(json.dumps({"steps": self.first + steps}))
+        for _ in range(5):
+            self.disk.reset()
+            self.ini.unlink(missing_ok=True)
+            kept = QSettings(str(self.ini), QSettings.IniFormat)
+            for k, v in self.jobs.items():
+                kept.setValue(k, v)
+            kept.sync()
+            pr = subprocess.run([str(APP), "--settings", str(self.ini), "--explore-steps", str(self.file)], capture_output=True, text=True, timeout=300,
+                                env=self.disk.env(env or plain_env(TMP)))
+            assert pr.returncode == 0, pr.stderr[-800:]
+            self.all = json.loads(pr.stdout)
+            said = [x for x in self.all if "job_tabs" in x]
+            if all(one.get("enabled", True) for x in said for one in x["job_tabs"]):
+                break
+        assert not self.disk.noted(), ("the window waits for the disk", self.disk.noted())
+        return [x["job_tabs"][-1] | {"status_bar": x.get("status_bar")} for x in said]
+
+    def queued(self):
+        """The settings of the jobs in the queue that the session left."""
+        from PySide6.QtCore import QSettings
+        return [j["spec"] for j in json.loads(QSettings(str(self.ini), QSettings.IniFormat).value("queue", "[]"))]
+
+
+def click_root(root):
+    """The Grids and the Plots job of a small simulation in this data folder."""
+    mini_root(root)
+    of = {"data_root": str(root), "sim": "MINI", "snapshots": [99]}
+    return {"spec": {**of, "grid": 16}, "plots": {**of, "sets": ["maps"]}}
+
+
+def grids(**rows):
+    return {"set": [{f"grids_{r}": v} for r, v in rows.items()]}
+
+
+SETTLE = {"sleep": 100}
+
+
+def t_at_the_click(tmp):
+    """On a data disk that sleeps, Add to queue, Copy commands and Export commands take the job that stood there at the click,
+    whatever is typed before the disk answers."""
+    root, out = tmp / "click" / "data", tmp / "click exported"
+    jobs = click_root(root)
+    out.mkdir(exist_ok=True)
+    queue = Asleep(tmp / "click_queue", root, jobs)
+    said = queue.go({"tab": 1}, ["sleep", grids(prefix="ps_first"), {"menu": "Add to queue"}], 1500, [grids(prefix="ps_second", grid="64")], 1500, ["wake"],
+                    SETTLE, [{"tab": 1}])
+    kept = [(j["output_prefix"], j["grid"]) for j in queue.queued()]
+    assert kept == [("ps_first", 16)] and ["16³" in x for x in said[-1]["queue"]] == [True], (kept, said[-1]["queue"])
+    assert said[-1]["jobs"]["spec"]["output_prefix"] == "ps_second", said[-1]["jobs"]["spec"]
+    copy = Asleep(tmp / "click_copy", root, jobs, longest=6)
+    said = copy.go({"tab": 1}, ["sleep", grids(prefix="ps_first"), {"menu": "Copy commands"}, {"menu": "Export commands…"}], 1500, [grids(prefix="ps_second")],
+                   {"export_to": str(out), "what": "asked"}, [{"tab": 1}])
+    for text in (said[-1]["clipboard"], (out / "lamina-job.sh").read_text()):
+        assert "ps_first" in text and "ps_second" not in text, text
+
+
+def t_run_elsewhere(tmp):
+    """Run on a data disk that sleeps, then another tab before it answers: the job of the click runs."""
+    root = tmp / "elsewhere" / "data"
+    jobs = click_root(root)
+    for name, tab in (("Explore", 4), ("Plots", 3)):
+        prefix = f"ps_{name.lower()}"
+        run = Asleep(tmp / f"click_run_{name}", root, jobs, paused=False)
+        said = run.go({"tab": 1}, ["sleep", grids(prefix=prefix), {"menu": "Run"}], 1500, [{"tab": tab}, grids(prefix="ps_later")], 1500, ["wake"], SETTLE,
+                      [{"wait": True}], [{"tab": 1}])
+        assert (root / f"MINI/snapdir_099/{prefix}.a_den").is_file(), (name, said[-1]["log"][-800:])
+        assert not list(root.glob("MINI/snapdir_099/ps_later*")) and "plot_" not in said[-1]["log"], (name, said[-1]["log"])
+
+
+def t_once_only(tmp):
+    """The tick for one run only goes at the click, of the page that the job is of and no other, though another tab is shown when the
+    disk answers."""
+    root = tmp / "once" / "data"
+    app = Asleep(tmp / "once_only", root, click_root(root))
+    said = app.go({"tab": 1}, [{"tab": 3}, {"set": [{"plots_redraw": True}]}, {"tab": 1}], SETTLE, ["sleep", grids(again=True), {"menu": "Add to queue"}],
+                  [{"tab": 3}], 1500, ["wake"], SETTLE, [{"tab": 1}])
+    ticks = [(x["jobs"]["spec"]["start_over"], x["jobs"]["plots"]["redraw"]) for x in said]
+    assert [j["start_over"] for j in app.queued()] == [True] and ticks == [(False, True)] * 5, (app.queued(), ticks)
+
+
+def t_not_started(tmp):
+    """A job that cannot start any more when the disk answers: the status bar says why, and its tick for one run only is back,
+    unless the page has other settings by then."""
+    root = tmp / "not started" / "data"
+    mini_root(root)
+    away = root.with_name("away")
+    base = {"data_root": str(root), "sim": "MINI", "snapshots": [99], "grid": 16}
+    for more, back in (([], True), ([{"set": [{"grids_grid": "32"}]}], False)):
+        app = Asleep(tmp / f"not_started_{back}", root, {"spec": base})
+        said = app.go({"tab": 1}, ["sleep", {"set": [{"grids_again": True}]}, {"menu": "Run"}, *more, {"rename": [str(root), str(away)]}], 1000, ["wake"],
+                      {"sleep": 100}, [{"tab": 1}], [{"rename": [str(away), str(root)]}])
+        after = said[-2]
+        assert after["status_bar"].startswith("Not started: Data folder not found") and not after["log"], (after["status_bar"], after["log"])
+        assert [x["jobs"]["spec"]["start_over"] for x in said[:1]] == [False] and after["jobs"]["spec"]["start_over"] is back, (back, after["jobs"]["spec"])
+
+
+def t_own_file_chosen(tmp):
+    """A file of one's own chosen before the disk has answered about the one before it: the output folder follows the last one, for a
+    job queued at once too."""
+    root = tmp / "own chosen" / "data"
+    first = mini_root(root)
+    files = [first]
+    for n in (33, 4):
+        files.append(root / f"MINI/snapdir_{n:03d}/combined_{n:03d}.hdf5")
+        files[-1].parent.mkdir(exist_ok=True)
+        shutil.copy(first, files[-1])
+    custom = {**rs.CustomSpec().to_dict(), "input_file": str(files[0]), "output_dir": str(first.parent), "output_name": "mine", "grid": 16}
+    app = Asleep(tmp / "own_chosen", root, {"custom": custom, "spec": {"data_root": str(root), "sim": "MINI"}})
+    choose = lambda f: {"set": [{"own_file": str(f)}]}  # noqa: E731
+    said = app.go({"tab": 2}, ["sleep", choose(files[1])], 1000, [choose(files[2])], 500, ["wake"], {"sleep": 100}, [{"tab": 2}])
+    now = said[-1]["jobs"]["custom"]
+    assert (now["input_file"], now["output_dir"]) == (str(files[2]), str(files[2].parent)), now
+    app = Asleep(tmp / "own_chosen", root, {"custom": custom, "spec": {"data_root": str(root), "sim": "MINI"}})
+    said = app.go({"tab": 2}, ["sleep", choose(files[1]), choose(files[2]), {"menu": "Add to queue"}, choose(files[1]), choose(files[0])], 500, ["wake"],
+                  {"sleep": 100}, [{"tab": 2}])
+    queued, now = app.queued(), said[-1]["jobs"]["custom"]
+    assert [(j["input_file"], j["output_dir"]) for j in queued] == [(str(files[2]), str(files[2].parent))], queued
+    assert (now["input_file"], now["output_dir"]) == (str(files[0]), str(first.parent)), ("back to the one whose rows are there", now)
+
+
+def t_unread(tmp):
+    """A file that gives an input/output error for once: nothing is remembered of it. One's own file gets its format when it can be
+    read (until then no job starts on it), and a download is whole."""
+    import h5py
+    root, own = tmp / "unread" / "data", tmp / "unread" / "ic.dat"
+    shutil.copy(mini_root(root), own)
+    chunk = root / "MINI/snapdir_050/snap_050.0.hdf5"
+    chunk.parent.mkdir(exist_ok=True)
+    with h5py.File(chunk, "w") as h:
+        h.create_group("Header").attrs["NumFilesPerSnapshot"] = 1
+    custom = {**rs.CustomSpec().to_dict(), "input_file": "", "grid": 16}
+    env = plain_env(TMP, LAMINA_CACHE_DIR=tmp / "unread" / "cache")
+
+    def session(*steps, fails=None, **more):
+        app = Asleep(tmp / "unread" / "app", None, {"custom": custom, "spec": {"data_root": str(root), "sim": "MINI"}, **more}, fails=fails)
+        return app.go(*steps, env=env), app.queued()
+    choose = [{"set": [{"own_file": str(own)}]}]
+    steps = [{"tab": 2}, choose, {"sleep": 300}, [{"menu": "Add to queue"}], {"sleep": 300}, [{"tab": 2}]]
+    said, none = session(*steps, fails=own)
+    _, queued = session(*steps)
+    assert [j["input_type"] for j in queued] == [105], queued
+    assert not none and said[-1]["status_bar"] == f"Not added to the queue: cannot read {own}", (none, said[-1]["status_bar"])
+
+    def commands_now(fails=None):
+        disk = SlowDisk(tmp / "unread" / "app", None, fails=fails)
+        of = {"data_root": str(root), "sim": "MINI", "snapshots": [50]}
+        return app_tabs({"spec": of, "data": of}, [0], tmp, env=disk.env(env))["tabs"][0]["panel"]["commands"]
+    first, then = commands_now(chunk), commands_now()
+    assert "download_snapshots.sh" in first and "download_snapshots.sh" not in then and "merge" in then, (first, then)
+
+
+def t_typed_name(tmp):
+    """A simulation or an output prefix that is being typed when the lists arrive stays as it is."""
+    root, away = tmp / "typed_name" / "data", tmp / "typed_name" / "away"
+    mini_root(root)
+    jobs = {k: {"data_root": str(root), "sim": "MINI"} for k in ("spec", "data", "plots")}
+    for tab, field, text in ((0, "data_simulation", "TNG300-1-Dark"), (3, "plots_prefix", "ps_ot")):
+        new = root / f"NEW{tab}"
+        shutil.copytree(root / "MINI", away)
+        (root / "MINI/snapdir_099" / f"ps_new{tab}.a_den").unlink(missing_ok=True)
+        (tmp / "typed_name" / "grids").write_bytes(b"")
+        app = Asleep(tmp / "typed_name" / "app", root, jobs)
+        app.go({"tab": 1}, [{"rename": [str(away), str(new)]}, {"rename": [str(tmp / "typed_name" / "grids"), str(root / f"MINI/snapdir_099/ps_new{tab}.a_den")]},
+                            "sleep", {"tab": tab}, {"tick": "none", "typing": {field: text}}], 500, ["wake"], {"job_pages": [tab]})
+        page = next(x["job_pages"][0] for x in app.all if "job_pages" in x)
+        box = next(w for w in _widgets([page["data_panel"], page["page"]]) if w["kind"] == "combo" and w["editable"] and w.get("text") == text)
+        assert f"NEW{tab}" in json.dumps(page) or f"ps_new{tab}" in json.dumps(box), "the lists did arrive"
+
+
 def app_part():
     if not APP.is_file():
         raise Skip("./lamina-app is not built (make lamina-app)")
@@ -1900,6 +2159,8 @@ def app_part():
           "(the Qt app == the launcher)", lambda: t_tabs(qa, A, tmp), required=True)
     words.check("the job tabs, the panel over them and the run panel's checks, as the owner reads them", lambda: t_tabs_words(tmp),
                 required=True)
+    check("the disk asked in threads: the pages, checks and buttons are those of a window that reads it at once", lambda: t_in_threads(tmp),
+          required=True)
     words.check("a file of one's own that is a snapshot of a simulation in the data folder: the note under the File row, its button "
                 "(that simulation and snapshot on the Grids page), no note for a file elsewhere", lambda: t_tng_file(tmp),
                 windows=None, required=True)
@@ -1962,11 +2223,23 @@ def app_part():
                 "data folder: its runs at once", lambda: t_load_own_runs(tmp), windows=None, required=True)
     check("the Figures tab after a run: what it wrote under the figures roots, a filter, all figures, nothing new "
           "(== the launcher's FigureBrowser)", lambda: t_figures(qa, A, tmp), required=True)
+    check("the Figures tab of a person's window: the list, a filter, the pictures decoded in a thread, those beside them ahead",
+          lambda: t_figures_shown(tmp), required=True)
     words.check("the Figures tab's export: one figure, several, all; PNG, PDF, both; a folder that holds some already",
                 lambda: t_export(tmp), windows=None, required=True)
     words.check("the menu bar: the items, their order and shortcuts", lambda: t_menus(tmp), required=True)
     check("Export figures and the script of Export commands start in the folder used last, each in its own", lambda: t_last_folder(tmp),
           required=True)
+    check("a data disk that sleeps: Add to queue, Copy and Export take the job of the click", lambda: t_at_the_click(tmp), windows=None, required=True)
+    check("a data disk that sleeps: the job of the click runs, whichever tab is shown when it answers", lambda: t_run_elsewhere(tmp), windows=None, required=True)
+    check("a data disk that sleeps: the tick for one run only goes at the click, of the job's own page", lambda: t_once_only(tmp), windows=None, required=True)
+    check("a job that cannot start when the disk answers: the status bar says why, its tick for one run only is back",
+          lambda: t_not_started(tmp), windows=None, required=True)
+    check("a file of one's own chosen while the disk is asked about another: the output folder is the last one's", lambda: t_own_file_chosen(tmp),
+          windows=None, required=True)
+    check("a file that cannot be read for once: its format and a download's state are known the next time", lambda: t_unread(tmp),
+          windows=None, required=True)
+    check("a name being typed when the lists arrive stays", lambda: t_typed_name(tmp), windows=None, required=True)
 
 
 def main():

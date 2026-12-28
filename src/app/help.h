@@ -100,7 +100,17 @@ private:
 // Each program with its git revision and the time it was built; app: what 'lamina-app --version' says
 class AboutDialog : public QDialog {
 public:
-    AboutDialog(const std::string& app, QWidget* parent) : QDialog(parent) {
+    using Programs = std::vector<std::pair<const char*, std::string>>;
+    // what each says of itself (a thread's work)
+    static Programs programs() {
+        Programs out;
+        for (const char* name : {"lamina", "PS-DTFE", "DTFE"}) {
+            const std::string exe = jobs::places().repo + "/" + name;
+            out.emplace_back(name, QFile::exists(QString::fromStdString(exe)) ? run_capture({exe, "--version"}, 10.0, true).value_or("") : "not built");
+        }
+        return out;
+    }
+    AboutDialog(const std::string& app, const Programs& others, QWidget* parent) : QDialog(parent) {
         setWindowTitle("About Lamina");
         auto* v = new QVBoxLayout(this);
         auto* grid = new QGridLayout;
@@ -112,10 +122,7 @@ public:
             grid->addWidget(l, 0, c);
         }
         add(grid, "Lamina (app)", app);
-        for (const char* name : {"lamina", "PS-DTFE", "DTFE"}) {
-            const std::string exe = jobs::places().repo + "/" + name;
-            add(grid, name, QFile::exists(QString::fromStdString(exe)) ? run_capture({exe, "--version"}, 10.0, true).value_or("") : "not built");
-        }
+        for (const auto& [name, said] : others) add(grid, name, said);
         v->addLayout(grid);
         auto* buttons = new QDialogButtonBox(QDialogButtonBox::Close);
         connect(buttons, &QDialogButtonBox::rejected, this, &QDialog::reject);

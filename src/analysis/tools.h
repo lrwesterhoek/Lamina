@@ -56,6 +56,7 @@ int run_runs_place(int argc, char** argv);  // ... that place, for one snapshot
 int run_job(int argc, char** argv);
 int run_streams(int argc, char** argv);     // the per-stream maps of a --ps-cell-streams output (src/cell_stream_maps.h)
 int run_stream_velocities(int argc, char** argv);   // every stream at chosen points: density, velocity, start
+int explore_tables_tool(int argc, char** argv);  // 'explore tables': what Explore's presets read, made ahead (tool_tables.cc)
 int run_fold_class(int argc, char** argv);     // void, wall, filament or halo from the axes along which matter has crossed
 int run_multistream(int argc, char** argv);    // the share of the volume with three streams or more, counted at points (sheet_count.h)
 int run_nexus(int argc, char** argv);       // node, filament, wall or void: the NEXUS+ map over several scales (nexus.h)

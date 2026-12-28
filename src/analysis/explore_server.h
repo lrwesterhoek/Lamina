@@ -47,6 +47,7 @@ ServerPlan server_plan(const OutputSet& o, const ServerInputs& in);
 TessState tess_state(const ServerPlan& p);
 // built already, or small enough to build in memory: loaded without asking (ServerMixin.tess_quick)
 bool tess_quick(const ServerPlan& p, double ram_bytes = 0);
+bool tess_quick(const ServerPlan& p, const TessState& now, double ram_bytes = 0);          // (its state asked for already)
 // Building a plan's tessellation, as run_times.h keeps its time; record_build adds one that built all of it ('before':
 // what was there)
 times::Timing build_work(const ServerPlan& p);
@@ -55,6 +56,7 @@ void record_build(const ServerPlan& p, const TessState& before, double seconds, 
 double cache_need_gb(const ServerPlan& p, const ServerCost& cost);
 // the group's line while nothing runs on the output (ServerMixin.tessellation_text)
 std::string tessellation_text(const ServerPlan& p, double ram_bytes = 0);
+std::string tessellation_text(const ServerPlan& p, const TessState& now, double ram_bytes = 0);
 std::string loaded_text(const QueryServer& s);       // 'N vertices'
 // a load's or build's line from its log so far (ServerMixin._poll_build)
 std::string build_progress(const std::string& log_tail, double elapsed, bool ready);
@@ -90,9 +92,18 @@ PointZoomPlan point_zoom_plan(const OutputSet& o, const ZoomRegion& z, int sub =
 // evaluate it on the server: every pixel the plain mean of its sub x sub points (density, gradients, streams, scalar);
 // the velocity mass-weighted (choice 45: each point's sum rho_s v_s / sum rho_s, the pixel's sum rho V / sum rho) and the
 // dispersion the pixel's mass-weighted second moment about that mean (the points' own dispersions plus their spread);
-// the fold class OR-ed (a caustic through any of its points marks the pixel); in chunks of
-// whole pixel rows. 'progress(done, total)' between chunks; false cancels (throws "cancelled").
-ZoomFields point_zoom_eval(const PointZoomPlan& p, QueryServer& s,
-                           const std::function<bool(uint64_t, uint64_t)>& progress = nullptr);
+// the fold class OR-ed (a caustic through any of its points marks the pixel).
+// In requests of about kPartSeconds each; 'progress(done, total)' between them, false cancels (throws "cancelled").
+// 'coarse': given a first picture of the region, of at most kCoarsePoints points on pixels spread evenly over it (the
+// whole zoom's values there), where the zoom has several times as many. 'between': called where no request is out, so
+// that another one may go to the server
+struct PointZoomCalls {
+    std::function<bool(uint64_t, uint64_t)> progress;
+    std::function<void(ZoomFields)> coarse;
+    std::function<void()> between;
+};
+inline constexpr double kPartSeconds = 0.15;
+inline constexpr uint64_t kCoarsePoints = uint64_t(1) << 17;
+ZoomFields point_zoom_eval(const PointZoomPlan& p, QueryServer& s, const PointZoomCalls& calls = {});
 
 }  // namespace lamina::explore

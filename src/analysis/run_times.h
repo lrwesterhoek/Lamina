@@ -7,6 +7,7 @@
 // count as an older engine and are used only while no similar run names one. A time from another size is scaled and
 // rough.
 #pragma once
+#include <cstdint>
 #include <optional>
 #include <string>
 #include <vector>
@@ -50,9 +51,11 @@ std::optional<Expected> expect(const Timing& wanted);      // from the recorded 
 // The largest peak memory of the last three similar runs of this very size; nullopt when it has not run.
 std::optional<double> similar_peak_gb(const std::vector<Timing>& runs, const Timing& wanted);
 
-// The steps after a snapshot's grid run that are timed together ("after grids"), as Timing::like; bricks: "0", "1", "all";
-// tng: TNG_FIELDS
-std::string steps_after(bool mean_field, const std::string& mean_field_extra, bool coarse, const std::string& bricks, bool voids, const std::string& tng);
+// The steps after a snapshot's grid run that are timed together ("after grids"), as Timing::like; coarse, bricks: the copies that they
+// make, "0", "1", "all", or "rest" (of the grids made after the run alone: the run has made those of its own); tng: TNG_FIELDS;
+// tables: EXPLORE_TABLES without the void fates
+std::string steps_after(bool mean_field, const std::string& mean_field_extra, const std::string& coarse, const std::string& bricks, bool voids,
+                        const std::string& tng, const std::string& tables);
 
 // A search for the voids or the critical points of a grid of n cells a side smoothed over sigma_cells: the size, and as
 // 'like' the smoothing where it is short (the many small extrema take the time then), after 'how'

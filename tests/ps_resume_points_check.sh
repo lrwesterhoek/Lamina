@@ -103,7 +103,8 @@ OMP_NUM_THREADS=4 LAMINA_TEST_EXIT_AFTER_PARTITIONS=3 "$BIN" "$SNAP" "$TMP/f" "$
     > "$TMP/f2.log" 2>&1; rc=$?
 [ "$rc" = 137 ] && [ "${before:-0}" -ge 20 ] && grep -q "this run starts over and replaces it" "$TMP/f2.log" \
     && [ "$(merged_count "$FK")" = 3 ] && [ "$(points_list "$FK")" = "$(merged_list "$FK")" ]
-check "R7 ${before:-?} old points files, then $(points_list "$FK" | wc -w | tr -d ' ') after the fresh run's first writes (its 3 partitions)" $?
+ok=$?; now="$(points_list "$FK" | wc -w | tr -d ' ')"     # (a "$(...)" in the text would reset $?)
+check "R7 ${before:-?} old points files, then $now after the fresh run's first writes (its 3 partitions)" $ok
 
 echo ">> R8: the look-ahead path (--max-concurrent 1, LAMINA_OVERLAP=1)"
 L=(env OMP_NUM_THREADS=4 LAMINA_OVERLAP=1)
@@ -124,7 +125,7 @@ ok1=1
     && [ "$(points_list "$SCK")" = "$(merged_list "$SCK")" ] && ok1=0
 OMP_NUM_THREADS=4 "$BIN" "$SNAP" "$TMP/s" "${C[@]}" --max-concurrent 4 --scratch-dir "$SCR" --resume > "$TMP/s2.log" 2>&1; rc2=$?
 [ "$ok1" = 0 ] && [ "$rc2" = 0 ] && [ ! -e "$SCK" ] && same "$TMP/ref" "$TMP/s"
-check "R10 the points.<i> files beside the checkpoint in the scratch folder ($(basename "$SCK")); resumed byte-identical" $?
+check "R10 the points.<i> files beside the checkpoint in the scratch folder (${SCK##*/}); resumed byte-identical" $?
 
 echo ">> R9: a killed --gpu run"
 OBJ="$PS_OBJ"

@@ -3,17 +3,21 @@
 #include <algorithm>
 #include <atomic>
 #include <cmath>
+#include <cstdio>
 #include <functional>
 #include <limits>
 #include <cstring>
 #include <filesystem>
 #include <list>
+#include <map>
 #include <mutex>
 #include <numeric>
 
 #include "../posix_compat.h"
 #include "explore_flow.h"
+#include "free_later.h"
 #include "explore_slice.h"
+#include "explore_view.h"
 #include "grid.h"
 #include "groupcat.h"
 #include "halocat.h"
@@ -29,7 +33,13 @@ using vol::Progress;
 namespace {
 constexpr int kLargestVoids = 24;                // of which the folds and the outflow are shown
 constexpr size_t kMostHalos = 2500;
+constexpr int kMostFates = 400, kMostInside = 20;       // voids drawn: with their fates, inside another
 constexpr double kVoidLevel = 0.2;               // the voids' surfaces: this share of the mean density
+constexpr int kMostClusters = 20;                // to choose from
+constexpr double kClusterReach = 4.5;            // the window's half side, in the cluster's radii
+constexpr size_t kMostNeighbours = 150;
+constexpr double kLeastNeighbour = 1e-3;         // of the cluster's mass
+constexpr std::array<int, 3> kRim{255, 116, 92}, kThread{232, 236, 242}, kGlass{140, 209, 255}, kNeighbour{255, 214, 110};
 constexpr std::array<int, 3> kWall{237, 61, 51}, kFilament{92, 158, 255}, kUmbilic{77, 237, 120}, kNode{255, 214, 77};
 
 void stage(Progress* p, const char* what, int64_t total = 0) {
@@ -54,8 +64,11 @@ fs::path sim_root(const OutputSet& o) {
     return f ? fs::path(*f).parent_path().parent_path() : fs::path();
 }
 bool has_catalogue(const OutputSet& o) {
-    const fs::path root = sim_root(o);
-    return !root.empty() && o.snap && !groupcat_files(root, *o.snap).empty();
+    if (!o.snap) return false;
+    return last_answer<bool>("catalogue|" + o.root + "|" + std::to_string(*o.snap), [&] {
+        const fs::path root = sim_root(o);
+        return !root.empty() && !groupcat_files(root, *o.snap).empty();
+    }, true);
 }
 // the smoothing for a box: 3 Mpc in one of 110 Mpc, with its square root (caustic_skeleton.h default_smoothing)
 double smoothing_for(double box) { return std::max(0.5, std::round(2 * 3.0 * std::sqrt(box / 110.0)) / 2); }
@@ -97,6 +110,10 @@ const std::vector<Preset>& all() {
         {"halos", "Halos", false, false, false},
         {"flow", "Flow out of voids", true, false, false},
         {"one_void", "Inside one void", true, true, true},
+        {"ages", "Formation time of walls", false, true, false},
+        {"fates", "Fate of voids", false, false, false, false, "fates"},
+        {"inside", "Voids inside a void", true, false, true, false, "tree"},
+        {"cluster", "Around one cluster", false, false, false, true},
     };
     return v;
 }
@@ -119,14 +136,42 @@ std::string why_not(const std::string& id, const std::shared_ptr<const OutputSet
     if (!o.has("density")) return "needs the density";
     if (p->voids)
         if (const std::string why = voids_applicable(&o); !why.empty()) return why;
+    if (*p->table && !o.wraps()) return "needs a whole periodic box";
+    if (id == "fates") return tables::no_particles(o.file("density")->path).empty() ? "" : "needs the particles beside the grids";
     if (id == "classes") return o.has("caustic_class") ? "" : "needs PS-DTFE's caustic classes";
     if (id == "halos") return has_catalogue(o) ? "" : "needs a group catalogue";
-    if (id == "flow" || id == "one_void") return o.has("velocity") ? "" : "needs the velocity";
-    if (id == "skeleton") {
+    if (id == "flow" || id == "one_void" || id == "cluster") return o.has("velocity") ? "" : "needs the velocity";
+    if (id == "skeleton" || id == "ages") {
         std::string why;
         return skel::inputs(o, ics, ic_roots, &why) ? "" : why;
     }
     return "";
+}
+
+std::string look(const OutputSet& o, const std::string& ics, const std::vector<std::string>& ic_roots) {
+    std::string why;
+    const auto in = skel::inputs(o, ics, ic_roots, &why);
+    return (in ? in->snapshot + "|" + in->ics + "|" + std::to_string(in->particles) + "|" + fmt_g(in->growth, 9) : why) + "|" +
+           (has_catalogue(o) ? "halos" : "");
+}
+
+std::vector<std::string> needs(const std::string& id) {
+    static const std::map<std::string, std::vector<std::string>>& of = *new std::map<std::string, std::vector<std::string>>{
+        {"skeleton", {"density"}},
+        {"classes", {"density", "caustics"}},
+        {"streams", {"streams"}},
+        {"voids", {"density"}},
+        {"folds", {"density", "streams"}},
+        {"halos", {"density"}},
+        {"flow", {"density", "velocity"}},
+        {"one_void", {"density", "velocity"}},
+        {"ages", {"density"}},
+        {"fates", {"density"}},
+        {"inside", {"density"}},
+        {"cluster", {"density", "velocity"}},
+    };
+    const auto it = of.find(id);
+    return it == of.end() ? std::vector<std::string>{} : it->second;
 }
 
 std::optional<Smoothing> smoothing_of(const Request& q) {
@@ -137,9 +182,19 @@ std::optional<Smoothing> smoothing_of(const Request& q) {
         if (!in) return std::nullopt;
         return Smoothing{skel::default_smoothing(*in), std::ceil(10 * skel::least_smoothing(*in)) / 10};
     }
-    if (q.id != "voids") return std::nullopt;
     const double L = q.out->length()[0];
+    if (*p->table && q.out->box) {                       // (the table made ahead, also on a coarse grid)
+        const double own = q.id == "fates" ? tables::fates_smoothing(L) : tables::inside_smoothing(L);
+        return Smoothing{own, std::min(own, std::ceil(10 * 1.5 * L / double(std::min<int64_t>(tables::kCells, q.out->n))) / 10)};
+    }
+    if (q.id != "voids") return std::nullopt;
     return Smoothing{smoothing_for(L), std::ceil(10 * 1.5 * L / 256) / 10};
+}
+
+double table_smoothing(const Request& q) {
+    const Preset* p = find(q.id);
+    const auto range = p && *p->table ? smoothing_of(q) : std::nullopt;
+    return !range ? 0 : q.smoothing > 0 ? std::max(q.smoothing, range->least) : range->value;
 }
 
 std::string smoothing_name(const std::string& id) {
@@ -158,30 +213,42 @@ Request request_of(const boost::json::object& j, const std::shared_ptr<const Out
     if (const auto* v = j.if_contains("smoothing")) q.smoothing = num(*v);
     if (const auto* v = j.if_contains("ics")) q.ics = std::string(v->as_string());
     if (const auto* v = j.if_contains("row")) q.row = int64_t(num(*v));
+    if (const auto* v = j.if_contains("cluster")) q.cluster = int(num(*v));
+    if (const auto* v = j.if_contains("table")) q.table = std::string(v->as_string());
+    if (const auto* v = j.if_contains("later")) q.later = int(num(*v));
     if (const auto* v = j.if_contains("voids")) {
         auto c = std::make_shared<VoidCatalogue>();
         boost::json::array raw08;
+        std::vector<bool> shown;
         for (const auto& e : v->as_array()) {
             const auto& a = e.as_array();
             c->centres.push_back({num(a.at(0)), num(a.at(1)), num(a.at(2))}), c->r_v.push_back(num(a.at(3)));
-            if (a.size() > 4) raw08.push_back(a.at(4));                 // (null: none)
+            if (a.size() > 4 && !a.at(4).is_bool()) raw08.push_back(a.at(4));                 // (null: none)
+            shown.push_back(!a.back().is_bool() || a.back().as_bool());
         }
         if (!raw08.empty()) c->raw["raw08_mpc"] = raw08;
         const auto lo = out->lo();
-        c->shown.assign(c->size(), true), c->box = out->length()[0], c->lo.assign(lo.begin(), lo.end());
+        c->shown = shown, c->box = out->length()[0], c->lo.assign(lo.begin(), lo.end());
         q.voids = c;
     }
     return q;
 }
 
-std::vector<double> void_radii(const VoidCatalogue& c) {
+namespace {
+// out to where the matter inside is a fifth of the mean density (NaN: none is)
+std::vector<double> fifth_radii(const VoidCatalogue& c) {
     const size_t n = c.size();
-    const double none = std::numeric_limits<double>::quiet_NaN();
-    auto good = [](const std::vector<double>& v) { return std::count_if(v.begin(), v.end(), [](double x) { return std::isfinite(x) && x > 0; }); };
-    std::vector<double> r(n, none);
+    std::vector<double> r(n, std::numeric_limits<double>::quiet_NaN());
     if (const auto* a = c.raw.if_contains("raw08_mpc"); a && a->is_array() && a->as_array().size() == n)
         for (size_t k = 0; k < n; k++)
             if (const auto& v = a->as_array()[k]; v.is_number()) r[k] = v.to_number<double>();
+    return r;
+}
+}  // namespace
+
+std::vector<double> void_radii(const VoidCatalogue& c) {
+    auto good = [](const std::vector<double>& v) { return std::count_if(v.begin(), v.end(), [](double x) { return std::isfinite(x) && x > 0; }); };
+    const auto r = fifth_radii(c);
     return good(r) >= 3 ? r : good(c.drawn.r) ? c.drawn.r : c.r_v;
 }
 
@@ -190,6 +257,11 @@ double void_radius(const VoidCatalogue& c, int64_t k) {
     for (const auto& r : {void_radii(c), c.drawn.r, c.r_v})
         if (i < r.size() && std::isfinite(r[i]) && r[i] > 0) return r[i];
     return std::numeric_limits<double>::quiet_NaN();
+}
+
+std::string radius_name(const VoidCatalogue& c, int64_t k) {
+    const double r = void_radius(c, k);
+    return r == fifth_radii(c)[size_t(k)] ? "δ = −0.8 radius" : r == c.drawn.r[size_t(k)] ? "R_ell" : "R_v";
 }
 
 namespace {
@@ -201,8 +273,8 @@ std::vector<double> radii_with(const VoidCatalogue& c, int64_t first) {
 }
 }  // namespace
 
-std::vector<int64_t> largest_voids(const VoidCatalogue& c, int most, int64_t first) {
-    const auto r = radii_with(c, first);
+std::vector<int64_t> largest_voids(const VoidCatalogue& c, int most, int64_t first, const std::vector<double>* radii) {
+    const auto r = radii ? *radii : radii_with(c, first);
     std::vector<int64_t> rows, out;
     auto good = [&](size_t k) { return k < r.size() && std::isfinite(r[k]) && r[k] > 0; };
     // those the map and the lists show: the distinct ones
@@ -229,19 +301,31 @@ std::vector<int64_t> largest_voids(const VoidCatalogue& c, int most, int64_t fir
     return out;
 }
 
+void add_largest(VoidCatalogue& c) {
+    c.r_largest = fifth_radii(c);
+    size_t shown = 0, empty = 0;
+    for (size_t k = 0; k < c.shown.size(); k++) shown += c.shown[k], empty += c.shown[k] && std::isfinite(c.r_largest[k]);
+    c.early = 2 * empty < shown;
+    if (c.early) c.r_largest = c.drawn.r;
+    c.shown_largest.assign(c.size(), false);
+    for (const int64_t k : largest_voids(c, std::numeric_limits<int>::max(), -1, &c.r_largest)) c.shown_largest[size_t(k)] = c.shown[size_t(k)];
+}
+
 std::string key_of(const Request& q) {
     std::string k = q.id + "|" + (q.out ? q.out->root : "") + "|" + std::to_string(q.detail) + "|" + fmt_g(q.smoothing, 6);
     for (double v : {q.lo[0], q.lo[1], q.lo[2], q.hi[0], q.hi[1], q.hi[2]}) k += "|" + fmt_g(v, 9);
     const Preset* p = find(q.id);
     if (!p || !q.out) return k;
+    if (p->finds) k += "|" + std::to_string(q.cluster);
     if (p->voids && q.voids) k += "|" + std::to_string(q.voids->size()) + "|" + fmt_g(q.voids->sigma, 9) + "|" + std::to_string(q.row);
     // the files it is made from: written again, they are another picture
     auto file = [&](const std::string& path) { k += "|" + file_identity(path).value_or("-"); };
     for (const char* field : {"density", "velocity", "streams", "caustic_class"})
         if (const FieldFile* f = q.out->file(field)) file(f->path);
-    if (q.id == "halos" || p->close_up)
+    if (q.id == "halos" || p->close_up || p->finds)
         if (has_catalogue(*q.out))
             for (const auto& f : groupcat_files(sim_root(*q.out), *q.out->snap)) file(f);
+    if (*p->table) file(q.table), k += "|" + std::to_string(q.later);
     if (p->skeleton && q.walls) {
         const auto in = skel::inputs(*q.out, q.ics, q.ic_roots);
         k += in ? "|" + skel::kept_file(*in, q.smoothing) : "|-";
@@ -263,7 +347,7 @@ double need_bytes(const Request& q) {
 vol::Average collapse_window(const OutputSet& o, const V3& lo, const V3& hi, int detail, Progress* progress) {
     const FieldFile* f = o.file("caustic_class");
     if (!f) throw std::runtime_error("this output has no caustic classes");
-    const int64_t n = o.n, nn = n * n;
+    const int64_t n = o.n;
     const auto L = o.lo(), len = o.length();
     const auto w = view3d::cell_window(lo, hi, {L[0], L[1], L[2]}, {len[0] / double(n), len[1] / double(n), len[2] / double(n)}, n);
     vol::Average r;
@@ -291,19 +375,23 @@ vol::Average collapse_window(const OutputSet& o, const V3& lo, const V3& hi, int
             int fd;
             ~Close() { ::close(fd); }
         } close{fd};
-        const size_t bytes = size_t(nn * o.bytes);
-        std::vector<char> plane(bytes);
+        const auto& lines = w.idx[1];
+        const size_t bytes = size_t(n * o.bytes);
+        std::vector<char> plane(lines.size() * bytes);
         std::vector<double> sum(size_t(b1 * b2), 0.0);
         std::vector<float> row(size_t(n), 0.f);
         const int64_t r0 = edges[0][size_t(j)], r1 = edges[0][size_t(j) + 1];
         for (int64_t i = r0; i < r1; i++) {
-            for (size_t got = 0; got < bytes;) {
-                const auto k = ::pread(fd, plane.data() + got, bytes - got, off_t(w.idx[0][size_t(i)] * nn * o.bytes) + off_t(got));
-                if (k <= 0) throw std::runtime_error(fs::path(f->path).filename().generic_string() + " cannot be read");
-                got += size_t(k);
+            for (size_t a = 0, e = 0; a < lines.size(); a = e) {        // (the window's own lines, a run of neighbours at a time)
+                for (e = a + 1; e < lines.size() && lines[e] == lines[e - 1] + 1;) e++;
+                for (size_t got = 0, all = (e - a) * bytes; got < all;) {
+                    const auto k = ::pread(fd, plane.data() + a * bytes + got, all - got, off_t(w.idx[0][size_t(i)] * n + lines[a]) * off_t(bytes) + off_t(got));
+                    if (k <= 0) throw std::runtime_error(fs::path(f->path).filename().generic_string() + " cannot be read");
+                    got += size_t(k);
+                }
             }
             for (size_t a = 0; a < w.idx[1].size(); a++) {
-                const char* line = plane.data() + w.idx[1][a] * n * o.bytes;
+                const char* line = plane.data() + a * bytes;
                 double* s = &sum[size_t(int64_t(block[0][a]) * b2)];
                 for (size_t c = 0; c < w.idx[2].size(); c++) {
                     double v;
@@ -341,7 +429,7 @@ std::shared_ptr<const vol::Prepared> named(const std::shared_ptr<const vol::Prep
 }
 
 std::shared_ptr<const vol::Prepared> field_volume(const Request& q, const std::string& field, Progress* progress) {
-    if (auto p = vol::prepared_hit(*q.out, field, "", q.lo, q.hi, q.detail, true)) return p;
+    if (auto p = vol::prepared_hit(q.out, field, "", q.lo, q.hi, q.detail, true)) return p;
     stage(progress, "averaging");
     const auto avg = vol::average_window(q.out, field, "", q.lo, q.hi, q.detail, progress);
     stage(progress, "colouring");
@@ -446,53 +534,155 @@ std::shared_ptr<const vol::Prepared> folds_volume(const Request& q, const std::v
 }
 
 // ----------------------------------------------------------------------------------------------- the shapes
-void add_skeleton(scene::Builder& b, const skel::Skeleton& s, const OutputSet& o, double opacity, Progress* progress) {
-    check(progress);
-    const auto L = o.lo(), len = o.length();
+// (the skeleton's places are fractions of the box from 0, as its snapshot's, not from the grids' corner)
+std::pair<std::vector<double>, std::vector<float>> walls_of(const skel::Skeleton& s, const OutputSet& o) {   // places (Mpc), normals
+    const auto len = o.length();
     std::vector<double> x(s.x.size());
-    for (size_t i = 0; i < x.size(); i++) x[i] = L[i % 3] + s.x[i] * len[i % 3];
+    for (size_t i = 0; i < x.size(); i++) x[i] = s.x[i] * len[i % 3];
     std::vector<float> n(s.normal.size());
     for (size_t i = 0; i < n.size(); i++) n[i] = float(s.normal[i]) / 127.f;
-    b.surface(x, n, s.tri, scene::rgba(kWall[0], kWall[1], kWall[2], opacity));
-    for (const auto& [from, c, width] : {std::tuple{&s.swallowtail, kFilament, 1.4}, {&s.umbilic, kUmbilic, 1.75}}) {
-        const auto colour = scene::rgba(c[0], c[1], c[2], 1);
-        for (size_t i = 0; i + 5 < from->size(); i += 6) {
-            V3 p, q;
-            for (size_t k = 0; k < 3; k++) p[k] = L[k] + (*from)[i + k] * len[k], q[k] = L[k] + (*from)[i + 3 + k] * len[k];
-            b.line(p, q, colour, colour, width);
-        }
+    return {std::move(x), std::move(n)};
+}
+void add_filaments(scene::Builder& b, const std::vector<float>& from, const OutputSet& o, const std::array<int, 3>& c, double width) {
+    const auto len = o.length();
+    const auto colour = scene::rgba(c[0], c[1], c[2], 1);
+    for (size_t i = 0; i + 5 < from.size(); i += 6) {
+        V3 p, q;
+        for (size_t k = 0; k < 3; k++) p[k] = from[i + k] * len[k], q[k] = from[i + 3 + k] * len[k];
+        b.line(p, q, colour, colour, width);
     }
+}
+void add_skeleton(scene::Builder& b, const skel::Skeleton& s, const OutputSet& o, double opacity, Progress* progress) {
+    check(progress);
+    const auto [x, n] = walls_of(s, o);
+    b.surface(x, n, s.tri, scene::rgba(kWall[0], kWall[1], kWall[2], opacity));
+    add_filaments(b, s.swallowtail, o, kFilament, 1.4), add_filaments(b, s.umbilic, o, kUmbilic, 1.75);
+}
+
+// round numbers from 'from' to 'to' on a scale whose place of a value is 'at' (0..1): the two ends, then the roundest that are
+// not too close to one another, the finest only in a wide gap
+std::vector<std::pair<double, std::string>> round_ticks(double from, double to, const std::function<double(double)>& at) {
+    std::vector<std::pair<double, std::string>> out;
+    auto put = [&](double v, double gap) {
+        const double t = at(v);
+        double below = -1, above = 2;
+        for (const auto& e : out) (e.first <= t ? below : above) = e.first <= t ? std::max(below, e.first) : std::min(above, e.first);
+        if (t - below < 0.09 || above - t < 0.09 || above - below < gap) return;
+        out.emplace_back(t, fmt_g(std::abs(v) < 5e-4 ? 0 : v, 3));
+    };
+    put(from, 0), put(to, 0);
+    for (const double step : {5.0, 1.0, 0.5, 0.2, 0.1, 0.05, 0.02, 0.01})
+        for (double k = std::ceil(from / step + 1e-9); k * step < to - 1e-9; k++) put(k * step, step < 0.1 ? 0.3 : 0);
+    std::sort(out.begin(), out.end());
+    return out;
+}
+
+// the walls coloured by when their matter folded (linear theory), the edge where matter folds now as a line; the colours' bar
+std::optional<Bar> add_ages(scene::Builder& b, const skel::Skeleton& s, const skel::Inputs& in, const OutputSet& o, Progress* progress) {
+    if (s.tri.empty()) return std::nullopt;
+    stage(progress, "dating the walls");
+    const skel::FoldTimes times(in);
+    auto [x, n] = walls_of(s, o);
+    // the pale end: a round redshift by which a fiftieth of the walls' area had folded
+    const auto len = o.length();
+    std::vector<std::pair<float, float>> area(s.tri.size() / 3);     // l1, Mpc²
+    double sum = 0;
+    for (size_t t = 0; t < area.size(); t++) {
+        double e[2][3];
+        for (size_t j = 0; j < 2; j++)
+            for (size_t k = 0; k < 3; k++) {
+                const double d = x[3 * size_t(s.tri[3 * t + j + 1]) + k] - x[3 * size_t(s.tri[3 * t]) + k];
+                e[j][k] = d - len[k] * std::round(d / len[k]);
+            }
+        const double u = e[0][1] * e[1][2] - e[0][2] * e[1][1], v = e[0][2] * e[1][0] - e[0][0] * e[1][2], w = e[0][0] * e[1][1] - e[0][1] * e[1][0];
+        area[t] = {(s.l1[s.tri[3 * t]] + s.l1[s.tri[3 * t + 1]] + s.l1[s.tri[3 * t + 2]]) / 3, float(0.5 * std::sqrt(u * u + v * v + w * w))};
+        sum += area[t].second;
+    }
+    std::sort(area.begin(), area.end(), std::greater<>());
+    double old = 0, l1 = 1;
+    for (const auto& [l, a] : area)
+        if (l1 = l, old += a; old >= 0.02 * sum) break;
+    const double now = 1 / in.a - 1, range = std::max(1e-3, times.redshift(l1) - now);
+    double step = std::pow(10.0, std::floor(std::log10(range) + 1e-9));
+    if (range < 5 * step) step /= 5;
+    const double top = std::ceil((now + range) / step - 1e-6) * step;
+    // the colours go with the root of 1 - D(folded) / D(now): the walls' area spreads evenly over them
+    const double most = 1 - 1 / times.l1(top);
+    auto at = [&](double l) { return std::sqrt(std::clamp((1 - 1 / std::max(1.0, l)) / most, 0.0, 1.0)); };
+    Bar bar{"folded at z", 0, 1, false, ramp({{0, {178, 14, 40}}, {0.3, {226, 40, 40}}, {0.55, {250, 116, 38}}, {0.78, {255, 196, 74}}, {1, {255, 250, 205}}}), {}};
+    bar.ticks = round_ticks(now, top, [&](double z) { return at(times.l1(z)); });
+    std::vector<scene::Rgba> colours(s.l1.size());
+    for (size_t i = 0; i < colours.size(); i++) {
+        const double t = at(s.l1[i]);
+        const auto& c = bar.colours[size_t(std::lround(255 * t))];
+        colours[i] = scene::rgba(c[0], c[1], c[2], 0.42 + 0.20 * t);
+        // (the normals point to either side: to one side, or their mean within a triangle is none here and there, a dark speck)
+        if (0.36f * n[3 * i] + 0.48f * n[3 * i + 1] + 0.80f * n[3 * i + 2] < 0)
+            for (size_t k = 0; k < 3; k++) n[3 * i + k] = -n[3 * i + k];
+    }
+    b.surface(x, n, s.tri, colours);
+    // the walls are cut where l1 is 1: the edges there of one triangle only
+    std::vector<uint64_t> edges;
+    for (size_t t = 0; t < s.tri.size(); t += 3)
+        for (size_t j = 0; j < 3; j++) {
+            const uint32_t p = s.tri[t + j], q = s.tri[t + (j + 1) % 3];
+            if (s.l1[p] <= 1 && s.l1[q] <= 1) edges.push_back(uint64_t(std::min(p, q)) << 32 | std::max(p, q));
+        }
+    std::sort(edges.begin(), edges.end());
+    const auto rim = scene::rgba(kRim[0], kRim[1], kRim[2], 1);
+    for (size_t i = 0, j; i < edges.size(); i = j) {
+        for (j = i + 1; j < edges.size() && edges[j] == edges[i]; j++) {}
+        if (j > i + 1) continue;
+        const size_t p = 3 * size_t(edges[i] >> 32), q = 3 * size_t(edges[i] & UINT32_MAX);
+        b.line({x[p], x[p + 1], x[p + 2]}, {x[q], x[q + 1], x[q + 2]}, rim, rim, 0.7);
+    }
+    add_filaments(b, s.swallowtail, o, kThread, 0.8), add_filaments(b, s.umbilic, o, kThread, 0.8);
+    return bar;
 }
 
 std::vector<std::array<uint8_t, 3>> halo_colours() {
     return ramp({{0, {176, 76, 255}}, {0.3, {255, 79, 134}}, {0.6, {255, 154, 53}}, {1, {255, 227, 77}}});
 }
-// the heaviest halos of the window as balls of their R200c; their masses' range (log10 Msun)
-std::optional<std::pair<double, double>> add_halos(scene::Builder& b, const Request& q, const std::vector<std::array<uint8_t, 3>>& colours,
-                                                   double glow, std::string* note, Progress* progress) {
+// the group catalogue's halos
+HaloSet halos_of(const Request& q, Progress* progress) {
     stage(progress, "reading the halos");
     HaloRequest r;
     r.kind = "groups", r.mass = "m200c", r.source = "catalogue", r.want_radius = true;
-    const HaloSet h = read_halos(sim_root(*q.out), *q.out->snap, r);
+    HaloSet h = read_halos(sim_root(*q.out), *q.out->snap, r);
     check(progress);
     const auto box = periodic_of(*q.out);            // (the halos' places are the simulation box's own)
     if (box.side[0] > 0 && h.box_mpc > 0 && std::abs(h.box_mpc - box.side[0]) > 1e-3 * box.side[0])
         throw std::runtime_error("the group catalogue is of another box (" + fmt_g(h.box_mpc, 4) + " Mpc)");
+    return h;
+}
+// the heaviest of those in the window (also an image), the heaviest first; 'found': how many there are
+std::vector<size_t> halos_in(const HaloSet& h, const Request& q, size_t most, size_t* found = nullptr) {
+    const auto box = periodic_of(*q.out);
     std::vector<size_t> in;
     for (size_t i = 0; i < h.size(); i++) {
         if (!(h.mass_msun[i] > 0) || !(h.r_mpc[i] > 0)) continue;
         bool inside = true;
-        for (size_t k = 0; k < 3; k++) {             // (an image of it in the window)
+        for (size_t k = 0; k < 3; k++) {
             const double L = box.side[k], c = h.pos_mpc[i][k];
             const double at = L > 0 ? c + L * std::ceil((q.lo[k] - c) / L) : c;
             inside = inside && at >= q.lo[k] && at <= q.hi[k];
         }
         if (inside) in.push_back(i);
     }
+    if (found) *found = in.size();
+    most = std::min(most, in.size());
+    std::partial_sort(in.begin(), in.begin() + std::ptrdiff_t(most), in.end(),
+                      [&](size_t a, size_t c) { return h.mass_msun[a] != h.mass_msun[c] ? h.mass_msun[a] > h.mass_msun[c] : a < c; });
+    in.resize(most);
+    return in;
+}
+// the heaviest halos of the window as balls of their R200c; their masses' range (log10 Msun)
+std::optional<std::pair<double, double>> add_halos(scene::Builder& b, const Request& q, const std::vector<std::array<uint8_t, 3>>& colours,
+                                                   double glow, std::string* note, Progress* progress) {
+    const HaloSet h = halos_of(q, progress);
+    size_t found = 0;
+    const std::vector<size_t> in = halos_in(h, q, kMostHalos, &found);
     if (in.empty()) return std::nullopt;
-    const size_t found = in.size();
-    std::sort(in.begin(), in.end(), [&](size_t a, size_t c) { return h.mass_msun[a] != h.mass_msun[c] ? h.mass_msun[a] > h.mass_msun[c] : a < c; });
-    if (in.size() > kMostHalos) in.resize(kMostHalos);
     // the colours from the lightest to the heaviest shown, to the half dex
     const double lo = std::floor(2 * std::log10(h.mass_msun[in.back()])) / 2,
                  hi = std::max(lo + 1, std::ceil(2 * std::log10(h.mass_msun[in.front()])) / 2);
@@ -504,6 +694,13 @@ std::optional<std::pair<double, double>> add_halos(scene::Builder& b, const Requ
     }
     if (note && found > in.size()) *note = "the " + std::to_string(in.size()) + " heaviest halos";
     return std::pair{lo, hi};
+}
+
+// the colours' top: what nine tenths of the lines' points stay below, a round number
+double top_speed(std::vector<double>& all) {
+    std::nth_element(all.begin(), all.begin() + std::ptrdiff_t(all.size() * 9 / 10), all.end());
+    const double p90 = std::max(1e-3, all[all.size() * 9 / 10]), ten = std::pow(10.0, std::floor(std::log10(p90)));
+    return ten * (p90 / ten <= 1.5 ? 1.5 : p90 / ten <= 2 ? 2 : p90 / ten <= 3 ? 3 : p90 / ten <= 4 ? 4 : p90 / ten <= 5 ? 5 : p90 / ten <= 7 ? 7 : 10);
 }
 
 // the matter's motion around voids: from a small sphere in each, lines along the flow relative to the void's middle; the
@@ -590,14 +787,11 @@ double add_outflow(scene::Builder& b, const Request& q, const std::vector<Sphere
             if (path.x.size() > 2) paths[size_t(j)].push_back(std::move(path));
         }
     }, progress, true);
-    // the colours' top: what nine tenths of the lines' points stay below, a round number
     std::vector<double> all;
     for (const auto& v : paths)
         for (const Path& p : v) all.insert(all.end(), p.speed.begin(), p.speed.end());
     if (all.empty()) throw std::runtime_error("no flow out of the voids here");
-    std::nth_element(all.begin(), all.begin() + std::ptrdiff_t(all.size() * 9 / 10), all.end());
-    const double p90 = std::max(1e-3, all[all.size() * 9 / 10]), ten = std::pow(10.0, std::floor(std::log10(p90)));
-    const double fast = ten * (p90 / ten <= 1.5 ? 1.5 : p90 / ten <= 2 ? 2 : p90 / ten <= 3 ? 3 : p90 / ten <= 4 ? 4 : p90 / ten <= 5 ? 5 : p90 / ten <= 7 ? 7 : 10);
+    const double fast = top_speed(all);
     auto colour = [&](double v) {
         const auto& c = colours[size_t(std::lround(255 * std::clamp(v / fast, 0.0, 1.0)))];
         return scene::rgba(c[0], c[1], c[2], 1);
@@ -608,32 +802,393 @@ double add_outflow(scene::Builder& b, const Request& q, const std::vector<Sphere
     return fast;
 }
 
+// ----------------------------------------------------------------------------------------------- around one cluster
+struct Cluster {
+    V3 centre{0, 0, 0};
+    double radius = 0, mass = 0;                 // R200c (comoving Mpc) and M200c (Msun); 0: not measured yet
+};
+// the clusters to choose from, the heaviest (the densest) first; 'halos': the group catalogue's heavy enough to be drawn near one of them
+struct Clusters {
+    std::vector<Cluster> list;
+    HaloSet halos;
+    bool peaks = false;                          // (no halos: peaks of the density)
+    bool complete = true;                        // false: the catalogue could not be read, tried again next time
+    std::string note;
+};
+scene::Values values_of(const vol::Average& a, bool periodic) {
+    scene::Values f;
+    f.v.assign(a.values, a.values + a.size()), f.shape = a.shape, f.lo = a.lo, f.hi = a.hi, f.periodic = periodic;
+    return f;
+}
+double apart(const V3& a, const V3& b, const scene::Periodic& box) {
+    double s = 0;
+    for (size_t k = 0; k < 3; k++) {
+        double d = a[k] - b[k];
+        if (box.side[k] > 0) d -= box.side[k] * std::round(d / box.side[k]);
+        s += d * d;
+    }
+    return std::sqrt(s);
+}
+void cut_at_box(Request& q) {                    // (nothing lies beyond the faces of a box that is not periodic)
+    if (q.out->wraps()) return;
+    const auto [lo, hi] = whole(*q.out);
+    for (size_t k = 0; k < 3; k++) q.lo[k] = std::max(q.lo[k], lo[k]), q.hi[k] = std::min(q.hi[k], hi[k]);
+}
+
+// without a group catalogue: the peaks of the density smoothed at 1 Mpc, the densest first
+std::vector<Cluster> densest_peaks(const Request& q, Progress* progress) {
+    stage(progress, "averaging");
+    const auto [lo, hi] = whole(*q.out);
+    scene::Values f = values_of(vol::average_window(q.out, "density", "", lo, hi, 256, progress), q.out->wraps());
+    stage(progress, "finding the clusters");
+    scene::smooth(f, 1.0);
+    check(progress);
+    const V3 h = f.cell();
+    const auto& n = f.shape;
+    std::vector<std::vector<std::pair<float, V3>>> found(static_cast<size_t>(n[0]));
+    vol::parallel_for(n[0], [&](int64_t a) {
+        for (int64_t b = 0; b < n[1]; b++)
+            for (int64_t c = 0; c < n[2]; c++) {
+                const float v = f.v[size_t((a * n[1] + b) * n[2] + c)];
+                bool top = v > 5;
+                for (int e = 0; e < 27 && top; e++) {
+                    const int64_t i = (a + e / 9 - 1 + n[0]) % n[0], j = (b + e / 3 % 3 - 1 + n[1]) % n[1], k = (c + e % 3 - 1 + n[2]) % n[2];
+                    top = f.v[size_t((i * n[1] + j) * n[2] + k)] <= v;
+                }
+                if (top) found[size_t(a)].push_back({v, V3{f.lo[0] + (double(a) + 0.5) * h[0], f.lo[1] + (double(b) + 0.5) * h[1], f.lo[2] + (double(c) + 0.5) * h[2]}});
+            }
+    }, progress);
+    std::vector<std::pair<float, V3>> all;
+    for (const auto& v : found) all.insert(all.end(), v.begin(), v.end());
+    std::sort(all.begin(), all.end(), std::greater<>());
+    const auto box = periodic_of(*q.out);
+    std::vector<Cluster> out;
+    for (const auto& peak : all) {
+        const V3& x = peak.second;
+        if (int(out.size()) >= kMostClusters) break;
+        if (std::all_of(out.begin(), out.end(), [&](const Cluster& c) { return apart(c.centre, x, box) > 2; })) out.push_back({x});
+    }
+    return out;
+}
+
+// its centre (the middle of the mass in a shrinking sphere) and R200c, within which the mean density is 200 times the critical
+void measure(Cluster& c, const Request& q0, Progress* progress) {
+    Request q = q0;
+    const auto side = q.out->length();
+    const double half = std::min(4.0, 0.5 * std::min({side[0], side[1], side[2]}));
+    for (size_t k = 0; k < 3; k++) q.lo[k] = c.centre[k] - half, q.hi[k] = c.centre[k] + half;
+    cut_at_box(q);
+    stage(progress, "averaging");
+    const vol::Average f = vol::average_window(q.out, "density", "", q.lo, q.hi, 256, progress);
+    stage(progress, "measuring the cluster");
+    V3 h;
+    for (size_t k = 0; k < 3; k++) h[k] = (f.hi[k] - f.lo[k]) / double(f.shape[k]);
+    const auto cells = [&](const auto& fn) {     // fn(its middle, its density)
+        for (int64_t i = 0; i < f.shape[0]; i++)
+            for (int64_t j = 0; j < f.shape[1]; j++)
+                for (int64_t k = 0; k < f.shape[2]; k++)
+                    fn(V3{f.lo[0] + (double(i) + 0.5) * h[0], f.lo[1] + (double(j) + 0.5) * h[1], f.lo[2] + (double(k) + 0.5) * h[2]},
+                       std::max(0.0, double(f.values[size_t((i * f.shape[1] + j) * f.shape[2] + k)])));
+    };
+    const double cell = std::max({h[0], h[1], h[2]});
+    for (double r = 1.5; r > std::max(0.25, 1.5 * cell); r *= 0.85) {
+        double sum = 0, at[3] = {0, 0, 0};
+        cells([&](const V3& x, double rho) {
+            double d2 = 0;
+            for (size_t k = 0; k < 3; k++) d2 += (x[k] - c.centre[k]) * (x[k] - c.centre[k]);
+            if (d2 > r * r) return;
+            sum += rho;
+            for (size_t k = 0; k < 3; k++) at[k] += rho * x[k];
+        });
+        if (sum > 0)
+            for (size_t k = 0; k < 3; k++) c.centre[k] = at[k] / sum;
+    }
+    check(progress);
+    // the mass by distance: each cell in parts of at most 0.1 Mpc
+    constexpr double kBin = 0.01;
+    const int parts = std::clamp(int(std::ceil(cell / 0.1)), 1, 8);
+    std::vector<double> mass(size_t(std::ceil(half / kBin)), 0.0);
+    const double part = h[0] * h[1] * h[2] / (parts * parts * parts);
+    cells([&](const V3& x, double rho) {
+        for (int e = 0; e < parts * parts * parts; e++) {
+            const int at[3] = {e / parts / parts, e / parts % parts, e % parts};
+            double d2 = 0;
+            for (size_t k = 0; k < 3; k++) {
+                const double d = x[k] + ((at[k] + 0.5) / parts - 0.5) * h[k] - c.centre[k];
+                d2 += d * d;
+            }
+            if (const size_t j = size_t(std::sqrt(d2) / kBin); j < mass.size()) mass[j] += rho * part;
+        }
+    });
+    const flow::Cosmology cosmo = flow::cosmology(*q.out);
+    const double a = 1 / (1 + q.out->redshift.value_or(0)), e = flow::hubble_rate(a, cosmo) / cosmo.H0;
+    const double over = 200 * e * e * a * a * a / cosmo.Om;      // times the mean density of matter
+    double in = 0;
+    for (size_t j = 0; j < mass.size(); j++) {
+        in += mass[j];
+        const double r = double(j + 1) * kBin, v = 4.0 / 3 * M_PI * r * r * r;
+        if (r < cell) continue;
+        if (in < over * v) {
+            if (r < cell + kBin) break;          // (not that dense in its own middle)
+            c.radius = r - 0.5 * kBin;
+            break;
+        }
+    }
+    if (!(c.radius > 0)) throw std::runtime_error("no cluster here as dense as 200 times the critical density on this grid");
+    c.mass = 4.0 / 3 * M_PI * std::pow(c.radius, 3) * over * cosmo.Om * 2.77536627e11 * std::pow(cosmo.H0 / 100, 2);
+}
+
+// lines along the velocity from a sphere around the cluster to its R200c, in its own rest frame (the mean motion of the mass
+// within R200c); the colours' top infall speed (km/s)
+double add_infall(scene::Builder& b, const Request& q, const Cluster& c, const std::vector<std::array<uint8_t, 3>>& colours, Progress* progress) {
+    stage(progress, "reading the velocity");
+    const vol::Average rho = vol::average_window(q.out, "density", "", q.lo, q.hi, 256, progress);
+    scene::Values f[3];
+    double bulk[3] = {0, 0, 0};
+    for (size_t k = 0; k < 3; k++) {
+        f[k] = values_of(vol::average_window(q.out, "velocity", std::string(1, "xyz"[k]), q.lo, q.hi, 256, progress), false);
+        const V3 h = f[k].cell();
+        double sum = 0;
+        for (int64_t i = 0; i < rho.size(); i++) {
+            const int64_t at[3] = {i / (rho.shape[1] * rho.shape[2]), i / rho.shape[2] % rho.shape[1], i % rho.shape[2]};
+            double d2 = 0;
+            for (size_t j = 0; j < 3; j++) d2 += std::pow(f[k].lo[j] + (double(at[j]) + 0.5) * h[j] - c.centre[j], 2);
+            if (d2 > c.radius * c.radius || !(rho.values[i] > 0)) continue;
+            sum += rho.values[i], bulk[k] += double(rho.values[i]) * f[k].v[size_t(i)];
+        }
+        bulk[k] /= std::max(sum, 1e-30);
+        scene::smooth(f[k], std::max(h[0], 0.2 * c.radius));
+        check(progress);
+    }
+    stage(progress, "following the flow");
+    auto velocity = [&](const V3& p, double v[3]) {
+        for (size_t k = 0; k < 3; k++) v[k] = f[k].at(p) - bulk[k];
+        return std::sqrt(v[0] * v[0] + v[1] * v[1] + v[2] * v[2]);
+    };
+    struct Path {
+        std::vector<V3> x;
+        std::vector<double> infall;
+    };
+    constexpr int kLines = 360;
+    std::vector<Path> paths(kLines);
+    const double step = 0.04 * c.radius;
+    vol::parallel_for(kLines, [&](int64_t i) {   // (seeds spread evenly over a sphere: a golden spiral)
+        const double z = 1 - 2 * (double(i) + 0.5) / kLines, w = std::sqrt(1 - z * z), t = M_PI * (1 + std::sqrt(5.0)) * (double(i) + 0.5);
+        const double far = 0.94 * kClusterReach * c.radius;
+        V3 p{c.centre[0] + far * w * std::cos(t), c.centre[1] + far * w * std::sin(t), c.centre[2] + far * z};
+        Path path;
+        bool in = false;
+        for (int k = 0; k < 500; k++) {
+            double v[3], u[3], r = 0, out = 0;
+            const double speed = velocity(p, v);
+            for (size_t d = 0; d < 3; d++) r += (p[d] - c.centre[d]) * (p[d] - c.centre[d]), out += v[d] * (p[d] - c.centre[d]);
+            r = std::sqrt(r);
+            path.x.push_back(p), path.infall.push_back(-out / std::max(r, 1e-9));
+            in = r <= c.radius;
+            if (!(speed > 0) || in) break;
+            V3 mid = p;
+            for (size_t d = 0; d < 3; d++) mid[d] += 0.5 * step * v[d] / speed;
+            const double half = velocity(mid, u);
+            if (!(half > 0)) break;
+            bool inside = true;
+            for (size_t d = 0; d < 3; d++) p[d] += step * u[d] / half, inside = inside && p[d] >= q.lo[d] && p[d] <= q.hi[d];
+            if (!inside) break;
+        }
+        if (in) paths[size_t(i)] = std::move(path);          // (the others go to a neighbour, or out)
+    }, progress);
+    std::vector<double> all;
+    for (const Path& p : paths) all.insert(all.end(), p.infall.begin(), p.infall.end());
+    if (all.empty()) throw std::runtime_error("nothing falls in here");
+    const double fast = top_speed(all);
+    auto colour = [&](double v) {
+        const auto& k = colours[size_t(std::lround(255 * std::clamp(v / fast, 0.0, 1.0)))];
+        return scene::rgba(k[0], k[1], k[2], 1);
+    };
+    for (const Path& p : paths)                  // (three steps a piece: shorter ones show their joints)
+        for (size_t i = 0, j; i + 1 < p.x.size(); i = j) {
+            j = std::min(i + 3, p.x.size() - 1);
+            b.line(p.x[i], p.x[j], colour(p.infall[i]), colour(p.infall[j]), 0.75);
+        }
+    return fast;
+}
+
+std::string fixed(double v, int digits) {
+    char b[32];
+    std::snprintf(b, sizeof b, "%.*f", digits, v);
+    return b;
+}
+std::string mass_text(double m) {                // 1.3×10¹⁴ M☉
+    const double k = std::floor(std::log10(m)), x = std::round(10 * m / std::pow(10.0, k)) / 10;
+    return fixed(x >= 10 ? 1 : x, 1) + "×" + decade_text(int64_t(k) + (x >= 10)) + " M☉";
+}
+
+// a round top for a scale from 1: what nine tenths of the values stay below
+double round_top(std::vector<double> v) {
+    if (v.empty()) return 2;
+    std::sort(v.begin(), v.end());
+    const double x = v[(v.size() - 1) * 9 / 10];
+    return std::max(1.5, x < 3 ? std::ceil(2 * x) / 2 : std::ceil(x));
+}
+
+// every void as the deep part of its basin, coloured by what it is in a later output
+void add_fates(scene::Builder& b, const Request& q, const tables::Fates& f, Built& r, Progress* progress) {
+    if (q.later < 1 || size_t(q.later) >= f.at.size()) throw std::runtime_error("needs a later snapshot");
+    const auto& then = f.at[size_t(q.later)];
+    r.smoothing = f.sigma;
+    std::vector<double> level = bodies::levels(f);
+    std::vector<size_t> rows;
+    for (size_t v = 0; v < f.size(); v++) {
+        if (then.fate[v] == tables::Fate::unknown) level[v] = std::numeric_limits<double>::quiet_NaN();
+        if (std::isfinite(level[v])) rows.push_back(v);
+    }
+    if (rows.size() > size_t(kMostFates)) {
+        std::stable_sort(rows.begin(), rows.end(), [&](size_t a, size_t c) { return f.radius[a] > f.radius[c]; });
+        for (size_t i = size_t(kMostFates); i < rows.size(); i++) level[rows[i]] = std::numeric_limits<double>::quiet_NaN();
+        r.note = "the " + std::to_string(kMostFates) + " largest voids";
+    }
+    const auto l = q.out->lo();
+    stage(progress, "finding the surfaces");
+    const auto all = bodies::alone(f, {l[0], l[1], l[2]}, level, f.sigma / (rows.size() > 150 ? 2 : 3), progress);
+    if (all.empty()) r.note = "no voids at " + fmt_g(f.sigma, 3) + " Mpc";
+    // (many bodies are small ones, and more of them lie behind each other: then the blue ones are fainter, as much light passes)
+    const double lives = 1 - std::pow(1 - 0.24, std::cbrt(150.0 / double(std::max<size_t>(all.size(), 150))));
+    constexpr std::array<int, 3> kLives{72, 150, 255}, kMerged{255, 193, 56}, kCollapsed{240, 50, 48};
+    for (const auto& v : all) {
+        const auto was = then.fate[size_t(v.row)];
+        const auto& [c, opacity] = was == tables::Fate::merged ? std::pair{kMerged, 0.46} : was == tables::Fate::collapsed ? std::pair{kCollapsed, 0.80} : std::pair{kLives, lives};
+        b.surface(v.x, v.normal, v.tri, scene::rgba(c[0], c[1], c[2], opacity));
+    }
+    char at[32];
+    std::snprintf(at, sizeof at, "At z = %.2f", then.redshift);
+    r.head = at, r.later = then.redshift;
+    for (const auto& [c, text] : {std::pair{kLives, "Lives on"}, {kMerged, "Merged"}, {kCollapsed, "Collapsed"}})
+        r.key.push_back({{uint8_t(c[0]), uint8_t(c[1]), uint8_t(c[2])}, text});
+}
+
+// the void of this row (-1: of those the map and the lists show, the one with the most voids inside it) with those inside it
+std::pair<int64_t, bodies::Group> group_of(const tables::Tree& t, const V3& corner, const VoidCatalogue& voids, int64_t row) {
+    if (row >= 0 && size_t(row) < voids.size()) return {row, bodies::group_at(t, corner, voids.centres[size_t(row)], kMostInside)};
+    std::vector<int64_t> rows;
+    std::vector<V3> places;
+    for (const bool shown : {true, false}) {
+        for (size_t k = 0; k < voids.size(); k++)
+            if (!shown || (k < voids.shown.size() && voids.shown[k])) rows.push_back(int64_t(k)), places.push_back(voids.centres[k]);
+        if (!rows.empty()) break;
+    }
+    auto [i, g] = bodies::fullest_group(t, corner, places, kMostInside);
+    return {i < 0 ? i : rows[size_t(i)], std::move(g)};
+}
+
+// a void opened up: around it glass, the voids inside it, and on the lowest point of the wall between two a ball
+void add_inside(scene::Builder& b, const Request& q, Built& r, Progress* progress) {
+    const auto t = tables::read_tree(q.table);
+    r.smoothing = t->sigma;
+    const auto l = q.out->lo();
+    const V3 corner{l[0], l[1], l[2]};
+    if (!q.voids || !q.voids->size()) throw std::runtime_error("no voids here");
+    const auto g = group_of(*t, corner, *q.voids, q.row).second;
+    stage(progress, "finding the surfaces");
+    const auto o = bodies::open(*t, corner, g, progress);
+    static const std::array<std::array<int, 3>, bodies::kColours> kColour{{{70, 150, 235}, {60, 200, 190}, {150, 120, 235}, {80, 200, 110}, {225, 95, 170}, {190, 210, 60}}};
+    b.surface(o.outer.x, o.outer.normal, o.outer.tri, scene::rgba(200, 222, 255, 0.55), true);
+    for (size_t v = 0; v < o.voids.size(); v++) {
+        const auto& c = kColour[size_t(o.colour[v])];
+        b.surface(o.voids[v].x, o.voids[v].normal, o.voids[v].tri, scene::rgba(c[0], c[1], c[2], 0.55));
+    }
+    if (o.walls.empty()) {
+        r.note = "no voids inside that stand out from the noise";
+        return;
+    }
+    std::vector<double> ratios;
+    for (const auto& w : o.walls) ratios.push_back(w.ratio);
+    const double top = round_top(ratios);
+    const auto colours = ramp({{0, {255, 255, 255}}, {0.35, {255, 214, 120}}, {0.7, {255, 90, 50}}, {1, {190, 10, 40}}});
+    for (const auto& w : o.walls) {
+        const auto& c = colours[size_t(std::lround(255 * std::clamp((w.ratio - 1) / (top - 1), 0.0, 1.0)))];
+        b.ball(w.at, 0.015 * (q.hi[0] - q.lo[0]), scene::rgba(c[0], c[1], c[2], 0));
+    }
+    r.bar = Bar{"wall / void centre density", 1, top, false, colours};
+    r.key.push_back({{255, 214, 120}, "Lowest point of a wall"});
+    r.note = std::to_string(o.walls.size()) + (o.walls.size() == 1 ? " void inside" : " voids inside");
+}
+
 std::mutex& g_lock = *new std::mutex;                // (never destroyed: worker threads may outlive main)
 std::list<std::pair<std::string, std::shared_ptr<const Built>>>& g_built = *new std::list<std::pair<std::string, std::shared_ptr<const Built>>>;
-}  // namespace
+constexpr double kBuiltBytes = 1.5e9;                // kept at most, the last one whatever its size
+constexpr size_t kBuiltMost = 8;
 
-std::shared_ptr<const Built> build(const Request& q0, Progress* progress) {
-    Request q = q0;
-    const Preset* p = find(q.id);
-    if (!p || !q.out) throw std::invalid_argument("no such preset");
-    if (const std::string why = why_not(q.id, q.out, q.ics, q.ic_roots); !why.empty()) throw std::runtime_error(why);
-    {                                            // the window in whole cells, as the volume's
-        const auto l = q.out->lo(), n = q.out->length();
-        const double c = double(q.out->n);
-        const auto w = view3d::cell_window(q.lo, q.hi, {l[0], l[1], l[2]}, {n[0] / c, n[1] / c, n[2] / c}, q.out->n);
-        q.lo = w.lo, q.hi = w.hi;
-    }
-    const auto range = smoothing_of(q);
-    if (range) q.smoothing = q.smoothing > 0 ? std::max(q.smoothing, range->least) : range->value;
-    const std::string key = key_of(q);
+int64_t bytes_of(const Built& b) { return b.volume->bytes() + (b.scene ? b.scene->bytes() : 0); }
+
+// the request as it is built: the window in whole cells, as the volume's, and the smoothing it takes
+Request settled(Request q) {
+    if (const Preset* p = find(q.id); p && p->finds) std::tie(q.lo, q.hi) = whole(*q.out);
+    const auto l = q.out->lo(), n = q.out->length();
+    const double c = double(q.out->n);
+    const auto w = view3d::cell_window(q.lo, q.hi, {l[0], l[1], l[2]}, {n[0] / c, n[1] / c, n[2] / c}, q.out->n);
+    q.lo = w.lo, q.hi = w.hi;
+    if (const auto range = smoothing_of(q)) q.smoothing = q.smoothing > 0 ? std::max(q.smoothing, range->least) : range->value;
+    return q;
+}
+
+std::shared_ptr<const Built> kept_as(const std::string& key) {
+    std::lock_guard<std::mutex> l(g_lock);
+    for (auto it = g_built.begin(); it != g_built.end(); ++it)
+        if (it->first == key) {
+            g_built.splice(g_built.end(), g_built, it);
+            return g_built.back().second;
+        }
+    return nullptr;
+}
+
+std::pair<std::string, std::shared_ptr<const Clusters>>& g_clusters = *new std::pair<std::string, std::shared_ptr<const Clusters>>;
+
+// (kept for the output shown: the next cluster needs only its own surroundings)
+std::shared_ptr<const Clusters> clusters_of(const Request& q, Progress* progress) {
+    std::string key = q.out->root;
+    if (const FieldFile* f = q.out->file("density")) key += "|" + file_identity(f->path).value_or("-");
+    if (has_catalogue(*q.out))
+        for (const auto& f : groupcat_files(sim_root(*q.out), *q.out->snap)) key += "|" + file_identity(f).value_or("-");
     {
         std::lock_guard<std::mutex> l(g_lock);
-        for (auto it = g_built.begin(); it != g_built.end(); ++it)
-            if (it->first == key) {
-                g_built.splice(g_built.end(), g_built, it);
-                return g_built.back().second;
-            }
+        if (g_clusters.second && g_clusters.first == key) return g_clusters.second;
     }
+    auto r = std::make_shared<Clusters>();
+    if (has_catalogue(*q.out)) {
+        try {
+            const HaloSet h = halos_of(q, progress);
+            for (size_t i : halos_in(h, q, kMostClusters)) r->list.push_back({h.pos_mpc[i], h.r_mpc[i], h.mass_msun[i]});
+            for (size_t i = 0; i < h.size() && !r->list.empty(); i++)
+                if (h.mass_msun[i] >= r->list.back().mass * kLeastNeighbour) {
+                    r->halos.id.push_back(h.id[i]), r->halos.pos_mpc.push_back(h.pos_mpc[i]);
+                    r->halos.mass_msun.push_back(h.mass_msun[i]), r->halos.r_mpc.push_back(h.r_mpc[i]);
+                }
+        } catch (const vol::Cancelled&) {
+            throw;
+        } catch (const std::exception& e) {
+            r->note = std::string("no halos: ") + e.what(), r->complete = false;
+        }
+    }
+    if (r->list.empty()) {
+        r->list = densest_peaks(q, progress), r->peaks = true;
+        if (r->note.empty()) r->note = has_catalogue(*q.out) ? "no halos with an M₂₀₀c: the densest peaks" : "no group catalogue: the densest peaks";
+    }
+    std::lock_guard<std::mutex> l(g_lock);
+    if (r->complete) g_clusters = {key, r};
+    return r;
+}
+}  // namespace
+
+std::shared_ptr<const Built> kept(const Request& q) {
+    return find(q.id) && q.out ? kept_as(key_of(settled(q))) : nullptr;
+}
+
+std::shared_ptr<const Built> build(const Request& q0, Progress* progress, const std::function<void(std::shared_ptr<const Built>)>& first) {
+    const Preset* p = find(q0.id);
+    if (!p || !q0.out) throw std::invalid_argument("no such preset");
+    if (const std::string why = why_not(q0.id, q0.out, q0.ics, q0.ic_roots); !why.empty()) throw std::runtime_error(why);
+    Request q = settled(q0);
+    const std::string key = key_of(q);
+    if (auto b = kept_as(key)) return b;
     const OutputSet& o = *q.out;
     auto r = std::make_shared<Built>();
     r->smoothing = q.smoothing;
@@ -650,6 +1205,14 @@ std::shared_ptr<const Built> build(const Request& q0, Progress* progress) {
             whole_picture = false;
         }
     };
+    // the volume is there, its shapes come: shown meanwhile without them
+    auto volume_there = [&] {
+        check(progress);
+        if (!first) return;
+        auto b = std::make_shared<Built>(*r);
+        b->note.clear();
+        first(b);
+    };
     scene::Builder b(q.lo, q.hi, periodic_of(o));
     b.scene.key = key;
     b.scene.fog = 0.45;
@@ -664,9 +1227,71 @@ std::shared_ptr<const Built> build(const Request& q0, Progress* progress) {
             if (there) r->key.push_back({{uint8_t(c[0]), uint8_t(c[1]), uint8_t(c[2])}, text});
         if (r->key.empty()) say("nothing has folded yet at " + fmt_g(q.smoothing, 3) + " Mpc");
     };
-    if (q.id == "skeleton") {
+    if (q.id == "ages") {
+        r->field = "density", r->look = web(0.03, {0.55, 0.60, 0.70}, 1.5, 60);
+        r->volume = field_volume(q, "density", progress);
+        volume_there();
+        const auto in = skel::inputs(o, q.ics, q.ic_roots);
+        if (!in) throw std::runtime_error("needs the initial conditions");
+        const auto s = skel::skeleton(*in, q.smoothing, progress);
+        r->bar = add_ages(b, *s, *in, o, progress);
+        if (!r->bar) say("nothing has folded yet at " + fmt_g(q.smoothing, 3) + " Mpc");
+        else r->key.push_back({{uint8_t(kRim[0]), uint8_t(kRim[1]), uint8_t(kRim[2])}, "Folding now"});
+        if (!s->swallowtail.empty() || !s->umbilic.empty()) r->key.push_back({{uint8_t(kThread[0]), uint8_t(kThread[1]), uint8_t(kThread[2])}, "Filaments"});
+    } else if (q.id == "cluster") {
+        const auto known = clusters_of(q, progress);
+        const auto& list = known->list;
+        if (!known->note.empty()) say(known->note);
+        whole_picture = known->complete;
+        if (list.empty()) throw std::runtime_error("no clusters here");
+        for (size_t i = 0; i < list.size(); i++) {
+            const Cluster& c = list[i];
+            r->clusters.push_back(std::to_string(i + 1) + " · " + (known->peaks ? "x, y, z = " + fixed(c.centre[0], 1) + ", " + fixed(c.centre[1], 1) + ", " + fixed(c.centre[2], 1) + " Mpc"
+                                                                         : mass_text(c.mass) + " · R₂₀₀c " + fixed(c.radius, 2) + " Mpc"));
+        }
+        r->cluster = std::clamp(q.cluster, 0, int(list.size()) - 1);
+        Cluster c = list[size_t(r->cluster)];
+        if (known->peaks) measure(c, q, progress);
+        r->subject = "M₂₀₀c = " + mass_text(c.mass);
+        // the close-up
+        const auto side = o.length();
+        const double half = std::min(kClusterReach * c.radius, 0.5 * std::min({side[0], side[1], side[2]})), cell = side[0] / double(o.n);
+        for (size_t k = 0; k < 3; k++) q.lo[k] = c.centre[k] - half, q.hi[k] = c.centre[k] + half;
+        cut_at_box(q);
+        r->field = "density";
+        r->look = web(0.08, {1, 1, 1}, 4, 400), r->look.gamma = 1.1;
+        const auto& magma = lut("magma");        // (without its darkest part, which would hide what is behind)
+        for (size_t i = 0; i < 256; i++)
+            for (size_t k = 0; k < 3; k++) r->look.colours[i][k] = magma[3 * (80 + i * 175 / 255) + k];
+        r->volume = field_volume(q, "density", progress);
+        q.lo = r->volume->lo, q.hi = r->volume->hi;
+        b = scene::Builder(q.lo, q.hi, periodic_of(o));
+        b.scene.key = key, b.scene.fog = 0.45, b.scene.least_ball = 1.5;
+        if (c.radius < 4 * cell) say("coarse grid: R₂₀₀c is " + fixed(c.radius / cell, 1) + " cells");
+        const auto colours = ramp({{0, {42, 85, 255}}, {0.4, {57, 198, 255}}, {0.75, {255, 224, 112}}, {1, {255, 90, 48}}});
+        r->bar = Bar{"infall speed [km/s]", 0, add_infall(b, q, c, colours, progress), false, colours, {}};
+        b.sphere(c.centre, c.radius, scene::rgba(kGlass[0], kGlass[1], kGlass[2], 0.16), false);
+        b.sphere(c.centre, c.radius, scene::rgba(kGlass[0], kGlass[1], kGlass[2], 1));
+        for (size_t k = 0; k < 3; k++)           // (three great circles: seen through anything in front)
+            for (int i = 0; i < 60; i++) {
+                V3 u = c.centre, v = c.centre;
+                u[k] += c.radius * std::cos(i * M_PI / 30), u[(k + 1) % 3] += c.radius * std::sin(i * M_PI / 30);
+                v[k] += c.radius * std::cos((i + 1) * M_PI / 30), v[(k + 1) % 3] += c.radius * std::sin((i + 1) * M_PI / 30);
+                b.line(u, v, scene::rgba(230, 245, 255, 1), scene::rgba(230, 245, 255, 1), 1.8);
+            }
+        r->key.push_back({{uint8_t(kGlass[0]), uint8_t(kGlass[1]), uint8_t(kGlass[2])}, "R₂₀₀c"});
+        size_t near = 0;
+        const auto box = periodic_of(o);
+        const HaloSet& halos = known->halos;
+        for (size_t i : halos_in(halos, q, kMostNeighbours + 1)) {
+            if (halos.mass_msun[i] < c.mass * kLeastNeighbour || apart(halos.pos_mpc[i], c.centre, box) < 1e-6 * c.radius) continue;
+            b.ball(halos.pos_mpc[i], halos.r_mpc[i], scene::rgba(kNeighbour[0], kNeighbour[1], kNeighbour[2], 0.12)), near++;
+        }
+        if (near) r->key.push_back({{uint8_t(kNeighbour[0]), uint8_t(kNeighbour[1]), uint8_t(kNeighbour[2])}, "Halos"});
+    } else if (q.id == "skeleton") {
         r->field = "density", r->look = web(0.05, {0.55, 0.60, 0.70}, 1.5, 60);
         r->volume = field_volume(q, "density", progress);
+        volume_there();
         skeleton(0.25);
     } else if (q.id == "classes") {
         r->field = "collapsed directions";
@@ -683,6 +1308,7 @@ std::shared_ptr<const Built> build(const Request& q0, Progress* progress) {
     } else if (q.id == "voids") {
         r->field = "density", r->look = web(0.075, {0.88, 0.80, 0.70}, 2.5, 60);
         r->volume = field_volume(q, "density", progress);
+        volume_there();
         const auto [lo, hi] = whole(o);
         stage(progress, "averaging");
         const auto avg = vol::average_window(q.out, "density", "", lo, hi, (hi[0] - lo[0]) / 128 <= q.smoothing / 3 ? 128 : 256, progress);
@@ -708,6 +1334,7 @@ std::shared_ptr<const Built> build(const Request& q0, Progress* progress) {
     } else if (q.id == "halos") {
         r->field = "density", r->look = web(0.10, {0.42, 0.50, 0.72}, 1.5, 60);
         r->volume = field_volume(q, "density", progress);
+        volume_there();
         const auto colours = halo_colours();
         b.scene.fog = 0.25, b.scene.least_ball = 1.6;
         if (const auto m = add_halos(b, q, colours, 0.38, &r->note, progress)) r->bar = Bar{std::string(kLog10) + "M₂₀₀c [M☉]", m->first, m->second, true, colours};
@@ -716,14 +1343,29 @@ std::shared_ptr<const Built> build(const Request& q0, Progress* progress) {
         const auto voids = spheres_of(q, kLargestVoids, &r->note);
         r->field = "density", r->look = web(0.06, {0.75, 0.75, 0.78}, 3, 80);
         r->volume = field_volume(q, "density", progress);
+        volume_there();
         const auto colours = ramp({{0, {42, 85, 255}}, {0.4, {57, 198, 255}}, {0.75, {255, 224, 112}}, {1, {255, 90, 48}}});
         const double fast = add_outflow(b, q, voids, 0.75 * smoothing_for(o.length()[0]), 184, 1.15, colours, 0.75, progress);
         r->bar = Bar{"speed in the void's frame [km/s]", 0, fast, false, colours};
+    } else if (q.id == "fates") {
+        stage(progress, "reading the voids");
+        const auto f = tables::read_fates(q.table);
+        r->field = "density", r->look = web(0.09, {0.62, 0.64, 0.70}, 2, 60);
+        r->volume = field_volume(q, "density", progress);
+        volume_there();
+        add_fates(b, q, *f, *r, progress);
+    } else if (q.id == "inside") {
+        stage(progress, "reading the voids");
+        r->field = "density", r->look = web(0.10, {0.70, 0.68, 0.72}, 2, 100);
+        r->volume = field_volume(q, "density", progress);
+        volume_there();
+        add_inside(b, q, *r, progress);
     } else {                                         // inside one void
         if (!q.voids || q.row < 0 || size_t(q.row) >= q.voids->size()) throw std::runtime_error("no void chosen");
         const Sphere s{q.voids->centres[size_t(q.row)], void_radius(*q.voids, q.row)};
         r->field = "density", r->look = web(0.10, {0.70, 0.68, 0.72}, 2, 100);
         r->volume = field_volume(q, "density", progress);
+        volume_there();
         b.scene.least_ball = 1.5;
         if (skel::inputs(o, q.ics, q.ic_roots)) {
             if (q.walls) unless("no walls", [&] { skeleton(0.40); });
@@ -746,15 +1388,28 @@ std::shared_ptr<const Built> build(const Request& q0, Progress* progress) {
     std::lock_guard<std::mutex> l(g_lock);
     if (vol::volumes_capped() || !whole_picture) return r;       // (a job runs; a part to try again)
     g_built.emplace_back(key, r);
-    while (g_built.size() > 2) g_built.pop_front();
+    auto total = [&] {
+        double t = 0;
+        for (const auto& [k, x] : g_built) t += double(bytes_of(*x));
+        return t;
+    };
+    while (g_built.size() > 1 && (g_built.size() > kBuiltMost || total() > kBuiltBytes)) g_built.pop_front();
     return r;
+}
+
+Inside inside(const std::string& table, const OutputSet& o, const VoidCatalogue& voids, int64_t row) {
+    const auto t = tables::read_tree(table);
+    const auto l = o.lo();
+    const auto [k, g] = group_of(*t, {l[0], l[1], l[2]}, voids, row);
+    return {k, g.lo, g.hi};
 }
 
 int64_t drop() {
     int64_t n = skel::drop();
     std::lock_guard<std::mutex> l(g_lock);
-    for (const auto& [k, b] : g_built) n += b->volume->bytes() + (b->scene ? b->scene->bytes() : 0);
-    g_built.clear();
+    for (const auto& [k, b] : g_built) n += bytes_of(*b);
+    free_later(g_built);
+    g_clusters = {};
     return n;
 }
 

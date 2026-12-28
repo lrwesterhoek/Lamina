@@ -56,6 +56,16 @@ std::string ExploreControls::picture_why(Picture p) const {
 
 void ExploreControls::show_picture(Picture p) {
     if (p != picture() && picture_why(p).empty()) {
+        if (const auto* its = preset(); its && !preset_applying_) {
+            PresetOn& on = *preset_on_;
+            on.left = p != its->view;
+            if (p == Picture::nested && p != its->view) squares_over(on);
+            // (the preset has panels too: those that led are each one's own)
+            if (its->view != Picture::map && its->view != on.view) {
+                if (picture() == on.view) on.led = grid_->led();
+                else if (p == on.view) grid_->set_led(on.led);
+            }
+        }
         if (p == Picture::d3) v3d_->show(true);
         else if (p == Picture::nested) grid_->open(true, zoomed_squares());
         else if (p == Picture::grid) take_grid_steps(), grid_->open(false);
@@ -66,6 +76,7 @@ void ExploreControls::show_picture(Picture p) {
             for (int i = 0; i < pages_->count(); i++)
                 if (pages_->widget(i)->objectName() == page) pages_->setCurrentIndex(i);
         }
+        if (preset_on_ && preset_on_->waiting) preset_place();       // (one that waited for its view)
     }
     sync_line();
 }
@@ -247,6 +258,7 @@ void ExploreControls::sync_line() {
                       s->shot->region.res == zoom_->res();
     zoom_->set_evaluate(p == Picture::nested ? grid_->evaluate_why() : p == Picture::grid ? "not in the figure grid"
                         : zoom_->at() == 0 ? "Zoom in first" : made ? "This region is evaluated" : "");
+    phase_follow();
 }
 
 }  // namespace lamina::app

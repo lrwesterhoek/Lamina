@@ -5,8 +5,10 @@ synthetic lognormal field:
     the potential maxima identical; eigenvalues to float32-FFT rounding;
   * the default rules: the same gate without its largest-axis clause, on underdense minima only, half-depth semi-axes, the first ridge past R_v, the
     Hessian in double precision (also on an odd grid);
+  * --coarsen searches the means of a grid's blocks, whatever its unit;
   * the catalogue file is reused, --json carries the Explore keys, --cache-dir writes nothing beside the data,
     2D grids and regions with edges build;
+  * --sparse, for halos and galaxies, against numpy: the minima's window, the measured half-depth radius, the distinct voids;
   * the single-stream regions are those of a plain distance transform, none where every cell is single-stream; one
     thread and four give the same file;
   * grids of a part of the box, as DTFE and PS-DTFE leave them, are not taken for the whole one.
@@ -273,6 +275,53 @@ def t_cache_dir():
     assert not near.exists(), "built again beside the data"
 
 
+def t_blocks():
+    """--coarsen: the search of a grid's blocks is that of the grid of their means, of a density in physical units too (which
+    is read as stored first, and again once its values have told the unit)."""
+    import h5py
+    rho_bar = 37.5
+    d = TMP / "blocks"
+    for sub in ("one", "physical", "means"):
+        (d / sub).mkdir(parents=True)
+    with h5py.File(d / "physical" / "combined_099.hdf5", "w") as f:
+        h = f.create_group("Header")
+        h.attrs["BoxSize"], h.attrs["HubbleParam"], h.attrs["Redshift"] = BOX * 1000.0, 1.0, 0.0
+        h.attrs["NumPart_ThisFile"] = np.array([0, 1000, 0, 0, 0, 0])
+        h.attrs["MassTable"] = np.array([0.0, rho_bar * BOX ** 3 / 1000, 0.0, 0.0, 0.0, 0.0])
+
+    def search(root, *args):
+        p = subprocess.run([str(LAMINA), "voids", str(root), "--box-mpc", str(BOX), "--periodic", "--smooth-mpc", str(SIGMA), *args,
+                            "-o", str(d / "found.h5"), "--force"], capture_output=True, text=True, timeout=600)
+        assert p.returncode == 0, p.stderr[-400:]
+        return read_h5(d / "found.h5")
+
+    for name, stored, by in (("one", RHO, 1.0), ("physical", RHO * np.float32(rho_bar), rho_bar)):
+        stored.tofile(d / name / "output.a_den")
+        cells = (stored / np.float32(by)).astype(np.float64)
+        cells.reshape(N // 2, 2, N // 2, 2, N // 2, 2).mean(axis=(1, 3, 5)).astype(np.float32).tofile(d / "means" / "output.a_den")
+        got, pm, _ = search(d / name / "output", "--coarsen", "2")
+        want, pm_want, _ = search(d / "means" / "output")
+        assert len(want["coords"]) > 5 and np.array_equal(pm, pm_want), f"{name}: other potential maxima"
+        for key in want:
+            assert np.array_equal(got[key], want[key], equal_nan=want[key].dtype.kind == "f"), f"{name}: '{key}' differs"
+
+
+def t_beside():
+    """The time of a search is kept for the times expected of later ones, but not of one that ran beside other work, as 'lamina run' has it."""
+    d = TMP / "beside"
+    d.mkdir()
+    store = d / "run-times.jsonl"
+    for beside, more in ((None, 1), ("1", 0), ("0", 1)):
+        env = {k: v for k, v in os.environ.items() if k not in ("LAMINA_BESIDE", "LAMINA_BACKGROUND")}
+        env.update({"LAMINA_CACHE_DIR": str(d), **({"LAMINA_BESIDE": beside} if beside else {})})
+        before = store.read_text().count('"voids"') if store.is_file() else 0
+        p = subprocess.run([str(LAMINA), "voids", str(GRID.with_suffix("")), "--box-mpc", str(BOX), "--periodic", "--smooth-mpc", str(SIGMA), "-o", str(d / "v.h5"), "--force"],
+                           capture_output=True, text=True, timeout=600, env=env)
+        assert p.returncode == 0, p.stderr[-400:]
+        after = store.read_text().count('"voids"') if store.is_file() else 0
+        assert after - before == more, f"LAMINA_BESIDE={beside}: {after - before} times kept, not {more}"
+
+
 def t_partial():
     """A catalogue without the fields' extrema (--no-extrema) or without raw-density radii (--no-raw), or a light one
     (lamina shapes --light-catalogue) under a full one's name, never passes for a full one; a full one serves a request
@@ -382,6 +431,111 @@ def t_gate():
     assert Path(root + ".voids_s3Mpc_py.h5").is_file(), sorted(x.name for x in GRID.parent.iterdir())
     p = subprocess.run([str(LAMINA), "voids", str(GRID), "--box-mpc", str(BOX), "--gate", "loose"], capture_output=True, text=True)
     assert p.returncode != 0 and "--gate must be none or ellipsoid" in p.stderr, (p.returncode, p.stderr[-300:])
+
+
+def t_sparse():
+    """--sparse, for halos and galaxies: the minima over half a smoothing length each way, whatever the cell size, and which
+    voids are distinct by where each one's shell mean has risen to half its depth. In a box of points with an almost empty
+    region the default's fitted ellipsoid takes voids far outside it. A catalogue of its own; the default's says nothing new."""
+    import h5py
+    from scipy import ndimage
+    n, d = 64, TMP / "sparse"
+    d.mkdir()
+    r = np.random.default_rng(1)
+    x = r.uniform(0, n, (12000, 3))                  # points, fewer within 31 cells of the middle, hardly any within 12
+    far = np.sqrt(((x - n / 2) ** 2).sum(1))
+    x = x[r.random(len(x)) < np.where(far < 12, .0005, np.where(far < 31, .6, 1))]
+    rho = (np.histogramdd(x, bins=(np.arange(n + 1),) * 3)[0] * n ** 3 / len(x)).astype(np.float32)
+    grid = d / "halos.a_den"
+    rho.tofile(grid)
+
+    noise, m = d / "noise.a_den", 128                # (no hole: enough minima to see their number step)
+    (1 + .1 * r.standard_normal((m,) * 3)).astype(np.float32).tofile(noise)
+
+    def run(sigma, *more, tool="voids", g=grid, n=n):
+        p = subprocess.run([str(LAMINA), tool, str(g), "--box-mpc", str(n), "--smooth-mpc", repr(sigma), *map(str, more)],
+                           capture_output=True, text=True, timeout=600)
+        assert p.returncode == 0, p.stderr[-400:]
+        return p
+
+    def contrast(sigma):
+        mean = rho.mean(dtype=np.float32)
+        return ndimage.gaussian_filter((rho - mean) / mean, sigma, mode="wrap", truncate=4.0)
+
+    def window(f, h):                                # the least of the cube of h cells each way, linear between the cells
+        k = int(h)
+        c = np.argwhere(ndimage.minimum_filter(f, 2 * k + 1, mode="wrap") == f)
+        o = np.r_[-h, np.arange(-k, k + 1), h]
+        o = np.stack(np.meshgrid(o, o, o, indexing="ij"), -1).reshape(-1, 3)
+        o = o[np.abs(o).max(1) == h]
+        v = ndimage.map_coordinates(f.astype(np.float64), (c[:, None] + o[None]).reshape(-1, 3).T, order=1, mode="grid-wrap")
+        return c[(v.reshape(len(c), -1) >= f[tuple(c.T)][:, None] - 1e-9).all(1)]
+
+    for sigma in (2.5, 5.0):
+        run(sigma, "--no-raw", "-o", d / f"s{sigma}.h5"), run(sigma, "--sparse", "--no-raw", "-o", d / f"s{sigma}_sparse.h5")
+        plain, sparse = read_h5(d / f"s{sigma}.h5"), read_h5(d / f"s{sigma}_sparse.h5")
+        assert not {"window_rule", "distinct_rule"} & set(plain[2]) and "r_half_cells" not in plain[0], plain[2]
+        assert sparse[2]["window_rule"] == "sigma" and sparse[2]["distinct_rule"] == "measured", sparse[2]
+        want, got = {tuple(c) for c in window(contrast(sigma), sigma / 2)}, {tuple(map(int, c)) for c in sparse[0]["coords"]}
+        assert got <= want and len(want) - len(got) <= 1 + len(want) // 50, (sigma, len(want), len(got))    # (or with a trace <= 0)
+    counts = []
+    for sigma in (3.6, 3.7):                         # the default's box goes from 3 to 5 cells
+        for more in ((), ("--sparse",)):
+            run(sigma, *more, "--no-raw", "--no-extrema", "-o", d / "c.h5", g=noise, n=m)
+            counts.append(len(read_h5(d / "c.h5")[0]["coords"]) * sigma ** 3)
+    assert counts[0] / counts[2] > 1.05 and abs(counts[1] / counts[3] - 1) < .03, counts
+
+    # the distinct ones: the deepest first, each claiming min(R_eff, r_half); the default lets the hole take many more
+    fit, meas = (read_h5(d / f"s2.5{t}.h5")[0] for t in ("", "_sparse"))
+    c, dl, rv = meas["coords"].astype(float), meas["delta_values"], meas["r_v_cells"]
+    ok = meas["well_resolved"] > 0
+    own = np.where(ok, np.fmin(np.fmin(rv, meas["r_eff_mpc"]), meas["r_half_cells"]), np.nan)
+    f, u = contrast(2.5), r.standard_normal((4000, 3))
+    u /= np.linalg.norm(u, axis=1)[:, None]
+    for i in np.nonzero(ok)[0][:30]:                 # r_half: the mean over a sphere of that radius is half the depth
+        m = ndimage.map_coordinates(f, (c[i] + u * meas["r_half_cells"][i]).T, order=1, mode="grid-wrap").mean()
+        assert abs(m - dl[i] / 2) < .04 * abs(dl[i]), (i, m, dl[i])
+    kept = []
+    for i in np.argsort(dl.astype(float), kind="stable"):
+        if np.isfinite(own[i]):
+            x = c[kept] - c[i]
+            x -= n * np.rint(x / n)
+            if not kept or not (np.sqrt((x ** 2).sum(1)) < own[kept]).any():
+                kept.append(i)
+    want = np.isin(np.arange(len(c)), kept) & np.isfinite(rv)
+    assert np.array_equal(meas["distinct"] > 0, want), (int(meas["distinct"].sum()), int(want.sum()))
+    few, many = int(fit["distinct"].sum()), int(want.sum())
+    assert many > 50 and few < 5, (few, many)        # (the hole's shell mean never reaches the box's mean: no R_v, only the fit)
+    note = run(2.5, "--no-raw", "--force", "-o", d / "n.h5").stderr
+    assert "past the half-depth radius" in note and f"({few} are distinct); in 'lamina voids --sparse'" in note, note
+    assert "note:" not in run(2.5, "--sparse", "--no-raw", "--force", "-o", d / "n.h5").stderr
+
+    # files of their own beside the grids, each found again; the other tools take them with the same option
+    run(2.5), run(2.5, "--sparse")
+    assert {f.name for f in d.glob("halos.voids*")} == {f"halos.voids_s2.5Mpc_gatenone{t}.h5" for t in ("", "_sparse")}, list(d.iterdir())
+    assert "(cached)" in run(2.5).stderr and "(cached)" in run(2.5, "--sparse").stderr
+    j = json.loads(run(2.5, "--sparse", "--json").stdout)
+    assert j["distinct_rule"] == "measured" and sum(j["distinct"]) == many, sum(j["distinct"])
+    run(2.5, "--sparse", "-o", d / "table", "--stem", "t", "--format", "hdf5", tool="export")
+    with h5py.File(d / "table/t.h5") as t:
+        got = {}
+        t.visititems(lambda k, v: got.update({k.split("/")[-1]: v[()]}) if isinstance(v, h5py.Dataset) else None)
+    assert int(got["distinct"].sum()) == many and np.allclose(got["r_half_mpc"], meas["r_half_cells"], equal_nan=True)
+    # a region with edges, the hole at its face: its deepest minima have no shells to measure, and take no more than their window
+    np.roll(rho, n // 2, 0).tofile(grid)
+    run(2.5, "--open", "--no-raw", "-o", d / "o.h5"), run(2.5, "--open", "--sparse", "--no-raw", "-o", d / "os.h5")
+    cat, _, at = read_h5(d / "os.h5")
+    ok = cat["well_resolved"] > 0
+    a, b = int(read_h5(d / "o.h5")[0]["distinct"].sum()), int(cat["distinct"].sum())
+    assert np.isnan(cat["r_half_cells"][ok]).any() and a < 5 and b > 30, (a, b)
+    # what it does not go with, and an older program, which knows neither rule, does not take the file for its own
+    assert at["format"] == "lamina-voids-2" and plain[2]["format"] == "lamina-voids-1", at["format"]
+    for tool, more, word in (("voids", ("--python",), "not with --sparse"), ("voids", ("--footprint", "5"), "not with --sparse"),
+                             ("fields", (), "no --sparse"), ("fate", (str(grid), "-o", str(d / "x.h5")), "no --sparse"),
+                             ("track", ("-o", str(d / "x.h5")), "no --sparse")):
+        p = subprocess.run([str(LAMINA), tool, str(grid), "--box-mpc", str(n), "--sparse", *more], capture_output=True, text=True)
+        assert p.returncode != 0 and word in p.stderr, (tool, more, p.stderr[-300:])
+    return f"{few} distinct voids by the fit, {many} by the measured radius"
 
 
 def t_two_d_and_region():
@@ -569,7 +723,10 @@ if __name__ == "__main__":
                      ("an odd grid: the Hessian at the minima is still the float64 one", t_odd_grid),
                      ("catalogue reused, --json for Explore", t_reuse_and_json),
                      ("--cache-dir keeps the catalogue off the data, reads a matching one there; a plain run reads the app's", t_cache_dir),
+                     ("--coarsen: the search of the blocks' means, of a density in physical units too", t_blocks),
+                     ("the time of a search beside other work is not kept", t_beside),
                      ("the two gates: two files, never one for the other; --python's own", t_gate),
+                     ("--sparse: a window that follows the smoothing, distinct voids by the measured radius; its own catalogue", t_sparse),
                      ("a catalogue without extrema or raw radii never passes for a full one", t_partial),
                      ("--status: absent, cached, stale after a rewrite, error; builds nothing", t_status),
                      ("2D grids and regions with edges", t_two_d_and_region),

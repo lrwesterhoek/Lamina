@@ -65,7 +65,8 @@ struct TooLargeError : std::runtime_error {
 constexpr double kFullDpi = 100.0, kMaxSidePx = 16384.0, kFlowRefIn = 4.34, kMarkPt = 3.2, kDpiMinF = 72.0,
                  kDpiMaxF = 1200.0;
 // matplotlib's defaults (rcParams): tick length and pad, the axis names' and the title's pad, spine width, points
-constexpr double kTickLen = 3.5, kTickPad = 3.5, kLabelPad = 4.0, kTitlePad = 6.0, kSpineW = 0.8, kOffsetPad = 3.0;
+constexpr double kTickLen = 3.5, kTickPad = 3.5, kLabelPad = 4.0, kTitlePad = 6.0, kSpineW = 0.8, kOffsetPad = 3.0,
+                 kSeam = 2.0;            // (between the tick labels of two merged panels)
 
 // ------------------------------------------------------------------------------------------------ small helpers
 double num(const json::value& v, double d = 0.0) {
@@ -632,22 +633,6 @@ TickFmt scalar_format(const std::vector<double>& locs, double vmin, double vmax)
     }
     return f;
 }
-// a colour bar's ticks and their texts: a class map's values and names, else a scale's
-std::vector<double> bar_ticks(const std::string& cmap, double lo, double hi, int nbins) {
-    const explore::NamedColours* named = explore::named_colours(cmap);
-    if (!named) return max_n_ticks(lo, hi, nbins);
-    std::vector<double> t(named->names.size());
-    for (size_t k = 0; k < t.size(); k++) t[k] = double(k);
-    return t;
-}
-TickFmt bar_format(const std::string& cmap, const std::vector<double>& ticks, double lo, double hi) {
-    const explore::NamedColours* named = explore::named_colours(cmap);
-    if (!named) return scalar_format(ticks, lo, hi);
-    TickFmt f;
-    for (const std::string& n : named->names) f.labels.push_back(QString::fromStdString(n));
-    return f;
-}
-
 // ------------------------------------------------------------------------------------------------ fonts and text
 std::mutex g_font_mutex;
 bool g_fonts_found = false;
@@ -1182,6 +1167,7 @@ struct OverlayOpts {
     double size = 6.0;                        // contour labels and keys, points
     double flow_w = 0.5;                      // the Flow line width option
     double flow_k = 1.0;                      // the map's side over the standard figure's (plot_explore_figure.flow_scale)
+    double key_k = 1.0;                       // the words of the flow lines' key: at full resolution they grow with its box
 };
 
 // plot_explore_figure.overlays in points: 'm' maps the axes' unit (um applied to the data frame) to points; 'axes' the
@@ -1207,9 +1193,11 @@ public:
         } else {
             s.flow_at = s.layers.size();
         }
+        marks(s);
         if (o_.voids) voids(s);
         if (o_.critical) critical(s);
         if (o_.arrows) flow_key(s, obj(*ov_, "flow"));
+        mark_key(s);
         return s;
     }
 
@@ -1367,7 +1355,7 @@ private:
         groups_ = std::make_shared<std::vector<FlowGroup>>();
         const json::array* gs = f ? arr(*f, "groups") : nullptr;
         if (!gs) return;
-        const double w = o_.flow_w, k = o_.flow_k;
+        const double w = o_.flow_w, k = o_.flow_k, bold = num(*f, "width", 1.0);      // (bold: these lines' own width, their dark edge as it is)
         for (const auto& gv : *gs) {
             if (!gv.is_object()) continue;
             const auto& gr = gv.as_object();
@@ -1399,8 +1387,8 @@ private:
             const auto c = nums(gr.at("colour"));
             const bool white = c.size() >= 3 && c[0] > 0.99 && c[1] > 0.99 && c[2] > 0.99;
             const Qt::PenJoinStyle join = Qt::RoundJoin;
-            G.edge = QPen(grey(0, 0.55 * a), (white ? 1.6 : 2.0) * w * k, Qt::SolidLine, Qt::RoundCap, join);
-            G.line = QPen(colour(gr.at("colour"), a), (white ? 0.7 : 1.1) * w * k, Qt::SolidLine, Qt::RoundCap, join);
+            G.edge = QPen(grey(0, 0.55 * a), ((white ? 0.7 : 1.1) * bold + 0.9) * w * k, Qt::SolidLine, Qt::RoundCap, join);
+            G.line = QPen(colour(gr.at("colour"), a), (white ? 0.7 : 1.1) * bold * w * k, Qt::SolidLine, Qt::RoundCap, join);
             groups_->push_back(std::move(G));
         }
     }
@@ -1457,18 +1445,24 @@ private:
             });
         }
         if (!gs->empty()) s.flow_lines.push_back(layer(false));
-        // the arrows' key (quiverkey at 0.86, 0.05 of the axes, its label above)
+        // the arrows' key (quiverkey at 0.86, 0.05 of the axes, its label above; left of there where it would leave them), on a
+        // dark ground: the arrows are white, a map may be too
         if (a && any(a, "x"))
             if (const json::object* key = obj(*a, "key")) {
                 const double shaft = 0.003 * axes_.width();
                 const double len = num(*key, "length") * um_.k0 * m_.sx();
-                const QPointF at(axes_.left() + 0.86 * axes_.width(), axes_.bottom() - 0.05 * axes_.height());
-                const QPolygonF kp = placed(arrow_poly(len / shaft, 3, 5, 4.5, "middle"), at, 1, 0, shaft);
                 const QString text = qs(str(*key, "text"));
                 const TM t = measure(text, o_.size, o_.serif);
+                const double pad = 0.35 * o_.size, half = std::max(t.w, len) / 2 + pad;
+                const QPointF at(axes_.left() + std::min(0.86 * axes_.width(), 0.98 * axes_.width() - half), axes_.bottom() - 0.05 * axes_.height());
+                const QPolygonF kp = placed(arrow_poly(len / shaft, 3, 5, 4.5, "middle"), at, 1, 0, shaft);
                 const QPointF base(at.x() - t.w / 2, at.y() - 7.2 - t.d);
+                const QRectF ground(QPointF(at.x() - half, base.y() + t.d - t.h - pad), QPointF(at.x() + half, at.y() + 2.5 * shaft + pad));
                 const QFont f = make_font(o_.size, o_.serif);
-                key_layers_.push_back([kp, base, text, f](QPainter& g, const QRectF&) {
+                key_layers_.push_back([kp, base, text, f, ground](QPainter& g, const QRectF&) {
+                    g.setPen(Qt::NoPen);
+                    g.setBrush(grey(0, 0.47));
+                    g.drawRoundedRect(ground, 2, 2);
                     g.setPen(QPen(Qt::white, 0.3));
                     g.setBrush(Qt::white);
                     s_polygon(g, kp);
@@ -1479,6 +1473,7 @@ private:
             }
     }
     std::vector<Layer> key_layers_;
+    double key_bottom_ = 0.865;                 // of the flow lines' key, in the axes' fraction (flow_key)
 
     void flow_rest(Scene& s, const json::object* f) {
         for (auto& l : key_layers_) s.layers.push_back(std::move(l));    // (the arrows' key: z 6, before the heads)
@@ -1529,26 +1524,34 @@ private:
     void flow_key(Scene& s, const json::object* f) {
         const json::object* key = f ? obj(*f, "key") : nullptr;
         if (!key) return;
+        const QString lo = qs(str(*key, "lo")), hi = qs(str(*key, "hi")), label = qs(str(*key, "label"));
+        const double sz = o_.size * o_.key_k;
+        const bool serif = o_.serif;
+        const TM tl = measure(lo, sz, serif), th = measure(hi, sz, serif), tt = measure(label, sz, serif);
         // a rounded box at (0.585, 0.865) of the axes, 0.385 x 0.125, black at 47 %; the colours' bar at (0.62, 0.925),
-        // 0.3 x 0.025, white frame; lo and hi under its ends, the label above
+        // 0.3 x 0.025, white frame; lo and hi under its ends, the label above. Words that need more (a figure as wide as a
+        // column) make the box wider and higher, its upper right corner where it is
         const QRectF& A = axes_;
         auto at = [&](double fx, double fy) { return QPointF(A.left() + fx * A.width(), A.bottom() - fy * A.height()); };
-        const QRectF box(at(0.585, 0.865 + 0.125), at(0.585 + 0.385, 0.865));
-        const QRectF bar(at(0.62, 0.925 + 0.025), at(0.62 + 0.3, 0.925));
+        constexpr double kRight = 0.97, kTop = 0.99, kEdge = 0.008;
+        const double half = tt.w / 2 / A.width() + kEdge;
+        double x1 = std::min(0.92, kRight - kEdge - th.w / 2 / A.width());
+        x1 -= std::max(0.0, x1 - 0.15 + half - kRight);
+        const double left = std::min({0.585, x1 - 0.15 - half, x1 - 0.3 - kEdge - tl.w / 2 / A.width()});
+        const double y1 = std::min(0.95, kTop - (3 * o_.key_k + tt.h - tt.d) / A.height());
+        key_bottom_ = std::min(0.865, y1 - 0.025 - (2 * o_.key_k + std::max(tl.h, th.h)) / A.height());
+        const QRectF box(at(left, kTop), at(kRight, key_bottom_));
+        const QRectF bar(at(x1 - 0.3, y1), at(x1, y1 - 0.025));
         QImage lut(256, 1, QImage::Format_RGB888);
         const auto L = nums(key->at("lut"));
         for (int i = 0; i < 256; i++)
             for (int c = 0; c < 3; c++)
                 lut.scanLine(0)[3 * i + c] = uint8_t(size_t(3 * i + c) < L.size() ? std::clamp(L[size_t(3 * i + c)], 0.0, 255.0) : 0);
-        const QString lo = qs(str(*key, "lo")), hi = qs(str(*key, "hi")), label = qs(str(*key, "label"));
-        const double sz = o_.size;
-        const bool serif = o_.serif;
-        const TM tl = measure(lo, sz, serif), th = measure(hi, sz, serif), tt = measure(label, sz, serif);
         // the ticks at the first and last colours' middles (imshow's -0.5 .. 255.5)
         const double x_lo = bar.left() + 0.5 / 256 * bar.width(), x_hi = bar.left() + 255.5 / 256 * bar.width();
-        const double lab_top = bar.bottom() + 1.0;                     // tick length 0, pad 1
+        const double lab_top = bar.bottom() + 1.0 * o_.key_k;          // tick length 0, pad 1
         const QPointF b_lo(x_lo - tl.w / 2, lab_top + tl.h - tl.d), b_hi(x_hi - th.w / 2, lab_top + th.h - th.d);
-        const QPointF b_t(bar.center().x() - tt.w / 2, bar.top() - 2.0); // the title 2 points above (va baseline)
+        const QPointF b_t(bar.center().x() - tt.w / 2, bar.top() - 2.0 * o_.key_k); // the title 2 points above (va baseline)
         const QFont fnt = make_font(sz, serif);
         const double rr = 0.01;                                        // rounding_size in the axes' fraction
         const double rx = rr * A.width(), ry = rr * A.height();
@@ -1579,6 +1582,7 @@ private:
             QRectF bb;
             QColor colour;
             int style;                    // 0 solid, 1 dashed, 2 dotted
+            double width = 1;             // of the usual line
         };
         auto rings = std::make_shared<std::vector<R>>();
         const QColor amber = QColor::fromRgbF(1.0f, 0.75f, 0.2f);
@@ -1597,7 +1601,8 @@ private:
                 tr.translate(um_.x(r[0]), um_.y(r[1]));
                 tr.rotate(e[2]);
                 p = (tr * dt).map(p);
-                rings->push_back({p, p.boundingRect(), which == 0 ? QColor(Qt::white) : amber, which == 1 ? 2 : dashed ? 1 : 0});
+                rings->push_back({p, p.boundingRect(), which == 1 ? amber : QColor(r.size() > 7 && r[7] != 0 ? Qt::black : Qt::white), which == 1 ? 2 : dashed ? 1 : 0,
+                                  r.size() > 6 ? r[6] : 1});
             }
         }
         struct M {
@@ -1620,7 +1625,7 @@ private:
             for (const auto& r : *rings) {
                 if (!near(r.bb, clip, 2)) continue;
                 for (int pass = 0; pass < 2; pass++) {
-                    QPen pen(pass ? r.colour : grey(0, 0.65), pass ? 0.7 : 1.6, Qt::SolidLine, Qt::FlatCap, Qt::MiterJoin);
+                    QPen pen(pass ? r.colour : grey(r.colour == QColor(Qt::black) ? 1 : 0, 0.65), 0.7 * r.width + (pass ? 0 : 0.9), Qt::SolidLine, Qt::FlatCap, Qt::MiterJoin);
                     if (r.style == 1) pen.setDashPattern({4, 3});
                     if (r.style == 2) pen.setDashPattern({1, 2});
                     g.setPen(pen);
@@ -1682,6 +1687,160 @@ private:
                 draw_marker(g, k.at, p, hv);
                 g.restore();
             }
+        });
+    }
+
+    // lines and dots over the map (MarkLayer), their widths and sizes at the map's own
+    static constexpr double kMarkWidth = 0.7;     // (plot_explore_figure.MARK_WIDTH)
+    void marks(Scene& s) {
+        const json::array* ms = arr(*ov_, "marks");
+        if (!ms) return;
+        const double k = kMarkWidth * o_.flow_k;
+        struct L {
+            QPen edge, line;
+            bool dark;
+            std::vector<Poly> runs;
+        };
+        struct D {
+            QColor colour;
+            char shape;
+            double size;
+            std::vector<QPointF> at;
+        };
+        for (const auto& mv : *ms) {
+            if (!mv.is_object()) continue;
+            const auto& m = mv.as_object();
+            auto lines = std::make_shared<std::vector<L>>();
+            if (const auto* ls = arr(m, "lines"))
+                for (const auto& lv : *ls) {
+                    const auto& l = lv.as_object();
+                    const double w = num(l, "width", 1.2) * k;
+                    const bool dashed = flag(l, "dashed", false);
+                    const Qt::PenCapStyle cap = dashed ? Qt::FlatCap : Qt::RoundCap;
+                    L one{QPen(grey(0, 0.59), w + k, Qt::SolidLine, cap, Qt::RoundJoin), QPen(colour(l.at("colour")), w, Qt::SolidLine, cap, Qt::RoundJoin),
+                          flag(l, "edge", true), {}};
+                    if (dashed) {
+                        one.line.setDashPattern({4, 3});
+                        one.edge.setDashPattern({4 * w / (w + k), 3 * w / (w + k)});
+                    }
+                    QPolygonF run;
+                    const auto done = [&] {
+                        if (run.size() > 1) one.runs.push_back(poly_of(std::move(run)));
+                        run = QPolygonF();
+                    };
+                    std::array<double, 2> last{};
+                    if (const auto* segs = arr(l, "segs"))
+                        for (const auto& sv : *segs) {
+                            const auto q = nums(sv);
+                            if (q.size() < 4) continue;
+                            if (run.isEmpty() || last[0] != q[0] || last[1] != q[1]) done(), run << P(q[0], q[1]);
+                            run << P(q[2], q[3]);
+                            last = {q[2], q[3]};
+                        }
+                    done();
+                    lines->push_back(std::move(one));
+                }
+            if (!lines->empty())
+                s.layers.emplace_back([lines](QPainter& g, const QRectF& clip) {
+                    g.setBrush(Qt::NoBrush);
+                    for (const bool edge : {true, false})
+                        for (const auto& l : *lines) {
+                            if (edge && !l.dark) continue;
+                            g.setPen(edge ? l.edge : l.line);
+                            for (const auto& r : l.runs)
+                                if (near(r.bb, clip, l.edge.widthF())) s_polyline(g, r.pts);
+                        }
+                }, [lines](double ppt) {
+                    std::vector<StrokeSet> sets;
+                    for (const bool edge : {true, false})
+                        for (const auto& l : *lines)
+                            if (!edge || l.dark) sets.push_back(strokes_of(edge ? l.edge : l.line, l.runs, ppt));
+                    return sets;
+                });
+            auto dots = std::make_shared<std::vector<D>>();
+            if (const auto* ds = arr(m, "dots"))
+                for (const auto& dv : *ds) {
+                    const auto& d = dv.as_object();
+                    D one{colour(d.at("colour")), (str(d, "shape") + "o")[0], num(d, "size", 5) * k, {}};
+                    if (const auto* at = arr(d, "at"))
+                        for (const auto& q : *at)
+                            if (const auto xy = nums(q); xy.size() >= 2) one.at.push_back(P(xy[0], xy[1]));
+                    dots->push_back(std::move(one));
+                }
+            if (!dots->empty())
+                s.layers.push_back([dots, k](QPainter& g, const QRectF& clip) {
+                    for (const auto& d : *dots)
+                        for (const QPointF& at : d.at)
+                            if (near(QRectF(at, at), clip, d.size)) mark_dot(g, at, d.shape, d.size, d.colour, k);
+                });
+        }
+    }
+    // o: filled with a white rim; x: a cross
+    static void mark_dot(QPainter& g, const QPointF& at, char shape, double size, const QColor& c, double k) {
+        g.save();
+        const QPainterPath p = marker_path(shape == 'x' ? 'x' : 'o', size);
+        if (shape == 'o') {
+            g.setPen(QPen(Qt::white, 0.9 * k));
+            g.setBrush(c);
+            draw_marker(g, at, p, false);
+        } else {
+            g.setBrush(Qt::NoBrush);
+            for (const QPen& pen : {QPen(grey(0, 0.67), 2.4 * k, Qt::SolidLine, Qt::RoundCap), QPen(c, 1.3 * k, Qt::SolidLine, Qt::RoundCap)}) {
+                g.setPen(pen);
+                draw_marker(g, at, p, false);
+            }
+        }
+        g.restore();
+    }
+    // what the marks' colours are: the axes' top-right corner, under the flow lines' key
+    void mark_key(Scene& s) {
+        const json::array* ms = arr(*ov_, "marks");
+        if (!ms) return;
+        struct K {
+            QColor colour;
+            char shape;
+            QString text;
+            TM size;
+            double half;                          // a line to scale: half its length
+        };
+        std::vector<K> key;
+        double w = 0, half = 0.9 * o_.size;
+        for (const auto& mv : *ms)
+            if (const auto* ks = mv.is_object() ? arr(mv.as_object(), "key") : nullptr)
+                for (const auto& kv : *ks) {
+                    const auto& a = kv.as_array();
+                    K one{colour(a[0]), (std::string(a[1].as_string()) + "-")[0], qs(std::string(a[2].as_string())), {},
+                          a.size() > 3 ? 0.5 * (P(num(a[3]), 0).x() - P(0, 0).x()) : 0};
+                    one.size = measure(one.text, o_.size, o_.serif);
+                    w = std::max(w, one.size.w), half = std::max(half, one.half);
+                    key.push_back(std::move(one));
+                }
+        if (key.empty()) return;
+        const json::object* flow = obj(*ov_, "flow");
+        const bool under = o_.arrows && flow && obj(*flow, "key");
+        const double line = 1.6 * o_.size, right = axes_.right() - 0.03 * axes_.width(),
+                     top = axes_.top() + (under ? 1.015 - key_bottom_ : 0.02) * axes_.height();
+        w += 1.8 * o_.size + 2 * half;
+        const QRectF box(right - w, top, w, line * double(key.size()) + 0.6 * o_.size);
+        s.layers.push_back([key, box, line, half, size = o_.size, fnt = make_font(o_.size, o_.serif)](QPainter& g, const QRectF&) {
+            g.save();
+            g.setClipping(false);
+            g.setPen(Qt::NoPen);
+            g.setBrush(grey(0, 0.59));
+            g.drawRoundedRect(box, 2, 2);
+            for (size_t j = 0; j < key.size(); j++) {
+                const QPointF c(box.left() + 0.7 * size + half, box.top() + 0.3 * size + line * (double(j) + 0.5));
+                if (key[j].shape == '-') {
+                    g.setPen(QPen(key[j].colour, 0.2 * size, Qt::SolidLine, Qt::RoundCap));
+                    const double h = key[j].half > 0 ? key[j].half : 0.9 * size;
+                    g.drawLine(c - QPointF(h, 0), c + QPointF(h, 0));
+                } else {
+                    mark_dot(g, c, key[j].shape, 0.6 * size, key[j].colour, 0.12 * size);
+                }
+                g.setPen(Qt::white);
+                text_at(g, QPointF(box.left() + 1.3 * size + 2 * half, c.y() + 0.36 * size), 0, key[j].text, fnt);
+            }
+            g.restore();
         });
     }
 
@@ -1751,6 +1910,38 @@ QImage overlay_picture(const Scene& sc, const QRectF& axes, double ppt, const QP
 }
 
 // ------------------------------------------------------------------------------------------------ the map's colours
+// a colour bar's ticks and their texts: those the panel names, a class map's values and names, else a scale's
+std::vector<double> bar_ticks(const json::object& p, double lo, double hi, int nbins) {
+    std::vector<double> t;
+    if (any(&p, "bar_ticks")) {
+        for (const auto& v : *arr(p, "bar_ticks")) t.push_back(num(v.as_array().at(0)));
+        return t;
+    }
+    const explore::NamedColours* named = explore::named_colours(str(p, "cmap"));
+    if (!named) return max_n_ticks(lo, hi, nbins);
+    t.resize(named->names.size());
+    for (size_t k = 0; k < t.size(); k++) t[k] = double(k);
+    return t;
+}
+TickFmt bar_format(const json::object& p, const std::vector<double>& ticks, double lo, double hi) {
+    TickFmt f;
+    if (any(&p, "bar_ticks")) {
+        for (const auto& v : *arr(p, "bar_ticks")) f.labels.push_back(qs(std::string(v.as_array().at(1).as_string())));
+        return f;
+    }
+    const explore::NamedColours* named = explore::named_colours(str(p, "cmap"));
+    if (!named) return scalar_format(ticks, lo, hi);
+    for (const std::string& n : named->names) f.labels.push_back(QString::fromStdString(n));
+    return f;
+}
+// plot_explore_figure.LIGHT_BAR, LIGHT_GAP: the brightness's small bar below the colours', in shares of their height
+constexpr double kLightBar = 0.16, kLightGap = 0.06;
+// a panel's colours: its colour map's, each at its fullest where a brightness goes with them
+std::array<uint8_t, 768> lut_of(const json::object& p) {
+    const auto& t = explore::lut(str(p, "cmap"));
+    return flag(p, "full_bright", false) ? explore::full_bright(t) : t;
+}
+
 QImage colour_map(const std::string& folder, const json::object& p, double lo, double hi) {
     if (const json::object* ov = obj(p, "overlay"); ov && any(ov, "vectors")) return {};         // (arrows on the page)
     const Npy v = read_npy((fs::path(folder) / str(p, "values")).string());
@@ -1758,7 +1949,13 @@ QImage colour_map(const std::string& folder, const json::object& p, double lo, d
     const int H = int(v.shape[0]), W = int(v.shape[1]);
     const double* d = reinterpret_cast<const double*>(v.data.data());
     const bool lg = flag(p, "log", false);
-    const auto& t = explore::lut(str(p, "cmap"));
+    const auto t = lut_of(p);
+    std::optional<Npy> light;                     // the colours' brightness, where the density sets it
+    if (any(&p, "light")) {
+        light = read_npy((fs::path(folder) / str(p, "light")).string());
+        if (light->descr != "<f8" || light->shape != v.shape) throw Unsupported("values of another kind");
+    }
+    const double* lit = light ? reinterpret_cast<const double*>(light->data.data()) : nullptr;
     QImage img(W, H, QImage::Format_RGB888);
     const double span = hi - lo;
     parallel(H, [&](int ya, int yb) {
@@ -1775,6 +1972,8 @@ QImage colour_map(const std::string& folder, const json::object& p, double lo, d
                 double f = (val - lo) / span * 256.0;
                 int i = f >= 256.0 ? 255 : f < 0 ? 0 : int(f);
                 std::memcpy(row + 3 * x, t.data() + 3 * i, 3);
+                if (lit)
+                    for (int c = 0; c < 3; c++) row[3 * x + c] = uint8_t(row[3 * x + c] * lit[size_t(y) * size_t(W) + size_t(x)] + 0.5);
             }
         }
     });
@@ -1961,6 +2160,163 @@ bool meets(const QRectF& a, const QRectF& b) {
            std::max(a.top(), b.top()) <= std::min(a.bottom(), b.bottom());
 }
 
+// ------------------------------------------------------------------------------------------------ a wall in phase space
+// The chart under a map (the app's phase_chart.h; plot_explore_figure.draw_phase): the velocity of every stream along the
+// dashed line in it, at the map's horizontal scale. Two panels of one width with a bar beside each; inches at 7 wide
+constexpr double kPhaseLeft = 0.125, kPhaseWide = 0.62, kPhaseBar = 0.78375, kPhaseBarWide = 0.023;     // of the width
+constexpr const char* kMapAlone = "the map alone";          // ... without margins, or as the data's own pixels
+constexpr double kPhaseTop = 0.72, kPhaseBottom = 0.66, kPhaseHigh = 2.2, kPhaseGap = 0.14;
+// in a narrow figure, or one with large type, the type takes more of it: more room between the panels, a higher chart, shorter names
+struct PhaseSize {
+    double type = 1, gap = kPhaseGap, high = kPhaseHigh;
+    explicit PhaseSize(const json::object& o) {
+        const double w = num(o, "width", 0), in = str(o, "width_unit", "in") == "in" ? w : w / num(o, "dpi", 200);
+        type = num(o, "font_scale", 1.0) * (in > 0 ? 7 / in : 1);
+        gap *= std::max(1.0, type), high *= std::max(1.0, 0.8 * type);
+    }
+    double figure(double aspect) const { return kPhaseTop + 7 * kPhaseWide * aspect + gap + high + kPhaseBottom; }
+};
+
+class PhasePanel {
+public:
+    PhasePanel(const std::string& folder, const json::object& d, const json::object& opts, const UnitMap& um) : d_(d), o_(opts), um_(um) {
+        const auto read = [&](const char* k) {
+            const Npy n = read_npy((fs::path(folder) / str(d, k)).string());
+            if (n.descr != "<f8") throw std::runtime_error("the chart's numbers are no doubles");
+            std::vector<double> v(n.data.size() / sizeof(double));
+            std::memcpy(v.data(), n.data.data(), n.data.size());
+            return v;
+        };
+        x_ = read("x"), v_ = read("v"), rho_ = read("density");
+        const auto s = nums(d.at("speeds"));
+        if (s.size() < 2 || !(s[1] > s[0]) || v_.size() != x_.size() || rho_.size() != x_.size()) throw std::runtime_error("the chart has no range");
+        v0_ = s[0], v1_ = s[1];
+        lo_ = num(d, "lo"), hi_ = num(d, "hi", 1);
+        fs_ = 10 * num(opts, "font_scale", 1.0);
+        serif_ = flag(opts, "serif", false);
+    }
+    void layout(const QRectF& ax, const QRectF& cax, double x0, double x1) {
+        ax_ = ax, cax_ = cax, x0_ = x0, x1_ = x1;
+        xt_.clear(), yt_.clear(), ct_.clear(), texts_.clear();
+        const bool labels = flag(o_, "tick_labels", true);
+        tl_ = flag(o_, "ticks", true) ? kTickLen : 0.0;
+        const auto put = [&](const QString& s, const QPointF& at, char ha, char va, double angle = 0) {
+            texts_.push_back(lay_out(s, fs_, serif_, at, ha, va, angle));
+            return texts_.back().box;
+        };
+        const auto inside = [](double v, double a, double b) { return v >= a - 1e-10 * (b - a) && v <= b + 1e-10 * (b - a); };
+        double under = ax.bottom(), left = ax.left(), right = cax.right();
+        const auto xr = max_n_ticks(x0, x1, nbins_for(ax.width(), fs_, true));
+        const auto xs = scalar_format(xr, x0, x1).labels;
+        for (size_t i = 0; i < xr.size(); i++) {
+            if (!inside(xr[i], x0, x1)) continue;
+            xt_.push_back(X(xr[i]));
+            if (labels) under = std::max(under, put(xs[i], {xt_.back(), ax.bottom() + tl_ + kTickPad}, 'c', 't').bottom());
+        }
+        const auto yr = max_n_ticks(v0_, v1_, nbins_for(ax.height(), fs_, false));
+        const auto ys = scalar_format(yr, v0_, v1_).labels;
+        for (size_t i = 0; i < yr.size(); i++) {
+            if (!inside(yr[i], v0_, v1_)) continue;
+            yt_.push_back(Y(yr[i]));
+            if (labels) left = std::min(left, put(ys[i], {ax.left() - tl_ - kTickPad, yt_.back()}, 'r', 'C').left());
+        }
+        if (flag(o_, "axis_names", true)) {
+            const auto name = [&](const std::string& n, const std::string& unit) { return qs(flag(o_, "units", true) ? n + " [" + unit + "]" : n); };
+            put(name(str(d_, "name"), um_.name), {ax.center().x(), under + kLabelPad}, 'c', 't');
+            put(name(str(d_, PhaseSize(o_).type > 1.05 ? "ylabel_short" : "ylabel"), str(d_, "yunit")), {left - kLabelPad, ax.center().y()}, 'r', 'c', 90);
+        }
+        if (!flag(o_, "colorbar", true)) return;
+        const auto cr = max_n_ticks(lo_, hi_, nbins_for(cax.height(), fs_, false));
+        const auto cs = scalar_format(cr, lo_, hi_).labels;
+        for (size_t i = 0; i < cr.size(); i++) {
+            if (!inside(cr[i], lo_, hi_)) continue;
+            ct_.push_back(cax.bottom() - (cr[i] - lo_) / (hi_ - lo_) * cax.height());
+            right = std::max(right, put(cs[i], {cax.right() + kTickLen + kTickPad, ct_.back()}, 'l', 'C').right());
+        }
+        if (flag(o_, "colorbar_label", true)) put(qs(str(d_, PhaseSize(o_).type > 1.35 ? "bar_short" : "bar_label")), {right + kLabelPad, cax.center().y()}, 'l', 'c', 90);
+    }
+    QRectF tight() const {
+        QRectF bb = ax_.adjusted(-tl_, 0, 0, tl_);
+        if (flag(o_, "colorbar", true)) bb |= cax_.adjusted(0, 0, kTickLen, 0);
+        for (const auto& t : texts_) bb |= t.box;
+        return bb;
+    }
+    void draw(QPainter& g) const {
+        const double k = ax_.width() / 72 / kFlowRefIn;        // (the marks grow with the figure)
+        g.save();
+        g.setClipRect(ax_);
+        if (!flag(o_, "transparent", false)) g.fillRect(ax_, Qt::white);
+        if (const json::array* f = arr(d_, "folded"))
+            for (const auto& b : *f) {
+                const auto e = nums(b);
+                g.fillRect(QRectF(QPointF(X(um_.x(e.at(0))), ax_.top()), QPointF(X(um_.x(e.at(1))), ax_.bottom())), QColor(228, 228, 231));
+            }
+        QPen zero(QColor(150, 150, 155), 0.6 * k, Qt::CustomDashLine, Qt::FlatCap);
+        zero.setDashPattern({6, 4});
+        g.setPen(zero);
+        g.drawLine(QPointF(ax_.left(), Y(0)), QPointF(ax_.right(), Y(0)));
+        g.setPen(Qt::NoPen);
+        const auto dot = [&](size_t i, double wide) { g.drawEllipse(QPointF(X(um_.x(x_[i])), Y(v_[i])), 0.5 * wide * k, 0.5 * wide * k); };
+        g.setBrush(QColor(25, 20, 35));
+        for (size_t i = 0; i < x_.size(); i++) dot(i, 2.2);
+        const auto& lut = explore::lut(str(d_, "cmap"));
+        int now = -1;
+        for (size_t i = 0; i < x_.size(); i++) {
+            const int j = rho_[i] > 0 ? std::clamp(int((std::log10(rho_[i]) - lo_) / (hi_ - lo_) * 256), 0, 255) : 0;
+            if (j != now) g.setBrush(QColor(lut[size_t(3 * j)], lut[size_t(3 * j + 1)], lut[size_t(3 * j + 2)])), now = j;
+            dot(i, 1.45);
+        }
+        const QColor dark(40, 40, 45);
+        const auto say = [&](const char* key, const QPointF& at, char ha, char va) {      // (readable also over the curve)
+            const Laid t = lay_out(qs(str(d_, key)), 0.8 * fs_, serif_, at, ha, va);
+            if (!flag(o_, "transparent", false)) g.fillRect(t.box.adjusted(-1.5, -1.5, 1.5, 1.5), QColor(255, 255, 255, 200));
+            draw_laid(g, t, dark);
+        };
+        if (const double w = num(d_, "spacing") * um_.k0; w > 0 && w < 0.5 * (x1_ - x0_)) {
+            const double a = ax_.left() + 8, b = a + w / (x1_ - x0_) * ax_.width(), y = ax_.bottom() - 9;
+            g.setPen(QPen(dark, 1.0, Qt::SolidLine, Qt::FlatCap));
+            g.drawLine(QPointF(a, y), QPointF(b, y));
+            for (const double x : {a, b}) g.drawLine(QPointF(x, y - 2.2), QPointF(x, y + 2.2));
+            say("spacing_label", {b + 5, y}, 'l', 'C');
+        }
+        if (!str(d_, "note").empty()) say("note", {ax_.right() - 6, ax_.top() + 5}, 'r', 't');
+        g.restore();
+        const QPen line(Qt::black, kSpineW, Qt::SolidLine, Qt::FlatCap, Qt::MiterJoin);
+        g.setPen(line);
+        g.setBrush(Qt::NoBrush);
+        if (flag(o_, "frame", true)) snap_rect(g, ax_);
+        if (tl_ > 0) {
+            for (double x : xt_) tick_mark(g, QPointF(x, ax_.bottom()), QPointF(0, tl_));
+            for (double y : yt_) tick_mark(g, QPointF(ax_.left(), y), QPointF(-tl_, 0));
+        }
+        if (flag(o_, "colorbar", true)) {
+            QImage bar(1, 256, QImage::Format_RGB888);
+            for (int i = 0; i < 256; i++) std::memcpy(bar.scanLine(255 - i), lut.data() + 3 * i, 3);
+            g.save();
+            g.setRenderHint(QPainter::SmoothPixmapTransform, false);
+            g.drawImage(cax_, bar);
+            g.restore();
+            g.setPen(line);
+            snap_rect(g, cax_);
+            for (double y : ct_) tick_mark(g, QPointF(cax_.right(), y), QPointF(kTickLen, 0));
+        }
+        for (const auto& t : texts_) draw_laid(g, t);
+    }
+
+private:
+    double X(double x) const { return ax_.left() + (x - x0_) / (x1_ - x0_) * ax_.width(); }
+    double Y(double v) const { return ax_.bottom() - (v - v0_) / (v1_ - v0_) * ax_.height(); }
+    const json::object& d_;
+    const json::object& o_;
+    const UnitMap& um_;
+    std::vector<double> x_, v_, rho_;
+    double v0_ = 0, v1_ = 1, lo_ = 0, hi_ = 1, x0_ = 0, x1_ = 1, fs_ = 10, tl_ = kTickLen;
+    bool serif_ = false;
+    QRectF ax_, cax_;
+    std::vector<double> xt_, yt_, ct_;
+    std::vector<Laid> texts_;
+};
+
 class MapFigure {
 public:
     MapFigure(const std::string& folder, const json::object& b, const json::object& opts, const std::string& fmt)
@@ -1993,6 +2349,10 @@ public:
         serif_ = flag(o_, "serif", false);
         bare_ = str(o_, "margins") == "none";
         dpi_ = num(o_, "dpi", 200);
+        if (const json::object* ph = obj(b, "phase")) {
+            if (bare_) note_ = kMapAlone;
+            else phase_.emplace(folder, *ph, o_, um_);
+        }
         // the title: the map's own (its slice position in the axes' unit), the typed one, the overlays' words
         if (!bare_ && flag(o_, "title", true)) {
             const std::string autot = str(b, "title");
@@ -2022,6 +2382,7 @@ public:
             const double aspect = (vext_[1] > vext_[0] && vext_[3] > vext_[2]) ? (vext_[3] - vext_[2]) / (vext_[1] - vext_[0]) : 1.0;
             H_ = 7 * 72.0 * aspect;
         }
+        if (phase_) H_ = 72 * PhaseSize(o_).figure((vext_[3] - vext_[2]) / (vext_[1] - vext_[0]));
         const bool pixels = fmt_ == "png" || fmt_ == "tiff";
         TextDpi text_dpi(pixels ? dpi_ : 72);
         layout();
@@ -2101,6 +2462,18 @@ private:
             double cw = pbcb.height() / 20, ch = pbcb.height();
             if (cw > pbcb.width()) cw = pbcb.width(), ch = 20 * cw;
             cax_ = QRectF(pbcb.left(), pbcb.center().y() - ch / 2, cw, ch);
+            light_ = obj(*p_, "light_bar");
+            if (light_) {                        // (map_bar: the brightness's small one below it)
+                cax_ = QRectF(pbcb.left(), pbcb.top(), cw, ch * (1 - kLightBar - kLightGap));
+                low_ = QRectF(cax_.left(), cax_.top() + ch * (1 - kLightBar), cw, ch * kLightBar);
+            }
+        }
+        if (phase_) {
+            const PhaseSize size(o_);
+            const double in = W_ / 7, base = H_ - kPhaseBottom * in, high = size.high * in, wide = kPhaseWide * W_, bar = kPhaseBarWide * W_;
+            phase_->layout({kPhaseLeft * W_, base - high, wide, high}, {kPhaseBar * W_, base - high, bar, high}, vext_[0], vext_[1]);
+            ax_ = QRectF(kPhaseLeft * W_, base - high - size.gap * in - wide * aspect, wide, wide * aspect);
+            cax_ = QRectF(kPhaseBar * W_, ax_.top(), bar, ax_.height());
         }
         const bool ticks = flag(o_, "ticks", true), labels = flag(o_, "tick_labels", true);
         tl_ = ticks ? kTickLen : 0.0;
@@ -2114,7 +2487,7 @@ private:
             if (!in_view(xr[i], vext_[0], vext_[1])) continue;
             const double x = m.p(xr[i], vext_[2]).x();
             xt_.push_back(x);
-            if (!labels) continue;
+            if (!labels || phase_) continue;         // (the chart's serve both)
             TextItem t{xs[i], {}, 0, measure(xs[i], fs_, serif_)};
             const double top = ax_.bottom() + tl_ + kTickPad;
             t.base = QPointF(x - t.t.w / 2, top + t.t.h - t.t.d);
@@ -2122,7 +2495,7 @@ private:
             texts_.push_back(t);
         }
         // an offset or a power of ten: right-aligned 3 points below the tick labels
-        if (labels && !xf.offset.isEmpty())
+        if (labels && !phase_ && !xf.offset.isEmpty())
             texts_.push_back(item_of(lay_out(xf.offset, fs_, serif_, {ax_.right(), (xlab_bottom >= 0 ? xlab_bottom : ax_.bottom()) + kOffsetPad}, 'r', 't')));
         const auto yr = max_n_ticks(vext_[2], vext_[3], nbins_for(ax_.height(), fs_, false));
         const TickFmt yf = scalar_format(yr, vext_[2], vext_[3]);
@@ -2146,7 +2519,7 @@ private:
             yoff = texts_.back().box();
         }
         // the axis names: below the tick labels (or the axes), left of them; the labelpad 4 points
-        if (const std::string xn = axis_label(0); !xn.empty()) {
+        if (const std::string xn = axis_label(0); !xn.empty() && !phase_) {
             TextItem t{qs(xn), {}, 0, measure(qs(xn), fs_, serif_)};
             const double top = (xlab_bottom >= 0 ? xlab_bottom : ax_.bottom()) + kLabelPad;
             t.base = QPointF(ax_.center().x() - t.t.w / 2, top + t.t.h - t.t.d);
@@ -2186,29 +2559,42 @@ private:
         }
         // the colour bar: ticks at the right, their labels, the bar's label
         if (cbar) {
-            const auto cr = bar_ticks(str(*p_, "cmap"), lo_, hi_, nbins_for(cax_.height(), fs_, false));
-            const TickFmt cf = bar_format(str(*p_, "cmap"), cr, lo_, hi_);
+            const auto cr = bar_ticks(*p_, lo_, hi_, nbins_for(cax_.height(), fs_, false));
+            const TickFmt cf = bar_format(*p_, cr, lo_, hi_);
             const auto& cs = cf.labels;
             if (!cf.offset.isEmpty())             // (the bar's: right-aligned over its top, 3 points up)
                 texts_.push_back(item_of(lay_out(cf.offset, fs_, serif_, {cax_.right(), cax_.top() - kOffsetPad}, 'r', 'B')));
-            double right = -1;
-            for (size_t i = 0; i < cr.size(); i++) {
-                if (!in_view(cr[i], lo_, hi_)) continue;
-                const double y = cax_.bottom() - (cr[i] - lo_) / (hi_ - lo_) * cax_.height();
-                ct_.push_back(y);
-                TextItem t{cs[i], {}, 0, measure(cs[i], fs_, serif_)};
-                t.base = QPointF(cax_.right() + kTickLen + kTickPad, y + (t.t.h - t.t.d) / 2);
-                right = std::max(right, t.base.x() + t.t.w);
-                texts_.push_back(t);
-            }
-            if (flag(o_, "colorbar_label", true)) {
-                const QString bl = qs(str(*p_, "bar_label"));
-                if (!bl.isEmpty()) {
-                    TextItem t{bl, {}, 90, measure(bl, fs_, serif_)};
-                    const double anchor = (right >= 0 ? right : cax_.right()) + kLabelPad;
-                    t.base = QPointF(anchor + t.t.h - t.t.d, cax_.center().y() + t.t.w / 2);
+            const auto beside = [&](const QRectF& bar, const std::vector<double>& at, const std::vector<QString>& names, double lo, double hi,
+                                    const QString& label) {
+                double right = -1;
+                for (size_t i = 0; i < at.size(); i++) {
+                    if (!in_view(at[i], lo, hi)) continue;
+                    const double y = bar.bottom() - (at[i] - lo) / (hi - lo) * bar.height();
+                    ct_.push_back(y);
+                    TextItem t{names[i], {}, 0, measure(names[i], fs_, serif_)};
+                    t.base = QPointF(bar.right() + kTickLen + kTickPad, y + (t.t.h - t.t.d) / 2);
+                    right = std::max(right, t.base.x() + t.t.w);
                     texts_.push_back(t);
                 }
+                if (!flag(o_, "colorbar_label", true) || label.isEmpty()) return;
+                const double anchor = (right >= 0 ? right : bar.right()) + kLabelPad;
+                // two bars, one above the other: a label longer than its own stops where that does, on the other's side
+                const auto lines = light_ && &bar == &cax_ ? in_two(label, bar.height()) : std::vector<QString>{label};
+                double wide = 0, middle = bar.center().y();
+                for (const QString& line : lines) wide = std::max(wide, measure(line, fs_, serif_).w);
+                if (light_ && wide > bar.height()) middle = &bar == &cax_ ? bar.bottom() - wide / 2 : bar.top() + wide / 2;
+                for (size_t i = 0; i < lines.size(); i++) {
+                    TextItem t{lines[i], {}, 90, measure(lines[i], fs_, serif_)};
+                    t.base = QPointF(anchor + t.t.h - t.t.d + 1.2 * fs_ * double(i), middle + t.t.w / 2);
+                    texts_.push_back(t);
+                }
+            };
+            beside(cax_, cr, cs, lo_, hi_, qs(str(*p_, "bar_label")));
+            if (light_) {
+                std::vector<double> at;
+                std::vector<QString> names;
+                for (const auto& v : *arr(*light_, "ticks")) at.push_back(num(v.as_array().at(0))), names.push_back(qs(std::string(v.as_array().at(1).as_string())));
+                beside(low_, at, names, 0, 1, qs(str(*light_, "label")));
             }
         }
     }
@@ -2217,13 +2603,25 @@ private:
         const double tol = 1e-10 * std::max(std::abs(b - a), 1e-300);
         return v >= a - tol && v <= b + tol;
     }
+    // a colour bar's label in one line, or longer than 'room' in two: broken before what it has in brackets or its unit
+    std::vector<QString> in_two(const QString& label, double room) const {
+        std::vector<QString> best{label};
+        double least = measure(label, fs_, serif_).w;
+        if (least <= room) return best;
+        for (const char* before : {" (", " ["})
+            if (const auto i = label.indexOf(before); i > 0) {
+                const QString a = label.left(i), b = label.mid(i + 1);
+                if (const double w = std::max(measure(a, fs_, serif_).w, measure(b, fs_, serif_).w); w < least) least = w, best = {a, b};
+            }
+        return best;
+    }
     DMap dmap() const { return DMap{vext_[0], vext_[1], vext_[2], vext_[3], ax_}; }
     // (the script breaks the title once, as the figure is made: against plt.subplots' axes at 7 inches, before the
     // colour bar and the map's aspect take their share, measured at matplotlib's 100 dpi)
     std::vector<QString> fit_title(const QString& text) const {
         const QStringList parts = text.split(QString::fromUtf8(" \xC2\xB7 "));
         if (parts.size() < 2 || text.contains('\n')) return {text};
-        const double room = 0.775 * 7 * 72, keep = g_text_k;
+        const double room = (phase_ ? kPhaseWide : 0.775) * 7 * 72, keep = g_text_k;
         g_text_k = 100.0 / 72;
         std::vector<QString> lines;
         if (measure(text, fs_, serif_).w <= room) {
@@ -2246,8 +2644,9 @@ private:
         if (!bare_) {
             if (!xt_.empty()) bb |= QRectF(ax_.left(), ax_.bottom(), ax_.width(), tl_);
             if (!yt_.empty()) bb |= QRectF(ax_.left() - tl_, ax_.top(), tl_, ax_.height());
-            if (flag(o_, "colorbar", true)) bb |= cax_.adjusted(0, 0, ct_.empty() ? 0 : kTickLen, 0);
+            if (flag(o_, "colorbar", true)) bb |= (light_ ? cax_ | low_ : cax_).adjusted(0, 0, ct_.empty() ? 0 : kTickLen, 0);
             for (const auto& t : texts_) bb |= t.box();
+            if (phase_) bb |= phase_->tight();
         }
         return bb;
     }
@@ -2370,7 +2769,7 @@ private:
         }
         if (flag(o_, "colorbar", true)) {
             QImage bar(1, 256, QImage::Format_RGB888);
-            const auto& t = explore::lut(str(*p_, "cmap"));
+            const auto t = lut_of(*p_);
             for (int i = 0; i < 256; i++) std::memcpy(bar.scanLine(255 - i), t.data() + 3 * i, 3);
             g.save();
             g.setRenderHint(QPainter::SmoothPixmapTransform, false);
@@ -2392,11 +2791,22 @@ private:
             g.restore();
             g.setPen(line);
             snap_rect(g, cax_);
+            if (light_) {
+                const std::vector<double> greys = nums(light_->at("greys"));
+                QImage low(1, int(greys.size()), QImage::Format_RGB888);
+                for (int i = 0; i < low.height(); i++) std::memset(low.scanLine(low.height() - 1 - i), int(std::lround(255 * std::clamp(greys[size_t(i)], 0.0, 1.0))), 3);
+                g.save();
+                g.setRenderHint(QPainter::SmoothPixmapTransform, false);
+                g.drawImage(low_, low);
+                g.restore();
+                snap_rect(g, low_);
+            }
             for (double y : ct_) tick_mark(g, QPointF(cax_.right(), y), QPointF(kTickLen, 0));
         }
         g.setPen(Qt::black);
         const QFont f = make_font(fs_, serif_);
         for (const auto& t : texts_) text_at(g, t.base, t.angle, t.s, f);
+        if (phase_) phase_->draw(g);
     }
 
     // the map in the axes: the data picture's part the view shows, resampled to 'ppt' device pixels a point
@@ -2500,10 +2910,12 @@ private:
     std::array<double, 4> ext_{}, vext_{};
     double lo_ = 0, hi_ = 1, s_ = 1, fs_ = 10, dpi_ = 200, W_ = 504, H_ = 432, tl_ = kTickLen, target_in_ = 0;
     bool serif_ = false, bare_ = false, fitted_ = false;
-    QRectF ax_, cax_;
+    QRectF ax_, cax_, low_;                      // the axes, the colour bar, the brightness's below it
+    const json::object* light_ = nullptr;
     std::vector<TextItem> texts_;
     std::vector<double> xt_, yt_, ct_;
     QImage map_img_;
+    std::optional<PhasePanel> phase_;          // the chart under it
 };
 
 // ------------------------------------------------------------------------------------------------ full resolution
@@ -2571,7 +2983,7 @@ void full_pixels(const std::string& folder, const json::object& b, const json::o
     const json::object* ov = obj(p, "overlay");
     const bool arrows = flag(opts, "arrows", true), voids = flag(opts, "voids", true),
                crit = raw ? flag(*raw, "critical", true) : true;
-    const bool need = ov && (any(ov, "vectors") || any(ov, "contours") || (arrows && (any(ov, "arrows") || any(ov, "flow"))) ||
+    const bool need = ov && (any(ov, "vectors") || any(ov, "contours") || any(ov, "marks") || (arrows && (any(ov, "arrows") || any(ov, "flow"))) ||
                              (voids && any(ov, "voids")) || (crit && any(ov, "critical")));
     if (need) {
         const double ppt = kFullDpi / 72;
@@ -2584,6 +2996,7 @@ void full_pixels(const std::string& folder, const json::object& b, const json::o
         oo.size = 6.0;
         oo.flow_w = num(opts, "flow_width", 0.5);
         oo.flow_k = std::sqrt(std::max(iw / kFullDpi, 1e-6) * std::max(ih / kFullDpi, 1e-6)) / kFlowRefIn;
+        oo.key_k = std::max(1.0, oo.flow_k);
         const char* jm = std::getenv("LAMINA_NATIVE_FLOW");
         oo.joined = !(jm && std::string(jm) == "pieces");
         const Scene sc = Overlays(ov, UnitMap{}, DMap{ext[0], ext[1], ext[2], ext[3], axes}, axes, oo).build();
@@ -2951,6 +3364,12 @@ private:
                 const auto xr = max_n_ticks(P.e[0], P.e[1], nbins_for(P.ax.width(), ts, true));
                 const TickFmt xf = lb ? scalar_format(xr, P.e[0], P.e[1]) : TickFmt{std::vector<QString>(xr.size()), {}};
                 double labels_bottom = -1;
+                std::vector<Laid> named;
+                const auto keep = [&](bool met) {         // (merged: the last label gives way to the next panel's first)
+                    if (met && named.size() > 1) named.pop_back();
+                    for (Laid& t : named) P.texts.push_back(std::move(t));
+                    named.clear();
+                };
                 for (size_t i = 0; i < xr.size(); i++) {
                     if (!in_view(xr[i], P.e[0], P.e[1])) continue;
                     const double x = m.p(xr[i], P.e[2]).x();
@@ -2959,8 +3378,10 @@ private:
                     Laid t = lay_out(xf.labels[i], ts, serif_, {x, P.ax.bottom() + P.tl + kTickPad}, 'c', 't');
                     xbottom = std::max(xbottom, t.box.bottom());
                     labels_bottom = std::max(labels_bottom, t.box.bottom());
-                    P.texts.push_back(std::move(t));
+                    named.push_back(std::move(t));
                 }
+                keep(merged_ && P.c + 1 < cols_ && drawn[size_t(P.r)][size_t(P.c + 1)] && !named.empty() &&
+                     named.back().box.right() + kSeam > named.front().box.left() + P.ax.width());
                 // an offset or a power of ten (the rc's tick label size, not the panel's)
                 if (lb && !xf.offset.isEmpty())
                     P.texts.push_back(lay_out(xf.offset, 10 * s_, serif_,
@@ -2974,8 +3395,10 @@ private:
                     if (!ll) continue;
                     Laid t = lay_out(yf.labels[i], ts, serif_, {P.ax.left() - P.tl - kTickPad, y}, 'r', 'C');
                     yleft = std::min(yleft, t.box.left());
-                    P.texts.push_back(std::move(t));
+                    named.push_back(std::move(t));
                 }
+                keep(merged_ && P.r > 0 && drawn[size_t(P.r - 1)][size_t(P.c)] && !named.empty() &&
+                     named.back().box.top() < named.front().box.bottom() - P.ax.height());
                 if (ll && !yf.offset.isEmpty()) {
                     P.texts.push_back(lay_out(yf.offset, 10 * s_, serif_, {P.ax.left(), P.ax.top() - kOffsetPad}, 'l', 'B'));
                     yoff = P.texts.back().box;
@@ -3018,8 +3441,8 @@ private:
                 label = str(*P.p, "bar_label_merged");
             }
             const double lo = B.lo, hi = B.hi > B.lo ? B.hi : B.lo + 1.0;
-            const auto cr = bar_ticks(str(*P.p, "cmap"), lo, hi, nbins_for(B.cax.height(), tsize, false));
-            const TickFmt cf = bar_format(str(*P.p, "cmap"), cr, lo, hi);
+            const auto cr = bar_ticks(*P.p, lo, hi, nbins_for(B.cax.height(), tsize, false));
+            const TickFmt cf = bar_format(*P.p, cr, lo, hi);
             const auto& cs = cf.labels;
             double right = B.cax.right() + kTickLen;
             for (size_t i = 0; i < cr.size(); i++) {
@@ -3358,7 +3781,7 @@ private:
     void draw_bar(QPainter& g, const Bar& B) const {
         const Panel& P = panels_[size_t(B.panel)];
         QImage bar(1, 256, QImage::Format_RGB888);
-        const auto& t = explore::lut(str(*P.p, "cmap"));
+        const auto t = lut_of(*P.p);
         for (int i = 0; i < 256; i++) std::memcpy(bar.scanLine(255 - i), t.data() + 3 * i, 3);
         g.save();
         g.setRenderHint(QPainter::SmoothPixmapTransform, false);
@@ -3525,13 +3948,14 @@ void grid_pixels(const std::string& folder, const json::object& b, const json::o
                     if (!rv.is_array() || rv.as_array().size() < 7) continue;
                     const auto& r = rv.as_array();
                     const double x = num(r[0]), y = num(r[1]), rx = num(r[2]), ry = num(r[3]), a = num(r[4]);
-                    const bool dashed = truthy(&r[5]);
+                    const bool dashed = truthy(&r[5]), dark = r.size() > 8 && truthy(&r[8]);
+                    const double width = r.size() > 7 ? num(r[7]) : 1;
                     g.save();
                     g.setClipRect(clip_of(r[6]), Qt::IntersectClip);
                     g.translate(x, y);
                     g.rotate(-a);
                     for (int pass = 0; pass < 2; pass++) {
-                        QPen pen(pass ? QColor(Qt::white) : grey(0, 0.65), (pass ? 0.7 : 1.6) * ppt, Qt::SolidLine, Qt::FlatCap, Qt::MiterJoin);
+                        QPen pen(pass ? QColor(dark ? Qt::black : Qt::white) : grey(dark ? 1 : 0, 0.65), (0.7 * width + (pass ? 0 : 0.9)) * ppt, Qt::SolidLine, Qt::FlatCap, Qt::MiterJoin);
                         if (dashed) pen.setDashPattern({4, 3});
                         g.setPen(pen);
                         g.setBrush(Qt::NoBrush);
@@ -3682,6 +4106,7 @@ NativeResult draw_native(const std::string& folder, const std::string& out, cons
             }
         } else if (writes_pixels(opts)) {
             full_pixels(folder, b, opts, fmt, out);
+            if (b.contains("phase")) r.note = kMapAlone;
             lap("pixels");
         } else {
             MapFigure m(folder, b, opts, fmt);

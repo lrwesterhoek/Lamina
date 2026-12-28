@@ -308,12 +308,22 @@ json::value preset_picture(const json::object& r, const std::shared_ptr<const ex
     namespace ps = explore::presets;
     const ps::Request q = ps::request_of(r, o);
     if (const std::string why = ps::why_not(q.id, o, q.ics, q.ic_roots); !why.empty()) return json::object{{"why", why}};
+    if (r.contains("inside")) {                  // which void it opens, and the window around it
+        const auto g = ps::inside(q.table, *o, *q.voids, q.row);
+        return json::object{{"row", g.row}, {"lo", arr(g.lo)}, {"hi", arr(g.hi)}};
+    }
     const auto b = ps::build(q);
-    json::object res{{"field", b->field}, {"note", b->note}, {"smoothing", out_num(b->smoothing)}, {"range", json::array{b->look.lo, b->look.hi}}};
+    json::object res{{"field", b->field}, {"head", b->head}, {"note", b->note}, {"smoothing", out_num(b->smoothing)}, {"range", json::array{b->look.lo, b->look.hi}}};
     json::array key;
     for (const auto& m : b->key) key.push_back(json::object{{"rgb", json::array{m.rgb[0], m.rgb[1], m.rgb[2]}}, {"text", m.text}});
     res["key"] = key;
-    if (b->bar) res["bar"] = json::object{{"label", b->bar->label}, {"lo", b->bar->lo}, {"hi", b->bar->hi}, {"log", b->bar->log}};
+    if (b->bar) {
+        json::array ticks, colours;
+        for (const auto& [at, text] : b->bar->ticks) ticks.push_back(json::array{at, text});
+        for (const auto& c : b->bar->colours) colours.push_back(json::array{c[0], c[1], c[2]});
+        res["bar"] = json::object{{"label", b->bar->label}, {"lo", b->bar->lo}, {"hi", b->bar->hi}, {"log", b->bar->log}, {"ticks", ticks}, {"colours", colours}};
+    }
+    if (b->cluster >= 0) res["clusters"] = json::value_from(b->clusters), res["cluster"] = b->cluster, res["subject"] = b->subject;
     if (b->scene)
         res["scene"] = json::object{{"triangles", b->scene->mesh.triangles()}, {"quick", b->scene->quick.triangles()},
                                     {"lines", b->scene->lines.size()}, {"balls", b->scene->balls.size()}};
@@ -334,7 +344,8 @@ json::value preset_picture(const json::object& r, const std::shared_ptr<const ex
     }
     if (!r.contains("cam")) return res;
     v3::Camera cam = camera(r.at("cam").as_object());
-    if (r.contains("fit")) cam.fit(q.lo, q.hi, num(r.at("fit")));
+    const bool finds = ps::find(q.id)->finds;    // (its own window)
+    if (r.contains("fit")) cam.fit(finds ? b->volume->lo : q.lo, finds ? b->volume->hi : q.hi, num(r.at("fit")));
     const int w = int(num(r.at("width"))), h = int(num(r.at("height")));
     std::array<float, 3> back{0, 0, 0};
     if (const auto* v = r.if_contains("back")) back = {float(num(v->as_array()[0])), float(num(v->as_array()[1])), float(num(v->as_array()[2]))};

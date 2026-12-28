@@ -23,6 +23,15 @@ struct PSPrepared
     std::shared_ptr<void> pre;   // the look-ahead's tessellation (psPrebuildTessellation); none: built in the deposit
     double seconds = 0.;         // the look-ahead's build time
 };
+// What became of the tetrahedra flatter than the degeneracy tolerance
+static void psFlatTetsLine(User_options const &userOptions, long long const kept, long long const dropped, double const mass)
+{
+    if ( kept + dropped <= 0 ) return;
+    MESSAGE::Message msg( userOptions.verboseLevel );
+    msg << "PS-DTFE: flat tetrahedra (|det| < 1e-6 edge^3, at folds): " << kept << " kept thickened (mass "
+        << mass << " in the input's unit), " << dropped << " dropped"
+        << ( userOptions.psFlatTets ? " (exactly coplanar)" : " (--ps-flat-tets keeps them)" ) << ".\n" << MESSAGE::Flush;
+}
 // Leaves the memory gate when a gated partition's iteration ends (psRunPartitionLoop).
 struct GateRelease { PartitionMemoryGate *g; int pi; ~GateRelease() { if ( g ) g->leave( pi ); } };
 
@@ -55,11 +64,15 @@ struct PSMergeStaging
     std::string parkRoomText;   // the RAM parking's budget room (psParkRoom), when one is known
     int parkFloor = 0;          // the plan's mc when the dynamic concurrency runs more partitions (0: it does not)
     // what the merge took over the run (psReportLoopEnd's 'merge time:' line), summed under mergeMutex: the adds into
-    // the full grids, their checkpoints (afterMerge) and the spilled sub-grids read back -- the serial work under the
-    // lock -- and the waits before it: a parked partition's from its park to its merge (its thread went on), and a
-    // thread's blocked on the lock or for its turn
+    // the full grids, their checkpoints (afterMerge) and the spilled sub-grids read back -- one partition at a time --
+    // and the waits before it: a parked partition's from its park to its merge (its thread went on), and a thread's
+    // blocked on the lock or for its turn
     int nMergedHere = 0;        // partitions this process merged (not the skipped ones: restored or outside the window)
     double addSec = 0., checkpointSec = 0., spillReadSec = 0., parkedSec = 0., blockedSec = 0.;
+    // test hook: LAMINA_TEST_DELAY_MERGE=i:s makes partition i's adds take s seconds more, so the others finish during
+    // them (tests/ps_runtime_check.sh R7)
+    int delayMerge = -1;
+    double delaySeconds = 0.;
 
     PSMergeStaging(User_options const &o, int const psConcurrency) : options( o )
     {
@@ -77,6 +90,8 @@ struct PSMergeStaging
         spillDir = PSMergeSpill::folder( o.scratchDir, spillWhy );
         spillUsable = staging and spillMode >= 0 and spillWhy.empty();
         if ( spillMode < 0 ) spillWhy = "LAMINA_MERGE_SPILL=0";
+        if ( char const *hook = Env::value( "LAMINA_TEST_DELAY_MERGE" ) )
+            if ( std::sscanf( hook, "%d:%lf", &delayMerge, &delaySeconds ) != 2 ) delayMerge = -1;
     }
 
     // the bytes a partition's sub-grids hold (every accumulator, as the checkpoint counts them)
@@ -204,7 +219,10 @@ static void psReportMergeMode(PSLoopCtx &c)
                 << ".\n" << MESSAGE::Flush;
 }
 
-// A finished partition, under the merge lock: merged in its turn (then the parked ones due), else parked or waits.
+/* A finished partition: merged in its turn (then the parked ones due), else parked or waits. In index order the lock is held only to
+   take the turn, to park and to pass the turn on: 'nextMerge' names the one partition that may add to the full grids, and stays until
+   its adds and its checkpoint are done, so the partitions that finish meanwhile park and their threads go on. In completion order
+   ('--ps-merge completion-order') the lock is the turn, and held through the adds. */
 static void psMergeInTurn(PSLoopCtx &c, int const pi, PSPrepared &P, Quantities &temp_uQuantities,
                           Quantities &temp_aQuantities)
 {
@@ -242,12 +260,25 @@ static void psMergeInTurn(PSLoopCtx &c, int const pi, PSPrepared &P, Quantities 
     auto const tArrive = Clock::now();
     std::unique_lock<std::mutex> lock( mergeMutex );
     m.blockedSec += since( tArrive );
+    auto const relock = [&]()
+    {
+        auto const t = Clock::now();
+        lock.lock();
+        m.blockedSec += since( t );
+    };
     // one partition's grids into the full ones, then its checkpoint (partition_checkpoint.h), while the grids
-    // hold still under the merge lock: after this merge unless the last write took more than 5% of the time
-    // since it
+    // hold still (it is this thread's turn): after this merge unless the last write took more than 5% of the time
+    // since it. Called and left with the lock held
     auto mergeOne = [&](int const pj, bool const emptyPartition, bool const skipped, Quantities &tu, Quantities &ta)
     {
+        // the seconds left as the progress line below has them, with this partition done (it is counted there)
+        double const costDone = progress.costDone + ( P.skipped ? 0. : progress.partCost[size_t(pi)] );
+        double const secondsLeft = costDone > 0. ? since( progress.loopStart ) * std::max( 0., progress.costTotal - costDone ) / costDone
+                                                 : std::numeric_limits<double>::infinity();
+        if ( orderedMerge ) lock.unlock();
         auto const tAdd = Clock::now();
+        if ( pj == m.delayMerge and m.delaySeconds > 0. )
+            std::this_thread::sleep_for( std::chrono::duration<double>( m.delaySeconds ) );
         if ( not emptyPartition )
         {   // with --grid-window every partition's sub-grid IS the window: the merge is window-local
             size_t const *wo = state.options.psWindowOn ? state.options.psWindowLo   : nullptr;
@@ -255,11 +286,19 @@ static void psMergeInTurn(PSLoopCtx &c, int const pi, PSPrepared &P, Quantities 
             uQuantities->addFromSubgrid( tu, &(state.options.gridSize[0]), wo, wd );
             aQuantities->addFromSubgrid( ta, &(state.options.gridSize[0]), wo, wd );
         }
-        m.addSec += since( tAdd );
-        if ( not skipped ) ++m.nMergedHere;
+        double const addSec = since( tAdd );
         auto const tCheckpoint = Clock::now();
-        PartitionCheckpoint::afterMerge( pj, skipped, *uQuantities, *aQuantities, userOptions.verboseLevel );
-        m.checkpointSec += since( tCheckpoint );
+        PartitionCheckpoint::afterMerge( pj, skipped, secondsLeft, *uQuantities, *aQuantities, userOptions.verboseLevel );
+        double const checkpointSec = since( tCheckpoint );
+        if ( orderedMerge )
+        {   // (merged: their memory goes before the lock is asked for, not under it)
+            tu = Quantities();
+            ta = Quantities();
+            relock();
+        }
+        m.addSec += addSec;
+        m.checkpointSec += checkpointSec;
+        if ( not skipped ) ++m.nMergedHere;
     };
     bool stagedHere = false;
     if ( orderedMerge and nextMerge != pi )
@@ -278,9 +317,7 @@ static void psMergeInTurn(PSLoopCtx &c, int const pi, PSPrepared &P, Quantities 
             spillPendingBytes += bytes;   // counted against the room of the spills that start meanwhile
             lock.unlock();
             bool const wrote = PSMergeSpill::write( temp_uQuantities, temp_aQuantities, spillDir, file, why );
-            auto const tRelock = Clock::now();
-            lock.lock();
-            m.blockedSec += since( tRelock );
+            relock();
             spillPendingBytes -= bytes;
             if ( nextMerge == pi )
             {   // its turn came during the write: the drain before it found nothing parked here and stopped,
@@ -355,29 +392,33 @@ static void psMergeInTurn(PSLoopCtx &c, int const pi, PSPrepared &P, Quantities 
         {
             nextMerge = pi + 1;
             // the staged partitions whose turn has now come, in index order; a spilled one is read back first
-            // (under the lock, beside its merge: one partition's sub-grids at a time)
+            // (beside its merge: one partition's sub-grids at a time)
             for ( auto it = staged.find( nextMerge ); it != staged.end(); it = staged.find( nextMerge ) )
             {
                 StagedPartition S = std::move( it->second );
                 staged.erase( it );
                 m.parkedSec += since( S.parkedAt );
-                if ( S.spill.fd >= 0 )
+                bool const spilled = S.spill.fd >= 0;
+                if ( spilled )
                 {
                     spilledBytes -= S.spill.bytes;
                     --spilledCount;
+                    lock.unlock();
                     std::string why;
                     auto const tRead = Clock::now();
                     if ( not PSMergeSpill::read( S.spill, S.u, S.a, why ) )
                         throwError( "the staged ordered merge: partition ", nextMerge, " was spilled to '" + spillDir
                                     + "' and cannot be merged: " + why );
-                    m.spillReadSec += since( tRead );
+                    double const readSec = since( tRead );
+                    relock();
+                    m.spillReadSec += readSec;
                 }
-                else
+                mergeOne( nextMerge, S.emptyPartition, S.skipped, S.u, S.a );
+                if ( not spilled )     // (its memory is free only now: parkWhere counts it until then)
                 {
                     stagedBytes -= S.bytes;
                     --stagedRamCount;
                 }
-                mergeOne( nextMerge, S.emptyPartition, S.skipped, S.u, S.a );
                 ++nextMerge;
             }
             mergeCv.notify_all();
@@ -542,13 +583,7 @@ static void psReportLoopEnd(PSLoopCtx &c)
         long long kept = 0, dropped = 0;
         double mass = 0.;
         psFlatTetsTaken( kept, dropped, mass, true );
-        if ( kept + dropped > 0 )
-        {
-            MESSAGE::Message msg( userOptions.verboseLevel );
-            msg << "PS-DTFE: flat tetrahedra (|det| < 1e-6 edge^3, at folds): " << kept << " kept thickened (mass "
-                << mass << " in the input's unit), " << dropped << " dropped"
-                << ( userOptions.psFlatTets ? " (exactly coplanar)" : " (--ps-flat-tets keeps them)" ) << ".\n" << MESSAGE::Flush;
-        }
+        psFlatTetsLine( userOptions, kept, dropped, mass );
     }
     // What the face walks beside the GPU deposit (the default, ps_interpolation.cc PSEarlyFaceWalk) came to, once for
     // the loop (a pass says so itself only where it prints its grid lines, which the partition loop suppresses). The
@@ -590,7 +625,7 @@ static void psReportLoopEnd(PSLoopCtx &c)
                 << "holding their thread" << ( staging and nWaitedTurn > 0 ? " (no room to stage)" : "" ) << "\n"
                 << MESSAGE::cReset() << MESSAGE::Flush;
     }
-    // what the merge took (PSMergeStaging's times): the serial work under the merge lock -- the adds into the full
+    // what the merge took (PSMergeStaging's times): the work of one partition at a time -- the adds into the full
     // grids, their checkpoints, the spilled sub-grids read back -- and the waits before it. In index order a
     // partition waits for its turn parked (its thread goes on) or holding its thread (the lock, or no room to
     // park); in completion order only for the lock
@@ -605,7 +640,7 @@ static void psReportLoopEnd(PSLoopCtx &c)
             std::snprintf( t, sizeof(t), ", the spilled ones read back in %.2f s", m.spillReadSec );
             text += t;
         }
-        text += " (one at a time, under the merge lock); ";
+        text += " (one at a time); ";
         if ( orderedMerge )
             std::snprintf( t, sizeof(t), "waiting for their turn: %.2f s parked, %.2f s holding a thread",
                            m.parkedSec, m.blockedSec );

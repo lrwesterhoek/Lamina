@@ -13,6 +13,7 @@
 #include <QTabWidget>
 
 #include "job_tabs.h"
+#include "../analysis/jobs_detail.h"
 #include "../analysis/launcher_text.h"
 #include "../analysis/run_layout.h"
 #include "../analysis/util.h"
@@ -57,18 +58,58 @@ static bool settings_of(const json::object& side, const runlog::RunRecord& rec) 
            was.grid() == rec.grid() && was.has("--exact") == rec.exact() && was.smooth() == rec.smooth() && sorted(was.fields()) == sorted(rec.fields());
 }
 
+// a run on a file of one's own, wherever its outputs are: a twin's, a zoom's and a box's of a set too
+static bool own_file(const runlog::RunRecord& rec) { return rec.sim.empty() || (rec.kind != "tng" && rec.kind != "quijote" && rec.kind != "other"); }
+
+// the settings file beside a run's log, where it is of this run
+static std::optional<json::object> side_of(const runlog::RunRecord& rec) {
+    auto side = runlog::custom_settings(rec);
+    if (side && !own_file(rec) && !settings_of(*side, rec)) side.reset();
+    return side;
+}
+
+// The settings of a run, in a job of the Grids tab: of a simulation ("grids": over those of 'on') or of a file of one's own
+// ("custom"); nullopt and why where they cannot be read
+std::optional<std::pair<std::string, json::object>> JobTabs::settings_of_run(const runlog::RunRecord& rec, const std::optional<json::object>& side,
+                                                                             const jobs::RunSpec& on, std::string& why) const {
+    if (rec.command.empty()) return why = "no settings in its log", std::nullopt;
+    if (rec.older()) return why = "too old, its settings cannot be read", std::nullopt;
+    const bool own = own_file(rec);
+    if (own || side) {
+        if (!side) return why = "no settings file", std::nullopt;
+        // the tab's machine use stays (it is about this machine now, not about the run)
+        json::object d = *side;
+        if (!rec.sim.empty()) add_from_log(d, rec);
+        d["run_mode"] = custom.run_mode;
+        d["start_over"] = false;
+        return std::pair{std::string("custom"), std::move(d)};
+    }
+    // a run log does not say which of its flags were chosen: the loaded job is the run's on Automatic, but for double
+    // precision and a sampled PS-DTFE run's count (keep_run_count)
+    json::object d = on.to_dict();
+    for (const auto& kv : rec.settings())      // (its 'quality': the log's cell average)
+        if (d.contains(kv.key())) d[kv.key()] = kv.value();
+    if (rec.estimator() == "ps") d["stream_twins"] = rec.stream_twins(), d["density_weighted"] = rec.density_weighted();
+    d["advanced"] = rec.precision() == "double" ? json::object{{"precision", "double"}} : json::object();
+    d["sim"] = rec.sim;
+    d["snapshots"] = rec.snap ? json::array{json::value(*rec.snap)} : json::array{};
+    d["output"] = "grids";                     // (a run log is a run of the grid files, never a slice stack)
+    d["start_over"] = false;
+    return std::pair{std::string("grids"), std::move(d)};
+}
+
 void JobTabs::load_run_settings(const runlog::RunRecord& rec) {
-    auto say = [this](const std::string& m) {
+    if (rec.command.empty() || rec.older()) return load_run_settings(rec, std::nullopt);       // (says why not)
+    fetch([this, rec] { return [this, rec, side = side_of(rec)] { load_run_settings(rec, side); }; });
+}
+
+void JobTabs::load_run_settings(const runlog::RunRecord& rec, const std::optional<json::object>& side) {
+    const auto say = [this](const std::string& m) {
         if (status_message) status_message(m);
     };
-    if (rec.command.empty()) {
-        say(rec.prefix + ": no settings in its log");
-        return;
-    }
-    if (rec.older()) {
-        say(rec.prefix + ": too old, its settings cannot be read");
-        return;
-    }
+    std::string why;
+    const auto set = settings_of_run(rec, side, spec, why);
+    if (!set) return say(rec.prefix + ": " + why);
     const auto loaded = [&](bool in_custom) {
         char n3[24] = "";
         if (rec.snap) std::snprintf(n3, sizeof n3, " %03lld", static_cast<long long>(*rec.snap));
@@ -80,21 +121,8 @@ void JobTabs::load_run_settings(const runlog::RunRecord& rec) {
                                : "";
         say("Loaded the settings of " + (rec.sim.empty() ? rec.prefix : rec.sim + n3 + " (" + rec.prefix + ")") + left);
     };
-    // a run on a file of one's own, wherever its outputs are: a twin's, a zoom's and a box's of a set too
-    auto side = runlog::custom_settings(rec);
-    const bool own = rec.sim.empty() || (rec.kind != "tng" && rec.kind != "quijote" && rec.kind != "other");
-    if (side && !own && !settings_of(*side, rec)) side.reset();
-    if (own || side) {
-        if (!side) {
-            say(rec.prefix + ": no settings file");
-            return;
-        }
-        // the tab's machine use stays (it is about this machine now, not about the run)
-        json::object d = *side;
-        if (!rec.sim.empty()) add_from_log(d, rec);
-        d["run_mode"] = custom.run_mode;
-        d["start_over"] = false;
-        custom = jobs::CustomSpec::from_dict(d);
+    if (set->first == "custom") {
+        custom = jobs::CustomSpec::from_dict(set->second);
         jobs::keep_run_count(custom, rec);      // (the sidecar holds no count; its log's command does)
         load_into_widgets();
         set_current_tab(OWN);
@@ -102,19 +130,8 @@ void JobTabs::load_run_settings(const runlog::RunRecord& rec) {
         loaded(true);
         return;
     }
-    // a run log does not say which of its flags were chosen: the loaded job is the run's on Automatic, but for double
-    // precision and a sampled PS-DTFE run's count (keep_run_count)
     kept_ticks_[0][spec.sim] = spec.snapshots;
-    json::object d = spec.to_dict();
-    for (const auto& kv : rec.settings())      // (its 'quality': the log's cell average)
-        if (d.contains(kv.key())) d[kv.key()] = kv.value();
-    if (rec.estimator() == "ps") d["stream_twins"] = rec.stream_twins(), d["density_weighted"] = rec.density_weighted();
-    d["advanced"] = rec.precision() == "double" ? json::object{{"precision", "double"}} : json::object();
-    d["sim"] = rec.sim;
-    d["snapshots"] = rec.snap ? json::array{json::value(*rec.snap)} : json::array{};
-    d["output"] = "grids";                     // (a run log is a run of the grid files, never a slice stack)
-    d["start_over"] = false;
-    spec = jobs::RunSpec::from_dict(d);
+    spec = jobs::RunSpec::from_dict(set->second);
     spec.plan_only = pipe.slice = false;       // (its slice, if it has one, is on disk)
     pipe.sims.clear();
     jobs::keep_run_count(spec, rec);
@@ -124,6 +141,41 @@ void JobTabs::load_run_settings(const runlog::RunRecord& rec) {
     set_current_tab(GRIDS);
     changed();
     loaded(false);
+}
+
+// a run again with its own settings and 'more': words of FIELDS, "caustics" (Explore's "Missing…"); nullopt and why
+std::optional<jobqueue::Built> JobTabs::run_again(const runlog::RunRecord& rec, const std::vector<std::string>& more, std::string& why) const {
+    jobs::RunSpec on;                          // (nothing of the page but the machine it runs on)
+    on.data_root = spec.data_root, on.run_mode = spec.run_mode, on.scratch_dir = spec.scratch_dir, on.tess_folder = spec.tess_folder;
+    on.slice_plane = rec.word_after("--sample-points");
+    on.slice_vel_grad = rec.has("--pts-vel-grad");
+    if (const auto f = rec.fields(); !f.empty()) on.fields = f;
+    const auto set = settings_of_run(rec, side_of(rec), on, why);
+    if (!set) return std::nullopt;
+    // (its grids and no others: a simulation of that name can lie in several places)
+    const std::string at = canonical_path(runlog::output_root(rec));
+    const auto same = [&](const std::string& root) { return canonical_path(root) == at; };
+    const auto add = [&](jobs::JobSpec& s) {
+        jobs::keep_run_count(s, rec);
+        for (const std::string& w : more) {
+            const std::string plain = w.substr(0, w.size() - (ends_with(w, "_a") ? 2 : 0));
+            if (w == "caustics") s.caustics = true;
+            else if (!jobs::detail::contains(s.fields, w) && !jobs::detail::contains(s.fields, plain)) s.fields.push_back(w);
+        }
+        return jobqueue::Built::of(set->first, s.to_dict());
+    };
+    if (set->first == "custom") {
+        jobs::CustomSpec s = jobs::CustomSpec::from_dict(set->second);
+        if (!same(s.output_root())) return why = "its settings are of other grids", std::nullopt;
+        return add(s);
+    }
+    jobs::RunSpec s = jobs::RunSpec::from_dict(set->second);
+    const auto root = [&] {
+        return s.snapshots.empty() ? "" : s.sim_path() + "/snapdir_" + jobs::detail::snap3(s.snapshots[0]) + "/" + (s.estimator() == "ps" ? s.output_prefix : "output");
+    };
+    if (!same(root())) s.data_root = std::filesystem::path(at).parent_path().parent_path().parent_path().generic_string();
+    if (!same(root())) return why = "its simulation is not in the data folder", std::nullopt;
+    return add(s);
 }
 
 // a twin's or zoom's length unit: 1 Mpc in its files' Mpc/h (its h), so its grids are in Mpc like every other simulation's
@@ -139,22 +191,29 @@ static double twin_unit(const std::string& snapshot) {
 // stays as it was but what curved cells refuse (fields other than the density, velocity, its gradient and
 // dispersion; sample points, cusps, halo release).
 void JobTabs::use_twin_snapshot(const std::string& snapshot, const std::string& output_dir) {
+    fetch([this, snapshot, output_dir] {
+        const std::filesystem::path ics = std::filesystem::path(snapshot).parent_path().parent_path() / "ics" / "ics.hdf5";
+        std::error_code ec;
+        const std::string there = std::filesystem::is_regular_file(ics, ec) ? ics.generic_string() : "";
+        return [this, snapshot, output_dir, there, unit = twin_unit(snapshot)] { use_twin_snapshot(snapshot, output_dir, there, unit); };
+    });
+}
+
+void JobTabs::use_twin_snapshot(const std::string& snapshot, const std::string& output_dir, const std::string& ics, double unit) {
     jobs::CustomSpec& c = custom;
     c.input_file = snapshot;
     c.input_type = 105;
     c.dim_ = 3;
-    c.mpc_unit = twin_unit(snapshot);
+    c.mpc_unit = unit;
     c.periodic = true;
     c.box.clear();
     c.estimator_ = "ps";
     c.quality = "exact";
     c.elements = "quadratic";
     c.lattice_sites = "ids";
-    const std::filesystem::path ics = std::filesystem::path(snapshot).parent_path().parent_path() / "ics" / "ics.hdf5";
-    std::error_code ec;
-    if (std::filesystem::is_regular_file(ics, ec)) {
+    if (!ics.empty()) {
         c.lagrangian = "separate";
-        c.lagrangian_file = ics.generic_string();
+        c.lagrangian_file = ics;
     }
     std::vector<std::string> kept;
     for (const auto& f : c.fields)
@@ -185,43 +244,57 @@ void JobTabs::use_twin_snapshot(const std::string& snapshot, const std::string& 
 // A zoom simulation's last snapshot (zoom_dialog.cc's Use): PS-DTFE in the window around the cluster that 'lamina zoom'
 // wrote into zoom.json. The snapshot carries its own initial positions, and PS-DTFE reads every particle size of a zoom
 // and refines only the Delaunay cells (curved cells take one lattice).
-bool JobTabs::use_zoom(const std::string& folder) {
-    const auto j = read_json_file(folder + "/zoom.json");
-    const auto snaps = simjobs::run_snapshots(folder);
-    if (!j || !j->is_object() || snaps.empty()) return false;
-    jobs::CustomSpec& c = custom;
-    c.input_file = snaps.back();
-    c.input_type = 105;
-    c.dim_ = 3;
-    c.mpc_unit = twin_unit(c.input_file);
-    c.periodic = true;
-    c.box.clear();
-    c.estimator_ = "ps";
-    c.quality = "exact";
-    c.elements = "delaunay";
-    c.lattice_sites = "positions";
-    c.vertex_mass = false;
-    const std::string ics = folder + "/ics/ics.hdf5";
-    const bool own = jobs::hdf5_has(c.input_file, "InitialCoordinates").value_or(true);     // (Gadget-4's snapshots have none)
-    c.lagrangian = own ? "file" : "separate";
-    c.lagrangian_file = own ? "" : ics;
-    c.window.clear();
-    if (const json::value* w = j->as_object().if_contains("window"); w && w->is_object()) {
-        c.grid = json_int(w->as_object().at("grid"));
-        for (const json::value& v : w->as_object().at("mpc_h").as_array()) c.window.push_back(json_num(v) / c.mpc_unit);
-        c.window = runs::cube_window(c.window, runs::read_run(folder)->box, c.grid);
-    }
-    for (const char* f : {"density_a", "velocity_a"})
-        if (std::find(c.fields.begin(), c.fields.end(), f) == c.fields.end()) c.fields.push_back(f);
-    c.sample_points.clear();
-    c.output_dir = runs::grids_folder_of(c.input_file);
-    c.output_name = "ps_output";
-    c.normalise();
-    load_into_widgets();
-    set_current_tab(OWN);
-    changed();
-    if (status_message) status_message("Grids is set up for the zoom's cluster");
-    return true;
+void JobTabs::use_zoom(const std::string& folder, const std::function<void(bool)>& done) {
+    struct Zoom {
+        std::string snapshot, output_dir;
+        double unit = 1;
+        bool own_starts = true;                    // the snapshot has its initial positions (Gadget-4's have none)
+        int64_t grid = 0;
+        std::vector<double> window;
+    };
+    fetch([this, folder, done]() -> Looks::Then {
+        const auto j = read_json_file(folder + "/zoom.json");
+        const auto snaps = simjobs::run_snapshots(folder);
+        if (!j || !j->is_object() || snaps.empty())
+            return [done] {
+                if (done) done(false);
+            };
+        Zoom z{snaps.back(), runs::grids_folder_of(snaps.back()), twin_unit(snaps.back()), jobs::hdf5_has(snaps.back(), "InitialCoordinates").value_or(true), 0, {}};
+        if (const json::value* w = j->as_object().if_contains("window"); w && w->is_object()) {
+            z.grid = json_int(w->as_object().at("grid"));
+            for (const json::value& v : w->as_object().at("mpc_h").as_array()) z.window.push_back(json_num(v) / z.unit);
+            z.window = runs::cube_window(z.window, runs::read_run(folder)->box, z.grid);
+        }
+        return [this, z, folder, done] {
+            jobs::CustomSpec& c = custom;
+            c.input_file = z.snapshot;
+            c.input_type = 105;
+            c.dim_ = 3;
+            c.mpc_unit = z.unit;
+            c.periodic = true;
+            c.box.clear();
+            c.estimator_ = "ps";
+            c.quality = "exact";
+            c.elements = "delaunay";
+            c.lattice_sites = "positions";
+            c.vertex_mass = false;
+            c.lagrangian = z.own_starts ? "file" : "separate";
+            c.lagrangian_file = z.own_starts ? "" : folder + "/ics/ics.hdf5";
+            c.window = z.window;
+            if (z.grid > 0) c.grid = z.grid;
+            for (const char* f : {"density_a", "velocity_a"})
+                if (std::find(c.fields.begin(), c.fields.end(), f) == c.fields.end()) c.fields.push_back(f);
+            c.sample_points.clear();
+            c.output_dir = z.output_dir;
+            c.output_name = "ps_output";
+            c.normalise();
+            load_into_widgets();
+            set_current_tab(OWN);
+            changed();
+            if (status_message) status_message("Grids is set up for the zoom's cluster");
+            if (done) done(true);
+        };
+    });
 }
 
 // ================================================================ From Explore
@@ -236,6 +309,7 @@ static ShownSlice slice_of(const std::function<ShownSlice()>& explore, const std
 
 void JobTabs::sync_from_explore() {
     from_explore_->setVisible(plane_combo_->findData(kNewSlice) >= 0);
+    if (tabs_->currentIndex() != GRIDS) return;
     const std::string why = slice_of(explore_slice, sim).why;
     from_explore_->setEnabled(why.empty());
     from_explore_->setToolTip(why.empty() ? QString("Its map's axis, position, thickness and window") : qs(why));

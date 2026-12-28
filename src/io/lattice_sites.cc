@@ -51,7 +51,7 @@ LatticeMasses latticeMasses(User_options const &u, std::vector<SnapshotSegment> 
         for (hsize_t lo = 0; lo < s.rows; lo += kRows)
         {
             hsize_t const m = std::min<hsize_t>( kRows, s.rows - lo );
-            snapshotRows( d.id, lo, m, H5T_NATIVE_FLOAT, w, 1, s, name.c_str() );
+            snapshotRows( d, lo, m, H5T_NATIVE_FLOAT, w, 1, s, name.c_str() );
             for (float const x : w)
             {
                 M.total += double( x );
@@ -157,7 +157,7 @@ bool readLatticeSites(User_options *userOptions)
             for (hsize_t lo = 0; lo < s.rows; lo += kRows)
             {
                 hsize_t const m = std::min<hsize_t>( kRows, s.rows - lo );
-                snapshotRows( d.id, lo, m, H5T_NATIVE_UINT64, ids, 1, s, "ParticleIDs" );
+                snapshotRows( d, lo, m, H5T_NATIVE_UINT64, ids, 1, s, "ParticleIDs" );
                 if ( at == 0 ) firstID = ids[0];
                 uint64_t a = minID, b = maxID;
                 bool same = true;
@@ -213,8 +213,8 @@ bool readLatticeSites(User_options *userOptions)
                 throwError( "No 'Coordinates' or 'ParticleIDs' in '" + s.group + "' of the initial conditions '" + s.file + "'." );
             auto take = [&]( hsize_t const lo, hsize_t const m )
             {
-                snapshotRows( dx.id, lo, m, H5T_NATIVE_FLOAT, xb, 3, s, "Coordinates" );
-                snapshotRows( di.id, lo, m, H5T_NATIVE_UINT64, ib, 1, s, "ParticleIDs" );
+                snapshotRows( dx, lo, m, H5T_NATIVE_FLOAT, xb, 3, s, "Coordinates" );
+                snapshotRows( di, lo, m, H5T_NATIVE_UINT64, ib, 1, s, "ParticleIDs" );
                 x.insert( x.end(), xb.begin(), xb.end() );
                 id.insert( id.end(), ib.begin(), ib.end() );
             };
@@ -317,15 +317,15 @@ bool readLatticeSites(User_options *userOptions)
         for (hsize_t lo = 0; lo < s.rows; lo += kRows)
         {
             hsize_t const m = std::min<hsize_t>( kRows, s.rows - lo );
-            if ( not ordered ) snapshotRows( di.id, lo, m, H5T_NATIVE_UINT64, ids, 1, s, "ParticleIDs" );
+            if ( not ordered ) snapshotRows( di, lo, m, H5T_NATIVE_UINT64, ids, 1, s, "ParticleIDs" );
             float *const px = plain and not wide ? sites->pos.data() + 3 * at : nullptr;
             float *const pv = plain ? sites->vel.data() + 3 * at : nullptr;
             bool ok = true;
-            if ( wide ) snapshotRows( dx.id, lo, m, H5T_NATIVE_DOUBLE, xd, 3, s, "Coordinates" );
-            else if ( px ) ok = h5rows::read( dx.id, lo, m, H5T_NATIVE_FLOAT, px );
-            else snapshotRows( dx.id, lo, m, H5T_NATIVE_FLOAT, xb, 3, s, "Coordinates" );
-            if ( pv ) ok = h5rows::read( dv.id, lo, m, H5T_NATIVE_FLOAT, pv ) and ok;
-            else snapshotRows( dv.id, lo, m, H5T_NATIVE_FLOAT, vb, 3, s, "Velocities" );
+            if ( wide ) snapshotRows( dx, lo, m, H5T_NATIVE_DOUBLE, xd, 3, s, "Coordinates" );
+            else if ( px ) ok = h5rows::read( dx.id, lo, m, H5T_NATIVE_FLOAT, px, &dx.chunks );
+            else snapshotRows( dx, lo, m, H5T_NATIVE_FLOAT, xb, 3, s, "Coordinates" );
+            if ( pv ) ok = h5rows::read( dv.id, lo, m, H5T_NATIVE_FLOAT, pv, &dv.chunks ) and ok;
+            else snapshotRows( dv, lo, m, H5T_NATIVE_FLOAT, vb, 3, s, "Velocities" );
             if ( not ok )
                 throwError( "HDF5 could not read the positions or velocities in '" + s.group + "' of '" + s.file + "' (cut short or "
                             "damaged?)." );

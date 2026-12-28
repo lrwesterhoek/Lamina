@@ -180,7 +180,9 @@ void default_thread_qos() {
 }
 
 void background_process_qos() {
-    if (Env::flag("LAMINA_BACKGROUND")) (void)lower_thread_qos();
+    if (!Env::flag("LAMINA_BACKGROUND")) return;
+    (void)lower_thread_qos();
+    (void)setpriority(PRIO_PROCESS, 0, 10);
 }
 
 // lamina's cache root (declared in util.h): LAMINA_CACHE_DIR, else the platform's user cache
@@ -198,7 +200,9 @@ namespace {
 std::mutex g_value_lock;
 std::map<std::string, std::optional<double>> g_values;      // "path|size|mtime|what" -> value
 bool g_values_loaded = false;
-thread_local bool t_remembered_only = false, t_missed = false;
+std::map<std::string, std::chrono::steady_clock::time_point> g_unread;      // the reads left to HDF5's thread that failed, and when
+thread_local bool t_remembered_only = false;
+thread_local std::map<std::string, std::function<void()>> t_missed;      // per file and question
 
 std::string value_memo_path() {
     if (const char* e = std::getenv("LAMINA_NO_VALUE_MEMORY"); e && *e && std::string(e) != "0") return "";
@@ -228,14 +232,17 @@ void load_values_locked(const std::string& memo) {
 }  // namespace
 
 std::optional<double> remembered_value(const std::string& file, const std::string& what,
-                                       const std::function<std::optional<double>()>& read) {
+                                       const std::function<std::optional<double>()>& read, bool hdf5) {
     const FileStamp st = file_stamp(file);
     if (!st.ok()) return std::nullopt;
     const std::string memo = value_memo_path();
     if (memo.empty() || file.find_first_of("\t\n") != std::string::npos || what.find_first_of("\t\n") != std::string::npos) {
-        if (!t_remembered_only) return read();
-        t_missed = true;
-        return std::nullopt;
+        if (hdf5 && RememberedOnly::leaves(file + "|" + what, [file, what, read] { (void)remembered_value(file, what, read); })) return std::nullopt;
+        try {
+            return read();
+        } catch (const Unread&) {
+            return std::nullopt;
+        }
     }
     const std::string size = std::to_string(st.size), mtime = std::to_string(st.mtime_ns);
     const std::string key = file + "|" + size + "|" + mtime + "|" + what;
@@ -243,12 +250,28 @@ std::optional<double> remembered_value(const std::string& file, const std::strin
         std::lock_guard<std::mutex> l(g_value_lock);
         if (!g_values_loaded) load_values_locked(memo);
         if (auto it = g_values.find(key); it != g_values.end()) return it->second;
+        // (a file that could not be read a moment ago is not asked for again and again)
+        if (const auto it = g_unread.find(key); t_remembered_only && it != g_unread.end() &&
+                                                std::chrono::steady_clock::now() - it->second < std::chrono::seconds(30))
+            return std::nullopt;
     }
-    if (t_remembered_only) {
-        t_missed = true;
+    if (hdf5 && RememberedOnly::leaves(key, [file, what, read, key] {
+            try {
+                (void)remembered_value(file, what, read);
+            } catch (...) {
+                std::lock_guard<std::mutex> l(g_value_lock);
+                g_unread[key] = std::chrono::steady_clock::now();
+            }
+        }))
+        return std::nullopt;
+    std::optional<double> v;
+    try {
+        v = read();
+    } catch (const Unread&) {
+        std::lock_guard<std::mutex> l(g_value_lock);
+        g_unread[key] = std::chrono::steady_clock::now();
         return std::nullopt;
     }
-    const std::optional<double> v = read();
     std::lock_guard<std::mutex> l(g_value_lock);
     g_values[key] = v;
     std::error_code ec;
@@ -264,10 +287,49 @@ std::optional<double> remembered_value(const std::string& file, const std::strin
 
 RememberedOnly::RememberedOnly() {
     t_remembered_only = true;
-    t_missed = false;
+    t_missed.clear();
 }
-RememberedOnly::~RememberedOnly() { t_remembered_only = false; }
-bool RememberedOnly::missed() const { return t_missed; }
+RememberedOnly::~RememberedOnly() {
+    t_remembered_only = false;
+    t_missed.clear();
+}
+bool RememberedOnly::missed() const { return !t_missed.empty(); }
+std::vector<std::function<void()>> RememberedOnly::missed_reads() const {
+    std::vector<std::function<void()>> out;
+    for (const auto& kv : t_missed) out.push_back(kv.second);
+    return out;
+}
+bool RememberedOnly::left() { return !t_missed.empty(); }
+bool RememberedOnly::leaves(const std::string& key, std::function<void()> read) {
+    if (t_remembered_only) t_missed.emplace(key, std::move(read));
+    return t_remembered_only;
+}
+
+namespace {
+thread_local bool t_last_answers = false, t_no_answer = false;
+std::mutex g_answers_lock;
+std::map<std::string, std::any>& g_answers = *new std::map<std::string, std::any>;       // (threads may outlive main)
+}  // namespace
+LastAnswers::LastAnswers() : was_on_(std::exchange(t_last_answers, true)), had_missed_(std::exchange(t_no_answer, false)) {}
+LastAnswers::~LastAnswers() {
+    t_last_answers = was_on_;
+    t_no_answer = t_no_answer || had_missed_;
+}
+bool LastAnswers::missed() const { return t_no_answer; }
+std::any last_answer_any(const std::string& question, const std::function<std::any()>& ask, const std::any& unknown) {
+    if (t_last_answers) {
+        std::lock_guard<std::mutex> l(g_answers_lock);
+        if (const auto it = g_answers.find(question); it != g_answers.end()) return it->second;
+        t_no_answer = true;
+        return unknown;
+    }
+    std::any a = ask();
+    if (RememberedOnly::left()) return a;        // (not the whole answer)
+    std::lock_guard<std::mutex> l(g_answers_lock);
+    if (g_answers.size() > 20000) g_answers.clear();
+    g_answers[question] = a;
+    return a;
+}
 
 std::string legacy_cache_dir() {
     const char* h = std::getenv("HOME");
@@ -287,10 +349,25 @@ std::string legacy_cache_dir() {
     return "";
 }
 
+namespace {
+thread_local int t_looks = 0;
+std::unordered_map<std::string, std::any>& looked() {
+    thread_local std::unordered_map<std::string, std::any> m;
+    return m;
+}
+}  // namespace
+OneLook::OneLook() { t_looks++; }
+OneLook::~OneLook() {
+    if (--t_looks == 0) looked().clear();
+}
+std::unordered_map<std::string, std::any>* OneLook::answers() { return t_looks > 0 ? &looked() : nullptr; }
+
 FileStamp file_stamp(const std::string& path) {
-    struct stat st {};
-    if (stat(path.c_str(), &st) != 0) return {};
-    return {int64_t(st.st_size), ns_of(mtime_of(st))};
+    return OneLook::once<FileStamp>("stamp|", path, [&]() -> FileStamp {
+        struct stat st {};
+        if (stat(path.c_str(), &st) != 0) return {};
+        return {int64_t(st.st_size), ns_of(mtime_of(st))};
+    });
 }
 
 int64_t file_atime_ns(const std::string& path) {
@@ -416,14 +493,16 @@ json::value parse_json(std::string_view text, boost::system::error_code& ec) {
 }
 
 std::optional<json::value> read_json_file(const std::string& path) {
-    std::ifstream f(path, std::ios::binary);
-    if (!f) return std::nullopt;
-    std::stringstream ss;
-    ss << f.rdbuf();
-    boost::system::error_code ec;
-    json::value v = parse_json(ss.str(), ec);
-    if (ec) return std::nullopt;
-    return v;
+    return OneLook::once<std::optional<json::value>>("json|", path, [&]() -> std::optional<json::value> {
+        std::ifstream f(path, std::ios::binary);
+        if (!f) return std::nullopt;
+        std::stringstream ss;
+        ss << f.rdbuf();
+        boost::system::error_code ec;
+        json::value v = parse_json(ss.str(), ec);
+        if (ec) return std::nullopt;
+        return v;
+    });
 }
 
 void write_text(const std::string& path, const std::string& text) {
@@ -603,6 +682,14 @@ std::optional<std::vector<double>> h5_attr(const std::string& file, const std::s
     }
     H5Fclose(f);
     return out;
+}
+
+bool h5_opens(const std::string& file) {
+    const h5::Gate gate;
+    H5Quiet q;
+    const hid_t f = H5Fopen(file.c_str(), H5F_ACC_RDONLY, H5P_DEFAULT);
+    if (f >= 0) H5Fclose(f);
+    return f >= 0;
 }
 
 bool h5_attr_exists(const std::string& file, const std::string& group, const std::string& name) {

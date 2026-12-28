@@ -19,6 +19,7 @@
 #include <thread>
 
 #include "../field_table.h"
+#include "copy_kernels.h"
 #include "fieldset.h"
 #include "manifest.h"
 #include "util.h"
@@ -79,6 +80,15 @@ std::string bricks_path(const std::string& root, const std::string& suffix) {
     return (fs::path(bricks_dir(root)) / (fs::path(root).filename().generic_string() + "." + suffix)).generic_string();
 }
 
+std::string bricks_stamp_path(const std::string& root) { return bricks_path(root, "bricks.json"); }
+
+std::optional<json::object> bricks_record(const std::string& root) {
+    const auto sec = manifest_section(root, kSection);
+    const auto own = read_json_file(bricks_stamp_path(root));
+    if (!own || !own->is_object()) return sec;
+    return sec ? newer_copies_record(*sec, own->as_object()) : own->as_object();
+}
+
 int64_t bricks_bytes(int64_t n, int64_t cell_bytes, int brick) {
     const int64_t nb = (n + brick - 1) / brick;
     return nb * nb * nb * int64_t(brick) * brick * brick * cell_bytes;
@@ -115,7 +125,7 @@ std::optional<BrickedGrid> bricked_grid(const std::string& root_in, const std::s
     std::string root = root_in;
     while (root.size() > 1 && root.back() == '/') root.pop_back();
     try {
-        const auto sec = manifest_section(root, kSection);
+        const auto sec = bricks_record(root);
         if (!sec) {
             why = "no bricks record";
             return std::nullopt;
@@ -329,19 +339,12 @@ void brick_file(const std::string& src, const std::string& dst, int64_t n, int64
             std::future<void> ahead;
             if (bx + 1 < nb) ahead = std::async(std::launch::async, [&, bx] { read_slab(bx + 1, nxt); });
             const int64_t nx = std::min<int64_t>(B, n - bx * B);
-            const bool padded = nx < B || n % B != 0;
-            if (padded) std::fill(row.begin(), row.end(), 0);
+            if (n % B != 0) std::fill(row.begin(), row.end(), 0);      // (the padding)
 #pragma omp parallel for schedule(static)
             for (int64_t by = 0; by < nb; by++) {
                 const int64_t ny = std::min<int64_t>(B, n - by * B);
-                for (int64_t bz = 0; bz < nb; bz++) {
-                    const int64_t nz = std::min<int64_t>(B, n - bz * B);
-                    unsigned char* brick = row.data() + (by * nb + bz) * B3 * cb;
-                    for (int64_t lx = 0; lx < nx; lx++)
-                        for (int64_t ly = 0; ly < ny; ly++)
-                            std::memcpy(brick + ((lx * B + ly) * B) * cb,
-                                        cur.data() + ((lx * n + by * B + ly) * n + bz * B) * cb, size_t(nz * cb));
-                }
+                for (int64_t lx = 0; lx < nx; lx++)
+                    brick_cells(row.data(), cur.data() + (lx * n + by * B) * n * cb, n, cb, B, lx, by * B * n, ny * n);
             }
             if (std::fwrite(row.data(), 1, row.size(), out) != row.size()) throw std::runtime_error("cannot write " + dst);
             if (ahead.valid()) {
@@ -364,24 +367,20 @@ void brick_file(const std::string& src, const std::string& dst, int64_t n, int64
     }
 }
 
-}  // namespace
-
-std::string write_bricks(const std::string& root_in, const std::vector<std::string>& suffixes, bool force, double keep_free,
-                         double keep_free_bytes) {
-    std::string root = root_in;
-    while (root.size() > 1 && root.back() == '/') root.pop_back();
-    const auto [n, item] = output_shape(root);
-    if (!n) return root + ": no 3D density grid: nothing to do";
-    const int B = kBrick;
-    // the grids to copy: whole n^3 cubes; those the record vouches for stay (unless force)
-    struct Job {
-        std::string sfx, path;
-        FileStamp st;
-        int64_t cb;
-        int ncomp, itemsize;
-    };
+// The copies to make: of whole n^3 cubes; those the record vouches for stay (unless force)
+struct Job {
+    std::string sfx, path;
+    FileStamp st;
+    int64_t cb;
+    int ncomp, itemsize;
+};
+struct Work {
     std::vector<Job> todo;
     int kept = 0;
+    double need = 0, peak = 0;                  // the disk they take; ... at most meanwhile (an older copy goes once the new one is complete)
+};
+Work work_of(const std::string& root, const std::vector<std::string>& suffixes, int64_t n, int item, bool force) {
+    Work w;
     std::set<std::string> seen;
     for (const auto& sfx : suffixes) {
         if (!seen.insert(sfx).second) continue;
@@ -396,22 +395,57 @@ std::string write_bricks(const std::string& root_in, const std::vector<std::stri
         else if (cb % item == 0) ncomp = int(cb / item), itemsize = item;
         else ncomp = 1, itemsize = int(cb);
         if (!force && bricked_grid(root, sfx)) {
-            kept++;
+            w.kept++;
             continue;
         }
-        todo.push_back({sfx, p, st, cb, ncomp, itemsize});
+        w.todo.push_back({sfx, p, st, cb, ncomp, itemsize});
     }
-    if (todo.empty())
-        return root + ": " + (kept ? "up to date (" + std::to_string(kept) + " grids)" : std::string("no grid to copy"));
-    // a copy replaces an older one of the same grid only once it is complete: the disk holds both meanwhile
-    double need = 0, peak = 0;
-    for (const auto& j : todo) {
+    for (const auto& j : w.todo) {
         std::error_code ec;
         const auto old_size = fs::file_size(bricks_path(root, j.sfx), ec);
-        const double fresh = double(bricks_bytes(n, j.cb, B));
-        peak = std::max(peak, need + fresh);
-        need += fresh - (ec ? 0.0 : double(old_size));
+        const double fresh = double(bricks_bytes(n, j.cb, kBrick));
+        w.peak = std::max(w.peak, w.need + fresh);
+        w.need += fresh - (ec ? 0.0 : double(old_size));
     }
+    return w;
+}
+
+}  // namespace
+
+bool bricks_missing(const std::string& root, const std::vector<std::string>& suffixes, double keep_free_bytes) {
+    const auto [n, item] = output_shape(root);
+    if (!n) return false;
+    const Work w = work_of(root, suffixes, n, item, false);
+    const std::string parent = fs::path(root).parent_path().generic_string();
+    return !w.todo.empty() && (keep_free_bytes <= 0 || disk_free_bytes(parent.empty() ? "." : parent) - w.need >= keep_free_bytes);
+}
+
+std::string write_bricks(const std::string& root_in, const std::vector<std::string>& suffixes, bool force, double keep_free,
+                         double keep_free_bytes) {
+    std::string root = root_in;
+    while (root.size() > 1 && root.back() == '/') root.pop_back();
+    const auto shape = output_shape(root);
+    const int64_t n = shape.first;
+    const int item = shape.second;
+    if (!n) return root + ": no 3D density grid: nothing to do";
+    const int B = kBrick;
+    // the copies a run made with its grids: on the disk for good, then in the manifest
+    if (const std::string stamp = bricks_stamp_path(root); fs::is_regular_file(stamp)) {
+        if (const auto own = read_json_file(stamp); own && own->is_object())
+            if (const auto* f = own->as_object().if_contains("files"); f && f->is_object())
+                for (const auto& kv : f->as_object()) full_flush_path(bricks_path(root, std::string(kv.key())));
+        update_manifest(root, [&](json::object& m) {
+            if (const auto all = bricks_record(root)) m[kSection] = *all;
+        });
+        std::error_code ec;
+        fs::remove(stamp, ec);
+    }
+    const Work work = work_of(root, suffixes, n, item, force);
+    const std::vector<Job>& todo = work.todo;
+    const int kept = work.kept;
+    const double need = work.need, peak = work.peak;
+    if (todo.empty())
+        return root + ": " + (kept ? "up to date (" + std::to_string(kept) + " grids)" : std::string("no grid to copy"));
     const std::string dir = bricks_dir(root);
     const std::string parent = fs::path(root).parent_path().generic_string();
     const std::string where = parent.empty() ? "." : parent;

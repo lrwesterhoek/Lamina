@@ -27,6 +27,10 @@ struct VoidSettings {
     // rounded once: the double-precision smoothing's float32 in nearly every cell, where the passes match it in ~3 of 4)
     std::string smoothing = "real";
     int footprint = 11;               // the minima finder's box, in cells (odd)
+    // what a minimum has to be the least of: "cells" that box, whose size against the smoothing length steps with the cell
+    // size (5 to 3 cells at 3.64 cells of smoothing: 7% more minima of dark matter, 11% of halos); "sigma" window_half() each
+    // way (the other fields' extrema keep the box)
+    std::string window_rule = "cells";
     std::string criterion = "trace";  // "trace": sum of the Hessian eigenvalues > 0; "positive": all > 0; "none"
     double deep_threshold = -0.1;     // 'deep': the smoothed contrast at the minimum below this
     // the ellipsoid fit's resolution gate (config.ELLIPSOID_CUT_RULES); the two max_axis_* limits are infinite under the
@@ -51,6 +55,10 @@ struct VoidSettings {
     // wall); "global" the largest shell mean out to the search reach (Python; picks up farther structures and
     // shell-sampling noise at large radii)
     std::string ridge_rule = "first_after_crossing";
+    // the sphere a void claims in 'distinct': "fit" min(R_v, R_eff); "measured" also at most where the shell mean itself
+    // has risen to half the depth (half_reach). R_eff is where the quadratic fitted at the minimum would: of an almost
+    // empty, flat region (sparse tracers) that lies far outside it, over many other voids
+    std::string distinct_rule = "fit";
     // the raw-density delta08 (raw_radius.py), measured for the well-resolved voids
     bool raw = true;
     double raw_step_cells = 0.5, raw_reach_frac = 0.45, raw_level = -0.8;
@@ -68,6 +76,8 @@ bool python_rules(const VoidSettings& s);
 
 // config.footprint_for: the odd number of cells nearest 1.1 sigma, at least 3.
 int footprint_for(double sigma_cells);
+// The "sigma" window's reach in cells: half a smoothing length (at 10 cells the box of 11), at least the next cell.
+inline double window_half(double sigma_cells) { return std::max(1.0, 0.5 * sigma_cells); }
 
 // The grid the catalogue is found on: cubic cells of cell_mpc, the region's lower corner at lo_mpc.
 struct Frame {
@@ -101,9 +111,14 @@ struct VoidCatalogue {
     std::vector<double> rc_r_cells, rc_min_enclosed, rc_offset_cells;
     std::vector<int8_t> rc_rule;
     std::vector<Cell> rc_coords;
+    std::vector<double> r_half_cells;                // where the shell mean has risen to half the depth (NaN: not within the shells)
     std::vector<uint8_t> distinct;                   // among well-resolved voids with an R_v (void_outlines)
     std::vector<float> r_eff_mpc;                    // (a b c)^(1/3), NaN where not resolved
     double reach_cells = 0.0;                        // how far the R_v search looked (r_v_reach_cells)
+    // of a build by the "fit" rule: the voids not distinct for lying in a claimed sphere beyond half_reach of its void,
+    // and the void that takes most of them: how many, its claimed radius in cells
+    int64_t n_far_claimed = 0, n_far_most = 0;
+    double far_most_cells = 0.0;
 
     size_t size() const { return coords.size(); }
 };
@@ -118,6 +133,10 @@ struct Extrema {
 
 // The minima cells of 'field' over a box of 'footprint' cells (field == its box minimum), in C order.
 std::vector<Cell> local_extrema(const Grid<float>& field, int footprint, bool periodic, bool maxima);
+
+// The minima cells of 'field' over the cube that reaches 'half' cells each way, a real number >= 1 (C order): the cells of
+// the cube, and its faces with the field linear between the cells.
+std::vector<Cell> window_minima(const Grid<float>& field, double half, bool periodic);
 
 // Eigenvalues (ascending) and eigenvectors (columns, each signed so its largest component is positive) of symmetric
 // row-major 3x3 matrices of 'dim' rows; one per thread (it holds a workspace).
@@ -182,10 +201,15 @@ struct RawRadii {
 RawRadii raw_radii(const Grid<float>& rho, const std::vector<Cell>& cells, const Frame& frame,
                    const VoidSettings& s);
 
-// distinct_voids over the rows 'rows': deepest first, a centre inside a kept void's min(R_v, R_eff) sphere is not
-// distinct. Returns one flag per row of 'rows'.
+// distinct_voids: deepest first, a centre inside the sphere a kept void claims (its radius in cells; NaN: neither claims
+// nor counts) is not distinct. One flag per void; by: the void whose sphere holds each one that is not (-1: none).
 std::vector<uint8_t> distinct_voids(const std::vector<Cell>& coords, const std::vector<float>& delta,
-                                    const std::vector<double>& r_v_cells, const std::vector<double>& r_eff_cells,
-                                    const Frame& frame);
+                                    const std::vector<double>& claimed_cells, const Frame& frame, std::vector<int64_t>* by = nullptr);
+// How far void i lies below half its depth, as measured: r_half_cells, else (a void near a region's edge, a shell mean that
+// stays low) the last shell it has, at least the minimum's own window.
+double half_reach(const VoidCatalogue& cat, size_t i);
+// distinct_voids over every well-resolved void of a catalogue with an R_eff, each claiming what the settings' distinct_rule says.
+// claimed: that radius (cells; NaN for the others).
+std::vector<uint8_t> distinct_resolved(const VoidCatalogue& cat, std::vector<int64_t>* by = nullptr, std::vector<double>* claimed = nullptr);
 
 }  // namespace lamina

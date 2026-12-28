@@ -8,7 +8,7 @@
    the box, or the '--region' box DTFE_setup crops to below), as the grid frame's (user_options.h gridFrame); a run without a grid has none.
    One run-log line, from global quantities only. PS-DTFE sets none: its passes take units of their own. */
 #ifndef PHASE_SPACE
-static void runUnitsSetup(User_options &u, vector<Particle_data> &particles)
+static void runUnitsSetup(User_options &u, ParticleFacts const &facts)
 {
     u.runUnits = RunUnits();
     if ( u.gridSize.size() != size_t(NO_DIM) ) return;
@@ -23,7 +23,11 @@ static void runUnitsSetup(User_options &u, vector<Particle_data> &particles)
     double side[NO_DIM];
     for (int d = 0; d < NO_DIM; ++d)
         side[d] = ( double( u.region.coords[2*d+1] ) - double( u.region.coords[2*d] ) ) / double( u.gridSize[d] );
-    RunMoments const moments = RunUnits::measure( particles );
+    RunMoments moments;
+    moments.totalMass = facts.totalMass;
+    moments.vmax = facts.vmax;
+    moments.smax = facts.smax;
+    moments.n = facts.n;
     u.runUnits.fill( side, double( u.averageDensity ), moments );
     message << u.runUnits.text() << "\n" << MESSAGE::Flush;
     std::string const out = u.runUnits.outOfRange();
@@ -63,14 +67,14 @@ static User_options psReadLate(User_options const &userOptions, vector<Particle_
     return readOpts;
 }
 
-// (ps_particle_store.h) The plan of this run with its N particles in memory, from what the headers and a sample tell: the
-// tuner on a copy of the options, silent.
-bool psInMemoryPlan(User_options const &userOptions, size_t const N, PSMemoryPlan &plan, std::vector<Particle_data> const *const sample)
+// The plan of this run in partitions, with its N particles in memory (or in the store that it has), from what the headers and a sample tell: the tuner on a copy of
+// the options, silent.
+static bool psPartitionsPlan(User_options const &userOptions, size_t const N, PSMemoryPlan &plan, std::vector<Particle_data> const *const sample)
 {
     User_options o = userOptions;
     o.verboseLevel = 0;
     o.tunePlanOnly = true;
-    o.psParticlesDeferred = o.psParticlesOnDisk = false;
+    o.psParticlesDeferred = o.psParticlesOnDisk = userOptions.psParticleStore != nullptr;   // (a store that is open: from the disk)
     o.tunePlanSample = sample != nullptr and sample->size() < N;
     std::string why;
     plan.budget = autoTuneBudget( autoTunePhysicalRAM(), why );
@@ -104,11 +108,41 @@ bool psInMemoryPlan(User_options const &userOptions, size_t const N, PSMemoryPla
         for (size_t const k : o.partition) plan.partitions *= int( k );
     return true;
 }
+
+#if NO_DIM==3
+static bool psGridSweepTakes(User_options &u, std::string &why);
+static bool psGridSweepFits(User_options const &userOptions, size_t const N, std::vector<Particle_data> const *const sample, double &need);   // (dtfe/ps_grid_sweep.cc)
+#endif
+
+// (ps_particle_store.h) ... and of the way it will go: in one sweep of the box where that takes the run and fits
+bool psInMemoryPlan(User_options const &userOptions, size_t const N, PSMemoryPlan &plan, std::vector<Particle_data> const *const sample)
+{
+#if NO_DIM==3
+    double need = 0.;
+    bool const named = userOptions.psParticleStoreMode != "auto" and userOptions.psParticleStoreMode != "off";
+    if ( not named and psGridSweepFits( userOptions, N, sample, need ) )
+    {
+        std::string why;
+        plan = PSMemoryPlan();
+        plan.predicted = need;
+        plan.budget = autoTuneBudget( autoTunePhysicalRAM(), why );
+        plan.partitions = 8;                                  // (many, one after another)
+        return true;
+    }
+#endif
+    bool const known = psPartitionsPlan( userOptions, N, plan, sample );
+#if NO_DIM==3
+    std::string why;
+    User_options o = userOptions;
+    if ( named and psGridSweepTakes( o, why ) ) plan.partitions = std::max( plan.partitions, 8 );     // (it takes them from the store)
+#endif
+    return known;
+}
 #endif
 
 
 #if defined(PHASE_SPACE) && NO_DIM==3
-static size_t psSweepPartitions(size_t const N);   // (dtfe/ps_plane_sweep.cc)
+static std::vector<size_t> psSweepPartitions(size_t const N, bool const stored, bool const thin);   // (dtfe/ps_plane_sweep.cc)
 #endif
 
 // Common DTFE setup: optional random/subsampled particles, consistency checks, velocity-derivative
@@ -136,27 +170,30 @@ DTFE_State DTFE_setup(vector<Particle_data> *allParticles,
     // (a run that started without its particles takes their count and mean density from the globals record)
     size_t const nParticles = userOptions.psParticlesDeferred or userOptions.tunePlanOnly ? userOptions.psPresetN : particlePointer->size();
     userOptions.updateEntries( nParticles, not samples.empty() );
+#if NO_DIM==3 && !defined(PHASE_SPACE)
+    ParticleFacts const facts = userOptions.stdParticleStore ? userOptions.stdParticleStore->facts : ParticleFacts::of( *particlePointer, dtfeOmpMax() );
+#else
+    ParticleFacts const facts = ParticleFacts::of( *particlePointer, dtfeOmpMax() );   // (every pass over the whole list, in one)
+#endif
     if ( userOptions.averageDensity<0. )
     {
-        userOptions.averageDensity = averageDensity( *particlePointer, userOptions );
+        userOptions.averageDensity = averageDensity( facts.totalMass, userOptions );
         userOptions.psAverageDensityFromParticles = true;
-        {   // the same mean in double (User_options::rhoBar)
-            double totalMass = 0., volume = 1.;
-            for (auto &q : *particlePointer) totalMass += double( q.weight() );
-            for (int d = 0; d < NO_DIM; ++d)
-                volume *= double( userOptions.boxCoordinates.coords[2*d+1] ) - double( userOptions.boxCoordinates.coords[2*d] );
-            userOptions.averageDensityExact = volume > 0. && totalMass > 0. ? totalMass / volume : -1.;
-        }
+        double volume = 1.;   // the same mean in double (User_options::rhoBar)
+        for (int d = 0; d < NO_DIM; ++d)
+            volume *= double( userOptions.boxCoordinates.coords[2*d+1] ) - double( userOptions.boxCoordinates.coords[2*d] );
+        userOptions.averageDensityExact = volume > 0. && facts.totalMass > 0. ? facts.totalMass / volume : -1.;
     }
 #ifndef PHASE_SPACE
-    runUnitsSetup( userOptions, *particlePointer );
+    runUnitsSetup( userOptions, facts );
 #endif
 
     // --scratch-dir: arm the out-of-core allocator BEFORE any full-grid allocation and before
     // auto-tune (which excludes the disk-backed grid term from its RAM model when armed). The
     // path itself was validated at option parsing; the arming can still fail in the library
     // build, whose scratch_alloc STUB never hijacks the host program's allocator.
-    if ( not userOptions.scratchDir.empty() )
+    // (not for a sweep of the box whose grids go straight into the output files, nor for its plan: the particles are still to be read)
+    if ( not userOptions.scratchDir.empty() and not ( userOptions.psGridSweep and ( userOptions.tunePlanOnly or outputPlanesWanted( userOptions ) ) ) )
     {
         double const thresholdBytes = userOptions.scratchThresholdBytes();
         double const thresholdGB = thresholdBytes / 1.e9;
@@ -194,7 +231,8 @@ DTFE_State DTFE_setup(vector<Particle_data> *allParticles,
         std::string why;
         std::string const dir = PartitionCheckpoint::directoryFor( userOptions );
         if ( not PartitionCheckpoint::readManifest( dir, m, why ) )
-            throwError( "'--resume': nothing to resume -- ", why, ". Run without '--resume' to start the run." );
+            throwError( "'--resume': nothing to resume -- ", why, ". Run without '--resume' to start the run (one that goes in one sweep of the box writes no "
+                        "checkpoint, and starts from the beginning)." );
         if ( m.partition.size() != size_t(NO_DIM) )
             throwError( "'--resume': the checkpoint in '", dir, "' names no partition split of ", NO_DIM, " numbers." );
         userOptions.partition = m.partition;
@@ -257,7 +295,7 @@ DTFE_State DTFE_setup(vector<Particle_data> *allParticles,
     bool const stackRun = not userOptions.psStackFile.empty() or userOptions.psGridSweep or userOptions.psAnnihilation;
     if ( stackRun and not latticeRun )   // (it plans its own memory: dtfe/ps_plane_sweep.cc, dtfe/ps_annihilation_run.cc)
     {
-        userOptions.partition.assign( size_t(NO_DIM), psSweepPartitions( nParticles ) );
+        userOptions.partition = psSweepPartitions( nParticles, userOptions.psParticleStore != nullptr, userOptions.psGridSweep and not userOptions.psPointValues );
         userOptions.partitionOn = userOptions.partitionGiven = true;
         userOptions.partNo = -1;
     }
@@ -489,7 +527,10 @@ DTFE_State DTFE_setup(vector<Particle_data> *allParticles,
 
     // ensure state.particles owns the data when no region/partition move already populated it
     if ( particlePointer != &state.particles )
+    {
         state.particles = std::move(*particlePointer);
+        state.facts = facts;
+    }
 
     return state;
 }
@@ -657,22 +698,27 @@ static void dtfePrepareSubdomains(vector<Particle_data> *partParticles, vector<S
 #ifdef PHASE_SPACE
 // PS-DTFE, periodic: unwrap the Eulerian positions so each displacement s = pos - lagPos lies in
 // [-L/2, L/2]; otherwise boundary particles get displacements near L and huge spurious simplices.
-static void psUnwrapEulerian(std::vector<Particle_data> &particles, User_options &options)
+static void psUnwrapEulerian(std::vector<Particle_data> &particles, User_options &options, int const threads = 1)
 {
     // in the positions' own type (PosReal, double in PS-DTFE): a Real displacement rounded every Eulerian position to
     // float in the single-precision build, which moved caustic cells' exact averages by up to 40%
     PosReal eulerLen[NO_DIM];
     for (int d=0; d<NO_DIM; ++d)
         eulerLen[d] = PosReal(options.boxCoordinates[2*d+1]) - PosReal(options.boxCoordinates[2*d]);
-    for (size_t i = 0; i < particles.size(); ++i)
-        for (int d = 0; d < NO_DIM; ++d)
-        {
-            PosReal s = particles[i].pos[d] - PosReal(particles[i].lagPos[d]);
-            s = std::fmod(s + eulerLen[d] * PosReal(0.5), eulerLen[d]);
-            if (s < PosReal(0.)) s += eulerLen[d];
-            s -= eulerLen[d] * PosReal(0.5);
-            particles[i].pos[d] = particles[i].lagPos[d] + s;
-        }
+    parallelRanges( particles.size(), threads, [&](size_t const i0, size_t const i1)
+    {
+        for (size_t i = i0; i < i1; ++i)
+            for (int d = 0; d < NO_DIM; ++d)
+            {
+                PosReal const L = eulerLen[d];
+                PosReal s = particles[i].pos[d] - PosReal(particles[i].lagPos[d]) + L * PosReal(0.5);
+                // (fmod's own value without its cost: s below a period, and s - L, which is exact, below two)
+                if ( not ( std::fabs( s ) < L ) ) s = s >= L and s < L + L ? s - L : std::fmod( s, L );
+                if (s < PosReal(0.)) s += L;
+                s -= L * PosReal(0.5);
+                particles[i].pos[d] = particles[i].lagPos[d] + s;
+            }
+    } );
 }
 #endif
 

@@ -16,6 +16,7 @@
 #include <list>
 #include <memory>
 #include <optional>
+#include <set>
 #include <string>
 #include <thread>
 #include <utility>
@@ -44,6 +45,20 @@ inline constexpr const char* kZoomViewText = "Magnify";
 inline constexpr const char* kZoomPointText = "Point values";
 inline constexpr const char* kZoomExactText = "Exact cell averages";
 inline constexpr int kZoomResDefault = 4096;            // explore.ZOOM_RES_DEFAULT
+// An exact zoom's plan and what it takes: files looked at, and the program asked for its memory. Found on any thread;
+// 'missed' on one that is not the window's: a file is needed that only that one may open (HDF5), so it has to ask itself
+struct ExactAsk {
+    explore::PlanOptions options;
+    explore::ExactPlan plan;                 // (no 'cmd': its 'note' says why)
+    std::string key;                         // zoom_memo_key of what it makes
+    std::optional<explore::ZoomEstimate> estimate;
+    std::optional<double> memory_gb;
+    bool missed = false;
+};
+// 'known': the keys of the zooms in memory, for which nothing more is asked; 'question': a question may come first
+ExactAsk ask_exact(const explore::OutputSet& o, const explore::ZoomRegion& z, const std::function<explore::PlanOptions()>& options,
+                   const std::set<std::string>& known, const std::function<bool()>& question, bool window);
+
 double zoom_keep_bytes();                               // the memory the zooms and the nested zoom's squares may hold
 
 // The one window before a long zoom or build (what it takes, a run going beside it), or one whose memory may not fit;
@@ -69,6 +84,7 @@ struct ZoomShot {
     std::string thinned;                     // what a point zoom's cap took away
     bool exact = true, memo = false, mass_weighted_map = false, ps = false;
     bool other_cells = false;                // point values, of an output made with lattice cells
+    std::array<int64_t, 2> look_at{0, 0};    // a first look at a zoom of so many pixels ('fields': some of them), not a zoom itself
     std::optional<double> seconds;
     std::optional<ZoomColours> colours;
     std::shared_ptr<const explore::ZoomFields> fields;
@@ -133,6 +149,7 @@ public:
     std::shared_ptr<const ZoomShot> shown() const { return shown_; }
     std::shared_ptr<ZoomShot> shown_shot() const { return shown_; }
     bool running() const { return running_; }
+    bool planning() const { return planning_; }        // an exact zoom's plan is being made: no run yet
     std::optional<ViewLine::Run> run() const;          // what runs (or waits for its tessellation), as the line over the map says it
     void cancel();
     void load_ended();                       // the load a point zoom waited for failed or was cancelled
@@ -152,6 +169,7 @@ public:
     void add_nested(QLayout* rows, QLabel* line);  // ... which GridPanel fills
     void set_away(const std::string& why);         // another view in the map's place: nothing to drag on ('': there is)
     void need_tessellation();                // Point values are chosen: its group opens where it does not load by itself
+    void head_for();                         // this page is open with Point values chosen: a ready tessellation loaded ahead
     std::string state_text() const;
     QWidget* widget(const std::string& name) const;   // tests: kind_view, kind_point, kind_exact, res, ...
     void set_server(ServerPanel* s) { server_ = s; }
@@ -166,6 +184,8 @@ public:
     std::function<void(std::function<void()> again)> wanting;
 
     std::function<void()> changed;           // the zoom shown changed (or went): draw the map
+    // a first look at the point zoom going on (ZoomShot::look_at), to be shown until it has ended ('changed')
+    std::function<void(std::shared_ptr<const ZoomShot>)> first_look;
     std::function<void()> run_changed;       // run() says something else
     std::function<void()> changed_steps;     // a step lost its values
     std::function<bool(const ZoomShot&)> fits;    // its region is a part of the slices on the map now (their box and axis)
@@ -176,6 +196,11 @@ public:
 private:
     void point(std::shared_ptr<const explore::OutputSet> o, const explore::ZoomRegion& z, int step,
                std::optional<ZoomColours> colours);
+    void exact(std::shared_ptr<const explore::OutputSet> o, const explore::ZoomRegion& z, int step, std::optional<ZoomColours> colours);
+    std::set<std::string> kept_keys() const;
+    // the plan is there: from memory, or asked about and run
+    void planned(ExactAsk a, std::shared_ptr<const explore::OutputSet> o, const explore::ZoomRegion& z, int step, std::optional<ZoomColours> colours);
+    void stop_planning();
     void begin_progress();
     void say_run(const std::string& text);
     void finished(std::shared_ptr<ZoomShot> shot, const std::string& key, int step);
@@ -221,6 +246,8 @@ private:
     std::shared_ptr<explore::ExactRun> run_;
     ServerPanel* server_ = nullptr;
     bool point_running_ = false;
+    bool planning_ = false;                  // running_, but only an exact zoom's plan is being made
+    std::atomic<uint64_t> plan_no_{0};
     bool carried_ = false, dropped_ = false; // the point zoom going is a carried window's; it is dropped
     std::function<void()> next_;             // a rectangle dragged meanwhile: evaluated once that one has ended
     bool load_waiting_ = false;              // a point zoom waits for the tessellation's load

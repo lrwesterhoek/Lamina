@@ -38,19 +38,31 @@ def values(folder: Path, p: dict) -> np.ndarray:
     return data
 
 
+# lamina's own colour map (explore_luts.inc): 1, 3, 5, 7, 9 and 11 or more streams over the range 0 to 12
+STREAMS = ["#14161c", "#2b4c8c", "#2a9d8f", "#e9c46a", "#f4803c", "#d62839"]
+
+
 def cmap_of(p: dict):
     """The panel's colour map, a class map's own colours; NaN cells (no value: a log map's <= 0) in the screen's grey
     (choice 13)."""
     if p.get("classes"):
         cm = matplotlib.colors.ListedColormap([[c / 255 for c in rgb] for _, rgb in p["classes"]])
+    elif p["cmap"] == "streams":
+        cm = matplotlib.colors.ListedColormap(STREAMS)
     else:
         cm = matplotlib.colormaps[p["cmap"]].copy()
+    if p.get("full_bright"):                    # (explore_view full_bright: hue and saturation, as bright as can be)
+        rgb = np.round(cm(np.arange(cm.N))[:, :3] * 255)
+        most = np.maximum(rgb.max(axis=1, keepdims=True), 1)
+        cm = matplotlib.colors.ListedColormap(np.floor((rgb * 510 + most) / (2 * most)) / 255)
     cm.set_bad((0.5, 0.5, 0.5, 1.0))
     return cm
 
 
 def name_classes(cb, p: dict) -> None:
-    """A class map's bar: a name at each colour."""
+    """A class map's bar: a name at each colour; one with ticks of its own: those."""
+    if p.get("bar_ticks"):
+        cb.set_ticks([v for v, _ in p["bar_ticks"]], labels=[t for _, t in p["bar_ticks"]])
     if p.get("classes"):
         cb.set_ticks(range(len(p["classes"])), labels=[name for name, _ in p["classes"]])
 
@@ -68,6 +80,66 @@ def draw_vectors(ax, layers, um) -> None:
         if a.get("clip"):
             x0, x1, y0, y1 = um.ext(a["clip"])
             q.set_clip_path(Rectangle((x0, y0), x1 - x0, y1 - y0, transform=ax.transData))
+
+
+# the brightness's small bar below the colours': its share of their height, and the gap's
+LIGHT_BAR, LIGHT_GAP = 0.16, 0.06
+
+
+def map_bar(fig, ax, im, p: dict, labels: bool, cax=None):
+    """The map's colour bar (in 'cax' where there is one) and, where the density sets the colours' brightness, a small one of
+    that below it."""
+    small = None if cax else p.get("light_bar")
+    share = 1.0 - LIGHT_BAR - LIGHT_GAP if small else 1.0
+    kw = {"shrink": share, "aspect": 20 * share, "anchor": (0.0, 1.0)} if small else {}
+    cb = fig.colorbar(im, **({"cax": cax} if cax else {"ax": ax}), **kw, **({"label": p["bar_label"]} if labels else {}))
+    if small:
+        low = cb.ax.inset_axes([0, -(LIGHT_BAR + LIGHT_GAP) / share, 1, LIGHT_BAR / share])
+        low.imshow(np.asarray(small["greys"], float)[:, None], origin="lower", extent=(0, 1, 0, 1), aspect="auto", cmap="gray",
+                   vmin=0, vmax=1, interpolation="nearest")
+        low.set_xticks([])
+        low.yaxis.tick_right()
+        low.set_yticks([at for at, _ in small["ticks"]], labels=[t for _, t in small["ticks"]])
+        if labels:
+            low.yaxis.set_label_position("right")
+            low.set_ylabel(small["label"])
+            cb.lamina_low = low
+    return cb
+
+
+def part_labels(fig, cb, p: dict) -> None:
+    """Two bars, one above the other: a label longer than its own bar stops where that does, on the other's side; the colours'
+    in two lines then, broken before what it has in brackets or its unit."""
+    low = getattr(cb, "lamina_low", None)
+    if low is None:
+        return
+    fig.draw_without_rendering()
+    r = fig.canvas.get_renderer()
+    share = 1.0 - LIGHT_BAR - LIGHT_GAP
+    high, text, label = cb.ax.get_window_extent(r).height, p["bar_label"], cb.ax.yaxis.label
+
+    def long(lab, words=None):
+        if words:
+            lab.set_text(words)
+        return lab.get_window_extent(r).height
+    if long(label, text) > high:
+        ways = [text] + [text[:i] + "\n" + text[i + 1:] for i in (text.find(b) for b in (" (", " [")) if i > 0]
+        label.set_text(min(ways, key=lambda w: long(label, w)))
+    label.set_y(max(0.5, 0.5 * long(label) / high))
+    label = low.yaxis.label
+    label.set_y(min(0.5, 1 - 0.5 * long(label) / (high * LIGHT_BAR / share)))
+
+
+def light_picture(im, folder: Path, p: dict) -> None:
+    """The colours at the brightness the density gives them (the colour bar keeps the full ones)."""
+    if p.get("light"):
+        rgba = im.to_rgba(im.get_array())
+        ok = np.isfinite(np.ma.filled(im.get_array().astype(float), np.nan))
+        rgba[..., :3] *= np.where(ok, np.load(folder / p["light"]), 1.0)[..., None]
+        twin = im.axes.imshow(rgba, origin="lower", extent=im.get_extent(), interpolation=im.get_interpolation(),
+                              aspect=im.axes.get_aspect(), zorder=im.get_zorder())
+        twin.set_clip_path(im.axes.patch)
+        im.set_visible(False)
 
 
 def hide_picture(im, p: dict) -> None:
@@ -156,8 +228,52 @@ def prune_labels(fig, dpi: float) -> None:
         fig.set_dpi(own)
 
 
+def map_size(ax) -> tuple[float, float]:
+    """The map's width and height on the page (points)."""
+    ax.apply_aspect()
+    box, (w, h) = ax.get_position(), ax.figure.get_size_inches()
+    return 72 * box.width * w, 72 * box.height * h
+
+
+def text_size(ax, text: str, size: float) -> tuple[float, float]:
+    """A text's width and height (points)."""
+    t = ax.text(0, 0, text, fontsize=size)
+    e = t.get_window_extent(ax.figure.canvas.get_renderer())
+    t.remove()
+    return e.width * 72 / ax.figure.dpi, e.height * 72 / ax.figure.dpi
+
+
+SEAM = 2.0           # points between the tick labels of two merged panels
+
+
+def prune_seams(fig, axes, dpi: float) -> None:
+    """Merged panels: a panel's last tick label left out where it meets the first of the panel at its right, or above it."""
+    own = fig.dpi
+    fig.set_dpi(dpi)
+    try:
+        fig.draw_without_rendering()
+        r = fig.canvas.get_renderer()
+        for k, (up, right) in enumerate(((0, 1), (1, 0))):              # along x, along y
+            for i, j in np.ndindex(axes.shape):
+                if i - up < 0 or j + right >= axes.shape[1] or not axes[i][j].axison or not axes[i - up][j + right].axison:
+                    continue
+                ends = []
+                for ax in (axes[i][j], axes[i - up][j + right]):
+                    axis = (ax.xaxis, ax.yaxis)[k]
+                    lo, hi = sorted(axis.get_view_interval())
+                    lo, hi = lo - 1e-6 * (hi - lo), hi + 1e-6 * (hi - lo)
+                    ends.append([t.label1 for t in axis.get_major_ticks() if lo <= t.get_loc() <= hi and t.label1.get_visible() and t.label1.get_text()])
+                if len(ends[0]) > 1 and ends[1]:
+                    last, first = (np.sort(getattr(t.get_window_extent(r), ("intervalx", "intervaly")[k])) for t in (ends[0][-1], ends[1][0]))
+                    if last[1] + (SEAM * dpi / 72 if k == 0 else 0) > first[0]:
+                        ends[0][-1].set_visible(False)
+    finally:
+        fig.set_dpi(own)
+
+
 def draw_arrows(ax, a, um, size: float) -> None:
-    """The arrows as on screen (each block's arrow centred on it, the lengths drawn there) and the key."""
+    """The arrows as on screen (each block's arrow centred on it, the lengths drawn there) and the key, on a dark ground:
+    the arrows are white, a map may be too."""
     if not a or not a.get("x"):
         return
     k0, k1 = um.k
@@ -166,7 +282,18 @@ def draw_arrows(ax, a, um, size: float) -> None:
                   scale_units="xy", scale=1.0, pivot="middle", width=0.003, zorder=5)
     key = a.get("key")
     if key:
-        ax.quiverkey(q, 0.86, 0.05, float(key["length"]) * k0, key["text"], labelpos="N", coordinates="axes",
+        from matplotlib.patches import FancyBboxPatch
+        wide, high = map_size(ax)
+        tw, th = text_size(ax, key["text"], size)
+        x0, x1 = ax.get_xlim()
+        half = max(tw, float(key["length"]) * k0 / abs(x1 - x0) * wide) / 2 + 0.35 * size
+        # (left of its usual place where it would leave the map; the label 0.1 inch above the arrow, 2.5 widths high)
+        x, y = min(0.86 * wide, 0.98 * wide - half), 0.05 * high
+        low, top = y - 2.5 * 0.003 * wide - 0.35 * size, y + 7.2 + th + 0.35 * size
+        ax.add_patch(FancyBboxPatch(((x - half) / wide, low / high), 2 * half / wide, (top - low) / high,
+                                    boxstyle="square,pad=0", transform=ax.transAxes, facecolor=(0, 0, 0, 0.47),
+                                    edgecolor="none", zorder=5.9, clip_on=False))
+        ax.quiverkey(q, x / wide, 0.05, float(key["length"]) * k0, key["text"], labelpos="N", coordinates="axes",
                      color="white", labelcolor="white", fontproperties={"size": size}, zorder=6)
 
 
@@ -177,21 +304,22 @@ def flow_scale(ax) -> float:
     """How much larger the map is than in the standard figure: the flow lines' widths (points) are multiplied by it,
     so a full-resolution file (the map alone, 100 px an inch) or a bare figure shows them at the same share of the
     map as the figure with axes; the heads (shares of the axes' width) already scale so."""
-    ax.apply_aspect()
-    p = ax.get_position()
-    fw, fh = ax.figure.get_size_inches()
-    side = float(np.sqrt(max(p.width * fw, 1e-6) * max(p.height * fh, 1e-6)))
-    return side / FLOW_REF_IN
+    return float(np.sqrt(np.prod(np.maximum(map_size(ax), 1e-4)))) / 72 / FLOW_REF_IN
 
 
-def draw_flow(ax, f, um, size: float, width: float = 1.0) -> None:
+KEY_BOTTOM = 0.865     # the flow lines' key ends there (of the axes' height), or lower where its words need the room
+
+
+def draw_flow(ax, f, um, size: float, width: float = 1.0, full: bool = False) -> float:
     """The flow lines as on screen: each piece in its colour over a dark edge at its opacity; arrowheads; a
     streakline's release points; the colour's key at the top right. 'width' scales the lines, heads and dots (the
-    save option flow_width: thinner keeps the field underneath visible)."""
+    save option flow_width: thinner keeps the field underneath visible); at 'full' resolution the key's words grow with
+    its box. Returns the key's lower edge."""
     if not f:
-        return
+        return KEY_BOTTOM
     w = float(width)
     k = flow_scale(ax)                            # points to the map's size: the same look in every format
+    bold = float(f.get("width", 1.0))             # these lines' own width, their dark edge as it is
     from matplotlib.collections import LineCollection
     for g in f.get("groups") or ():
         segs = np.asarray(g["segs"], float).reshape(-1, 2, 2)
@@ -204,9 +332,9 @@ def draw_flow(ax, f, um, size: float, width: float = 1.0) -> None:
         # the same pixels, faster: the limits are the map's, set by the caller (no data limits from tens of thousands
         # of pieces), and the line takes the edge's paths instead of making them again (a Path per piece is most of
         # the time of a figure with flow lines)
-        edge = LineCollection(segs, colors=[(0, 0, 0, 0.55 * a)], linewidths=(1.6 if white else 2.0) * w * k,
+        edge = LineCollection(segs, colors=[(0, 0, 0, 0.55 * a)], linewidths=((0.7 if white else 1.1) * bold + 0.9) * w * k,
                               capstyle="round", zorder=4)
-        line = LineCollection((), colors=[col], linewidths=(0.7 if white else 1.1) * w * k, capstyle="round", zorder=5)
+        line = LineCollection((), colors=[col], linewidths=(0.7 if white else 1.1) * bold * w * k, capstyle="round", zorder=5)
         line._paths = edge.get_paths()
         ax.add_collection(edge, autolim=False)
         ax.add_collection(line, autolim=False)
@@ -231,23 +359,35 @@ def draw_flow(ax, f, um, size: float, width: float = 1.0) -> None:
                    linewidths=0.3 * w * k,
                    zorder=6)
     key = f.get("key")
+    bottom = KEY_BOTTOM
     if key:
         from matplotlib.patches import FancyBboxPatch
         lut = np.asarray(key["lut"], np.uint8).reshape(1, 256, 3)
-        ax.add_patch(FancyBboxPatch((0.585, 0.865), 0.385, 0.125, boxstyle="round,pad=0,rounding_size=0.01",
+        grown = max(1.0, k) if full else 1.0
+        # words that need more than its usual place (a figure as wide as a column) make the box wider and higher
+        wide, high = map_size(ax)
+        (lw, lh), (hw, hh), (tw, th) = (text_size(ax, key[w], grown * size) for w in ("lo", "hi", "label"))
+        right, edge, half = 0.97, 0.008, tw / 2 / wide + 0.008
+        x1 = min(0.92, right - edge - hw / 2 / wide)
+        x1 -= max(0.0, x1 - 0.15 + half - right)
+        left = min(0.585, x1 - 0.15 - half, x1 - 0.3 - edge - lw / 2 / wide)
+        y1 = min(0.95, 0.99 - (3 * grown + th) / high)
+        bottom = min(KEY_BOTTOM, y1 - 0.025 - (2 * grown + max(lh, hh)) / high)
+        ax.add_patch(FancyBboxPatch((left, bottom), right - left, 0.99 - bottom, boxstyle="round,pad=0,rounding_size=0.01",
                                     transform=ax.transAxes, facecolor=(0, 0, 0, 0.47), edgecolor="none", zorder=9,
                                     clip_on=False))
-        kax = ax.inset_axes([0.62, 0.925, 0.3, 0.025])
+        kax = ax.inset_axes([x1 - 0.3, y1 - 0.025, 0.3, 0.025])
         kax.set_zorder(10)
         kax.imshow(lut, aspect="auto")
         kax.set_xticks([0, 255])
-        kax.set_xticklabels([key["lo"], key["hi"]], fontsize=size, color="white")
+        kax.set_xticklabels([key["lo"], key["hi"]], fontsize=grown * size, color="white")
         kax.set_yticks([])
-        kax.tick_params(length=0, pad=1)
-        kax.set_title(key["label"], fontsize=size, color="white", pad=2)
+        kax.tick_params(length=0, pad=grown)
+        kax.set_title(key["label"], fontsize=grown * size, color="white", pad=2 * grown)
         for sp in kax.spines.values():
             sp.set_edgecolor("white")
             sp.set_linewidth(0.5)
+    return bottom
 
 
 def draw_voids(ax, v, um) -> None:
@@ -264,7 +404,8 @@ def draw_voids(ax, v, um) -> None:
             dashed = bool(r[5]) if len(r) > 5 else False
             rx2, ry2, a2 = G.scale_ellipse(rx, ry, a, k0, k1)
             ls = (0, (1, 2)) if dotted else (0, (4, 3)) if dashed else "-"
-            for lw, c in ((1.6, (0, 0, 0, 0.65)), (0.7, colour)):
+            width, dark = (float(r[6]), bool(r[7])) if len(r) > 7 else (1.0, False)
+            for lw, c in ((0.7 * width + 0.9, (*[float(dark)] * 3, 0.65)), (0.7 * width, "black" if dark else colour)):
                 ax.add_patch(Ellipse((float(um.x(x)), float(um.y(y))), 2 * rx2, 2 * ry2, angle=a2, fill=False, lw=lw,
                                      ec=c, ls=ls, clip_on=True, zorder=6))
     for x, y, own in v.get("marks") or ():
@@ -296,18 +437,101 @@ def draw_critical(ax, pts, um) -> None:
                                mec=ec, mfc="none", clip_on=True, zorder=7))
 
 
-def overlays(ax, p: dict, opts: dict, um, raw_opts: dict, size: float = 6.0) -> None:
+MARK_WIDTH = 0.7     # the marks' widths and sizes in the standard figure, of those on screen
+
+
+def draw_mark_dot(ax, x, y, shape: str, size: float, colour, k: float, **kw) -> None:
+    """A mark's dot: 'o' filled with a white rim, 'c' a circle, 'x' a cross (over a dark edge)."""
+    from matplotlib.lines import Line2D
+    if shape == "o":
+        ax.add_line(Line2D(x, y, ls="none", marker="o", ms=size, mew=0.9 * k, mec="white", mfc=colour, **kw))
+        return
+    for mew, c in ((2.4 * k, (0, 0, 0, 0.67)), (1.3 * k, colour)):
+        ax.add_line(Line2D(x, y, ls="none", marker="x" if shape == "x" else "o", ms=size, mew=mew, mec=c, mfc="none", **kw))
+
+
+def draw_marks(ax, layers, um, size: float, top: float = 0.98) -> None:
+    """Lines, dots and words over the map (the caustic skeleton, tides, a wall between voids) as on screen, and what
+    their colours are at the top right ('top': of the axes' height, where that begins)."""
+    if not layers:
+        return
+    from matplotlib.collections import LineCollection
+    from matplotlib.lines import Line2D
+    from matplotlib.patches import FancyBboxPatch
+    k = MARK_WIDTH * flow_scale(ax)
+    key = []
+    for m in layers:
+        for ln in m.get("lines") or ():
+            segs = np.asarray(ln["segs"], float).reshape(-1, 2, 2)
+            if not len(segs):
+                continue
+            segs = np.stack([np.column_stack([um.x(segs[:, i, 0]), um.y(segs[:, i, 1])]) for i in range(2)], axis=1)
+            new = np.r_[True, np.any(segs[1:, 0] != segs[:-1, 1], axis=1)]
+            runs = [np.vstack([r[:1, 0], r[:, 1]]) for r in np.split(segs, np.flatnonzero(new)[1:])]
+            w = float(ln["width"]) * k
+            cap = "butt" if ln.get("dashed") else "round"
+            for lw, c in ([(w + k, (0, 0, 0, 0.59))] if ln.get("edge", True) else []) + [(w, tuple(ln["colour"]))]:
+                ls = (0, (4 * w / lw, 3 * w / lw)) if ln.get("dashed") else "-"
+                ax.add_collection(LineCollection(runs, colors=[c], linewidths=lw, linestyles=ls, capstyle=cap,
+                                                 joinstyle="round", zorder=5.5), autolim=False)
+        for d in m.get("dots") or ():
+            at = np.asarray(d["at"], float).reshape(-1, 2)
+            if len(at):
+                draw_mark_dot(ax, um.x(at[:, 0]), um.y(at[:, 1]), d["shape"], float(d["size"]) * k, tuple(d["colour"]),
+                              k, clip_on=True, zorder=5.6)
+        x0, x1, y0, y1 = *ax.get_xlim(), *ax.get_ylim()
+        for x, y, text in m.get("texts") or ():
+            fx, fy = (float(um.x(x)) - x0) / (x1 - x0), (float(um.y(y)) - y0) / (y1 - y0)
+            if not (0 <= fx <= 1 and 0 <= fy <= 1):
+                continue
+            t = ax.annotate(text, (float(um.x(x)), float(um.y(y))), xytext=(6, 0), textcoords="offset points",
+                            ha="left", va="center", fontsize=size, color="white", zorder=5.7,
+                            bbox=dict(boxstyle="round,pad=0.25", facecolor=(0, 0, 0, 0.59), edgecolor="none"))
+            r = ax.figure.canvas.get_renderer()
+            if t.get_window_extent(r).x1 > ax.get_window_extent(r).x1:        # no room at its right
+                t.set_position((-6, 0))
+                t.set_ha("right")
+        key += m.get("key") or ()
+    if not key:
+        return
+    wide, high = map_size(ax)
+    r = ax.figure.canvas.get_renderer()
+    texts = [ax.text(0, 0, t, transform=ax.transAxes, fontsize=size, color="white", va="baseline", zorder=10) for _, _, t, *_ in key]
+    # (half a line's length; one to scale has its own)
+    x0, x1 = ax.get_xlim()
+    scaled = [0.5 * k[3] * um.k[0] / abs(x1 - x0) * wide if len(k) > 3 else 0 for k in key]
+    half = max(0.9 * size, *scaled)
+    w = max(t.get_window_extent(r).width for t in texts) * 72 / ax.figure.dpi + 1.8 * size + 2 * half
+    line, h = 1.6 * size, 1.6 * size * len(key) + 0.6 * size
+    left, top = 0.97 * wide - w, top * high
+    ax.add_patch(FancyBboxPatch((left / wide, (top - h) / high), w / wide, h / high, boxstyle="square,pad=0",
+                                transform=ax.transAxes, facecolor=(0, 0, 0, 0.59), edgecolor="none", zorder=9, clip_on=False))
+    for j, ((colour, shape, *_), t) in enumerate(zip(key, texts)):
+        x, y, h = left + 0.7 * size + half, top - 0.3 * size - line * (j + 0.5), scaled[j] or 0.9 * size
+        t.set_position(((left + 1.3 * size + 2 * half) / wide, (y - 0.36 * size) / high))
+        if shape == "-":
+            ax.add_line(Line2D([(x - h) / wide, (x + h) / wide], [y / high] * 2, color=tuple(colour),
+                               lw=0.2 * size, solid_capstyle="round", transform=ax.transAxes, zorder=10, clip_on=False))
+        else:
+            draw_mark_dot(ax, [x / wide], [y / high], shape, 0.6 * size, tuple(colour), 0.12 * size,
+                          transform=ax.transAxes, zorder=10, clip_on=False)
+
+
+def overlays(ax, p: dict, opts: dict, um, raw_opts: dict, size: float = 6.0, full: bool = False) -> None:
     ov = p.get("overlay") or {}
+    below = None                                  # the flow lines' key, the marks' under it
     draw_vectors(ax, ov.get("vectors"), um)
     draw_contours(ax, ov.get("contours"), um)
     draw_labels(ax, ov.get("labels"), um, size)
     if opts["arrows"]:
         draw_arrows(ax, ov.get("arrows"), um, size)
-        draw_flow(ax, ov.get("flow"), um, size, opts.get("flow_width", 1.0))
+        bottom = draw_flow(ax, ov.get("flow"), um, size, opts.get("flow_width", 1.0), full)
+        below = bottom - 0.015 if (ov.get("flow") or {}).get("key") else None
     if opts["voids"]:
         draw_voids(ax, ov.get("voids"), um)
     if raw_opts.get("critical", True):
         draw_critical(ax, ov.get("critical"), um)
+    draw_marks(ax, ov.get("marks"), um, size, below or 0.98)
 
 
 def view_ext(ext, view):
@@ -341,6 +565,77 @@ def overlay_words(b: dict, opts: dict, raw_opts: dict) -> str:
     return "".join(" · " + w for w in words)
 
 
+# ---------------------------------------------------------------------- a wall in phase space
+# the chart under the map (src/app/phase_chart.h, figure_draw.cc PhasePanel): shares of the figure's width, inches at 7 wide
+PHASE_LEFT, PHASE_WIDE, PHASE_BAR, PHASE_BAR_WIDE = 0.125, 0.62, 0.78375, 0.023
+PHASE_TOP, PHASE_BOTTOM, PHASE_HIGH, PHASE_GAP = 0.72, 0.66, 2.2, 0.14
+MAP_ALONE = "the map alone"                  # without margins, or as the data's own pixels
+
+
+def phase_type(opts: dict) -> float:
+    """How large the type is beside a figure 7 inches wide: in a narrow one it takes more room."""
+    return float(opts["font_scale"]) * 7 / (FS.target_width_in(opts, opts["dpi"]) or 7)
+
+
+def phase_axes(plt, aspect: float, opts: dict):
+    """The figure of a map and the chart under it, two panels of one width, each with a bar: (figure, map, its bar,
+    chart, its bar)."""
+    t = phase_type(opts)
+    high, chart, gap = 7 * PHASE_WIDE * aspect, PHASE_HIGH * max(1.0, 0.8 * t), PHASE_GAP * max(1.0, t)
+    H = PHASE_TOP + high + gap + chart + PHASE_BOTTOM
+    fig = plt.figure(figsize=(7, H))
+    up = (PHASE_BOTTOM + chart + gap) / H
+    return (fig, fig.add_axes([PHASE_LEFT, up, PHASE_WIDE, high / H]), fig.add_axes([PHASE_BAR, up, PHASE_BAR_WIDE, high / H]),
+            fig.add_axes([PHASE_LEFT, PHASE_BOTTOM / H, PHASE_WIDE, chart / H]),
+            fig.add_axes([PHASE_BAR, PHASE_BOTTOM / H, PHASE_BAR_WIDE, chart / H]))
+
+
+def draw_phase(ax, cax, folder: Path, d: dict, opts: dict, um, vext):
+    """The velocity along the line in the map of every stream on it, in the colour of its density; grey where there are
+    three streams or more. Returns what sizes its marks (they grow with the figure)."""
+    from matplotlib.cm import ScalarMappable
+    from matplotlib.lines import Line2D
+    from matplotlib.transforms import ScaledTranslation
+    x, v, rho = (np.load(folder / d[k]).ravel() for k in ("x", "v", "density"))
+    small = 0.8 * matplotlib.rcParams["font.size"]
+    norm = matplotlib.colors.Normalize(d["lo"], d["hi"])
+    ax.set_facecolor("none" if opts["transparent"] else "white")
+    for a, b in d["folded"]:
+        ax.axvspan(um.x(a), um.x(b), fc=(228 / 255, 228 / 255, 231 / 255), ec="none", lw=0, zorder=0.5)
+    zero = ax.axhline(0, color=(150 / 255, 150 / 255, 155 / 255), zorder=1)
+    edge = ax.scatter(um.x(x), v, color=(25 / 255, 20 / 255, 35 / 255), linewidths=0, zorder=2)
+    with np.errstate(divide="ignore"):
+        dots = ax.scatter(um.x(x), v, c=np.log10(rho), cmap=d["cmap"], norm=norm, linewidths=0, zorder=2.1)
+    ax.set_xlim(vext[0], vext[1])
+    ax.set_ylim(*d["speeds"])
+    dark = (40 / 255, 40 / 255, 45 / 255)
+    kw = {"textcoords": "offset points", "fontsize": small, "color": dark, "zorder": 5}
+    if not opts["transparent"]:                 # (readable also over the curve)
+        kw["bbox"] = {"fc": (1, 1, 1, 200 / 255), "ec": "none", "lw": 0, "pad": 1.5}
+    w = float(d.get("spacing") or 0) * um.k[0] / (vext[1] - vext[0])
+    if 0 < w < 0.5:
+        at = ax.transAxes + ScaledTranslation(8 / 72, 9 / 72, ax.figure.dpi_scale_trans)
+        ax.add_line(Line2D([0, w], [0, 0], transform=at, color=dark, lw=1, solid_capstyle="butt", marker="|", ms=4.4, mew=1, zorder=5))
+        ax.annotate(d["spacing_label"], (w, 0), xycoords=at, xytext=(5, 0), ha="left", va="center_baseline", **kw)
+    if d.get("note"):
+        ax.annotate(d["note"], (1, 1), xytext=(-6, -5), xycoords="axes fraction", ha="right", va="top", **kw)
+    FS.style_axes(ax, opts, [d["name"], ""], um.name)
+    t = phase_type(opts)
+    ax.set_ylabel(FS.axis_label(d["ylabel_short" if t > 1.05 else "ylabel"], d["yunit"], opts))
+    if opts["colorbar"]:
+        label = d["bar_short" if t > 1.35 else "bar_label"] if opts["colorbar_label"] else None
+        ax.figure.colorbar(ScalarMappable(norm, d["cmap"]), cax=cax, label=label)
+    else:
+        cax.remove()
+
+    def sizes() -> None:
+        k = ax.get_position().width * ax.figure.get_size_inches()[0] / 4.34
+        zero.set(linewidth=0.6 * k, linestyle=(0, (6, 4)))
+        edge.set_sizes([(2.2 * k) ** 2])
+        dots.set_sizes([(1.45 * k) ** 2])
+    return sizes
+
+
 # ---------------------------------------------------------------------- the map
 def map_file(folder: Path, b: dict, out: str, fmt: str, opts: dict) -> str:
     import matplotlib.pyplot as plt
@@ -362,23 +657,28 @@ def map_file(folder: Path, b: dict, out: str, fmt: str, opts: dict) -> str:
                    y1 - r0 / ih * (y1 - y0)]
         um = FS.UnitMap()
         ov = p.get("overlay") or {}
-        need = bool(ov.get("vectors") or ov.get("contours")) or (opts["arrows"] and (ov.get("arrows") or ov.get("flow"))) or \
+        need = bool(ov.get("vectors") or ov.get("contours") or ov.get("marks")) or (opts["arrows"] and (ov.get("arrows") or ov.get("flow"))) or \
             (opts["voids"] and ov.get("voids")) or (raw.get("critical", True) and ov.get("critical"))
 
         def overlay(ax):
             ax.set_xlim(ext[0], ext[1])
             ax.set_ylim(ext[2], ext[3])
-            overlays(ax, p, opts, um, raw)
+            overlays(ax, p, opts, um, raw, full=True)
             prune_labels(ax.figure, FS.FULL_DPI)
         FS.write_pixels(out, rgb, fmt, overlay if need else None, transparent=opts["transparent"])
-        return ""
+        return MAP_ALONE if b.get("phase") else ""
     um, note = FS.unit_map(box_of(p), [0, 1], opts["unit"], h)
     ext = um.ext(p["ext"])
     vext = view_ext(ext, b.get("view"))
     s = float(opts["font_scale"])
     bare = opts["margins"] == "none"
+    phase = None if bare else b.get("phase")
+    if bare and b.get("phase"):
+        note = MAP_ALONE
     with matplotlib.rc_context(FS.rc(opts, fmt)):
-        if bare:
+        if phase:
+            fig, ax, bar, chart, chart_bar = phase_axes(plt, (vext[3] - vext[2]) / (vext[1] - vext[0]), opts)
+        elif bare:
             aspect = (vext[3] - vext[2]) / (vext[1] - vext[0]) if vext[1] > vext[0] and vext[3] > vext[2] else 1.0
             fig = plt.figure(figsize=(7, 7 * aspect))
             ax = fig.add_axes([0, 0, 1, 1])
@@ -391,6 +691,7 @@ def map_file(folder: Path, b: dict, out: str, fmt: str, opts: dict) -> str:
             if bare:
                 kw["aspect"] = "auto"
             im = ax.imshow(data, origin="lower", extent=ext, cmap=cmap_of(p), vmin=p["lo"], vmax=p["hi"], **kw)
+            light_picture(im, folder, p)
             hide_picture(im, p)
             if not bare:
                 FS.style_axes(ax, opts, p["names"], um.name)
@@ -401,17 +702,27 @@ def map_file(folder: Path, b: dict, out: str, fmt: str, opts: dict) -> str:
                     if opts["width"] > 0 or s != 1.0 or opts["match_data"]:
                         t.set_wrap(True)
                     fit_title(fig, ax, t)
+                if phase:                       # (the chart's axis serves both)
+                    ax.tick_params(labelbottom=False)
+                    ax.set_xlabel("")
+                    sizes = draw_phase(chart, chart_bar, folder, phase, opts, um, vext)
+                    if not opts["colorbar"]:
+                        bar.remove()
                 if opts["colorbar"]:
-                    cb = fig.colorbar(im, ax=ax, label=p["bar_label"]) if opts["colorbar_label"] else \
-                        fig.colorbar(im, ax=ax)
+                    cb = map_bar(fig, ax, im, p, bool(opts["colorbar_label"]), bar if phase else None)
                     name_classes(cb, p)
                     mark_levels(cb, (p.get("overlay") or {}).get("contours"), p["lo"], p["hi"])
             ax.set_xlim(vext[0], vext[1])
             ax.set_ylim(vext[2], vext[3])
-            overlays(ax, p, opts, um, raw, 6.0 * s)
+            cb = cb if opts["colorbar"] and not bare else None
+            if cb:
+                part_labels(fig, cb, p)
+            FS.fit_width(fig, opts, opts["dpi"], (lambda: part_labels(fig, cb, p)) if cb else None)
+            if phase:
+                sizes()
+            overlays(ax, p, opts, um, raw, 6.0 * s)       # (their widths and keys are of the figure as wide as it is asked)
             ax.set_xlim(vext[0], vext[1])
             ax.set_ylim(vext[2], vext[3])
-            FS.fit_width(fig, opts, opts["dpi"])
             across = data.shape[1] * (vext[1] - vext[0]) / (ext[1] - ext[0]) if ext[1] > ext[0] else data.shape[1]
             dpi = FS.match_dpi(fig, [(ax, max(1, int(round(across))))]) if opts["match_data"] else opts["dpi"]
             prune_labels(fig, dpi)
@@ -465,8 +776,9 @@ def draw_pixel_voids(ax, v) -> None:
         if key not in clips:
             clips[key] = Rectangle(key[:2], key[2], key[3], transform=ax.transData, visible=False)
         return clips[key]
-    for x, y, rx, ry, a, dashed, c in v.get("rings") or ():
-        for lw, col in ((1.6, (0, 0, 0, 0.65)), (0.7, "white")):
+    for x, y, rx, ry, a, dashed, c, *line in v.get("rings") or ():
+        width, dark = line if line else (1.0, False)
+        for lw, col in ((0.7 * width + 0.9, (*[float(dark)] * 3, 0.65)), (0.7 * width, "black" if dark else "white")):
             e = Ellipse((x, y), 2 * rx, 2 * ry, angle=-a, fill=False, lw=lw, ec=col,
                         ls=(0, (4, 3)) if dashed else "-", zorder=6)
             ax.add_patch(e)
@@ -569,6 +881,7 @@ def grid_file(folder: Path, b: dict, out: str, fmt: str, opts: dict) -> str:
             hi = p["hi"] if p["hi"] > p["lo"] else p["lo"] + 1.0
             kw = {"interpolation": "nearest"} if opts["match_data"] or p.get("classes") else {}
             im = ax.imshow(data, origin="lower", extent=e, cmap=cmap_of(p), vmin=p["lo"], vmax=hi, aspect="equal", **kw)
+            light_picture(im, folder, p)
             hide_picture(im, p)
             draw_vectors(ax, (p.get("overlay") or {}).get("vectors"), um)
             draw_contours(ax, (p.get("overlay") or {}).get("contours"), um)
@@ -653,6 +966,8 @@ def grid_file(folder: Path, b: dict, out: str, fmt: str, opts: dict) -> str:
         dpi = FS.match_dpi(fig, px, relayout=None if tile else fig.tight_layout) if opts["match_data"] else \
             float(opts["dpi"])
         prune_labels(fig, dpi)
+        if merged and not bare:
+            prune_seams(fig, axes, dpi)
         FS.savefig(fig, out, opts, dpi, fmt)
     return note
 

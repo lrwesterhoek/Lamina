@@ -276,6 +276,8 @@ std::string num(double v, int decimals) {
     return s;
 }
 
+std::string at_redshift(double z) { return "z = " + num(z); }
+
 std::array<std::string, 4> output_pieces(const ex::OutputSet& o) {
     std::string when;
     if (o.redshift) when = "z" + num(*o.redshift);
@@ -427,8 +429,9 @@ std::string grid_stem(const GridName& g) {
         for (int a = 0, k = 0; a < 3; a++)
             if (a != g.axis) rest[size_t(k++)] = a;
         place.push_back(std::string(1, kAxes[rest[0]]) + kAxes[rest[1]] + "-plane");
-        place.push_back(boxed ? std::string(1, kAxes[g.axis]) + num(g.position) + "Mpc"
-                              : std::string(1, kAxes[g.axis]) + std::to_string(int(std::lround(100 * g.rel))) + "pct");
+        if (g.about.empty() || g.after_first)
+            place.push_back(boxed ? std::string(1, kAxes[g.axis]) + num(g.position) + "Mpc"
+                                  : std::string(1, kAxes[g.axis]) + std::to_string(int(std::lround(100 * g.rel))) + "pct");
     }
     const ex::OutputSet& first = *ps[0]->out;
     const double cell = first.box ? first.length()[0] / double(first.n) : 1.0;
@@ -447,8 +450,9 @@ std::string grid_stem(const GridName& g) {
                                                   : std::to_string(p->thickness)));
             break;
         }
-    std::vector<std::string> all{shared(named[0]), field, shared(named[1]), shared(named[2]), shared(named[3]),
-                                 "figure-grid-" + std::to_string(g.rows) + "x" + std::to_string(g.cols)};
+    const auto of = [&](size_t i) { return g.after_first ? named[i][0] : shared(named[i]); };
+    std::vector<std::string> all{of(0), field, of(1), of(2), of(3),
+                                 g.about.empty() ? "figure-grid-" + std::to_string(g.rows) + "x" + std::to_string(g.cols) : g.about};
     all.insert(all.end(), place.begin(), place.end());
     all.push_back(smooth_piece(g.smooth_mpc, bool(first.box), cell, g.smooth3d));
     all.push_back(shared(scales));
@@ -510,7 +514,7 @@ json::array contours_json(const std::vector<ContourLayer>& layers, const std::ve
         out.push_back(json::object{{"colour", rgb_of(L.colour)},
                                    {"width", L.width_pt},
                                    {"dashed", L.dashed},
-                                   {"level", k < levels.size() ? json::value(levels[k]) : json::value(nullptr)},
+                                   {"level", k < levels.size() && std::isfinite(levels[k]) ? json::value(levels[k]) : json::value(nullptr)},
                                    {"lines", lines}});
     }
     return out;
@@ -567,7 +571,9 @@ json::object arrows_json(const ArrowLayer& a, const Frame& f) {
 json::object voids_json(const VoidLayer& v, const Frame& f) {
     auto ring = [&](const VoidLayer::Ring& r) {
         const auto e = ex::scale_ellipse(r.rx, r.ry, -r.angle, f.sx(), f.sy());
-        return json::array{f.x(r.x), f.y(r.y), e[0], e[1], e[2], r.dashed};
+        json::array to{f.x(r.x), f.y(r.y), e[0], e[1], e[2], r.dashed};
+        if (r.width != 1 || r.dark) to.push_back(r.width), to.push_back(r.dark);
+        return to;
     };
     json::array rings, marks, regions, points;
     for (const auto& r : v.outlines) rings.push_back(ring(r));
@@ -596,12 +602,32 @@ json::object flow_json(const FlowLayer& fl, const Frame& f) {
     for (const auto& h : fl.heads) heads.push_back(json::array{X(h[0]), Y(h[1]), h[2] * W, -h[3] * H, h[4] * W});
     for (const QPointF& d : fl.dots) dots.push_back(json::array{X(d.x()), Y(d.y())});
     json::object o{{"groups", groups}, {"heads", heads}, {"dots", dots}, {"key", nullptr}};
+    if (fl.width != 1) o["width"] = fl.width;
     if (!fl.key_label.isEmpty()) {
         json::array lut;
         for (uint8_t b : fl.key_lut) lut.push_back(int(b));
         o["key"] = json::object{{"label", ss(fl.key_label)}, {"lo", ss(fl.key_lo)}, {"hi", ss(fl.key_hi)}, {"lut", lut}};
     }
     return o;
+}
+
+json::object marks_json(const MarkLayer& m, const Frame& f) {
+    const double W = f.ext[1] - f.ext[0], H = f.ext[3] - f.ext[2];
+    auto X = [&](double fx) { return f.ext[0] + fx * W; };
+    auto Y = [&](double fy) { return f.ext[3] - fy * H; };
+    json::array lines, dots, key;
+    for (const auto& l : m.lines) {
+        json::array segs;
+        for (const QLineF& s : l.segs) segs.push_back(json::array{X(s.x1()), Y(s.y1()), X(s.x2()), Y(s.y2())});
+        lines.push_back(json::object{{"colour", rgb_of(l.colour)}, {"width", l.width_pt}, {"dashed", l.dashed}, {"edge", l.edge}, {"segs", segs}});
+    }
+    for (const auto& d : m.dots) {
+        json::array at;
+        for (const QPointF& q : d.at) at.push_back(json::array{X(q.x()), Y(q.y())});
+        dots.push_back(json::object{{"colour", rgb_of(d.colour)}, {"size", d.size_pt}, {"shape", std::string(1, d.shape)}, {"at", at}});
+    }
+    for (const auto& k : m.key) key.push_back(json::array{rgb_of(k.colour), std::string(1, k.shape), ss(k.text), k.length * W});
+    return {{"lines", lines}, {"dots", dots}, {"key", key}};
 }
 
 // ------------------------------------------------------------------------------------------------- values
@@ -1021,14 +1047,13 @@ Drawer::Drawer(QObject* parent) : QObject(parent) {}
 
 Drawer::~Drawer() {
     if (native_.joinable()) native_.join();         // (its answer, posted to this object, is dropped with it)
+    if (writer_.joinable()) writer_.join();         // (the files being saved are finished)
     if (proc_) {
         proc_->disconnect();
         proc_->kill();
         proc_->waitForFinished(2000);
     }
 }
-
-bool Drawer::busy() const { return proc_ != nullptr || native_busy_; }
 
 void Drawer::finish(bool ok, const std::string& text, const std::string& note) {
     auto done = std::move(done_);
@@ -1040,52 +1065,68 @@ void Drawer::finish(bool ok, const std::string& text, const std::string& note) {
     if (done) done(ok, text, note);
 }
 
-void Drawer::start(const std::string& folder, const std::string& out,
-                   std::function<void(bool, const std::string&, const std::string&)> done,
-                   std::shared_ptr<const json::object> figure) {
-    if (busy()) {
+void Drawer::write(std::function<std::string()> file, std::function<void(bool, const std::string&)> done) {
+    writer_ = std::thread([this, before = std::move(writer_), file = std::move(file), done = std::move(done)]() mutable {
+        if (before.joinable()) before.join();
+        bool ok = true;
+        std::string text;
+        try {
+            text = file();
+        } catch (const std::exception& e) {
+            ok = false;
+            text = e.what();
+        }
+        file = nullptr;
+        QMetaObject::invokeMethod(this, [this, ok, text, done] {
+            writing_--;
+            if (done) done(ok, text);
+        }, Qt::QueuedConnection);
+    });
+    writing_++;
+}
+
+void Drawer::start(const std::string& out, std::function<void(bool, const std::string&, const std::string&)> done, Bundle bundle) {
+    if (drawing()) {
         done(false, "a figure is still being drawn: wait for it", "");
         return;
     }
-    folder_ = folder;
+    const std::string folder = folder_ = bundle_folder();
     done_ = std::move(done);
-    // the description for the script (written on the worker thread when the native drawer hands the figure over)
-    auto write_figure = [folder](const json::object& f) {
-        std::ofstream o(folder + "/figure.json", std::ios::binary);
-        o << py_json_dumps(f);
-        if (!o) throw std::runtime_error("cannot write " + folder + "/figure.json");
-    };
-    if (!native_figures_on()) {
-        try {
-            if (figure) write_figure(*figure);
-        } catch (const std::exception& e) {
-            finish(false, e.what(), "");
-            return;
-        }
-        start_python(out, "");
-        return;
-    }
-    prepare_native_fonts();                          // (Qt's font list is filled on the GUI thread)
-    if (native_.joinable()) native_.join();          // the last drawing's finished worker
+    const bool native = native_figures_on();
+    if (native) prepare_native_fonts();              // (Qt's font list is filled on the GUI thread)
     native_busy_ = true;
     QPointer<Drawer> self(this);
-    native_ = std::thread([self, folder, out, figure, write_figure, this] {
-        NativeResult r = draw_native(folder, out, figure.get());
-        const bool to_script = r.status == NativeResult::Status::unsupported || r.status == NativeResult::Status::failed;
-        std::string unwritten;                       // (the description could not be written for the script)
-        if (figure && (to_script || std::getenv("LAMINA_KEEP_FIGURE_DATA"))) {
-            try {
-                write_figure(*figure);
-            } catch (const std::exception& e) {
-                unwritten = e.what();
+    native_ = std::thread([self, before = std::move(native_), native, folder, out, bundle = std::move(bundle), this]() mutable {
+        if (before.joinable()) before.join();        // (the last drawing's: finished but for its end)
+        NativeResult r;
+        r.status = NativeResult::Status::unsupported;
+        std::string no_data, unwritten;              // (why there is nothing to draw; ... nothing to hand to the script)
+        bool to_script = !native;
+        try {
+            const json::object figure = bundle(folder);
+            bundle = nullptr;
+            if (native) {
+                r = draw_native(folder, out, &figure);
+                to_script = r.status == NativeResult::Status::unsupported || r.status == NativeResult::Status::failed;
             }
+            if (to_script || std::getenv("LAMINA_KEEP_FIGURE_DATA")) {
+                std::ofstream o(folder + "/figure.json", std::ios::binary);
+                o << py_json_dumps(figure);
+                if (!o) unwritten = "cannot write " + folder + "/figure.json";
+            }
+        } catch (const std::exception& e) {
+            no_data = *e.what() ? e.what() : "its data could not be written";
         }
         QMetaObject::invokeMethod(
             this,
-            [self, r = std::move(r), out, to_script, unwritten] {
+            [self, r = std::move(r), out, to_script, no_data, unwritten] {
                 if (!self) return;
                 Drawer& d = *self;
                 d.native_busy_ = false;
+                if (!no_data.empty()) {
+                    d.finish(false, no_data, "no_data");
+                    return;
+                }
                 if (to_script && !unwritten.empty()) {
                     d.finish(false, unwritten, "");
                     return;

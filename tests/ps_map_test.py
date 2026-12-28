@@ -125,7 +125,8 @@ def main():
     with h5py.File(fold, "r+") as f:
         for name in ("Coordinates", "InitialCoordinates", "Velocities"):
             f["PartType1"][name][...] = f["PartType1"][name][:][:, [1, 0, 2]]
-    exact, new = (deposit(fold, f"m5_fold_{way[2:]}", *box, way, "--grid", 1000, 1000, 1000, "--grid-window", 35.8, 38.2, 50.01, 56.41, 39.8, 42.2) for way in ("--exact", "--ps-map"))
+    # (both in partitions: the one sweep of the box takes a window's cells from the whole grid's, whose faces are rounded elsewhere)
+    exact, new = (deposit(fold, f"m5_fold_{way[2:]}", *box, way, "--grid", 1000, 1000, 1000, "--grid-window", 35.8, 38.2, 50.01, 56.41, 39.8, 42.2, LAMINA_PS_SWEEP="0") for way in ("--exact", "--ps-map"))
     alike("M5 thin upright sheets at a fold", new, exact, cell=5e-7)
 
     cloud = snapshot("cloud", "--n", 16, "--crossed-waves", "--margin-frac", 0.2)

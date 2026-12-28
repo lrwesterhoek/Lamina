@@ -79,10 +79,10 @@ private:
 class SmoothContrast
 {
 public:
-    explicit SmoothContrast(long const cells) : c( cells ), part( size_t( std::max( 1, omp_get_max_threads() ) ), std::vector<double>( size_t( c * c * c ), 0. ) ) {}
+    explicit SmoothContrast(long const cells) : c( cells ), part( size_t( most() ), std::vector<double>( size_t( c * c * c ), 0. ) ) {}
     void add(uint32_t const q[3])
     {
-        std::vector<double> &to = part[size_t( omp_get_thread_num() )];
+        std::vector<double> &to = part[size_t( mine() )];
         long at[3][3];
         double w[3][3];
         for (int d = 0; d < 3; ++d)
@@ -106,6 +106,13 @@ public:
     }
 
 private:
+#ifdef OPEN_MP
+    static int most() { return std::max( 1, omp_get_max_threads() ); }
+    static int mine() { return omp_get_thread_num(); }
+#else
+    static int most() { return 1; }
+    static int mine() { return 0; }
+#endif
     long c;
     std::vector<std::vector<double>> part;
 };

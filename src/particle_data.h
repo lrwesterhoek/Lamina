@@ -52,8 +52,28 @@ class Data_structure
 #endif
     
     public:
-    Data_structure()
+    /* While one lives, a list made with resize() is left as its memory comes, for a reader that then writes every record,
+       whole, with every thread; else one thread would first fill tens of GB. No other thread may make particles meanwhile. */
+    struct Unfilled
     {
+        Unfilled() { on = true; }
+        ~Unfilled() { on = false; }
+        Unfilled(Unfilled const &) = delete;
+        Unfilled &operator=(Unfilled const &) = delete;
+        static inline bool on = false;
+    };
+
+    Data_structure()
+#ifdef VELOCITY
+        : _velocity( typename Pvector<Real,noVelComp>::Unset() )
+#ifdef SCALAR
+        , _scalar( typename Pvector<Real,noScalarComp>::Unset() )
+#endif
+#elif defined(SCALAR)
+        : _scalar( typename Pvector<Real,noScalarComp>::Unset() )
+#endif
+    {
+        if ( Unfilled::on ) return;
         _weight = Real(1.);
         _density = Real(0.);
 #ifdef VELOCITY
@@ -84,8 +104,21 @@ struct Particle_data : public Data_structure
     Pvector<PosReal,NO_DIM> pos;   // Eulerian position (PosReal: double in PS-DTFE, define.h)
 #ifdef PHASE_SPACE
     Pvector<Real,NO_DIM>   lagPos; // Lagrangian (initial) position
-    uint64_t               partID = 0; // snapshot ParticleID (0 without IDs); periodic image copies keep the original's ID (partition-invariant point-eval streams)
+    uint64_t               partID; // snapshot ParticleID (0 without IDs); periodic image copies keep the original's ID (partition-invariant point-eval streams)
 #endif
+
+    Particle_data() : pos( Pvector<PosReal,NO_DIM>::Unset() )
+#ifdef PHASE_SPACE
+        , lagPos( Pvector<Real,NO_DIM>::Unset() )
+#endif
+    {
+        if ( Unfilled::on ) return;
+        pos = Pvector<PosReal,NO_DIM>::zero();
+#ifdef PHASE_SPACE
+        lagPos = Pvector<Real,NO_DIM>::zero();
+        partID = 0;
+#endif
+    }
 
     inline Pvector<PosReal,NO_DIM>& position() { return pos;}
     inline PosReal& position(int const i) { return pos[i];}

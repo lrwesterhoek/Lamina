@@ -11,14 +11,13 @@ Usage:  python3 tests/py_lamina_volume3d_test.py      (exit 0 = pass; needs ./la
 import json
 import math
 import os
-import sys
 import random
 import subprocess
 from pathlib import Path
 
 import numpy as np
 
-from _harness import REPO, Skip, check, setup, summary
+from _harness import REPO, Skip, check, gpu_env, setup, summary
 
 TMP = Path(setup("lamina_volume3d_", paths=("python", "tests/reference/gui", "tests"), mpl_agg=True))
 LAMINA = Path(os.environ.get("LAMINA_BIN") or REPO / "lamina")
@@ -153,6 +152,39 @@ def t_average():
             ulps += int((~same).sum())
     assert not bad, f"{len(bad)} of {len(cs)} differ; first: {bad[:3]}"
     return f"{len(cs)} windows, fields {sorted(kinds)}, {ulps} cells an ulp apart"
+
+
+def t_large_window():
+    """A small window of a 4096^3 grid (275 GB, its unwritten parts holes), over the box's edge: its values, from its own
+    lines alone (its whole planes would be 4.3 GB: a second or more of processor time)."""
+    import resource
+    n, m = 4096, 64
+    root = ROOT / "Large-Dark" / "snapdir_000" / "ps_output"
+    root.parent.mkdir(parents=True)
+    root.with_name("ps_output.gui.json").write_text(json.dumps({"estimator": "ps", "box_mpc": [0, 409.6] * 3, "redshift": 0.0, "periodic": True}))
+    v = np.random.default_rng(2).random((m, m, m)).astype(np.float32) + 1
+    at = [np.arange(a, a + m) % n for a in (1000, 4060, 4070)]
+    with open(root.with_name("ps_output.a_den"), "wb") as f:
+        f.truncate(4 * n ** 3)
+        for i, x in enumerate(at[0]):
+            for j, y in enumerate(at[1]):
+                for part in (at[2] < m, at[2] >= m):
+                    f.seek(4 * int((x * n + y) * n + at[2][part][0]))
+                    f.write(v[i, j, part].tobytes())
+    lo = [100.0, 406.0, 407.0]
+    used = lambda: sum(resource.getrusage(resource.RUSAGE_CHILDREN)[:2])                                     # noqa: E731
+    try:
+        t = used()
+        g = tool([{"op": "average", "output": str(root), "name": "density", "component": "", "lo": lo, "hi": [x + 6.4 for x in lo], "detail": 32,
+                   "out": str(TMP / "large.f32")}])[0]
+        t = used() - t
+    finally:
+        root.with_name("ps_output.a_den").unlink()
+    assert g["shape"] == [32, 32, 32] and g["cells"] == [m, m, m], g
+    want = v.astype(float).reshape(32, 2, 32, 2, 32, 2).mean((1, 3, 5))
+    np.testing.assert_allclose(np.fromfile(TMP / "large.f32", np.float32).reshape(want.shape), want, rtol=1e-6)
+    assert t < 1.5, f"{t:.2f} s of processor time"                      # (in the cloud 0.7; all of its planes: 7)
+    return f"{t:.2f} s"
 
 
 def py_prep(k, nm, comp, lo, hi, d, log):
@@ -371,6 +403,7 @@ def t_computed():
 
 check("block edges", t_edges)
 check("averaged windows (every rule) bit for bit", t_average)
+check("a small window of a 4096^3 grid", t_large_window, windows="a file of 275 GB with holes, which it fills")
 check("levels, counts, range, coarse copy, slopes, default range", t_levels)
 check("transfer function and its clear run", t_transfer)
 check("basin, empty-space blocks, half cube", t_gpu_side)
@@ -525,26 +558,6 @@ def t_march_missing():
     return f"{int(seen.sum())} pixels, all the level's colour"
 
 
-def gpu_env():
-    env = dict(os.environ, LC_ALL="C.UTF-8")
-    if sys.platform in ("darwin", "win32"):     # offscreen: Metal, Direct3D 11
-        env["QT_QPA_PLATFORM"] = "offscreen"        # Metal needs no window system
-        return env, None
-    if env.get("DISPLAY"):
-        env["QT_QPA_PLATFORM"] = "xcb"
-        return env, None
-    import shutil
-    if not shutil.which("Xvfb"):
-        raise Skip("no DISPLAY and no Xvfb: Vulkan needs a window system here")
-    disp = f":{90 + os.getpid() % 9}"
-    xv = subprocess.Popen(["Xvfb", disp, "-screen", "0", "640x480x24"], stdout=subprocess.DEVNULL,
-                          stderr=subprocess.DEVNULL)
-    import time
-    time.sleep(1.0)
-    env.update(DISPLAY=disp, QT_QPA_PLATFORM="xcb")
-    return env, xv
-
-
 def t_gpu():
     """The GPU's ray-march = raymarch_cpu's picture (8-bit read-back; the GPU's trilinear weights are rounded and a
     few rays get a sample more or less at a face):
@@ -566,6 +579,7 @@ def t_gpu():
              {"cam": cam, "width": 320, "height": 240, "shade": True},
              {"cam": dict(cam, yaw=2.2, pitch=-0.7), "width": 320, "height": 240, "jitter": True},
              {"cam": cam, "width": 160, "height": 120, "half": True}]
+    views = [dict(v, strips=True) for v in views]            # (as the settled picture of a view that may move again)
     cubes = []
     for name, cube, rng in (("plain", q, (0.2, 1.0)), ("masked", masked, (0.2, 1.0)), ("clear", clear, (0.3, 1.0))):
         cube.tofile(TMP / f"{name}.q")
@@ -580,12 +594,10 @@ def t_gpu():
                       region={"blocks": reg, "nb": [9, 9, 9], "f": 8}))
     req = TMP / "volume_check.json"
     req.write_text(json.dumps({"cubes": cubes}))
-    env, xv = gpu_env()
-    try:
-        pr = subprocess.run([str(APP), "--volume-check", str(req)], capture_output=True, text=True, timeout=600, env=env)
-    finally:
-        if xv:
-            xv.terminate()
+    env = gpu_env()
+    if env is None:
+        raise Skip("no DISPLAY and no Xvfb: Vulkan needs a window system here")
+    pr = subprocess.run([str(APP), "--volume-check", str(req)], capture_output=True, text=True, timeout=600, env={**os.environ, **env})
     assert pr.returncode == 0, pr.stderr[-800:]
     out = json.loads(pr.stdout.strip().splitlines()[-1])
     if not out.get("gpu"):
@@ -601,6 +613,7 @@ def t_gpu():
             else:   # surfaces: the GPU takes each level from its 8 cells as the CPU does (no 8-bit filter weights)
                 assert v["mean"] < 0.3 and v["over2"] < 2e-3 and v["over24"] < 1e-4, v
             assert abs(v["gpu_alpha"] - v["cpu_alpha"]) < 3e-3, v
+            assert v["strips_same"], v
             n += 1
     half = out["cubes"][0]["views"][4]
     assert half["shape"] == [36, 36, 36], half

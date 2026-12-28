@@ -10,6 +10,7 @@
 // accumulate across partitions and the moments are formed once, in psPointEvalFinalize, from the deterministically sorted
 // records, so results do not depend on partition or thread order. Containment is EXACT and tie-consistent (ps_exact_inside.h).
 
+#include "../grid_copies.h"
 #include "../output_staging.h"
 #include "../env_knobs.h"
 #include "../thread_count.h"
@@ -1616,7 +1617,7 @@ void psPointEvalWriteOutputs(User_options const &userOptions)
         }
         if ( not f.is_open() )
             throwError( "Cannot open the point-evaluation output file '", name, "'." );
-        lamina_write( f, data, size_t( bytes ) );
+        gridCopies::write( f, path, std::ios::binary, [&]() { lamina_write( f, data, size_t( bytes ) ); } );
         if ( not f )
             throwError( "Failed writing the point-evaluation output file '", name, "'." );
         MESSAGE::Message m( userOptions.verboseLevel );

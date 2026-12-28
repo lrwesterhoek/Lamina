@@ -77,6 +77,9 @@ public:
     // dtfelib.Estimator.__call__: every field at the n points 'pts' (n x dim coordinates), velocities scaled
     // (peculiar), the per-stream rows too
     PointFields evaluate(const std::vector<double>& pts);
+    // ... in two halves: the request handed over, its answer read (one at a time; the caller is free while the server works)
+    void ask(const std::vector<double>& pts);
+    PointFields answer();
     int dim = 3;
     bool phase_space = true;
     double scale_factor = 1.0;                 // the snapshot's a (Header/Time) for evaluate(); 1 without one
@@ -90,6 +93,7 @@ private:
     Child proc_;
     std::string workdir_;
     int log_fd_ = -1;
+    uint64_t asked_ = 0;                       // the points of the request whose answer is still to be read
     bool closed_ = true;
 };
 

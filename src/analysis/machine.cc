@@ -2,9 +2,14 @@
 #include "machine.h"
 
 #include "../posix_compat.h"
+#ifdef __APPLE__
+#include <sys/sysctl.h>
+#endif
 
 #include <algorithm>
 #include <chrono>
+#include <cmath>
+#include <condition_variable>
 #include <cstdio>
 #include <cstdlib>
 #include <filesystem>
@@ -127,6 +132,10 @@ std::vector<std::string> path_parts(const std::string& p) {
 std::mutex& g_cache_mutex = *new std::mutex;
 double g_cache_time = -1e9;
 Processes& g_cache = *new Processes;
+double g_polled = 0;                        // how old a reading may be for everyone, while someone reads them regularly
+int64_t g_forgotten = 0;                    // how often forget_processes was called
+bool g_reading = false;                     // a thread is at it, without the lock
+std::condition_variable& g_read = *new std::condition_variable;
 
 double monotonic_s() {
     return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();
@@ -376,31 +385,58 @@ std::pair<std::string, std::string> tool_command(const std::string& args) {
     return {};
 }
 
-Processes dtfe_processes(double max_age, std::optional<int64_t> me) {
-    std::lock_guard<std::mutex> lock(g_cache_mutex);
-    const double now = monotonic_s();
-    if (now - g_cache_time > max_age) {
-        // every set: PS-DTFE, DTFE-double, PS-DTFE-2d-double (Linux truncates the name to 15 characters)
-        const auto r = runlog::capture({"pgrep", "-l", "^((PS-)?DTFE(-.*)?|lamina|Gadget-?4)$"}, 5.0);
-        std::vector<std::pair<int64_t, std::string>> names;
-        for (const auto& ln : runlog::py_splitlines(text_of(r))) {
-            if (ln.find(' ') == std::string::npos) continue;
-            const auto parts = split_max(ln, 1);
-            if (parts.size() != 2) continue;
-            const auto pid = runlog::py_int_text(parts[0]);
-            if (!pid) continue;
-            names.emplace_back(*pid, parts[1]);
-        }
-        g_cache = classify(names, me ? *me : int64_t(::getpid()));
-        g_cache_time = now;
+static Processes read_processes(int64_t me) {
+    // every set: PS-DTFE, DTFE-double, PS-DTFE-2d-double (Linux truncates the name to 15 characters)
+    const auto r = runlog::capture({"pgrep", "-l", "^((PS-)?DTFE(-.*)?|lamina|Gadget-?4)$"}, 5.0);
+    std::vector<std::pair<int64_t, std::string>> names;
+    for (const auto& ln : runlog::py_splitlines(text_of(r))) {
+        if (ln.find(' ') == std::string::npos) continue;
+        const auto parts = split_max(ln, 1);
+        if (parts.size() != 2) continue;
+        const auto pid = runlog::py_int_text(parts[0]);
+        if (!pid) continue;
+        names.emplace_back(*pid, parts[1]);
     }
-    return g_cache;
+    return classify(names, me);
+}
+
+Processes dtfe_processes(double max_age, std::optional<int64_t> me) {
+    std::unique_lock<std::mutex> lock(g_cache_mutex);
+    if (max_age > 0) max_age = std::max(max_age, g_polled);
+    for (;;) {
+        if (monotonic_s() - g_cache_time <= max_age) return g_cache;
+        if (!g_reading) break;
+        // (one reading at a time; one that began before this question answers it, but for who wants them as they are now)
+        const double before = g_cache_time;
+        g_read.wait(lock, [] { return !g_reading; });
+        if (max_age > 0 && g_cache_time != before) return g_cache;
+    }
+    g_reading = true;
+    const int64_t forgotten = g_forgotten;
+    const double now = monotonic_s();
+    lock.unlock();
+    Processes found;
+    try {
+        found = read_processes(me ? *me : int64_t(::getpid()));
+    } catch (const std::exception&) {            // (as when the programs cannot be asked)
+    }
+    lock.lock();
+    g_reading = false;
+    if (forgotten == g_forgotten) g_cache = found, g_cache_time = now;
+    g_read.notify_all();
+    return found;
 }
 
 void forget_processes() {
     std::lock_guard<std::mutex> lock(g_cache_mutex);
     g_cache_time = -1e9;
     g_cache = {};
+    g_forgotten++;
+}
+
+void processes_polled(double seconds) {
+    std::lock_guard<std::mutex> lock(g_cache_mutex);
+    g_polled = seconds;
 }
 
 RunArgs parse_run_args(const std::string& args_in) {
@@ -591,34 +627,13 @@ Memory memory_status() {
     if (const double free = memory_now::available(); free >= 0) out.free_gb = free / gb::kMemory;
 #ifdef __APPLE__
     {
-        const auto r = runlog::capture({"sysctl", "-n", "vm.swapusage"}, 5.0);
-        const std::string sw = text_of(r);
-        // 'total = ([\d.]+)([MG])\s+used = ([\d.]+)([MG])'
-        auto number_unit = [&](size_t& i, double& v, char& unit) {
-            size_t e = i;
-            while (e < sw.size() && (is_digit(sw[e]) || sw[e] == '.')) e++;
-            if (e == i || e >= sw.size() || (sw[e] != 'M' && sw[e] != 'G')) return false;
-            const auto f = runlog::py_float(json::value(sw.substr(i, e - i)));
-            if (!f) return false;
-            v = *f;
-            unit = sw[e];
-            i = e + 1;
-            return true;
-        };
-        for (size_t k = sw.find("total = "); k != std::string::npos; k = sw.find("total = ", k + 1)) {
-            size_t i = k + 8;
-            double tot, used;
-            char ut, uu;
-            if (!number_unit(i, tot, ut)) continue;
-            size_t j = i;
-            while (j < sw.size() && py_space(sw[j])) j++;
-            if (j == i || sw.compare(j, 7, "used = ") != 0) continue;
-            j += 7;
-            if (!number_unit(j, used, uu)) continue;
-            auto scale = [](char u) { return u == 'M' ? 1.0 / 1024 : 1.0; };
-            out.swap_total_gb = tot * scale(ut);
-            out.swap_used_gb = used * scale(uu);
-            break;
+        // (as 'sysctl vm.swapusage' prints it, in MB with two decimals; no program started)
+        struct xsw_usage swap {};
+        size_t size = sizeof swap;
+        if (::sysctlbyname("vm.swapusage", &swap, &size, nullptr, 0) == 0) {
+            const auto gigabytes = [](uint64_t bytes) { return std::round(double(bytes) / 1048576. * 100.) / 100. / 1024.; };
+            out.swap_total_gb = gigabytes(swap.xsu_total);
+            out.swap_used_gb = gigabytes(swap.xsu_used);
         }
     }
 #else

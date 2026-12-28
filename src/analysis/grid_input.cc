@@ -8,7 +8,10 @@
 #include <filesystem>
 #include <fstream>
 #include <functional>
+#include <map>
 #include <memory>
+#include <mutex>
+#include <optional>
 #include <sstream>
 #include <stdexcept>
 #include "../posix_compat.h"
@@ -285,20 +288,42 @@ constexpr int64_t kSample = 997;
 double density_scale(const OutputInput& in, double sum, int64_t cnt) {
     return scale_of_mean(cnt ? sum / double(cnt) : 1.0, in.rho_bar);
 }
+// ... taken as the planes are read (each once, by any thread)
+struct Samples {
+    int64_t plane;
+    std::vector<double> v;
+    Samples(int64_t planes, uint64_t per) : plane(int64_t(per)), v(size_t((planes * int64_t(per) + kSample - 1) / kSample)) {}
+    bool any(int64_t pl) const { return (pl * plane + kSample - 1) / kSample * kSample < (pl + 1) * plane; }
+    void take(int64_t pl, const std::vector<double>& buf) {
+        const int64_t lo = pl * plane, hi = lo + plane;
+        for (int64_t next = (lo + kSample - 1) / kSample; next * kSample < hi; next++) v[size_t(next)] = buf[size_t(next * kSample - lo)];
+    }
+    double scale(const OutputInput& in) const {
+        double sum = 0.0;
+        for (const double x : v) sum += x;
+        return density_scale(in, sum, int64_t(v.size()));
+    }
+};
 double density_scale(const OutputInput& in, const PlaneFile& f, uint64_t plane) {
-    const int64_t total = in.n * int64_t(plane);
-    std::vector<double> sample(size_t((total + kSample - 1) / kSample));
+    Samples s(in.n, plane);
     each(in.n, [&](int64_t pl) {
         thread_local std::vector<double> buf;
-        const int64_t lo = pl * int64_t(plane), hi = lo + int64_t(plane);
-        int64_t next = (lo + kSample - 1) / kSample;
-        if (next * kSample >= hi) return;
-        f.read(pl, buf);
-        for (; next * kSample < hi; next++) sample[size_t(next)] = buf[size_t(next * kSample - lo)];
+        if (s.any(pl)) f.read(pl, buf), s.take(pl, buf);
     });
-    double sum = 0.0;
-    for (const double x : sample) sum += x;
-    return density_scale(in, sum, int64_t(sample.size()));
+    return s.scale(in);
+}
+// ... of the grids read here: a slab of one of them needs no pass over the whole file for it
+std::mutex g_scales_lock;
+std::map<std::string, std::pair<std::vector<int64_t>, double>> g_scales;      // by file, with its stamp
+double keep_scale(const OutputInput& in, double scale) {
+    std::lock_guard<std::mutex> l(g_scales_lock);
+    g_scales[in.density_path] = {in.stamp, scale};
+    return scale;
+}
+std::optional<double> kept_scale(const OutputInput& in) {
+    std::lock_guard<std::mutex> l(g_scales_lock);
+    const auto it = g_scales.find(in.density_path);
+    return it != g_scales.end() && it->second.first == in.stamp ? std::optional(it->second.second) : std::nullopt;
 }
 
 }  // namespace
@@ -563,8 +588,17 @@ OutputInput find_output(const std::string& path_in, const InputOverrides& ov) {
     return in;
 }
 
-Grid<float> read_density(const OutputInput& in, int k) {
+Grid<float> read_density(const OutputInput& in, int k, bool copies) {
     if (k < 1 || in.n % k) fail("the grid (" + std::to_string(in.n) + " cells) does not divide into blocks of " + std::to_string(k));
+    for (int f = k; copies && f > 1 && k % f == 0 && in.kind == "grids" && in.dim == 3; f /= 2)      // the smallest copy that does
+        for (const auto& [suffix, path] : coarse_files(in.root, int(in.n / f)))
+            if (coarse_mode(suffix) == "mean" && fs::path(in.root + "." + suffix) == fs::path(in.density_path)) {
+                OutputInput c = in;
+                c.density_path = path, c.n = c.frame.n = in.n / f, c.frame.cell_mpc *= f;
+                Grid<float> g = read_density(c, k / f);
+                keep_scale(in, *kept_scale(c));
+                return g;
+            }
     const int dim = in.dim;
     const int64_t m = in.n / k;
     const Cell dims{m, m, dim == 3 ? m : 1};
@@ -587,7 +621,7 @@ Grid<float> read_density(const OutputInput& in, int k) {
         double sum = 0.0;
         int64_t cnt = 0;
         for (int64_t i = 0; i < g.size(); i += kSample, cnt++) sum += double(g.v[size_t(i)]);
-        const double by = density_scale(in, sum, cnt);
+        const double by = keep_scale(in, density_scale(in, sum, cnt));
         if (by != 1.0) {                             // float32 / float32(rho_bar), as numpy's raw / rho_bar
             const float fby = float(by);
 #pragma omp parallel for schedule(static)
@@ -595,16 +629,25 @@ Grid<float> read_density(const OutputInput& in, int k) {
         }
         return g;
     }
-    const double scale = density_scale(in, f, plane);
-    const float fscale = float(scale);
-    return reduce_blocks(dim, in.n, dim == 3 ? in.n : 1, in.n, k, Reduce::mean,
-                         [&](int64_t pl, std::vector<double>& out) {
-                             f.read(pl, out);
-                             if (scale != 1.0)     // float32 / float32(rho_bar), as numpy's raw / rho_bar
-                                 for (auto& x : out) x = double(float(x) / fscale);
-                         },
-                         [&](int64_t pl, int64_t r, int64_t c) { return dim == 3 ? Cell{pl, r, c} : Cell{pl, c, 0}; },
-                         dims);
+    // one pass over the file: rarely its values are to be divided by something, and it is read again
+    Samples samples(in.n, plane);
+    auto reduced = [&](double scale) {
+        const float fscale = float(scale);
+        return reduce_blocks(dim, in.n, dim == 3 ? in.n : 1, in.n, k, Reduce::mean,
+                             [&](int64_t pl, std::vector<double>& out) {
+                                 f.read(pl, out);
+                                 samples.take(pl, out);
+                                 if (scale != 1.0)     // float32 / float32(rho_bar), as numpy's raw / rho_bar
+                                     for (auto& x : out) x = double(float(x) / fscale);
+                             },
+                             [&](int64_t pl, int64_t r, int64_t c) { return dim == 3 ? Cell{pl, r, c} : Cell{pl, c, 0}; },
+                             dims);
+    };
+    Grid<float> g = reduced(1.0);
+    const double scale = keep_scale(in, samples.scale(in));
+    if (scale == 1.0) return g;
+    g.release();
+    return reduced(scale);
 }
 
 DensityPlanes::DensityPlanes(const OutputInput& in) : path_(in.density_path), bytes_(in.bytes), n_(in.n), rho_bar_(in.rho_bar) {
@@ -665,7 +708,8 @@ std::vector<float> read_density_slab(const OutputInput& in, int64_t i0, int64_t 
     if (in.kind != "grids" || in.dim != 3 || i1 <= i0) fail(in.root + ": a slab needs a 3D grid set");
     const size_t plane = size_t(in.n * in.n);
     PlaneFile f(in.density_path, in.bytes, plane);
-    const double scale = density_scale(in, f, plane) * double(i1 - i0);
+    const std::optional<double> kept = kept_scale(in);
+    const double scale = (kept ? *kept : density_scale(in, f, plane)) * double(i1 - i0);
     std::vector<double> sum(plane, 0.0), buf;
     for (int64_t i = i0; i < i1; i++) {
         f.read(((i % in.n) + in.n) % in.n, buf);

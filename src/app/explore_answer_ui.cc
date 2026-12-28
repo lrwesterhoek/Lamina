@@ -86,8 +86,9 @@ AnswerStrip::AnswerStrip(QWidget* parent) : QWidget(parent) {
     say("");
 }
 
-void AnswerStrip::set_void(const QString& html) {
+void AnswerStrip::set_void(const QString& html, bool chosen) {
     void_->setText(html);
+    go_->setVisible(chosen), close_up_->setVisible(chosen);
     arrange();
 }
 

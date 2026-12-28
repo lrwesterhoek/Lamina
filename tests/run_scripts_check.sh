@@ -168,7 +168,7 @@ echo ""
 echo "(F) no macOS-only command sits on the critical path (so Linux/CI can run this driver)."
 # Test the INVOCATION, not the mention: lamina run resolves its time wrapper once (it probes '/usr/bin/time -l' and
 # '-v' on purpose) and runs the binary through it; time(1) never sits directly in front of the binary
-check_rc "$(has01 src/analysis/tool_run.cc 'run_piped\(joined\(TIME_WRAP, cmd\)')" \
+check_rc "$(has01 src/analysis/tool_run.cc 'run_piped\(joined\(TIME_WRAP, joined\(cmd, copies\)\)')" \
       "the binary is invoked through the resolved-once TIME_WRAP (tool_run.cc; the pair chosen by LAMINA_PRECISION)"
 check_rc "$(grep -lE "sed .*-i +''" scripts/*.sh >/dev/null && echo 1 || echo 0)" \
       "no script uses the BSD-only \"sed -i ''\" (GNU sed reads the '' as the script, not as the suffix)"
@@ -1362,8 +1362,13 @@ cat > "${MREPO}/DTFE" <<'FEOF'
 #!/usr/bin/env bash
 # stand-in binary. FAKE_MODE: ok, fail, hang (until killed), report, write ('.part.<pid>' renamed into place, then
 # '<out>.badGridPoints0' rewritten in place). FAKE_ENV=1 prints the LAMINA_GPU and LAMINA_RUN_MODE it got; every run prints 'run mode'.
-# The disk preflight's question ('--list-outputs'): a stand-in lists nothing, so the drivers keep their estimate.
-case " $* " in *" --list-outputs "*) exit 0 ;; esac
+# The disk preflight's question ('--list-outputs'): a stand-in lists nothing, so the drivers keep their estimate. FAKE_COPIES=1: it
+# lists a grid, so it is one that makes the copies too; FAKE_COPIES=0: it does not know their options.
+case " $* " in *" --list-outputs "*)
+    if [ "${FAKE_COPIES:-}" = 0 ]; then case " $* " in *copies*) echo "unrecognised option '--coarse-copies'"; exit 1 ;; esac; fi
+    [ -z "${FAKE_COPIES:-}" ] || { echo "OUTPUT-PLAN 4 .a_den 1 1 sure"; echo "OUTPUT-PLAN-TOTAL 4 1"; }
+    exit 0 ;;
+esac
 echo "RUNNING: $0 $*"
 printf '\t run mode               : performance (the stand-in)\n'
 printf 'fake attempt %s \033[1mcoloured\033[0m\n' "${FAKE_TAG:-}"
@@ -1376,6 +1381,8 @@ case "${FAKE_MODE:-ok}" in
     write)  sleep 1
             [ -f "$2.badGridPoints0" ] && echo new > "$2.badGridPoints0"
             for s in a_den a_vel; do echo new > "$2.$s.part.$$" && mv -f "$2.$s.part.$$" "$2.$s"; done
+            # FAKE_CUBE=N: the density as long as one of N^3 cells, a file that is all hole
+            [ -z "${FAKE_CUBE:-}" ] || dd if=/dev/zero of="$2.a_den" bs=1 count=1 seek=$((FAKE_CUBE * FAKE_CUBE * FAKE_CUBE * 4 - 1)) 2>/dev/null
             echo "total wall time : 1 s"; exit 0 ;;
     fail)   echo "~~~ ERROR ~~~ a fake failure"; exit 1 ;;
     hang)   echo $$ > "${FAKE_PID}"; exec sleep 60 ;;
@@ -1417,6 +1424,7 @@ for pair in "run_dtfe.sh output" "run_ps_dtfe.sh ps_output"; do
     check_rc "$(has01 "${TMP}/m_${pfx}_fail.log" "Error processing snapshot 099 \(its log: .*${pfx}\.runlog\.failed\)")" "... and the driver names it"
     # a stop as the launcher's Stop does it: SIGTERM to the driver (the trap waits for the binary), then the binary
     mhang "${scr}" "${TMP}/m_${pfx}_stop.log" third
+    for _ in $(seq 100); do [ -f "${L}.partial" ] && break; sleep 0.1; done     # (its log writer starts after it)
     check_rc "$([ -f "${L}.partial" ] && cmp -s "${L}" "${TMP}/m_${pfx}_first.runlog" && echo 0 || echo 1)" \
           "... while a re-run goes its log is ${pfx}.runlog.partial; the .runlog stays as it was"
     kill -TERM "${mpid}" 2>/dev/null || true
@@ -2082,6 +2090,19 @@ mkdir -p "${VDATA}/SIM/snapdir_099"
 cat > "${MREPO}/lamina" <<'LEOF'
 #!/usr/bin/env bash
 echo "fake lamina: $*"
+# FAKE_LAMINA_BESIDE: a folder where the void search and the fast-read copies say that they have begun; the copies wait for the search
+# and FAKE_LAMINA_HANG names those that go on until they are stopped
+if [ -n "${FAKE_LAMINA_BESIDE:-}" ]; then
+    case "$1" in
+        voids)  echo "${LAMINA_BESIDE:-0}" > "${FAKE_LAMINA_BESIDE}/beside"; echo $$ > "${FAKE_LAMINA_BESIDE}/voids"
+                case "${FAKE_LAMINA_HANG:-}" in *voids*) exec sleep 60 ;; esac ;;
+        bricks) echo $$ > "${FAKE_LAMINA_BESIDE}/bricks"
+                case "${FAKE_LAMINA_HANG:-}" in *bricks*) exec sleep 60 ;; esac
+                for _ in $(seq 100); do [ -s "${FAKE_LAMINA_BESIDE}/voids" ] && break; sleep 0.1; done
+                sleep 0.3
+                [ -s "${FAKE_LAMINA_BESIDE}/voids" ] && echo "fake lamina: copied beside the search" ;;
+    esac
+fi
 exit "${FAKE_LAMINA_RC:-0}"
 LEOF
 chmod +x "${MREPO}/lamina"
@@ -2160,6 +2181,46 @@ for pair in "run_dtfe.sh output" "run_ps_dtfe.sh ps_output"; do
     rc=$(VGRID=512 vdrive "${scr}" "${lg}_bricks_fail.log" FAKE_MODE=write SPACE_CHECK=0 FAKE_LAMINA_RC=1)
     check_rc "$([ "${rc}" = "0" ] && [ "$(has01 "${lg}_bricks_fail.log" "WARNING: the fast-read copies were not written")" = 0 ] && echo 0 || echo 1)" \
           "... ./lamina failing: a WARNING line, and the run still exits 0 (exit ${rc})"
+    # the copies are made by the program itself where it knows the options (its plan is asked with them); the steps after it stay (FORCE=1: with a plan, these runs are recorded)
+    copies="--fast-read-copies main --keep-free-gb 100"; [ "${pfx}" = "ps_output" ] && copies="--coarse-copies 512 256 ${copies}"
+    rc=$(VGRID=512 vdrive "${scr}" "${lg}_copies.log" FAKE_MODE=write FORCE=1 SPACE_CHECK=0 FAKE_COPIES=1)
+    check_rc "$([ "${rc}" = "0" ] && [ "$(has01s "${lg}_copies.log" "^RUNNING: .* ${copies}\$")" = 0 ] \
+             && [ "$(has01s "${lg}_copies.log" "^fake lamina: bricks ${nroot} ")" = 0 ] && echo 0 || echo 1)" \
+          "... a 512^3 run makes the copies with its grids: '${copies}' (exit ${rc})"
+    [ "${pfx}" = "ps_output" ] && copies="--coarse-copies 512 256 --fast-read-copies all --keep-free-gb 100" || copies="--fast-read-copies all --keep-free-gb 100"
+    rc=$(VGRID=512 vdrive "${scr}" "${lg}_copies_all.log" FAKE_MODE=write FORCE=1 SPACE_CHECK=0 FAKE_COPIES=1 BRICK_GRIDS=all)
+    check_rc "$([ "${rc}" = "0" ] && [ "$(has01s "${lg}_copies_all.log" "^RUNNING: .* ${copies}\$")" = 0 ] && echo 0 || echo 1)" "... BRICK_GRIDS=all: '--fast-read-copies all' (exit ${rc})"
+    rc=$(VGRID=512 vdrive "${scr}" "${lg}_copies_none.log" FAKE_MODE=write FORCE=1 SPACE_CHECK=0 FAKE_COPIES=1 BRICK_GRIDS=0 COARSE_GRIDS=0)
+    rc2=$(vdrive "${scr}" "${lg}_copies_small.log" FAKE_MODE=write FORCE=1 FAKE_COPIES=1)
+    check_rc "$([ "${rc} ${rc2}" = "0 0" ] && [ "$(lacks "${lg}_copies_none.log" '^RUNNING: .*copies')" = 0 ] && [ "$(lacks "${lg}_copies_small.log" '^RUNNING: .*copies')" = 0 ] && echo 0 || echo 1)" \
+          "... none with BRICK_GRIDS=0 and COARSE_GRIDS=0, nor for a 16^3 run (exit ${rc}, ${rc2})"
+    rc=$(VGRID=512 vdrive "${scr}" "${lg}_copies_old.log" FAKE_MODE=write FORCE=1 SPACE_CHECK=0 FAKE_COPIES=0)
+    check_rc "$([ "${rc}" = "0" ] && [ "$(lacks "${lg}_copies_old.log" '^RUNNING: .*copies')" = 0 ] && [ "$(has01s "${lg}_copies_old.log" "^fake lamina: bricks ${nroot} ")" = 0 ] && echo 0 || echo 1)" \
+          "... a program that does not know the options runs without them, and './lamina bricks' makes the copies (exit ${rc})"
+    rm -f "${root}.manifest.json"
+    # the void search goes beside the copies, and its lines come after theirs; a stop of the driver alone stops both
+    mkdir -p "${TMP}/beside_${pfx}"
+    rc=$(VGRID=512 vdrive "${scr}" "${lg}_beside.log" FAKE_MODE=write FAKE_CUBE=512 SPACE_CHECK=0 LAMINA_FREE_DISK_GB=1000 FAKE_LAMINA_BESIDE="${TMP}/beside_${pfx}")
+    check_rc "$([ "${rc}" = "0" ] && [ "$(sed -nE 's/^ *fake lamina: (bricks|voids|copied) .*/\1/p' "${lg}_beside.log" | tr '\n' ' ')" = "bricks copied voids " ] \
+             && [ "$(cat "${TMP}/beside_${pfx}/beside")" = 1 ] && echo 0 || echo 1)" \
+          "... the void search goes beside the copies, its lines after theirs, its time not kept (exit ${rc})"
+    for hang in "voids bricks" "voids"; do
+        rm -f "${TMP}/beside_${pfx}"/*
+        env LAMINA_DATA_ROOT="${VDATA}" FAKE_MODE=write SPACE_CHECK=0 FAKE_LAMINA_BESIDE="${TMP}/beside_${pfx}" FAKE_LAMINA_HANG="${hang}" \
+            "${MREPO}/scripts/${scr}" -s SIM -g 512 99 >"${lg}_beside_stop.log" 2>&1 &
+        vpid=$!
+        for _ in $(seq 100); do
+            [ -s "${TMP}/beside_${pfx}/voids" ] && { [ "${hang}" = "voids bricks" ] && [ -s "${TMP}/beside_${pfx}/bricks" ] || grep -aq 'Void catalogue of' "${lg}_beside_stop.log"; } && break
+            sleep 0.1
+        done
+        t0=$SECONDS
+        kill -TERM "${vpid}" 2>/dev/null || true
+        rc=0; wait "${vpid}" 2>/dev/null || rc=$?
+        left=0; for f in voids bricks; do kill -0 "$(cat "${TMP}/beside_${pfx}/${f}")" 2>/dev/null && left=1; done
+        posix_check_rc "the test stops the bash driver with a POSIX signal; on Windows the driver is 'lamina run', stopped through its stop event" "$([ "${rc}" = "143" ] && [ "${left}" = 0 ] && [ $((SECONDS - t0)) -lt 20 ] && [ "$(lacks "${lg}_beside_stop.log" 'WARNING')" = 0 ] && echo 0 || echo 1)" \
+              "... a stop of the driver while ${hang/ / and } go on stops them, and it ends by its signal without a warning (exit ${rc}, left ${left})"
+    done
+    rm -rf "${TMP}/beside_${pfx}"
     rc=$(vdrive "${scr}" "${lg}_fail.log" FAKE_MODE=fail)
     check_rc "$([ "${rc}" = "1" ] && [ "$(lacks "${lg}_fail.log" 'lamina')" = 0 ] && echo 0 || echo 1)" \
           "... a failed run: not asked (exit ${rc})"

@@ -380,6 +380,24 @@ def t_point_zoom():
             f"(mass mean, dispersion +{spread:.1f} km/s at most), slab 3, 16×8 rectangle")
 
 
+def t_point_coarse():
+    """A large zoom with a coarse picture first: that one's pixels are the whole zoom's at places spread over it, which is the
+    same as without, in requests of whole rows and whole columns; a wide slab in parts of a row too."""
+    build()
+    kw = dict(res=420, sub=2, a0=[8.0, 24.0], a1=[8.0, 22.0], fields=[["density", ""], ["velocity", "x"], ["caustic", ""], ["dispersion", ""]])
+    wide = {**kw, "thickness": 9, "sub": 1, "res": 300}
+    plain, both, slab, slab_both = server(zoom_req("ps_output", **kw), zoom_req("ps_output", **kw, coarse=True),
+                                          zoom_req("ps_output", **wide), zoom_req("ps_output", **wide, coarse=True))
+    for one, two in ((plain, both), (slab, slab_both)):
+        assert "error" not in one and "error" not in two and "coarse" not in one, (one.get("error"), two.get("error"))
+        assert one["planes"] == two["planes"] and one["progress"][-1] == two["progress"][-1], two["progress"]
+        whole, first = plane(two, 0), plane({"planes": two["coarse"]}, 0)
+        rows, cols = [[(2 * i + 1) * n // (2 * m) for i in range(m)] for n, m in zip(whole.shape, first.shape)]
+        assert 32 <= len(rows) <= 128 and len(two["progress"]) > 2, (first.shape, two["progress"])
+        for k in range(4):
+            np.testing.assert_array_equal(plane({"planes": two["coarse"]}, k), plane(two, k)[np.ix_(rows, cols)])
+
+
 def t_point_slab_face():
     """A slab across the face of a periodic box: the one-cell zooms on both sides of the face averaged, points in the box."""
     a = [16.0, 24.0]
@@ -503,6 +521,10 @@ def t_qt_answer():
     assert not o["answer"] and not o["streams"] and o["streams_visible"], o
     high = [x["void_chosen"]["canvas_height"] for x in (asked, done, closed, other)]
     assert high[0] == high[2] > high[1] == high[3], high
+    # pressed while the list of outputs is read again (the same output comes as a new object): built and answered
+    fresh()
+    listed = app(at, click, {"refresh": True, "no_wait": True}, {"press": "answer_button", "no_wait": True}, {"wait_server": True, "dump": True}, env=small)[-1]
+    assert listed["server"]["phase"] == "running" and listed["server"]["answer"] == a["answer"], listed["server"]
     # another slice meanwhile: the click is not answered; a region for point values is evaluated
     fresh()
     bad = TMP / "a file"
@@ -643,6 +665,52 @@ exec "{REPO}/{name}" "$@"
     for x in others:
         assert x["server"]["phase"] == "stopped" and x["server"]["answer"] and not x["server"]["streams"], x["server"]
     words.say("a tessellation that did not load", says(at_once=others[0], again=others[1]))
+
+
+def t_qt_first_look():
+    """A large zoom of point values: a coarse look first, marked so, then the same plane as 'lamina explore server'; a click meanwhile
+    lists the streams as one without a zoom; another rectangle dragged meanwhile is the one evaluated."""
+    build()
+    sl = {"set": {"field": "density", "axis": 2, "index": 12, "zoom_kind_point": True, "zoom_res": 512}}
+    drag, click = {"drag": [6.0, 5.0, 14.0, 13.0]}, {"click": [10, 9], "dump": True}
+    d = app(sl, {**drag, "dump": True}, every=True)
+    look, z = next(x["look"] for x in d if "look" in x), d[-1]
+    assert "coarse preview" in look["title"] and look["coarse"] == 128 and look["readout"].strip() == "", look
+    s, m = z["zoom"]["shown"], z["map"]
+    assert "coarse" not in z["title"] and (s["n0"], s["n1"]) == (512, 512), (z["title"], s)
+    me = server(zoom_req("ps_output", a0=s["a0"], a1=s["a1"], res=512, sub=2, fields=[["density", ""]]))[0]
+    np.testing.assert_array_equal(np.array([np.nan if v is None else v for v in m["plane"]], float).reshape(m["w"], m["h"]), plane(me, 0))
+    alone = app(sl, click)[-1]["server"]
+    both = app(sl, {**drag, "no_wait": True}, click)[-1]
+    assert both["server"]["streams"] == alone["streams"] != [] and both["map"]["plane"] == m["plane"], both["server"]
+    # (dragged on the whole slice still, or on the first one's coarse look where that is up by then; 1024 points a side: the first is not done yet)
+    last = app(sl, {"set": {"zoom_res": 1024}}, {**drag, "no_wait": True}, {"sleep": 300, "no_wait": True}, {"drag": [2.0, 2.0, 14.0, 14.0], "dump": True})[-1]
+    steps, at = last["line"]["steps"], last["zoom"]["steps"][0]["at"]
+    places = {"points ×2.0": np.array([2, 2, 14, 14]) / 24, "points ×32.0": (np.array([6, 5, 6, 5]) + np.array([2, 2, 14, 14]) / 128 * 8) / 24}
+    assert len(steps) == 2 and steps[1] in places and np.allclose(at, places[steps[1]], rtol=0, atol=1e-9), (last["line"], last["zoom"])
+    assert not last["zoom"]["state"].startswith("⚠"), last["zoom"]
+    # Cancel: neither that one nor the one dragged over it
+    none = app(sl, drag, {"set": {"zoom_res": 3000}}, {"drag": [100.0, 100.0, 400.0, 400.0], "no_wait": True}, {"sleep": 1000, "no_wait": True},
+               {"drag": [200.0, 100.0, 400.0, 300.0], "no_wait": True}, {"press": "zoom_cancel"}, {"sleep": 3000, "no_wait": True}, {"dump": True})[-1]
+    assert none["line"]["steps"] == ["Whole slice", "points ×3.0"] and none["line"]["run"] is None, none["line"]
+
+
+def t_qt_ahead():
+    """A tessellation that lies ready in files is loaded unseen once Point values is chosen on the open Zoom page, and answers the first
+    click as one loaded for it; another output, or a run that starts, lets it go. One that is to be made is not made ahead."""
+    fresh()
+    at = {"set": {"field": "density", "axis": 2, "index": 12}}
+    heads, click = ({"subtab": "Zoom"}, {"set": {"zoom_kind_point": True}}, {"sleep": 5000, "dump": True}), {"click": [10, 9], "dump": True}
+    env = {"LAMINA_SERVER_PARTITION": "2"}
+    not_yet, made = app(at, *heads, click, env=env)
+    assert not not_yet["server"]["ahead"] and not_yet["server"]["phase"] == "stopped" and made["server"]["streams"], not_yet["server"]
+    plain = app(at, {"subtab": "Zoom"}, {"dump": True}, env=env)[-1]["server"]
+    d = app(at, *heads, click, {"press": "server_button", "dump": True}, {"set": {"zoom_kind_view": True}}, {"set": {"zoom_kind_point": True}},
+            {"sleep": 5000, "dump": True}, {"memory": "job:grids", "dump": True}, env=env)
+    ready, asked, gone, again, run = [x["server"] for x in d]
+    assert ready["ahead"] and (ready["phase"], ready["state"], ready["button"]) == ("stopped", plain["state"], plain["button"]), (ready, plain)
+    assert asked["phase"] == "running" and not asked["ahead"] and asked["streams"] == made["server"]["streams"], asked
+    assert not gone["ahead"] and again["ahead"] and not run["ahead"], (gone, again, run)
 
 
 def t_qt_killed():
@@ -1094,6 +1162,7 @@ check("the fields at points bit for bit, the click readout's numbers as ServerMi
 words.check("the tessellation's line, a build's progress, why a load failed, a click", t_texts)
 words.check("the Qt tab: one window before a tessellation is built", t_qt_window)
 check("point zoom: Python's plane, 2×2 per pixel (34), slab (33), square pixels (31)", t_point_zoom)
+check("point zoom: a coarse picture first, of the same pixels", t_point_coarse)
 check("point zoom: a slab across the face of a periodic box", t_point_slab_face)
 words.check("the Qt tab: Point values load the tessellation, the same plane, a click's streams, Unload", t_qt, windows=None)
 words.check("the Qt tab: the Tessellation group opens where it must be built first; the zoom's rows", t_qt_group, windows=None)
@@ -1102,6 +1171,8 @@ words.check("the Qt tab: a click or a region that needs a tessellation: the butt
             windows=None)
 check("the Qt tab: a click in a void: the void and the streams", t_qt_void)
 words.check("the Qt tab: one tessellation in memory at a time, none after a failed load", t_qt_swap, windows=None)
+check("the Qt tab: a large zoom of point values shows a coarse look first; a click and another rectangle meanwhile", t_qt_first_look)
+check("the Qt tab: a tessellation that lies ready is loaded ahead of the first click", t_qt_ahead)
 words.check("the Qt tab: a zoom after the tessellation's program was ended from outside says so", t_qt_killed, windows=None)
 words.check("the Qt tab: Cancel while the tessellation builds says cancelled, not failed", t_qt_cancel, windows=None)
 check("the Qt tab: the zoom asked for last is the one that runs: after a load, under the question before a long one", t_qt_last_asked)

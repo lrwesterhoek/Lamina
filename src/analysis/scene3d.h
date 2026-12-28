@@ -65,7 +65,9 @@ public:
     // (3 each, -1..1), one colour; cut at the window's faces. 'glass': seen at its rim
     void surface(const std::vector<double>& x, const std::vector<float>& normal, const std::vector<uint32_t>& tri, Rgba colour,
                  bool glass = false);
-    void sphere(const V3& centre, double r, Rgba colour);                 // glass
+    void surface(const std::vector<double>& x, const std::vector<float>& normal, const std::vector<uint32_t>& tri,
+                 const std::vector<Rgba>& colours, bool glass = false);       // ... a colour for each corner
+    void sphere(const V3& centre, double r, Rgba colour, bool glass = true);
     void line(const V3& a, const V3& b, Rgba at_a, Rgba at_b, double pixels);   // 'pixels': its radius
     void ball(const V3& centre, double r, Rgba colour);                   // colour[3]: the glow
     Scene done(int quick_triangles = 250000);
@@ -74,11 +76,14 @@ public:
 private:
     template <class F>
     void images(const double lo[3], const double hi[3], const F& fn) const;   // fn(shift) for each image near the window
+    template <class C>
+    void add(const std::vector<double>& x, const std::vector<float>& normal, const std::vector<uint32_t>& tri, const C& colour_of, bool glass);
     V3 lo_, hi_, size_;
     Periodic box_;
+    bool blended_ = false;                       // a surface whose colour changes along it
 };
-// at most about 'most' triangles: corners within a cell of a grid joined
-Mesh fewer(const Mesh& m, int64_t most);
+// at most about 'most' triangles: corners within a cell of a grid joined; 'blended': also those of other colours
+Mesh fewer(const Mesh& m, int64_t most, bool blended = false);
 
 // values at the centres of a window's cells, C order; 'periodic': the window is the whole box, its faces joined
 struct Values {
@@ -92,7 +97,9 @@ struct Values {
 void smooth(Values& f, double sigma);            // a Gaussian of 'sigma' Mpc
 // its surface at 'level': a corner in each cell between eight centres that it passes (surface nets), the normals along the
 // values' slope
-void level_surface(const Values& f, double level, std::vector<double>& x, std::vector<float>& normal, std::vector<uint32_t>& tri);
+// ('alone': on the caller's thread, one of several at once)
+void level_surface(const Values& f, double level, std::vector<double>& x, std::vector<float>& normal, std::vector<uint32_t>& tri,
+                   bool alone = false);
 
 // ---- drawing one
 struct Volume {                                  // what raymarch_cpu takes; q null: no volume

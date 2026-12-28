@@ -403,12 +403,16 @@ std::vector<Mark> void_marks(const std::vector<Vec3>& c, const std::vector<doubl
     return out;
 }
 
+const std::vector<double>& sphere_radii(const VoidCatalogue& c, bool largest) { return largest ? c.r_largest : c.r_v; }
+
+std::string sphere_name(const VoidCatalogue& c, bool largest) { return !largest ? "R_v" : c.early ? "R_ell" : "δ = −0.8 radius"; }
+
 std::vector<int64_t> void_rows(const VoidCatalogue& c, const std::string& radius, double lo, double hi) {
-    const bool ell = radius == "_r_ell";
-    const auto& keep = ell ? c.shown_ell : c.shown;
-    const auto& r = ell ? c.drawn.r : radius == "_r_eff" ? c.r_eff : c.r_v;
+    const bool ell = radius == "_r_ell", largest = radius == "largest";
+    const auto& keep = ell ? c.shown_ell : largest ? c.shown_largest : c.shown;
+    const auto& r = ell ? c.drawn.r : radius == "_r_eff" ? c.r_eff : sphere_radii(c, largest);
     std::vector<int64_t> out;
-    for (size_t i = 0; i < c.size(); i++) {
+    for (size_t i = 0; i < keep.size(); i++) {
         bool k = keep[i];
         if (lo > 0) k = k && r[i] >= lo;
         if (hi > 0) k = k && r[i] <= hi;
@@ -424,9 +428,10 @@ VoidSet void_set(const VoidCatalogue& c, const std::vector<int64_t>& rows, const
     v.shape = shape;
     v.periodic = c.periodic;
     v.cell = c.cell;
+    const auto& r = sphere_radii(c, shape == "largest");
     for (int64_t k : rows) {
         v.centres.push_back(c.centres[size_t(k)]);
-        v.r_v.push_back(c.r_v[size_t(k)]);
+        v.r_v.push_back(r[size_t(k)]);
         const Mat3& M = c.drawn.M[size_t(k)];
         v.M.push_back(M);
         Vec3 reach{};
@@ -602,6 +607,8 @@ std::string void_info(const VoidCatalogue& c, int64_t k, bool short_text) {
             if (kv.value().is_array() && i < kv.value().as_array().size()) v = num_or_nan(kv.value().as_array()[i]);
             if (!std::isnan(v)) radii += " · " + mpc(v) + " (" + (d == "delta08" ? "δ = −0.8" : d) + ")";
         }
+    if (const json::array* raw = arr(c.raw, "raw08_mpc"); raw && i < raw->size())      // (the circles of the presets)
+        if (const double v = num_or_nan((*raw)[i]); !std::isnan(v)) radii += " · " + mpc(v) + " (δ = −0.8, unsmoothed density)";
     const std::string ell = ellipsoid_text(c, k);
     return "<b>void " + std::to_string(k) + "</b> · centre (" + centre + ") Mpc · " + depth + "<br>" + radii + "<br>" +
            (ell.empty() ? "no ellipsoid: only its centre is marked" : "ellipsoid a, b, c = " + ell) +
@@ -614,14 +621,20 @@ std::string depth_text(double delta) {
     return std::string("δ_min ") + (delta < 0 ? "−" : "") + b;
 }
 
-std::string void_line(const VoidCatalogue& c, int64_t k, bool ellipsoids, bool dashed) {
-    const size_t i = size_t(k);
-    auto radius = [](const char* name, double v) { return std::string(" · ") + name + " " + (std::isnan(v) ? "none" : f2(v) + " Mpc"); };
+std::string void_line(const VoidCatalogue& c, int64_t k, const std::vector<std::pair<std::string, double>>& radii) {
     std::string t = "<b>void " + std::to_string(k) + "</b>";
-    if (ellipsoids) t += radius("R_ell", c.drawn.r[i]);
-    if (!ellipsoids || dashed) t += radius("R_v", c.r_v[i]);
-    if (!ellipsoids && dashed) t += radius("R_eff", c.r_eff[i]);
-    return std::isnan(c.delta[i]) ? t : t + " · " + depth_text(c.delta[i]);
+    for (const auto& [name, r] : radii) t += " · " + name + " " + (std::isnan(r) ? "none" : f2(r) + " Mpc");
+    return std::isnan(c.delta[size_t(k)]) ? t : t + " · " + depth_text(c.delta[size_t(k)]);
+}
+
+std::string void_line(const VoidCatalogue& c, int64_t k, const std::string& shape, bool dashed) {
+    const size_t i = size_t(k);
+    const bool ellipsoids = shape == "ellipsoid", largest = shape == "largest";
+    std::vector<std::pair<std::string, double>> radii;
+    if (ellipsoids) radii.emplace_back("R_ell", c.drawn.r[i]);
+    if (!ellipsoids || dashed) radii.emplace_back(sphere_name(c, largest), sphere_radii(c, largest)[i]);
+    if (!ellipsoids && dashed) radii.emplace_back("R_eff", c.r_eff[i]);
+    return void_line(c, k, radii);
 }
 
 std::string voids_applicable(const OutputSet* o) {

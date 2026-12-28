@@ -243,7 +243,9 @@ def t_scratch():
     job = grids(scratch_dir=str(folder))
     checks = pages(job, LAMINA_RAM_GB="64")[0]
     assert said(FITS, checks) and not said(SCRATCH, checks), checks
-    checks = pages(job, LAMINA_RAM_GB="64", LAMINA_FREE_DISK_GB="20")[0]
+    # (one sweep of the box has no grids to put there, partitions have)
+    assert not said(SCRATCH, pages(job, LAMINA_RAM_GB="64", LAMINA_FREE_DISK_GB="20")[0])
+    checks = pages(job, LAMINA_RAM_GB="64", LAMINA_FREE_DISK_GB="20", LAMINA_PS_SWEEP="0")[0]
     short = said(SCRATCH, checks)
     assert short and short[1] == 20 and 4 * 4 * 1.07 < short[0] < 60, checks                # (density and velocity, 1024³ floats)
     assert not said(FITS, checks) and not said(MEMORY, checks) and not any("Ready to run" in c for c in checks), checks

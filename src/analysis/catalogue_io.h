@@ -3,11 +3,11 @@
 // Layout of '<output root>.voids[_s<sigma>].h5':
 //   /               attributes: format, the source grid and its (size, mtime_ns) stamp, the frame (dim, n, cell_mpc,
 //                   box_mpc, lo_mpc, periodic, coarsen), density_mean, every setting the catalogue depends on and whether
-//                   the extrema were looked for (extrema_searched)
+//                   the extrema were looked for (extrema_searched); of a --sparse one also window_rule and distinct_rule
 //   /voids/         one row per minimum: the Python catalogue's keys (coords, eigenvalues, eigenvectors, axis_ratios,
 //                   bbks_params, delta_values, deep, well_resolved, semi_axes, orientations, fit_ellipticity,
 //                   fit_prolateness, positions_mpc, r_v_cells, r_v_delta08_cells, r_v_ridge_cells) plus edge,
-//                   r_eff_mpc, distinct, and the raw-density radii (raw08_*, raw08rc_*)
+//                   r_eff_mpc, distinct (--sparse: r_half_cells), and the raw-density radii (raw08_*, raw08rc_*)
 //   /extrema/<field>_<kind>/   coords, values (and radius_cells where the kind has one)
 #pragma once
 #include <cstdint>

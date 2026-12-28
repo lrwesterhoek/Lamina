@@ -4,11 +4,8 @@
 // -- a depth: only voids with delta_min at or below it) and give the map its outlines, the centres' marks and the shown
 // field's own extrema (the catalogue's), and the void under a click.
 #pragma once
+#include <QApplication>
 #include <QObject>
-#include <QProcessEnvironment>
-#include <QStringList>
-
-class QProcess;
 
 #include <array>
 #include <functional>
@@ -17,11 +14,13 @@ class QProcess;
 #include <optional>
 #include <set>
 #include <string>
+#include <thread>
 
 #include <boost/json.hpp>
 
 #include "../analysis/explore_voids.h"
 #include "explore_canvas.h"
+#include "overlay_search.h"
 
 class QCheckBox;
 class QComboBox;
@@ -29,7 +28,6 @@ class QDoubleSpinBox;
 class QFormLayout;
 class QLabel;
 class QLayout;
-class QProcess;
 class QPushButton;
 class QTimer;
 class QWidget;
@@ -50,6 +48,7 @@ struct SliceGeom {
     std::string field, family;       // the map's field and its derivatives' family ('mean', 'stream' or '')
     double smooth_mpc = 0;
     bool smooth3d = false, compared = false;
+    std::optional<std::array<std::array<double, 2>, 2>> seen;      // the part on screen (Mpc, lowest and highest), where it is known
 };
 
 // explore.heavy_ok: a heavy action (a void or critical-point search) started beside a DTFE run can push the run into
@@ -61,22 +60,13 @@ bool heavy_ok(QWidget* owner, const std::string& title, std::optional<double> ne
 // dialog, so a test run beside a real DTFE run never waits on a dialog nobody sees. Unset in the app
 extern std::function<bool(const std::string&, const std::string&)> heavy_ok_test_answer;
 
-// a search's memory before it starts: beside a DTFE run heavy_ok; else asks when need_gb is more than is free now. Not
-// asked where 'kept' says the result is on disk already. '' to go on, else why the search is not started
-std::string memory_refused(QWidget* owner, const std::string& title, std::optional<double> need_gb,
-                           const std::function<bool()>& kept,
-                           const std::function<bool(const std::string&, const std::string&)>& confirm);
-// whether the search 'lamina args' finds its result on disk (its --status)
-bool search_kept(const std::string& lamina, const QStringList& args, const QProcessEnvironment& env);
-// what the screen says of a search that did not start, or failed: the last line of its stderr without 'lamina <command>: '
-std::string not_started(const QProcess& p);
-std::string search_error(const std::string& command, const std::string& err, int code);
-std::string last_line(std::string s);
-
-// work ahead (a search the user has not asked for yet): only with no DTFE run going and need_gb fitting the free
-// memory with 4 GB to spare; nice_child starts a process on a lower priority (Unix)
-bool ahead_room(std::optional<double> need_gb);
-void nice_child(QProcess* p);
+// a search of whole_s seconds ahead of the tick, begun since_s ago, that is asked for now: whether one started again at
+// the normal priority ends sooner
+bool ahead_lags(double whole_s, double since_s);
+// the answers of the searches kept by the overlays' panels, over their limit: the one used longest ago goes first
+constexpr double kKeptSearchBytes = 256e6;
+// what a row under Overlays says of one, for a preset: that one has no tick beside it ("...: tick again to start")
+std::string preset_words(std::string row);
 
 class VoidsPanel : public QObject {
 public:
@@ -96,10 +86,17 @@ public:
     std::string hover_text(double x, double y) const;          // the void under image (x, y), short, or ''
     double sigma_now() const { return sigma_now_; }            // the committed smoothing (0: production)
     bool searching() const;                                    // (not a search ahead)
-    // the shown output's catalogue found ahead while the voids are not ticked (true: started); ahead_done follows it
-    bool ahead();
+    std::string search_text() const;                           // ... how far one is ('': none)
+    // the catalogue likely asked for next, found ahead: not ticked, the shown output's; ticked, that of 'next' (the
+    // output the next step of the Redshift menu shows, null: none). True: one is searched for; ahead_done follows it
+    bool ahead(std::shared_ptr<const explore::OutputSet> next);
     std::function<void()> ahead_done;
-    bool running() const { return proc_ != nullptr; }          // a search, asked for or ahead
+    bool running() const { return search_ != nullptr; }        // a search, asked for or ahead
+    // the search running stops where nobody waits for it; 'memory': it is short, not tried again for a minute
+    void stop_ahead(bool memory = false);
+    std::function<void()> asked;                               // a search the person waits for starts
+    std::function<bool()> map_coming;                          // the output's map is drawn before its voids are searched for
+    int64_t let_go();                                          // memory is short: the catalogues not shown (bytes)
     // a heavy job starts (explore_voids.stop_void_search: a catalogue search costs ~80 B per cell): the search stops and
     // the grid panels' queue is forgotten; the map's own search stopped is said under the rows (the next tick or output
     // change asks again)
@@ -125,15 +122,23 @@ public:
     // the 3D view (explore_3d_ui): the catalogue the rows draw (null: off, not found yet), its key, its rows in the
     // Sizes range, how they are drawn, the inspected row
     std::shared_ptr<const explore::VoidCatalogue> shown_catalogue() const;
-    void want(bool on);                                        // a 3D preset needs the catalogue, ticked or not
+    // the catalogue is needed, ticked or not: by a 3D preset, or by a map's, which draws the void it is about itself
+    enum Needs { solid = 1, map = 2 };
+    void want(bool on, Needs by = solid);
+    void try_again();                          // a search stopped, refused or failed before is made again
+    bool needed(Needs by) const;                               // ticked, or needed by that one
     std::string shown_key() const;
     std::string state_text() const;                            // why no void is drawn ('' where some are)
     std::vector<int64_t> shown_rows() const;
-    bool ellipsoids() const;                                   // (else spheres of R_v)
+    void hide(bool on) { hidden_ = on; }                       // the map draws none, and a click there chooses none
+    std::string drawn_as() const;                              // 'ellipsoid', 'sphere' or 'largest' (void_set)
+    bool ellipsoids() const { return drawn_as() == "ellipsoid"; }
+    bool largest() const { return drawn_as() == "largest"; }
     bool dashed() const;                                       // R_v dashed beside the ellipsoids, R_eff beside R_v
     void restore_old(const boost::json::object& d);            // settings saved with the tick for the dashed radius
     std::optional<int64_t> picked_row() const;
     void pick_row(int64_t row);                                // inspect this row (as a click on its outline)
+    void unpick();
     std::string info(int64_t row, bool short_text) const;      // void_info of the shown catalogue's row
     // a figure grid panel's voids (explore_voids._panel_voids): its own output's catalogue at the committed smoothing,
     // the rows in the Sizes range, the shape chosen; a catalogue not found yet is asked for (queued: one search at a
@@ -145,22 +150,23 @@ private:
     struct Entry {
         std::shared_ptr<explore::VoidCatalogue> cat;
         std::string error;
+        double bytes = 0;
+        int64_t used = 0;                                      // when it was shown last (uses_)
     };
     std::string key_of(const explore::OutputSet& o, double sigma) const;
     const Entry* entry() const;                                // the shown output's, at the committed smoothing
     std::optional<int64_t> pick(double x, double y) const;     // the row under image (x, y): outlines, then marks
     void request();                                            // the shown output's catalogue
-    void try_again();
-    void unpick();
     // output o's catalogue; 'queued' (a grid panel's): waits for the search running instead of stopping it, and asks
     // nothing (the map's own search asked for this smoothing)
     void request_for(std::shared_ptr<const explore::OutputSet> o, bool queued);
     void next();                                               // the next catalogue a grid panel waits for
-    QStringList search_args(const explore::OutputSet& o) const;
-    QProcessEnvironment search_env(const explore::OutputSet& o) const;
-    void start_search(std::shared_ptr<const explore::OutputSet> o, const std::string& key, bool queued, double cells);
-    void done(int code);
+    double cells_of(const explore::OutputSet& o, double sigma) const;     // a smoothing (0: production) in cells of its grid
+    void start_search(std::shared_ptr<const explore::OutputSet> o, const std::string& key, bool queued, double sigma,
+                      bool agreed = false);
+    void ended(const std::shared_ptr<OverlaySearch>& s);
     void stop();
+    void keep(const std::string& key, Entry e);
     std::string why_not() const;                               // why this map can have no voids ('' when it can)
     void show_rows();                                          // the options' rows: shown, enabled
     void show_picked();
@@ -170,6 +176,7 @@ private:
     void count_note();
     void sigma_commit();
     std::vector<int64_t> rows(const explore::VoidCatalogue& c) const;
+    const std::vector<bool>& sample(const explore::VoidCatalogue& c) const;    // the voids that shape draws, of every size
 
     QWidget* owner_;
     std::string lamina_, cache_dir_;
@@ -185,17 +192,30 @@ private:
     QFormLayout* form_;
 
     std::shared_ptr<explore::OutputSet> out_;
-    bool compared_ = false, wanted_ = false;
-    bool on() const;                                           // ticked, or wanted by a 3D preset
+    bool compared_ = false, hidden_ = false;
+    int wanted_ = 0;                           // (Needs)
+    bool on() const;                                           // ticked, or wanted by a preset
     double sigma_now_ = 0, sigma_back_ = 0;                    // the committed smoothing (0: production)
+    int sigma_way_ = 0;                                        // the way it was last stepped (0: typed)
     std::string refused_;
+    bool asking_ = false;                                      // whether a long search may start: nothing ahead meanwhile
     std::map<std::string, Entry> cache_;
-    std::set<std::string> ahead_failed_;                       // keys whose search ahead failed: not tried ahead again
-    QProcess* proc_ = nullptr;
-    std::string proc_key_;
-    std::shared_ptr<const explore::OutputSet> proc_out_;
-    bool proc_queued_ = false;                                 // the search running is a grid panel's
-    bool ahead_ = false;                                       // the search running is one ahead (ahead())
+    int64_t uses_ = 0;
+    std::map<std::string, double> ahead_not_;                  // keys not tried ahead (again) before this time: one that
+                                                               // failed never, one that had no room a while later
+    std::set<std::string> no_room_;                            // let go of for others (keep) while this map is shown: not
+                                                               // found ahead again
+    std::shared_ptr<OverlaySearch> search_;                    // the search going
+    std::shared_ptr<Entry> found_;                             // what it finds
+    std::string search_key_;
+    std::shared_ptr<const explore::OutputSet> search_out_;
+    bool search_queued_ = false;                               // it is a grid panel's
+    double search_sigma_ = 0;                                  // its smoothing (0: production)
+    double last_asked_ = -1e9;                                 // when one was last asked for (a box held down asks for many)
+    OverlaySearcher* searcher_ = nullptr;
+    bool map_first_ = false;                                   // the output's map is on its way: the search follows it
+    QTimer* map_wait_ = nullptr;
+    bool ahead_ = false;                                       // it is one ahead that nobody waits for
     std::vector<std::shared_ptr<const explore::OutputSet>> queue_;      // grid panels' outputs waiting, in order
     double t0_ = 0;
     std::optional<times::Expected> est_;

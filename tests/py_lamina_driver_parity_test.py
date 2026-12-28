@@ -271,11 +271,81 @@ def t_up_to_date():
     assert ran(go("8", FORCE="1")) and superseded() == 4, "FORCE=1"
 
 
+FAKE_LAMINA = """#!{python}
+# './lamina' of 't_copies_left': says how each step was called; 'meanfield' writes a grid
+import os, sys
+root = sys.argv[2]
+with open(os.path.dirname(root) + "/steps", "a") as f:
+    print(sys.argv[1], os.environ.get("LAMINA_BESIDE", "-"), file=f)
+if sys.argv[1] == "meanfield":
+    with open(root + ".a_velDivMean", "wb") as f:
+        f.truncate(4 * 512 ** 3)
+"""
+
+
+def t_copies_left():
+    """The steps after a run that made the copies of its grids with them (their records in files of their own, or in the manifest by now): the
+    void search counts as one beside other work only while copies are being made, and the kept time names the copies that are."""
+    need_binaries()
+    if sys.platform == "win32":
+        raise Skip("the stand-in for ./lamina is a script")
+    n, top = 512, TMP / "copies left"
+    repo = top / "repo"
+    repo.mkdir(parents=True)
+    (repo / "lamina").write_text(FAKE_LAMINA.format(python=sys.executable))
+    (repo / "lamina").chmod(0o755)
+    rows = {"a_den": 1, "a_vel": 3}
+
+    def after(estimator, name, own, manifest, meanfield="1", free="1000"):
+        """The steps with LAMINA_BESIDE as each had it, and the kept time's name. The grids and their copies are files without contents."""
+        root = top / name / "output"
+        root.parent.mkdir()
+        stamp = {}
+        for sfx, ncomp in rows.items():
+            for path, bytes_ in ((Path(f"{root}.{sfx}"), 4 * ncomp * n ** 3), (root.parent / "bricks" / f"output.{sfx}", 4 * ncomp * n ** 3),
+                                 (root.parent / "coarse256" / f"output.{sfx}", 4 * ncomp * 256 ** 3)):
+                path.parent.mkdir(exist_ok=True)
+                with open(path, "wb") as f:
+                    f.truncate(bytes_)
+            st = os.stat(f"{root}.{sfx}")
+            stamp[sfx] = {"size": st.st_size, "mtime_ns": st.st_mtime_ns}
+        coarse = {"prefix": "output", "level": 256, "n": n, "itemsize": 4, "files": {
+            "a_den": {**stamp["a_den"], "mode": "mean"}, "a_vel": {**stamp["a_vel"], "mode": "mass-vel", "deps": {"a_den": stamp["a_den"]}}}}
+        bricks = {"format": "lamina-bricks-1", "prefix": "output", "n": n, "brick": 32, "files": {
+            sfx: {**stamp[sfx], "ncomp": c, "itemsize": 4, "bytes": 4 * c * n ** 3} for sfx, c in rows.items()}}
+        if own:
+            (root.parent / "coarse256" / "output.coarse.json").write_text(json.dumps(coarse))
+            (root.parent / "bricks" / "output.bricks.json").write_text(json.dumps(bricks))
+        if manifest:
+            Path(f"{root}.manifest.json").write_text(json.dumps({"coarse": {"256": coarse}, "bricks": bricks}))
+        p = subprocess.run([str(LAMINA), "run", "after", estimator, str(root)], capture_output=True, text=True, timeout=120, env=driver_env(
+            {"LAMINA_REPO": str(repo), "LAMINA_CACHE_DIR": str(root.parent), "LAMINA_FREE_DISK_GB": free, "GRID_SIZE": str(n), "MEAN_FIELD_GRIDS": meanfield,
+             "FIELDS": "density_a velocity_a divergence_a"}))
+        assert p.returncode == 0, p.stdout + p.stderr
+        steps = dict(line.split() for line in (root.parent / "steps").read_text().splitlines())
+        times = [json.loads(line) for line in (root.parent / "run-times.jsonl").read_text().splitlines()]
+        assert steps.keys() - {"meanfield", "coarse"} == {"bricks", "voids"} and len(times) == 1 and times[0]["kind"] == "after grids", (steps, times)
+        return steps["voids"], times[0]["like"]
+
+    try:
+        for want, *args in ((("1", "ps: mean-field grids, their coarse copies, voids"), "ps", "with", True, False),
+                            (("1", "ps: mean-field grids, their coarse copies, voids"), "ps", "with, entered", False, True),
+                            (("-", "ps: voids"), "ps", "no more grids", True, False, "0"), (("-", "ps: voids"), "ps", "no more grids, entered", False, True, "0"),
+                            (("1", "ps: mean-field grids, coarse copies, fast-read copies, voids"), "ps", "without", False, False),
+                            (("1", "ps: mean-field grids, coarse copies, voids"), "ps", "without, a full disk", False, False, "1", "50"),
+                            (("-", "dtfe: voids"), "dtfe", "standard, with", True, False), (("1", "dtfe: fast-read copies, voids"), "dtfe", "standard, without", False, False)):
+            got = after(*args)
+            assert got == want, (args, got, want)
+    finally:
+        shutil.rmtree(top)
+
+
 check("run_dtfe.sh for real == the recorded drivers' run (driver lines, files, catalogue, manifest, supersede)", t_dtfe)
 check("run_ps_dtfe.sh for real == the recorded drivers' run (driver lines, files, catalogue, manifest, supersede)", t_ps)
 check("run_ps_pipeline.sh for real == the recorded drivers' run (driver lines, files, plane, point values)", t_pipeline)
 check("a snapshot whose manifest records the same run is up to date; inputs, outputs, options, FORCE=1 rerun it",
       t_up_to_date)
+check("the steps after a run that made its copies itself: the void search's time and the steps' name go by the copies still to make", t_copies_left)
 note = GOLDEN.save()
 if note:
     print(f"  ({note})")

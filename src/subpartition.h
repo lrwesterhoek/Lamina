@@ -48,6 +48,8 @@
 #include "miscellaneous.h"
 #include "message.h"
 #include "run_mode.h"
+#include "thread_count.h"
+#include <atomic>
 #include <limits>
 #ifdef OPEN_MP
     #include <omp.h>
@@ -205,23 +207,31 @@ inline bool psPeriodicSeam(Real const lagLo, Real const lagHi, Real const L, Rea
     return true;
 }
 
-// How many of the -L copies of the originals above 'from' (on axis d) are NOT exact shifts, Lagrangian or
-// Eulerian (the Lagrangian ones are exact by psPeriodicSeam's construction; the Eulerian position is the
+// How many of the -L[d] copies of the originals above 'from[d]' are NOT exact shifts, Lagrangian or
+// Eulerian, on each axis with 'on[d]' (the Lagrangian ones are exact by psPeriodicSeam's construction; the Eulerian position is the
 // unwrapped pos = lagPos + displacement, exact when it is no coarser -- for a snapshot box [0, L), when pos
 // >= L/2). An inexact Eulerian copy leaves a sliver of rounding width between the deposits of the two frames
 // at the seam: reported, not fixed.
-inline size_t psCountInexactCopies(std::vector<Particle_data> const &p, int const d, double const from, Real const L)
+inline void psCountInexactCopies(std::vector<Particle_data> const &p, bool const on[], double const from[], Real const L[],
+                                 int const threads, size_t (&n)[NO_DIM])
 {
-    size_t n = 0;
-    double const Ld = double(L);
-    for (Particle_data const &q : p)
+    std::atomic<size_t> all[NO_DIM];
+    for (int d=0; d<NO_DIM; ++d) all[d] = 0;
+    parallelRanges( p.size(), threads, [&](size_t const i0, size_t const i1)
     {
-        if ( double(q.lagPos[d]) < from ) continue;
-        Real const lc = q.lagPos[d] - L;
-        PosReal const ec = q.pos[d] - PosReal(L);
-        if ( double(lc) != double(q.lagPos[d]) - Ld or double(ec) != double(q.pos[d]) - Ld ) ++n;
-    }
-    return n;
+        size_t mine[NO_DIM] = {};
+        for (size_t i = i0; i < i1; ++i)
+            for (int d=0; d<NO_DIM; ++d)
+            {
+                Particle_data const &q = p[i];
+                if ( not on[d] or double(q.lagPos[d]) < from[d] ) continue;
+                Real const lc = q.lagPos[d] - L[d];
+                PosReal const ec = q.pos[d] - PosReal(L[d]);
+                if ( double(lc) != double(q.lagPos[d]) - double(L[d]) or double(ec) != double(q.pos[d]) - double(L[d]) ) ++mine[d];
+            }
+        for (int d=0; d<NO_DIM; ++d) all[d] += mine[d];
+    } );
+    for (int d=0; d<NO_DIM; ++d) n[d] = all[d];
 }
 #endif
 
@@ -754,14 +764,11 @@ void copySubgridResultsToMain(Quantities const &subgridResults,
 
 
 
-// Returns the mean mass density in the full simulation box, used as the reference for per-vertex density.
-Real averageDensity(std::vector<Particle_data> &p,
+// Returns the mean mass density in the full simulation box, used as the reference for per-vertex density, from the
+// particles' mass in all (ParticleFacts).
+Real averageDensity(double const totalMass,
                     User_options const &userOptions)
 {
-    double totalMass = 0.;
-    for (vectorIterator it=p.begin(); it!=p.end(); ++it)
-        totalMass += it->weight();
-
     Real averageDen = totalMass / userOptions.boxCoordinates.volume();
     MESSAGE::Message message( userOptions.verboseLevel );
     message << "Average density in the box: " << averageDen << "\n" << MESSAGE::Flush;

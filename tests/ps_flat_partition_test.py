@@ -4,7 +4,7 @@ flat_delaunay.h, mesh_deposit.h), against CGAL's tessellation cut tetrahedron by
 (LAMINA_FLAT_PARTITION=0 LAMINA_MESH_DEPOSIT=0): two ways that share no geometry.
 
   F1  folded sheets, a jittered lattice moved by crossed waves: every field, the streams' own gradients and the mean flow's, the
-      stream counts and the caustic classes
+      stream counts and the caustic classes; the same in one sweep of the box (elsewhere here LAMINA_PS_SWEEP=0: ps_grid_sweep_test.py has the sweep's own tests)
   F2  the same split in 2 x 2 x 2 partitions, and with 1 and 3 threads: the bytes do not depend on the threads
   F3  dense clumps far smaller than a cell
   F4  a perfect lattice, unmoved and moved by whole cells: tetrahedra whose faces lie on the grid's planes
@@ -39,6 +39,7 @@ import _ps_moments_ref
 ROOT = Path(__file__).resolve().parent.parent
 TMP = Path(os.environ.get("LAMINA_TEST_TMP", "/tmp/dtfe-tests")) / "ps_flat_partition"
 os.environ["LAMINA_VERBOSE"] = "3"
+os.environ["LAMINA_PS_SWEEP"] = "0"
 os.environ["LAMINA_PARTICLE_STORE_KEEP_GB"] = "0"       # (on a disk with less than 20 GB free too)
 BIN = ROOT / "PS-DTFE"
 OLD = {"LAMINA_FLAT_PARTITION": "0", "LAMINA_MESH_DEPOSIT": "0"}
@@ -168,6 +169,12 @@ def main():
     close(f"F1 folded sheets (up to {streams.max():.0f} streams)", "f0", "f1", 1e-4, 1e-5)
     d = grid_of("f1", "a_den")
     check("F1 the mass adds up", abs(d.mean() / grid_of("f0", "a_den").mean() - 1) < 1e-7, f"mean density {d.mean():.8f}")
+
+    os.environ["LAMINA_PS_SWEEP"] = "1"
+    log = run(folds, "w1", 48, flat=False)
+    os.environ["LAMINA_PS_SWEEP"] = "0"
+    check("F1 in one sweep of the box", "the exact averages in one sweep of the box" in log)
+    close("F1 ... the same grids", "f0", "w1", 1e-4, 1e-5)
 
     run(folds, "g1", 48, more=["--ps-no-stream-average"])
     check("F1 the same bytes of the other grids without the streams' own gradients",

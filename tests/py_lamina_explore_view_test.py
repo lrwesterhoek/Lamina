@@ -14,12 +14,12 @@ import numpy as np
 
 from _harness import REPO, Skip, check, setup, summary
 
-TMP = Path(setup("lamina_explore_view_", paths=("python", "tests/reference/gui", "tests"), mpl_agg=True))
+TMP = Path(setup("lamina_explore_view_", paths=("python", "python/plot", "tests/reference/gui", "tests"), mpl_agg=True))
 LAMINA = Path(os.environ.get("LAMINA_BIN") or REPO / "lamina")
 
 import grids as G  # noqa: E402
 
-CMAPS = ["viridis", "magma", "inferno", "cividis", "plasma", "RdBu_r", "coolwarm", "gray", "tab10"]
+CMAPS = ["viridis", "magma", "inferno", "cividis", "plasma", "RdBu_r", "coolwarm", "gray", "gray_r", "tab10"]
 
 
 def enc(v):
@@ -73,6 +73,16 @@ def random_values(rng, n):
     if rng.random() < 0.05:
         v[:] = math.nan
     return v
+
+
+def t_streams_colours():
+    """Lamina's own colour map: six flat bands over 0 to 12, the same colours in the plot script."""
+    import plot_explore_figure as F
+    t = np.asarray(view([{"op": "lut", "cmap": "streams"}])[0]).reshape(-1, 3)
+    want = [[int(c[i:i + 2], 16) for i in (1, 3, 5)] for c in F.STREAMS]
+    band = ((np.arange(256) + 0.5) / 256 * 6).astype(int)
+    assert len(want) == 6 and (t == np.asarray(want)[band]).all()
+    return "one flat colour for 1, 3, 5, 7, 9 and 11 or more streams"
 
 
 def t_colour():
@@ -316,6 +326,7 @@ def t_ticks():
 def main():
     if not LAMINA.is_file():
         raise Skip("./lamina is not built (make lamina)")
+    check("the colour map of the number of streams is the plot script's", t_streams_colours, required=True)
     check("colour tables, log scales, ranges and colours of 600 random maps (NaN, infinities, zeros, symmetric, fixed "
           "ranges) == grids.colorize / value_range", t_colour, required=True)
     check("log maps: cells <= 0 and NaN grey, out of the colour range", t_nodata, required=True)

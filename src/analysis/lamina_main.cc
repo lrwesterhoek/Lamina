@@ -15,11 +15,13 @@
 #include <omp.h>
 
 #include "../allocator_cache.h"
+#include "../env_knobs.h"
 #include "../machine_limits.h"
 #include "batch_job.h"
 #include "catalogue_io.h"
 #include "extrema.h"
 #include "grid_input.h"
+#include "h5util.h"
 #include "numpy_ops.h"
 #include "spectral.h"
 #include "cli.h"
@@ -45,7 +47,7 @@ int run_voids(int argc, char** argv) {
     double smooth_mpc = 0, smooth_cells = 0, box_mpc = 0, memory_gb = 0;
     int coarsen = 0, footprint = 0, threads = 0, dim = 0;
     std::vector<double> region;
-    bool json = false, force = false, python = false, no_raw = false, no_extrema = false, periodic = false, open = false;
+    bool json = false, force = false, python = false, sparse = false, no_raw = false, no_extrema = false, periodic = false, open = false;
     bool status = false;
     std::string gate, smoothing;
     po::options_description opts("lamina voids <output> [options]\n\n"
@@ -57,7 +59,7 @@ int run_voids(int argc, char** argv) {
     opts.add_options()
         ("help,h", "this help")
         ("smooth-mpc", po::value(&smooth_mpc), "the smoothing length in Mpc (default: 10 cells of a 512^3 grid of the box)")
-        ("smooth-cells", po::value(&smooth_cells), "the smoothing length in cells instead (the footprint stays 11)")
+        ("smooth-cells", po::value(&smooth_cells), "the smoothing length in cells instead (the footprint stays 11; with --sparse the window follows the smoothing)")
         ("footprint", po::value(&footprint), "the minima finder's box in cells, odd (default: about 1.1 smoothing lengths)")
         ("coarsen", po::value(&coarsen), "first average blocks of this many cells a side (default: what fits in memory)")
         ("memory-gb", po::value(&memory_gb), "the memory the build may use (default: 60% of the RAM)")
@@ -75,6 +77,9 @@ int run_voids(int argc, char** argv) {
         ("python", po::bool_switch(&python), "the rules of the old Python pipeline (rebuilds its catalogues)")
         ("gate", po::value(&gate), "none (default): voids of any size; ellipsoid: none with a semi-axis over 10 smoothing "
                                    "lengths or half the box")
+        ("sparse", po::bool_switch(&sparse), "for halos and other sparse samples: a deeper void takes only those inside "
+                                             "the radius of half its depth; a minimum is the least within half a "
+                                             "smoothing length (file tag _sparse)")
         ("smoothing", po::value(&smoothing), "a periodic grid's smoothing: real (default) or fourier (the same kernel; file tag "
                                              "_fourier)")
         ("no-raw", po::bool_switch(&no_raw), "skip the raw-density delta08 radii (the slowest part)")
@@ -129,6 +134,7 @@ int run_voids(int argc, char** argv) {
         o.coarsen = coarsen;
         o.footprint = footprint;
         o.python = python;
+        o.sparse = sparse;
         o.no_raw = no_raw;
         o.no_extrema = no_extrema;
         o.force = force;
@@ -320,6 +326,15 @@ std::string usage() {
     }
     return s + "\n'lamina <command> --help' lists a command's options; 'lamina --version' names the build.";
 }
+
+// (HDF5 falls over a file it could not close, a full disk, as the program ends)
+int leave(int rc) {
+    if (!h5::Id::file_lost()) return rc;
+    std::cout.flush();
+    std::cerr.flush();
+    std::fflush(nullptr);
+    std::_Exit(rc);
+}
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -329,7 +344,8 @@ int main(int argc, char** argv) {
     // OpenMP's default is the CPUs this process may run on, which misses a container's CPU quota: take the smaller
     // (on this thread, which runs the tools' parallel loops; OMP_NUM_THREADS, when set, is kept)
     if (!std::getenv("OMP_NUM_THREADS")) {
-        const int n = lamina::usable_threads();
+        int n = lamina::usable_threads();
+        if (Env::flag("LAMINA_BACKGROUND")) n = std::min(n, lamina::kBackgroundThreads);
         if (n < omp_get_max_threads()) omp_set_num_threads(n);
     }
     if (argc < 2) {
@@ -347,7 +363,7 @@ int main(int argc, char** argv) {
     }
     for (const auto& g : command_groups())
         for (const auto& c : g.commands)
-            if (cmd == c.name) return c.run(argc - 1, argv + 1);
+            if (cmd == c.name) return leave(c.run(argc - 1, argv + 1));
     std::cerr << "lamina: there is no command '" << cmd << "'; 'lamina --help' lists them" << std::endl;
     return 2;
 }

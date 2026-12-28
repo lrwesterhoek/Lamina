@@ -394,7 +394,7 @@ int run_phi_voids(int argc, char** argv) {
         t.attr("format", kFormat);
         t.attr("output", in.root);
         t.attr("catalogue", cr.file);
-        t.attr("rules", o.python ? "python" : "default");
+        t.attr("rules", rules_name(o));
         t.attr("redshift", in.redshift);
         t.attr("method", in.method);
         t.attr("prefix", in.prefix);

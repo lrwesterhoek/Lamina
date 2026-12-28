@@ -6,6 +6,7 @@
 #include "../posix_compat.h"
 #include <deque>
 #include <set>
+#include <thread>
 
 #include <QLabel>
 #include <QPlainTextEdit>
@@ -69,9 +70,27 @@ void JobTabs::MemCheckDelete::operator()(MemCheck* m) const { delete m; }
 bool JobTabs::checking() const { return mcheck_ != nullptr; }
 
 void JobTabs::check_memory() {
-    if (mcheck_) return;
-    read_widgets();
-    const int job = shown_job();
+    if (mcheck_ || panel_->running()) return;
+    looks_.ask("memory check", [this, taken = std::make_shared<const ShownJob>(take())]() -> Looks::Then {
+        const auto shown = std::make_shared<ShownJob>(*taken);
+        const ShownJob& job = *shown;
+        if (!shown->take_own_file() || !job.checkable()) return {};
+        std::vector<std::pair<std::string, std::vector<int64_t>>> of;      // a Pipeline job's simulations, the snapshots each will compute
+        if (job.job == PIPELINE)
+            for (const std::string& sim : job.pipe.sims)
+                if (jobs::detail::is_dir(jobs::sim_dir(sim, job.pipe.data_root)))
+                    if (const std::vector<int64_t> todo = job.pipe.stale(sim, job.pipe.nu).first; !todo.empty()) of.emplace_back(sim, todo);
+        return [this, shown, of] {
+            if (!mcheck_ && !panel_->running()) check_memory_of(*shown, of);
+        };
+    });
+}
+
+void JobTabs::check_memory_of(const ShownJob& of_job, const std::vector<std::pair<std::string, std::vector<int64_t>>>& of) {
+    const int job = of_job.job;
+    const jobs::RunSpec& spec = of_job.spec;
+    const jobs::PipelineSpec& pipe = of_job.pipe;
+    const jobs::CustomSpec& custom = of_job.custom;
     MemCheckPtr mc(new MemCheck);
     mc->job = job;
     if (job == GRIDS) {
@@ -83,7 +102,6 @@ void JobTabs::check_memory() {
         mc->passes.push_back({spec.sim, std::nullopt, snaps});
         mc->spec = spec.clone();
     } else if (job == OWN) {
-        if (!custom_checkable()) return;
         mc->key = custom.memory_key();
         mc->passes.push_back({jobs::detail::name_of(custom.input_file), std::nullopt, {0}});   // the bare line: 0
         mc->spec = custom.clone();
@@ -91,11 +109,7 @@ void JobTabs::check_memory() {
         if (pipe.snapshots.empty() && !pipe.own_snapshots) return;
         mc->key = pipe.memory_key();
         const std::optional<int64_t> nu = pipe.slice ? std::optional<int64_t>(pipe.nu) : std::nullopt;
-        for (const std::string& sim : pipe.sims) {
-            if (!jobs::detail::is_dir(jobs::sim_dir(sim, pipe.data_root))) continue;
-            const std::vector<int64_t> todo = pipe.stale(sim, pipe.nu).first;
-            if (!todo.empty()) mc->passes.push_back({sim, nu, todo});
-        }
+        for (const auto& [sim, todo] : of) mc->passes.push_back({sim, nu, todo});
         if (mc->passes.empty()) {
             panel_->status()->setText("Nothing to check: every snapshot is up to date");
             return;
@@ -270,20 +284,15 @@ void JobTabs::finish_check() {
 
 void JobTabs::cancel_check() {
     MemCheckPtr mc = std::move(mcheck_);
-    if (mc && mc->proc && mc->proc->state() != QProcess::NotRunning) {
-        const std::vector<int64_t> tree = process_tree(mc->proc->processId());
-        for (auto it = tree.rbegin(); it != tree.rend(); ++it) ::kill(static_cast<pid_t>(*it), SIGTERM);
-    }
+    if (mc && mc->proc && mc->proc->state() != QProcess::NotRunning)
+        std::thread([pid = mc->proc->processId()] {
+            const std::vector<int64_t> tree = process_tree(pid);
+            for (auto it = tree.rbegin(); it != tree.rend(); ++it) ::kill(static_cast<pid_t>(*it), SIGTERM);
+        }).detach();
     panel_->status()->setText("Memory check cancelled");
     refresh();
 }
 
 QProcess* JobTabs::check_process() const { return mcheck_ ? mcheck_->proc : nullptr; }
-
-bool JobTabs::custom_checkable() const {
-    // the check of a file of one's own needs the estimator's binary and the file (the standard binary reports too)
-    return !custom.input_file.empty() && jobs::detail::is_file(jobs::detail::expanded(custom.input_file)) &&
-           jobs::detail::is_file(custom.binary());
-}
 
 }  // namespace lamina::app

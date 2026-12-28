@@ -335,4 +335,4 @@ check("lamina diskplan counts each extra once (the run's or the mean-field step'
 check("refusals (sampled, PS without the face sums, other methods) and --exact-extras-cpu-only's notes", t_refusals_and_flag)
 check("lamina run + meanfield + Explore: MEAN_FIELD_EXTRA's exact pair from the run, kept, listed, older runs "
       "up to date", t_driver)
-summary()
+raise SystemExit(summary())

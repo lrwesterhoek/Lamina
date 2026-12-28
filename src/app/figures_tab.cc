@@ -1,10 +1,12 @@
 // The Figures tab (figures_tab.h).
 #include "figures_tab.h"
 
+#include <algorithm>
 #include <ctime>
 #include <filesystem>
+#include <memory>
 #include <set>
-#include <thread>
+#include <utility>
 
 #include <QApplication>
 #include <QComboBox>
@@ -30,10 +32,12 @@
 #include <QVBoxLayout>
 
 #include "../analysis/ascii.h"
+#include "../analysis/explore_slice.h"
 #include "../analysis/jobs.h"
 #include "../analysis/jobs_detail.h"
 #include "figure_export.h"
 #include "folders.h"
+#include "quiet_work.h"
 #include "widgets.h"
 #include "wrap_row.h"
 
@@ -50,7 +54,7 @@ FiguresTab::FiguresTab(QSettings* settings, QWidget* parent) : QWidget(parent), 
     connect(mode_, qOverload<int>(&QComboBox::currentIndexChanged), this, [this](int) { reload(); });
     filter_ = new QLineEdit;
     filter_->setPlaceholderText("Filter");
-    connect(filter_, &QLineEdit::textChanged, this, [this] { reload(); });
+    connect(filter_, &QLineEdit::textChanged, this, [this] { fill(std::move(figures_)); });
     top->addWidget(mode_);
     top->addWidget(filter_, 1);
 
@@ -107,10 +111,25 @@ FiguresTab::FiguresTab(QSettings* settings, QWidget* parent) : QWidget(parent), 
     timer_ = new QTimer(this);
     timer_->setInterval(3000);
     connect(timer_, &QTimer::timeout, this, [this] { look(); });
+    resized_ = new QTimer(this);
+    resized_->setSingleShot(true);
+    resized_->setInterval(Looks::at_once ? 0 : 120);
+    connect(resized_, &QTimer::timeout, this, [this] { render_preview(); });
+    blank_ = new QTimer(this);
+    blank_->setSingleShot(true);
+    blank_->setInterval(100);
+    connect(blank_, &QTimer::timeout, this, [this] {
+        shown_ = {};
+        preview_->setPixmap(QPixmap());
+    });
     show_item(nullptr);
     on_folders_changed([self = QPointer<FiguresTab>(this)] {
         if (self && self->isVisible()) self->reload();
     });
+}
+
+FiguresTab::~FiguresTab() {
+    if (export_.joinable()) export_.join();
 }
 
 void FiguresTab::follow_run(double since, const std::vector<std::string>& extra_roots) {
@@ -120,7 +139,7 @@ void FiguresTab::follow_run(double since, const std::vector<std::string>& extra_
 
 void FiguresTab::look_every(int ms) { timer_->setInterval(ms); }
 
-int FiguresTab::show_run(double since, const std::vector<std::string>& extra_roots) {
+void FiguresTab::show_run(double since, const std::vector<std::string>& extra_roots, std::function<void(int)> said) {
     running_.reset();
     timer_->stop();
     since_ = since;
@@ -128,7 +147,17 @@ int FiguresTab::show_run(double since, const std::vector<std::string>& extra_roo
     mode_->blockSignals(true);
     mode_->setCurrentIndex(0);
     mode_->blockSignals(false);
-    return reload();
+    finds_.drop("look");
+    finds_.drop("find");
+    finds_.ask("run", [this, where = roots(extra_roots_), since, said = std::move(said)]() -> Looks::Then {
+        const auto figures = std::make_shared<std::vector<Figure>>(find(where, since));
+        return [this, figures, said] {
+            const auto w = words();
+            const int n = int(std::count_if(figures->begin(), figures->end(), [&](const Figure& f) { return fits(f, w); }));
+            if (mode_->currentIndex() == 0) fill(std::move(*figures));     // (else the person looks at all of them by now)
+            if (said) said(n);
+        };
+    });
 }
 
 std::vector<std::string> FiguresTab::roots(const std::vector<std::string>& extra) const {
@@ -169,30 +198,28 @@ std::vector<FiguresTab::Figure> FiguresTab::find(const std::vector<std::string>&
     return out;
 }
 
-int FiguresTab::reload() {
-    ++generation_;
+void FiguresTab::reload() {
+    finds_.drop("look");
     const bool from_run = mode_->currentIndex() == 0;
-    return fill(from_run && !since_ ? std::vector<Figure>{} : find(roots(extra_roots_), from_run ? since_ : std::nullopt));
+    if (from_run && !since_) {
+        finds_.drop("find");
+        return fill({});
+    }
+    finds_.ask("find", [this, where = roots(extra_roots_), since = from_run ? since_ : std::nullopt]() -> Looks::Then {
+        const auto figures = std::make_shared<std::vector<Figure>>(find(where, since));
+        return [this, figures] { fill(std::move(*figures)); };
+    });
 }
 
 void FiguresTab::look() {
-    if (!running_ || looking_ || !isVisible()) return;
-    looking_ = true;
-    const bool from_run = mode_->currentIndex() == 0;
-    const auto where = roots(running_->extra_roots);
-    const std::optional<double> since = from_run ? std::optional(running_->since) : std::nullopt;
-    QPointer<FiguresTab> self(this);
-    std::thread([self, where, since, gen = generation_] {
-        auto figures = find(where, since);
-        QMetaObject::invokeMethod(
-            qApp,
-            [self, gen, figures = std::move(figures)]() mutable {
-                if (!self) return;
-                self->looking_ = false;
-                if (gen == self->generation_ && self->running_) self->found(std::move(figures));
-            },
-            Qt::QueuedConnection);
-    }).detach();
+    if (!running_ || finds_.asked("look") || !isVisible()) return;
+    const std::optional<double> since = mode_->currentIndex() == 0 ? std::optional(running_->since) : std::nullopt;
+    finds_.ask("look", [this, where = roots(running_->extra_roots), since]() -> Looks::Then {
+        const auto figures = std::make_shared<std::vector<Figure>>(find(where, since));
+        return [this, figures] {
+            if (running_) found(std::move(*figures));
+        };
+    });
 }
 
 void FiguresTab::found(std::vector<Figure> figures) {
@@ -204,20 +231,28 @@ void FiguresTab::found(std::vector<Figure> figures) {
     if (figures != figures_) fill(std::move(figures));
 }
 
-int FiguresTab::fill(std::vector<Figure> figures) {
-    figures_ = std::move(figures);
-    std::vector<std::string> words;
-    {
-        std::string w;
-        for (char c : ascii::lower(filter_->text().toStdString()) + " ") {
-            if (ascii::space(c)) {
-                if (!w.empty()) words.push_back(w);
-                w.clear();
-            } else {
-                w += c;
-            }
+std::vector<std::string> FiguresTab::words() const {
+    std::vector<std::string> out;
+    std::string w;
+    for (char c : ascii::lower(filter_->text().toStdString()) + " ") {
+        if (ascii::space(c)) {
+            if (!w.empty()) out.push_back(w);
+            w.clear();
+        } else {
+            w += c;
         }
     }
+    return out;
+}
+
+bool FiguresTab::fits(const Figure& f, const std::vector<std::string>& words) {
+    const std::string low = ascii::lower(f.path);
+    return std::all_of(words.begin(), words.end(), [&](const std::string& w) { return low.find(w) != std::string::npos; });
+}
+
+void FiguresTab::fill(std::vector<Figure> figures) {
+    figures_ = std::move(figures);
+    const auto looked_for = words();
     const auto path_of = [](const QListWidgetItem* it) { return it->data(Qt::UserRole).toString().toStdString(); };
     const std::string keep = current_;
     std::set<std::string> selected;
@@ -226,15 +261,10 @@ int FiguresTab::fill(std::vector<Figure> figures) {
     const std::string at = top ? path_of(top) : "";       // (at the list's start: what is new shows there)
     list_->blockSignals(true);
     list_->clear();
-    int n = 0;
     double time = 0;
     QListWidgetItem *current = nullptr, *place = nullptr;
     for (const auto& f : figures_) {
-        const std::string low = ascii::lower(f.path);
-        bool ok = true;
-        for (const auto& w : words) ok = ok && low.find(w) != std::string::npos;
-        if (!ok) continue;
-        n++;
+        if (!fits(f, looked_for)) continue;
         auto* it = new QListWidgetItem(QString::fromStdString(f.name));
         it->setData(Qt::UserRole, QString::fromStdString(f.path));
         char when[64];
@@ -253,14 +283,19 @@ int FiguresTab::fill(std::vector<Figure> figures) {
     list_->blockSignals(false);
     show_chosen_count();
     if (place) list_->scrollToItem(place, QAbstractItemView::PositionAtTop);
-    if (same) export_all_btn_->setEnabled(true);          // (its picture stands)
-    else show_item(current);
-    return n;
+    if (!same) return show_item(current);
+    allow_export();                                       // (its picture stands)
+    neighbours_ahead();
 }
 
 void FiguresTab::show_chosen_count() {
     const auto n = list_->selectedItems().size();
     export_btn_->setText(n > 1 ? QString("Export %1…").arg(n) : QString("Export…"));
+}
+
+void FiguresTab::allow_export() {
+    export_btn_->setEnabled(!current_.empty() && !exporting_);
+    export_all_btn_->setEnabled(list_->count() > 0 && !exporting_);
 }
 
 void FiguresTab::show_item(QListWidgetItem* item) {
@@ -270,10 +305,12 @@ void FiguresTab::show_item(QListWidgetItem* item) {
         if (f.path == current_) current_time_ = f.time;
     open_btn_->setEnabled(!current_.empty());
     reveal_btn_->setEnabled(!current_.empty());
-    export_btn_->setEnabled(!current_.empty());
-    export_all_btn_->setEnabled(list_->count() > 0);
+    allow_export();
     emit_all(on_changed);
     if (current_.empty()) {
+        decodes_.drop("picture");
+        blank_->stop();
+        shown_ = {};
         preview_->setPixmap(QPixmap());          // (clears the text)
         preview_->setText(mode_->currentIndex() == 0 ? "No new figures" : "No figures found");
         path_label_->setText("");
@@ -283,20 +320,88 @@ void FiguresTab::show_item(QListWidgetItem* item) {
     render_preview();
 }
 
+QSize FiguresTab::box() const { return {std::max(preview_->width(), 50), std::max(preview_->height(), 50)}; }
+
+FiguresTab::Picture FiguresTab::decoded(const std::string& path, QSize box) {
+    Picture p{path, explore::file_identity(path).value_or(""), box, {}, {}};
+    QImageReader reader(QString::fromStdString(path));
+    const QSize size = reader.size();
+    if (!reader.canRead() || !size.isValid()) {
+        p.text = "No preview";
+        return p;
+    }
+    reader.setScaledSize(size.scaled(box, Qt::KeepAspectRatio));
+    p.image = reader.read();
+    if (p.image.isNull()) p.text = "Could not read it: " + reader.errorString();
+    return p;
+}
+
+const FiguresTab::Picture* FiguresTab::kept(const std::string& path) {
+    const auto it = std::find_if(pictures_.begin(), pictures_.end(), [&](const Picture& p) { return p.path == path && p.box == box(); });
+    if (it == pictures_.end()) return nullptr;
+    pictures_.splice(pictures_.begin(), pictures_, it);
+    return &pictures_.front();
+}
+
+void FiguresTab::keep(Picture p) {
+    constexpr size_t kPictures = 8;
+    constexpr qsizetype kBytes = qsizetype(64) << 20;
+    std::erase_if(pictures_, [&](const Picture& o) { return o.path == p.path; });
+    pictures_.push_front(std::move(p));
+    qsizetype bytes = 0;
+    for (const Picture& o : pictures_) bytes += o.image.sizeInBytes();
+    for (; pictures_.size() > kPictures || (pictures_.size() > 4 && bytes > kBytes); pictures_.pop_back())
+        bytes -= pictures_.back().image.sizeInBytes();
+}
+
+void FiguresTab::let_go() {
+    QuietWork::app().want("figures", {});
+    pictures_.clear();
+}
+
+// The picture kept is shown at once; the file is looked at all the same, and read again when it was written since.
 void FiguresTab::render_preview() {
     if (current_.empty()) return;
-    QImageReader reader(QString::fromStdString(current_));
-    const QSize size = reader.size();
-    const QSize box = preview_->size();
-    if (!reader.canRead() || !size.isValid()) {
-        preview_->setPixmap(QPixmap());
-        preview_->setText("No preview");
-        return;
+    const Picture* have = kept(current_);
+    const std::optional<std::string> read = have ? std::optional(have->stamp) : std::nullopt;
+    if (have) show_picture(*have);
+    else if (shown_.path != current_ && !Looks::at_once) blank_->start();       // (another figure's picture does not stay under this name)
+    decodes_.ask("picture", [this, path = current_, at = box(), read]() -> Looks::Then {
+        if (read && explore::file_identity(path).value_or("") == *read) return {};
+        const auto p = std::make_shared<Picture>(decoded(path, at));
+        return [this, p] {
+            show_picture(*p);
+            keep(std::move(*p));
+            neighbours_ahead();
+        };
+    });
+}
+
+void FiguresTab::show_picture(const Picture& p) {
+    blank_->stop();
+    shown_ = p;
+    preview_->setPixmap(p.image.isNull() ? QPixmap() : QPixmap::fromImage(p.image));
+    if (p.image.isNull()) preview_->setText(p.text);
+}
+
+void FiguresTab::neighbours_ahead() {
+    std::vector<QuietWork::Job> jobs;
+    const QSize at = box();
+    const int row = list_->currentRow();
+    for (const int step : {1, -1, 2}) {
+        const auto* it = isVisible() && !Looks::at_once && row >= 0 ? list_->item(row + step) : nullptr;
+        if (!it) continue;
+        const std::string path = it->data(Qt::UserRole).toString().toStdString();
+        if (std::any_of(pictures_.begin(), pictures_.end(), [&](const Picture& p) { return p.path == path && p.box == at; })) continue;
+        const std::string key = path + " " + std::to_string(at.width()) + " " + std::to_string(at.height());
+        jobs.push_back({key, [self = QPointer<FiguresTab>(this), path, at](const std::atomic<bool>&) {
+            const auto p = std::make_shared<Picture>(decoded(path, at));
+            QMetaObject::invokeMethod(qApp, [self, p] {
+                if (self && self->isVisible() && p->box == self->box()) self->keep(std::move(*p));
+            }, Qt::QueuedConnection);
+        }});
     }
-    reader.setScaledSize(size.scaled(QSize(std::max(box.width(), 50), std::max(box.height(), 50)), Qt::KeepAspectRatio));
-    const QImage img = reader.read();
-    preview_->setPixmap(img.isNull() ? QPixmap() : QPixmap::fromImage(img));
-    if (img.isNull()) preview_->setText("Could not read it: " + reader.errorString());
+    QuietWork::app().want("figures", std::move(jobs), 2);
 }
 
 void FiguresTab::showEvent(QShowEvent* e) {
@@ -305,9 +410,20 @@ void FiguresTab::showEvent(QShowEvent* e) {
     look();
 }
 
+void FiguresTab::hideEvent(QHideEvent* e) {
+    QWidget::hideEvent(e);
+    let_go();
+}
+
+// While the size changes the picture there is is stretched; it is read again at the size that stays.
 void FiguresTab::resizeEvent(QResizeEvent* e) {
     QWidget::resizeEvent(e);
-    QTimer::singleShot(0, this, [this] { render_preview(); });
+    resized_->start();
+    if (!shown_.image.isNull() && !Looks::at_once)
+        QTimer::singleShot(0, this, [this] {
+            if (shown_.image.isNull()) return;
+            preview_->setPixmap(QPixmap::fromImage(shown_.image.scaled(shown_.image.size().scaled(box(), Qt::KeepAspectRatio))));
+        });
 }
 
 void FiguresTab::open_current() {
@@ -322,25 +438,58 @@ std::vector<std::string> FiguresTab::chosen(bool all) const {
     return out;
 }
 
-std::string FiguresTab::export_to(const std::vector<std::string>& figures, const std::string& to, bool one_file, bool replace) {
-    QGuiApplication::setOverrideCursor(Qt::WaitCursor);
-    const ExportFormat f = ExportFormat(std::clamp(format_->currentIndex(), 0, 2));
-    const ExportResult r = one_file ? export_figure(figures.at(0), to, replace) : lamina::app::export_figures(figures, to, f, replace);
-    QGuiApplication::restoreOverrideCursor();
+namespace {
+
+// what an export did, in one line
+std::string exported(const std::vector<std::string>& figures, const std::string& to, bool one_file, ExportFormat format, bool replace) {
+    const ExportResult r = one_file ? export_figure(figures.at(0), to, replace) : lamina::app::export_figures(figures, to, format, replace);
     const auto files = [](size_t n) { return std::to_string(n) + (n == 1 ? " file" : " files"); };
     std::string s = "Exported " + files(r.written.size()) + " to " + (one_file ? fs::path(to).parent_path().generic_string() : to);
     if (!r.there.empty()) s += "; already there, left alone: " + files(r.there.size());
     if (r.images_in_pdf) s += "; " + std::to_string(r.images_in_pdf) + (r.images_in_pdf == 1 ? " PDF holds an image" : " PDFs hold an image");
     if (r.no_png) s += "; " + files(size_t(r.no_png)) + (r.no_png == 1 ? " exists" : " exist") + " only as a PDF";
     if (!r.failed.empty()) s += "; not written: " + files(r.failed.size()) + ", first " + r.failed[0];
+    return s;
+}
+
+}  // namespace
+
+ExportFormat FiguresTab::chosen_format() const { return ExportFormat(std::clamp(format_->currentIndex(), 0, 2)); }
+
+void FiguresTab::say_export(const std::string& s) {
     export_note_->setText(QString::fromStdString(s));
     export_note_->setVisible(true);
+}
+
+std::string FiguresTab::export_to(const std::vector<std::string>& figures, const std::string& to, bool one_file, bool replace) {
+    const std::string s = exported(figures, to, one_file, chosen_format(), replace);
+    say_export(s);
     return s;
+}
+
+void FiguresTab::start_export(const std::vector<std::string>& figures, const std::string& to, bool one_file, bool replace) {
+    if (export_.joinable()) export_.join();                // (the one before, at its end)
+    exporting_ = true;
+    allow_export();
+    say_export(figures.size() == 1 ? "Exporting…" : "Exporting " + std::to_string(figures.size()) + " figures…");
+    export_ = std::thread([this, figures, to, one_file, format = chosen_format(), replace] {
+        std::string s;
+        try {
+            s = exported(figures, to, one_file, format, replace);
+        } catch (const std::exception& e) {
+            s = std::string("Not exported: ") + e.what();
+        }
+        QMetaObject::invokeMethod(this, [this, s] {
+            exporting_ = false;
+            allow_export();
+            say_export(s);
+        }, Qt::QueuedConnection);
+    });
 }
 
 void FiguresTab::export_figures(bool all) {
     const std::vector<std::string> figs = chosen(all);
-    if (figs.empty()) return;
+    if (figs.empty() || exporting_) return;
     const QString start = export_folder_.get();
     if (!all && figs.size() == 1 && format_->currentIndex() != 2) {
         const bool pdf = format_->currentIndex() == 1;
@@ -348,7 +497,7 @@ void FiguresTab::export_figures(bool all) {
         const QString to = QFileDialog::getSaveFileName(this, "Export the figure", start + "/" + name, "Figures (*.png *.pdf)");
         if (to.isEmpty()) return;
         export_folder_.set(QFileInfo(to).path());
-        export_to(figs, to.toStdString(), true, true);      // (the dialog has asked about replacing)
+        start_export(figs, to.toStdString(), true, true);      // (the dialog has asked about replacing)
         return;
     }
     const QString dir = QFileDialog::getExistingDirectory(this, figs.size() == 1 ? QString("Export the figure to a folder")
@@ -359,7 +508,7 @@ void FiguresTab::export_figures(bool all) {
     if (!QDir(dir).isEmpty())
         replace = QMessageBox::question(this, "Export figures", "Replace figures of the same name in this folder?",
                                         QMessageBox::Yes | QMessageBox::No, QMessageBox::No) == QMessageBox::Yes;
-    export_to(figs, dir.toStdString(), false, replace);
+    start_export(figs, dir.toStdString(), false, replace);
 }
 
 void FiguresTab::reveal_current() {

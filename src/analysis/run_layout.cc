@@ -466,7 +466,8 @@ std::string ics_file(const std::string& sim_folder) {
     return "";
 }
 
-std::vector<Found> search(const std::string& top_in, int depth, const std::function<bool(const std::string&)>& wanted) {
+std::vector<Found> search(const std::string& top_in, int depth, const std::function<bool(const std::string&)>& wanted,
+                          const std::string& only) {
     std::vector<Found> out;
     const std::string top = absolute(top_in);
     if (!is_dir(top)) return out;
@@ -486,7 +487,7 @@ std::vector<Found> search(const std::string& top_in, int depth, const std::funct
                     if (name == m) run = folder;
                 continue;
             }
-            if (skipped(name)) continue;
+            if (skipped(name) || (!only.empty() && !starts(lamina_in(only, ""), lamina_in(folder, name) + "/"))) continue;
             if (it->is_symlink(e2)) {
                 const std::string real = fs::canonical(it->path(), e2).generic_string();
                 if (e2 || starts(lamina_in(folder, ""), lamina_in(real, "")) || !links.insert(real).second) continue;

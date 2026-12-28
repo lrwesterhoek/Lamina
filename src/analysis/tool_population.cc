@@ -580,7 +580,7 @@ int run_population(int argc, char** argv) {
         tw.attr("format", "lamina-void-population-1");
         tw.attr("output", in.root);
         tw.attr("catalogue", cr.file);
-        tw.attr("rules", o.python ? "python" : "default");
+        tw.attr("rules", rules_name(o));
         tw.attr("gate", void_gate(o));
         tw.attr("distinct", !keep_overlaps);
         tw.attr("sigma_mpc", sig);

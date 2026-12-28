@@ -23,6 +23,8 @@ namespace {
 
 #include "explore_luts.inc"
 
+constexpr const char* kFolded = "folded\n";
+
 // numpy's 10.0 ** x is libm's pow (a constant base lets Apple's clang call __exp10, an ulp off at times)
 double pow10(double x) {
     static volatile double ten = 10.0;
@@ -43,6 +45,8 @@ const std::vector<std::string>& cmap_names() {
     return n;
 }
 
+std::string folded_cmap(const std::string& a, const std::string& b) { return kFolded + a + "\n" + b; }
+
 const NamedColours* named_colours(const std::string& cmap) {
     static const std::map<std::string, NamedColours> all = [] {
         // the caustic skeleton's colours (python/plot/plot_caustic_skeleton.py), light to dark
@@ -56,8 +60,26 @@ const NamedColours* named_colours(const std::string& cmap) {
         m["classes"] = {{"0", "1 (wall)", "2 (filament)", "3 (node)"}, {c[0], c[1], c[2], c[3]}};
         m["classes2d"] = {{"0", "1 (filament)", "2 (node)"}, {c[0], c[2], c[3]}};
         m["flag"] = {{"no", "yes"}, {{235, 235, 235}, c[2]}};
+        m["fold_class"] = {{"void", "wall", "filament", "halo"}, {c[0], c[1], c[2], c[3]}};
+        m["nexus_class"] = {{"void", "wall", "filament", "node"}, {c[0], c[1], c[2], c[3]}};
+        // beside a density map, whose bright is dense: the voids nearly white, the nodes dark
+        const std::vector<std::array<uint8_t, 3>> w = {{238, 241, 246}, {143, 193, 227}, {242, 165, 65}, {140, 28, 43}};
+        m["web"] = {{"void", "wall", "filament", "node"}, w};
+        m["web_halos"] = {{"void", "wall", "filament", "node or halo"}, w};
         return m;
     }();
+    if (cmap.rfind(kFolded, 0) == 0) {
+        static std::mutex& lock = *new std::mutex;       // (never destroyed: a thread may still draw at exit)
+        static std::map<std::string, NamedColours>& made = *new std::map<std::string, NamedColours>;
+        const std::lock_guard<std::mutex> l(lock);
+        auto [at, anew] = made.try_emplace(cmap);
+        if (anew) {
+            const size_t from = std::string(kFolded).size(), split = std::min(cmap.find('\n', from), cmap.size() - 1);
+            at->second = {{"neither", "both", cmap.substr(from, split - from) + " only", cmap.substr(split + 1) + " only"},
+                          {{244, 245, 248}, {185, 191, 202}, {43, 111, 208}, {224, 57, 43}}};
+        }
+        return &at->second;
+    }
     const auto it = all.find(cmap);
     return it == all.end() ? nullptr : &it->second;
 }
@@ -533,6 +555,47 @@ std::vector<std::pair<double, std::string>> colorbar_ticks(double lo, double hi,
     }
     const auto ticks = nice_ticks(lo, hi, n);
     for (double v : ticks) out.emplace_back(v, tick_text(v, ticks));
+    return out;
+}
+
+bool stream_bands(const std::string& field, const std::string& cmap, bool log) {
+    return field == "streams" && cmap == "streams" && !log;
+}
+
+std::vector<std::pair<double, std::string>> band_ticks(const std::string& cmap, double lo, double hi, bool log) {
+    if (cmap != "streams" || log || lo != kStreamRange.first || hi != kStreamRange.second) return {};
+    return {{1, "1"}, {3, "3"}, {5, "5"}, {7, "7"}, {9, "9"}, {11, "≥ 11"}};
+}
+
+double lightness(double density, double lo, double hi, double floor) {
+    const double x = density > 0 ? (std::log10(density) - lo) / std::max(hi - lo, 1e-12) : 0.0;
+    return floor + (1 - floor) * std::pow(std::isfinite(x) ? std::clamp(x, 0.0, 1.0) : 0.0, kLightPower);
+}
+
+void full_bright(uint8_t* rgb) {
+    const int most = std::max({rgb[0], rgb[1], rgb[2]});
+    if (most > 0)
+        for (int c = 0; c < 3; c++) rgb[c] = uint8_t((rgb[c] * 510 + most) / (2 * most));
+}
+
+std::array<uint8_t, 768> full_bright(std::array<uint8_t, 768> t) {
+    for (size_t k = 0; k < 256; k++) full_bright(t.data() + 3 * k);
+    return t;
+}
+
+std::vector<std::pair<double, std::string>> light_ticks(double lo, double hi) {
+    std::vector<std::pair<double, std::string>> out;
+    for (const auto& steps : {std::vector<int>{1}, std::vector<int>{1, 3}, std::vector<int>{1, 2, 5}}) {
+        out.clear();
+        for (auto k = int64_t(std::floor(lo)) - 1; k <= int64_t(std::ceil(hi)); k++)
+            for (int m : steps) {
+                const double v = std::log10(double(m)) + double(k);
+                if (lo - 1e-9 <= v && v <= hi + 1e-9) out.emplace_back(v, fmt_g(double(m) * pow10(double(k)), 6));
+            }
+        if (out.size() >= 2) break;
+    }
+    while (out.size() > 4)                        // (every other decade)
+        for (size_t k = 1; k < out.size(); k++) out.erase(out.begin() + std::ptrdiff_t(k));
     return out;
 }
 

@@ -28,7 +28,8 @@ public:
     bool wanted(int64_t offset) const {
         return !done_[size_t(offset / kBlock)].load(std::memory_order_relaxed);
     }
-    // their blocks, those read before left out; returns once they are there, or soon after 'cancel' is set
+    // their blocks, those read before left out; returns once they are there, or soon after 'cancel' (none given: the calling
+    // thread's CancelScope) is set
     void read(std::vector<int64_t> offsets, const std::atomic<bool>* cancel = nullptr);
     bool failed() const { return failed_.load(); }       // a read of the file did not give its bytes (for good)
     void forget();                                // read them again when asked for (they may have left the file cache)

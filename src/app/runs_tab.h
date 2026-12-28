@@ -17,6 +17,7 @@ class QShowEvent;
 
 #include "../analysis/explore_data.h"
 #include "../analysis/runlog.h"
+#include "looks.h"
 
 class QLabel;
 class QLineEdit;
@@ -26,6 +27,8 @@ class QTableWidget;
 class QTimer;
 
 namespace lamina::app {
+
+struct MissingFile;
 
 // The table's columns. Voids: the state of the run's lamina void catalogue (the one Explore reads, in the analysis cache's
 // lamina folder).
@@ -46,10 +49,11 @@ struct RunRow {
     std::optional<RunState> state;                     // (nullopt: no log)
     std::string notes;                                 // what the state means for this run
     bool then_failed = false;                          // a later attempt at this output failed; these grids are the earlier run's
+    std::string own_log;                               // the '<output>.runlog' there although its run could not be read
 
     bool grids() const { return static_cast<bool>(*set); }
     double bytes() const { return key[C_SIZE].value_or(0); }
-    std::string log_path() const;                      // '' none
+    std::string log_path() const { return log ? log->path : own_log; }      // '' none
 };
 // The rows of these logs and outputs; an output with a log is one row.
 std::vector<RunRow> run_rows(std::vector<runlog::RunRecord> logs, const std::vector<std::shared_ptr<explore::OutputSet>>& sets);
@@ -70,10 +74,11 @@ public:
     RunsTab(std::function<std::string()> data_root, Folders extra_dirs, Folders opened, QWidget* parent = nullptr);
 
     void reload();                                  // scan in the background; the table fills when it is done
-    void reload_now();                              // scan on this thread (tests, the first fill)
+    void reload_now();                              // scan on this thread (tests)
+    bool settled() const { return scans_.idle() && voids_.idle() && files_.idle(); }     // all is known that it shows (tests)
     void root_changed();                            // another data folder: its runs, at once
     void show_rows_of(const RunsTab& other);        // the rows another table has, until its own scan
-    const std::vector<RunRow>& rows() const { return rows_; }
+    const std::vector<RunRow>& rows() const { return *rows_; }
     const RunRow* selected() const;                 // the run selected (nullptr: none, or several)
     std::vector<const RunRow*> chosen() const;      // every run selected, as they stand in the table
     void select(const std::vector<std::string>& roots);     // (none of them there: no change)
@@ -100,7 +105,21 @@ protected:
     bool eventFilter(QObject* o, QEvent* e) override;
 
 private:
-    void set_rows(std::vector<RunRow> rows);         // the runs selected stay selected
+    using Rows = std::shared_ptr<const std::vector<RunRow>>;
+    // a line of the table as it is drawn: one that stays the same is left alone when the runs were looked for again
+    struct Line {
+        std::string root;
+        std::array<std::string, C_N> text;
+        std::array<std::optional<double>, C_N> key;
+        std::optional<RunState> state;
+        bool then_failed = false;
+        std::string notes, void_state, void_why;
+        bool operator==(const Line& o) const = default;
+    };
+    Line line_of(const RunRow& r) const;
+    void draw(int row, size_t line);                 // line 'line' of lines_ into the table's 'row'
+    void scanned(Rows rows);
+    void set_rows(Rows rows);                        // the runs selected stay selected
     std::vector<std::string> chosen_roots() const;
     void fill();
     void show_detail();
@@ -109,18 +128,28 @@ private:
     void open_chosen();                              // in Explore, else its log
     void reveal();
     void trash();
+    void to_trash(const std::vector<std::string>& files);
     void make_missing();
+    struct Incomplete {
+        runlog::RunRecord record;
+        std::string title, root;
+        std::vector<MissingFile> missing;
+    };
+    void ask_missing(const std::vector<Incomplete>& todo, double free, const std::string& data_root);      // the window 'Make missing files'
+    std::vector<std::shared_ptr<const explore::OutputSet>> outputs() const;      // every row's
     void start_void_status();
     std::pair<std::string, std::string> void_state(const RunRow& r) const;   // ('', '') while unknown
 
     std::function<std::string()> data_root_;
     Folders extra_dirs_, opened_;
-    std::vector<RunRow> rows_;
-    int generation_ = 0;
+    Rows rows_ = std::make_shared<const std::vector<RunRow>>();
+    std::vector<Line> lines_;                        // the table's (a row's first cell holds which)
+    std::vector<size_t> run_of_;                     // ... each one's place in rows_
+    Looks scans_{this}, voids_{this}, files_{this};
     QLineEdit* filter_;
     QPushButton *b_log_, *b_load_, *b_explore_, *b_missing_, *b_reveal_, *b_trash_;
     std::map<std::string, std::pair<std::string, std::string>> void_states_;   // the log's path -> (state, why)
-    int void_gen_ = 0;
+    bool voids_asked_ = false;
     std::string root_;                              // the data folder looked through
     QTableWidget* table_;
     QPlainTextEdit* detail_;

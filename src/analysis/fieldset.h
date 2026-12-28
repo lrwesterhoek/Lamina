@@ -94,14 +94,19 @@ std::string coarse_mode(const std::string& suffix);          // "mean" | "or" | 
 // with its density beside it; "gas-mass" with the gas's density beside it, else "mean". A copy is vouched for only under today's rule, its weighting grids unchanged ("deps").
 std::string copy_mode(const std::string& root, const std::string& suffix);
 std::string coarse_dir(const std::string& root, int level);
-// A level's record: the manifest's "coarse" section under the level ("512"), else the stamp
-// 'coarse<L>/<prefix>.coarse.json' lamina wrote before the manifest (still read; removed when the section is written).
-// coarse_stamp_path: the file holding it now (the manifest when it has the level, else the old stamp's path).
+bool is_coarse_file(const std::string& path);       // (one of the grids in such a folder)
+// A level's record: the manifest's "coarse" section under the level ("512"), and over it the stamp
+// 'coarse<L>/<prefix>.coarse.json' of a run that made copies of its grids itself ('--coarse-copies', ../grid_copies.h), or of lamina before
+// the manifest. 'lamina coarse' moves a stamp into the manifest. coarse_stamp_path: the file to watch for a change of the record (the stamp
+// where there is one or the manifest has no such level).
 std::string coarse_stamp_path(const std::string& root, int level);
-std::string coarse_old_stamp_path(const std::string& root, int level);
+std::string coarse_own_stamp_path(const std::string& root, int level);
+// a record of copies with those of a later one of the same grids put over it, file by file (else the later one alone)
+json::object newer_copies_record(const json::object& older, const json::object& newer);
 std::optional<json::object> coarse_record(const std::string& root, int level);
 void write_coarse_record(const std::string& root, int level, const json::object& record);
 void clear_coarse_record(const std::string& root, int level);
+bool coarse_copies_missing(const std::string& root);         // whether 'lamina coarse' has something to write (tool_coarse.cc)
 std::map<std::string, std::string> coarse_files(const std::string& root, int level);
 
 // Run-log readers (io.run_face_gradient).

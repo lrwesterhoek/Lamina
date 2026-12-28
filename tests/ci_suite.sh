@@ -70,7 +70,7 @@ stage_build() {
 }
 
 # the suites that run the programs (also the double pass, but for face_sweep_check, interlacing_check, pm_force_check,
-# view_kernels_check, smooth3d_check and dtfe_sweep_test, which read no precision)
+# view_kernels_check, smooth3d_check, flat_delaunay_check, dtfe_sweep_test and dtfe_particle_store_test, which read no precision)
 run_program_suites() {
     step "standard DTFE regression (stored reference)"; env -u LAMINA_TEST_REFERENCE_DIR "$PY" tests/run_tests.py
     step "standard DTFE Monte-Carlo average (unbiased, split-invariant)"; tests/dtfe_mc_average_check.sh --no-build
@@ -83,7 +83,9 @@ run_program_suites() {
     # the run-wide fixed-point units: the exact '_a' grids byte-identical at any split (its CPU half; the GPU's SKIPs)
     step "standard DTFE split independence (run-wide units)"; tests/split_bytes_check.sh --no-build
     if [ "${LAMINA_TEST_PRECISION:-single}" != double ]; then
+        step "the programs' own tessellation == CGAL's, the sweep's tetrahedra close up"; tests/flat_delaunay_check.sh --no-build
         step "standard DTFE in one sweep == partition by partition"; "$PY" tests/dtfe_sweep_test.py --no-build
+        step "standard DTFE's particles on disk (--particle-store) == in memory"; "$PY" tests/dtfe_particle_store_test.py --no-build
         step "PS-DTFE: its own tessellation and shared faces == CGAL, tetrahedron by tetrahedron"; "$PY" tests/ps_flat_partition_test.py
         step "PS-DTFE: the fields at the cell centres (--point-values) == a search at each"; "$PY" tests/ps_point_values_test.py --no-build
         step "PS-DTFE: the exact averages in one sweep == partition by partition"; "$PY" tests/ps_grid_sweep_test.py --no-build
@@ -92,6 +94,7 @@ run_program_suites() {
     # method 2, the redshift cone and the grid's point values: closed forms, other code paths and stored
     # golden values (the user-sampling part needs libDTFE: a SKIP line here, run by the variants stage)
     step "standard DTFE sampling variants (method 2, redshift cone; golden)"; tests/dtfe_sampling_check.sh --no-build
+    step "the reading: every layout of a snapshot and its initial positions == HDF5's and the general reader's"; "$PY" tests/reading_test.py --no-build
     step "PS-DTFE smoke test";                  tests/ps_smoke_test.sh --no-build
     step "PS-DTFE regression (analytic pancake)"; "$PY" tests/ps_regression_test.py --no-build
     step "3D crossed waves";                    "$PY" tests/ps_3d_test.py --no-build
@@ -129,6 +132,9 @@ run_program_suites() {
     # the drivers' disk check: every file the binaries list ('--list-outputs') against real runs, and
     # 'lamina diskplan' against a run followed by 'lamina meanfield' and 'lamina coarse'
     step "output plans (--list-outputs, lamina diskplan)"; tests/output_plan_check.sh --no-build
+    if [ "${LAMINA_TEST_PRECISION:-single}" != double ]; then
+        step "coarse and fast-read copies made with the grids == lamina's own"; "$PY" tests/grid_copies_test.py --no-build
+    fi
     # dtfelib's mean-field velocity derivatives (a PS grid given standard DTFE's grad<v>), checked against the
     # standard binary's own a_velDiv / a_velGrad and a PS run; single and double pair alike
     step "mean-field velocity derivatives"; MPLBACKEND=Agg "$PY" tests/py_meanfield_test.py
@@ -281,6 +287,16 @@ stage_analysis() {
     step "the Explore 3D volume from lamina (lamina explore volume == volume3d.py: window averages, transfer, quantising; the ray-march (46) by path length, cells without a value, the GPU = the CPU's march; computed fields (48))"; LAMINA_TEST_REQUIRED=1 "$PY" tests/py_lamina_volume3d_test.py
     step "the Qt app's 3D view (the volume on the GPU and the CPU alike, Shade (47), a computed field, planes following the slice, voids' periodic images (36), close-up, a 2D output, remembered settings)"; LAMINA_TEST_REQUIRED=1 "$PY" tests/py_lamina_explore_3d_test.py
     step "the 3D view's presets (lamina skeleton-mesh on two crossed waves, whose skeleton is known; the voids' surfaces, halos, flow lines and spheres; the GPU = the CPU; the Preset menu)"; LAMINA_TEST_REQUIRED=1 "$PY" tests/py_lamina_presets3d_test.py
+    step "more presets of the 3D view (Formation time of walls: each corner's redshift on a wave folded by a known amount; Around one cluster: R200c, the infall lines and their speed on a known profile, the group catalogue's; the GPU = the CPU; the app)"; LAMINA_TEST_REQUIRED=1 "$PY" tests/py_lamina_presets3d_more_a_test.py
+    step "two fields in one Explore map and the flow in a void's own frame (the brightness and the void's motion = numpy's from the grids; the pixels on screen and in both saved pictures; the stream counts' flat colours; Density and streams, Expanding and collapsing, Flow in a void)"; LAMINA_TEST_REQUIRED=1 "$PY" tests/py_lamina_explore_two_fields_test.py
+    step "Explore's zoom presets (the walls between voids from lamina void-tree's table, their order, slices and windows; the squares down to the fold at a wall's edge; marks, titles, saved figures, none)"; LAMINA_TEST_REQUIRED=1 "$PY" tests/py_lamina_explore_targets_test.py
+    step "the figure grid's presets round a void (Void through time, One void, six fields, on a made-up run whose void moves over the box's edge and is swallowed: each panel's values, place, outline and arrows == numpy, both figure drawers, the state)"; LAMINA_TEST_REQUIRED=1 "$PY" tests/py_lamina_explore_grid_places_test.py
+    step "the figure grid's pages (lamina-app on small runs: the fold and NEXUS+ classes in named colours, Cosmic web definitions with numpy's void shares, Twins at equal growth: the twin found, the difference panels == numpy's, in both drawers)"; LAMINA_TEST_REQUIRED=1 "$PY" tests/py_lamina_explore_pages_test.py
+    step "the 3D view's Fate of voids and Voids inside a void (bodies, colours and counts == the lamina basins table recounted in numpy; the voids inside, their walls and ratios == a flood in Python; the Later menu, the state)"; LAMINA_TEST_REQUIRED=1 "$PY" tests/py_lamina_presets3d_more_b_test.py
+    step "Explore's preset of a wall in phase space (a known folded wave with the real PS-DTFE: the wall found, every stream along the line == scipy's Delaunay tessellation, the chart, the line dragged, the saved figure in both drawers)"; LAMINA_TEST_REQUIRED=1 "$PY" tests/py_lamina_explore_phase_test.py
+    step "how Explore's presets end (none, another preset, another output, the next session, the output gone: all that a person sets is as it was before the preset)"; LAMINA_TEST_REQUIRED=1 "$PY" tests/py_lamina_explore_preset_ends_test.py
+    step "the Explore map's caustic skeleton and tides (the slice's cuts == NumPy's of lamina skeleton-mesh; the bars == NumPy's tidal tensor; the Overlays rows, the two presets, both figure drawers)"; LAMINA_TEST_REQUIRED=1 "$PY" tests/py_lamina_explore_marks_test.py
+    step "the tables of Explore's presets (lamina explore tables on a Zel'dovich run against NumPy; the Grids tab's preset Voids and folds, its job through lamina run; what grey presets lack, the Missing window)"; LAMINA_TEST_REQUIRED=1 "$PY" tests/py_lamina_voids_and_folds_test.py
     step "the mean-field passes on the GPU (lamina-app --gpu-check: each axis's planes, the grid kept, sent slab by slab, small slabs, many planes a pass == the CPU's to 1e-5)"; "$PY" tests/py_lamina_gpu_sums_test.py
     step "the tessellation cache read without the binary (lamina explore tess == grids.py: server_cost, cached_partition_sets, tessellation_state, globals_recorded, occupancy maps)"; LAMINA_TEST_REQUIRED=1 "$PY" tests/py_lamina_tess_cache_test.py
     step "halos around voids (lamina void-halos == a NumPy reference: shells, bias, census, randoms, mass function; plot_void_halos.py)"; LAMINA_TEST_REQUIRED=1 "$PY" tests/py_lamina_void_halos_test.py

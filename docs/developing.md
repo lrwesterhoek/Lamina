@@ -62,12 +62,21 @@ rebuilds the programs for the CPU. `tests/dev/battery.sh` runs CI's stages plus 
 
 ## How Explore reads its grids
 
-- An x-plane is one block of a grid file, a y- or z-plane a pass over all of it. So Explore opens an output on an x-plane,
-  loads the grid whole in the background, and shows a plane of the coarse copy meanwhile. It reads z-planes from a
-  fast-read copy where there is one.
+- An x-plane is one block of a grid file, a y-plane a row of each of its layers, a z-plane a pass over all of it. So Explore
+  opens an output on an x-plane, loads the grid whole in the background, and shows a plane of the coarse copy meanwhile.
+  It reads z-planes from a fast-read copy where there is one.
+- Everything is read in small pieces, many at a time. Between them a map that is no longer wanted stops (`cancel.h`), a
+  coarse copy goes before the map it stands in for, and a map before the work ahead of it. A map expected at once that is not
+  there after a moment (`kLateLookMs`) gets its coarse copy too.
 - While nothing else is asked for it works ahead, in memory: the output's other grids, the planes beside the one
-  shown, the whole-cube colour ranges, and then the critical points and the voids. This never changes a map.
+  shown, the figure grid's next slice, the whole-cube colour ranges, and then the critical points and the voids (at the next
+  smoothing too, once it is stepped). This never changes a map.
+- A tessellation kept in compact copies is loaded as soon as *Point values* is chosen on the open Zoom page, or was used on
+  the output before. Point values come in short requests, the first of them spread over the region.
 - A map whose whole-cube range is not known yet is drawn in provisional colours first. Contours are traced coarsely first.
+- The window's thread asks the data disk little, as each question may wait for a disk that is busy: within one step
+  (`OneLook`, `src/analysis/util.h`) a file is looked at once. A file that cannot be read now throws `Unread`, and nothing is
+  remembered of it.
 - When a job starts, and when macOS warns that memory is short, Explore lets go of what it keeps.
 - `$LAMINA_CACHE_DIR/explore` keeps the colour ranges, the snapshots' header values and what was learnt of each disk;
   `$LAMINA_CACHE_DIR/flow` keeps the block-averaged velocity grids of the flow lines, the least recently used going first.
@@ -93,7 +102,7 @@ Tuning and diagnostic variables of the programs, for comparisons and profiling; 
 | `LAMINA_GPU_SLOTS` | PS-DTFE `--gpu-share live`: the most partitions on the GPU path at once; a partition that finds them taken deposits on the CPU | 2 |
 | `LAMINA_SNAPSHOT_STREAM` | `0`: PS-DTFE and DTFE read a snapshot's datasets whole instead of straight into the particle list (the same particles, more memory) | on |
 | `LAMINA_STREAM_ROWS` | the particles of a snapshot PS-DTFE and DTFE read at a time | 2097152 |
-| `LAMINA_PARTICLE_STORE_GB` | PS-DTFE: the most of the particle store's copies on disk at a time (a round), in GB; the initial positions come on top | the disk's room |
+| `LAMINA_PARTICLE_STORE_GB` | the most of the particle store's copies on disk at a time (PS-DTFE: a round, the initial positions come on top; standard DTFE, whose store is one file, does without it where it needs more), in GB | the disk's room |
 | `LAMINA_PARTICLE_STORE_SAMPLE` | PS-DTFE: about how many particles stand for all of them in the plans of a run with the particle store | 16000000 |
 | `LAMINA_DEPOSIT_SLABS`, `LAMINA_DEPOSIT_NSLABS` | PS-DTFE's CPU deposit in slabs along x (`1` forces, `0` forbids); their number | automatic |
 | `LAMINA_SWEEP_TASK` | standard DTFE's sweep: about how many particles a task tessellates (the same grids to rounding) | 200000 |
@@ -122,15 +131,17 @@ The app's own (a switch is off unless the default says otherwise):
 | variable | effect | default |
 |---|---|---|
 | `LAMINA_NO_PRELOAD`, `LAMINA_NO_GRID_AHEAD`, `LAMINA_NO_RANGE_AHEAD`, `LAMINA_NO_OVERLAYS_AHEAD` | `1`: no planes, grids, colour ranges, or critical points and voids made ahead | off |
+| `LAMINA_NO_QUIET_WORK`; `LAMINA_QUIET_THREADS` | `1`: nothing is made ahead on the app's quiet thread (the next likely maps, overlays, volumes); the threads that work may use | off; half the cores, at most 4 |
 | `LAMINA_NO_DERIVED_CUBE`, `LAMINA_NO_DERIVED_LOAD` | `1`: a field computed from the velocity is not kept for the whole box; does not load the velocity grid whole | off |
 | `LAMINA_NO_PROVISIONAL`, `LAMINA_NO_QUICK_LINES` | `1`: a map waits for its colour range; contours are traced once, at the screen's detail | off |
-| `LAMINA_NO_MAP_AGAIN`, `LAMINA_NO_RECOLOUR`, `LAMINA_NO_GRID_MEMO`, `LAMINA_NO_STROKE_THREAD` | `1`: each change makes the map afresh; new colours too; the figure grid all its panels; contour lines are stroked on the screen's thread | off |
+| `LAMINA_NO_KEPT_MAPS` | `1`: no finished map is kept to be shown again, and none is made ahead for a click away | a tenth of the memory, at most 6 GB |
+| `LAMINA_NO_MAP_AGAIN`, `LAMINA_NO_RECOLOUR`, `LAMINA_NO_GRID_MEMO`, `LAMINA_NO_STROKE_THREAD` | `1`: each change makes the map afresh; new colours too; the figure grid all its panels; the lines, arrows, voids and critical points over a map are painted on the window's thread | off |
 | `LAMINA_NO_MMAP`, `LAMINA_NO_BRICKS`, `LAMINA_NO_PLANE_GATHER`, `LAMINA_NO_BLOCK_READS`, `LAMINA_NO_RANGE_FFT` | `1`: a private copy of the grid instead of the mapped file; no fast-read copies; no z-planes gathered from the file cache; the flow lines read whole files; the ranges of smoothed planes by direct sums | off |
 | `LAMINA_NO_KEPT_RANGES`, `LAMINA_NO_VALUE_MEMORY`, `LAMINA_NO_DISK_MEMORY` | `1`: colour ranges, header values, the disks' speeds are neither kept between sessions nor read | off |
 | `LAMINA_SLOW_DISK` | `1`: every disk counts as slow (only the velocity grid is loaded ahead), `0`: none | measured |
 | `LAMINA_GPU_SUMS` | the velocity's derivatives on the GPU: `auto`, `always` or `never` (as `LAMINA_NO_GPU_SUMS=1`) | `never` on macOS, else `auto` |
 | `LAMINA_GPU_SUMS_GB`, `LAMINA_GPU_TIMES` | the GPU memory for them, in GB; `1` prints each pass's time | a quarter of the RAM, 60% of a card's own; off |
-| `LAMINA_BACKGROUND`, `LAMINA_NO_BACKGROUND_QOS` | macOS: `1`: `lamina` runs at the utility class, as Explore starts its searches ahead; `1`: the app's work ahead stays at the app's class | off |
+| `LAMINA_BACKGROUND`, `LAMINA_NO_BACKGROUND_QOS` | `1`: `lamina` runs on a lower priority (macOS: at the utility class) with at most 4 threads, as Explore starts its searches ahead; macOS: `1`: the app's work ahead stays at the app's class | off |
 | `LAMINA_FLOW_N` | the cells a side of the flow lines' quick grid | 256 |
 | `LAMINA_PAINT_TIMES` | `1` prints each overlay's drawing time | off |
 | `LAMINA_NATIVE_FIGURES` | `0`: `python/plot/plot_explore_figure.py` draws *Save image…* | on |
@@ -142,8 +153,11 @@ Test hooks, set only by the suites: `LAMINA_TEST_EXACT_R3D=1` (the exact deposit
 `LAMINA_TEST_NO_WINDOW_CROP=1` (each partition keeps the whole `--grid-window`), `LAMINA_TEST_CHECK_WINDOW_CROP`,
 `LAMINA_TEST_WALK`, `LAMINA_TEST_DEGREES` and `LAMINA_TEST_FX_BOUNDS` (internal consistency checks), `LAMINA_GPU_FAULT_AT`
 (a simulated GPU fault), `LAMINA_KEEP_TESS_FREE` (the share of the disk the tessellation kept for Explore leaves free),
-`LAMINA_TEST_CACHE_FREE` (the bytes the tessellation cache's disk is taken to have free) and `LAMINA_TEST_CACHE_HOLD_S` (the
-seconds between a compact copy's claim of its room and its writing).
+`LAMINA_TEST_CACHE_FREE` (the bytes the tessellation cache's disk is taken to have free), `LAMINA_TEST_CACHE_HOLD_S` (the
+seconds between a compact copy's claim of its room and its writing), `LAMINA_TEST_COPIES_ROOM` (the bytes a run has for the
+planes of its coarse and fast-read copies), `LAMINA_TEST_DISK_FULL=K` (from the K-th write of its grids on, the disk is full as
+long as there are such copies in the making) and `LAMINA_PROVISIONAL_BYTES` (the bytes a colour range must read for the map to be
+drawn in its own colours first).
 
 ## Upstream
 

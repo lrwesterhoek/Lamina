@@ -3,6 +3,7 @@
 // pass costs about as much as a colour range's planes and gives every plane of the map.
 #pragma once
 
+#include <atomic>
 #include <cstdint>
 #include <functional>
 #include <vector>
@@ -25,10 +26,10 @@ struct DerivedField {
 
 // 'out' (n^3 values) from 'vel' (n^3 x 3, C order) in a cubic box of side 'box'. It keeps at most about 'most' bytes
 // beside them (a part of the box in z at a time; more parts cost time). 'go_on' is asked now and then from the
-// caller's thread. False: stopped, or a velocity that is not a finite number was met ('finite' says which): 'out' is
-// then not to be used.
+// caller's thread, 'stop' (a flag raised by any thread) before every line of cells. False: stopped, or a velocity that
+// is not a finite number was met ('finite' says which): 'out' is then not to be used.
 bool derived_cube(const float* vel, int64_t n, double box, const DerivedField& field, int64_t most, float* out,
-                  const std::function<bool()>& go_on, bool* finite = nullptr);
+                  const std::function<bool()>& go_on, bool* finite = nullptr, const std::atomic<bool>* stop = nullptr);
 // parts the box is computed in with that much memory
 int64_t derived_cube_parts(int64_t n, const DerivedField& field, int64_t most);
 

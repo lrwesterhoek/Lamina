@@ -7,7 +7,7 @@
 //                (the object '<prefix>.meanfield.json' held before);
 //   "tng_fields" 'lamina tng-fields': per field, the grid it wrote, the files its columns came from and how they were sampled;
 //   "coarse"     'lamina coarse': per level ("512", "256"), the full grids each copy was made from and its rule
-//                (the object 'coarse<L>/<prefix>.coarse.json' held before);
+//                (the object of 'coarse<L>/<prefix>.coarse.json', which a run that made the copies itself leaves there);
 //   "bricks"     'lamina bricks': the fast-read copies '<dir>/bricks/<prefix>.<suffix>' and the grids they copy
 //                (bricks.h: the format).
 // The old per-step stamps are still read where an output has no manifest section for that step yet, and removed when

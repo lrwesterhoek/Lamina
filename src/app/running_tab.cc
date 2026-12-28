@@ -152,13 +152,14 @@ void RunningTab::stop() {
     if (QMessageBox::question(this, run ? "Stop run" : "Stop", q("Stop " + what + "?" + (run ? "\n\nIts outputs so far are not kept as a finished run."
                                                                                            : ""))) != QMessageBox::Yes)
         return;
-    const auto tree = process_tree(pid);                       // (deepest first: a batch waits for the run it started)
-    for (size_t k = tree.size(); k-- > 1;) ::kill(pid_t(tree[k]), SIGTERM);
-    if (::kill(pid_t(pid), SIGTERM) == 0) {
-        if (on_message) on_message("Stopping " + what);
-    } else if (on_message) {
-        on_message("Could not stop " + what + ": " + std::strerror(errno));
-    }
+    looks_.ask("", [this, pid, what] {
+        const auto tree = process_tree(pid);                       // (deepest first: a batch waits for the run it started)
+        for (size_t k = tree.size(); k-- > 1;) ::kill(pid_t(tree[k]), SIGTERM);
+        const std::string said = ::kill(pid_t(pid), SIGTERM) == 0 ? "Stopping " + what : "Could not stop " + what + ": " + std::strerror(errno);
+        return [this, said] {
+            if (on_message) on_message(said);
+        };
+    });
 }
 
 }  // namespace lamina::app

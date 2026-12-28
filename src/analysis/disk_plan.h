@@ -2,9 +2,9 @@
 // ('--list-outputs', src/output_plan.h), then what the after-steps make of them: the mean-field grids and their stage
 // folder ('lamina meanfield', fieldset.h mean_field_work), TNG's own fields ('lamina tng-fields', tng_columns.h) and the
 // coarse copies ('lamina coarse'). lamina run's preflight checks each file system against it ('lamina diskplan --check'
-// does it for any caller). The fast-read copies ('lamina bricks') and the tessellation kept for Explore are listed where
-// asked for, and are no part of the need: their steps leave them out where they would leave less than kKeepFreeBytes
-// (util.h) free. Not counted: the void catalogue (small), a partition checkpoint (skipped without room) and
+// does it for any caller). The fast-read copies ('lamina bricks'), the tessellation kept for Explore and the tables of its
+// presets are listed where asked for, and are no part of the need: their steps leave them out where they would leave less
+// than kKeepFreeBytes (util.h) free. Not counted: the void catalogue (small), a partition checkpoint (skipped without room) and
 // '--scratch-dir' files (freed as the run ends).
 #pragma once
 #include <cstdint>
@@ -20,8 +20,10 @@ struct PlannedFile {
     int64_t bytes = 0;
     bool sure = true;     // false: it may be left out, or its size is an upper bound (why)
     std::string step;     // "run", "meanfield", "meanfield-extra" (TNG's own fields too), "meanfield-stage" (removed as the
-                          // step ends), "coarse", "bricks", "bricks-extra" (BRICK_GRIDS=all) or "tessellation"
+                          // step ends), "coarse", "bricks", "bricks-extra" (BRICK_GRIDS=all), "tessellation" or a table's
+                          // name (preset_needs.h; the fates': one file for each snapshot, once all are done)
     std::string why;
+    double memory = 0;    // of a table: the bytes it takes where this computer has fewer: it is left out
 };
 
 // The steps after a good run (the drivers' knobs).
@@ -36,6 +38,7 @@ struct AfterSteps {
     bool bricks_all = false;                  // ... and of the other grids
     bool tessellation = false;                // KEEP_TESSELLATION (the snapshot is the command's input)
     std::string tessellation_dir;             // TESSELLATION_FOLDER; '' = beside the data
+    std::vector<std::string> tables;          // EXPLORE_TABLES
 };
 
 struct DiskPlan {
@@ -47,7 +50,7 @@ struct DiskPlan {
         int64_t bytes = 0;            // all that lands there
         int64_t run = 0, meanfield = 0, stage = 0, coarse = 0;
     };
-    std::vector<Need> needs() const;  // per file system, without the copies and the tessellation
+    std::vector<Need> needs() const;  // per file system, without the copies, the tessellation and the tables
 };
 
 // 'run_cmd': the binary's command line as the driver runs it, '<binary> <input> <output root> <options...>' (without

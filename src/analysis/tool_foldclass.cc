@@ -396,6 +396,14 @@ int run_fold_class(int argc, char** argv) {
         std::vector<int32_t> grid;
         if (!no_grid) {
             std::vector<int32_t> label(of.begin(), of.end());
+            for (size_t d = 0; d < 3; d++)               // (from the grids' corner, not at 0 where the run was given '--box')
+                if (const double from = in.frame.lo_mpc[d] / in.frame.box_mpc(); from != 0)
+#pragma omp parallel for schedule(static)
+                    for (int64_t i = 0; i < now.n(); i++) {
+                        float& x = now.x[size_t(3 * i) + d];
+                        const float w = float(x - from - std::floor(x - from));
+                        x = w < 1.f ? w : 0.f;
+                    }
             grid = nearest_label_grid(now.x, 1.0, label, g);
             std::array<int64_t, 4> cells{};
             int64_t c1 = 0, c2 = 0, c3 = 0;

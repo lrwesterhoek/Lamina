@@ -41,8 +41,10 @@
 #include <sstream>
 #include <thread>
 
+#include "../analysis/cancel.h"
 #include "../analysis/explore_data.h"
 #include "../analysis/explore_slice.h"
+#include "../analysis/free_later.h"
 #include "../analysis/util.h"
 
 namespace lamina::app {
@@ -283,7 +285,8 @@ public:
 
     bool sums(const std::string& key, const char* cube, int64_t n, const std::function<void(int64_t, int64_t, char*)>& read,
               const std::vector<int>& axis, const std::vector<int64_t>& index, const std::vector<std::vector<double>>& w,
-              std::vector<std::vector<double>>& normal, std::vector<std::vector<double>>& plane) override {
+              std::vector<std::vector<double>>& normal, std::vector<std::vector<double>>& plane,
+              const std::function<bool()>& given_up) override {
         if (broken_.load()) return false;
         const int64_t layer = n * n * 3 * 4;
         if (n < 2 || layer > kSlabMax) return false;
@@ -297,7 +300,7 @@ public:
         auto fut = done.get_future();
         Job job{[&] {
                     try {
-                        return run(key, cube, n, read, axis, index, w, normal, plane);
+                        return run(key, cube, n, read, axis, index, w, normal, plane, given_up);
                     } catch (const std::exception& e) {
                         give_up(std::string("the GPU failed (") + e.what() + "): the CPU makes the sums");
                         return false;
@@ -311,6 +314,12 @@ public:
         }
         cv_.notify_all();
         ex::ForegroundRead::Pause pause;                   // (a load this thread's map waits on may go on meanwhile)
+        while (fut.wait_for(std::chrono::milliseconds(10)) != std::future_status::ready) {
+            if (!given_up()) continue;                     // (a job that runs stops by itself; one still queued goes)
+            std::lock_guard<std::mutex> l(lock_);
+            for (std::deque<Job>* q : {&front_, &back_})
+                if (std::erase_if(*q, [&](const Job& j) { return j.done == &done; })) return false;
+        }
         return fut.get();
     }
 
@@ -414,20 +423,23 @@ public:
             std::cerr << "gpu sums: grid sent and kept, n " << n << ", " << double(n * layer) / gb::kMemory << " GB, "
                       << ms_since(t0) << " ms" << std::endl;
     }
+    // (not waited for: the caller may be the screen's thread, and a pass under way takes up to some seconds; a run, which
+    // plans by the free memory, does wait: when_freed)
     void drop() override {
-        std::promise<bool> done;
-        auto fut = done.get_future();
+        const auto done = std::make_shared<std::promise<void>>();
         {
             std::lock_guard<std::mutex> l(lock_);
             if (stop_) return;
-            front_.push_back(Job{[this] {
+            held_.clear(), held_n_ = 0;
+            front_.push_back(Job{[this, done] {
                                      forget();
+                                     done->set_value();
                                      return true;
                                  },
-                                 &done});
+                                 nullptr});
         }
         cv_.notify_all();
-        (void)fut.get();
+        lamina::FreeLater::here().add([gone = done->get_future().share()] { gone.wait(); });
     }
 
     void cpu_pass(int64_t n, size_t planes, double ms) override {
@@ -712,8 +724,9 @@ private:
 
     bool run(const std::string& key, const char* cube, int64_t n, const std::function<void(int64_t, int64_t, char*)>& read,
              const std::vector<int>& axis, const std::vector<int64_t>& index, const std::vector<std::vector<double>>& w,
-             std::vector<std::vector<double>>& normal, std::vector<std::vector<double>>& plane) {
-        if (!device()) return false;
+             std::vector<std::vector<double>>& normal, std::vector<std::vector<double>>& plane,
+             const std::function<bool()>& given_up) {
+        if (given_up() || !device()) return false;
         const auto t0 = std::chrono::steady_clock::now();
         const int64_t layer = n * n * 3 * 4, per_slab = std::max<int64_t>(1, slab_bytes() / layer);
         const int64_t slabs = (n + per_slab - 1) / per_slab, grid_bytes = n * layer;
@@ -791,10 +804,11 @@ private:
                 if (rhi_->endOffscreenFrame() != QRhi::FrameOpSuccess) throw std::runtime_error("the GPU frame failed");
             };
             if (keep && kept_complete_) {
-                // a few slabs a frame, so that the application going stops a long pass within a frame
-                constexpr int64_t kFrameSlabs = 8;
+                // a few slabs a frame, so that the application going, or a map nobody waits for any more, stops a long
+                // pass within a frame
+                constexpr int64_t kFrameSlabs = 4;
                 for (int64_t b0 = 0; b0 < slabs; b0 += kFrameSlabs) {
-                    if (stopping()) {
+                    if (stopping() || given_up()) {
                         if (b0 == 0) u->release();
                         return false;
                     }
@@ -807,7 +821,7 @@ private:
             } else {
                 // slab by slab: read (or taken from the cached cube), sent, summed; kept when the grid fits
                 for (int64_t b = 0; b < slabs; b++) {
-                    if (stopping()) {
+                    if (stopping() || given_up()) {
                         if (b == 0) u->release();
                         return false;
                     }
@@ -826,7 +840,12 @@ private:
                         up->uploadStaticBuffer(buf, 0, quint32(bytes), cube + s * layer);
                     } else {
                         host.resize(size_t(bytes));
-                        read(s, e, host.data());
+                        try {
+                            read(s, e, host.data());
+                        } catch (const lamina::Cancelled&) {
+                            up->release();
+                            return false;
+                        }
                         up->uploadStaticBuffer(buf, 0, quint32(bytes), host.data());
                     }
                     frame([&](QRhiCommandBuffer* cb) {
