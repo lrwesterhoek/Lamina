@@ -77,9 +77,9 @@ def plot_alignment(t, where, path):
         for r in rows:
             ax.stairs(t["hist_cos"][r, p], np.asarray(t["cos_edges"], float), color=colors[r], lw=1.8, label=labels[r])
         style.level(ax, 0.5, "random directions")
-        ax.set(xlabel=f"cos of the angle between the {pair}", ylabel="probability density", xlim=(-1, 1))
+        ax.set(xlabel="cos θ", ylabel="probability density", xlim=(-1, 1))
         ax.legend(loc="upper left")
-        style.title(ax, "tidal torques", *where)
+        style.title(ax, pair, *where)
         style.save_figure(fig, style.part(path, name))
     fig, ax = style.line_figure()
     for j, (_cos, angle, pair, _name, color) in enumerate(PAIRS):
@@ -119,7 +119,7 @@ def plot_amplitude(t, where, path):
             print(f"    linear growth reaches the final spin {label} at a median {t['stat'][-1, names.index(key), 0]:.2f} of the time")
         if abs(float(t["@redshift"])) < 0.05:
             style.level(ax, x=PDH_T_LIN, label=PDH)
-        ax.set(xlabel="time when linear growth reaches the final spin / time of the output", ylabel="probability density")
+        ax.set(xlabel="$t_\\mathrm{lin}/t$", ylabel="probability density")
         style.finish(fig, ax, style.part(path, "growth_time"), "tidal torques", *where)
     return True
 
@@ -131,7 +131,7 @@ def plot_scales(t, where, path):
     f = np.asarray(t["scan_factors"], float)
     if not rows or len(f) < 2:
         return False
-    for w, (name, ylabel) in enumerate((("initial", "median cos of predicted and initial spin"), ("final", "median cos of predicted and final spin"),
+    for w, (name, ylabel) in enumerate((("initial", "median cos θ"), ("final", "median cos θ"),
                                         ("size", "median predicted spin / initial spin"))):
         fig, ax = style.line_figure()
         for r in rows:
@@ -142,8 +142,8 @@ def plot_scales(t, where, path):
         ax.set_xscale("log")
         ax.set_xticks(f, [f"{v:g}" for v in f])
         ax.minorticks_off()
-        ax.set(xlabel="smoothing radius / radius of the halo's matter at the start", ylabel=ylabel)
-        style.finish(fig, ax, style.part(path, name), "tidal torques", *where)
+        ax.set(xlabel="smoothing radius / Lagrangian radius", ylabel=ylabel)
+        style.finish(fig, ax, style.part(path, name), "tidal torques" if name == "size" else f"predicted and {name} spin", *where)
     return True
 
 
@@ -159,8 +159,8 @@ def plot_axes(t, where, path):
         ax.text(j, i, f"{m[i, j]:.2f}", ha="center", va="center", color="white" if m[i, j] < 0.6 else "black")
     ax.set_xticks(range(3), ["fastest", "intermediate", "slowest"])
     ax.set_yticks(range(3), ["long", "intermediate", "short"], rotation=90, va="center")
-    ax.set(xlabel="axis of the tides, by collapse", ylabel="axis of the halo's matter at the start")
-    fig.colorbar(shown, ax=ax, label="median |cos| of the angle (random: 0.5)", fraction=0.046, pad=0.04)
+    ax.set(xlabel="tidal axis (by collapse)", ylabel="inertia axis")
+    fig.colorbar(shown, ax=ax, label="median |cos θ|", fraction=0.046, pad=0.04)
     style.title(ax, "tidal torques", *where)
     style.save_figure(fig, style.part(path, "tensors"))
 
@@ -169,8 +169,8 @@ def plot_axes(t, where, path):
     ax.scatter(t["halo_mass_msun"][ok], t["cos_ttt_final"][ok], s=6, alpha=0.5, lw=0, color=style.COLORS[1])
     style.level(ax, 0)
     ax.set_xscale("log")
-    ax.set(xlabel="halo mass [$M_⊙$]", ylabel="cos of the angle between predicted and final spin", ylim=(-1.02, 1.02))
-    style.finish(fig, ax, style.part(path, "halos"), "tidal torques", *where)
+    ax.set(xlabel="halo mass [$M_⊙$]", ylabel="cos θ", ylim=(-1.02, 1.02))
+    style.finish(fig, ax, style.part(path, "halos"), "predicted and final spin", *where)
     return True
 
 

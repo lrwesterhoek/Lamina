@@ -286,11 +286,16 @@ if rc == 0:
     pb.style.save_figure = lambda fig, path, **kw: axes.add((fig.axes[0].get_xlabel()[0], fig.axes[0].get_ylabel()[0]))
     pb.maps(pb.Fates(pb.lamina.read_table(TMP / "a.h5")), TMP)
     kept = []
-    pb.style.save_figure = lambda fig, path, **kw: kept.append(fig.axes[0].lines[0].get_data())
     walls = pb.lamina.read_table(TMP / "a4.h5")
+    bins = len(walls["wall_bin_median"])                                     # (an error bar is a line of its own, of three points a bin)
+    pb.style.save_figure = lambda fig, path, **kw: kept.extend(q.get_data() for q in fig.axes[0].lines if len(q.get_xdata()) == bins)
     pb.by_wall([pb.Fates(walls)], TMP)
-    check("  voids_gone_by_wall: the walls in per cent of the centre's density, the shares of those bins",
-          np.allclose(kept[0], (100 * walls["wall_bin_median"], walls["snap3_share_by_wall"][:, 2])), str(kept))
+    check("  voids_gone_by_wall: the walls in per cent of the centre's density, the shares of those bins that merged and that collapsed",
+          len(kept) == 2 and all(np.allclose(kept[k], (100 * walls["wall_bin_median"], walls["snap3_share_by_wall"][:, k])) for k in (0, 1)), str(kept))
+    kept.clear()
+    pb.by_wall([pb.Fates(walls, "one"), pb.Fates(walls, "the other")], TMP)
+    check("  of two tables: merged and collapsed together, a line each",
+          len(kept) == 2 and all(np.allclose(line[1], walls["snap3_share_by_wall"][:, 2]) for line in kept), str(kept))
     pb.style.save_figure = save
     check("  the maps are cuts across x: y and z on their axes", axes == {("y", "z")}, str(axes))
 

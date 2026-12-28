@@ -44,8 +44,8 @@ def multistream(ts, labels, out):
     top = _both(ax, 1 + z, lambda k: np.array([t[k] for t in ts]), "@multi_in_rv_mean_{}", "@multi_in_rv_err_{}", ("ref", "pair"), labels)
     style.redshift_axis(ax, z)
     style.from_zero(ax, top, percent=True)
-    ax.set_ylabel("multi-stream volume in the voids")
-    return style.finish(fig, ax, out / "multistream_in_voids.png", "the same voids twice")
+    ax.set_ylabel("multi-stream volume fraction")
+    return style.finish(fig, ax, out / "multistream_in_voids.png", "the same voids twice", "within $R_v$")
 
 
 def shape(ts, labels, out):
@@ -56,7 +56,7 @@ def shape(ts, labels, out):
     z = np.array([t["@redshift"] for t in ts])
     _both(ax, 1 + z, lambda k: np.array([t[k] for t in ts]), "@c_a_mean_{}", "@c_a_err_{}", ("ref", "test"), labels)
     style.redshift_axis(ax, z)
-    ax.set(ylim=(0, 1), ylabel="axis ratio c/a of the voids")
+    ax.set(ylim=(0, 1), ylabel="axis ratio c/a")
     return style.finish(fig, ax, out / "void_shape.png", "the same voids twice")
 
 
@@ -67,7 +67,7 @@ def profile(t, labels, out):
     fig, ax = style.line_figure()
     top = _both(ax, t["multi_profile_r"], lambda k: t[k], "multi_profile_{}", "multi_profile_err_{}", ("ref", "pair"), labels, band=True)
     style.from_zero(ax, top, percent=True)
-    ax.set(xlim=(0, 2), xlabel="distance from the centre r/$R_v$", ylabel="multi-stream share of the volume")
+    ax.set(xlim=(0, 2), xlabel="$r/R_v$", ylabel="multi-stream volume fraction")
     return style.finish(fig, ax, out / "multistream_by_distance.png", "the same voids twice", style.at_redshift(t["@redshift"]))
 
 

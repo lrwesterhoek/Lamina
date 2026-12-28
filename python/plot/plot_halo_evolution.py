@@ -240,7 +240,7 @@ def deformation(t, sim, subfind0, outdir: Path, tag="", attrs=None) -> list:
                 style.line(ax, radii, val[i], color=color, lw=1.2, ms=4)
                 hollow(ax, radii, val[i], ~resolved[i], color)
         ax.set_xscale("log")
-        ax.set(xlabel="distance from the centre r/$R_\\mathrm{200c}$", ylabel=f"axis ratio {label}", ylim=(0, 1.05))
+        ax.set(xlabel="$r/R_\\mathrm{200c}$", ylabel=f"axis ratio {label}", ylim=(0, 1.05))
         style.log_ticks(ax.xaxis)
         fig.colorbar(plt.cm.ScalarMappable(norm, cmap), ax=ax, label=clock)
         done(fig, ax, f"{key}_radius", "shape against radius")
@@ -254,9 +254,9 @@ def deformation(t, sim, subfind0, outdir: Path, tag="", attrs=None) -> list:
         if j != outer:
             style.line(ax, x, np.degrees(np.arccos(np.clip(e["sr_major_cos"][:, j], 0, 1))), color=color, label=names[j], ms=4)
     finish(ax)
-    ax.set(ylabel=f"angle to the long axis at {names[outer]} [°]", ylim=(0, 90))
+    ax.set(ylabel="misalignment angle [°]", ylim=(0, 90))
     style.legend(ax, title="at")
-    done(fig, ax, "twist", "twist of the long axis")
+    done(fig, ax, "twist", f"long axis against that at {names[outer]}")
     return written
 
 
@@ -274,7 +274,7 @@ def tree_diagram(t, sim, subfind0, outdir: Path, tag="", attrs=None) -> list:
     if "tree_env_smooth" in e and np.isfinite(e["tree_env_smooth"]).any():
         radii = e.get("env_smooth_mpc", np.arange(e["tree_env_smooth"].shape[1], dtype=float))
         j = int(np.argmax(radii))
-        views.append(("density", e["tree_env_smooth"][:, j], f"{style.MAP_LABELS['density']}, smoothed over {radii[j]:g} Mpc", LogNorm(), "magma"))
+        views.append(("density", e["tree_env_smooth"][:, j], f"{style.MAP_LABELS['density']} ({radii[j]:g} Mpc smoothing)", LogNorm(), "magma"))
     if "tree_web_class" in e and (e["tree_web_class"] >= 0).any():
         web = e["tree_web_class"].astype(float)
         views.append(("web", np.where(web >= 0, web, np.nan), "", BoundaryNorm(np.arange(-0.5, 4), 4), ListedColormap(style.shades(4))))
@@ -297,7 +297,7 @@ def tree_diagram(t, sim, subfind0, outdir: Path, tag="", attrs=None) -> list:
         if name == "web":
             bar.set_ticks(range(4), labels=WEB_NAMES)
         finish(ax)
-        ax.set(yticks=[], ylim=(row.min() - 1, row.max() + 1), ylabel="branches of the merger tree")
+        ax.set(yticks=[], ylim=(row.min() - 1, row.max() + 1), ylabel="merger tree branch")
         style.title(ax, "merger tree", f"subhalo {subfind0}", sim)
         written.append(style.part(outdir / f"subhalo{subfind0}_tree{tag}.png", name))
         style.save_figure(fig, written[-1])

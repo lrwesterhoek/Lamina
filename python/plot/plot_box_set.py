@@ -42,7 +42,7 @@ def _counts(t, path, key, heading, theory=False):
         r, th = t["sf_theory_r_mpc"], t["sf_theory_dn_dlnr"]
         near = (r > x[ok].min() * 0.8) & (r < x[ok].max() * 1.25) & (th > 0.02 * y[ok].min())
         ax.plot(r[near], th[near], color=style.MUTED, lw=1.2, ls="--", label="linear theory")
-    ax.set(xscale="log", yscale="log", xlabel="radius of the void [Mpc]", ylabel="voids per Mpc³ and ln R")
+    ax.set(xscale="log", yscale="log", xlabel="void radius [Mpc]", ylabel="$dn/d\\ln R$ [Mpc⁻³]")
     style.log_ticks(ax.xaxis)
     style.log_ticks(ax.yaxis, plain=False)
     style.legend(ax)
@@ -72,11 +72,11 @@ def one_box(t, path):
     x, y = middles(t)[ok], t["dn_dlnr"][ok]
     style.line(ax, x, t["dn_dlnr_scatter"][ok] / y, label="one box")
     style.line(ax, x, t["dn_dlnr_err"][ok] / y, label=f"all {int(t['@n_boxes'])} boxes")
-    ax.set(xscale="log", xlabel="radius of the void [Mpc]", ylabel="error of the number of voids")
+    ax.set(xscale="log", xlabel="void radius [Mpc]", ylabel="relative error of $dn/d\\ln R$")
     style.log_ticks(ax.xaxis)
     style.from_zero(ax, float(np.nanmax(t["dn_dlnr_scatter"][ok] / y)), percent=True)
     style.legend(ax)
-    return style.finish(fig, ax, path, "what more boxes gain", of_boxes(t), style.at_redshift(t["@redshift"]))
+    return style.finish(fig, ax, path, "scatter between boxes", of_boxes(t), style.at_redshift(t["@redshift"]))
 
 
 def size_bins(t):
@@ -95,9 +95,9 @@ def profile(t, path):
     for i, c, label in rows:
         style.line(ax, t["bins"], t["density"][i], err=t["density_err"][i], color=c, marker=None, label=label)
     style.level(ax, RHO_BAR)
-    ax.set(xlabel="distance from the centre [radii of the void]", ylabel="density ρ/ρ̄", xlim=(0, None))
+    ax.set(xlabel="$r/R_v$", ylabel="density ρ/ρ̄", xlim=(0, None))
     style.from_zero(ax, float(np.nanmax(t["density"][[i for i, _, _ in rows]])))
-    style.legend(ax, title="radius of the void")
+    style.legend(ax, title="void radius")
     return style.finish(fig, ax, path, "density around the voids", of_boxes(t), style.at_redshift(t["@redshift"]))
 
 
@@ -112,9 +112,9 @@ def flow(t, path):
         ax.plot(t["bins"], t["v_r_linear"][i], color=c, lw=1.2, ls="--")
     style.level(ax, 0)
     style.dashed(ax, "linear theory")
-    ax.set(xlabel="distance from the centre [radii of the void]", ylabel="outflow velocity [km/s]", xlim=(0, None))
+    ax.set(xlabel="$r/R_v$", ylabel="outflow velocity [km/s]", xlim=(0, None))
     style.few_ticks(ax.yaxis)
-    style.legend(ax, title="radius of the void")
+    style.legend(ax, title="void radius")
     return style.finish(fig, ax, path, "outflow from the voids", of_boxes(t), style.at_redshift(t["@redshift"]))
 
 
@@ -147,7 +147,7 @@ def what_changes(t, path):
     streams = np.isfinite(t["change"][number(t, "multi_stream")])            # (else the coarser count of cells)
     rows = [(str(label), v, v - e, v + e) for name, label, v, e in zip(t["names"], t["labels"], t["change"], t["change_err"])
             if np.isfinite(v) and not (streams and str(name).startswith("touched"))]
-    return style.changes(rows, "change from {} to {}".format(*universes(t)), path, *of_pairs(t), errors=True) if rows else None
+    return style.changes(rows, f"change relative to {universes(t)[0]}", path, universes(t)[1], *of_pairs(t), errors=True) if rows else None
 
 
 def each_pair(t, path):
@@ -162,7 +162,7 @@ def each_pair(t, path):
     style.line(ax, x, y, ls="", label="one pair")
     style.line(ax, [0.5, n + 0.5], [mean, mean], color=style.COLORS[1], marker=None, band=([mean - err] * 2, [mean + err] * 2), label="all pairs")
     style.level(ax, 0)
-    ax.set(xlabel="pair of boxes", ylabel="change in multi-stream volume", xlim=(0.5, n + 0.5))
+    ax.set(xlabel="pair", ylabel="$ΔV_\\mathrm{ms}/V_\\mathrm{ms}$", xlim=(0.5, n + 0.5))
     ax.xaxis.get_major_locator().set_params(integer=True)
     low, high = min(0.0, y.min()), max(0.0, y.max())
     ax.set_ylim(low - 0.08 * (high - low) if low < 0 else 0, high + 0.08 * (high - low) if high > 0 else 0)
@@ -180,7 +180,7 @@ def number_of_each_size(t, path):
     fig, ax = style.line_figure()
     style.line(ax, middles(t)[ok], t["dn_dlnr_change"][ok], err=t["dn_dlnr_change_err"][ok])
     style.level(ax, 0)
-    ax.set(xscale="log", xlabel="radius of the void [Mpc]", ylabel="change in the number of voids")
+    ax.set(xscale="log", xlabel="void radius [Mpc]", ylabel="$ΔN/N$")
     style.log_ticks(ax.xaxis)
     style.few_ticks(ax.yaxis)
     style.percent(ax.yaxis)
@@ -198,7 +198,7 @@ def streams_around(t, path):
         style.line(ax, t["multi_stream_bins"], y, color=color, marker=None, band=(y - e, y + e), label=name)
         top = max(top, float(np.nanmax(y + e)))
     style.from_zero(ax, top, percent=True)
-    ax.set(xlabel="distance from the centre [radii of the void]", ylabel="multi-stream share of the volume", xlim=(0, None))
+    ax.set(xlabel="$r/R_v$", ylabel="multi-stream volume fraction", xlim=(0, None))
     return style.finish(fig, ax, path, *of_pairs(t, streams=True))
 
 
@@ -213,7 +213,7 @@ def change_around(t, path):
     fig, ax = style.line_figure()
     style.line(ax, t["multi_stream_bins"][ok], y[ok], err=e[ok])
     style.level(ax, 0)
-    ax.set(xlabel="distance from the centre [radii of the void]", ylabel="change in multi-stream volume", xlim=(0, None))
+    ax.set(xlabel="$r/R_v$", ylabel="$ΔV_\\mathrm{ms}/V_\\mathrm{ms}$", xlim=(0, None))
     style.few_ticks(ax.yaxis)
     style.percent(ax.yaxis)
     return style.finish(fig, ax, path, universes(t)[1], *of_pairs(t, streams=True))

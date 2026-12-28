@@ -83,7 +83,7 @@ def by_wall(t, out, *heading):
     n = np.asarray(t["cut_voids"], dtype=float)
     ok = n >= 3
     style.line(ax, t["cut_ratio"][ok], n[ok], marker=None)
-    ax.set(xscale="log", yscale="log", xlabel="density of the wall over the centre's, at least", ylabel="voids")
+    ax.set(xscale="log", yscale="log", xlabel="minimum $ρ_\\mathrm{wall}/ρ_\\mathrm{centre}$", ylabel="number of voids")
     style.log_ticks(ax.xaxis)
     style.log_ticks(ax.yaxis)
     return style.finish(fig, ax, out / "voids_by_wall.png", TITLE, *heading)
@@ -97,7 +97,7 @@ def network(t, out, *heading):
     style.line(ax, x[:last + 1], y[:last + 1], marker=None)
     style.from_zero(ax, 1.0, percent=True)
     style.few_ticks(ax.xaxis)
-    ax.set(xlabel="density of the highest wall ρ/ρ̄", ylabel="box in the largest group of voids", xlim=(0, x[last]))
+    ax.set(xlabel="maximum wall density ρ/ρ̄", ylabel="volume fraction of the largest group", xlim=(0, x[last]))
     return style.finish(fig, ax, out / "voids_join_into_a_network.png", TITLE, *heading)
 
 
@@ -107,7 +107,7 @@ def noise(t, out, *heading):
     x, n, alone = t["noise_level"], np.asarray(t["noise_voids"], dtype=float), np.asarray(t["noise_alone"])
     style.line(ax, x, np.where(n > 0, n, np.nan), marker=None, label="voids of the box")
     style.line(ax, x, np.where(alone >= 0.1, alone, np.nan), marker=None, color=style.MUTED, ls="--", label="of a box of noise alone")
-    ax.set(yscale="log", xlabel="wall above the centre, in units of the noise", ylabel="voids")
+    ax.set(yscale="log", xlabel="wall height / noise", ylabel="number of voids")
     style.log_ticks(ax.yaxis)
     return style.finish(fig, ax, out / "voids_above_noise.png", "voids and the particles' noise", *heading)
 

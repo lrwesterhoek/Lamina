@@ -33,7 +33,7 @@ def plot_stack(t, sim, path, linear=True, fields=MEASURED):
 
     def finish(fig, ax, k, name, ylabel, **legend):
         style.level(ax, x=1)
-        ax.set(xlabel=f"distance from the centre r/{radius}", ylabel=ylabel)
+        ax.set(xlabel=f"$r$/{radius}", ylabel=ylabel)
         if shown:
             ax.legend(**legend)
         else:
@@ -44,7 +44,7 @@ def plot_stack(t, sim, path, linear=True, fields=MEASURED):
 
     for k, name, ylabel, one in (("density", "density", style.MAP_LABELS["density"], 1.0),
                                  ("v_r", "outflow", "outflow velocity [km/s]", 0.0),
-                                 ("single", "share of the shell with one stream", "share with one stream", None)):
+                                 ("single", "single-stream volume", "single-stream volume fraction", None)):
         if k not in fields or f"{k}_mean" not in t:
             continue
         fig, ax = style.line_figure()

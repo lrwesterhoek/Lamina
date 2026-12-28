@@ -70,7 +70,7 @@ def halos(t, out):
     ax.set_xscale("log")
     style.from_zero(ax, 1.0, percent=True)
     ax.set_ylim(top=1.04)                                            # (room for the points at 100%)
-    ax.set(xlabel=f"{'mass of the group' if t['@halo_mass'] == 'FoF mass' else '$M_{200c}$'} [$h^{{-1}}\\,M_\\odot$]", ylabel="share of the halos")
+    ax.set(xlabel=f"{'FoF mass' if t['@halo_mass'] == 'FoF mass' else '$M_{200c}$'} [$h^{{-1}}\\,M_\\odot$]", ylabel="halo fraction")
     return style.finish(fig, ax, out / "halos.png", TITLE, style.at_redshift(t.get("@redshift")))
 
 
@@ -108,9 +108,9 @@ def main(argv=None):
     style.apply()
     for name in ("folded", "halos"):                                # (not in every table)
         style.remove_figure(out / f"{name}.png")
-    done = [class_map(t, out), per_environment(t, [(t["mass_fraction"], "of the mass"), (t["volume_fraction"], "of the volume")], "shares", "share", out)]
+    done = [class_map(t, out), per_environment(t, [(t["mass_fraction"], "mass"), (t["volume_fraction"], "volume")], "shares", "fraction", out)]
     if "multistream_volume" in t:
-        done.append(per_environment(t, [(t["multistream_volume"], "")], "folded", "multi-stream share of its volume", out))
+        done.append(per_environment(t, [(t["multistream_volume"], "")], "folded", "multi-stream volume fraction", out))
     if "halo" in t:
         done.append(halos(t, out))
     print(f"    {', '.join(d for d in done if d)} (.png and .pdf) under {out}")

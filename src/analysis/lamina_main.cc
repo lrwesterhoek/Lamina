@@ -279,7 +279,7 @@ const std::vector<CommandGroup>& command_groups() {
           {"convergence", "the voids of a coarser grid or another output, one by one", run_convergence},
           {"track", "the deepest voids followed back in time", run_track},
           {"fate", "which voids survive, merge or split between snapshots", run_fate},
-          {"basins", "which voids grow, merge or are crushed", run_basins},
+          {"basins", "which voids grow, merge or collapse", run_basins},
           {"void-tree", "which void lies inside which", run_void_tree},
           {"phi-voids", "the potential's maxima among the voids", run_phi_voids}}},
         {"Fields",

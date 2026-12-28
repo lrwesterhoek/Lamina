@@ -73,7 +73,7 @@ def plot_profile(radii, profile, lo, hi, redshift, output_path):
         style.chance_band(ax, radii, lo, hi, "95% of random positions")
     style.line(ax, radii, profile, label='around the maxima of the potential')
     style.level(ax, 0)
-    ax.set(xlabel='distance from the maximum [Mpc]', ylabel='mean ' + style.MAP_LABELS['delta'])
+    ax.set(xlabel='r [Mpc]', ylabel='mean ' + style.MAP_LABELS['delta'])
     style.legend(ax)
     style.title(ax, 'density around the maxima of the potential', style.at_redshift(redshift))
     style.save_figure(fig, output_path)
@@ -130,7 +130,7 @@ def plot_profile_evolution(profile_rows):
         style.line(ax, r['radii'], r['profile'], color=color, label=style.at_redshift(r['z']), marker=None,
                    band=(r['lo'], r['hi']) if config.SHOW_NULL_BANDS else None)
     style.level(ax, 0)
-    ax.set(xlabel='distance from the maximum [Mpc]', ylabel='mean ' + style.MAP_LABELS['delta'])
+    ax.set(xlabel='r [Mpc]', ylabel='mean ' + style.MAP_LABELS['delta'])
     style.legend(ax, title='shaded: 95% of random positions' if config.SHOW_NULL_BANDS else None)
     style.title(ax, 'density around the maxima of the potential')
     style.save_figure(fig, Path(OUTPUT_DIR) / 'phi_delta_profile_evolution.png')

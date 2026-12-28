@@ -170,10 +170,10 @@ def plot_one(t: dict, sim: str, subfind0: int, outdir: Path, tag: str = "", attr
     if not draw("shape", [(t["b_over_a"], "b/a"), (t["c_over_a"], "c/a"), (t["triaxiality"], "triaxiality T")], "shape",
                 ylim=(0, 1.05), heading=heading):
         print("    no shape: snapshot and group catalogue missing, see the Data tab")
-    draw("orientation", [(t["major_axis_cos"], "long axis"), (t["spin_cos"], "spin")], "|cos| of the angle to the last one",
+    draw("orientation", [(t["major_axis_cos"], "long axis"), (t["spin_cos"], "spin")], "|cos θ| to the final direction",
          ylim=(0, 1.05), heading=heading)
     if "env_density" in t:
-        draw("density", [(t["env_density"], None)], style.MAP_LABELS["density"] + " at the halo", level=1, log=True, heading=heading)
+        draw("density", [(t["env_density"], None)], "local density ρ/ρ̄", level=1, log=True, heading=heading)
     outdir.mkdir(parents=True, exist_ok=True)
     np.savez_compressed(outdir / f"subhalo{subfind0}_branch{tag}.npz", **recorded(attrs),
                         **{k: v for k, v in t.items() if isinstance(v, np.ndarray)})
@@ -194,9 +194,9 @@ def plot_environment(t: dict, sim: str, subfind0: int, outdir: Path, tag: str = 
         sm = e["env_smooth"]
         radii = e.get("env_smooth_mpc", np.arange(sm.shape[1], dtype=float))
         drawn |= draw("density", [(sm[:, r], f"smoothed over {radii[r]:g} Mpc" if radii[r] > 0 else "not smoothed") for r in range(sm.shape[1])],
-                      style.MAP_LABELS["density"] + " at the halo", colors=style.shades(sm.shape[1]), level=1, log=True, heading=heading)
+                      "local density ρ/ρ̄", colors=style.shades(sm.shape[1]), level=1, log=True, heading=heading)
     if "tidal_eigenvalues" in e and np.isfinite(e["tidal_eigenvalues"]).any():
-        drawn |= draw("tide", [(e["tidal_eigenvalues"][:, k], f"$λ_{k + 1}$") for k in range(3)], "eigenvalues of the tidal tensor",
+        drawn |= draw("tide", [(e["tidal_eigenvalues"][:, k], f"$λ_{k + 1}$") for k in range(3)], "tidal eigenvalues λ",
                       level=float(attrs.get("lambda_th", 0.0)), over=lambda ax, _x: ax.set_yscale("symlog", linthresh=0.1), heading=heading)
         web = e["web_class"].astype(float)
         draw("web", [(np.where(web >= 0, web, np.nan), None)], "", heading=heading, ylim=(-0.4, len(WEB_NAMES) - 0.6),
@@ -204,7 +204,7 @@ def plot_environment(t: dict, sim: str, subfind0: int, outdir: Path, tag: str = 
         draw("alignment", [(e["spin_tidal_cos"][:, 0], "spin, axis of fastest collapse"), (e["spin_tidal_cos"][:, 2], "spin, filament axis"),
                            (e["major_tidal_cos"][:, 2], "long axis, filament axis"),
                            (e["minor_tidal_cos"][:, 0], "short axis, axis of fastest collapse")],
-             "|cos| of the angle between", level=0.5, ylim=(0, 1.05), heading=heading)
+             "|cos θ|", level=0.5, ylim=(0, 1.05), heading=heading)
     if "void_x" in e:
         vx = e["void_x"]
 
@@ -213,7 +213,7 @@ def plot_environment(t: dict, sim: str, subfind0: int, outdir: Path, tag: str = 
             if within.any():
                 ax.plot(np.asarray(x)[within], vx[within], "o", ms=9, mfc="none", mec=style.INK, label="inside its underdense part")
         drawn |= draw("void", [(vx, "to its edge"), (e.get("void_x_interior", np.full(len(vx), np.nan)), "to its underdense part")],
-                      "distance to the nearest void / its radius", level=1, over=inside, heading=heading)
+                      "void distance / void radius", level=1, over=inside, heading=heading)
     if "it_b_over_a" in e and np.isfinite(e["it_b_over_a"]).any():
         def mass_tensor(ax, x):
             for color, k in zip(style.COLORS, ("b_over_a", "c_over_a")):

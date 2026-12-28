@@ -115,7 +115,7 @@ def plot_phase_space(t, where, path):
             fig.colorbar(shown, ax=ax, label="median time since infall [Gyr]")
         style.level(ax, 0)
         style.level(ax, x=1)
-        ax.set(xlim=(0, xm), ylim=(-vm, vm), xlabel=f"distance from the host / {_r200(t)}", ylabel="radial velocity / $V_\\mathrm{200}$")
+        ax.set(xlim=(0, xm), ylim=(-vm, vm), xlabel=f"$r$/{_r200(t)}", ylabel="$v_r/V_\\mathrm{200}$")
         style.finish(fig, ax, style.part(path, name), "satellites", *where)
     return True
 
@@ -138,7 +138,7 @@ def plot_census(t, where, path):
         ax.bar(xs, share[:, c], 0.7, bottom=bottom, color=CLASS_COLORS[c], ec="white", lw=0.6, label=name)
         bottom += share[:, c]
     style.categories(ax, shown, "host mass")
-    ax.set(ylabel="share of the satellites", ylim=(0, 1))
+    ax.set(ylabel="satellite fraction", ylim=(0, 1))
     style.percent(ax.yaxis)
     ax.legend(loc="upper left", bbox_to_anchor=(1.01, 1.0))
     style.title(ax, "satellites", *where)
@@ -149,7 +149,7 @@ def plot_census(t, where, path):
         fig, ax = style.line_figure()
         style.line(ax, xs, pre[:, 0], err=_err(pre), color=style.COLORS[0], ls="")
         style.categories(ax, shown, "host mass")
-        ax.set(ylabel="satellites once in another group first", ylim=(0, 1))
+        ax.set(ylabel="pre-processed fraction", ylim=(0, 1))
         style.percent(ax.yaxis)
         style.finish(fig, ax, style.part(path, "preprocessed"), "satellites", *where)
 
@@ -190,12 +190,12 @@ def plot_fractions(t, where, path):
         ax.set_ylim(0, 1.02)
         style.percent(ax.yaxis)
 
-    xlabel = f"distance from the host today / {_r200(t)}"
+    xlabel = f"$r$/{_r200(t)}"
     drawn = _per_host(t, _centres(t["x_edges"]), "ever_inside", style.part(path, "ever_inside"), xlabel,
-                      "satellites that have been inside $R_\\mathrm{200}$", where, axes)
+                      "fraction once inside $R_\\mathrm{200}$", where, axes)
     if drawn:
         _per_host(t, _centres(t["x_edges"]), "peri_passed", style.part(path, "pericentre"), xlabel,
-                  "satellites past a pericentre", where, axes)
+                  "fraction past pericentre", where, axes)
     return drawn
 
 
@@ -203,10 +203,10 @@ def plot_mass_loss(t, where, path):
     """Median M / M_peak ('<path>_mass.png') and Vmax / Vmax_peak ('<path>_vmax.png') against the time since infall, per
     host-mass bin."""
     drawn = _per_host(t, _centres(t["t_edges"]), "mass_ratio", style.part(path, "mass"), "time since infall [Gyr]",
-                      "median mass / peak mass", where)
+                      "median $M/M_\\mathrm{peak}$", where)
     if drawn:
         _per_host(t, _centres(t["t_edges"]), "vmax_ratio", style.part(path, "vmax"), "time since infall [Gyr]",
-                  "median $V_\\mathrm{max}$ / its peak", where)
+                  "median $V_\\mathrm{max}/V_\\mathrm{peak}$", where)
     return drawn
 
 
@@ -232,7 +232,7 @@ def plot_orbits(t, where, path):
     for r in rows:
         style.line(ax, k, count[r] / max(count[r].sum(), 1), color=colors[r], label=labels[r])
     ax.set_xticks(k, [str(i) for i in k[:-1]] + [f"{k[-1]} or more"])
-    ax.set(xlabel="pericentres passed", ylabel="share of the satellites", ylim=(0, None))
+    ax.set(xlabel="number of pericentres", ylabel="satellite fraction", ylim=(0, None))
     style.percent(ax.yaxis)
     style.finish(fig, ax, style.part(path, "count"), "orbits of the satellites", *where)
 
@@ -258,7 +258,7 @@ def plot_merging(t, where, path):
         return False
     e = np.asarray(t["mu_edges"], float)
     mu = np.sqrt(e[1:] * e[:-1])
-    ratio_label = "satellite mass / host mass at infall"
+    ratio_label = "infall mass ratio"
     merged, predicted = _stat(t, "merged")[-1], _stat(t, "merged_predicted")[-1]
     drawn = np.isfinite(merged[:, 0]).any() or np.isfinite(predicted[:, 0]).any()
 
@@ -271,14 +271,14 @@ def plot_merging(t, where, path):
         style.line(ax, mu, merged[:, 0], color=style.COLORS[0], label="measured", band=(merged[:, 1], merged[:, 2]))
         style.line(ax, mu, predicted[:, 0], color=style.COLORS[1], label="Boylan-Kolchin et al. (2008)", band=(predicted[:, 1], predicted[:, 2]))
         mass_ratios(ax)
-        ax.set(xlabel=ratio_label, ylabel="satellites merged by now", ylim=(0, 1.02))
+        ax.set(xlabel=ratio_label, ylabel="merged fraction", ylim=(0, 1.02))
         style.percent(ax.yaxis)
         style.finish(fig, ax, style.part(path, "fraction"), "mergers of the satellites", *where)
 
     def ratio_axes(ax):
         style.level(ax, 0)
         mass_ratios(ax)
-    _per_host(t, mu, "log_tau_ratio", style.part(path, "ratio"), ratio_label, "log₁₀ merging time measured / predicted", where, ratio_axes)
+    _per_host(t, mu, "log_tau_ratio", style.part(path, "ratio"), ratio_label, "log₁₀ $t_\\mathrm{measured}/t_\\mathrm{predicted}$", where, ratio_axes)
 
     tm, tb, m = (np.asarray(t[k], float) for k in ("mrg_tau_merge_gyr", "mrg_tau_bk08_gyr", "mrg_mu_infall"))
     f = np.isfinite(tm) & np.isfinite(tb) & (tm > 0) & (tb > 0)
@@ -292,7 +292,7 @@ def plot_merging(t, where, path):
         ax.set_yscale("log")
         for axis in (ax.xaxis, ax.yaxis):
             style.log_ticks(axis)
-        ax.set(xlabel="predicted merging time [Gyr]", ylabel="measured merging time [Gyr]")
+        ax.set(xlabel="$t_\\mathrm{predicted}$ [Gyr]", ylabel="$t_\\mathrm{measured}$ [Gyr]")
         style.finish(fig, ax, style.part(path, "times"), "mergers of the satellites", *where)
     return drawn
 
@@ -312,8 +312,8 @@ def plot_infall(t, where, path):
             if np.isfinite(h[r, p]).any():
                 ax.stairs(h[r, p], np.asarray(t["cos_edges"], float), color=colors[r], lw=1.8, label=labels[r])
         style.level(ax, 1)
-        ax.set(xlabel=f"|cos| of the angle between infall and the {axis}", ylabel="satellites / random directions", xlim=(0, 1))
-        style.finish(fig, ax, style.part(path, name), "infall of the satellites", *where)
+        ax.set(xlabel="|cos θ|", ylabel="probability density", xlim=(0, 1))
+        style.finish(fig, ax, style.part(path, name), f"infall against the {axis}", *where)
     return True
 
 
@@ -328,7 +328,7 @@ def plot_examples(t, where, path):
         for k, e in enumerate(np.flatnonzero(cls == c)):
             style.line(ax, t["snap_t_gyr"], ex[e], lw=1.4, color=CLASS_COLORS[c], marker=None, label=None if k else names[c])
     style.level(ax, 1)
-    ax.set(xlabel="cosmic time [Gyr]", ylabel=f"distance from the host / {_r200(t)}", ylim=(0, max(3.0, float(np.nanmax(ex)) * 1.05)))
+    ax.set(xlabel="cosmic time [Gyr]", ylabel=f"$r$/{_r200(t)}", ylim=(0, max(3.0, float(np.nanmax(ex)) * 1.05)))
     host = int(t["@example_host"])
     style.finish(fig, ax, path, "orbits around one host", f"${style.mass_text(t['host_mass_msun'][host])}$ $M_⊙$", *where)
     return True

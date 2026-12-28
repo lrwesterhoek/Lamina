@@ -28,7 +28,7 @@ def at_point(t, i, axes, out):
     ax.plot(*np.asarray(t["velocity"][i])[[u, w]], "+", ms=13, mew=2, color=style.COLORS[1], zorder=4, label="their mean, by mass")
     mid, half = (v.max(0) + v.min(0)) / 2, max(0.62 * np.ptp(v[:, [u, w]], axis=0).max(), 25.0)
     ax.set(xlim=(mid[u] - half, mid[u] + half), ylim=(mid[w] - half, mid[w] + half), aspect="equal",
-           xlabel=f"velocity along {axes[0]} [km/s]", ylabel=f"velocity along {axes[1]} [km/s]")
+           xlabel=f"$v_{axes[0]}$ [km/s]", ylabel=f"$v_{axes[1]}$ [km/s]")
     style.few_ticks(ax.xaxis)
     style.few_ticks(ax.yaxis)
     where = ", ".join(f"{x:.4g}" for x in t["points"][i])

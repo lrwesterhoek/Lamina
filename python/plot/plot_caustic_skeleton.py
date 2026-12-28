@@ -147,7 +147,7 @@ def plot_skeleton(t, summ, voids, sim, path):
     ax.set_xscale("log")
     ax.set_yscale("log")
     style.log_ticks(ax.xaxis)
-    ax.set(xlabel="rank by size", ylabel="volume of the connected piece [Mpc³]")
+    ax.set(xlabel="rank", ylabel="component volume [Mpc³]")
     style.finish(fig, ax, style.part(path, "components"), "caustic skeleton", *where)
     if voids is None:
         return
@@ -170,7 +170,7 @@ def plot_skeleton(t, summ, voids, sim, path):
                         color=style.COLORS[1], label="median of random spheres")
         if _finite(fold["void"]) and _finite(dist["void"]):
             ax.plot(fold["void"], dist["void"], "o", ms=8, color=style.INK, label="median of the voids")
-    ax.set(xlabel=f"folded share of the shell at {shells[0]:g} – {shells[-1]:g} {radius}", ylabel=f"distance to the nearest wall / {radius}")
+    ax.set(xlabel=f"folded volume fraction at {shells[0]:g} – {shells[-1]:g} {radius}", ylabel=f"wall distance / {radius}")
     style.percent(ax.xaxis)
     style.finish(fig, ax, style.part(path, "voids"), "walls around the voids", *where)
 

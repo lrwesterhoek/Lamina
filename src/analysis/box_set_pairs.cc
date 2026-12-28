@@ -57,7 +57,7 @@ struct Number {
 // what is compared, in the order of the figure
 const Number kNumbers[] = {{"multi_stream", "multi-stream volume"}, {"multi_stream_in_voids", "multi-stream volume in voids"}, {"voids", "number of voids"},
                            {"r_v", "void radius"}, {"depth", "central depth"}, {"c_a", "axis ratio c/a"},
-                           {"touched", "cells that a fold reaches"}, {"touched_in_voids", "cells that a fold reaches in voids"}};
+                           {"touched", "folded volume"}, {"touched_in_voids", "folded volume in voids"}};
 const char* const kProfiles[] = {"density", "v_r", "single"};
 
 double median_of(std::vector<double> v) {

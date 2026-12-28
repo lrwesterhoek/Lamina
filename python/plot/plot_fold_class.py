@@ -36,7 +36,7 @@ def class_map(t, out):
 def shares(t, out):
     """Each class's share of the matter and of the space."""
     fig, ax = style.line_figure()
-    for key, label, color, side in (("mass_fraction", "of the mass", style.COLORS[0], -1), ("volume_fraction", "of the volume", style.COLORS[1], 1)):
+    for key, label, color, side in (("mass_fraction", "mass", style.COLORS[0], -1), ("volume_fraction", "volume", style.COLORS[1], 1)):
         x = np.arange(4) + 0.2 * side
         ax.bar(x, t[key], 0.38, color=color, label=label)
         for a, v in zip(x, t[key]):
@@ -44,7 +44,7 @@ def shares(t, out):
     ax.set_xticks(range(4), t["@class_names"])
     ax.tick_params(axis="x", length=0)
     style.from_zero(ax, 1.08 * max(np.max(t["mass_fraction"]), np.max(t["volume_fraction"])), percent=True)
-    ax.set_ylabel("share")
+    ax.set_ylabel("fraction")
     return style.finish(fig, ax, out / "shares.png", TITLE, style.at_redshift(t.get("@redshift")))
 
 
@@ -55,7 +55,7 @@ def in_voids(t, out):
     for k, name in enumerate(t["@class_names"]):
         style.line(ax, x, t["profile_mean"][k], color=SHADES[k], label=name, band=(t["profile_lo"][k], t["profile_hi"][k]))
     style.from_zero(ax, 1.0, percent=True)
-    ax.set(xlim=(0, float(np.max(x)) * 1.02), xlabel="distance from the void's centre / $R_v$", ylabel="share of the volume")
+    ax.set(xlim=(0, float(np.max(x)) * 1.02), xlabel="$r/R_v$", ylabel="volume fraction")
     return style.finish(fig, ax, out / "in_voids.png", f"{int(t['@voids_stacked'])} voids", style.at_redshift(t.get("@redshift")))
 
 

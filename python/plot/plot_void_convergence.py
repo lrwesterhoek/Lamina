@@ -217,7 +217,7 @@ def draw(z, grid, est, cross, args, sigma, path):
 
     def profile_axes(ax):
         style.level(ax, 1)
-        ax.set(xlabel="distance from the centre r/$R_v$", ylabel=style.MAP_LABELS["density"])
+        ax.set(xlabel="$r/R_v$", ylabel=style.MAP_LABELS["density"])
 
     # ---- (a) grid resolution, the same particles
     if grid is None:
@@ -239,8 +239,8 @@ def draw(z, grid, est, cross, args, sigma, path):
                 style.line(figs["profile"][1], st["bins"], st["density"]["mean"][0], color=c, label=lab, marker=None,
                            band=(st["density"]["lo"][0], st["density"]["hi"][0]))
         style.level(figs["radius"][1], x=1)
-        figs["radius"][1].set(xlabel=f"$R_v$ / $R_v$ on the {grid['levels'][0]['n_grid']}³ grid", ylabel="number of voids")
-        figs["offset"][1].set(xlabel="distance between the centres / smoothing length", ylabel="number of voids")
+        figs["radius"][1].set(xlabel=f"$R_v$ / $R_v$ ({grid['levels'][0]['n_grid']}³ grid)", ylabel="number of voids")
+        figs["offset"][1].set(xlabel="centre offset / smoothing length", ylabel="number of voids")
         sizes_axes(figs["sizes"][1])
         profile_axes(figs["profile"][1])
         for name, (fig, ax) in figs.items():
@@ -286,17 +286,17 @@ def draw(z, grid, est, cross, args, sigma, path):
         fig, ax = style.line_figure()
         histogram(ax, m["ratio"][ok], RATIO_BINS, style.COLORS[0])
         style.level(ax, x=1)
-        ax.set(xlabel="$R_v$ in DTFE / $R_v$ in PS-DTFE", ylabel="number of voids")
+        ax.set(xlabel="$R_v$ (DTFE) / $R_v$ (PS-DTFE)", ylabel="number of voids")
         done(fig, ax, "estimator_radius", *what)
         fig, ax = style.line_figure()
         histogram(ax, m["dist_mpc"][ok] / sigma, np.linspace(0, args.match_sigma, 21), style.COLORS[0])
-        ax.set(xlabel="distance between the centres / smoothing length", ylabel="number of voids")
+        ax.set(xlabel="centre offset / smoothing length", ylabel="number of voids")
         done(fig, ax, "estimator_offset", *what)
         fig, ax = style.map_figure()
         ax.scatter(m["delta_ref"][ok], m["delta_test"][ok], s=10, lw=0, color=style.COLORS[0], alpha=0.7)
         low = min(-1.0, np.nanmin(m["delta_ref"]) if m["delta_ref"].size else -1.0)
         ax.plot([low, 0], [low, 0], color=style.MUTED, lw=1, ls=(0, (4, 3)), zorder=1)
-        ax.set(xlabel=style.MAP_LABELS["delta"] + " at the centre, PS-DTFE", ylabel=style.MAP_LABELS["delta"] + " at the centre, DTFE",
+        ax.set(xlabel="central δ, PS-DTFE", ylabel="central δ, DTFE",
                aspect="equal")
         done(fig, ax, "estimator_depth", *what)
         fig, ax = style.line_figure()

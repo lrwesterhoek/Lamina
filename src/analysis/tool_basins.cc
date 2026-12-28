@@ -113,7 +113,7 @@ Bins equal_bins(const std::vector<double>& x) {
     }
     return b;
 }
-// '<name>': of the voids in each bin the shares that merged, were crushed, and either of the two; '<name>_err' their
+// '<name>': of the voids in each bin the shares that merged, collapsed, and either of the two; '<name>_err' their
 // binomial errors, at least that of half a void. 'own': the snapshot the voids are of, where the shares are 0 without one
 void write_shares(TableWriter& tw, const std::string& name, const std::vector<int64_t>& cls, const std::vector<int64_t>& bin,
                   size_t nb, bool own) {
@@ -142,7 +142,7 @@ int run_basins(int argc, char** argv) {
     int threads = 0;
     po::options_description opts(
         "lamina basins <output> <output> [<output> ...] -o <table.h5> [--ref-snap SNAP] [options]\n\n"
-        "What the voids of one snapshot become in the others: each grows, shrinks, merges into another or is crushed, followed "
+        "What the voids of one snapshot become in the others: each grows, shrinks, merges into another or collapses, followed "
         "by the particles in its core. The voids are the density's basins, which do not overlap (unlike 'lamina fate''s "
         "spheres). Each output lies beside its combined_NNN.hdf5.\n\n"
         "Options");

@@ -141,7 +141,7 @@ def size_function_figure(stats, panel, ztab, box, args, methods, path) -> dict:
               f"within exp(+-{RATIO_HALF_WIDTH}))")
     cut = min((stats[s]["max_axis_mpc"] for s in panel), default=np.inf)
     model = SIZE_FUNCTION_MODEL.upper().replace("VDN", "Vdn").replace("SVDW", "SvdW")
-    for ax, ylabel in ((cum, "voids larger than $R_v$ [Mpc⁻³]"), (diff, "$dn/d\\ln R_v$ [Mpc⁻³]"), (against, f"measured / {model} model")):
+    for ax, ylabel in ((cum, "$n(>R_v)$ [Mpc⁻³]"), (diff, "$dn/d\\ln R_v$ [Mpc⁻³]"), (against, f"measured / {model} model")):
         ax.set_xscale("log")
         ax.set_yscale("log")
         ax.set(xlabel="void radius $R_v$ [Mpc]", ylabel=ylabel)
@@ -412,7 +412,7 @@ def fixed_r_figure(fstats, snaps, sim, methods, path, model=SIZE_FUNCTION_MODEL,
             ax.set_yscale("log")
             if v.size:
                 ax.set_ylim(v.min() / 3.0, v.max() * 3.0)
-        for (name, (fig, ax)), ylabel in zip(figs.items(), ("voids larger than R [Mpc⁻³]", "$dn/d\\ln R$ [Mpc⁻³]", f"measured / {model} model")):
+        for (name, (fig, ax)), ylabel in zip(figs.items(), ("$n(>R)$ [Mpc⁻³]", "$dn/d\\ln R$ [Mpc⁻³]", f"measured / {model} model")):
             ax.set_xscale("log")
             ax.set(xlabel=radius, ylabel=ylabel, xlim=(st["r_lo"] * 0.95, st["r_hi"] * 1.05))
             style.log_ticks(ax.xaxis)
@@ -574,17 +574,17 @@ def evolution_figure(args, stats, snaps, z, methods, outdir, name_tag):
 
     fig, ax = style.line_figure()
     drawn("delta_pct", style.COLORS[0], None, ax)
-    done(fig, ax, "depth", "median " + style.MAP_LABELS["delta"] + " at the centre", "depth of the voids")
+    done(fig, ax, "depth", "median " + "central density contrast δ", "depth of the voids")
 
 
 def distribution_figure(args, stats, ztab, methods, outdir, name_tag):
     """population_distributions<tag>_<r_eff|e|p|delta>.png: the histograms at the panel snapshots. Returns the panel
     snapshots (those with statistics)."""
     panel = [s for s in args.panel_snaps if s in stats]
-    for key, xlabel, heading, hkw in (("r_eff", r"radius of the ellipsoid $R_\mathrm{eff}$ [Mpc]", "sizes of the voids", {}),
+    for key, xlabel, heading, hkw in (("r_eff", r"effective radius $R_\mathrm{eff}$ [Mpc]", "sizes of the voids", {}),
                                       ("e", "ellipticity e", "ellipticity of the voids", {"range": (0, 0.6)}),
                                       ("p", "prolateness p", "prolateness of the voids", {"range": (-0.4, 0.4)}),
-                                      ("delta", style.MAP_LABELS["delta"] + " at the centre", "depth of the voids", {"range": (-1, 0.2)})):
+                                      ("delta", "central density contrast δ", "depth of the voids", {"range": (-1, 0.2)})):
         fig, ax = style.line_figure()
         for s, color in zip(panel, style.shades(len(panel))):
             x = stats[s][f"_{key}"]
@@ -619,7 +619,7 @@ def abundance_figure(args, stats, other, box, panel, snaps, ztab, methods, outdi
             ok, okd = cnt > 0, dcnt > 0
             style.line(figs["cumulative"][1], radii[ok], n_cum[ok], err=err[ok], color=color, ls=ls, marker=None, label=label)
             style.line(figs["differential"][1], mid[okd], dn[okd], err=derr[okd], color=color, ls=ls, marker=None, label=label)
-    for (name, (fig, ax)), ylabel in zip(figs.items(), ("voids larger than $R_v$ [Mpc⁻³]", "$dn/d\\ln R_v$ [Mpc⁻³]")):
+    for (name, (fig, ax)), ylabel in zip(figs.items(), ("$n(>R_v)$ [Mpc⁻³]", "$dn/d\\ln R_v$ [Mpc⁻³]")):
         ax.set_xscale("log")
         ax.set_yscale("log")
         ax.set(xlabel="void radius $R_v$ [Mpc]", ylabel=ylabel)
@@ -635,7 +635,7 @@ def abundance_figure(args, stats, other, box, panel, snaps, ztab, methods, outdi
                            mincnt=1, linewidths=0.2)
         fig.colorbar(counts, ax=ax, label="number of voids")
         style.level(ax, config.DEEP_VOID_THRESHOLD)
-        ax.set(xlabel="void radius $R_v$ [Mpc]", ylabel=style.MAP_LABELS["delta"] + " at the centre")
+        ax.set(xlabel="void radius $R_v$ [Mpc]", ylabel="central density contrast δ")
         style.log_ticks(ax.xaxis)
         style.title(ax, "size and depth of the voids", args.sim, style.at_redshift(ztab.get(last)))
         style.save_figure(fig, style.part(base, "size_depth"))

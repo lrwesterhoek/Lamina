@@ -30,9 +30,9 @@ def plot_alignment_histogram(t, combo, redshift, snapshot, output_dir):
     style.bars(ax, t['cos_edges'], t[f'cos_hist_{combo}'])
     style.level(ax, 1, label='no preference')
     ax.axvline(t[f'@mean_{combo}'], color=style.COLORS[1], lw=1.8, label=f"mean {t[f'@mean_{combo}']:.3f}")
-    ax.set(xlabel=f"|cos θ|, θ from the tidal {of_tide}", ylabel='probability density', xlim=(0, 1))
+    ax.set(xlabel="|cos θ|", ylabel='probability density', xlim=(0, 1))
     style.legend(ax)
-    style.title(ax, f"the voids' {of_void} and the tidal field", style.at_redshift(redshift))
+    style.title(ax, f"the voids' {of_void} and the tidal {of_tide}", style.at_redshift(redshift))
     style.save_figure(fig, output_dir / f'alignment_{combo}_snap{snapshot}_z{redshift:.2f}.png')
 
 
@@ -45,9 +45,9 @@ def plot_alignment_evolution(rows, combo):
     style.line(ax, 1 + z, [r[combo]['mean'] for r in rows], label='voids')
     style.level(ax, 0.5)
     style.redshift_axis(ax, z)
-    ax.set_ylabel(f"mean |cos θ|, θ from the tidal {of_tide}")
+    ax.set_ylabel("mean |cos θ|")
     style.legend(ax)
-    style.title(ax, f"the voids' {of_void} and the tidal field")
+    style.title(ax, f"the voids' {of_void} and the tidal {of_tide}")
     style.save_figure(fig, Path(OUTPUT_DIR) / f'tidal_alignment_evolution_{combo}.png')
 
 

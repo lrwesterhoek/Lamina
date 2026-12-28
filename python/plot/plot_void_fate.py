@@ -158,7 +158,7 @@ def plot_census(intervals, direct, chain, args, path):
             np.array([iv["fate"]["class_counts"] for iv in intervals], dtype=float).reshape(len(intervals), -1).T)
     ax.set_xticks(np.arange(len(intervals)), [f"{zlab(iv['z_a'])} – {zlab(iv['z_b'])}" for iv in intervals], rotation=45,
                   ha="right", rotation_mode="anchor")
-    ax.set(xlabel="from redshift – to redshift", ylabel="number of voids")
+    ax.set(xlabel="redshift interval", ylabel="number of voids")
     done(fig, ax, "counts", "what becomes of the voids")
 
     fig, ax = style.line_figure()
@@ -168,20 +168,20 @@ def plot_census(intervals, direct, chain, args, path):
         style.line(ax, [1 + direct["z_a"]], [direct["fate"]["survive_fraction"]], color=style.COLORS[1], ls="", marker="s", ms=7,
                    label="linked directly")
     style.redshift_axis(ax, zs)
-    ax.set(ylabel="voids still there at the last snapshot", ylim=(0, 1.02))
+    ax.set(ylabel="surviving fraction", ylim=(0, 1.02))
     style.percent(ax.yaxis)
     style.legend(ax)
     done(fig, ax, "survival", "voids that survive")
 
     for name, key, xlab in (("by_size", "rv", "void radius $R_v$ / smoothing length"),
-                            ("by_depth", "dc", style.MAP_LABELS["delta"] + " at the centre")):
+                            ("by_depth", "dc", "central density contrast δ")):
         edges, frac, _n = chain["bins"][key]
         fig, ax = style.line_figure()
         stacked(ax, edges[:-1], np.diff(edges), np.nan_to_num(np.asarray(frac, dtype=float)))
         if key == "rv":
             ax.set_xscale("log")
             style.log_ticks(ax.xaxis)
-        ax.set(xlabel=xlab, ylabel="share of the voids", xlim=(edges[0], edges[-1]), ylim=(0, 1))
+        ax.set(xlabel=xlab, ylabel="fraction of voids", xlim=(edges[0], edges[-1]), ylim=(0, 1))
         style.percent(ax.yaxis)
         done(fig, ax, name, "what becomes of the voids")
 

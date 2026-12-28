@@ -1173,8 +1173,8 @@ def t_plot():
         # cells above 1 stream, not those with 2 or more: the labels say so
         assert not any("several streams" in x for v in texts.values() for x in v), texts
         if args is not None:
-            assert "share of the shell touched by a fold" in texts["phase_profiles_multi"], texts
-            assert "share of its volume touched by a fold" in texts["phase_halos_streams"], texts
+            assert "volume fraction above 1 stream" in texts["phase_profiles_multi"], texts
+            assert "volume fraction above 1 stream" in texts["phase_halos_streams"], texts
         pngs = sorted(p.name for p in figs.glob("*.png"))
         assert len(drawn) >= 3 and all(any(p.startswith(f"phase_{s}") for p in pngs) for s in drawn), (pngs, drawn)
         assert P.summary(P.lamina.read_table(path))

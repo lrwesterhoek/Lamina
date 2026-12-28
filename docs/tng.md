@@ -490,12 +490,12 @@ was stopped goes on from its restart file instead, see `--restart-minutes`):
   particles within one smoothing length of the minimum (`--core`), and its heir in another snapshot is the basin that
   holds most of them.
 - Of the voids with the same heir, the one that brings it the most matter lives on (it grows or shrinks, by the comoving
-  volume of the basin); the others merged into it. A void is crushed when the density where its core went is no longer
+  volume of the basin); the others merged into it. A void has collapsed (`crushed` in the table) when the density where its core went is no longer
   below the mean, or its core matter fills less volume than before.
 - The outputs are snapshot folders (`combined_NNN.hdf5` and a density grid of any size). TNG's own snapshots work as well
   as a twin's: the particles are matched by ID, in any order in the files.
 - `lamina fate` answers the same question for the void catalogue's spheres, which overlap at z = 0; the basins do not.
-- The table also has the age of the universe at each snapshot, the shares of the voids that merged or were crushed (all,
+- The table also has the age of the universe at each snapshot, the shares of the voids that merged or collapsed (all,
   and in bins of the void's size, of the density contrast around it at three smoothing lengths and of how much denser than
   its centre its lowest wall is ([below](#voids-inside-voids-lamina-void-tree)), with binomial errors)
   and the same slab of the density at every snapshot. `python3 python/plot/plot_void_basins.py --table basins.h5 --out
@@ -642,14 +642,14 @@ km/s/Mpc.
   the run's own sigma_8 (w0 = -0.7: 0.731; w0 = -1.3: 0.865; no dark energy: 1.040; w0 = -0.803, wa = -0.72, the fit
   to DESI, CMB and supernova data of DES-Dovekie: 0.818) and writes it in `twin.json` (`sigma_8_run`).
 - With `--plan` or `--verbose` it prints for each output the redshift at which the Lambda twin has the same linear
-  growth: comparing there separates what dark energy does through the amount of clustering from what it does beyond it.
+  growth: comparing there separates what dark energy does through sigma_8 from what it does beyond it.
 - Dark energy acts through the expansion rate and the growth factors only (it does not cluster itself), and radiation
   is left out as in the Lambda runs. `w0 + wa` stops at -0.4: above it dark energy would slow the growth before the start.
 - The snapshot headers carry `DarkEnergyW0`, `DarkEnergyWa`, `Sigma8` and, without dark energy, `OmegaCurvature` = 0; the
   void profiles, `population`, `spectrum`, `veldiv`, the mean-field tools and Explore's flow lines take H(z), the growth
   and sigma_8 from them. `tidal-torque` refuses such a snapshot; Halofit stays the w = -1 fit.
 
-### Another matter density or clumpiness: `--omega-m`, `--sigma-8`
+### Another matter density or sigma_8: `--omega-m`, `--sigma-8`
 
 Voids also change with how much matter there is and how strongly it clusters. `--omega-m` (default 0.3089) and `--sigma-8`
 (default 0.8159) make the same box, with the same random phases, in such a universe, with every `--code`; space stays flat,
@@ -660,7 +660,7 @@ and h, Omega_b and n_s stay as they are.
 ./lamina twin /path/to/twin300-s104 --sim TNG300 --redshifts 0 --code pm --sigma-8 1.04033
 ```
 
-- The second has the clumpiness that a run without dark energy reaches today: what still differs between those two is dark
+- The second has the sigma_8 that a run without dark energy reaches today: what still differs between those two is dark
   energy's own.
 - `--sigma-8` is today's, as a cosmological constant would have it. With `--w0`, `--wa` or `--no-dark-energy` beside it the
   matter starts the same and ends at another one (`sigma_8_run` in `twin.json`).

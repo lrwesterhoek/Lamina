@@ -2235,16 +2235,16 @@ def t_pk_script():
 
         def made(stem):                         # a snapshot's files: its npz, and the spectrum and its ratio to linear theory
             return [f"{stem}.npz"] + _figs(stem, "ratio", "spectrum")
-        labels = {}                             # {figure: its y label}
+        labels = {}                             # {figure: its title}
         save = ppk.style.save_figure
-        ppk.style.save_figure = lambda fig, path, **kw: (labels.update({Path(path).stem: fig.axes[0].get_ylabel()}), save(fig, path, **kw))[1]
+        ppk.style.save_figure = lambda fig, path, **kw: (labels.update({Path(path).stem: fig.axes[0].get_title()}), save(fig, path, **kw))[1]
         code, text, names = run(["--snaps", "50", "99"])
         ppk.style.save_figure = save
         # the same-realisation figure: from the earliest earlier snapshot with a grid of its size, 050 here (033 is passed
         # over), which it names; 050 has none before it
         assert code == 0 and names == made("pk_dtfe+ps_z0.50") + sorted(made("pk_ps_z0.00") + _figs("pk_ps_z0.00", "growth")), \
             (code, names, text[-300:])
-        assert labels["pk_ps_z0.00_growth"] == "power / that of snapshot 50 (redshift 0.5), grown linearly", labels
+        assert "power spectrum against snapshot 50 (redshift 0.5)" in labels["pk_ps_z0.00_growth"], labels
         assert "only PS-DTFE grids here" in text and "PS-DTFE: reference snapshot 050" in text and "snapshot 033" not in text, text
         assert text.count("no earlier snapshot with a 8^3 grid") == 2, text
         z = np.load(root / "out" / "pk_ps_z0.00.npz")
@@ -2253,10 +2253,10 @@ def t_pk_script():
         for snap, zs, n, prefix in ((33, 2.0, 6, "output"), (50, 0.5, 8, "ps_output"), (99, 0.0, 6, "output"), (99, 0.0, 8, "ps_output")):
             _synthetic_snapdir(data, "SYN2", snap, zs, n=n, grids=(), extra=(("den", 1),), prefix=prefix)
         ppk.style.save_figure = lambda fig, path, **kw: labels.update(
-            {Path(path).stem: (fig.axes[0].get_ylabel(), fig.axes[0].get_legend_handles_labels()[1])})
+            {Path(path).stem: (fig.axes[0].get_title(), fig.axes[0].get_legend_handles_labels()[1])})
         code, text, _ = run(["--sim", "SYN2", "--snaps", "99", "--out", str(root / "out2")])
         ppk.style.save_figure = save
-        assert code == 0 and labels["pk_dtfe+ps_z0.00_growth"][0] == "power / that of an earlier snapshot, grown linearly", (labels, text)
+        assert code == 0 and "power spectrum against an earlier snapshot" in labels["pk_dtfe+ps_z0.00_growth"][0], (labels, text)
         assert {"DTFE / snapshot 33", "PS-DTFE / snapshot 50"} <= set(labels["pk_dtfe+ps_z0.00_growth"][1]), labels
         z = np.load(root / "out2" / "pk_dtfe+ps_z0.00.npz")
         assert (int(z["dtfe_ref_snapshot"]), int(z["ps_ref_snapshot"])) == (33, 50) and {"dtfe_ref_P", "ps_ref_P"} <= set(z.files)

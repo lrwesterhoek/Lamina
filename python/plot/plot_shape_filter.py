@@ -25,7 +25,7 @@ def _scatter(t, x, y, name, redshift, **axes):
     """The voids at (x, y), coloured by the density contrast at their centres."""
     fig, ax = style.map_figure()
     dots = ax.scatter(x, y, c=t['delta'], cmap='magma', s=14, linewidths=0.3, edgecolors='0.3')
-    fig.colorbar(dots, ax=ax, label=style.MAP_LABELS['delta'] + " at the centre")
+    fig.colorbar(dots, ax=ax, label="central density contrast δ")
     style.title(ax, name, style.at_redshift(redshift))
     ax.set(**axes)
     return fig, ax
@@ -36,7 +36,7 @@ def plot_axis_ratios(t, redshift, save_path):
         print("  no axis ratios to draw")
         return
     fig, ax = _scatter(t, t['ba'], t['ca'], "axis ratios of the voids", redshift, xlim=(0, 1), ylim=(0, 1),
-                       xlabel="middle to longest axis b/a", ylabel="shortest to longest axis c/a")
+                       xlabel="axis ratio b/a", ylabel="axis ratio c/a")
     ax.plot([0, 1], [0, 1], color=style.MUTED, lw=1, ls=(0, (4, 3)))
     style.save_figure(fig, save_path)
 

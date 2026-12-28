@@ -62,7 +62,7 @@ def in_voids(tables, names, alone, out):
     for i, (t, name) in enumerate(zip(tables, told_apart(tables, names))):
         style.line(ax, t["profile_x"], t["profile_mean"][0], label=name, band=(t["profile_lo"][0], t["profile_hi"][0]), marker=look(i))
     style.from_zero(ax, 1.05 * max(np.nanmax([t["profile_mean"][0], t["profile_hi"][0]]) for t in tables), percent=True)
-    ax.set(xlim=(0, float(np.max(tables[0]["profile_x"])) * 1.02), xlabel="distance from the void's centre / $R_v$", ylabel="share of the volume")
+    ax.set(xlim=(0, float(np.max(tables[0]["profile_x"])) * 1.02), xlabel="$r/R_v$", ylabel="multi-stream volume fraction")
     return style.finish(fig, ax, out / "in_voids.png", TITLE, *([alone, f"{int(tables[0]['@voids_stacked'])} voids"] if len(tables) == 1 else []))
 
 
@@ -76,7 +76,7 @@ def lines(tables, names, key, alone, out, stem, heading, axis):
         style.line(ax, 1 + x if key == "@redshift" else x, y, label=name, err=e, marker=look(i))
         top = max(top, np.max(y + e))
     style.from_zero(ax, 1.02 * top, percent=True)
-    ax.set_ylabel("share of the volume")
+    ax.set_ylabel("multi-stream volume fraction")
     axis(ax, [float(t[key]) for t in tables])
     return style.finish(fig, ax, out / f"{stem}.png", TITLE, alone if len(set(names)) == 1 else "", heading)
 
@@ -86,7 +86,7 @@ def spacing_axis(ax, x):
     style.log_ticks(ax.xaxis)
     if len(ax.get_xticks()) < 2:                 # (no round values in between)
         ax.set_xticks(sorted(set(x)), [f"{v:.3g}" for v in sorted(set(x))])
-    ax.set_xlabel("distance between the particles (Mpc)")
+    ax.set_xlabel("particle spacing [Mpc]")
 
 
 def main(argv=None):

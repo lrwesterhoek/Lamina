@@ -1,4 +1,4 @@
-"""What becomes of a snapshot's voids: how many merge into a neighbour or are crushed, which ones (by their size, by how low
+"""What becomes of a snapshot's voids: how many merge into a neighbour or collapse, which ones (by their size, by how low
 their walls are, and by how dense their surroundings are), and the same slab of the universe at every time. 'lamina basins'
 cuts each snapshot into basins and follows the voids' matter (src/analysis/tool_basins.cc); this script draws its table, one
 thing per figure, each as a PNG and a PDF, and keeps the table beside them.
@@ -17,7 +17,7 @@ from dtfelib import config, lamina
 from dtfelib import figures as style
 from dtfelib.cli import add_estimator_arg, add_out_arg, add_snaps_arg, new_parser, snapshot_ladder, use_data_root
 
-MERGED, CRUSHED, GONE = 0, 1, 2                       # the columns of lamina's shares
+MERGED, COLLAPSED, EITHER = 0, 1, 2                   # the columns of lamina's shares
 DENSITY = LogNorm(0.1, 30)                            # one density scale for every map
 
 
@@ -39,72 +39,74 @@ class Fates:
             return "today" if word == "at" else f"{word} today"
         return f"{word} redshift {z:.2g}" if z > 0 else f"{word} an age of {self.age[i]:.0f} Gyr"
 
+    def span(self) -> tuple:
+        """('voids of today', 'by an age of 41 Gyr') for a title."""
+        return f"voids {self.when(self.ref, 'of')}", self.when(self.later[-1], "by")
+
     def shares(self, i, by, kind):
         """(value and error) per bin, or of all voids for by = ''."""
         key = f"snap{i}_share" + (f"_by_{by}" if by else "")
         return self.t[key][:, kind], self.t[key + "_err"][:, kind]
 
 
-def _gone(ax, tables, xs, kinds, top=0.0):
-    """One line per table: kinds(f) gives the shares and errors, xs(f) the x values; the y axis then runs from 0."""
-    for f, color in zip(tables, style.COLORS):
-        y, e = kinds(f)
-        style.line(ax, xs(f), y, err=e, color=color, label=f.name if len(tables) > 1 else None)
+def _fractions(ax, tables, xs, shares):
+    """The voids that merged and those that collapsed, a line each; of two tables, a line each for both together.
+    shares(f, kind) gives the values and errors, xs(f) the x values; the y axis runs from 0."""
+    one = len(tables) == 1
+    lines = [(tables[0], MERGED, "merged"), (tables[0], COLLAPSED, "collapsed")] if one else [(f, EITHER, f.name) for f in tables]
+    top = 0.0
+    for (f, kind, name), color in zip(lines, style.COLORS):
+        y, e = shares(f, kind)
+        style.line(ax, xs(f), y, err=e, color=color, label=name)
         top = max(top, np.max(y + e))
     style.from_zero(ax, top, percent=True)
+    ax.set_ylabel("fraction of voids" if one else "fraction of voids merged or collapsed")
 
 
 def over_time(tables, out):
-    """The share of the voids that are gone against the age of the universe."""
+    """The fractions against the age of the universe."""
     fig, ax = style.line_figure()
-    _gone(ax, tables, lambda f: f.age[[f.ref] + f.later],
-          lambda f: np.array([(0., 0.)] + [[v[0] for v in f.shares(k, "", GONE)] for k in f.later]).T)
+    _fractions(ax, tables, lambda f: f.age[[f.ref] + f.later],
+               lambda f, kind: np.array([(0., 0.)] + [[v[0] for v in f.shares(k, "", kind)] for k in f.later]).T)
     f = tables[0]
     style.few_ticks(ax.xaxis)
     if f.today(f.ref):
         ticks = [t for t in ax.get_xticks() if f.age[f.ref] * 1.15 < t <= f.age[f.later[-1]] * 1.02]
         ax.set_xticks([f.age[f.ref], *ticks], ["today", *(f"{t:g}" for t in ticks)])
-    ax.set(xlabel="age of the universe [Gyr]", ylabel=f"voids {f.when(f.ref, 'of')} that are gone")
-    return style.finish(fig, ax, out / "voids_gone_over_time.png", "what becomes of the voids", _sim(tables))
+    ax.set_xlabel("age of the universe [Gyr]")
+    return style.finish(fig, ax, out / "voids_gone_over_time.png", f"voids {f.when(f.ref, 'of')}", _sim(tables))
 
 
 def by_size(tables, out):
-    """The share that is gone at the last snapshot against the size of the void."""
+    """The fractions at the last snapshot against the size of the void."""
     fig, ax = style.line_figure()
-    _gone(ax, tables, lambda f: f.t["size_bin_median"], lambda f: f.shares(f.later[-1], "size", GONE))
-    f = tables[0]
+    _fractions(ax, tables, lambda f: f.t["size_bin_median"], lambda f, kind: f.shares(f.later[-1], "size", kind))
     style.few_ticks(ax.xaxis)
-    ax.set(xlabel=f"radius of the void {f.when(f.ref)} [Mpc]", ylabel=f"voids gone {f.when(f.later[-1], 'by')}")
-    return style.finish(fig, ax, out / "voids_gone_by_size.png", "what becomes of the voids", _sim(tables))
+    ax.set_xlabel("void radius [Mpc]")
+    return style.finish(fig, ax, out / "voids_gone_by_size.png", *tables[0].span(), _sim(tables))
 
 
 def by_wall(tables, out):
-    """The share that is gone at the last snapshot against how much denser than its centre the void's lowest wall is."""
+    """The fractions at the last snapshot against how much denser than its centre the void's lowest wall is."""
     fig, ax = style.line_figure()
-    _gone(ax, tables, lambda f: 100 * f.t["wall_bin_median"], lambda f: f.shares(f.later[-1], "wall", GONE))
-    f = tables[0]
+    _fractions(ax, tables, lambda f: 100 * f.t["wall_bin_median"], lambda f, kind: f.shares(f.later[-1], "wall", kind))
     ax.set_xscale("log")
     style.log_ticks(ax.xaxis)
-    ax.set(xlabel=f"density of the wall above the centre's {f.when(f.ref)} [%]", ylabel=f"voids gone {f.when(f.later[-1], 'by')}")
-    return style.finish(fig, ax, out / "voids_gone_by_wall.png", "what becomes of the voids", _sim(tables))
+    ax.set_xlabel("$ρ_\\mathrm{wall}/ρ_\\mathrm{centre} - 1$ [%]")
+    return style.finish(fig, ax, out / "voids_gone_by_wall.png", *tables[0].span(), _sim(tables))
 
 
 def by_surroundings(f, out):
-    """Merged and crushed against how dense the wider surroundings of the void are."""
+    """The fractions at the last snapshot against how dense the wider surroundings of the void are."""
     fig, ax = style.line_figure()
-    top = 0
-    for kind, color, name in ((MERGED, style.COLORS[0], "merged"), (CRUSHED, style.COLORS[1], "crushed")):
-        y, e = f.shares(f.later[-1], "surroundings", kind)
-        style.line(ax, f.t["surroundings_bin_median"], y, err=e, color=color, label=name)
-        top = max(top, np.max(y + e))
-    style.from_zero(ax, top, percent=True)
+    _fractions(ax, [f], lambda f: f.t["surroundings_bin_median"], lambda f, kind: f.shares(f.later[-1], "surroundings", kind))
     style.few_ticks(ax.xaxis)
-    ax.set(xlabel=f"density contrast around the void {f.when(f.ref)}", ylabel=f"voids lost {f.when(f.later[-1], 'by')}")
-    return style.finish(fig, ax, out / "voids_merged_or_crushed.png", "what becomes of the voids", f.name)
+    ax.set_xlabel(f"density contrast δ ({f.t['@surroundings_mpc']:.3g} Mpc smoothing)")
+    return style.finish(fig, ax, out / "voids_merged_or_crushed.png", *f.span(), f.name)
 
 
 def maps(f, out):
-    """The slab at every time, and once more at the first with the outlines of the voids that will be gone."""
+    """The slab at every time, and once more at the first with the outlines of the voids that merge or collapse."""
     t, box = f.t, float(f.t["@box_mpc"])
 
     def slab(i, name, heading, over=None):
@@ -122,7 +124,7 @@ def maps(f, out):
         def outlines(ax):
             for v in gone:
                 style.outline(ax, t["map_basin"] == v, box, 0.25 * float(t["@sigma_mpc"]))
-        done.append(slab(f.ref, "voids_that_will_go", "voids that will go", outlines))
+        done.append(slab(f.ref, "voids_that_will_go", "voids that merge or collapse", outlines))
     return done
 
 
@@ -145,7 +147,7 @@ def draw(tables, out) -> list:
 
 
 def main(argv=None):
-    p = new_parser(description="How many voids have merged or been crushed, by size and surroundings.")
+    p = new_parser(description="How many voids have merged or collapsed, by size and surroundings.")
     p.add_argument("outputs", nargs="*", type=Path, help="snapshot folders or grid sets of one simulation (instead of --sim)")
     p.add_argument("--data-root", type=Path, default=None, help="the folder that holds the simulations (default: LAMINA_DATA_ROOT)")
     p.add_argument("--sim", default=None, help="the simulation")
@@ -191,7 +193,7 @@ def main(argv=None):
     f = tables[0]
     for i in f.later:
         s = f.t[f"snap{i}_share"][0]
-        print(f"    {f.when(i)}: of {int(f.t['@n_voids'])} voids {100 * s[MERGED]:.1f}% merged, {100 * s[CRUSHED]:.1f}% crushed")
+        print(f"    {f.when(i)}: of {int(f.t['@n_voids'])} voids {100 * s[MERGED]:.1f}% merged, {100 * s[COLLAPSED]:.1f}% collapsed")
     print(f"    {len(done)} figure(s) under {out}")
 
 

@@ -24,10 +24,10 @@ SMOOTH_SIGMA_EVAL = 2.0
 
 # the four statistics of 'lamina correlation': table name, what it says, y label, the value for no correlation
 STATS = (
-    ('ellipticity_correlation', "correlation of the voids' ellipticity", 'ρ(r) of e', 0.0),
-    ('prolateness_correlation', "correlation of the voids' prolateness", 'ρ(r) of p', 0.0),
+    ('ellipticity_correlation', "correlation of the voids' ellipticity", 'ρ(r)', 0.0),
+    ('prolateness_correlation', "correlation of the voids' prolateness", 'ρ(r)', 0.0),
     ('marked_M_ellipticity', "void pairs marked by their ellipticity", 'marked correlation M(r)', 1.0),
-    ('orientation_correlation', "alignment of the voids with each other", 'ξ(r) of the longest axes', 0.0),
+    ('orientation_correlation', "alignment of the voids with each other", 'ξ(r)', 0.0),
 )
 
 
@@ -67,7 +67,7 @@ def plot_panel(r, curve, lo, hi, name, ylabel, null_level, ylim, redshift, outpu
         style.chance_band(ax, r, lo, hi)
     style.line(ax, r, curve, label='voids', marker=None)
     style.level(ax, null_level)
-    ax.set(xlabel='distance between two voids [Mpc]', ylabel=ylabel, xlim=(0, config.correlation_max_sep()), ylim=ylim)
+    ax.set(xlabel='separation r [Mpc]', ylabel=ylabel, xlim=(0, config.correlation_max_sep()), ylim=ylim)
     style.legend(ax)
     style.title(ax, name, style.at_redshift(redshift))
     style.save_figure(fig, output_path)

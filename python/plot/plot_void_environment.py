@@ -27,10 +27,10 @@ PCT = (16, 50, 84)
 TYPE_COLORS = {"R": style.COLORS[0], "S": style.COLORS[1]}
 # the per-void quantities stored and drawn: (key, label, histogram range or None)
 QUANTITIES = (("r_v_mpc", "void radius $R_v$ [Mpc]", None),
-              ("delta_c", style.MAP_LABELS["delta"] + " at the centre", (-1.0, 0.2)),
-              ("delta_enclosed", "mean density contrast within {factor} $R_v$, not smoothed", None),
-              ("delta_smoothed_enclosed", "mean density contrast within 3 $R_v$, smoothed", None),
-              ("v_shell_norm", "outflow velocity at 2 – 3 $R_v$ / ($aHR_v$)", None),
+              ("delta_c", "central density contrast δ", (-1.0, 0.2)),
+              ("delta_enclosed", "mean density contrast $Δ(<{factor}\\,R_v)$", None),
+              ("delta_smoothed_enclosed", "smoothed density contrast $Δ(<3\\,R_v)$", None),
+              ("v_shell_norm", "$v_r/(aHR_v)$ at 2 – 3 $R_v$", None),
               ("e", "ellipticity e", (0.0, 0.6)),
               ("p", "prolateness p", (-0.4, 0.4)),
               ("c_over_a", "axis ratio c/a", (0.0, 1.0)))
@@ -137,10 +137,10 @@ def plot_evolution(sims, z, summ, sim, factor, path, criterion=names.DEFAULT_CRI
         if np.isfinite(frac).any():
             style.line(ax, x, frac, color=color, band=band, label=CRITERION_WORDS[c].format(factor=f"{factor:g}"))
     style.redshift_axis(ax, z)
-    ax.set(ylabel="voids inside an overdense region", ylim=(0, 1))
+    ax.set(ylabel="void-in-cloud fraction", ylim=(0, 1))
     style.percent(ax.yaxis)
     ax.legend()
-    style.title(ax, "void-in-cloud fraction", sim)
+    style.title(ax, "voids in overdense regions", sim)
     style.save_figure(fig, style.part(path, "fraction"))
     for name, key in (("radius", "r_v_mpc"), ("depth", "delta_c"), ("ellipticity", "e"), ("prolateness", "p"),
                       ("outflow", "v_shell_norm")):
@@ -190,7 +190,7 @@ def plot_snapshot(envd, summ, z, sim, factor, path, criterion=names.DEFAULT_CRIT
         if f"profile_mean_{t}" in envd:                 # lamina's mean over the type's voids
             style.line(ax, envd["bins"], envd[f"profile_mean_{t}"], color=TYPE_COLORS[t], marker=None, label=names.TYPE_NAMES[t])
     style.level(ax, 1)
-    ax.set(xlabel="distance from the centre r/$R_v$", ylabel=style.MAP_LABELS["density"])
+    ax.set(xlabel="$r/R_v$", ylabel=style.MAP_LABELS["density"])
     done(fig, ax, "profile", "density around the voids")
 
     fig, ax = style.line_figure()

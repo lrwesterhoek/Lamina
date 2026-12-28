@@ -72,8 +72,12 @@ def size_labels(t) -> list:
     return out + ["all voids"]
 
 
+def _radius(t) -> str:
+    return "$R_v$" if t["@radius"] == "r_v" else "$R_\\mathrm{eff}$"
+
+
 def _xlabel(t) -> str:
-    return "distance from the centre r/$R_v$" if t["@radius"] == "r_v" else "distance from the centre r/$R_\\mathrm{eff}$"
+    return "$r/R_v$" if t["@radius"] == "r_v" else "$r/R_\\mathrm{eff}$"
 
 
 def _band(ax, x, s, color, label=None, ls="-", lw=1.8):
@@ -101,7 +105,7 @@ def plot_profiles(t, where, path):
         _band(ax, t["x_mid"], t["stack_matter"][b], style.MUTED, "matter", ls="--")
         style.level(ax, 1)
         style.level(ax, x=1)
-        ax.set(xlabel=_xlabel(t), ylabel="halos around the voids / the box's mean", xlim=(0, float(t["@x_max"])))
+        ax.set(xlabel=_xlabel(t), ylabel="halo number density $n/\\bar{n}$", xlim=(0, float(t["@x_max"])))
         style.finish(fig, ax, style.part(path, style.bin_name(b, len(sl), "size")), sl[b], *where)
     return bool(rows)
 
@@ -198,8 +202,8 @@ def plot_hmf(t, where, path):
     style.line(ax, mass[ok], r * p, err=[r * (p - lo), r * (hi - p)], color=style.COLORS[0])
     style.level(ax, 1)
     mass_axis(ax)
-    ax.set_ylabel(f"halos {inside} / in the box")
-    style.finish(fig, ax, style.part(path, "ratio"), "halo masses", *where)
+    ax.set_ylabel("$n_\\mathrm{void}/n_\\mathrm{box}$")
+    style.finish(fig, ax, style.part(path, "ratio"), f"halos {inside}", *where)
     return True
 
 
@@ -225,7 +229,7 @@ def plot_census(t, where, path):
             style.dashed(ax, "around random points")
         top = max(int(cc[:, j, :].max()), int(rc[:, :, j, :].max()) if rc is not None else 0)
         ax.set_xscale("symlog", linthresh=1)
-        ax.set(xlabel=f"number of halos within {x:g} void radii", ylabel="spheres with at most that many", xlim=(-0.2, max(2.0, 1.3 * top)))
+        ax.set(xlabel=f"number of halos within {x:g} {_radius(t)}", ylabel="cumulative fraction", xlim=(-0.2, max(2.0, 1.3 * top)))
         style.percent(ax.yaxis)
         print(f"    without a halo within {x:g} R: " + ", ".join(f"{100 * empty[j, m]:.0f}%" + (f" (random {100 * rempty[j, m]:.0f}%)" if rc is not None else "")
                                                                  for m in range(len(ml))) + " per mass bin, all halos last")
@@ -243,9 +247,9 @@ def plot_massive(t, where, path):
     fig, ax = style.map_figure()
     ok = np.isfinite(mm)
     dots = ax.scatter(R[ok], mm[ok], s=14, lw=0, c=np.asarray(t["delta_c"], float)[ok], cmap="magma")
-    fig.colorbar(dots, ax=ax, label=style.MAP_LABELS["delta"] + " at the centre")
+    fig.colorbar(dots, ax=ax, label="central density contrast δ")
     ax.set_yscale("log")
-    ax.set(xlabel="void radius [Mpc]", ylabel=f"most massive halo within {float(np.max(t['census_x'])):g} void radii [$M_⊙$]")
+    ax.set(xlabel="void radius [Mpc]", ylabel=f"maximum halo mass within {float(np.max(t['census_x'])):g} {_radius(t)} [$M_⊙$]")
     print(f"    {int((~ok).sum())} of {len(R)} voids have no halo there")
     style.finish(fig, ax, style.part(path, "mass"), "largest halo near a void", *where)
 
@@ -254,7 +258,7 @@ def plot_massive(t, where, path):
         v = np.sort(near[:, k][np.isfinite(near[:, k])])
         if len(v):
             ax.step(v, np.arange(1, len(v) + 1) / len(R), where="post", lw=1.8, color=color, label=f"above ${style.mass_text(thr[k])}$ $M_⊙$")
-    ax.set(xlabel="distance to the nearest such halo / void radius", ylabel="voids with one that near", xlim=(0, None), ylim=(0, 1.02))
+    ax.set(xlabel=f"distance to nearest halo / {_radius(t)}", ylabel="cumulative fraction", xlim=(0, None), ylim=(0, 1.02))
     style.percent(ax.yaxis)
     style.finish(fig, ax, style.part(path, "distance"), "nearest large halo", *where)
     return True

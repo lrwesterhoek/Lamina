@@ -113,7 +113,7 @@ def plot_contour_axis_ratios(tables, snapshot_ids, output_path):
             continue
         draw_kde_contour(ax, t, 'kde_axis', color, style.at_redshift(redshift))
     ax.plot([0, 1], [0, 1], color=style.MUTED, lw=1, ls=(0, (4, 3)))
-    ax.set(xlim=(0, 1), ylim=(0, 1), xlabel='middle to longest axis b/a', ylabel='shortest to longest axis c/a')
+    ax.set(xlim=(0, 1), ylim=(0, 1), xlabel='axis ratio b/a', ylabel='axis ratio c/a')
     style.legend(ax, loc='upper left')
     style.title(ax, f'axis ratios: mean and the {SHOWN:.0%} of the voids nearest to it')
     style.save_figure(fig, output_path)
@@ -217,9 +217,9 @@ def create_evolution_summary(tables, snapshot_ids):
         return
     plot_contour_axis_ratios(tables, snapshot_ids, output_path=Path(OUTPUT_DIR) / 'axis_ratios_contour.png')
     plot_contour_bbks(tables, snapshot_ids, output_path=Path(OUTPUT_DIR) / 'bbks_contour.png')
-    plot_distribution_evolution(tables, snapshot_ids, 'kde1_ca', 'shortest to longest axis c/a',
+    plot_distribution_evolution(tables, snapshot_ids, 'kde1_ca', 'axis ratio c/a',
                                 Path(OUTPUT_DIR) / 'c_a_distribution.png')
-    plot_distribution_evolution(tables, snapshot_ids, 'kde1_ba', 'middle to longest axis b/a',
+    plot_distribution_evolution(tables, snapshot_ids, 'kde1_ba', 'axis ratio b/a',
                                 Path(OUTPUT_DIR) / 'b_a_distribution.png')
     shaped = [r for r in rows if r[2]['@n_axis'] and r[2]['@n_bbks']]
     plot_shape_evolution_summary(shaped, Path(OUTPUT_DIR))

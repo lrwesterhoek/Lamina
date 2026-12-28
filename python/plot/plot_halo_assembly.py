@@ -26,10 +26,10 @@ FLAGS = ("halo_source", "halos", "mass", "min_particles", "formation_fraction", 
          "min_count")
 # the figures against an environment: (name, {quantity: (its line's label, ...)}, y label, the level of no effect)
 AGAINST = (("formation", {"z_form": None}, "median formation redshift", None),
-           ("accretion", {"gamma": None}, "median accretion rate Γ = dln M/dln a", None),
+           ("accretion", {"gamma": None}, "median accretion rate Γ", None),
            ("mergers", {"major_merger_rate": None}, "major mergers per unit redshift", None),
-           ("fixed_mass_ranks", {"rank_z_form": "formation redshift", "rank_gamma": "accretion rate"}, "rank among halos of the same mass", 0.5),
-           ("fixed_mass_mergers", {"major_merger_ratio": None}, "major mergers / mean at that mass", 1.0))
+           ("fixed_mass_ranks", {"rank_z_form": "formation redshift", "rank_gamma": "accretion rate"}, "rank at fixed mass", 0.5),
+           ("fixed_mass_mergers", {"major_merger_ratio": None}, "major mergers / mean at fixed mass", 1.0))
 
 
 def lamina_args(args) -> list:
@@ -72,7 +72,7 @@ def _x_centres(t):
 
 
 def _xlabel(t) -> str:
-    return "distance to the nearest void / its radius " + ("$R_v$" if t["@radius"] == "r_v" else "$R_\\mathrm{eff}$")
+    return "void distance / " + ("$R_v$" if t["@radius"] == "r_v" else "$R_\\mathrm{eff}$")
 
 
 # ---------------------------------------------------------------------------------------------------------- figures
@@ -108,7 +108,7 @@ def plot_against(t, where, path, which):
             ax.set_xlabel(_xlabel(t))
         else:
             ax.set_xticks(xs, _names(t, "web_names"))
-            ax.set(xlabel="place in the cosmic web", xlim=(-0.5, 3.5))
+            ax.set(xlabel="environment", xlim=(-0.5, 3.5))
         ax.set_ylabel(ylabel)
         style.finish(fig, ax, style.part(path, name), "halo assembly", *where)
     return True
@@ -135,7 +135,7 @@ def plot_histories(t, where, path):
         ax.set_yscale("log")
         style.log_ticks(ax.yaxis)
         style.redshift_axis(ax, z)
-        ax.set_ylabel("median mass / mass at the end")
+        ax.set_ylabel("median $M(z)/M_0$")
         style.legend(ax, title=legend_title, title_fontsize=9)
         style.title(ax, "how the halos grew", *where)
         style.save_figure(fig, style.part(path, name))
@@ -167,7 +167,7 @@ def plot_halos(t, where, path):
     ax.scatter(x[ok], rank[ok], s=8, alpha=0.5, lw=0, color=style.COLORS[0])
     style.level(ax, 0.5)
     style.level(ax, x=1)
-    ax.set(xlabel=_xlabel(t), ylabel="formation redshift's rank at the same mass", xlim=(0, None), ylim=(0, 1))
+    ax.set(xlabel=_xlabel(t), ylabel="formation rank at fixed mass", xlim=(0, None), ylim=(0, 1))
     style.finish(fig, ax, style.part(path, "rank"), "when the halos formed", *where)
     return True
 

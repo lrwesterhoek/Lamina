@@ -49,7 +49,7 @@ def plot_cdfs(t, redshift, output_path):
         if t[f'@n_{k}']:
             ax.plot(t['pdf_edges'][1:], t[f'cdf_{k}'], lw=1.8, color=COLORS[k], label=label)
     ax.plot(t['fine_x'], t['normal_cdf'], color=style.MUTED, lw=1, ls=(0, (4, 3)), label="a normal distribution")
-    ax.set_ylabel("share below ν")
+    ax.set_ylabel("cumulative fraction")
     ax.set_ylim(0, 1)
     style.percent(ax.yaxis)
     _finish(fig, ax, "critical points of the density", redshift, output_path)
@@ -62,7 +62,7 @@ def plot_number_density_vs_threshold(t, redshift, output_path):
         if t[f'@n_{k}']:
             ax.plot(x, t[f'number_density_{k}'], lw=1.8, color=COLORS[k], label=label)
     ax.plot(x, t['number_density_total'], color=style.MUTED, lw=1.8, ls="--", label="all")
-    ax.set_ylabel("number above ν [Mpc⁻³]")
+    ax.set_ylabel("$n(>ν)$ [Mpc⁻³]")
     ax.set_yscale('log')
     _finish(fig, ax, "critical points of the density", redshift, output_path)
 
@@ -148,7 +148,7 @@ def create_evolution_summary(results):
     style.line(ax, 1 + z, [r["total_density"] for r in results])
     ax.set_yscale('log')
     style.redshift_axis(ax, z)
-    ax.set_ylabel('critical points per Mpc³')
+    ax.set_ylabel('number density [Mpc⁻³]')
     style.title(ax, 'critical points of the density')
     style.save_figure(fig, Path(OUTPUT_DIR) / 'critical_point_density_evolution.png')
 
@@ -157,7 +157,7 @@ def create_evolution_summary(results):
         style.line(ax, 1 + z, [r[NAMES[k].lower()] / 100 for r in results], color=COLORS[k], label=label)
     style.redshift_axis(ax, z)
     style.percent(ax.yaxis)
-    ax.set_ylabel('share of the critical points')
+    ax.set_ylabel('fraction of critical points')
     style.legend(ax)
     style.title(ax, 'critical points of the density')
     style.save_figure(fig, Path(OUTPUT_DIR) / 'critical_point_fractions_evolution.png')

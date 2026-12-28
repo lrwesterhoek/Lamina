@@ -105,8 +105,8 @@ def plot_pk(ps, z, sim, path, labels=None, ref=None):
     if seen.size:
         ratio.set_ylim(max(0.05, 0.7 * float(seen.min())), 1.5 * float(seen.max()))
     early_one = "snapshot {} (redshift {:.3g})".format(*next(iter(early_ones))) if len(early_ones) == 1 else "an earlier snapshot"
-    for name, ylabel in (("spectrum", "power P(k) [Mpc³]"), ("ratio", "power / linear theory"),
-                         ("growth", f"power / that of {early_one}, grown linearly")):
+    for name, ylabel in (("spectrum", "$P(k)$ [Mpc³]"), ("ratio", "$P/P_\\mathrm{linear}$"),
+                         ("growth", "$P/(D^2 P_\\mathrm{ref})$")):
         if name not in figs:
             continue
         fig, ax = figs[name]
@@ -116,8 +116,8 @@ def plot_pk(ps, z, sim, path, labels=None, ref=None):
             style.level(ax, 1)
             style.log_ticks(ax.yaxis)
         style.level(ax, x=aliased, label="half the Nyquist wavenumber" if name == "spectrum" else None)
-        ax.set(xlabel="wavenumber k [Mpc⁻¹]", ylabel=ylabel)
-        style.finish(fig, ax, style.part(path, name), "power spectrum", *where)
+        ax.set(xlabel="$k$ [Mpc⁻¹]", ylabel=ylabel)
+        style.finish(fig, ax, style.part(path, name), "power spectrum" + (f" against {early_one}" if name == "growth" else ""), *where)
 
 
 DEFAULT_NBINS = 40

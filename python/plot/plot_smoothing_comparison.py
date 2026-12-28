@@ -103,8 +103,8 @@ def main():
             ('n_voids', 'number of voids', 'voids found', 'smoothing_n_voids.png'),
             ('mean_e', 'mean ellipticity e', 'ellipticity of the voids', 'smoothing_mean_e.png'),
             ('mean_p', 'mean prolateness p', 'prolateness of the voids', 'smoothing_mean_p.png'),
-            ('prolate_frac', f'voids with p < −{prolate_cut:g} [%]', 'prolate voids, by p', 'smoothing_prolate_fraction.png'),
-            ('prolate_frac_T', 'voids with T > 2/3 [%]', 'prolate voids, by their axes', 'smoothing_prolate_fraction_T.png'),
+            ('prolate_frac', f'fraction with p < −{prolate_cut:g} [%]', 'prolate voids, by p', 'smoothing_prolate_fraction.png'),
+            ('prolate_frac_T', 'fraction with T > 2/3 [%]', 'prolate voids, by their axes', 'smoothing_prolate_fraction_T.png'),
             ('mean_ca', 'mean axis ratio c/a', 'flattening of the voids', 'smoothing_mean_ca.png')):
         plot_statistic(rows, redshifts, snapshots, analyses_mpc, key, ylabel, name, fname)
 

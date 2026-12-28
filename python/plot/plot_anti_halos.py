@@ -24,7 +24,7 @@ PIECE = 1 / 40                                        # and only where they show
 TITLE = "voids as inverted halos"
 
 
-def _mass_axis(ax, label="mass of the halo in the inverted universe [$M_⊙$]"):
+def _mass_axis(ax, label="halo mass [$M_⊙$]"):
     ax.set_xscale("log")
     style.log_ticks(ax.xaxis, plain=False)
     ax.set_xlabel(label)
@@ -65,7 +65,7 @@ def opposite(t, out):
     ax.set_xlim(x.max() * 1.05, x.min())
     style.log_ticks(ax.xaxis)
     style.level(ax, 0, "unrelated")
-    ax.set(ylim=(-1.02, top), xlabel="scale [Mpc]", ylabel="correlation of the two densities")
+    ax.set(ylim=(-1.02, top), xlabel="scale [Mpc]", ylabel="cross-correlation coefficient")
     return style.finish(fig, ax, out / "opposite_universes.png", "a universe and its inverse")
 
 
@@ -76,7 +76,7 @@ def density(t, out):
     style.from_zero(ax, min(1.05 * np.nanmax(q[:, 2]), 2 * np.nanmax(q[:, 1])))
     _mass_axis(ax)
     style.level(ax, float(t["@spherical_density"]), "spherical model")
-    ax.set_ylabel("density of the void ρ/ρ̄")
+    ax.set_ylabel("void density ρ/ρ̄")
     return style.finish(fig, ax, out / "void_density_by_halo_mass.png", TITLE, style.at_redshift(t["@redshift"]))
 
 
@@ -85,7 +85,7 @@ def radius(t, out):
     _by_mass(ax, t, "anti_radius_mpc", VOID, band=True)
     style.from_zero(ax, 1.02 * np.nanmax(t["bin_anti_radius_mpc"][:, 2]))
     _mass_axis(ax)
-    ax.set_ylabel("radius of the void [Mpc]")
+    ax.set_ylabel("void radius [Mpc]")
     return style.finish(fig, ax, out / "void_radius_by_halo_mass.png", TITLE, style.at_redshift(t["@redshift"]))
 
 
@@ -95,11 +95,11 @@ def filled(t, out):
     top = 0
     for key, color in (("volume", VOID), ("mass", HALO)):
         y = np.where(t[f"cumulative_{key}_fraction"] > 0, t[f"cumulative_{key}_fraction"], np.nan)
-        style.line(ax, t["cumulative_mass_msun"], y, color=color, marker=None, label=f"of the {key}")
+        style.line(ax, t["cumulative_mass_msun"], y, color=color, marker=None, label=key)
         top = max(top, y[0])
     style.from_zero(ax, top, percent=True)
-    _mass_axis(ax, "in voids whose halo has more than this mass [$M_⊙$]")
-    ax.set_ylabel("share of the universe")
+    _mass_axis(ax, "minimum halo mass [$M_⊙$]")
+    ax.set_ylabel("fraction in voids")
     return style.finish(fig, ax, out / "universe_in_voids.png", TITLE, style.at_redshift(t["@redshift"]))
 
 
@@ -122,9 +122,9 @@ def alignment(t, out):
     for key, color, name in (("cos_strain_anti_major", VOID, "long axis of the void"), ("cos_strain_halo_minor", HALO, "short axis of its halo")):
         _by_mass(ax, t, key, color, name)
     style.level(ax, 0.5, "unrelated directions")
-    ax.set(ylim=(0, 1), ylabel="median |cos| of the angle to the first expansion")
+    ax.set(ylim=(0, 1), ylabel="median |cos θ|")
     _mass_axis(ax)
-    return style.finish(fig, ax, out / "alignment_by_halo_mass.png", TITLE, style.at_redshift(t["@redshift"]))
+    return style.finish(fig, ax, out / "alignment_by_halo_mass.png", TITLE, "angle to the first expansion axis", style.at_redshift(t["@redshift"]))
 
 
 def growth(t, out):
@@ -135,7 +135,7 @@ def growth(t, out):
     style.line(ax, 1 + t["history_redshift"], q[:, 1], color=VOID, band=(q[:, 0], q[:, 2]))
     style.redshift_axis(ax, t["history_redshift"])
     style.from_zero(ax, 1.02 * np.nanmax(q[:, 2]))
-    ax.set_ylabel("volume of the void / at the start")
+    ax.set_ylabel("$V/V_\\mathrm{initial}$")
     return style.finish(fig, ax, out / "void_growth.png", TITLE)
 
 
@@ -159,8 +159,8 @@ def homes(t, out):
     style.line(ax, x, t["voids"]["cumulative_home_fraction"], color=VOID, marker=None, label="centres of voids")
     style.line(ax, x, t["cumulative_volume_fraction"], color=style.MUTED, marker=None, ls="--", label="random points")
     style.from_zero(ax, 1, percent=True)
-    _mass_axis(ax, "in the matter of a halo above this mass [$M_⊙$]")
-    ax.set_ylabel("share")
+    _mass_axis(ax, "minimum halo mass [$M_⊙$]")
+    ax.set_ylabel("fraction in anti-halos")
     return style.finish(fig, ax, out / "voids_are_inverted_halos.png", TITLE, style.at_redshift(t["@redshift"]))
 
 
@@ -175,7 +175,7 @@ def depth(t, out):
     fig, ax = style.line_figure()
     ax.scatter(v["home_mass_msun"][s], v["delta"][s], s=12, lw=0, color=VOID, alpha=0.6)
     _mass_axis(ax)
-    ax.set(ylim=(np.floor(10 * v["delta"][s].min()) / 10, 0), ylabel=style.MAP_LABELS["delta"] + " at the void's centre")
+    ax.set(ylim=(np.floor(10 * v["delta"][s].min()) / 10, 0), ylabel="central density contrast δ")
     return style.finish(fig, ax, out / "void_depth_by_halo_mass.png", TITLE, style.at_redshift(t["@redshift"]))
 
 

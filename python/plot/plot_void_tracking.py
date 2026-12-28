@@ -169,7 +169,7 @@ def _radius_suffix(args):
     return "" if args.radius == "r_v" else "_reff"
 
 
-RADIUS_LABEL = {"r_v": "void radius $R_v$ [Mpc]", "r_eff": "radius of the ellipsoid $R_\\mathrm{eff}$ [Mpc]"}
+RADIUS_LABEL = {"r_v": "void radius $R_v$ [Mpc]", "r_eff": "effective radius $R_\\mathrm{eff}$ [Mpc]"}
 
 
 def plot_void(t, k, args, outdir):
@@ -195,13 +195,13 @@ def plot_void(t, k, args, outdir):
         style.save_figure(fig, style.part(outdir / f"void{k}_evolution{args.tag}{_radius_suffix(args)}.png", name))
 
     draw("radius", [(t[args.radius], None)], RADIUS_LABEL[args.radius])
-    draw("depth", [(t["delta_min"], None)], style.MAP_LABELS["delta"] + " at the centre")
+    draw("depth", [(t["delta_min"], None)], "central density contrast δ")
     draw("shape", [(t["e"], "ellipticity e"), (t["p"], "prolateness p")], "shape")
-    draw("orientation", [(t["axis_cos"], None)], "|cos| of the angle to the last long axis", (0, 1.05))
+    draw("orientation", [(t["axis_cos"], None)], "|cos θ| to the reference axis", (0, 1.05))
     if "link_frac" in t:                 # --link particles: the main progenitor's share of the successor's members
-        draw("tracers", [(t["link_frac"], None)], "main progenitor's share of the particles", (0, 1.05), marks=False)
+        draw("tracers", [(t["link_frac"], None)], "main progenitor fraction", (0, 1.05), marks=False)
     else:
-        draw("tracers", [(t["n_tracers"], None)], "halos that still trace it", marks=False)
+        draw("tracers", [(t["n_tracers"], None)], "number of tracer halos", marks=False)
 
 
 BAND_MIN_VOIDS = 6

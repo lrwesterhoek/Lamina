@@ -93,7 +93,7 @@ def plot_box(t, where, path):
             ax.bar(at, share, width, bottom=below if stacked else 0, color=color, ec="white", lw=0.6, label=label)
             below = below + share
         ax.set_xticks(x, labels)
-        ax.set(xlabel=xlabel, ylabel="share of the box" if not stacked else "share of the mass")
+        ax.set(xlabel=xlabel, ylabel="fraction" if not stacked else "mass fraction")
         style.percent(ax.yaxis)
         style.finish(fig, ax, style.part(path, name), "the box by streams" if xlabel != "axes collapsed" else "the box by collapse", *where)
 
@@ -121,7 +121,7 @@ def plot_centres(t, where, path):
             left += share[:, b]
         ax.set_yticks(np.arange(len(share)), rows)
         ax.invert_yaxis()                              # the lightest bin on top, all halos last
-        ax.set(xlabel="share of the halos", xlim=(0, 1))
+        ax.set(xlabel="halo fraction", xlim=(0, 1))
         style.percent(ax.xaxis)
         ax.legend(title=f"{xlabel}\nat the centre", title_fontsize=9, loc="upper left", bbox_to_anchor=(1.01, 1.0))
         style.title(ax, "where the halo centres lie", *where)
@@ -130,7 +130,7 @@ def plot_centres(t, where, path):
 
 
 def _distance(t) -> str:
-    return f"distance from the centre r/${_r_name(t)}$"
+    return f"$r/{_r_name(t)}$"
 
 
 def plot_profiles(t, where, path):
@@ -140,7 +140,7 @@ def plot_profiles(t, where, path):
     if not np.isfinite(multi[..., 0]).any():
         return False
     rows = style.mass_labels(t["mass_edges"])
-    for name, s, ylabel in (("streams", counts, "median number of streams"), ("multi", multi, "share of the shell touched by a fold")):
+    for name, s, ylabel in (("streams", counts, "median number of streams"), ("multi", multi, "volume fraction above 1 stream")):
         fig, ax = style.line_figure()
         for m, color in enumerate(style.bin_colours(len(rows))):
             if np.isfinite(s[m, :, 0]).any():
@@ -172,7 +172,7 @@ def plot_halos(t, where, path):
         return False
     fig, ax = style.map_figure()
     dots = ax.scatter(m[oks], ms[oks], c=t["r200_multi_fraction"][oks], cmap="magma", s=10, lw=0, vmin=0, vmax=1)
-    bar = fig.colorbar(dots, ax=ax, label="share of its volume touched by a fold")
+    bar = fig.colorbar(dots, ax=ax, label="volume fraction above 1 stream")
     style.percent(bar.ax.yaxis)
     ax.set_xscale("log")
     ax.set_yscale("log")
@@ -208,7 +208,7 @@ def plot_outside(t, where, path):
         width = 0.7 / len(shown)
         ax.bar(np.arange(2) + (j - (len(shown) - 1) / 2) * width, values[:, i], width, color=color, ec="white", lw=0.6, label=label)
     ax.set_xticks(range(2), [name for name, _keys in groups])
-    ax.set(ylabel="share of the mass", ylim=(0, 1))
+    ax.set(ylabel="mass fraction", ylim=(0, 1))
     style.percent(ax.yaxis)
     if "particle_bin_counts" in t:
         p = np.asarray(t["particle_bin_counts"], float) / np.sum(t["particle_bin_counts"])
@@ -269,7 +269,7 @@ def _slope_figure(t, pre, kind, labels, colors, path, *heading):
         style.dashed(ax, "fit of Diemer & Kravtsov (2014)")
     style.level(ax, x=1)
     _log_x(ax, t)
-    ax.set_ylabel("slope of the density dln ρ/dln r" if kind != "streams" else "slope of the number of streams dln N/dln r")
+    ax.set_ylabel("$d\\ln ρ/d\\ln r$" if kind != "streams" else "$d\\ln N_\\mathrm{streams}/d\\ln r$")
     style.finish(fig, ax, path, *heading)
     return True
 
@@ -339,7 +339,7 @@ def plot_accretion(t, where, path):
                     ax.axvline(gb[k, 0], color=color, lw=1.2, ls=":")
         if np.isfinite(gb[:, 0]).any():
             style.dashed(ax, _boundary_text(t), ":")
-        ax.set(xlabel=_distance(t), ylabel="share of the shell touched by a fold", ylim=(0, 1.02))
+        ax.set(xlabel=_distance(t), ylabel="volume fraction above 1 stream", ylim=(0, 1.02))
         style.percent(ax.yaxis)
         style.finish(fig, ax, style.part(path, "multi"), *heading)
 
@@ -354,7 +354,7 @@ def plot_accretion(t, where, path):
     binned(ax, "gamma_stack_boundary_x", style.COLORS[0], "o", "median of the halos")
     binned(ax, "gamma_stack_sp_streams", style.COLORS[1], "D", "steepest fall of the median profile")
     top = max(2.5, float(np.nanpercentile(bx[ok], 99)) * 1.1) if ok.any() else 2.5
-    ax.set(xlabel="accretion rate Γ = dln M/dln a", ylabel=f"phase-space boundary / ${r_name}$", xlim=(left, None), ylim=(0, top))
+    ax.set(xlabel="accretion rate $Γ = d\\ln M/d\\ln a$", ylabel=f"phase-space boundary / ${r_name}$", xlim=(left, None), ylim=(0, top))
     style.finish(fig, ax, style.part(path, "boundary"), "edge of the halos in phase space", *where)
     print(f"    {_gamma_text(t)}; Spearman of the accretion rate and the boundary {float(t.get('@gamma_boundary_spearman', np.nan)):.2f} "
           f"({int(t.get('@gamma_boundary_n', 0))} halos)")
@@ -369,7 +369,7 @@ def plot_accretion(t, where, path):
     if "diemer20_p75_rsp_r200m" in t and np.isfinite(t["diemer20_p75_rsp_r200m"]).any():
         style.line(ax, gg, scale * t["diemer20_p75_rsp_r200m"], color=style.INK, lw=1.4, ls="--", marker=None,
                    label="Diemer (2020)" + unit)
-    ax.set(xlabel="accretion rate Γ = dln M/dln a", ylabel=f"splashback radius / ${r_name}$", xlim=(left, None))
+    ax.set(xlabel="accretion rate $Γ = d\\ln M/d\\ln a$", ylabel=f"splashback radius / ${r_name}$", xlim=(left, None))
     style.finish(fig, ax, style.part(path, "radius"), "splashback radius", *where)
     return True
 

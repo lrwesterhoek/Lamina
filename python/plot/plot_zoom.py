@@ -41,7 +41,7 @@ def draw(zoom: dict, report: dict, out: Path) -> str:
     for one, name, color in names:
         style.line(ax, *profile(one, h), color=color, label=name)
     style.level(ax, x=halo["r200c_mpc_h"] / h)
-    ax.set(xscale="log", yscale="log", xlabel="distance from the centre [Mpc]", ylabel="density / critical density")
+    ax.set(xscale="log", yscale="log", xlabel="$r$ [Mpc]", ylabel="$ρ/ρ_\\mathrm{crit}$")
     style.log_ticks(ax.xaxis)
     ax.text(halo["r200c_mpc_h"] / h, 0.97, " R200c", transform=ax.get_xaxis_transform(), va="top", color=style.MUTED)
     return style.finish(fig, ax, out / "zoom_cluster_profile.png", "density around the cluster", f"${style.mass_text(halo['m200c_msun'])}$ $M_⊙$",

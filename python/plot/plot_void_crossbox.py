@@ -309,7 +309,7 @@ def draw_evolution(results, args, out_dir) -> list:
     fig, ax = style.line_figure()
     per_box(ax, lambda r: np.asarray(r["resolved_fraction"], float))
     style.percent(ax.yaxis)
-    done(fig, ax, "resolved", "well-resolved share of the minima", "voids across boxes")
+    done(fig, ax, "resolved", "well-resolved fraction", "voids across boxes")
 
     # the minima are nearly flat in z: under LAMINA_VOID_GATE=ellipsoid the rise and fall of the distinct count is that
     # gate (the 10 sigma max axis) turning on, not voids forming
@@ -319,7 +319,7 @@ def draw_evolution(results, args, out_dir) -> list:
     per_box(ax, lambda r: np.asarray(r["total_per_mpc3"], float) * PER_VOLUME, ls=":", marker=None)
     style.dashed(ax, "every minimum", ":")
     ax.set_yscale("log")
-    done(fig, ax, "number", "voids per (100 Mpc)³", "voids across boxes")
+    done(fig, ax, "number", "number density [(100 Mpc)⁻³]", "voids across boxes")
 
     fig, ax = style.line_figure()
     pct = {r["sim"]: np.asarray(r["r_v_pct"], float) for r in results}
@@ -385,7 +385,7 @@ def draw(results, z_target, args, out_dir) -> list:
         ax = figs[name][1]
         style.level(ax, base)
         style.level(ax, x=1)
-        ax.set(xlabel="distance from the centre r/$R_v$", ylabel=ylabel)
+        ax.set(xlabel="$r/R_v$", ylabel=ylabel)
     style.dashed(shapes, "minima of a Gaussian field")
     shapes.set(xlabel="ellipticity e", ylabel="probability density")
     stack = f"voids of {lo_mpc:.3g} – {hi_mpc:.3g} Mpc"

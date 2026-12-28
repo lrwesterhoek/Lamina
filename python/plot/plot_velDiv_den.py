@@ -184,7 +184,7 @@ def create_evolution_summary(results):
         style.line(ax, 1 + redshifts, measured_slopes, label='measured')
         style.line(ax, 1 + redshifts, theoretical_slopes, label='linear theory', ls="--", marker=None)
         style.redshift_axis(ax, redshifts)
-        ax.set_ylabel('slope of ∇·v against δ [km/s/Mpc]')
+        ax.set_ylabel('d(∇·v)/dδ [km/s/Mpc]')
         style.legend(ax)
         style.title(ax, "velocity divergence against density")
         style.save_figure(fig, output_path / 'slope_evolution.png')
@@ -194,7 +194,7 @@ def create_evolution_summary(results):
         style.level(ax, 0)
         style.redshift_axis(ax, redshifts)
         style.percent(ax.yaxis)
-        ax.set_ylabel('slope, difference from linear theory')
+        ax.set_ylabel('slope / linear theory − 1')
         style.title(ax, "velocity divergence against density")
         style.save_figure(fig, output_path / 'slope_deviation_evolution.png')
 

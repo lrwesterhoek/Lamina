@@ -101,7 +101,7 @@ def plot_evolution(ev: dict, sim: str, path: Path, rv_text: str, min_count: int)
     snaps = [s for s in sorted(ev, key=lambda s: -ev[s]["z"]) if ev[s]["count"] >= min_count]
     z = np.array([ev[s]["z"] for s in snaps])
     for k, name, ylabel, ref in (("density", "density", style.MAP_LABELS["density"], 1.0),
-                                 ("v_r", "outflow", "outflow velocity / ($aHR_v$)", 0.0)):
+                                 ("v_r", "outflow", "$v_r/(aHR_v)$", 0.0)):
         have = [s for s in snaps if k in ev[s]["stack"]]
         if have or k == "density":
             fig, ax = style.line_figure()
@@ -118,14 +118,14 @@ def plot_evolution(ev: dict, sim: str, path: Path, rv_text: str, min_count: int)
                 style.nothing(ax, f"no snapshot with {min_count} voids of {rv_text}")
             style.level(ax, ref)
             style.level(ax, x=1)
-            ax.set(xlabel="distance from the centre r/$R_v$", ylabel=ylabel)
+            ax.set(xlabel="$r/R_v$", ylabel=ylabel)
             style.title(ax, f"{name} around voids of {rv_text}", sim)
             style.save_figure(fig, style.part(path, k))
 
     box = np.array([ev[s]["single_box"] for s in snaps], dtype=float)
     for key, name, ylabel, xs, inside in (
-            ("interior", "single_stream", "share of the volume with one stream", (0.5, 1.0), "inside {} $R_v$"),
-            ("ratio", "against_linear", "outflow velocity / linear theory's", RATIO_X, "at {} $R_v$")):
+            ("interior", "single_stream", "single-stream volume fraction", (0.5, 1.0), "inside {} $R_v$"),
+            ("ratio", "against_linear", "$v_r/v_{r,\\mathrm{linear}}$", RATIO_X, "at {} $R_v$")):
         if not any(ev[s].get(key) for s in snaps):
             continue
         fig, ax = style.line_figure()

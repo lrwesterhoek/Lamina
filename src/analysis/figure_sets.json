@@ -905,10 +905,10 @@
   {
    "key": "voidbasins",
    "group": "Voids",
-   "title": "Voids merged or crushed since a snapshot",
+   "title": "Voids merged or collapsed since a snapshot",
    "script": "plot/plot_void_basins.py",
    "per": "series",
-   "about": "How many voids have merged or been crushed, by size, walls and surroundings",
+   "about": "How many voids have merged or collapsed, by size, walls and surroundings",
    "output": "void_basins/<sim>",
    "common": true,
    "needs": [
